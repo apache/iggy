@@ -22,6 +22,7 @@
 //! the same name.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use consensus::MetadataHandle;
 use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
@@ -74,6 +75,17 @@ where
         .mux_stm
         .users()
         .authorize(|permissioner| permissioner.poll_messages(user_id, stream_id, topic_id))?;
+    // The asker restarts the partition past what the shadow holds now, so
+    // the shadow must take no more of the asker's predecessor from its
+    // bucket, which this node goes on reading until its next check of the
+    // root. The link still pulls, and the asker writes nothing before it
+    // claims the root.
+    if request.successor_cluster_uid != request.origin_cluster_uid
+        && let Some(peer) = shard.peer_stores().get(&request.origin)
+    {
+        peer.shared_status()
+            .note_recovery_probe(request.origin_cluster_uid, Instant::now());
+    }
     // The peer cannot tell yet whether the shadow holds the asker's log, and
     // an answer that it holds none would let the asker reuse its offsets.
     let incarnation = incarnation.ok_or(IggyError::TransientNotAccepted)?;

@@ -134,6 +134,16 @@ pub enum OriginRecoveryError {
          peer answers. Set [geo] recover_accept_link_loss to go on without what those peers hold"
     )]
     LinkTailUnavailable { prefix: ObjectPrefix, peers: String },
+    #[error(
+        "a linked peer's shadow of the geo_link partition {prefix:?} may hold more than the \
+         cutover {cutover} that the recovery planned ({peers}). The recovery plans the \
+         partition again at the next check"
+    )]
+    LinkTailMoved {
+        prefix: ObjectPrefix,
+        cutover: u64,
+        peers: String,
+    },
     #[error("the geo_link partition {prefix:?} cannot be planned: {reason}")]
     LinkPlan {
         prefix: ObjectPrefix,
@@ -245,6 +255,7 @@ struct ProbedPartition {
 struct LinkedRecovery {
     plan: LinkRecoveryPlan,
     walk: StoreWalk,
+    target: TailTarget,
     peers: Vec<(String, PeerAnswer)>,
     tail_from: Option<String>,
     link_loss_accepted: bool,
@@ -410,6 +421,9 @@ impl OriginRecovery {
                 // no longer fences.
                 delete_plan(store, layout, successor_cluster_uid, &recovery.plan.prefix).await?;
             }
+        }
+        for partition in &linked {
+            self.confirm_linked(&links, partition).await?;
         }
         let report = self.report(
             successor_cluster_uid,
@@ -845,10 +859,49 @@ impl OriginRecovery {
         Ok(LinkedRecovery {
             plan,
             walk,
+            target,
             peers,
             tail_from,
             link_loss_accepted,
         })
+    }
+
+    /// Ask each peer of `linked` again where its shadow ends, now that the
+    /// tail is taken. A shadow can take batches that were on their way when
+    /// the probe asked, and a partition that restarts below what a shadow
+    /// holds writes other messages at offsets that shadow took.
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::LinkTailMoved`] when a shadow ends past the
+    /// cutover now, or a peer gives no answer and the operator does not
+    /// accept the link loss. The next attempt plans the partition again.
+    async fn confirm_linked(
+        &self,
+        links: &PeerLinks,
+        linked: &LinkedRecovery,
+    ) -> Result<(), OriginRecoveryError> {
+        let cutover = linked.plan.cutover();
+        let mut moved = Vec::new();
+        for (origin, _) in &linked.peers {
+            // A peer without link settings gave no answer to the first probe
+            // either, and only an accepted link loss let the recovery go on.
+            if !links.is_configured(origin) {
+                continue;
+            }
+            let answer = link_tail::probe(links, origin, &linked.target).await;
+            if !link_tail::confirms(&answer, cutover, self.accept_link_loss) {
+                moved.push((origin.clone(), answer));
+            }
+        }
+        if moved.is_empty() {
+            Ok(())
+        } else {
+            Err(OriginRecoveryError::LinkTailMoved {
+                prefix: linked.plan.prefix,
+                cutover,
+                peers: describe_peers(&moved),
+            })
+        }
     }
 }
 

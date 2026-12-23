@@ -33,7 +33,14 @@
 //! holds writes other messages at offsets that shadow already took. Until
 //! then the recovery waits, unless the operator accepts the loss of what the
 //! unknown peers hold.
+//!
+//! Every node of a peer hears the question, and a node that reads the
+//! retired cluster's bucket takes nothing more from it into the shadows of
+//! that cluster for a while, see [`shard::peers::RECOVERY_PROBE_FENCE`]. The
+//! recovery asks again before it stores its record, see [`confirms`]: a
+//! shadow that moved past the cutover since stops the attempt.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use iggy_binary_protocol::codes::GET_SHADOW_PARTITION_CODE;
@@ -171,6 +178,16 @@ pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: b
     }
 }
 
+/// Whether `answer`, a peer's answer after the tail was taken, still allows
+/// the partition to restart at `cutover`: its shadow holds nothing past it,
+/// or it gave no answer and the operator accepts the loss of what it holds.
+pub(super) const fn confirms(answer: &PeerAnswer, cutover: u64, accept_link_loss: bool) -> bool {
+    match answer {
+        PeerAnswer::Holds { end, .. } | PeerAnswer::Gap { end, .. } => *end <= cutover,
+        PeerAnswer::NoAnswer(_) => accept_link_loss,
+    }
+}
+
 /// Ask the peer `origin` where it holds the shadow of `target`, and where
 /// that shadow ends.
 pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) -> PeerAnswer {
@@ -178,10 +195,14 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
         Ok(verified) => verified,
         Err(unusable) => return PeerAnswer::NoAnswer(unusable.to_string()),
     };
-    let held = verified
+    let held = match verified
         .link()
-        .call(GET_SHADOW_PARTITION_CODE, &target.shadow)
-        .await;
+        .call_each_node(GET_SHADOW_PARTITION_CODE, |_| target.shadow.clone())
+        .await
+    {
+        Ok(replies) => held_of(replies),
+        Err(error) => Err(error.into()),
+    };
     let answer = match held {
         Ok(ShadowPartitionResponse::NotHeld) => PeerAnswer::Holds {
             end: target.store_end,
@@ -209,16 +230,71 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
                 }
             }
         }
-        Err(error) => {
+        Err(HeldError::Link(error)) => {
             links.note_failure(origin, &error);
             PeerAnswer::NoAnswer(error.to_string())
         }
+        Err(error @ HeldError::Disagree) => PeerAnswer::NoAnswer(error.to_string()),
     };
     if verified.is_current() {
         answer
     } else {
         PeerAnswer::NoAnswer("the link changed its session during the read".to_owned())
     }
+}
+
+/// Why the nodes of a peer did not say where it holds a shadow.
+#[derive(Debug, thiserror::Error)]
+enum HeldError {
+    #[error(transparent)]
+    Link(#[from] LinkError),
+    #[error("the nodes of the peer name different shadow partitions")]
+    Disagree,
+}
+
+/// Where the nodes of a peer hold the shadow of a partition, from the reply
+/// of each. A node that holds it answers for the peer, so a node whose
+/// metadata lags cannot hide it. The peer holds none only when no node
+/// refused the question and one node at least says so.
+///
+/// # Errors
+/// [`HeldError::Disagree`] when two nodes name different shadows, else the
+/// error of a node that refused the question, or of one that could not be
+/// reached, when no node holds the shadow.
+fn held_of(
+    replies: Vec<(SocketAddr, Result<ShadowPartitionResponse, LinkError>)>,
+) -> Result<ShadowPartitionResponse, HeldError> {
+    let mut held = None;
+    let mut not_held = false;
+    let mut unreached = None;
+    let mut refused = None;
+    for (_, reply) in replies {
+        match reply {
+            Ok(response @ ShadowPartitionResponse::Held { .. }) => {
+                if held.is_some_and(|known| known != response) {
+                    return Err(HeldError::Disagree);
+                }
+                held = Some(response);
+            }
+            Ok(ShadowPartitionResponse::NotHeld) => not_held = true,
+            Err(
+                error @ (LinkError::Unreachable | LinkError::ConnectionLost | LinkError::Timeout),
+            ) => {
+                unreached = unreached.or(Some(error));
+            }
+            Err(error) => refused = refused.or(Some(error)),
+        }
+    }
+    if let Some(held) = held {
+        return Ok(held);
+    }
+    if let Some(error) = refused {
+        return Err(error.into());
+    }
+    if not_held {
+        return Ok(ShadowPartitionResponse::NotHeld);
+    }
+    Err(unreached.unwrap_or(LinkError::Unreachable).into())
 }
 
 /// Why a pull gave no tail.
@@ -578,5 +654,66 @@ mod tests {
                 shadow: Some(SHADOW)
             }
         );
+    }
+
+    #[test]
+    fn given_answers_after_the_tail_was_taken_when_confirming_should_refuse_a_shadow_past_the_cutover()
+     {
+        let cutover = 150;
+        for accept_link_loss in [false, true] {
+            assert!(confirms(&holds(cutover), cutover, accept_link_loss));
+            assert!(confirms(&holds(STORE_END), cutover, accept_link_loss));
+            assert!(!confirms(&holds(cutover + 1), cutover, accept_link_loss));
+            let gap = |end| PeerAnswer::Gap { first: 120, end };
+            assert!(confirms(&gap(cutover), cutover, accept_link_loss));
+            assert!(!confirms(&gap(cutover + 1), cutover, accept_link_loss));
+        }
+        assert!(!confirms(&no_answer(), cutover, false));
+        assert!(confirms(&no_answer(), cutover, true));
+    }
+
+    #[test]
+    fn given_the_replies_of_each_node_when_combining_should_take_a_held_shadow_and_settle_on_none_only_without_a_refusal()
+     {
+        let held = ShadowPartitionResponse::Held {
+            stream_id: 4,
+            topic_id: 2,
+            incarnation: 3,
+        };
+        let node = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let refused = || Err(LinkError::Transient(IggyError::TransientNotAccepted));
+
+        let lagging = held_of(vec![
+            (node(1), Ok(ShadowPartitionResponse::NotHeld)),
+            (node(2), refused()),
+            (node(3), Ok(held)),
+        ]);
+        let held_nowhere = held_of(vec![
+            (node(1), Ok(ShadowPartitionResponse::NotHeld)),
+            (node(2), Err(LinkError::Unreachable)),
+        ]);
+        let unsure = held_of(vec![
+            (node(1), Ok(ShadowPartitionResponse::NotHeld)),
+            (node(2), refused()),
+        ]);
+        let unreached = held_of(vec![(node(1), Err(LinkError::Timeout))]);
+        let other = ShadowPartitionResponse::Held {
+            stream_id: 4,
+            topic_id: 2,
+            incarnation: 4,
+        };
+        let disagree = held_of(vec![(node(1), Ok(held)), (node(2), Ok(other))]);
+
+        assert_eq!(lagging.unwrap(), held);
+        assert_eq!(held_nowhere.unwrap(), ShadowPartitionResponse::NotHeld);
+        assert!(matches!(
+            unsure,
+            Err(HeldError::Link(LinkError::Transient(_)))
+        ));
+        assert!(matches!(
+            unreached,
+            Err(HeldError::Link(LinkError::Timeout))
+        ));
+        assert!(matches!(disagree, Err(HeldError::Disagree)));
     }
 }

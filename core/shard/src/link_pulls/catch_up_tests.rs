@@ -40,7 +40,7 @@ use super::catch_up::{
 };
 use super::tests::{piece_of, record};
 use super::{HandoverGap, PeerBucket, PullState};
-use crate::peers::{PeerIdentity, PeerStatus, PeerStore, SharedPeerStatus};
+use crate::peers::{PeerIdentity, PeerStatus, PeerStore, RECOVERY_PROBE_FENCE, SharedPeerStatus};
 use crate::tier_service::TierServiceConfig;
 
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -626,6 +626,47 @@ fn given_a_root_that_this_node_reads_as_another_cluster_when_reading_should_take
 
     assert!(matches!(segment, Err(BucketReadError::OtherCluster)));
     assert!(matches!(manifest, Err(BucketReadError::OtherCluster)));
+}
+
+#[test]
+fn given_a_successor_that_asked_about_the_log_when_reading_should_take_nothing_until_the_fence_lapses()
+ {
+    let (bucket, stored) = bucket(&[(100, 10)], false, CLUSTER);
+    let read = |bucket: &PeerBucket| {
+        read_segment(
+            bucket.clone(),
+            CLUSTER,
+            prefix(),
+            read_of(stored, 100, SegmentStart::Position(0)),
+            1 << 20,
+        )
+        .now_or_never()
+        .unwrap()
+    };
+    let asked = Instant::now();
+    bucket.status.note_recovery_probe(CLUSTER + 1, asked);
+    assert!(
+        read(&bucket).is_ok(),
+        "a probe of another cluster fences nothing"
+    );
+
+    bucket.status.note_recovery_probe(CLUSTER, asked);
+    let manifest = read_manifest(bucket.clone(), CLUSTER, prefix())
+        .now_or_never()
+        .unwrap();
+
+    assert!(matches!(read(&bucket), Err(BucketReadError::OtherCluster)));
+    assert!(matches!(manifest, Err(BucketReadError::OtherCluster)));
+    assert!(
+        bucket
+            .status
+            .recovery_probed(CLUSTER, asked + RECOVERY_PROBE_FENCE / 2)
+    );
+    assert!(
+        !bucket
+            .status
+            .recovery_probed(CLUSTER, asked + RECOVERY_PROBE_FENCE)
+    );
 }
 
 #[test]

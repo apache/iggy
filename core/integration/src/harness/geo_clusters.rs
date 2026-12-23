@@ -1192,6 +1192,7 @@ pub struct BucketMirror {
     stop: Arc<AtomicBool>,
     passes: Arc<AtomicUsize>,
     copies: Arc<Mutex<Vec<MirrorCopy>>>,
+    held: Arc<Mutex<Vec<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1216,10 +1217,12 @@ impl BucketMirror {
         })?;
         let stop = Arc::new(AtomicBool::new(false));
         let copies = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(Mutex::new(Vec::new()));
         let mut mirror_step = MirrorStep {
             bucket: bucket.to_owned(),
             mirror: path.to_owned(),
             copies: Arc::clone(&copies),
+            held: Arc::clone(&held),
             seen: HashMap::new(),
             directories: HashSet::new(),
         };
@@ -1241,8 +1244,29 @@ impl BucketMirror {
             stop,
             passes,
             copies,
+            held,
             thread: Some(thread),
         })
+    }
+
+    /// Stop taking the changes of each file whose path under the bucket
+    /// contains `part`, from the next pass on: the mirror keeps the copy it
+    /// holds of the file, or holds none, until [`Self::release`] names
+    /// `part`.
+    pub fn hold(&self, part: impl Into<String>) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(part.into());
+    }
+
+    /// Take the changes of the files that [`Self::hold`] held with `part`
+    /// again, unless another part holds them.
+    pub fn release(&self, part: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|held| held != part);
     }
 
     /// The directory the reading cluster takes for its peer's bucket.
@@ -1303,6 +1327,8 @@ struct MirrorStep {
     bucket: PathBuf,
     mirror: PathBuf,
     copies: Arc<Mutex<Vec<MirrorCopy>>>,
+    /// See [`BucketMirror::hold`].
+    held: Arc<Mutex<Vec<String>>>,
     /// Each file copied, by its path under the bucket, with the inode, the
     /// length and the modification time it had.
     seen: HashMap<PathBuf, (u64, u64, SystemTime)>,
@@ -1314,6 +1340,11 @@ impl MirrorStep {
     /// Copy what changed and remove what left. A file that changes or goes
     /// while it is copied is taken again by the next pass.
     fn run(&mut self) {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut present = HashSet::new();
         let mut pending = vec![PathBuf::new()];
         while let Some(directory) = pending.pop() {
@@ -1328,8 +1359,12 @@ impl MirrorStep {
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => pending.push(relative),
                     Ok(kind) if kind.is_file() => {
+                        let path = relative.to_string_lossy();
+                        let is_held = held.iter().any(|part| path.contains(part.as_str()));
                         present.insert(relative.clone());
-                        self.copy_if_changed(&relative);
+                        if !is_held {
+                            self.copy_if_changed(&relative);
+                        }
                     }
                     _ => {}
                 }

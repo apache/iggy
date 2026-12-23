@@ -1119,6 +1119,14 @@ log, leaves the partition to the link for 5 s. The shard reads the peer's bucket
 peer's own tier service, in its housekeeping class, and only while the node reads the peer's root
 as the cluster that the shadow stream came from.
 
+A cluster that recovers the origin asks every node of this cluster where it holds the shadows of
+the lost cluster, see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks),
+and restarts each partition past what the shadow held when it asked. So for 10 minutes after the
+last such question, the node takes nothing more of the lost cluster from the bucket into its
+shadows. This also holds for a batch read before the question and not yet handed to the shadow.
+The link still pulls. Within a minute of the recovery's end the node reads the root as the
+successor's, and the shadows follow the successor from where they end.
+
 The link stores the position of the shadow partition on the origin the same way, whichever way it
 took the batches, so the origin's retention moves while the shadow catches up. The batches taken
 from the bucket count in `geo_link_bucket_batches_total` and `geo_link_bucket_bytes_total`, and
@@ -2109,6 +2117,14 @@ For each partition of each `geo_link` topic that the lost cluster held:
   bucket next to the plan in pages of 16 MiB, one partition after the other, so it holds one
   page in memory at a time, and each replica installs it page by page too. A tail that the
   peer gives only in part stops the recovery, which asks again at the next check.
+- **Each node of a peer hears the question**, and the first node that names a shadow answers
+  for the peer. A node that reads the lost cluster's bucket takes nothing more of it into its
+  shadows for 10 minutes, see
+  [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket), so no shadow grows past
+  the cutover while the rebuilt cluster finishes. Once it took every tail, the recovery asks each
+  peer again before it stores its record. A shadow that now ends past the cutover, as one does
+  when batches on their way at the first question commit later, or a peer that no longer
+  answers, stops the attempt, and the next check plans the partition again.
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already

@@ -23,14 +23,16 @@
 //! the same shadow.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
 use std::ops::Range;
 use std::time::Duration;
 
 use iggy::prelude::*;
 use iggy_common::link_group_name;
-use iggy_object_store::SegmentObject;
+use iggy_object_store::{PartitionManifest, SegmentKey, SegmentObject};
 use integration::harness::{
-    Bucket, GeoCluster, GeoClusterPair, GeoSide, TestHarness, TestServerConfig,
+    Bucket, GeoCluster, GeoClusterPair, GeoClusterPairBuilder, GeoSide, PeerAccess, TestHarness,
+    TestServerConfig,
 };
 use tokio::time::{Instant, sleep};
 
@@ -55,6 +57,20 @@ const SENT: u64 = 25;
 const SENT_AFTER: u64 = 5;
 /// Sealed segments that the bucket must hold before `dc-a` loses its disks.
 const UPLOADED_SEGMENTS: usize = 2;
+/// Messages that a peer that catches up from the bucket pulls over its link
+/// first.
+const PULLED: u64 = 5;
+/// Where `dc-a` ends once its link to that peer is cut: about nine sealed
+/// segments.
+const CAUGHT_UP_END: u64 = 95;
+/// What the payloads of the messages sent to the successor start with, past
+/// the offset, so that none equals what the retired cluster wrote there.
+const SUCCESSOR_PAYLOADS: u64 = 10_000;
+/// How long the peer has to take a segment that the mirror lets through.
+/// Its catch-up waits 5 s after a read of the bucket failed.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(30);
+/// What the path of every segment log in the bucket holds.
+const SEGMENT_LOG: &str = ".log";
 
 #[tokio::test]
 async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it_should_take_the_tail_from_the_peer_byte_for_byte_and_the_peer_should_pull_from_it_once_named()
@@ -188,6 +204,124 @@ async fn given_a_peer_that_pulls_a_geo_link_topic_the_origin_has_no_link_setting
 }
 
 #[tokio::test]
+async fn given_a_peer_that_catches_up_from_the_bucket_when_a_cluster_recovers_the_origin_should_take_no_segment_past_the_cutover_from_it()
+ {
+    let mut pair = started(catch_up_pair()).await;
+    let mirror = pair.b().peer_mirror().expect("dc-b reads through a mirror");
+    // dc-b takes no segment from the bucket until the test lets it.
+    mirror.hold(SEGMENT_LOG);
+    let linked = create_and_follow(&pair, GeoSide::A, &small_segments()).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    send_sized(&client_a, linked.own(), 0..PULLED).await;
+    wait_until_served(&client_b, linked.shadow(), 0, PULLED - 1).await;
+    let relay = pair.b().link_relay().expect("a link of dc-b");
+    relay.cut();
+    send_sized(&client_a, linked.own(), PULLED..CAUGHT_UP_END).await;
+    let manifest = published(pair.a().bucket(), CAUGHT_UP_END - 10).await;
+    // One slow answer of the link tells dc-b where dc-a ends, which bounds
+    // what the shadow takes from the bucket.
+    relay.delay(Duration::from_secs(1));
+    relay.restore();
+    let labels = pull_labels(pair.a().origin(), linked, 0);
+    wait_for_series(pair.b(), "geo_link_offset_lag", &labels, |lag| {
+        lag.is_some_and(|lag| lag >= CAUGHT_UP_END / 2)
+    })
+    .await;
+    relay.cut();
+    sleep(QUIET_WAIT).await;
+    let linked_end = next_offset(&client_b, linked.shadow()).await;
+    // The walk of the recovery stops at the segment that loses its index,
+    // past what the link brought, and the shadow ends two segments later,
+    // at one that dc-b does not take before the recovery asks it.
+    let stopped = manifest
+        .segments
+        .iter()
+        .position(|segment| segment.start_offset > linked_end + 10)
+        .expect("a segment past what the link brought");
+    let held = manifest.segments[stopped + 2];
+    assert!(
+        stopped + 3 < manifest.segments.len(),
+        "the held segment is not the newest one of the manifest"
+    );
+    let layout = pair.a().bucket().layout().clone();
+    let held_log = layout.segment_key(&SegmentKey {
+        prefix: manifest.prefix,
+        start_offset: held.start_offset,
+        object: SegmentObject::Log,
+    });
+    mirror.hold(held_log.clone());
+    mirror.release(SEGMENT_LOG);
+    wait_until_served(&client_b, linked.shadow(), 0, held.start_offset - 1).await;
+    let written = read_range(&client_a, linked.own(), 0, 0..held.start_offset).await;
+    let retired = pair
+        .a()
+        .bucket()
+        .cluster_uid()
+        .await
+        .expect("read the claim")
+        .expect("dc-a claimed its bucket");
+
+    lose_disks(&mut pair);
+    let stopped_index = layout.segment_key(&SegmentKey {
+        prefix: manifest.prefix,
+        start_offset: manifest.segments[stopped].start_offset,
+        object: SegmentObject::Index,
+    });
+    fs::remove_file(pair.a().bucket().path().join(&stopped_index))
+        .expect("delete the index of a sealed segment");
+    // dc-b keeps reading the bucket as the retired cluster's, as it does
+    // until its next check of the root.
+    let mirror = pair.b().peer_mirror().expect("dc-b reads through a mirror");
+    mirror.hold(layout.identity_key());
+    recover_on_empty_disk(&mut pair, retired, &[]);
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    assert_ne!(successor, retired);
+    let client_a = booted_client(pair.a()).await;
+    wait_until_served(&client_a, linked.own(), 0, held.start_offset - 1).await;
+    let recovered = read_range(&client_a, linked.own(), 0, 0..held.start_offset).await;
+    assert_same_messages(
+        &written,
+        &recovered,
+        "the tail that dc-b's shadow gave back",
+    );
+
+    // dc-b's link reaches the successor, which it does not follow while the
+    // root that it reads names the retired cluster.
+    let relay = pair.b().link_relay().expect("a link of dc-b");
+    relay.delay(Duration::ZERO);
+    relay.restore();
+    let mirror = pair.b().peer_mirror().expect("dc-b reads through a mirror");
+    mirror.release(&held_log);
+    let until = Instant::now() + CATCH_UP_WAIT;
+    while Instant::now() < until {
+        assert!(
+            !serves(&client_b, &linked.shadow(), 0, held.start_offset).await,
+            "dc-b took the retired cluster's segment at {} from the bucket, past the cutover",
+            held.start_offset
+        );
+        sleep(RETRY).await;
+    }
+
+    mirror.release(&layout.identity_key());
+    let after = held.start_offset..held.start_offset + SENT_AFTER;
+    for offset in after.clone() {
+        send(
+            &client_a,
+            linked.own(),
+            0,
+            vec![sized_message(SUCCESSOR_PAYLOADS + offset, MESSAGE_BYTES)],
+        )
+        .await;
+    }
+    wait_until_served(&client_b, linked.shadow(), 0, after.end - 1).await;
+    let origin = read_range(&client_a, linked.own(), 0, 0..after.end).await;
+    let shadow = read_range(&client_b, linked.shadow(), 0, 0..after.end).await;
+    assert_offsets(&shadow, 0..after.end, "the shadow");
+    assert_same_messages(&origin, &shadow, "the shadow after the recovery");
+}
+
+#[tokio::test]
 async fn given_a_recovery_that_cannot_reach_the_peer_when_the_link_returns_should_refuse_sends_until_it_takes_the_tail()
  {
     let mut pair = started(link_pair()).await;
@@ -299,6 +433,59 @@ async fn sent_and_pulled(pair: &GeoClusterPair) -> (Linked, Vec<IggyMessage>, u1
         .expect("read the claim")
         .expect("dc-a claimed its bucket");
     (linked, written, retired)
+}
+
+/// A pair whose `dc-b` reads the bucket of `dc-a` through a mirror besides
+/// its link, and pulls with one read out at a time.
+fn catch_up_pair() -> GeoClusterPairBuilder {
+    GeoClusterPair::builder()
+        .peer_access(GeoSide::A, PeerAccess::Link)
+        .peer_access(GeoSide::B, PeerAccess::StoreAndLink)
+        .peer_reads_through_mirror(GeoSide::B)
+        .geo_mode(GeoMode::GeoLink)
+        .extra_env("IGGY_GEO_LINK_POSITION_INTERVAL", "250ms")
+        .extra_env("IGGY_GEO_MANIFEST_POLL_INTERVAL", "1s")
+        .side_env(GeoSide::B, "IGGY_GEO_LINK_READS_IN_FLIGHT", "1")
+}
+
+/// Wait until the manifest of the one partition in `bucket` names a sealed
+/// segment that ends at `through` or later, and return it.
+async fn published(bucket: &Bucket, through: u64) -> PartitionManifest {
+    wait_for(
+        || async {
+            bucket
+                .manifests()
+                .await
+                .expect("the manifests in the bucket")
+                .into_iter()
+                .next()
+        },
+        |manifest| {
+            manifest.as_ref().is_some_and(|manifest| {
+                manifest
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.end_offset >= through)
+            })
+        },
+        "the sealed segments in the bucket of dc-a",
+    )
+    .await
+    .expect("a manifest")
+}
+
+/// One past the last offset that partition 0 of `topic` holds.
+async fn next_offset(client: &IggyClient, (stream, topic): (Identifier, Identifier)) -> u64 {
+    let topic = client
+        .get_topic(&stream, &topic)
+        .await
+        .expect("read the topic")
+        .expect("the topic");
+    topic
+        .partitions
+        .first()
+        .filter(|partition| partition.messages_count > 0)
+        .map_or(0, |partition| partition.current_offset + 1)
 }
 
 /// [`geo_link_options`] of one partition whose segments seal within a test.

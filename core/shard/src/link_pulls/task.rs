@@ -922,6 +922,17 @@ impl<L: LinkedLogs> TopicPull<L> {
                 return self.after(partition_id, NextRead::Now);
             }
         };
+        // A successor of the origin's cluster can ask this node about the
+        // shadow after the read checked the bucket, and it restarts the
+        // partition past what the shadow held when it asked.
+        if !self
+            .logs
+            .peer_bucket(&self.key.origin)
+            .is_some_and(|bucket| bucket.reads(self.cluster_uid))
+        {
+            pulled.catch_up.pause(now, self.settings.bucket_pause);
+            return self.after(partition_id, NextRead::Now);
+        }
         let end = chunk
             .batches
             .last()
