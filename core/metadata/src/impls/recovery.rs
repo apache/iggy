@@ -333,6 +333,17 @@ pub enum MetadataRecoveryIdentity {
     Bootstrapped(Box<BootstrappedIdentity>),
 }
 
+impl MetadataRecoveryIdentity {
+    /// Whether this node is the only voter. A learner is none.
+    fn is_solo(&self) -> bool {
+        match self {
+            Self::Voter(identity) => identity.is_solo(),
+            Self::AdmittedLearner(..) => false,
+            Self::Bootstrapped(bootstrapped) => bootstrapped.is_solo(),
+        }
+    }
+}
+
 /// The identity of a node whose disk holds a metadata bootstrap record.
 /// `identity.replica_count` counts the voters of the configuration in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -721,11 +732,7 @@ where
     let path = dir.join(METADATA_JOURNAL_FILE);
     let (journal, wal_repair) =
         PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
-    let solo = match &identity {
-        MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
-        MetadataRecoveryIdentity::Bootstrapped(record) => record.is_solo(),
-        MetadataRecoveryIdentity::AdmittedLearner(..) => false,
-    };
+    let solo = identity.is_solo();
     // Recovery truncates entries of a view this replica never proved.
     let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
         HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
@@ -870,11 +877,7 @@ where
         + Default,
 {
     let recovery_identity = recovery_identity.into();
-    let solo = match &recovery_identity {
-        MetadataRecoveryIdentity::Voter(identity) => identity.is_solo(),
-        MetadataRecoveryIdentity::AdmittedLearner(..) => false,
-        MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => bootstrapped.is_solo(),
-    };
+    let solo = recovery_identity.is_solo();
     let metadata_dir = data_dir.join(super::METADATA_DIR);
     std::fs::create_dir_all(&metadata_dir)?;
 

@@ -388,11 +388,15 @@ below it are still open for the issues that build on top of it.
     `DeleteTopics` and other `CreatePartitions` on this gateway wait behind it up to their own
     deadline, then answer retriable `REQUEST_TIMED_OUT` (7). The Java admin client does not
     retry that code per topic: the caller sees a `TimeoutException` and must retry.
-  - **Known limitation:** the lock is per gateway process. Several gateways in front of one Iggy
-    cluster, or Iggy clients calling `create_partitions` directly, can still both add to the
-    same count and overshoot it. The check after the write reports the mismatch, but the extra
-    partitions stay. The follow-up is a server-side expected count (grow to N) on Iggy's
-    `create_partitions`.
+  - The lock is per gateway process. With the coordinator log, only the controller adds
+    partitions. It makes sure of its place again after the topic read, right before its first
+    write, within 5 s. A new controller answers `NOT_CONTROLLER` (41) for its first 25 s, which is
+    those 5 s and the 20 s above. So both never add to the same count.
+  - **Known limitation:** several gateways without the coordinator log, or Iggy clients calling
+    `create_partitions` directly, can still both add to the same count and overshoot it. So can a
+    write that Iggy applies more than 20 s after it started. The check after the write reports the
+    mismatch, but the extra partitions stay. The follow-up is a server-side expected count (grow
+    to N) on Iggy's `create_partitions`.
   - `validate_only` runs every check, including the topic read and the fixed partition count
     check, and skips only the write.
   - A manual `assignments` list must hold one entry per new partition, each naming this

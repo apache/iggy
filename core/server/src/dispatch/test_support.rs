@@ -29,7 +29,7 @@
 
 use bytes::Bytes;
 use consensus::client_table::SessionAttachment;
-use consensus::{LocalPipeline, MetadataHandle, VsrConsensus};
+use consensus::{LocalPipeline, MetadataHandle, PlaneKind, VsrAction, VsrConsensus};
 use futures::channel::oneshot;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::consumer_groups::{
@@ -41,8 +41,8 @@ use iggy_binary_protocol::requests::topics::{
 };
 use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::{
-    Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode,
-    WireGlobalPermissions, WireIdentifier, WireName, WireOptions, WirePermissions,
+    Command, CommitReplyEntry, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader,
+    WireEncode, WireGlobalPermissions, WireIdentifier, WireName, WireOptions, WirePermissions,
     WireStreamPermissions,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
@@ -91,6 +91,11 @@ pub type TestShard = IggyShard<SpyBus, PrepareJournal, IggySnapshot, TestMux, Pa
 pub type RecordedReplies = Rc<RefCell<Vec<(u128, Vec<u8>)>>>;
 /// `(target replica id, frame bytes)` per `send_to_replica` call.
 pub type RecordedReplicaSends = Rc<RefCell<Vec<(u8, Vec<u8>)>>>;
+
+fn spy_monotonic_origin() -> &'static Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now)
+}
 
 /// Records every client-bound reply and replica-bound frame (target +
 /// bytes) instead of writing to a socket, and counts connection-lost hook
@@ -208,10 +213,13 @@ impl MessageBus for SpyBus {
             .unwrap_or_else(|| iggy_common::IggyTimestamp::now().as_micros())
     }
     fn monotonic_micros(&self) -> u64 {
-        static ORIGIN: OnceLock<Instant> = OnceLock::new();
         self.monotonic.get().unwrap_or_else(|| {
-            u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_micros())
-                .unwrap_or(u64::MAX)
+            u64::try_from(spy_monotonic_origin().elapsed().as_micros()).unwrap_or(u64::MAX)
+        })
+    }
+    fn monotonic_now(&self) -> Instant {
+        self.monotonic.get().map_or_else(Instant::now, |micros| {
+            *spy_monotonic_origin() + std::time::Duration::from_micros(micros)
         })
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
@@ -324,6 +332,36 @@ pub const UNDECLARED_OPERATION: u8 = 131;
 /// restart.
 pub fn test_shard(bus: &SpyBus, replica: u8, replica_count: u8, incarnation: u128) -> TestShard {
     test_shard_with_key_context(bus, replica, replica_count, incarnation, Arc::default())
+}
+
+/// Give a metadata primary of several voters its quorum lease, through one
+/// backup that answers its heartbeat.
+pub fn acknowledge_heartbeat<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    for _ in 0..16 {
+        consensus.tick_clock().advance();
+        for action in consensus.tick(PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                view,
+                group,
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&CommitReplyEntry::new(
+                    group,
+                    0,
+                    view,
+                    timestamp_monotonic,
+                    1,
+                    consensus.configuration_epoch(),
+                ));
+            }
+        }
+        if consensus.has_quorum_lease() {
+            return;
+        }
+    }
+    panic!("one backup must establish the quorum lease");
 }
 
 pub async fn journaled_shard(bus: &SpyBus, directory: &std::path::Path) -> TestShard {

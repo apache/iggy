@@ -55,7 +55,8 @@ use iggy_common::{
     ClusterNodeEndpoint, ClusterNodeId, ClusterOperationState, IggyError, IggyTimestamp,
     JoinGrantVerifier, StorageIncarnation,
 };
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -80,7 +81,7 @@ const REQUEST_FINGERPRINT_CONTEXT: &str = "apache.iggy cluster request v1";
 
 /// The replicated cluster membership. Every map is ordered, so equal states
 /// write equal snapshot bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ClusterState {
     /// The metadata op of the last membership change, 0 before the first.
     pub revision: u64,
@@ -117,12 +118,66 @@ pub struct ClusterState {
     #[serde(default)]
     pub store: StoreDuties,
     /// Release activation history and the current activation, if any.
-    #[serde(default, skip_serializing_if = "ActivationState::is_empty")]
+    #[serde(default)]
     pub activation: ActivationState,
     /// Migration exports and imports with the generation floor. Admitted only
-    /// after an activation, so `activation` is never skipped before it.
-    #[serde(default, skip_serializing_if = "MigrationState::is_empty")]
+    /// after an activation.
+    #[serde(default)]
     pub migration: MigrationState,
+    /// Each disk that an evacuation or a replacement released, by slot. No
+    /// admission binds one again, also after both histories dropped it. The
+    /// first disk of a static slot stays in `static_bindings` instead.
+    #[serde(default)]
+    pub released_disks: BTreeSet<(u8, StorageIncarnation)>,
+}
+
+impl Serialize for ClusterState {
+    /// A snapshot reads fields by position, so a trailing field is left out
+    /// only while every field after it is empty too.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        const LEADING_FIELDS: usize = 9;
+        let Self {
+            revision,
+            admissions,
+            requests,
+            static_bindings,
+            moves,
+            metadata_configuration,
+            metadata_transitions,
+            placements,
+            store,
+            activation,
+            migration,
+            released_disks,
+        } = self;
+        let trailing = if !released_disks.is_empty() {
+            3
+        } else if !migration.is_empty() {
+            2
+        } else {
+            usize::from(!activation.is_empty())
+        };
+        let mut state = serializer.serialize_struct("ClusterState", LEADING_FIELDS + trailing)?;
+        state.serialize_field("revision", revision)?;
+        state.serialize_field("admissions", admissions)?;
+        state.serialize_field("requests", requests)?;
+        state.serialize_field("static_bindings", static_bindings)?;
+        state.serialize_field("moves", moves)?;
+        state.serialize_field("metadata_configuration", metadata_configuration)?;
+        state.serialize_field("metadata_transitions", metadata_transitions)?;
+        state.serialize_field("placements", placements)?;
+        state.serialize_field("store", store)?;
+        if trailing > 0 {
+            state.serialize_field("activation", activation)?;
+        }
+        if trailing > 1 {
+            state.serialize_field("migration", migration)?;
+        }
+        if trailing > 2 {
+            state.serialize_field("released_disks", released_disks)?;
+        }
+        state.end()
+    }
 }
 
 /// One admission operation. Its id is the metadata op that created it.
@@ -754,6 +809,9 @@ impl ClusterState {
             return ApplyReply::err(BindClusterNodeResult::OperationNotFound);
         };
         if self.static_binding(candidate.slot.get()) == Some(incarnation)
+            || self
+                .released_disks
+                .contains(&(candidate.slot.get(), incarnation))
             || self.placements.values().any(|receipt| {
                 receipt.phase == PlacementPhase::Completed
                     && receipt.kind.leaving_disk() == Some((candidate.slot.get(), incarnation))
@@ -793,18 +851,63 @@ impl ClusterState {
         self.operation_reply(request.operation_id, false)
     }
 
-    /// Whether `disk` left `slot` for good. Its admission still says so once
-    /// the receipt of the evacuation or replacement is pruned.
+    /// Whether `disk` left the admitted `slot` for good. An admission reserves
+    /// a static slot only after its first disk was released.
     #[must_use]
     pub fn is_released_disk(&self, slot: u8, disk: StorageIncarnation) -> bool {
-        self.placements.values().any(|receipt| {
-            receipt.phase == PlacementPhase::Completed
-                && receipt.kind.leaving_disk() == Some((slot, disk))
-        }) || self.admissions.values().any(|admission| {
-            admission.state == AdmissionState::Released
-                && admission.slot.get() == slot
-                && admission.bound_incarnation == disk
-        })
+        self.released_disks.contains(&(slot, disk))
+            || self.static_binding(slot) == Some(disk)
+            || self
+                .released_in_history()
+                .any(|released| released == (slot, disk))
+    }
+
+    /// The disk that only the histories name as released, which the metadata
+    /// primary records before they drop it.
+    pub(super) fn unrecorded_released_disk(&self) -> Option<(u8, StorageIncarnation)> {
+        self.released_in_history()
+            .find(|&(slot, disk)| self.records_released_disk(slot, disk))
+    }
+
+    pub(super) fn record_released_disk(
+        &mut self,
+        slot: u8,
+        disk: StorageIncarnation,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        if self.released_disks.contains(&(slot, disk)) {
+            return Ok(());
+        }
+        if !self.records_released_disk(slot, disk)
+            || !self
+                .released_in_history()
+                .any(|released| released == (slot, disk))
+        {
+            return Err(ReportClusterTransitionResult::TransitionMismatch);
+        }
+        let _: bool = self.released_disks.insert((slot, disk));
+        Ok(())
+    }
+
+    /// Whether the released `disk` needs a record of its own. An older build
+    /// could bind it to `slot` again, and then it is in use.
+    fn records_released_disk(&self, slot: u8, disk: StorageIncarnation) -> bool {
+        !self.released_disks.contains(&(slot, disk))
+            && self.static_binding(slot) != Some(disk)
+            && self.node_disk(slot) != Some(disk)
+    }
+
+    /// The disks that the placement and admission histories name as released.
+    fn released_in_history(&self) -> impl Iterator<Item = (u8, StorageIncarnation)> {
+        self.placements
+            .values()
+            .filter(|receipt| receipt.phase == PlacementPhase::Completed)
+            .filter_map(|receipt| receipt.kind.leaving_disk())
+            .chain(
+                self.admissions
+                    .values()
+                    .filter(|admission| admission.state == AdmissionState::Released)
+                    .map(|admission| (admission.slot.get(), admission.bound_incarnation)),
+            )
     }
 
     pub(crate) fn release_admission(&mut self, node: u8, disk: StorageIncarnation, op: u64) {
@@ -1195,6 +1298,13 @@ impl ClusterState {
                 bound_slots |= slot;
             }
         }
+        if self.released_disks.iter().any(|&(slot, disk)| {
+            slot >= CLUSTER_NODE_SLOTS || !disk.is_bound() || self.node_disk(slot) == Some(disk)
+        }) {
+            return Err(SnapshotError::InvalidState(
+                "a released disk still holds its slot",
+            ));
+        }
         Ok(())
     }
 
@@ -1347,6 +1457,7 @@ impl ClusterState {
         match &request.action {
             WireClusterAction::EvacuateNode { node }
             | WireClusterAction::ReplaceNode { node, .. } => {
+                self.admit_store_writer(*node)?;
                 let bit = node_mask(&[*node]);
                 let promoting = self
                     .metadata_transition()
@@ -1388,6 +1499,7 @@ impl ClusterState {
                 self.admit_metadata_transition()?;
             }
             WireClusterAction::RemoveMetadataVoter { node, .. } => {
+                self.admit_store_writer(*node)?;
                 if self.is_metadata_voter(*node)
                     && self.sweeps_for_another(*node, resolved.static_roster)
                 {
@@ -2512,6 +2624,12 @@ impl StateHandler for ReportClusterTransitionRequest {
             Self::MetadataTransitionPruned { operation_id } => {
                 state.cluster.prune_metadata_transition(operation_id)
             }
+            Self::ReleasedDiskRecorded { node, incarnation } => state
+                .cluster
+                .record_released_disk(node, StorageIncarnation::from(incarnation)),
+            Self::StoreReleaseDropped { node, incarnation } => state
+                .cluster
+                .drop_stale_store_release(node, StorageIncarnation::from(incarnation)),
             Self::MigrationExpired { .. } => {
                 state
                     .cluster

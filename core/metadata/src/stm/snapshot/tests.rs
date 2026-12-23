@@ -992,6 +992,34 @@ fn given_cluster_records_when_round_tripping_a_snapshot_should_keep_them() {
     assert_eq!(decoded.streams.unwrap().cluster, cluster);
 }
 
+/// The list is the last field, so a snapshot that has one writes the empty
+/// fields before it, and a build that does not know it refuses the longer array.
+#[test]
+fn given_a_released_disk_when_round_tripping_a_snapshot_should_keep_it_behind_the_empty_fields() {
+    const FIELDS_WITH_RELEASED_DISKS: u32 = 12;
+    let mut cluster = admitted_cluster();
+    cluster.released_disks = std::collections::BTreeSet::from([
+        (3, StorageIncarnation::from(0x13)),
+        (4, StorageIncarnation::from(u128::MAX - 7)),
+    ]);
+    assert!(cluster.activation.is_empty());
+    assert!(cluster.migration.is_empty());
+    let encoded = rmp_serde::to_vec(&cluster).unwrap();
+    assert_eq!(
+        rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+        FIELDS_WITH_RELEASED_DISKS,
+    );
+    let mut snapshot = MetadataSnapshot::new(50);
+    snapshot.streams = Some(StreamsSnapshot {
+        cluster: cluster.clone(),
+        ..StreamsSnapshot::default()
+    });
+
+    let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+    assert_eq!(decoded.version, SNAPSHOT_FORMAT_VERSION);
+    assert_eq!(decoded.streams.unwrap().cluster, cluster);
+}
+
 #[test]
 fn given_a_version_21_snapshot_when_decoding_should_read_an_empty_cluster_section() {
     // The version 21 shape: `StreamsSnapshot` without its trailing cluster field.

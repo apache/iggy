@@ -52,6 +52,8 @@ use std::borrow::Cow;
 ///                    [node:1][unseal_op:8]
 /// AbandonedDonorsReleased: [operation_id:8]
 /// MetadataTransitionPruned: [operation_id:8]
+/// ReleasedDiskRecorded: [node:1][incarnation:16]
+/// StoreReleaseDropped:  [node:1][incarnation:16]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
@@ -314,6 +316,23 @@ pub enum ReportClusterTransitionRequest {
         /// Closed metadata voter change to drop.
         operation_id: u64,
     },
+    /// The metadata primary records that a completed evacuation or replacement
+    /// released a disk, before the histories that name it drop it. Never
+    /// relayed.
+    ReleasedDiskRecorded {
+        /// Node slot that the disk left.
+        node: u8,
+        /// Storage incarnation that identifies this disk.
+        incarnation: u128,
+    },
+    /// The metadata primary drops the settled objects record of a voter that
+    /// stays, which a cancelled evacuation left behind. Never relayed.
+    StoreReleaseDropped {
+        /// Node slot that writes to the store again.
+        node: u8,
+        /// Disk that settled its objects.
+        incarnation: u128,
+    },
 }
 
 /// How a store duty of a node changed.
@@ -452,6 +471,7 @@ const MIGRATION_PRODUCER_STATE_SIZE: usize = 8 * 4 + 1 + 16;
 const MIGRATION_SEALED_SIZE: usize = 8 * 7 + 1 + 16 * 2;
 const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
 const CLEANUP_SIZE: usize = 8;
+const DISK_CLEANUP_SIZE: usize = 1 + 16;
 
 impl ReportClusterTransitionRequest {
     /// Discriminant that precedes the report on the wire.
@@ -489,6 +509,8 @@ impl ReportClusterTransitionRequest {
             Self::MetadataTransitionPruned { .. } => {
                 WireClusterTransitionKind::MetadataTransitionPruned
             }
+            Self::ReleasedDiskRecorded { .. } => WireClusterTransitionKind::ReleasedDiskRecorded,
+            Self::StoreReleaseDropped { .. } => WireClusterTransitionKind::StoreReleaseDropped,
         }
     }
 
@@ -565,6 +587,8 @@ impl ReportClusterTransitionRequest {
             | Self::MigrationUnsealed { .. }
             | Self::AbandonedDonorsReleased { .. }
             | Self::MetadataTransitionPruned { .. }
+            | Self::ReleasedDiskRecorded { .. }
+            | Self::StoreReleaseDropped { .. }
             | Self::AdvancePlacement { .. } => None,
         }
     }
@@ -620,6 +644,9 @@ impl ReportClusterTransitionRequest {
             Self::MigrationUnsealed { .. } => MIGRATION_UNSEALED_SIZE,
             Self::AbandonedDonorsReleased { .. } | Self::MetadataTransitionPruned { .. } => {
                 CLEANUP_SIZE
+            }
+            Self::ReleasedDiskRecorded { .. } | Self::StoreReleaseDropped { .. } => {
+                DISK_CLEANUP_SIZE
             }
         }
     }
@@ -904,6 +931,11 @@ impl WireEncode for ReportClusterTransitionRequest {
             | Self::MetadataTransitionPruned { operation_id } => {
                 buf.put_u64_le(operation_id);
             }
+            Self::ReleasedDiskRecorded { node, incarnation }
+            | Self::StoreReleaseDropped { node, incarnation } => {
+                buf.put_u8(node);
+                buf.put_u128_le(incarnation);
+            }
         }
     }
 }
@@ -1139,6 +1171,14 @@ impl WireDecode for ReportClusterTransitionRequest {
             WireClusterTransitionKind::MetadataTransitionPruned => Self::MetadataTransitionPruned {
                 operation_id: read_u64_le(buf, at)?,
             },
+            WireClusterTransitionKind::ReleasedDiskRecorded => Self::ReleasedDiskRecorded {
+                node: check_node_id(read_u8(buf, at)?, at)?,
+                incarnation: read_u128_le(buf, at + 1)?,
+            },
+            WireClusterTransitionKind::StoreReleaseDropped => Self::StoreReleaseDropped {
+                node: check_node_id(read_u8(buf, at)?, at)?,
+                incarnation: read_u128_le(buf, at + 1)?,
+            },
         };
         if let Self::MigrationSealed {
             start_offset,
@@ -1170,7 +1210,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "fixture array listing every non-activation report variant"
     )]
-    fn reports() -> [ReportClusterTransitionRequest; 22] {
+    fn reports() -> [ReportClusterTransitionRequest; 24] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -1301,6 +1341,14 @@ mod tests {
             },
             ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 42 },
             ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 43 },
+            ReportClusterTransitionRequest::ReleasedDiskRecorded {
+                node: 31,
+                incarnation: 0x89,
+            },
+            ReportClusterTransitionRequest::StoreReleaseDropped {
+                node: 30,
+                incarnation: 0x8a,
+            },
         ]
     }
 

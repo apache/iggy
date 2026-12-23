@@ -242,12 +242,12 @@ fn given_a_completed_removal_and_an_open_window_when_reading_status_should_tell_
     report_in_sync(&inner, 1, &[0, 1, 2]);
     start(&mut inner, 20, WireClusterAction::MaintainNode { node: 1 });
     let window = inner.cluster.placement(20).unwrap();
-    let assessed = placement_status(&inner, window, Some(&context(0b1111)), None).0;
+    let assessed = placement_status(&inner, window, Some(&context(0b1111)), &[]).0;
     assert_eq!(assessed.stop.kind, WireNodeStopKind::Assessed);
     assert!(assessed.stop.safe);
     assert_eq!(assessed.choices, choices::CANCEL);
     assert_eq!(
-        placement_status(&inner, window, None, None).0.stop,
+        placement_status(&inner, window, None, &[]).0.stop,
         WireNodeStop::NONE
     );
 
@@ -257,7 +257,7 @@ fn given_a_completed_removal_and_an_open_window_when_reading_status_should_tell_
         incarnation: StorageIncarnation::from(0x12),
     };
     removal.phase = PlacementPhase::Completed;
-    let removed = placement_status(&inner, &removal, None, None).0;
+    let removed = placement_status(&inner, &removal, None, &[]).0;
     assert_eq!(
         removed.stop,
         WireNodeStop {
@@ -282,7 +282,7 @@ fn given_a_redistribution_awaiting_voters_when_reading_status_should_name_the_mi
         WireClusterAction::RedistributeNodes { nodes: vec![3] },
     );
     let record = inner.cluster.placement(20).unwrap();
-    let (status, blocker) = placement_status(&inner, record, Some(&context(0b1111)), None);
+    let (status, blocker) = placement_status(&inner, record, Some(&context(0b1111)), &[]);
     assert_eq!(blocker, WireClusterBlocker::AwaitingMetadataMembership);
     assert_eq!(status.phase, WirePlacementPhase::AwaitingMetadataMembership);
     assert_eq!(status.awaiting_voters, 0b1111);
@@ -304,16 +304,20 @@ fn given_a_placement_whose_target_voters_fall_short_when_reading_status_should_n
         WireClusterAction::RedistributeNodes { nodes: vec![3] },
     );
     let record = inner.cluster.placement(20).unwrap();
-    let probed = |confirmed_mask| MetadataTargetProbe {
+    let probed = |confirmed, waiting| MetadataTargetProbe {
         operation_id: None,
         target_mask: 0b1111,
         revision: inner.cluster.revision,
         view: 0,
-        confirmed_mask,
+        voters: TargetVoters { confirmed, waiting },
     };
     let stale = MetadataTargetProbe {
         revision: inner.cluster.revision - 1,
-        ..probed(0b0001)
+        ..probed(0b0001, 0)
+    };
+    let of_another_target = MetadataTargetProbe {
+        target_mask: 0b1_0111,
+        ..probed(0b1_0111, 0)
     };
     let missing = |node| {
         (
@@ -326,10 +330,13 @@ fn given_a_placement_whose_target_voters_fall_short_when_reading_status_should_n
     let clear = (WireClusterBlocker::None, None, NO_NODE, choices::CANCEL);
     for (reachable, probe, expected) in [
         // Voter 2 is down, so learner 3 cannot confirm either.
-        (0b1011, Some(probed(0b0011)), missing(2)),
-        (0b1111, Some(probed(0b0011)), missing(2)),
-        (0b0111, Some(probed(0b0011)), missing(3)),
-        (0b1111, Some(probed(0b1111)), clear),
+        (0b1011, Some(probed(0b0011, 0b1000)), missing(2)),
+        (0b1111, Some(probed(0b0011, 0)), missing(2)),
+        (0b0111, Some(probed(0b0011, 0)), missing(3)),
+        // Learner 3 misses a voter that this node still reaches.
+        (0b1111, Some(probed(0b0011, 0b1100)), missing(2)),
+        (0b1111, Some(probed(0b0101, 0b1000)), missing(1)),
+        (0b1111, Some(probed(0b1111, 0)), clear),
         (0b1111, Some(stale), clear),
         (0b0011, None, missing(2)),
     ] {
@@ -337,7 +344,9 @@ fn given_a_placement_whose_target_voters_fall_short_when_reading_status_should_n
             metadata_primary: Some(0),
             ..context(reachable)
         };
-        let (status, blocker) = placement_status(&inner, record, Some(&context), probe.as_ref());
+        let results: Vec<MetadataTargetProbe> =
+            probe.into_iter().chain([of_another_target]).collect();
+        let (status, blocker) = placement_status(&inner, record, Some(&context), &results);
         assert_eq!(
             (
                 blocker,
@@ -755,7 +764,7 @@ fn given_a_full_history_of_running_moves_when_planning_should_block_where_moving
         plan(&inner, record, &context(0b1111)),
         PlacementPlan::Blocked(blocked(WireClusterBlocker::HistoryFull, None, None))
     );
-    let (status, blocker) = placement_status(&inner, record, Some(&context(0b1111)), None);
+    let (status, blocker) = placement_status(&inner, record, Some(&context(0b1111)), &[]);
     assert_eq!(blocker, WireClusterBlocker::HistoryFull);
     assert_eq!(status.choices, choices::CANCEL | choices::WAIT);
     assert_refused(
@@ -782,7 +791,7 @@ fn given_a_cancelled_placement_when_its_moves_finished_should_release_them_from_
 
     let record = inner.cluster.placement(20).unwrap();
     assert_eq!(
-        placement_status(&inner, record, None, None)
+        placement_status(&inner, record, None, &[])
             .0
             .moves_in_flight,
         0
@@ -1171,7 +1180,7 @@ fn given_an_offline_spare_when_status_is_paged_should_recheck_availability() {
     ] {
         for _ in 0..2 {
             assert_eq!(
-                placement_status(&inner, record, Some(&context(available)), None).1,
+                placement_status(&inner, record, Some(&context(available)), &[]).1,
                 reason
             );
             let cached = inner.placement_index.feasibility.offline.lock().unwrap();
@@ -1189,7 +1198,7 @@ fn given_an_offline_spare_when_status_is_paged_should_recheck_availability() {
         1
     );
     assert_eq!(
-        placement_status(&inner, record, Some(&context(15)), None).1,
+        placement_status(&inner, record, Some(&context(15)), &[]).1,
         WireClusterBlocker::None
     );
 }

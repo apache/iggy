@@ -379,10 +379,7 @@ where
                 .metadata_transfer
                 .borrow()
                 .as_ref()
-                .is_some_and(|session| {
-                    session.nonce == nonce
-                        && consensus.members().node(session.peer) == Some(link_node)
-                })
+                .is_some_and(|session| session.nonce == nonce && session.node == link_node)
     }
 
     #[expect(

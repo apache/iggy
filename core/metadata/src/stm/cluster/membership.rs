@@ -15,7 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{ClusterState, MAX_CLUSTER_OPERATIONS, MetadataTransitionRecord, MovePhase, node_mask};
+use super::{
+    AdmissionState, ClusterState, MAX_CLUSTER_OPERATIONS, MetadataTransitionRecord, MovePhase,
+    StoredConfiguration, node_mask,
+};
+use crate::cluster_evidence::TargetVoters;
 use crate::stm::placement_operation::{PlacementPhase, PlacementRecord};
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::stream::StreamsInner;
@@ -24,9 +28,10 @@ use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::requests::cluster::{
     ReportClusterTransitionRequest, WireClusterAction, WirePromoteMetadataVoters,
 };
-use iggy_common::IggyError;
+use iggy_common::{IggyError, StorageIncarnation};
 #[cfg(any(test, feature = "simulator"))]
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 #[cfg(any(test, feature = "simulator"))]
 thread_local! {
@@ -46,8 +51,24 @@ pub struct MetadataTargetQuorumError {
     pub confirmed_members: Vec<u8>,
     /// Target voters not freshly confirmed reachable.
     pub missing_members: Vec<u8>,
+    /// Restarted learners that answered and wait for a missing voter.
+    pub waiting_members: Vec<u8>,
     /// Whether the designated target primary is freshly confirmed reachable.
     pub primary_ready: bool,
+}
+
+impl MetadataTargetQuorumError {
+    /// The target voters to restore contact with. A waiting learner is one of
+    /// them only when this node misses no other voter.
+    #[must_use]
+    pub fn unavailable_nodes(&self) -> u32 {
+        let missing = node_mask(&self.missing_members);
+        if missing == 0 {
+            node_mask(&self.waiting_members)
+        } else {
+            missing
+        }
+    }
 }
 
 impl std::error::Error for MetadataTargetQuorumError {}
@@ -57,20 +78,22 @@ impl std::fmt::Display for MetadataTargetQuorumError {
         write!(
             f,
             "metadata target {:?} (primary {}) needs {} live voters for replication and \
-             view-change quorums, confirmed {:?}, missing {:?}, primary_ready={}",
+             view-change quorums, confirmed {:?}, missing {:?}, restarted learners that wait \
+             for them {:?}, primary_ready={}",
             self.target_members,
             self.primary_node,
             self.required_quorum,
             self.confirmed_members,
             self.missing_members,
+            self.waiting_members,
             self.primary_ready
         )
     }
 }
 
-/// Checks whether the freshly observed `reachable_mask` satisfies both
-/// replication and view-change quorums and designates a ready primary for the
-/// ordered `target_members` of a metadata transition.
+/// Checks whether the freshly confirmed `voters` satisfy both replication and
+/// view-change quorums and designate a ready primary for the ordered
+/// `target_members` of a metadata transition.
 ///
 /// # Errors
 /// Returns [`MetadataTargetQuorumError`] naming the exact missing voters and
@@ -78,22 +101,25 @@ impl std::fmt::Display for MetadataTargetQuorumError {
 pub fn metadata_target_quorum_check(
     target_members: &[u8],
     primary_node: u8,
-    reachable_mask: u32,
+    voters: TargetVoters,
 ) -> Result<(), MetadataTargetQuorumError> {
     let count = u8::try_from(target_members.len()).unwrap_or(0);
     let required_quorum =
         consensus::quorum_replication(count).max(consensus::quorum_view_change(count));
     let mut confirmed_members = Vec::with_capacity(target_members.len());
     let mut missing_members = Vec::with_capacity(target_members.len());
+    let mut waiting_members = Vec::new();
     for &node in target_members {
-        if node_mask(&[node]) & reachable_mask != 0 {
+        if node_mask(&[node]) & voters.confirmed != 0 {
             confirmed_members.push(node);
+        } else if node_mask(&[node]) & voters.waiting != 0 {
+            waiting_members.push(node);
         } else {
             missing_members.push(node);
         }
     }
-    let primary_ready =
-        target_members.contains(&primary_node) && node_mask(&[primary_node]) & reachable_mask != 0;
+    let primary_ready = target_members.contains(&primary_node)
+        && node_mask(&[primary_node]) & voters.confirmed != 0;
     if node_mask(target_members).count_ones() as usize == target_members.len()
         && confirmed_members.len() >= required_quorum
         && primary_ready
@@ -106,6 +132,7 @@ pub fn metadata_target_quorum_check(
             required_quorum,
             confirmed_members,
             missing_members,
+            waiting_members,
             primary_ready,
         })
     }
@@ -144,8 +171,10 @@ pub(in crate::stm) const fn cluster_history_limit() -> usize {
 }
 
 impl StreamsInner {
-    /// The step that the metadata primary proposes to release donors nothing
-    /// can take over, or to make room in a full voter change history.
+    /// The step that the metadata primary proposes next to clean up: release
+    /// donors nothing can take over, record a released disk, drop the store
+    /// release of a voter that stays, or make room in a full voter change
+    /// history.
     #[must_use]
     pub fn cluster_cleanup(&self) -> Option<ReportClusterTransitionRequest> {
         if self.cluster.activation.active().is_some() || self.cluster.metadata_sealed() {
@@ -157,6 +186,22 @@ impl StreamsInner {
                     operation_id,
                 },
             )
+            .or_else(|| {
+                self.cluster.unrecorded_released_disk().map(|(node, disk)| {
+                    ReportClusterTransitionRequest::ReleasedDiskRecorded {
+                        node,
+                        incarnation: disk.into(),
+                    }
+                })
+            })
+            .or_else(|| {
+                self.cluster.stale_store_release().map(|(node, disk)| {
+                    ReportClusterTransitionRequest::StoreReleaseDropped {
+                        node,
+                        incarnation: disk.into(),
+                    }
+                })
+            })
             .or_else(|| {
                 self.cluster
                     .metadata_history_full()
@@ -222,7 +267,7 @@ impl ClusterState {
     }
 
     /// Whether `record` is the removal that keeps a source member of it out.
-    fn holds_current_removal(&self, record: &MetadataTransitionRecord) -> bool {
+    pub(super) fn holds_current_removal(&self, record: &MetadataTransitionRecord) -> bool {
         record.source.members.iter().any(|node| {
             self.removed_metadata_voter(*node)
                 .is_some_and(|removal| removal.operation_id == record.operation_id)
@@ -235,43 +280,70 @@ impl ClusterState {
     /// only when nothing else can, because it is the proof that a returning
     /// disk asks for.
     pub(super) fn oldest_prunable_transition(&self) -> Option<u64> {
-        let newest_cut = self
-            .metadata_transitions
-            .values()
-            .rev()
-            .find(|record| record.is_cut())
-            .map(|record| record.operation_id);
-        let prunable = || {
-            self.metadata_transitions.values().filter(|record| {
-                !record.is_open()
-                    && Some(record.operation_id) != newest_cut
-                    && !self.holds_current_removal(record)
-            })
-        };
-        prunable()
-            .find(|record| !self.proves_removal(record))
-            .or_else(|| prunable().next())
-            .map(|record| record.operation_id)
+        let mut newest_binds = [0; CLUSTER_NODE_SLOTS as usize];
+        for (operation_id, admission) in &self.admissions {
+            if admission.state == AdmissionState::Bound
+                && let Some(bind) = newest_binds.get_mut(usize::from(admission.slot.get()))
+            {
+                *bind = *operation_id;
+            }
+        }
+        let mut newest_cut = None;
+        let mut named_slots = 0_u32;
+        let mut named_disks = BTreeSet::new();
+        let mut prunable = None;
+        let mut without_proof = None;
+        for (operation_id, record) in self.metadata_transitions.iter().rev() {
+            let mut holds_current_removal = false;
+            let mut proves_removal = false;
+            if record.is_cut() {
+                let removed =
+                    node_mask(&record.source.members) & !node_mask(&record.target.members);
+                // A newer cut that names the slot or the disk decides on it.
+                holds_current_removal = record.source.members.iter().any(|node| {
+                    removed & !named_slots & node_mask(&[*node]) != 0
+                        && newest_binds
+                            .get(usize::from(*node))
+                            .is_none_or(|bind| bind <= operation_id)
+                });
+                proves_removal = self.configured_disks(&record.source).any(|(node, disk)| {
+                    removed & node_mask(&[node]) != 0 && !named_disks.contains(&(node, disk))
+                });
+                named_slots |=
+                    node_mask(&record.source.members) | node_mask(&record.target.members);
+                named_disks.extend(self.configured_disks(&record.source));
+                named_disks.extend(self.configured_disks(&record.target));
+                newest_cut = newest_cut.or(Some(*operation_id));
+            }
+            if record.is_open() || newest_cut == Some(*operation_id) || holds_current_removal {
+                continue;
+            }
+            prunable = Some(*operation_id);
+            if !proves_removal {
+                without_proof = Some(*operation_id);
+            }
+        }
+        without_proof.or(prunable)
     }
 
-    /// Whether `record` is the removal that a returning disk would be told of.
-    fn proves_removal(&self, record: &MetadataTransitionRecord) -> bool {
-        record.is_cut()
-            && record
-                .source
-                .members
-                .iter()
-                .enumerate()
-                .filter(|(_, node)| !record.target.members.contains(node))
-                .any(|(index, node)| {
-                    let disk = if record.source.epoch == 0 {
-                        self.static_binding(*node)
-                    } else {
-                        record.source.incarnations.get(index).copied()
-                    };
-                    disk.and_then(|disk| self.metadata_removal_of(*node, disk))
-                        .is_some_and(|removal| removal.operation_id == record.operation_id)
-                })
+    /// The disk that `configuration` binds to each of its voters.
+    fn configured_disks(
+        &self,
+        configuration: &StoredConfiguration,
+    ) -> impl Iterator<Item = (u8, StorageIncarnation)> {
+        configuration
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let disk = if configuration.epoch == 0 {
+                    self.static_binding(*node)
+                } else {
+                    configuration.incarnations.get(index).copied()
+                };
+                disk.filter(|disk| disk.is_bound())
+                    .map(|disk| (*node, disk))
+            })
     }
 
     /// Return the next manual voter set only when ordinary admission can accept the change.

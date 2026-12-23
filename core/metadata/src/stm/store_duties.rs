@@ -25,7 +25,7 @@ use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::stream::StreamsInner;
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
-use iggy_common::StorageIncarnation;
+use iggy_common::{IggyError, StorageIncarnation};
 use serde::{Deserialize, Serialize};
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
@@ -56,6 +56,8 @@ pub enum FencedOwnerRefusal {
     ClaimNotTransferred,
     /// The successor is not a metadata voter that stays.
     SuccessorLeaving,
+    /// The successor handed its own objects over, and they reached the owner.
+    SuccessorReleased,
 }
 
 impl fmt::Display for FencedOwnerRefusal {
@@ -80,6 +82,7 @@ impl fmt::Display for FencedOwnerRefusal {
                 "no committed transfer names this primary the successor of the claim"
             }
             Self::SuccessorLeaving => "the successor is not a metadata voter that stays",
+            Self::SuccessorReleased => "the successor handed its own objects over to the owner",
         };
         f.write_str(reason)
     }
@@ -126,9 +129,11 @@ pub struct StoreRelease {
 }
 
 impl ClusterState {
-    /// The store duty `node` still holds. Before the claimer reports, the
-    /// lowest static node claims, as at boot. While no topic keeps data in the
-    /// store, only the holder of a verified claim owes one.
+    /// The store duty `node` still holds. Until a claim commits, the lowest
+    /// static node owes it, also while [`Self::store_claimer`] names another
+    /// voter. Replicated apply reads this rule, so it stays as older logs
+    /// applied it. While no topic keeps data in the store, only the holder of
+    /// a verified claim owes one.
     #[must_use]
     pub fn store_duty(
         &self,
@@ -197,31 +202,83 @@ impl ClusterState {
         static_roster: u32,
         streams: &StreamsInner,
     ) -> Option<u8> {
-        let departing = self.departing_voters();
-        let departs = |node: &u8| departing & node_mask(&[*node]) != 0;
         if matches!(report, ReportClusterTransitionRequest::MetadataCut { .. }) {
-            return (0..CLUSTER_NODE_SLOTS).filter(departs).find(|node| {
-                self.retained_store_duty(*node, static_roster, streams)
-                    .is_some()
-            });
+            let departing = self.departing_voters();
+            return (0..CLUSTER_NODE_SLOTS)
+                .filter(|node| departing & node_mask(&[*node]) != 0)
+                .find(|node| {
+                    self.retained_store_duty(*node, static_roster, streams)
+                        .is_some()
+                });
         }
-        let ReportClusterTransitionRequest::StoreDuty { node, duty } = report else {
-            return None;
+        new_duty_holder(report).filter(|node| self.departing_voters() & node_mask(&[*node]) != 0)
+    }
+
+    /// Whether `report` settles the objects of its node on a successor whose
+    /// own objects already reached that node. Nobody would sweep either's.
+    #[must_use]
+    pub fn closes_release_cycle(&self, report: &ReportClusterTransitionRequest) -> bool {
+        let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty:
+                WireStoreDuty::ObjectsSettled {
+                    successor: Some(successor),
+                },
+        } = *report
+        else {
+            return false;
         };
-        match duty {
-            WireStoreDuty::Claimed
-            | WireStoreDuty::TransferClaim
-            | WireStoreDuty::ReplaceClaimSuccessor => Some(*node),
-            WireStoreDuty::ObjectsSettled { successor }
-            | WireStoreDuty::FencedOwnerReleased { successor, .. } => *successor,
-            WireStoreDuty::ClaimReleased | WireStoreDuty::NamespaceSwept { .. } => None,
+        successor == node || self.inherits_objects(node, successor)
+    }
+
+    /// The release of a voter that stays, by node and the disk it names. An
+    /// evacuation that was cancelled after the voter settled leaves it behind,
+    /// although the voter writes to the store again.
+    pub(crate) fn stale_store_release(&self) -> Option<(u8, StorageIncarnation)> {
+        self.store
+            .releases
+            .iter()
+            .find(|(node, _)| self.stays_metadata_voter(**node))
+            .map(|(node, release)| (*node, release.incarnation))
+    }
+
+    /// Drop the release of `node`, which has to settle its objects again
+    /// before it leaves.
+    pub(super) fn drop_stale_store_release(
+        &mut self,
+        node: u8,
+        disk: StorageIncarnation,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let Some(release) = self.store.releases.get(&node) else {
+            return Ok(());
+        };
+        if release.incarnation != disk {
+            return Err(ReportClusterTransitionResult::TransitionMismatch);
         }
-        .filter(departs)
+        if !self.stays_metadata_voter(node) {
+            return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
+        }
+        let _: Option<StoreRelease> = self.store.releases.remove(&node);
+        Ok(())
+    }
+
+    /// Refuse to retire `node` until its stale release is dropped. The release
+    /// would pass for a settlement of the objects written after it.
+    pub(super) fn admit_store_writer(&self, node: u8) -> Result<(), IggyError> {
+        if self.store.releases.contains_key(&node) && self.stays_metadata_voter(node) {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        Ok(())
+    }
+
+    fn stays_metadata_voter(&self, node: u8) -> bool {
+        self.is_metadata_voter(node) && self.outgoing_nodes() & node_mask(&[node]) == 0
     }
 
     /// Deterministic fence for releasing the store duty of an absent `owner`
     /// running `owner_disk` to `successor`. Shared by the shard gate, report
-    /// selection and replicated apply.
+    /// selection and replicated apply, so an unreported claim belongs to the
+    /// lowest static node here, as in [`Self::store_duty`].
     ///
     /// # Errors
     /// Returns [`FencedOwnerRefusal`] naming the first violated precondition.
@@ -279,7 +336,8 @@ impl ClusterState {
 
     /// Select the replicated release after verifying the retiring disk. A node
     /// that only inherited objects owes a settlement. Older fenced releases
-    /// refused that case and must keep refusing it on replay.
+    /// refused that case and must keep refusing it on replay. They also applied
+    /// with a successor that closes a cycle, so only this selection refuses it.
     ///
     /// # Errors
     /// Returns the fence that still blocks the handoff.
@@ -290,6 +348,9 @@ impl ClusterState {
         disk: StorageIncarnation,
         successor: Option<u8>,
     ) -> Result<WireStoreDuty, FencedOwnerRefusal> {
+        if successor.is_some_and(|next| self.inherits_objects(owner, next)) {
+            return Err(FencedOwnerRefusal::SuccessorReleased);
+        }
         match self.fenced_owner_duty(streams, owner, disk, successor) {
             Ok(_) => Ok(WireStoreDuty::FencedOwnerReleased {
                 successor,
@@ -313,7 +374,8 @@ impl ClusterState {
     /// `verified` the root, the claim's release once a successor is named, the
     /// transfer to itself of a leaving owner's claim as the caught-up metadata
     /// `primary`, or, leaving with no copy, its settled objects. A voter that
-    /// an open metadata transition removes takes over nothing.
+    /// an open metadata transition removes takes over nothing, and neither does
+    /// one whose own objects `reporter` took over: its stale release goes first.
     #[must_use]
     pub fn store_duty_report(
         &self,
@@ -351,14 +413,14 @@ impl ClusterState {
                 && self.retained_store_duty(reporter, static_roster, streams)
                     == Some(StoreDuty::Objects) =>
             {
-                let heirs = self.metadata_voters(static_roster)
+                let staying = self.metadata_voters(static_roster)
                     & !self.outgoing_nodes()
                     & !node_mask(&[reporter]);
-                Some(WireStoreDuty::ObjectsSettled {
-                    successor: u8::try_from(heirs.trailing_zeros())
-                        .ok()
-                        .filter(|_| heirs != 0),
-                })
+                let heir = (0..CLUSTER_NODE_SLOTS)
+                    .filter(|node| staying & node_mask(&[*node]) != 0)
+                    .find(|node| !self.inherits_objects(reporter, *node));
+                (heir.is_some() || staying == 0)
+                    .then_some(WireStoreDuty::ObjectsSettled { successor: heir })
             }
             _ => None,
         }
@@ -475,7 +537,8 @@ impl ClusterState {
 
     /// The node whose check may claim the store root: the committed owner
     /// unless a transfer is pending, before any record the lowest voter that no
-    /// open metadata transition removes.
+    /// open metadata transition removes. No apply reads it, so it may differ
+    /// from the holder that [`Self::store_duty`] assumes until a claim commits.
     #[must_use]
     pub fn store_claimer(&self, static_roster: u32) -> Option<u8> {
         self.store.claim.map_or_else(
@@ -491,6 +554,21 @@ impl ClusterState {
     #[must_use]
     pub fn node_disk(&self, node: u8) -> Option<StorageIncarnation> {
         self.storage_incarnation(node, u32::MAX)
+    }
+}
+
+/// The node that `report` gives a store duty.
+pub(crate) const fn new_duty_holder(report: &ReportClusterTransitionRequest) -> Option<u8> {
+    let ReportClusterTransitionRequest::StoreDuty { node, duty } = report else {
+        return None;
+    };
+    match duty {
+        WireStoreDuty::Claimed
+        | WireStoreDuty::TransferClaim
+        | WireStoreDuty::ReplaceClaimSuccessor => Some(*node),
+        WireStoreDuty::ObjectsSettled { successor }
+        | WireStoreDuty::FencedOwnerReleased { successor, .. } => *successor,
+        WireStoreDuty::ClaimReleased | WireStoreDuty::NamespaceSwept { .. } => None,
     }
 }
 
@@ -623,7 +701,8 @@ impl StreamsInner {
                 | FencedOwnerRefusal::OwnerDiskChanged
                 | FencedOwnerRefusal::OwnerHoldsCopies
                 | FencedOwnerRefusal::NoDuty
-                | FencedOwnerRefusal::SuccessorLeaving => {
+                | FencedOwnerRefusal::SuccessorLeaving
+                | FencedOwnerRefusal::SuccessorReleased => {
                     ReportClusterTransitionResult::TransitionMismatch
                 }
             })?;
@@ -709,7 +788,7 @@ impl From<StoreDuty> for ManageClusterResult {
               each step"
 )]
 pub(crate) mod tests {
-    use super::{AppliedFrontier, StoreClaim, StoreDuty, StoreRelease};
+    use super::{AppliedFrontier, FencedOwnerRefusal, StoreClaim, StoreDuty, StoreRelease};
     use crate::placement_plan::{PlacementContext, PlacementPlan, PlacementWalk, plan_slice};
     use crate::stm::cluster::tests::{
         STATIC_ROSTER as MOVABLE_ROSTER, movable, partition, partition_mut, remove_voter, reply,
@@ -1149,6 +1228,126 @@ pub(crate) mod tests {
             ),
             Some(WireStoreDuty::ObjectsSettled { successor: Some(2) })
         );
+    }
+
+    #[test]
+    fn given_a_cancelled_evacuation_when_its_heir_leaves_should_not_hand_the_objects_back() {
+        let release = |disk: u128, successor| StoreRelease {
+            incarnation: StorageIncarnation::from(disk),
+            successor: Some(successor),
+        };
+        let claim = StoreClaim {
+            node: 3,
+            incarnation: StorageIncarnation::from(0x13),
+            successor: None,
+            revision: 1,
+        };
+        let mut inner = with_store_duty(Some(claim), Some(1), false);
+        store_on(&mut inner, &[2, 3]);
+        keep_store_data(&mut inner, true);
+        inner.cluster.store.releases.insert(0, release(0x10, 1));
+        let settled = |inner: &StreamsInner| {
+            inner.cluster.store_duty_report(
+                1,
+                MOVABLE_ROSTER,
+                inner,
+                false,
+                false,
+                &AppliedFrontier::default(),
+            )
+        };
+        let handed_to = |successor| ReportClusterTransitionRequest::StoreDuty {
+            node: 1,
+            duty: WireStoreDuty::ObjectsSettled { successor },
+        };
+        assert_eq!(
+            settled(&inner),
+            Some(WireStoreDuty::ObjectsSettled { successor: Some(2) })
+        );
+        assert!(inner.cluster.closes_release_cycle(&handed_to(Some(0))));
+        assert!(!inner.cluster.closes_release_cycle(&handed_to(Some(2))));
+        assert_eq!(
+            inner
+                .cluster
+                .fenced_owner_release(&inner, 1, StorageIncarnation::from(0x11), Some(0)),
+            Err(FencedOwnerRefusal::SuccessorReleased)
+        );
+
+        let mut pair = inner.clone();
+        let voters = pair.cluster.metadata_configuration.as_mut();
+        let voters = voters.expect("metadata configuration");
+        voters.members = vec![0, 1];
+        voters.incarnations.truncate(2);
+        assert_eq!(settled(&pair), None, "the only other voter closes a cycle");
+        let dropped = ReportClusterTransitionRequest::StoreReleaseDropped {
+            node: 0,
+            incarnation: 0x10,
+        };
+        assert_eq!(pair.cluster_cleanup(), Some(dropped));
+        assert_eq!(report(&mut pair, dropped, 20).code, 0);
+        assert_eq!(
+            pair.cluster.store_duty(0, MOVABLE_ROSTER, &pair),
+            Some(StoreDuty::Objects),
+            "the voter writes again, so it settles again"
+        );
+        assert_eq!(
+            settled(&pair),
+            Some(WireStoreDuty::ObjectsSettled { successor: Some(0) })
+        );
+        assert_eq!(report(&mut pair, dropped, 21).code, 0, "a repeated step");
+        assert_eq!(pair.cluster_cleanup(), None);
+    }
+
+    #[test]
+    fn given_a_release_of_a_retired_or_leaving_node_when_dropping_it_should_refuse() {
+        let mut inner = with_store_duty(None, Some(1), false);
+        inherit_objects(&mut inner);
+        inner.cluster.store.releases.insert(
+            1,
+            StoreRelease {
+                incarnation: StorageIncarnation::from(0x11),
+                successor: Some(2),
+            },
+        );
+        let releases = inner.cluster.store.releases.clone();
+        assert_eq!(inner.cluster_cleanup(), None);
+        for (node, incarnation) in [(0, 0x10), (1, 0x11), (1, 0x99)] {
+            let step = ReportClusterTransitionRequest::StoreReleaseDropped { node, incarnation };
+            assert_ne!(report(&mut inner, step, 20).code, 0, "node {node}");
+        }
+        assert_eq!(inner.cluster.store.releases, releases);
+    }
+
+    #[test]
+    fn given_a_stale_release_when_retiring_its_voter_again_should_wait_for_the_cleanup() {
+        for action in [
+            WireClusterAction::EvacuateNode { node: 1 },
+            WireClusterAction::RemoveMetadataVoter {
+                node: 1,
+                primary_node: 2,
+            },
+        ] {
+            let mut inner = with_store_duty(None, None, false);
+            inner.cluster.store.releases.insert(
+                1,
+                StoreRelease {
+                    incarnation: StorageIncarnation::from(0x11),
+                    successor: None,
+                },
+            );
+            let admitted = |inner: &StreamsInner| {
+                let request = resolved_request(20, inner.cluster.revision, action.clone());
+                inner.cluster.admit_placement(&request, inner)
+            };
+            assert_eq!(
+                admitted(&inner),
+                Err(IggyError::TransientNotAccepted),
+                "{action:?}"
+            );
+            let cleanup = inner.cluster_cleanup().expect("the stale release");
+            assert_eq!(report(&mut inner, cleanup, 21).code, 0);
+            assert_eq!(admitted(&inner), Ok(()), "{action:?}");
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, Wi
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::cluster_evidence::TargetVoters;
 use metadata::placement_plan::{PlacementPlan, PlacementWalk, group_movement, plan_slice};
 use metadata::stm::cluster::{
     ClusterState, MetadataTargetQuorumError, metadata_target_quorum_check,
@@ -125,9 +126,9 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
-    /// Propose the next step of every active placement operation, each
-    /// against the revision it was planned from, so a step planned before
-    /// another commits never applies.
+    /// Propose the next cleanup step of the cluster state and the next step of
+    /// every active placement operation, each against the revision it was
+    /// planned from, so a step planned before another commits never applies.
     pub(crate) fn tick_placement_coordinator(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
@@ -307,7 +308,7 @@ where
             let live = self.probe_metadata_target_voters(&members).await;
             if let Err(shortfall) = metadata_target_quorum_check(&members, next, live) {
                 // The primary confirms itself unless the probe was cut short.
-                if live != 0 {
+                if live.confirmed != 0 {
                     self.log_target_shortfall(*operation_id, &shortfall);
                 }
                 self.discard_placement_step(report);
@@ -357,6 +358,7 @@ where
                 operation_id,
                 required_quorum = shortfall.required_quorum,
                 missing_members = ?shortfall.missing_members,
+                waiting_members = ?shortfall.waiting_members,
                 primary_ready = shortfall.primary_ready,
                 "Placement {operation_id} holds its metadata voter change: {shortfall}"
             );
@@ -467,7 +469,7 @@ fn voter_shortfall(
         return None;
     };
     let (members, next) = cluster.next_metadata_target_for_placement(record, primary)?;
-    metadata_target_quorum_check(&members, next, live).err()
+    metadata_target_quorum_check(&members, next, TargetVoters::ready(live)).err()
 }
 
 fn trace_plan(node: u8, cluster_revision: u64, placement: &PlacementRecord, plan: PlacementPlan) {
@@ -678,7 +680,6 @@ mod tests {
         assert_eq!(shard.sustained_unreachable_nodes_mask(), 0);
     }
 
-    /// Tick the coordinator through `rounds` probe rounds that no peer answers.
     #[compio::test]
     async fn given_a_full_voter_change_history_when_ticking_should_make_room_before_the_voter_step()
     {
@@ -835,6 +836,7 @@ mod tests {
             .collect()
     }
 
+    /// Tick the coordinator through `rounds` probe rounds that no peer answers.
     async fn miss_rounds(shard: &TestShard, rounds: u32) {
         let start = shard.bus.monotonic_now();
         shard.tick_primary_rebalance().await;

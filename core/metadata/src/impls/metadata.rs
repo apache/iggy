@@ -1572,8 +1572,8 @@ pub enum MetadataSubmitError {
     PipelineFull,
     /// In-flight prepare from this client.
     InProgress,
-    /// A voter that the open metadata transition removes would take or still
-    /// holds a store duty.
+    /// A voter that the open metadata transition removes would take a store
+    /// duty or still holds one.
     DepartingVoterDuty(u8),
     /// The pending prepare was canceled before commit (a view change reset
     /// the pipeline). The caller retries; the SDK read-timeout replay reaches
@@ -1631,7 +1631,7 @@ impl std::fmt::Display for MetadataSubmitError {
             Self::PipelineFull => f.write_str("metadata prepare queue is full"),
             Self::InProgress => f.write_str("another in-flight prepare from this client"),
             Self::DepartingVoterDuty(node) => {
-                write!(f, "store duty blocks removal of metadata voter {node}")
+                write!(f, "metadata voter {node} leaves or holds a store duty")
             }
             Self::RequestTooOld => {
                 f.write_str("request is at or below the watermark without a retained receipt")

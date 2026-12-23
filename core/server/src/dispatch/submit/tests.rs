@@ -144,6 +144,14 @@ fn given_a_metadata_transition_report_when_relayed_should_stage_only_the_reporte
     for cleanup in [
         ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 20 },
         ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 20 },
+        ReportClusterTransitionRequest::ReleasedDiskRecorded {
+            node: 0,
+            incarnation: 0x10,
+        },
+        ReportClusterTransitionRequest::StoreReleaseDropped {
+            node: 0,
+            incarnation: 0x10,
+        },
     ] {
         assert!(
             !reports_for_itself(&cleanup, 0),

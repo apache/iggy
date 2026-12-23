@@ -15,21 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::learners::{SeedDirectory, SharedSeedDirectory};
 use crate::join::JOIN_RECORD_FILE;
 use crate::shell::ServerShard;
 use crate::{metadata_bootstrap, retired_nodes};
+use compio::runtime::JoinHandle;
 use configs::cluster::ClusterNodeConfig;
 use consensus::{
     BootstrapEndpoint, BootstrapPhase, Consensus, GroupConfiguration, MetadataBootstrap,
-    MetadataHandle, Sequencer as _, VsrConsensus, quorum_replication,
+    MetadataHandle, ReplicaSet, Sequencer as _, VsrConsensus, quorum_replication,
 };
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-use iggy_common::{JoinGrantSecret, StorageIncarnation};
+use iggy_common::{JoinGrantSecret, ReplicaEndpoint, StorageIncarnation};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::replica::join::{JoinDecision, JoinRequest};
-use message_bus::replica::join_handshake::join_seed;
+use message_bus::replica::join::{JoinAcceptance, JoinDecision, JoinRequest};
+use message_bus::replica::join_handshake::{JoinerCtx, join_seed};
 use message_bus::{IggyMessageBus, MessageBus};
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::cluster::{
@@ -76,6 +78,16 @@ pub struct MetadataTransitionDriver {
     last_removal_probe: Cell<Option<Instant>>,
     /// Removal probes in this unsettled period that found no evidence.
     unsettled_probes: Cell<u32>,
+    /// Whether a task asks the seeds for removal evidence now.
+    removal_round: Cell<bool>,
+    /// Verified evidence that the last round found, and the seed that sent it.
+    removal_evidence: RefCell<Option<(MetadataBootstrap, ReplicaEndpoint)>>,
+    /// The replica endpoint that this node was admitted with.
+    admitted_endpoint: Option<ReplicaEndpoint>,
+    /// The configured join seeds, asked before the voters that this node knows.
+    join_seeds: Vec<ReplicaEndpoint>,
+    /// The current voters, as the newest answer of a seed names them.
+    seed_directory: SharedSeedDirectory,
     /// Where `retired.nodes` lives.
     system_path: PathBuf,
     /// The disk at each slot when the retired voters were last enforced.
@@ -147,7 +159,7 @@ impl MetadataTransitionDriver {
     /// `recorded` is the bootstrap record that `data_dir` holds already, and
     /// `system_path` is where `retired.nodes` lives.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         data_dir: PathBuf,
         cluster: u128,
         node: u8,
@@ -166,6 +178,11 @@ impl MetadataTransitionDriver {
             last_report: Cell::new(None),
             last_removal_probe: Cell::new(None),
             unsettled_probes: Cell::new(0),
+            removal_round: Cell::new(false),
+            removal_evidence: RefCell::new(None),
+            admitted_endpoint: None,
+            join_seeds: Vec::new(),
+            seed_directory: Rc::default(),
             system_path,
             occupants: RefCell::new(None),
             cut_wait: Cell::new(None),
@@ -173,11 +190,26 @@ impl MetadataTransitionDriver {
         }
     }
 
+    /// Ask `join_seeds` too, and publish the voters that they name in
+    /// `seed_directory`.
+    #[must_use]
+    pub(super) fn with_seeds(
+        mut self,
+        admitted_endpoint: Option<ReplicaEndpoint>,
+        join_seeds: Vec<ReplicaEndpoint>,
+        seed_directory: SharedSeedDirectory,
+    ) -> Self {
+        self.admitted_endpoint = admitted_endpoint;
+        self.join_seeds = join_seeds;
+        self.seed_directory = seed_directory;
+        self
+    }
+
     async fn drive(
-        &self,
+        self: &Rc<Self>,
         shard: &ServerShard,
         formation: &[ClusterNodeConfig],
-        shutdown: &AtomicBool,
+        shutdown: &Arc<AtomicBool>,
     ) {
         let occupants = shard
             .plane
@@ -271,22 +303,23 @@ impl MetadataTransitionDriver {
                 false
             }
             MetadataStep::Cut(report) => {
+                if !self.report_due(operation_id, &report, now) {
+                    return false;
+                }
                 if let Some((target_members, primary_node)) = target_check {
-                    let reachable = shard.probe_metadata_target_voters(&target_members).await;
+                    let voters = shard.probe_metadata_target_voters(&target_members).await;
                     if let Err(error) =
-                        metadata_target_quorum_check(&target_members, primary_node, reachable)
+                        metadata_target_quorum_check(&target_members, primary_node, voters)
                     {
-                        if self.report_due(operation_id, &report, now) {
-                            warn!(
-                                operation_id,
-                                %error,
-                                "holding metadata cut for transition {operation_id}: target quorum unavailable"
-                            );
-                        }
+                        warn!(
+                            operation_id,
+                            %error,
+                            "holding metadata cut for transition {operation_id}: target quorum unavailable"
+                        );
                         return false;
                     }
                 }
-                self.submit_cut(metadata, &report, operation_id, now).await;
+                submit_cut(metadata, &report, operation_id).await;
                 false
             }
             MetadataStep::Enter {
@@ -304,12 +337,8 @@ impl MetadataTransitionDriver {
                 if consensus.configuration_epoch() != epoch && target.member(self.node).is_some() {
                     // The links to a removed voter close once the target confirms,
                     // so it hears of this entry now and not at its next question.
-                    let removed: Vec<u8> = source
-                        .nodes()
-                        .iter()
-                        .copied()
-                        .filter(|node| target.member(*node).is_none())
-                        .collect();
+                    let mut removed = source.nodes().to_vec();
+                    removed.retain(|node| target.member(*node).is_none());
                     shard.announce_metadata_epoch(&removed).await;
                 }
                 false
@@ -452,35 +481,53 @@ impl MetadataTransitionDriver {
     /// peers over the authenticated join channel for committed removal evidence
     /// bound to this exact `(cluster, slot, disk)` and fence locally if proven.
     /// A removed voter that waits for its target asks here too, because the
-    /// target voters close their links to it once they confirmed.
+    /// target voters close their links to it once they confirmed. So does a
+    /// learner that hears no voter: all that it knows may have left meanwhile,
+    /// and its links refuse a voter that was admitted while it was down.
     async fn probe_removal_if_unsettled(
-        &self,
+        self: &Rc<Self>,
         shard: &ServerShard,
         formation: &[ClusterNodeConfig],
-        shutdown: &AtomicBool,
+        shutdown: &Arc<AtomicBool>,
     ) {
         let Some(consensus) = shard.plane.metadata().consensus.as_ref() else {
             return;
         };
-        let awaited = self
-            .target_wait
-            .borrow()
-            .as_ref()
-            .map(|wait| wait.nodes.clone());
-        if awaited.is_none() && (consensus.is_normal() || consensus.is_learner()) {
+        let settled = if consensus.is_learner() {
+            self.hears_a_voter(&shard.bus, &consensus.members())
+        } else {
+            consensus.is_normal()
+        };
+        if self.target_wait.borrow().is_none() && settled {
             self.last_removal_probe.set(None);
             self.unsettled_probes.set(0);
+            let _: Option<_> = self.removal_evidence.take();
             return;
         }
-        let now = shard.bus.monotonic_now();
-        if self
-            .last_removal_probe
-            .get()
-            .is_some_and(|at| now.saturating_duration_since(at) < REMOVAL_PROBE_INTERVAL)
+        let admitted = self.system_path.join(JOIN_RECORD_FILE).exists();
+        // Only this loop writes the bootstrap record, so the round hands its
+        // evidence over, and the record may have moved on since.
+        if let Some((bootstrap, peer)) = self.removal_evidence.take()
+            && self.verify_removal_bootstrap(&bootstrap, admitted)
+            && self
+                .persist_verified_removal(bootstrap, formation, &peer, shutdown)
+                .await
         {
             return;
         }
-        self.last_removal_probe.set(Some(now));
+        if self.removal_round.get() {
+            return;
+        }
+        let now = shard.bus.monotonic_now();
+        match self.last_removal_probe.get() {
+            Some(at) if now.saturating_duration_since(at) < REMOVAL_PROBE_INTERVAL => return,
+            // The links of a learner that just started are still forming.
+            None if consensus.is_learner() => {
+                self.last_removal_probe.set(Some(now));
+                return;
+            }
+            Some(_) | None => self.last_removal_probe.set(Some(now)),
+        }
         let Some(joiner_ctx) = shard
             .bus
             .replica_handshake_ctx()
@@ -500,6 +547,7 @@ impl MetadataTransitionDriver {
                     .and_then(|rec| rec.endpoints.iter().find(|peer| peer.slot == self.node))
                     .map(|peer| peer.endpoint.clone())
             })
+            .or_else(|| self.admitted_endpoint.clone())
         else {
             return;
         };
@@ -510,28 +558,102 @@ impl MetadataTransitionDriver {
             storage_incarnation: self.storage,
             endpoint: own_endpoint,
         };
-        let admitted = self.system_path.join(JOIN_RECORD_FILE).exists();
-        for peer in self.removal_seeds() {
-            if shutdown.load(Ordering::Relaxed) {
-                return;
+        shard
+            .bus
+            .track_background(self.start_removal_round(joiner_ctx, request, admitted, shutdown));
+    }
+
+    fn hears_a_voter(&self, bus: &IggyMessageBus, members: &ReplicaSet) -> bool {
+        let known = self.seed_directory.borrow();
+        let named = known.iter().flat_map(|directory| &directory.voters);
+        members
+            .nodes()
+            .iter()
+            .copied()
+            .chain(named.map(|voter| voter.slot))
+            .any(|node| bus.replica_is_up(node))
+    }
+
+    /// Ask each seed in turn for removal evidence or the current voters in a
+    /// task of its own. A seed that does not answer takes
+    /// [`REMOVAL_PROBE_TIMEOUT`], and the driver keeps acting on the transition
+    /// meanwhile.
+    fn start_removal_round(
+        self: &Rc<Self>,
+        joiner: JoinerCtx,
+        request: JoinRequest,
+        admitted: bool,
+        shutdown: &Arc<AtomicBool>,
+    ) -> JoinHandle<()> {
+        self.removal_round.set(true);
+        let driver = Rc::clone(self);
+        let shutdown = Arc::clone(shutdown);
+        compio::runtime::spawn(async move {
+            let mut found_voters = false;
+            for peer in driver.seeds() {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                match join_seed(&peer, &joiner, &request, REMOVAL_PROBE_TIMEOUT).await {
+                    Ok(JoinDecision::Removed(bytes)) => {
+                        if let Ok(bootstrap) = MetadataBootstrap::decode(&bytes)
+                            && driver.verify_removal_bootstrap(&bootstrap, admitted)
+                        {
+                            let _: Option<_> =
+                                driver.removal_evidence.replace(Some((bootstrap, peer)));
+                            break;
+                        }
+                    }
+                    Ok(JoinDecision::Accepted(answer)) => {
+                        found_voters |= driver.note_current_voters(&answer, &peer);
+                    }
+                    Ok(JoinDecision::Pending | JoinDecision::Refused(_)) | Err(_) => {}
+                }
             }
-            if let Ok(JoinDecision::Removed(bytes)) =
-                join_seed(&peer, &joiner_ctx, &request, REMOVAL_PROBE_TIMEOUT).await
-                && let Ok(bootstrap) = MetadataBootstrap::decode(&bytes)
-                && self.verify_removal_bootstrap(&bootstrap, admitted)
-                && self
-                    .persist_verified_removal(bootstrap, formation, &peer, shutdown)
-                    .await
-            {
-                return;
+            if !found_voters && driver.removal_evidence.borrow().is_none() {
+                driver.count_unanswered_round();
             }
+            driver.removal_round.set(false);
+        })
+    }
+
+    /// Keep the voters that `seed` named, `false` when they are not newer than
+    /// the ones that this node knows from a seed already.
+    fn note_current_voters(&self, answer: &JoinAcceptance, seed: &ReplicaEndpoint) -> bool {
+        let Some(directory) = SeedDirectory::from_answer(answer) else {
+            return false;
+        };
+        let mut known = self.seed_directory.borrow_mut();
+        if known
+            .as_ref()
+            .is_some_and(|known| known.revision >= directory.revision)
+        {
+            return false;
+        }
+        info!(
+            node = self.node,
+            %seed,
+            revision = directory.revision,
+            voters = ?directory.voters.iter().map(|voter| voter.slot).collect::<Vec<_>>(),
+            "Node {} hears none of the metadata voters it knows. Seed {seed} named the current ones at membership revision {}",
+            self.node,
+            directory.revision
+        );
+        *known = Some(directory);
+        true
+    }
+
+    /// Name what an unsettled node lacks once enough rounds found no evidence.
+    fn count_unanswered_round(&self) {
+        if self.last_removal_probe.get().is_none() {
+            return;
         }
         let probes = self.unsettled_probes.get().saturating_add(1);
         self.unsettled_probes.set(probes);
         if probes != MISSING_EVIDENCE_PROBES {
             return;
         }
-        if let Some(nodes) = awaited {
+        if let Some(TargetWait { nodes, .. }) = self.target_wait.borrow().as_ref() {
             warn!(
                 node = self.node,
                 ?nodes,
@@ -542,7 +664,7 @@ impl MetadataTransitionDriver {
             warn!(
                 node = self.node,
                 storage_incarnation = %self.storage,
-                "Node {} is still unsettled after {probes} removal probes. No seed answered with committed evidence that disk {} left the metadata group at slot {}, so it stays fenced until a seed that retains that removal answers or a quorum that names this disk returns.",
+                "Node {} is still unsettled after {probes} probes. No seed named voters that it can reach or a confirmed voter change that removed disk {} at slot {}. It waits until a seed does or until a quorum that names this disk returns. If every member it knows left, list a running one in cluster.join.seeds and restart it.",
                 self.node,
                 self.storage,
                 self.node
@@ -554,7 +676,7 @@ impl MetadataTransitionDriver {
         &self,
         bootstrap: MetadataBootstrap,
         formation: &[ClusterNodeConfig],
-        peer: &iggy_common::ReplicaEndpoint,
+        peer: &ReplicaEndpoint,
         shutdown: &AtomicBool,
     ) -> bool {
         if self.recorded.borrow().is_none()
@@ -597,27 +719,23 @@ impl MetadataTransitionDriver {
         }
     }
 
-    fn removal_seeds(&self) -> Vec<iggy_common::ReplicaEndpoint> {
-        let mut peers: Vec<iggy_common::ReplicaEndpoint> = self
-            .static_endpoints
-            .iter()
-            .filter(|peer| peer.slot != self.node)
-            .map(|peer| peer.endpoint.clone())
-            .collect();
-        if let Some(recorded) = self.recorded.borrow().as_ref() {
-            for peer in &recorded.endpoints {
-                if peer.slot != self.node && !peers.contains(&peer.endpoint) {
-                    peers.push(peer.endpoint.clone());
-                }
+    fn seeds(&self) -> Vec<ReplicaEndpoint> {
+        let mut seeds = self.join_seeds.clone();
+        let recorded = self.recorded.borrow();
+        let known = recorded.iter().flat_map(|recorded| &recorded.endpoints);
+        for peer in self.static_endpoints.iter().chain(known) {
+            if peer.slot != self.node && !seeds.contains(&peer.endpoint) {
+                seeds.push(peer.endpoint.clone());
             }
         }
-        peers
+        seeds
     }
 
     /// Whether `bootstrap` proves that this disk left the metadata group.
-    /// `admitted` tells that this disk joined through an admission. A voter that
-    /// waits for its target needs a confirmed change, which a commit quorum of
-    /// the target made after it entered.
+    /// `admitted` tells that this disk joined through an admission. Only a
+    /// confirmed change counts, which a commit quorum of the target made after
+    /// it entered. Until then this disk may hold the only durable copy of the
+    /// cut, and a recorded removal refuses its next boot.
     fn verify_removal_bootstrap(&self, bootstrap: &MetadataBootstrap, admitted: bool) -> bool {
         bootstrap.cluster == self.cluster
             && bootstrap.node == self.node
@@ -630,11 +748,7 @@ impl MetadataTransitionDriver {
                         && old.source == bootstrap.source
                         && old.target == bootstrap.target)
             })
-            && match bootstrap.phase {
-                BootstrapPhase::Confirmed { .. } => true,
-                BootstrapPhase::Cut { .. } => self.target_wait.borrow().is_none(),
-                BootstrapPhase::Authorized | BootstrapPhase::Cancelled => false,
-            }
+            && matches!(bootstrap.phase, BootstrapPhase::Confirmed { .. })
             && bootstrap.source.members().member(self.node).is_some()
             && bootstrap.target.members().member(self.node).is_none()
             && if u64::from(bootstrap.source.epoch()) == 0 {
@@ -669,48 +783,6 @@ impl MetadataTransitionDriver {
                 operation_id,
                 "Node {} cannot store the bootstrap record of metadata transition {operation_id}: {error}",
                 self.node
-            ),
-        }
-    }
-
-    async fn submit_cut<B, J, S, M, SB>(
-        &self,
-        metadata: &IggyMetadata<VsrConsensus<B>, J, S, M, SB>,
-        report: &ReportClusterTransitionRequest,
-        operation_id: u64,
-        now: Instant,
-    ) where
-        B: MessageBus + Clone + 'static,
-        J: JournalHandle,
-        J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        SB: SuperblockStore,
-    {
-        if !self.report_due(operation_id, report, now) {
-            return;
-        }
-        match metadata
-            .submit_report_cluster_transition_in_process(report)
-            .await
-        {
-            Ok(true) => info!(
-                operation_id,
-                "The metadata group cut its configuration for transition {operation_id}."
-            ),
-            Ok(false) => warn!(
-                operation_id,
-                "The metadata group refused the cut of transition {operation_id}."
-            ),
-            Err(MetadataSubmitError::DepartingVoterDuty(node)) => warn!(
-                operation_id,
-                node,
-                blocker = "store_duty",
-                "Metadata transition {operation_id} cannot cut while departing voter {node} holds a store duty."
-            ),
-            Err(error) => warn!(
-                operation_id,
-                ?error,
-                "The cut of metadata transition {operation_id} did not commit, the next pass cuts again."
             ),
         }
     }
@@ -775,10 +847,8 @@ impl MetadataTransitionDriver {
             .removed_metadata_voter(self.node)
             .or_else(|| {
                 cluster.metadata_transitions.values().rev().find(|record| {
-                    matches!(
-                        record.phase,
-                        BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
-                    ) && record.target.epoch > local_epoch
+                    record.is_cut()
+                        && record.target.epoch > local_epoch
                         && (learner || record.target.members.contains(&self.node))
                 })
             })
@@ -831,13 +901,14 @@ impl MetadataTransitionDriver {
         {
             return None;
         }
-        let (entered, awaited): (Vec<u8>, Vec<u8>) = record
-            .target
-            .members
+        let voters = &record.target.members;
+        let awaited: Vec<u8> = voters
             .iter()
-            .partition(|node| local.entered_nodes & node_mask(&[**node]) != 0);
-        let voters = u8::try_from(record.target.members.len()).unwrap_or(u8::MAX);
-        (entered.len() < quorum_replication(voters)).then_some(awaited)
+            .copied()
+            .filter(|node| local.entered_nodes & node_mask(&[*node]) == 0)
+            .collect();
+        let required = quorum_replication(u8::try_from(voters.len()).unwrap_or(u8::MAX));
+        (voters.len() - awaited.len() < required).then_some(awaited)
     }
 
     /// The bootstrap record this node keeps for `record`, `None` when the
@@ -1101,6 +1172,7 @@ pub(in crate::boot) fn spawn_metadata_transition_driver(
     shutdown: Arc<AtomicBool>,
 ) {
     let shard = Rc::clone(shard);
+    let driver = Rc::new(driver);
     let task = compio::runtime::spawn(async move {
         loop {
             compio::time::sleep(DRIVE_INTERVAL).await;
@@ -1113,13 +1185,53 @@ pub(in crate::boot) fn spawn_metadata_transition_driver(
     bus.track_background(task);
 }
 
+async fn submit_cut<B, J, S, M, SB>(
+    metadata: &IggyMetadata<VsrConsensus<B>, J, S, M, SB>,
+    report: &ReportClusterTransitionRequest,
+    operation_id: u64,
+) where
+    B: MessageBus + Clone + 'static,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    SB: SuperblockStore,
+{
+    match metadata
+        .submit_report_cluster_transition_in_process(report)
+        .await
+    {
+        Ok(true) => info!(
+            operation_id,
+            "The metadata group cut its configuration for transition {operation_id}."
+        ),
+        Ok(false) => warn!(
+            operation_id,
+            "The metadata group refused the cut of transition {operation_id}."
+        ),
+        Err(MetadataSubmitError::DepartingVoterDuty(node)) => warn!(
+            operation_id,
+            node,
+            blocker = "store_duty",
+            "Metadata transition {operation_id} cannot cut while departing voter {node} holds a store duty."
+        ),
+        Err(error) => warn!(
+            operation_id,
+            ?error,
+            "The cut of metadata transition {operation_id} did not commit, the next pass cuts again."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use consensus::{ConfigurationEpoch, ReplicaSet};
+    use message_bus::DirectoryPeer;
+    use message_bus::replica::auth::{HeartbeatTimings, IDENTITY_LEN, ReplicaAuth};
+    use message_bus::replica::join::{DirectoryMember, JoinVoters};
     use metadata::stm::cluster::StoredConfiguration;
     use std::collections::BTreeMap;
-    use std::net::SocketAddr;
+    use std::net::{SocketAddr, TcpListener};
 
     const CLUSTER: u128 = 0x00C0_FFEE;
 
@@ -1466,18 +1578,121 @@ mod tests {
             },
             ..proof.clone()
         };
-        assert!(returning.verify_removal_bootstrap(&cut, false));
-        assert!(
-            !waiting.verify_removal_bootstrap(&cut, false),
-            "a cut does not prove that the target can commit without the waiting voter"
-        );
-        assert!(waiting.verify_removal_bootstrap(&confirmed, false));
+        for driver in [&returning, &waiting] {
+            assert!(
+                !driver.verify_removal_bootstrap(&cut, false),
+                "a cut does not prove that the target can commit without this voter"
+            );
+            assert!(driver.verify_removal_bootstrap(&confirmed, false));
+        }
         let mut other_node = proof.clone();
         other_node.node = 0;
         assert!(!returning.verify_removal_bootstrap(&other_node, false));
         let mut valid_member = proof;
         valid_member.target = valid_member.source;
         assert!(!returning.verify_removal_bootstrap(&valid_member, false));
+    }
+
+    #[test]
+    fn given_the_answers_of_seeds_when_noting_the_voters_should_keep_the_newest_and_skip_the_roster()
+     {
+        let voter = |slot: u8, incarnation: u128| DirectoryPeer {
+            slot,
+            endpoint: address(slot),
+            certificate: None,
+            storage_incarnation: StorageIncarnation::from(incarnation),
+        };
+        let answer = |revision| JoinAcceptance {
+            configuration: Some(JoinVoters {
+                released_slots: 0b10,
+                formation: Vec::new(),
+                epoch: 5,
+                members: vec![voter(0, 10), voter(4, 14)],
+            }),
+            slot: 7,
+            endpoint: address(7),
+            directory_revision: revision,
+            members: vec![DirectoryMember {
+                slot: 0,
+                storage_incarnation: StorageIncarnation::UNBOUND,
+                endpoint: address(0),
+            }],
+        };
+        let mut driver = driver(7, None);
+        driver.join_seeds = vec![address(4)];
+        driver.static_endpoints = (0..2)
+            .map(|slot| BootstrapEndpoint {
+                slot,
+                endpoint: address(slot),
+                storage_incarnation: StorageIncarnation::UNBOUND,
+                certificate: None,
+            })
+            .collect();
+        assert_eq!(driver.seeds(), [address(4), address(0), address(1)]);
+
+        let mut static_roster = answer(60);
+        static_roster.configuration = None;
+        assert!(!driver.note_current_voters(&static_roster, &address(4)));
+        assert!(driver.note_current_voters(&answer(40), &address(4)));
+        assert!(!driver.note_current_voters(&answer(40), &address(0)));
+        assert!(!driver.note_current_voters(&answer(39), &address(0)));
+        assert_eq!(
+            *driver.seed_directory.borrow(),
+            SeedDirectory::from_answer(&answer(40))
+        );
+        assert_eq!(
+            driver
+                .seed_directory
+                .borrow()
+                .as_ref()
+                .map(|directory| directory.voters.clone()),
+            Some(vec![voter(4, 14)])
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_seed_that_never_answers_when_probing_should_run_one_round_in_the_background() {
+        let silent = TcpListener::bind("127.0.0.1:0").expect("a silent seed");
+        let mut driver = driver(7, None);
+        driver.static_endpoints = vec![BootstrapEndpoint {
+            slot: 0,
+            endpoint: silent
+                .local_addr()
+                .expect("its address")
+                .try_into()
+                .expect("a replica endpoint"),
+            storage_incarnation: StorageIncarnation::UNBOUND,
+            certificate: None,
+        }];
+        let driver = Rc::new(driver);
+        driver.last_removal_probe.set(Some(Instant::now()));
+        let joiner = JoinerCtx {
+            cluster_id: CLUSTER,
+            binary_identity: [0; IDENTITY_LEN],
+            compatible_releases: Rc::from([]),
+            heartbeat: HeartbeatTimings::default(),
+            auth: Rc::new(ReplicaAuth::new(b"secret")),
+            tls: None,
+        };
+        let request = JoinRequest {
+            operation_id: 0,
+            slot: 7,
+            secret: JoinGrantSecret::from([0u8; 32]),
+            storage_incarnation: driver.storage,
+            endpoint: address(7),
+        };
+
+        let round =
+            driver.start_removal_round(joiner, request, false, &Arc::new(AtomicBool::new(false)));
+        compio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(driver.removal_round.get(), "the seed did not answer yet");
+        assert_eq!(driver.unsettled_probes.get(), 0);
+        drop(silent);
+        round.await.expect("the round ends");
+        assert!(!driver.removal_round.get());
+        assert_eq!(driver.unsettled_probes.get(), 1);
+        assert!(driver.removal_evidence.borrow().is_none());
     }
 
     #[test]

@@ -2548,7 +2548,7 @@ pub(super) fn metadata_confirm(
     }
 }
 
-fn bind(operation_id: u64, storage_incarnation: u128) -> BindClusterNodeRequest {
+pub(super) fn bind(operation_id: u64, storage_incarnation: u128) -> BindClusterNodeRequest {
     BindClusterNodeRequest {
         certificate: None,
         operation_id,
@@ -2567,14 +2567,14 @@ pub fn client(op: u64) -> ApplyContext {
     }
 }
 
-fn server(op: u64) -> ApplyContext {
+pub(super) fn server(op: u64) -> ApplyContext {
     ApplyContext {
         metadata_op: op,
         ..ApplyContext::default()
     }
 }
 
-fn at(micros: u64) -> IggyTimestamp {
+pub(super) fn at(micros: u64) -> IggyTimestamp {
     IggyTimestamp::from(micros)
 }
 

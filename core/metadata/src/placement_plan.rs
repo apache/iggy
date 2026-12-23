@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::cluster_evidence::MetadataTargetProbe;
+use crate::cluster_evidence::{MetadataTargetProbe, TargetVoters};
 use crate::stm::cluster::{
     BootstrapPhase, MAX_CLUSTER_OPERATIONS, MetadataTransitionRecord, MovePhase, MoveRecord,
     metadata_target_quorum_check, node_mask,
@@ -592,14 +592,14 @@ fn voters_blocker(
 /// The status of `record`, with what holds it.
 ///
 /// Without a context, as on a node that is not the metadata primary, the
-/// blocker comes from the record alone. `probe` is the last readiness probe of
-/// target voters in the current metadata view.
+/// blocker comes from the record alone. `probes` are the last readiness probes
+/// of target voters in the current metadata view.
 #[must_use]
 pub fn placement_status(
     inner: &StreamsInner,
     record: &PlacementRecord,
     context: Option<&PlacementContext>,
-    probe: Option<&MetadataTargetProbe>,
+    probes: &[MetadataTargetProbe],
 ) -> (WirePlacementStatus, WireClusterBlocker) {
     let voters = inner.cluster.metadata_voters(record.static_roster);
     let (phase, awaiting_voters) = match record.phase {
@@ -648,7 +648,7 @@ pub fn placement_status(
         (_, _, Some(context)) => match status_plan(inner, record, context) {
             PlacementPlan::Blocked(blocker) => Some(blocker),
             PlacementPlan::Step(WirePlacementStep::MetadataVoters { primary }) => {
-                missing_target_voter(inner, record, primary, context, probe)
+                missing_target_voter(inner, record, primary, context, probes)
             }
             PlacementPlan::Step(_) | PlacementPlan::Idle | PlacementPlan::Walking => None,
         },
@@ -701,22 +701,27 @@ fn missing_target_voter(
     record: &PlacementRecord,
     primary: u8,
     context: &PlacementContext,
-    probe: Option<&MetadataTargetProbe>,
+    probes: &[MetadataTargetProbe],
 ) -> Option<PlacementBlocker> {
     let (members, next) = inner
         .cluster
         .next_metadata_target_for_placement(record, primary)?;
-    let confirmed = probe
-        .filter(|probe| {
+    let voters = probes
+        .iter()
+        .find(|probe| {
             probe.operation_id.is_none()
                 && probe.target_mask == node_mask(&members)
                 && probe.revision == inner.cluster.revision
         })
-        .map_or(context.reachable, |probe| {
-            probe.confirmed_mask & context.reachable
-        });
-    let shortfall = metadata_target_quorum_check(&members, next, confirmed).err()?;
-    let missing = node_mask(&shortfall.missing_members);
+        .map_or_else(
+            || TargetVoters::ready(context.reachable),
+            |probe| TargetVoters {
+                confirmed: probe.voters.confirmed & context.reachable,
+                waiting: probe.voters.waiting & context.reachable,
+            },
+        );
+    let shortfall = metadata_target_quorum_check(&members, next, voters).err()?;
+    let missing = shortfall.unavailable_nodes();
     let node = first_node(missing & !context.reachable).or_else(|| first_node(missing));
     Some(blocked(
         WireClusterBlocker::UnavailableVoter,

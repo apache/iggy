@@ -687,9 +687,10 @@ fn log_unclaimed_root(root: &str, cluster_uid: &str, claimer: Option<u8>, was_ve
             cluster_uid,
             claimer,
             "the object store root is unclaimed. It waits for {claimer}, which claims it while \
-             it is the caught-up metadata primary. While another voter leads metadata, restart \
-             that voter until {claimer} leads. If {claimer} already claimed the root, check that \
-             every node uses the same store and prefix"
+             it is the caught-up metadata primary. While another voter leads metadata, open \
+             maintenance for that voter, restart it once its stop is reported safe, and repeat \
+             until {claimer} leads. If {claimer} already claimed the root, check that every node \
+             uses the same store and prefix"
         );
     }
 }

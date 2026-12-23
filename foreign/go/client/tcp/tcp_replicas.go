@@ -31,7 +31,6 @@ import (
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
-	"github.com/apache/iggy/foreign/go/internal/command"
 )
 
 const (
@@ -551,6 +550,7 @@ func (r *replicaLinks) startHeartbeat() {
 		defer tasks.Done()
 		ticker := time.NewTicker(r.client.config.heartbeatInterval)
 		defer ticker.Stop()
+		silence := silenceWatch{timeout: r.client.config.silenceTimeout}
 		for {
 			select {
 			case <-ctx.Done():
@@ -576,7 +576,7 @@ func (r *replicaLinks) startHeartbeat() {
 			}
 			r.mu.Unlock()
 			var pingTasks sync.WaitGroup
-			for _, link := range ready {
+			for _, link := range silence.retire(ready) {
 				pingTasks.Add(1)
 				go func(link *tcpLink) {
 					defer pingTasks.Done()
@@ -585,8 +585,7 @@ func (r *replicaLinks) startHeartbeat() {
 					r.client.mtx.Lock()
 					fence := r.client.sessionFence
 					r.client.mtx.Unlock()
-					_, err := r.client.readOnLink(pingCtx, link, command.PingCode, nil, nil)
-					if isSessionError(err) {
+					if err := r.client.probeLink(pingCtx, link); isSessionError(err) {
 						r.client.recoverSession(fence)
 					}
 				}(link)
@@ -603,6 +602,51 @@ func (r *replicaLinks) stopHeartbeat() {
 		r.heartbeatCancel()
 		r.heartbeatCancel = nil
 	}
+}
+
+// silenceWatch finds, at each tick of one heartbeat, the links that went
+// silent. A replica that came back at a new address leaves the old connection
+// open for as long as TCP retransmits, and nothing sent on it is answered.
+//
+// A ping that fails closes no link. The server can answer a ping late, or
+// refuse it while its queue is full, and the link still carries the requests
+// that wait on it. Every byte that the link reads counts, a refusal and the
+// reply to another request too. The heartbeat pings every ready link at each
+// tick, so only a link whose peer is gone, or whose writer cannot send, reads
+// nothing for the whole timeout.
+type silenceWatch struct {
+	timeout time.Duration
+	// readings holds, for each link of the last tick, the tick that last saw
+	// the link read something.
+	readings map[*tcpLink]linkReading
+}
+
+// linkReading is how many reads a link had counted at a tick.
+type linkReading struct {
+	heard uint64
+	at    time.Time
+}
+
+// retire closes the links of ready that read nothing for the timeout, so that
+// their slots dial again, and returns the links to ping.
+func (w *silenceWatch) retire(ready []*tcpLink) []*tcpLink {
+	now := time.Now()
+	readings := make(map[*tcpLink]linkReading, len(ready))
+	kept := ready[:0]
+	for _, link := range ready {
+		reading, watched := w.readings[link]
+		if heard := link.heard.Load(); !watched || heard != reading.heard {
+			reading = linkReading{heard: heard, at: now}
+		}
+		if now.Sub(reading.at) >= w.timeout {
+			link.close(ierror.ErrTransientNotCommitted)
+			continue
+		}
+		readings[link] = reading
+		kept = append(kept, link)
+	}
+	w.readings = readings
+	return kept
 }
 
 func (r *replicaLinks) disconnect(wait bool) {

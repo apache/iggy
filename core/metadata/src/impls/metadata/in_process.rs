@@ -22,11 +22,12 @@ use super::{
     unreplayable_secret_refusal, validate_partitions_limit,
 };
 use crate::impls::metadata::MetadataCutSeal;
-use crate::impls::metadata::placement_admission::pending_headers;
+use crate::impls::metadata::placement_admission::{changes_placement, has_pending};
 use crate::stm::StateMachine;
 use crate::stm::cluster::{BootstrapPhase, NodeBinding};
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::shadow::ShadowTopicRequest;
+use crate::stm::store_duties::new_duty_holder;
 use crate::stm::stream::TruncatePartitionRequest;
 use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
 use consensus::Sequencer;
@@ -114,13 +115,30 @@ where
         if !(consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring()) {
             return Err(MetadataSubmitError::NotPrimary);
         }
+        if !is_settled_primary(consensus) {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        let refusal = |error| {
+            if matches!(
+                error,
+                MetadataSubmitError::Unauthenticated
+                    | MetadataSubmitError::ClientIdOwnedByAnotherUser
+            ) && (!consensus.has_quorum_lease()
+                || consensus.has_observed_newer_view()
+                || consensus.is_transferring())
+            {
+                MetadataSubmitError::NotCaughtUp
+            } else {
+                error
+            }
+        };
         if is_caught_up_primary(consensus) {
             if !self.accepts_registration_proof(
                 user_id,
                 &registration.credential,
                 consensus.clock_realtime_micros(),
             ) {
-                return Err(MetadataSubmitError::Unauthenticated);
+                return Err(refusal(MetadataSubmitError::Unauthenticated));
             }
             let table = self.client_table.borrow();
             match table.registered_session(
@@ -135,7 +153,7 @@ where
                         watermark: table.get_watermark(client_id).unwrap_or(0),
                     });
                 }
-                Err(_) => return Err(MetadataSubmitError::ClientIdOwnedByAnotherUser),
+                Err(_) => return Err(refusal(MetadataSubmitError::ClientIdOwnedByAnotherUser)),
                 Ok(None) => {}
             }
             if !consensus.has_retry_capacity(&table, client_id) {
@@ -173,6 +191,7 @@ where
             registration,
             consensus.clock_realtime_micros(),
         )
+        .map_err(refusal)
     }
 
     pub(super) fn accepts_registration_proof(
@@ -388,10 +407,7 @@ where
             (consensus.commit_min()..consensus.commit_max())
                 .all(|previous_op| pipeline.entry_by_op(previous_op + 1).is_some())
         });
-        if consensus.has_ceded_primaryship()
-            || consensus.commit_max() < consensus.recovery_barrier()
-            || !committed_in_pipeline
-        {
+        if !is_settled_primary(consensus) || !committed_in_pipeline {
             return Err(MetadataSubmitError::NotCaughtUp);
         }
 
@@ -912,6 +928,13 @@ where
                 .map_err(|_| MetadataSubmitError::InProgress)?;
         }
         self.check_departing_duties(request)?;
+        if self
+            .mux_stm
+            .streams()
+            .read(|inner| inner.cluster.closes_release_cycle(request))
+        {
+            return Ok(false);
+        }
         let mut report = *request;
         if let ReportClusterTransitionRequest::StoreDuty {
             node,
@@ -929,15 +952,20 @@ where
             }) else {
                 return Ok(false);
             };
-            // ObjectsSettled omits the disk. Its fence must still be current
-            // when the operation gets the next position in the log.
-            if matches!(duty, WireStoreDuty::ObjectsSettled { .. })
-                && self
+            // ObjectsSettled omits the disk, so apply cannot check its fence. No
+            // uncommitted operation may move the fence before this one applies.
+            if matches!(duty, WireStoreDuty::ObjectsSettled { .. }) {
+                let consensus = self
                     .consensus
                     .as_ref()
-                    .is_some_and(|group| group.commit_min() != group.sequencer().current_sequence())
-            {
-                return Err(MetadataSubmitError::NotCaughtUp);
+                    .ok_or(MetadataSubmitError::NotPrimary)?;
+                let moves_fence = has_pending(consensus, |header| {
+                    changes_placement(header) || header.operation == Operation::UpdateTopicResolved
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?;
+                if moves_fence {
+                    return Err(MetadataSubmitError::NotCaughtUp);
+                }
             }
             report = ReportClusterTransitionRequest::StoreDuty { node, duty };
         }
@@ -949,7 +977,9 @@ where
 
     /// Refuse a report that gives a store duty to a voter that the open
     /// metadata transition removes, and the cut while such a voter holds one.
-    /// A cut also waits for each uncommitted op that can start one.
+    /// Such a report also waits for each uncommitted cluster change, which can
+    /// remove that voter. A cut waits for each uncommitted op that can start a
+    /// duty.
     fn check_departing_duties(
         &self,
         report: &ReportClusterTransitionRequest,
@@ -979,21 +1009,27 @@ where
             }
             return Err(MetadataSubmitError::DepartingVoterDuty(node));
         }
-        let removes = cut && streams.read(|inner| inner.cluster.departing_voters() != 0);
-        if removes {
-            let changes = pending_headers(consensus, |header| {
-                matches!(
-                    header.operation,
-                    Operation::CreateTopicWithAssignments
-                        | Operation::UpdateTopicResolved
-                        | Operation::ShadowTopic
-                        | Operation::ManageClusterResolved
-                )
-            })
-            .map_err(|_| MetadataSubmitError::NotCaughtUp)?;
-            if !changes.is_empty() {
-                return Err(MetadataSubmitError::NotCaughtUp);
-            }
+        let waits = if cut {
+            streams.read(|inner| inner.cluster.departing_voters() != 0)
+                && has_pending(consensus, |header| {
+                    matches!(
+                        header.operation,
+                        Operation::CreateTopicWithAssignments
+                            | Operation::UpdateTopicResolved
+                            | Operation::ShadowTopic
+                            | Operation::ManageClusterResolved
+                    )
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?
+        } else {
+            new_duty_holder(report).is_some()
+                && has_pending(consensus, |header| {
+                    header.operation == Operation::ManageClusterResolved
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?
+        };
+        if waits {
+            return Err(MetadataSubmitError::NotCaughtUp);
         }
         Ok(())
     }

@@ -33,7 +33,7 @@ use iggy_binary_protocol::requests::cluster::{WireClusterAction, WirePromoteMeta
 use iggy_common::StorageIncarnation;
 use journal::Journal;
 use journal::superblock::SuperblockStore;
-use metadata::stm::cluster::{ClusterHistoryLimit, NodeBinding};
+use metadata::stm::cluster::{ClusterHistoryLimit, MetadataTransitionRecord, NodeBinding};
 use metadata::stm::placement_operation::PlacementPhase;
 use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
 use std::cell::Cell;
@@ -272,19 +272,23 @@ fn given_a_voter_that_missed_the_cut_when_the_history_drops_its_transition_shoul
         start_learner(&mut sim, &client, 4);
         sim.replica_crash(LAGGING);
         let promotion = promote(&mut sim, &client, 10, &[3, 4]);
-        let live = [0u8, 1, 3, 4];
-        wait(&mut sim, |sim| {
-            live.iter().all(|node| {
-                epoch(sim, *node) == 1
-                    && streams(sim, usize::from(*node))
-                        .cluster_state()
-                        .metadata_transitions[&promotion]
-                        .is_confirmed()
+        let confirmed = |sim: &Simulator, nodes: &[u8], operation: u64| {
+            nodes.iter().all(|node| {
+                streams(sim, usize::from(*node))
+                    .cluster_state()
+                    .metadata_transitions
+                    .get(&operation)
+                    .is_some_and(MetadataTransitionRecord::is_confirmed)
             })
-        });
+        };
+        wait(&mut sim, |sim| confirmed(sim, &[0, 1, 3, 4], promotion));
+        // The newest cut always stays, so a later one has to take its place.
+        let later_change = remove(&mut sim, &client, 11, 4, 0);
+        let live = [0u8, 1, 3];
+        wait(&mut sim, |sim| confirmed(sim, &live, later_change));
         // A target behind the stopped voter holds at Authorized until it is cancelled.
         for cycle in 0..6 {
-            let removal = remove(&mut sim, &client, 100 + 2 * cycle, 4, LAGGING);
+            let removal = remove(&mut sim, &client, 100 + 2 * cycle, 3, LAGGING);
             let _cancelled = manage(
                 &mut sim,
                 &client,
@@ -294,6 +298,14 @@ fn given_a_voter_that_missed_the_cut_when_the_history_drops_its_transition_shoul
                 },
             );
         }
+        wait(&mut sim, |sim| {
+            live.iter().all(|node| {
+                !streams(sim, usize::from(*node))
+                    .cluster_state()
+                    .metadata_transitions
+                    .contains_key(&promotion)
+            })
+        });
         let missed = sim.replicas[usize::from(LAGGING)]
             .metadata_journal
             .last_op()
@@ -320,7 +332,7 @@ fn given_a_voter_that_missed_the_cut_when_the_history_drops_its_transition_shoul
         sim.replica_restart(LAGGING);
         drive_membership(&sim, LAGGING);
         assert_eq!(epoch(&sim, LAGGING), 0);
-        wait(&mut sim, |sim| settled(sim, 1, &[0, 1, 2, 3, 4]));
+        wait(&mut sim, |sim| settled(sim, 2, &[0, 1, 2, 3]));
         let leader = sim.metadata_primary_index().expect("target primary");
         let write = commit_write(
             &mut sim,
@@ -397,6 +409,57 @@ fn given_a_learner_that_stops_right_after_it_followed_when_the_voters_change_aga
     drive_membership(&sim, UNNAMED);
     wait_for_learner(&mut sim, &client, UNNAMED, "after-two-changes");
     assert_eq!(epoch(&sim, UNNAMED), 2);
+}
+
+#[test]
+fn given_a_stopped_learner_when_every_voter_it_knows_is_replaced_should_follow_the_new_voters() {
+    for evicted in [false, true] {
+        let directory = tempfile::tempdir().expect("a directory for the snapshots");
+        let (mut sim, client) = if evicted {
+            checkpointing_voters(24_613, directory.path())
+        } else {
+            initial_voters(24_613)
+        };
+        start_learner(&mut sim, &client, PROMOTED);
+        start_learner(&mut sim, &client, UNNAMED);
+        wait_for_learner(&mut sim, &client, UNNAMED, "before-the-stop");
+        sim.replica_crash(UNNAMED);
+        let missed = sim.replicas[usize::from(UNNAMED)]
+            .metadata_journal
+            .last_op()
+            .expect("the ops before the crash");
+        promote(&mut sim, &client, 10, &[PROMOTED]);
+        wait_for_voters(&mut sim, 1, &[0, 1, 2, PROMOTED]);
+        for (index, voters) in [&[0, 1, PROMOTED][..], &[0, PROMOTED], &[PROMOTED]]
+            .into_iter()
+            .enumerate()
+        {
+            let removed = 2 - u8::try_from(index).expect("three voters");
+            let request = 11 + u128::from(removed);
+            remove(&mut sim, &client, request, removed, PROMOTED);
+            wait_for_voters(&mut sim, 2 + index as u64, voters);
+            wait(&mut sim, |sim| sim.is_crashed(removed));
+        }
+        if evicted {
+            sim.set_metadata_journal_slots(80);
+            for index in 0..40 {
+                let stream = client.create_stream(&format!("filler-{index}"));
+                commit_write(&mut sim, client.client_id(), PROMOTED, stream);
+            }
+            wait(&mut sim, |sim| {
+                sim.replicas[usize::from(PROMOTED)]
+                    .metadata_journal
+                    .snapshot_op()
+                    > missed + 1
+            });
+        }
+
+        sim.replica_restart(UNNAMED);
+        drive_membership(&sim, UNNAMED);
+        assert_eq!(epoch(&sim, UNNAMED), 0);
+        wait_for_learner(&mut sim, &client, UNNAMED, "after-the-swap");
+        assert_eq!(epoch(&sim, UNNAMED), 4);
+    }
 }
 
 #[test]
@@ -663,7 +726,7 @@ fn wait_for_voters(sim: &mut Simulator, target_epoch: u64, voters: &[u8]) {
                     .metadata_transitions
                     .values()
                     .next_back()
-                    .is_some_and(metadata::stm::cluster::MetadataTransitionRecord::is_confirmed)
+                    .is_some_and(MetadataTransitionRecord::is_confirmed)
             })
     });
 }

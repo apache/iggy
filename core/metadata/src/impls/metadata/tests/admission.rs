@@ -1004,14 +1004,7 @@ fn given_a_pending_topic_create_when_cutting_a_voter_removal_should_wait_for_the
     let consensus = metadata.consensus.as_ref().unwrap();
     consensus.sequencer().set_sequence(1);
     consensus.restore_commit_state(1, 1);
-    let create = build_prepare_message(
-        consensus,
-        &RoutedRequestHeader::default(),
-        Operation::CreateTopicWithAssignments,
-        &[],
-    );
-    consensus.sequencer().set_sequence(create.header().op);
-    consensus.pipeline_message(PlaneKind::Metadata, &create);
+    leave_pending(consensus, Operation::CreateTopicWithAssignments);
     assert_eq!(
         metadata
             .submit_report_cluster_transition_in_process(&cut)
@@ -1030,7 +1023,7 @@ fn given_a_pending_topic_create_when_cutting_a_voter_removal_should_wait_for_the
 }
 
 #[test]
-fn given_a_dead_heir_when_the_primary_releases_it_should_settle_its_objects_once_the_log_is_idle() {
+fn given_a_dead_heir_when_releasing_it_should_wait_only_for_pending_ops_that_can_move_its_fence() {
     let metadata = primary_with_clients(
         NoopBus,
         UsersInner::new().into(),
@@ -1049,27 +1042,31 @@ fn given_a_dead_heir_when_the_primary_releases_it_should_settle_its_objects_once
             incarnation: 0x11,
         },
     };
-    let pending = build_prepare_message(
-        consensus,
-        &RoutedRequestHeader::default(),
-        Operation::CreateStream,
-        &[],
-    );
-    consensus.sequencer().set_sequence(pending.header().op);
-    consensus.pipeline_message(PlaneKind::Metadata, &pending);
-    assert_eq!(
-        metadata
-            .submit_report_cluster_transition_in_process(&release)
-            .now_or_never(),
-        Some(Err(MetadataSubmitError::NotCaughtUp))
-    );
-    assert_eq!(consensus.pipeline_len(), 1);
-
-    drop_uncommitted_suffix(consensus);
     let settled = ReportClusterTransitionRequest::StoreDuty {
         node: 1,
         duty: WireStoreDuty::ObjectsSettled { successor: Some(2) },
     };
+    for operation in [
+        Operation::UpdateTopicResolved,
+        Operation::CreateTopicWithAssignments,
+        Operation::DeletePartitions,
+        Operation::ManageClusterResolved,
+        Operation::BindClusterNode,
+        Operation::ReportClusterTransition,
+    ] {
+        leave_pending(consensus, operation);
+        assert_eq!(
+            metadata
+                .submit_report_cluster_transition_in_process(&release)
+                .now_or_never(),
+            Some(Err(MetadataSubmitError::NotCaughtUp)),
+            "{operation:?}"
+        );
+        assert_eq!(consensus.pipeline_len(), 1);
+        drop_uncommitted_suffix(consensus);
+    }
+
+    leave_pending(consensus, Operation::CreateStream);
     let expected = build_prepare_message(
         consensus,
         &RoutedRequestHeader::default(),
@@ -1080,10 +1077,16 @@ fn given_a_dead_heir_when_the_primary_releases_it_should_settle_its_objects_once
         metadata
             .submit_report_cluster_transition_in_process(&release)
             .now_or_never(),
-        None
+        None,
+        "a new stream cannot move the fence"
     );
-    assert_eq!(consensus.pipeline_len(), 1);
-    let submitted = consensus.with_pipeline(|pipeline| pipeline.head().unwrap().header);
+    assert_eq!(consensus.pipeline_len(), 2);
+    let submitted = consensus.with_pipeline(|pipeline| {
+        pipeline
+            .entry_by_op(expected.header().op)
+            .expect("the settlement")
+            .header
+    });
     assert_eq!(
         (submitted.operation, submitted.checksum_body),
         (
@@ -1091,6 +1094,89 @@ fn given_a_dead_heir_when_the_primary_releases_it_should_settle_its_objects_once
             expected.header().checksum_body
         )
     );
+}
+
+#[test]
+fn given_a_pending_cluster_change_when_a_report_names_a_duty_holder_should_wait_for_it() {
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        movable(),
+        1,
+        [FIRST_CLIENT],
+    );
+    metadata.set_static_roster(3);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let submit = |node, duty| {
+        metadata
+            .submit_report_cluster_transition_in_process(
+                &ReportClusterTransitionRequest::StoreDuty { node, duty },
+            )
+            .now_or_never()
+    };
+    let names_a_holder = [
+        (1, WireStoreDuty::ObjectsSettled { successor: Some(3) }),
+        (3, WireStoreDuty::Claimed),
+        (3, WireStoreDuty::TransferClaim),
+        (3, WireStoreDuty::ReplaceClaimSuccessor),
+    ];
+
+    for (node, duty) in names_a_holder {
+        leave_pending(consensus, Operation::ManageClusterResolved);
+        assert_eq!(
+            submit(node, duty),
+            Some(Err(MetadataSubmitError::NotCaughtUp)),
+            "the pending change can remove voter 3: {duty:?}"
+        );
+        assert_eq!(consensus.pipeline_len(), 1);
+        drop_uncommitted_suffix(consensus);
+
+        leave_pending(consensus, Operation::ReportClusterTransition);
+        assert_eq!(submit(node, duty), None, "{duty:?}");
+        assert_eq!(consensus.pipeline_len(), 2);
+        drop_uncommitted_suffix(consensus);
+    }
+    leave_pending(consensus, Operation::ManageClusterResolved);
+    assert_eq!(
+        submit(1, WireStoreDuty::ObjectsSettled { successor: None }),
+        None,
+        "nobody takes a duty over"
+    );
+}
+
+#[test]
+fn given_a_settlement_that_closes_a_release_cycle_when_submitted_should_refuse_it() {
+    let mut streams = movable();
+    inherit_objects(&mut streams);
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        streams,
+        1,
+        [FIRST_CLIENT],
+    );
+    metadata.set_static_roster(3);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    for (successor, expected, pipelined) in [(0, Some(Ok(false)), 0), (2, None, 1)] {
+        let settled = ReportClusterTransitionRequest::StoreDuty {
+            node: 1,
+            duty: WireStoreDuty::ObjectsSettled {
+                successor: Some(successor),
+            },
+        };
+        assert_eq!(
+            metadata
+                .submit_report_cluster_transition_in_process(&settled)
+                .now_or_never(),
+            expected,
+            "successor {successor}"
+        );
+        assert_eq!(consensus.pipeline_len(), pipelined);
+    }
 }
 
 #[test]
@@ -1109,14 +1195,7 @@ fn given_a_pending_topic_create_when_admitting_a_voter_removal_should_ask_for_a_
     let consensus = metadata.consensus.as_ref().unwrap();
     consensus.sequencer().set_sequence(1);
     consensus.restore_commit_state(1, 1);
-    let create = build_prepare_message(
-        consensus,
-        &RoutedRequestHeader::default(),
-        Operation::CreateTopicWithAssignments,
-        &[],
-    );
-    consensus.sequencer().set_sequence(create.header().op);
-    consensus.pipeline_message(PlaneKind::Metadata, &create);
+    leave_pending(consensus, Operation::CreateTopicWithAssignments);
     let admitted = || {
         metadata
             .prepare_request(pat_request(
@@ -1250,6 +1329,13 @@ fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refu
         let consensus = metadata.consensus.as_ref().expect("metadata group");
         assert_eq!(consensus.pipeline_len(), usize::from(!refused));
     }
+}
+
+/// Prepare `operation` after the last op and leave it uncommitted.
+fn leave_pending(consensus: &VsrConsensus<NoopBus>, operation: Operation) {
+    let pending = build_prepare_message(consensus, &RoutedRequestHeader::default(), operation, &[]);
+    consensus.sequencer().set_sequence(pending.header().op);
+    consensus.pipeline_message(PlaneKind::Metadata, &pending);
 }
 
 fn voter_removal(expected_revision: u64, node: u8) -> Vec<u8> {

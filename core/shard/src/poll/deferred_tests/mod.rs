@@ -27,7 +27,7 @@
 use super::*;
 use crate::poll::completion::PollCompletionLane;
 use crate::poll::test_support::{
-    PollTestMetadata, commit_messages, delete_history, install_group_owner,
+    PollTestMetadata, commit_messages, delete_history, grant_quorum_lease, install_group_owner,
     partition_with_messages, partition_with_messages_at_revision, primary_with_pending_view_write,
     store_consumer_offset,
 };

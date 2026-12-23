@@ -2605,7 +2605,7 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
     )?;
     metadata.mux_stm.streams().read(|inner| {
         let record = inner.cluster.placement(operation)?;
-        let (status, blocker) = placement_status(inner, record, Some(&context), None);
+        let (status, blocker) = placement_status(inner, record, Some(&context), &[]);
         Some((status.stop, blocker))
     })
 }

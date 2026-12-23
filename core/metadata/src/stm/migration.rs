@@ -2202,7 +2202,9 @@ impl ClusterState {
             | ReportClusterTransitionRequest::FinishActivation { .. }
             | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }
             | ReportClusterTransitionRequest::AbandonedDonorsReleased { .. }
-            | ReportClusterTransitionRequest::MetadataTransitionPruned { .. } => {
+            | ReportClusterTransitionRequest::MetadataTransitionPruned { .. }
+            | ReportClusterTransitionRequest::ReleasedDiskRecorded { .. }
+            | ReportClusterTransitionRequest::StoreReleaseDropped { .. } => {
                 return Err(ReportClusterTransitionResult::InvalidCommand);
             }
         };

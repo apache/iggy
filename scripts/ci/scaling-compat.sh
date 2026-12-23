@@ -629,7 +629,7 @@ for edge in 4 11 12 13 14 15; do
   esac
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 22 edge.15 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 22 edge.16 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence

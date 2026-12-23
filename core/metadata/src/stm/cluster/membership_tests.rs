@@ -17,6 +17,7 @@
 
 use super::tests::*;
 use super::*;
+use crate::cluster_evidence::TargetVoters;
 use crate::stm::activation::SOURCE_RELEASE_LEVEL;
 use crate::stm::result::ReportClusterTransitionResult;
 use crate::stm::stream::PlacementIndex;
@@ -96,8 +97,9 @@ fn given_each_voter_change_when_planning_should_name_its_target_required_count_a
             .proposed_metadata_target(&action, STATIC_ROSTER, &inner);
         assert_eq!(planned, Some((members.to_vec(), primary)), "{name}");
 
-        let refused = metadata_target_quorum_check(members, primary, node_mask(live))
-            .expect_err("a missing quorum refuses");
+        let refused =
+            metadata_target_quorum_check(members, primary, TargetVoters::ready(node_mask(live)))
+                .expect_err("a missing quorum refuses");
         assert_eq!(refused.required_quorum, required, "{name}");
         assert_eq!(refused.missing_members, missing, "{name}");
         let message = refused.to_string();
@@ -107,7 +109,7 @@ fn given_each_voter_change_when_planning_should_name_its_target_required_count_a
             "{name}: {message}"
         );
         assert_eq!(
-            metadata_target_quorum_check(members, primary, node_mask(members)),
+            metadata_target_quorum_check(members, primary, TargetVoters::ready(node_mask(members))),
             Ok(()),
             "{name}"
         );
@@ -590,13 +592,254 @@ fn given_a_full_transition_history_when_replaying_an_authorization_should_drop_t
     inner.cluster.validate().expect("valid history");
 }
 
+#[test]
+fn given_any_transition_history_when_choosing_a_record_to_drop_should_match_the_lookup_per_record()
+{
+    let phases = [
+        BootstrapPhase::Cancelled,
+        BootstrapPhase::Confirmed {
+            cut_op: 1,
+            target_view: 0,
+            confirm_op: 2,
+        },
+        BootstrapPhase::Confirmed {
+            cut_op: 1,
+            target_view: 0,
+            confirm_op: 2,
+        },
+        BootstrapPhase::Cut {
+            cut_op: 1,
+            cut_view: 0,
+            target_view: 0,
+        },
+        BootstrapPhase::Authorized,
+    ];
+    let base = learner_fixture();
+    let template = {
+        let mut inner = base.clone();
+        let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+        inner.cluster.metadata_transitions[&20].clone()
+    };
+    let admission = base
+        .cluster
+        .admissions
+        .values()
+        .next()
+        .expect("the learner's admission")
+        .clone();
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = |bound: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % bound
+    };
+    let mut dropped = BTreeSet::new();
+    for _ in 0..4_000 {
+        let mut cluster = base.cluster.clone();
+        cluster.admissions.clear();
+        cluster.metadata_transitions.clear();
+        for operation_id in 1..=next(9) {
+            if next(4) == 0 {
+                let mut admission = admission.clone();
+                admission.slot = ClusterNodeId::try_from(u8::try_from(next(5)).expect("a slot"))
+                    .expect("a slot in range");
+                admission.state = if next(3) == 0 {
+                    AdmissionState::Released
+                } else {
+                    AdmissionState::Bound
+                };
+                let _: Option<_> = cluster.admissions.insert(operation_id, admission);
+                continue;
+            }
+            let mut configuration = |epoch| {
+                let members: Vec<u8> = (0..5).filter(|_| next(2) == 0).collect();
+                let incarnations = members
+                    .iter()
+                    .map(|node| {
+                        StorageIncarnation::from(
+                            0x10 + u128::from(*node) + 0x10 * u128::from(next(2)),
+                        )
+                    })
+                    .collect();
+                StoredConfiguration {
+                    epoch,
+                    members,
+                    incarnations,
+                }
+            };
+            let source = configuration(operation_id - 1);
+            let target = configuration(operation_id);
+            let phase = phases[usize::try_from(next(phases.len() as u64)).expect("a phase")];
+            let _: Option<_> = cluster.metadata_transitions.insert(
+                operation_id,
+                MetadataTransitionRecord {
+                    operation_id,
+                    source,
+                    target,
+                    phase,
+                    ..template.clone()
+                },
+            );
+        }
+
+        let chosen = cluster.oldest_prunable_transition();
+
+        assert_eq!(chosen, prunable_by_lookup(&cluster), "{cluster:?}");
+        let _: bool = dropped.insert(chosen);
+    }
+    assert!(dropped.len() > 5, "the histories vary: {dropped:?}");
+}
+
+/// The rule that [`ClusterState::oldest_prunable_transition`] follows, with a
+/// search of the whole history for each record.
+fn prunable_by_lookup(cluster: &ClusterState) -> Option<u64> {
+    let newest_cut = cluster
+        .metadata_transitions
+        .values()
+        .rev()
+        .find(|record| record.is_cut())
+        .map(|record| record.operation_id);
+    let proves_removal = |record: &MetadataTransitionRecord| {
+        record.is_cut()
+            && record
+                .source
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| !record.target.members.contains(node))
+                .any(|(index, node)| {
+                    let disk = if record.source.epoch == 0 {
+                        cluster.static_binding(*node)
+                    } else {
+                        record.source.incarnations.get(index).copied()
+                    };
+                    disk.and_then(|disk| cluster.metadata_removal_of(*node, disk))
+                        .is_some_and(|removal| removal.operation_id == record.operation_id)
+                })
+    };
+    let prunable = || {
+        cluster.metadata_transitions.values().filter(|record| {
+            !record.is_open()
+                && Some(record.operation_id) != newest_cut
+                && !cluster.holds_current_removal(record)
+        })
+    };
+    prunable()
+        .find(|record| !proves_removal(record))
+        .or_else(|| prunable().next())
+        .map(|record| record.operation_id)
+}
+
+#[test]
+fn given_a_released_disk_when_both_histories_drop_it_should_never_bind_to_its_slot_again() {
+    let mut inner = learner_fixture();
+    let old_disk = StorageIncarnation::from(0x13_u128);
+    release_node(&mut inner, 20, 3);
+    assert_eq!(
+        inner.cluster_cleanup(),
+        Some(ReportClusterTransitionRequest::ReleasedDiskRecorded {
+            node: 3,
+            incarnation: 0x13,
+        })
+    );
+    let revision = inner.cluster.revision;
+    make_room(&mut inner, 22);
+    assert_eq!(inner.cluster_cleanup(), None);
+    assert_eq!(
+        inner.cluster.released_disks,
+        BTreeSet::from([(3, old_disk)])
+    );
+    assert_eq!(inner.cluster.revision, revision);
+    let repeated = ReportClusterTransitionRequest::ReleasedDiskRecorded {
+        node: 3,
+        incarnation: 0x13,
+    };
+    assert_eq!(
+        report(&mut inner, repeated, 23).code,
+        0,
+        "a repeated record"
+    );
+
+    inner.cluster.placements.clear();
+    inner.cluster.admissions.clear();
+    inner.cluster.requests.clear();
+    assert!(inner.cluster.is_released_disk(3, old_disk));
+    assert_eq!(report(&mut inner, repeated, 24).code, 0, "a late repeat");
+    for (operation, disk, refused) in [(30, 0x13, true), (32, 0x23, false)] {
+        let admission = admission_request(
+            u128::from(operation),
+            inner.cluster.revision,
+            Some(3),
+            EXPIRES_US,
+        );
+        let _: ManageClusterResponse = reply(&apply_at(&mut inner, &admission, client(operation)));
+        let bound =
+            inner
+                .cluster
+                .bind(&bind(operation, disk), &server(operation + 1), at(START_US));
+        assert_eq!(bound.code != 0, refused, "disk {disk:#x}: {}", bound.code);
+        if refused {
+            inner.cluster.admissions.clear();
+            inner.cluster.requests.clear();
+        }
+    }
+    inner.cluster.validate().expect("valid released disks");
+}
+
+#[test]
+fn given_a_disk_that_no_history_released_when_recording_its_release_should_refuse() {
+    let mut inner = learner_fixture();
+    for (node, disk) in [(3, 0x13), (0, 0x10), (3, 0x99)] {
+        let step = ReportClusterTransitionRequest::ReleasedDiskRecorded {
+            node,
+            incarnation: disk,
+        };
+        assert_ne!(
+            report(&mut inner, step, 20).code,
+            0,
+            "node {node}, disk {disk:#x}"
+        );
+    }
+    assert!(inner.cluster.released_disks.is_empty());
+}
+
+#[test]
+fn given_the_first_disk_of_a_static_slot_when_its_receipt_is_gone_should_still_count_as_released() {
+    let inner = learner_fixture();
+    let first = inner
+        .cluster
+        .static_binding(0)
+        .expect("a bound static node");
+
+    assert!(inner.cluster.placements.is_empty());
+    assert!(inner.cluster.is_released_disk(0, first));
+    assert!(
+        !inner
+            .cluster
+            .is_released_disk(0, StorageIncarnation::from(0x99_u128))
+    );
+}
+
+fn release_node(inner: &mut StreamsInner, op: u64, node: u8) {
+    let release = resolved_request(
+        u128::from(op),
+        inner.cluster.revision,
+        WireClusterAction::EvacuateNode { node },
+    );
+    let _: ManageClusterResponse = reply(&apply_at(inner, &release, client(op)));
+    inner
+        .advance_placement(op, op, WirePlacementStep::Settle, op + 1, START_US)
+        .expect("the evacuation settles");
+}
+
 fn transitions(inner: &StreamsInner) -> Vec<u64> {
     inner.cluster.metadata_transitions.keys().copied().collect()
 }
 
-/// Apply the step that the metadata primary proposes for a full history.
+/// Apply each step that the metadata primary proposes to clean up.
 fn make_room(inner: &mut StreamsInner, op: u64) {
-    if let Some(step) = inner.cluster_cleanup() {
+    while let Some(step) = inner.cluster_cleanup() {
         assert_eq!(report(inner, step, op).code, 0);
     }
 }

@@ -43,6 +43,7 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::ops::ControlFlow;
 use std::time::Instant;
 use tracing::warn;
 
@@ -79,23 +80,10 @@ where
             .consensus
             .as_ref()
             .ok_or(IggyError::TransientNotAccepted)?;
-        let changes = pending_headers(consensus, |header| {
-            changes_membership(header)
-                || matches!(
-                    header.operation,
-                    Operation::CreateTopicWithAssignments
-                        | Operation::CreatePartitionsWithAssignments
-                        | Operation::ShadowTopic
-                        | Operation::CompleteLifecycle
-                        | Operation::DeleteStream
-                        | Operation::DeleteTopic
-                        | Operation::DeletePartitions
-                )
-        })?;
-        if changes.is_empty() {
-            Ok(())
-        } else {
+        if has_pending(consensus, changes_placement)? {
             Err(IggyError::TransientNotAccepted)
+        } else {
+            Ok(())
         }
     }
 
@@ -591,6 +579,22 @@ where
     }
 }
 
+/// Whether `header` can change the members of the cluster, or which nodes store
+/// a copy.
+pub(super) const fn changes_placement(header: &PrepareHeader) -> bool {
+    changes_membership(header)
+        || matches!(
+            header.operation,
+            Operation::CreateTopicWithAssignments
+                | Operation::CreatePartitionsWithAssignments
+                | Operation::ShadowTopic
+                | Operation::CompleteLifecycle
+                | Operation::DeleteStream
+                | Operation::DeleteTopic
+                | Operation::DeletePartitions
+        )
+}
+
 const fn changes_membership(header: &PrepareHeader) -> bool {
     matches!(
         header.operation,
@@ -611,22 +615,58 @@ where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
+    let mut headers = Vec::new();
+    visit_pending(consensus, |header| {
+        if keep(header) {
+            headers.push(*header);
+        }
+        ControlFlow::Continue(())
+    })
+    .map(|_| headers)
+}
+
+/// Whether an op prepared after `commit_min` matches. Refuses while an op that
+/// could match is missing from the pipeline.
+pub(super) fn has_pending<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    matches: impl Fn(&PrepareHeader) -> bool,
+) -> Result<bool, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    visit_pending(consensus, |header| {
+        if matches(header) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .map(|visited| visited.is_break())
+}
+
+fn visit_pending<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    mut visit: impl FnMut(&PrepareHeader) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
     consensus.with_pipeline(|pipeline| {
         let committed = consensus.commit_min();
         let sequence = consensus.sequencer().current_sequence();
         if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
             return Err(IggyError::TransientNotAccepted);
         }
-        let mut headers = Vec::new();
         for op in committed.saturating_add(1)..=sequence {
-            let header = pipeline
+            let entry = pipeline
                 .entry_by_op(op)
-                .ok_or(IggyError::TransientNotAccepted)?
-                .header;
-            if keep(&header) {
-                headers.push(header);
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if visit(&entry.header).is_break() {
+                return Ok(ControlFlow::Break(()));
             }
         }
-        Ok(headers)
+        Ok(ControlFlow::Continue(()))
     })
 }

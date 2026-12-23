@@ -1057,7 +1057,15 @@ The store identity object claims the prefix for one cluster. Before the first cl
 
 If the key already holds an object, the write fails. Each node reads the object back through its own store every minute, or every 5 seconds while the object is missing or the store does not answer. While the object names the node's own cluster, the node runs uploads and object deletes.
 
-While another voter leads metadata, no node claims the prefix, and each node logs the voter it waits for. Nothing moves the metadata leadership to that voter. `iggy cluster metadata` shows the leader. Restart the leader, and the next voter takes over. Repeat until the voter named in the log leads. If the owner already claimed the prefix and another node reports it missing, check that both nodes reach the same store and prefix.
+While another voter leads metadata, no node claims the prefix, and each node logs the voter it waits for. Nothing moves the metadata leadership to that voter. `iggy cluster metadata` shows the leader. Restart the leader, and the next voter takes over. Repeat until the voter named in the log leads.
+
+A restart takes a vote away, so check before each one that the cluster can spare the leader. In a group of three voters with one down, stopping the leader costs the quorum.
+
+Run `iggy cluster maintain <id>` for the leader first. Maintenance hands its metadata leadership to another voter, so skip the restart if the voter named in the log leads now. Otherwise read `iggy cluster operation --operation-id <operation>` from the metadata primary right before the stop. Stop the node only on a current assessment for it with `placement.stop.safe` set to true.
+
+After the node is back and every voter is ready, close the window with `iggy cluster cancel <operation>`. See [Stop a node](https://iggy.apache.org/docs/sdk/cluster-placement#stop-a-node).
+
+If the owner already claimed the prefix and another node reports it missing, check that both nodes reach the same store and prefix.
 
 Each shard exports two gauges for its node:
 

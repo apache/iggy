@@ -113,9 +113,9 @@ When a group's store prevents a move, `store_blocker` names the reporting node. 
 | --- | --- | --- |
 | `no_eligible_destination` | No node can take the group's copy under its factor and rack rules. | Add a node, or cancel. |
 | `failure_budget` | The step would leave the group below its margin. | Restore a node, wait, or cancel. |
-| `unavailable_voter` | A required voter is unreachable, unready or has an out-of-sync copy. With the metadata group named, the next metadata voter group cannot write and elect without the named node, so the operation has not changed the voters yet. | Check the named node and group, wait for recovery or cancel. |
+| `unavailable_voter` | A required voter is unreachable, unready or has an out-of-sync copy. Maintenance reports it for the current voters of a partition or of the metadata group when they cannot spare the node, and no voter change is involved. An operation that changes the metadata voters reports it with the metadata group when the next group cannot write and elect without the named node. That change has not reached its cut yet. | Check the named node and group, wait for recovery or cancel. |
 | `group_busy` | A move, create or delete holds the group, or the stop scan is incomplete or waiting for a current report. | Leave the node running. Wait for fresh evidence or cancel. |
-| `awaiting_metadata_membership` | The metadata voters have not reached the set the operation needs. | Wait, or cancel. |
+| `awaiting_metadata_membership` | A metadata voter change that the operation needs is authorized or running, and no voter is known to block it. Maintenance never reports it. | Wait, or cancel. |
 | `awaiting_moves` | Moves the operation started are still running. | Wait, or cancel. |
 | `primary_duties` | The node still leads partitions or the metadata group. | Wait, or cancel. |
 | `rack_loss` | Stopping the node leaves a group on one rack. | Restore a node, wait, or cancel. |

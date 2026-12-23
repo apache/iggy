@@ -285,6 +285,32 @@ async fn given_a_wrong_secret_or_an_operation_bound_to_another_disk_when_a_fresh
 }
 
 #[compio::test]
+async fn given_a_disk_that_its_slot_released_when_joining_should_ask_for_an_empty_data_directory() {
+    let directory = tempdir().expect("data directory");
+    let authority = ModelAuthority::new(SLOT);
+    authority.disk_released.set(true);
+    let seed = spawn_seed(CLUSTER_SECRET, authority.clone()).await;
+
+    let refused = join_with(&joiner_config(&directory, &[seed]), Some(SLOT), SCHEDULE)
+        .await
+        .expect_err("the seed refuses the disk");
+
+    assert!(
+        matches!(
+            &refused,
+            JoinError::DiskReleased {
+                operation_id: OPERATION,
+                slot: SLOT,
+                directory: named,
+            } if named == directory.path()
+        ),
+        "{refused}"
+    );
+    assert_eq!(authority.bound(), None);
+    assert!(!directory.path().join(JOIN_RECORD_FILE).exists());
+}
+
+#[compio::test]
 async fn given_a_join_record_of_another_slot_when_booting_should_refuse_it() {
     let directory = tempdir().expect("data directory");
     let seed = spawn_seed(CLUSTER_SECRET, ModelAuthority::new(SLOT)).await;
@@ -314,7 +340,8 @@ async fn given_a_join_record_copied_to_a_disk_of_another_identity_when_booting_s
     let [bare, minted, voter] = [(); 3].map(|()| tempdir().expect("data directory"));
     let fresh = storage_identity::load_or_mint(minted.path(), cluster_id, SLOT)
         .await
-        .expect("a freshly minted identity of the same slot");
+        .expect("a freshly minted identity of the same slot")
+        .identity;
     storage_identity::load_or_mint(voter.path(), cluster_id, 0)
         .await
         .expect("the identity of voter 0");
@@ -380,7 +407,8 @@ async fn given_another_replica_id_than_the_reserved_slot_when_joining_should_bin
     let cluster_id = auth::cluster_domain_id(&shipped_config().cluster.name);
     let identity = storage_identity::load_or_mint(directory.path(), cluster_id, SLOT)
         .await
-        .expect("identity");
+        .expect("identity")
+        .identity;
     let path = directory.path().join(STORAGE_IDENTITY_FILE);
     for bound in [None, Some(identity.storage_incarnation)] {
         let authority = ModelAuthority::new(SLOT + 1);
@@ -521,6 +549,7 @@ struct ModelAuthority {
     slot: u8,
     endpoint: ReplicaEndpoint,
     bound: RefCell<Option<StorageIncarnation>>,
+    disk_released: Cell<bool>,
     calls: Cell<usize>,
 }
 
@@ -531,6 +560,7 @@ impl ModelAuthority {
             slot,
             endpoint: ENDPOINT.parse().expect("endpoint"),
             bound: RefCell::new(None),
+            disk_released: Cell::new(false),
             calls: Cell::new(0),
         })
     }
@@ -564,6 +594,9 @@ impl JoinAuthority for ModelAuthority {
         }
         if request.endpoint != self.endpoint {
             return JoinDecision::Refused(JoinRefusal::EndpointMismatch);
+        }
+        if self.disk_released.get() {
+            return JoinDecision::Refused(JoinRefusal::DiskReleased);
         }
         if bound.is_none() {
             self.bound.replace(Some(request.storage_incarnation));

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::prepare_repair::{PreparesRequest, RepairRangeReply};
+use crate::prepare_repair::{RepairRangeReply, prepares_request};
 use crate::{IggyShard, MetadataStm, control_body_checksum, control_suffix_body_verified};
 use consensus::{
     MetadataHandle, Sequencer, StateTransferStage, VsrConsensus, verify_prepare_integrity,
@@ -39,7 +39,7 @@ use std::cell::Cell;
 #[derive(Default)]
 pub struct CutProgress {
     pub(super) pull: Cell<Option<CutPull>>,
-    leavers: Cell<EpochLeavers>,
+    entrants: Cell<EpochEntrants>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +60,6 @@ impl CutPull {
     ) -> bool {
         (self.op, self.node, self.nonce) == (envelope.op, sender, envelope.nonce)
             && envelope.replica == sender
-            && consensus.members().member(sender).is_some()
             && matches!(
                 envelope.command,
                 Command::RepairDone | Command::RangeEvicted
@@ -74,7 +73,7 @@ impl CutPull {
 
 /// The nodes seen past one configuration epoch of the metadata group.
 #[derive(Clone, Copy, Default)]
-struct EpochLeavers {
+struct EpochEntrants {
     epoch: u64,
     nodes: u32,
 }
@@ -86,7 +85,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return 0;
         };
-        let seen = self.metadata_cut.leavers.get();
+        let seen = self.metadata_cut.entrants.get();
         if seen.epoch == consensus.configuration_epoch() {
             seen.nodes
         } else {
@@ -98,7 +97,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
         };
-        self.metadata_cut.leavers.set(EpochLeavers {
+        self.metadata_cut.entrants.set(EpochEntrants {
             epoch: consensus.configuration_epoch(),
             nodes: self.nodes_past_metadata_epoch() | node_mask(&[node]),
         });
@@ -117,6 +116,9 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         }
     }
 
+    /// Ask `node`, which sent a frame of a newer epoch, for the next op out of
+    /// this epoch. The configuration that this node holds may not name `node`,
+    /// and every voter that it does name may be gone.
     pub(super) fn request_metadata_cut_history<'a>(
         &'a self,
         consensus: &'a VsrConsensus<B>,
@@ -127,18 +129,13 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
         Box::pin(async move {
-            let Some((member, node)) = self.cut_history_source(consensus, node) else {
-                return;
-            };
             if self.metadata_cut.pull.get().is_some_and(|pull| {
                 pull.transfer_epoch.is_some()
                     && self
                         .metadata_transfer
                         .borrow()
                         .as_ref()
-                        .is_some_and(|session| {
-                            consensus.members().node(session.peer) == Some(pull.node)
-                        })
+                        .is_some_and(|session| session.node == pull.node)
             }) {
                 return;
             }
@@ -162,37 +159,15 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 sent_at: now,
                 transfer_epoch: None,
             }));
-            self.send_exact_prepares_request(
-                consensus,
-                PreparesRequest {
-                    target: member,
-                    nonce,
-                    from_op: op,
-                    to_op: op,
-                    namespace: consensus.group(),
-                    partition_incarnation: 0,
-                    held_below_hole: None,
-                },
-            )
-            .await;
+            // A lost request is sent again at a later frame of the newer epoch.
+            let _: Option<()> = consensus
+                .send_to_node(
+                    node,
+                    prepares_request(consensus, nonce, op..=op, consensus.group(), 0),
+                )
+                .await
+                .ok();
         })
-    }
-
-    /// The voter that `node`'s newer epoch is asked about: `node` itself, or
-    /// each known voter in turn while this node holds a configuration that
-    /// does not name `node`.
-    fn cut_history_source(&self, consensus: &VsrConsensus<B>, node: u8) -> Option<(u8, u8)> {
-        let members = consensus.members();
-        if let Some(member) = members.member(node) {
-            return Some((member, node));
-        }
-        let known: Vec<(u8, u8)> = (0..consensus.replica_count())
-            .filter(|member| *member != consensus.replica())
-            .filter_map(|member| members.node(member).map(|voter| (member, voter)))
-            .collect();
-        let turn = self.ticks() / consensus.request_start_view_ticks().max(1);
-        let turn = usize::try_from(turn).unwrap_or_default();
-        known.get(turn.checked_rem(known.len())?).copied()
     }
 
     pub(super) fn serve_metadata_cut_history<'a>(
@@ -304,9 +279,6 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
     }
 
     async fn start_cut_transfer(&self, consensus: &VsrConsensus<B>, sender: u8, epoch: u64) {
-        let Some(peer) = consensus.members().member(sender) else {
-            return;
-        };
         if let Some(mut pull) = self.metadata_cut.pull.get() {
             pull.transfer_epoch = Some(epoch);
             self.metadata_cut.pull.set(Some(pull));
@@ -314,7 +286,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         if consensus.state_transfer_stage() == StateTransferStage::Idle {
             consensus.begin_state_transfer_await();
         }
-        self.arm_metadata_transfer(consensus, peer).await;
+        self.arm_metadata_transfer(consensus, sender).await;
     }
 
     pub(super) fn install_metadata_cut_history<'a>(
