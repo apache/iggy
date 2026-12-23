@@ -40,6 +40,7 @@ use crate::release::{ReleaseIdentity, ReleaseKey};
 use crate::supervisor::{
     ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SelectedExecutable, SlotExecutor,
 };
+pub(crate) use activation::release_change;
 use activation::release_gate;
 use iggy::prelude::ClusterOperationState;
 pub use maintenance::holds_window;

@@ -19,7 +19,7 @@ use crate::assessment::{
     Assessment, AssessmentError, AssessmentRequest, BlockerKind, ControlProof,
     DeploymentObservation, RecoveryPoint, assess,
 };
-use crate::cluster_control::{ControlError, RequestKey};
+use crate::cluster_control::{ControlError, ReleaseState, RequestKey};
 use crate::ids::{BootIdentity, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{
     ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, JournalError, JournalState,
@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
+mod activation;
 mod local;
 mod preflight;
 pub(crate) use local::rolling_inventory;
@@ -361,6 +362,10 @@ pub struct RehearsalReport {
     pub metadata: MetadataPosition,
     /// The most a clone grew while the target booted on it.
     pub growth: u64,
+    /// The release state the source build reports on the backup, absent in
+    /// journals written before it existed and for a roster that cannot activate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseState>,
 }
 
 /// A backup a restore can return to, written next to the backup generations.
@@ -396,6 +401,10 @@ pub struct StartReport {
     /// Messages the live set served after that cutoff.
     #[serde(default)]
     pub additional_messages: usize,
+    /// The release state the started set reports, absent in journals written
+    /// before it existed and for a roster that cannot activate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseState>,
 }
 
 /// What a restore swapped.
@@ -629,6 +638,11 @@ pub trait RestartExecutor: Send {
     ) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// The release state on the metadata primary of the slots still running.
+    async fn release_state(
+        &mut self,
+        plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError>;
     /// Every process using the data directory of `slot`.
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError>;
     /// Observe occupants against the launch pinned for this step.
@@ -1294,6 +1308,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 let Some(rehearsal) = &progress.rehearsal else {
                     return Ok(set_step(CoordinatedEffect::RehearseSet));
                 };
+                if let Some(recovery) = activation::rehearsed_release(coordinated, rehearsal) {
+                    return Ok(Action::Halt(recovery));
+                }
                 if let Some(action) = self.reassess(plan, backup, rehearsal, assessed)? {
                     return Ok(action);
                 }
@@ -1565,6 +1582,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 reconciled: true,
             }));
         }
+        self.check_release(plan, slot).await?;
         if !first_stop_checked
             && plan.plan.kind == CoordinatedKind::Restart
             && Progress::of(plan).stopped.is_empty()
@@ -1999,6 +2017,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             && plan.plan.kind == CoordinatedKind::Restart
             && Progress::of(plan).stopped.is_empty()
         {
+            if let Err(recovery) = self.check_release(plan, slot).await {
+                return self.halt(plan.generation, recovery);
+            }
             if let Err(error) = self
                 .executor
                 .prepare_rehearsal(&plan.plan, plan.generation)

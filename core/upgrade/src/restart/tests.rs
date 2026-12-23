@@ -21,6 +21,7 @@ use crate::assessment::{
     VolumeCapacity,
 };
 use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use crate::cluster_control::ReleaseState;
 use crate::ids::{ClusterLifetime, DiskIncarnation};
 use crate::matrix::DeploymentProfile;
 use crate::release::ActivationLevel;
@@ -32,6 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
+mod activation;
 mod preflight_resume;
 #[cfg(target_os = "linux")]
 mod scaling;
@@ -474,6 +476,8 @@ struct WorldState {
     evidence_fault: Option<EvidenceFault>,
     frontier: Option<u64>,
     pending_boot_log: BTreeMap<NodeSlot, usize>,
+    release: Option<ReleaseState>,
+    activation: Option<(usize, Moment, ReleaseState)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,6 +536,7 @@ impl World {
             let mut state = self.state();
             let index = state.calls.len();
             state.calls.push(call.clone());
+            state.activate(Moment::Before);
             let crash = state
                 .crash
                 .filter(|(at, _)| *at == index)
@@ -556,6 +561,7 @@ impl World {
     }
 
     async fn leave(&self, crash: Option<Moment>) {
+        self.state().activate(Moment::After);
         if crash == Some(Moment::After) {
             self.crash().await;
         }
@@ -650,6 +656,16 @@ impl RestartExecutor for FakeExecutor {
         }
         drop(state);
         Ok(())
+    }
+
+    async fn release_state(
+        &mut self,
+        _plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError> {
+        let crash = self.world.enter("release".to_owned()).await?;
+        let release = self.world.state().release();
+        self.world.leave(crash).await;
+        Ok(release)
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
@@ -814,6 +830,7 @@ impl RestartExecutor for FakeExecutor {
             cutoff,
             metadata: MetadataPosition(frontier),
             growth: 0,
+            release: Some(self.world.state().release()),
         })
     }
 
@@ -995,6 +1012,7 @@ impl RestartExecutor for FakeExecutor {
             wire: build.identity.key.wire.0,
             additional_messages: ledger.beyond(expected).len(),
             ledger: expected.clone(),
+            release: Some(self.world.state().release()),
         })
     }
 

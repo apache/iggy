@@ -386,7 +386,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 
 | Cause | Next action |
 | --- | --- |
-| `stop_not_safe`, `maintenance_refused` | `clear_blocker_then_resume` means clear the reported group or operation blocker before resuming. |
+| `stop_not_safe`, `maintenance_refused` | `clear_blocker_then_resume` means clear the reported group or operation blocker, such as a pending activation, before resuming. |
 | `verification_failed` | For `fix_then_resume`, let the primary, membership and readiness settle and repeat the checks with `resume`. |
 | `stop_not_safe` | For `fix_then_resume`, disable competing restart policies before resuming. |
 | `configuration_changed` | For `fix_then_resume`, restore the configuration recorded by the plan before resuming. |
@@ -396,7 +396,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `wrong_disk` | `reattach_disk_then_resume` means put the original disk back on its assigned slot. |
 | `target_start_failed` | `repair_forward_or_coordinated_restore` means correct the startup problem on the selected build or restore the complete backup. |
 | `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
-| `foreign_occupant`, `maintenance_refused` | `cancel_then_reassess` means the plan cannot continue on the cluster as it is now. Use `cancel` and `resume` to end the plan, then assess again before a new roll. |
+| `foreign_occupant`, `maintenance_refused`, `stop_not_safe`, `rehearsal_failed` | `cancel_then_reassess` means the plan cannot continue on the cluster as it is now. Use `cancel` and `resume` to end the plan, then assess again before a new plan. |
 | `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
 | `backup_failed`, `rehearsal_failed`, `preflight_refused` | For `fix_then_resume_or_cancel`, correct the reported disk, capacity, store access or configuration issue. Resume the restart or cancel to return to the source before selection. A fix that edits a stopped disk or the content of an object store needs a cancel, because the supervisor compares both with the backup before selection. |
 | `selection_unresolved` | For `reconcile_selection_then_resume`, resolve the selector conflict, run `select` and resume. A restart holds every slot stopped for this. A restore checks the selectors before its first stop, so the conflict can halt it while every slot still runs; resolve it and resume, or cancel before the first stop. |
@@ -495,6 +495,10 @@ The supervisor checks the deployment before the first stop. If that check fails,
 If dispatch may have occurred, cancellation waits for proof that the original process exited. It sends no new stop signal. Preserve the journal and reconcile the pending stop before resuming. A failed check after recovery cannot rule out an earlier shutdown request.
 
 A cancellation retains the backup directory. If no recovery record exists, inspect the reported generation directory after the plan ends and remove abandoned copies only after confirming the source is serving.
+
+Do not activate a release while a coordinated restart is open. Before each stop, while a quorum of voters still runs, the supervisor reads the activation level, any pending activation and replica authentication again and compares them with the assessment. A published activation level never goes down, so a changed level halts the plan with `stop_not_safe` and `cancel_then_reassess`. Use `cancel` to start the source build again on the stopped slots, then assess again. A pending activation halts the plan with `clear_blocker_then_resume`. Cancel the activation and use `resume`. If the activation completes first, the next check halts with `cancel_then_reassess`. If only replica authentication changed, restore the setting and use `resume`.
+
+Once too few voters run to form a quorum, the supervisor cannot read the cluster. Before selection it compares the activation level and any pending activation that the source rehearsal reports on the backup with the assessment. A difference halts the plan with `rehearsal_failed` and `cancel_then_reassess` while every slot is stopped. The completion report prints the activation level of the started cluster and says when it changed after the assessment.
 
 Before the first coordinated selection, the start gate accepts configured slots with no selector. An orphan selector blocks startup. A completed roll on a selected deployment records the new executable and reconciles every selector before reporting success. If the controller exits between those steps, use `resume` to finish selection from the recorded process starts, even if a process has since exited.
 

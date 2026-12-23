@@ -19,6 +19,13 @@ use super::{Gate, RecoveryCause, RecoveryChoice, ReleaseState};
 
 /// The halt for a release state that no longer matches the accepted plan.
 pub(super) fn release_gate(planned: &ReleaseState, current: &ReleaseState) -> Gate {
+    let (choice, detail) = release_change(planned, current);
+    Gate::Halt(RecoveryCause::MaintenanceRefused, choice, detail)
+}
+
+/// What changed between the release state a plan was accepted with and the
+/// current one, and the recovery choice that can still clear it.
+pub fn release_change(planned: &ReleaseState, current: &ReleaseState) -> (RecoveryChoice, String) {
     let mut changes = Vec::new();
     if current.activation_level != planned.activation_level {
         changes.push(format!(
@@ -44,9 +51,5 @@ pub(super) fn release_gate(planned: &ReleaseState, current: &ReleaseState) -> Ga
     } else {
         RecoveryChoice::CancelThenReassess
     };
-    Gate::Halt(
-        RecoveryCause::MaintenanceRefused,
-        choice,
-        format!("{} after assessment", changes.join(", ")),
-    )
+    (choice, format!("{} after assessment", changes.join(", ")))
 }

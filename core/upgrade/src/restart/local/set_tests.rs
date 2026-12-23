@@ -16,9 +16,10 @@
 // under the License.
 
 use super::{
-    DATA_PATH_VARIABLE, Ledger, LedgerCheck, LocalRestartExecutor, MetadataPosition, Observation,
-    Observations, clone_preflight,
+    DATA_PATH_VARIABLE, IdentityProof, Ledger, LedgerCheck, LocalRestartExecutor, MetadataPosition,
+    Observation, Observations, PinnedBuild, clone_preflight,
 };
+use crate::catalog::candidate_identity;
 use crate::cluster_control::fake::FakeWorld;
 use crate::ids::NodeSlot;
 use crate::supervisor::{ProcessIdentity, SlotLaunch, Supervisor, digest_file};
@@ -69,6 +70,14 @@ async fn given_a_slot_that_regresses_after_a_good_pass_when_observing_the_set_sh
     let mut observed = Observations::default();
     observed.existing.extend(processes.keys().copied());
     let world = FakeWorld::new(3, executable, BTreeMap::new());
+    let release = world.state().release;
+    let build = PinnedBuild {
+        executable: PathBuf::from(SHELL),
+        digest: executable,
+        identity: candidate_identity().expect("candidate"),
+        proof: IdentityProof::Reported,
+        configuration: None,
+    };
     let mut passes = Vec::new();
 
     for untrusted_log in [0, 1, 0] {
@@ -82,13 +91,14 @@ async fn given_a_slot_that_regresses_after_a_good_pass_when_observing_the_set_sh
             &world,
             &mut supervisor,
             &launches,
-            0,
+            &build,
             &processes,
             &observed,
         )
         .await;
         passes.push(match observation {
-            Ok(()) => "ready".to_owned(),
+            Ok(Some(read)) if read == release => "ready".to_owned(),
+            Ok(read) => format!("ready with release {read:?}"),
             Err(Observation::Pending(detail)) => format!("pending: {detail}"),
             Err(Observation::Fatal(detail)) => format!("fatal: {detail}"),
         });
