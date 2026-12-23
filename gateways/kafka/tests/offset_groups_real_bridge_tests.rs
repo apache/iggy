@@ -438,19 +438,28 @@ async fn join(state: &GatewayState, group: &str) -> String {
 
 /// [`join`] with `params`.
 async fn join_with(state: &GatewayState, params: &JoinGroupParams<'_>) -> String {
+    let (error, member_id) = join_answer(state, params).await;
+    assert_eq!(error, ERROR_NONE, "the join");
+    member_id
+}
+
+/// The code and the member id of a `JoinGroup` answer.
+async fn join_answer(state: &GatewayState, params: &JoinGroupParams<'_>) -> (i16, String) {
     let body = build_join_group_request(JOIN_VERSION, params);
     let response = handle_request_bounded(state, API_KEY_JOIN_GROUP, JOIN_VERSION, body)
         .await
         .expect_response("JoinGroup answers");
     let mut d = Decoder::new(response);
     let _throttle_time_ms = d.read_i32().expect("throttle_time_ms");
-    assert_eq!(d.read_i16().expect("error_code"), ERROR_NONE, "the join");
+    let error = d.read_i16().expect("error_code");
     let _generation_id = d.read_i32().expect("generation_id");
     let _protocol_name = d.read_nullable_string().expect("protocol_name");
     let _leader = d.read_nullable_string().expect("leader");
-    d.read_nullable_string()
+    let member_id = d
+        .read_nullable_string()
         .expect("member_id")
-        .expect("a member id")
+        .expect("a member id");
+    (error, member_id)
 }
 
 async fn leave(state: &GatewayState, group: &str, member_id: &str) {
@@ -1279,6 +1288,60 @@ async fn given_a_member_subscribed_to_one_topic_delete_offsets_should_delete_onl
     assert_eq!(
         delete_offsets(&state, "never-committed", &[("orders", &[0])]).await,
         (ERROR_GROUP_ID_NOT_FOUND, vec![])
+    );
+}
+
+/// The Java consumer sends no heartbeat while it joins. So the joins that a deletion refuses must
+/// keep the member's session, however long Iggy takes to delete.
+#[tokio::test]
+#[serial]
+async fn given_an_offset_deletion_past_a_session_a_member_that_rejoins_should_keep_its_id() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    for topic in ["orders", "audit"] {
+        seed_topic(&server, topic).await;
+    }
+    let relay = PausingRelay::start(&server).await;
+    let state = state_through(&server, &relay).await;
+    let lane = relay.opened();
+    commit(&state, GROUP, "audit", 5).await;
+    assert_eq!(relay.opened(), lane + 1, "the commit lane connected");
+    let orders = subscription(&["orders"]);
+    let first_join = JoinGroupParams {
+        group_id: GROUP,
+        session_timeout_ms: 1_000,
+        protocols: &[("range", &orders)],
+        ..JoinGroupParams::default()
+    };
+    let member_id = join_with(&state, &first_join).await;
+    relay.hold(lane);
+    assert_eq!(
+        delete_offsets(&state, GROUP, &[("audit", &[0])]).await,
+        (ERROR_COORDINATOR_LOAD_IN_PROGRESS, vec![]),
+        "the deletion runs past its deadline"
+    );
+
+    // The deletion refuses the join, because it adds the topic whose offsets the deletion removes.
+    let both = subscription(&["audit", "orders"]);
+    let rejoin = JoinGroupParams {
+        member_id: &member_id,
+        protocols: &[("range", &both)],
+        ..first_join
+    };
+    // Three sessions.
+    for _ in 0..15 {
+        assert_eq!(
+            join_answer(&state, &rejoin).await.0,
+            ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+            "the deletion still runs"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    relay.release(lane);
+
+    assert_eq!(
+        retried(|| join_answer(&state, &rejoin), |(code, _)| *code).await,
+        (ERROR_NONE, member_id)
     );
 }
 
