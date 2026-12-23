@@ -37,7 +37,7 @@ use server_common::Message;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
 };
-use server_common::sharding::IggyNamespace;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::shards_table::ShardsTable;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -49,6 +49,10 @@ const SOURCE_ONLY: u8 = 2;
 const INCOMING: u8 = 3;
 /// Partition 0 of topic 0 of stream 0.
 const MOVED: IggyNamespace = IggyNamespace::from_raw(0);
+/// The disk that the static roster binds to node [`SOURCE_ONLY`].
+const DONOR_DISK: u128 = 0x10 + SOURCE_ONLY as u128;
+/// Enough passes for a teardown, its confirmation and one more check.
+const RELEASE_PASSES: usize = 4;
 
 #[test]
 fn given_a_source_only_copy_when_target_witnesses_are_missing_should_hold_it() {
@@ -352,6 +356,84 @@ async fn given_a_failed_unmount_when_its_partition_is_recreated_should_serve_not
     assert!(ctx.failure_state.borrow().is_empty());
 }
 
+/// After a restart neither the committed assignment nor a partition change
+/// names the copy a confirmed move left on its donor, and nothing is mounted.
+#[compio::test]
+async fn given_a_restarted_donor_holding_its_released_files_when_reconciled_should_delete_them_before_reporting()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, lanes, namespace) = releasing_donor(&tmp, 1, 0);
+    let directory = ctx.config.get_partition_path(
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
+    let directory = Path::new(&directory);
+    std::fs::create_dir_all(directory).unwrap();
+    std::fs::write(directory.join("00000000000000000000.log"), b"held").unwrap();
+
+    let mut reports = Vec::new();
+    for _ in 0..RELEASE_PASSES {
+        reconcile_pass(&ctx).await;
+        let reported = release_reports(&lanes);
+        assert!(
+            reported.is_empty() || !directory.exists(),
+            "the release was reported while the files remain"
+        );
+        reports.extend(reported);
+    }
+
+    assert!(!directory.exists(), "the released files remain");
+    let record = ctx
+        .shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .partition_move(namespace)
+        .expect("the release is not committed here");
+    assert_eq!(
+        reports,
+        [record.release_report(SOURCE_ONLY, DONOR_DISK)],
+        "the donor reports its release once"
+    );
+}
+
+/// The shards of a node share one partition root, so a peer shard that finds
+/// the files gone may run while the owning shard still has the copy mounted.
+#[compio::test]
+async fn given_a_released_copy_of_another_shard_when_a_peer_reconciles_should_clear_its_route_without_reporting()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, lanes, namespace) = releasing_donor(&tmp, 2, 1);
+    let epoch = ctx
+        .shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .expect("the moved partition is committed");
+    ctx.shard
+        .shards_table()
+        .insert(namespace, PartitionLocation::new(ShardId::new(1), epoch));
+
+    for _ in 0..RELEASE_PASSES {
+        reconcile_pass(&ctx).await;
+    }
+
+    assert_eq!(
+        ctx.shard.shards_table().epoch_for(namespace),
+        None,
+        "the peer kept its route to the released copy"
+    );
+    assert_eq!(
+        release_reports(&lanes),
+        [],
+        "a shard that does not own the copy reported its release"
+    );
+}
+
 /// Node 0 stored one message, never got the recorded cut and changes its view.
 async fn voter_that_missed_the_cut(tmp: &TempDir) -> (Rc<ReconcilerCtx>, TestLanes) {
     let (ctx, lanes) = moving_node(tmp, 0);
@@ -380,6 +462,108 @@ fn moving_node(tmp: &TempDir, node: u8) -> (Rc<ReconcilerCtx>, TestLanes) {
     disk.incarnation = Some(StorageIncarnation::from(0x10 + u128::from(node)));
     ctx.storage_dates.set(Some(disk));
     (Rc::new(ctx), lanes)
+}
+
+/// Shard 0 of donor node [`SOURCE_ONLY`] on a node of `shards` shards, once
+/// every target confirmed the move of the returned partition, which shard
+/// `owner` owns. The donor owes the release of its copy. Shard 0's lane, where
+/// release reports go, is kept.
+fn releasing_donor(
+    tmp: &TempDir,
+    shards: u16,
+    owner: u16,
+) -> (Rc<ReconcilerCtx>, TestLanes, IggyNamespace) {
+    const NODES: u8 = 4;
+    const STATIC_ROSTER: u32 = 0b1111;
+    const MOVE_OP: u64 = 10;
+    const LANE_CAPACITY: usize = 64;
+    const TOPICS_TRIED: usize = 64;
+    let config = test_config(tmp);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, TestMux::default(), LANE_CAPACITY);
+    let mut shard = Rc::into_inner(shard).expect("freshly built shard is uniquely owned");
+    let mut senders = vec![lanes.main_tx.clone()];
+    for peer in 1..shards {
+        let (sender, ..) = shard::shard_channel(peer, LANE_CAPACITY, LANE_CAPACITY);
+        senders.push(sender);
+    }
+    shard.attach_senders(senders);
+    let namespace = (0..TOPICS_TRIED)
+        .map(|topic| IggyNamespace::new(0, topic, 0))
+        .find(|namespace| shard.partition_shards().shard_for(namespace) == owner)
+        .expect("some topic hashes to every shard");
+
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace_on(
+        namespace,
+        namespace.inner(),
+        0,
+        Durability::Persisted,
+        &[0, 1, SOURCE_ONLY],
+    );
+    streams.seed_partition_move(namespace, STATIC_ROSTER, &[0, 1, INCOMING], MOVE_OP);
+    let record = streams.partition_move(namespace).expect("the seeded move");
+    streams.seed_cluster_report(
+        ReportClusterTransitionRequest::CutCommitted {
+            operation_id: record.operation_id,
+            namespace: record.namespace,
+            partition_incarnation: record.partition_incarnation,
+            source_epoch: record.source.epoch,
+            cut_op: 2,
+            cut_checksum: 5,
+            cut_view: 0,
+        },
+        record.operation_id + 1,
+    );
+    streams.seed_cluster_report(
+        ReportClusterTransitionRequest::Confirmed {
+            operation_id: record.operation_id,
+            namespace: record.namespace,
+            partition_incarnation: record.partition_incarnation,
+            target_epoch: record.target.epoch,
+            confirm_op: 3,
+            acked_nodes: node_mask(&record.target.members),
+        },
+        record.operation_id + 2,
+    );
+    let confirmed = streams
+        .partition_move(namespace)
+        .expect("the confirmed move");
+    assert!(
+        matches!(
+            copy_duty(confirmed, SOURCE_ONLY),
+            SourceCopyDuty::Release(_)
+        ),
+        "the donor owes the release of its copy"
+    );
+
+    let ctx = ReconcilerCtx::new(
+        Rc::new(shard),
+        Rc::new(config),
+        CLUSTER_ID,
+        SOURCE_ONLY,
+        NODES,
+    );
+    let mut disk = StorageDates::default();
+    disk.incarnation = Some(StorageIncarnation::from(DONOR_DISK));
+    ctx.storage_dates.set(Some(disk));
+    (Rc::new(ctx), lanes, namespace)
+}
+
+/// The source releases a test shard sent to shard 0.
+fn release_reports(lanes: &TestLanes) -> Vec<ReportClusterTransitionRequest> {
+    let mut reports = Vec::new();
+    while let Ok(frame) = lanes.main.try_recv() {
+        if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::MetadataSubmit(
+            shard::MetadataSubmit::ReportClusterTransition(
+                report @ (ReportClusterTransitionRequest::Released { .. }
+                | ReportClusterTransitionRequest::BoundSourceReleased { .. }),
+            ),
+        )) = frame
+        {
+            reports.push(report);
+        }
+    }
+    reports
 }
 
 fn open_move(ctx: &ReconcilerCtx) -> MoveRecord {
