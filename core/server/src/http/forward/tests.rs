@@ -307,6 +307,44 @@ async fn a_malformed_route_under_a_valid_proof_answers_the_relaying_node_as_retr
     assert_eq!(error["code"], "transient_not_accepted", "{error}");
 }
 
+/// A build without the configuration epoch writes a five-field route and
+/// signs it under the same key and signed bytes as this build, so its proof
+/// verifies here.
+#[compio::test]
+async fn given_a_five_field_route_of_another_build_when_relayed_to_this_hop_target_should_answer_retryable()
+ {
+    const OTHER_BUILD_ROUTE: &str = "1,2,0,7,9899";
+    let state = read_state_on(None, Some(KEY_MATERIAL));
+    let route = HeaderValue::from_static(OTHER_BUILD_ROUTE);
+    let proof = send_proof(
+        &RelayKey::derive(KEY_MATERIAL),
+        &route,
+        IggyTimestamp::now(),
+    );
+    let mut headers = marked(&route, Some(&proof));
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let mut request = received(Method::POST, SEND_PATH, headers);
+    *request.body_mut() = Body::from(
+        r#"{"partitioning":{"kind":"partition_id","value":"AQAAAA=="},"messages":[{"id":1,"payload":"eA=="}]}"#,
+    );
+    let service = TowerToHyperService::new(router(
+        state.clone(),
+        state.forward.body_limit,
+        None,
+        None,
+        false,
+    ));
+    let response = service.call(request).await.expect("the hop target answers");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(RELAY_REFUSAL_HEADER));
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "transient_not_accepted", "{error}");
+}
+
 #[test]
 fn given_relay_fields_without_a_valid_proof_when_reading_the_hop_should_refuse_them() {
     let key = RelayKey::derive(KEY_MATERIAL);
