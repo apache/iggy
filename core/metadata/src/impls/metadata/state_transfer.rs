@@ -443,7 +443,9 @@ where
     /// local root lists. It removes a file only when no root that can be on
     /// disk lists it.
     ///
-    /// `donor_view` is the view in which the donor committed `commit_op`.
+    /// `donor_view` is the view in the accepted `StateTransferTarget` reply
+    /// when the donor answered, at or above the view that committed
+    /// `commit_op`.
     ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.
@@ -910,7 +912,7 @@ where
                 if consensus.history_certificate_needs_persist()
                     || consensus.storage_recovering_needs_persist()
                 {
-                    return Err(SnapshotError::HistoryBindingNotDurable { snapshot_seq });
+                    return Err(SnapshotError::TransferSuperblockNotDurable { snapshot_seq });
                 }
                 tracing::error!(
                     target: "metadata::impls::metadata",

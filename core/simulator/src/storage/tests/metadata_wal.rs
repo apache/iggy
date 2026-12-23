@@ -239,3 +239,129 @@ fn given_an_existing_file_when_sim_storage_opens_create_new_write_only_should_re
         assert_eq!(reader.read(0, 8).await.unwrap(), b"existing");
     });
 }
+
+/// Canceling an append after `write_append` advances `write_offset` and before
+/// the write completes must poison the journal so a retry cannot land behind an
+/// unwritten hole.
+#[test]
+fn given_an_append_dropped_after_reservation_before_write_should_poison_journal() {
+    run(async {
+        let storage = metadata_directory().await;
+        let journal = open(&storage).await.unwrap();
+        let first = prepare_with_payload(1, 0, &[1; 64]);
+        let second = prepare_with_payload(2, first.header().checksum, &[2; 64]);
+        journal.append(first).await.unwrap();
+
+        storage.pause_writes();
+        {
+            let mut append = Box::pin(journal.append(second.deep_copy()));
+            assert!(poll!(&mut append).is_pending());
+        }
+        storage.resume();
+
+        assert!(journal.poison_reason().is_some());
+        journal.append(second).await.unwrap_err();
+    });
+}
+
+/// Canceling a rollback truncate after a failed fsync must poison the journal
+/// so a later successful append cannot be erased by the in-flight truncate.
+#[test]
+fn given_a_rollback_truncate_dropped_mid_flight_when_appending_should_poison_journal() {
+    run(async {
+        let storage = metadata_directory().await;
+        let journal = open(&storage).await.unwrap();
+        let first = prepare_with_payload(1, 0, &[1; 64]);
+        let second = prepare_with_payload(2, first.header().checksum, &[2; 64]);
+        journal.append(first).await.unwrap();
+
+        storage.pause_file_syncs();
+        {
+            let mut append = Box::pin(journal.append(second.deep_copy()));
+            assert!(poll!(&mut append).is_pending());
+            storage.fail_writeback_keeping_cache();
+            storage.resume();
+            storage.pause_truncates();
+            assert!(poll!(&mut append).is_pending());
+        }
+        storage.resume();
+
+        assert!(journal.poison_reason().is_some());
+        journal.append(second).await.unwrap_err();
+    });
+}
+
+/// If `rename` replaces the WAL on disk and then reports an error, later writes
+/// through the old descriptor would vanish on restart. The journal must stay
+/// poisoned.
+#[test]
+fn given_a_rename_error_after_replacing_wal_when_truncating_should_poison_journal() {
+    run(async {
+        let storage = metadata_directory().await;
+        let journal = open(&storage).await.unwrap();
+        let mut parent = 0;
+        for op in 1..=4 {
+            let entry = prepare_with_payload(op, parent, &[7; 64]);
+            parent = entry.header().checksum;
+            journal.append(entry).await.unwrap();
+        }
+        let parent = journal.header(2).unwrap().checksum;
+
+        // Discover the trace index of `Rename` during a clean rewrite on a
+        // fresh mirror, then inject `FaultMode::After` on that exact operation.
+        let baseline = metadata_directory().await;
+        let mirror = open(&baseline).await.unwrap();
+        let mut mirror_parent = 0;
+        for op in 1..=4 {
+            let entry = prepare_with_payload(op, mirror_parent, &[7; 64]);
+            mirror_parent = entry.header().checksum;
+            mirror.append(entry).await.unwrap();
+        }
+        baseline.clear_trace();
+        mirror.truncate_from(3).await.unwrap();
+        let rename_index = baseline
+            .trace()
+            .iter()
+            .position(|op| *op == StorageOperation::Rename)
+            .expect("rewrite must perform a rename");
+
+        storage.fail_at(rename_index, FaultMode::After);
+        journal.truncate_from(3).await.unwrap_err();
+
+        assert!(journal.poison_reason().is_some());
+        journal
+            .append(prepare_with_payload(3, parent, &[8; 64]))
+            .await
+            .unwrap_err();
+    });
+}
+
+/// When both fsync and rollback truncate fail, a process restart still reads
+/// the cached bytes. Reopening must rewrite and sync the recovered WAL before
+/// returning so a subsequent power loss cannot erase acknowledged entries.
+#[test]
+fn given_both_fsync_and_truncate_failing_when_process_restarts_then_power_fails_should_keep_recovered_entry()
+ {
+    run(async {
+        let storage = metadata_directory().await;
+        let journal = open(&storage).await.unwrap();
+        let first = prepare_with_payload(1, 0, &[1; 64]);
+        let second = prepare_with_payload(2, first.header().checksum, &[2; 64]);
+        journal.append(first).await.unwrap();
+
+        fail_next_fsync(&storage, &journal, second, || {
+            storage.fail_at(1, FaultMode::Before);
+        })
+        .await;
+        assert!(journal.poison_reason().is_some());
+
+        drop(journal);
+        storage.crash(Crash::Process);
+        let reopened = open(&storage).await.unwrap();
+        assert_ops(&reopened, &[1, 2]).await;
+
+        drop(reopened);
+        storage.crash(Crash::PowerLoss);
+        assert_ops(&open(&storage).await.unwrap(), &[1, 2]).await;
+    });
+}

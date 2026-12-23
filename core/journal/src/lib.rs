@@ -124,6 +124,21 @@ pub trait Journal {
     /// I/O error if the rewrite fails.
     fn remove_range(&self, ops: RangeInclusive<u64>) -> impl Future<Output = io::Result<usize>>;
 
+    /// Remove the listed operations in one rewrite without advancing the
+    /// snapshot floor, preserving every other resident entry.
+    ///
+    /// # Errors
+    /// I/O error if the rewrite fails.
+    fn remove_ops(&self, ops: &[u64]) -> impl Future<Output = io::Result<usize>> {
+        async move {
+            let mut removed = 0;
+            for &op in ops {
+                removed += self.remove_range(op..=op).await?;
+            }
+            Ok(removed)
+        }
+    }
+
     /// Highest op the index holds. Not derivable from [`Self::header`]: a caller
     /// looking for a suffix ABOVE some op has no bound to probe up to.
     fn last_op(&self) -> Option<u64>;

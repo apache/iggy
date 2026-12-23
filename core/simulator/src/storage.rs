@@ -312,6 +312,11 @@ impl SimStorage {
     }
 
     #[cfg(test)]
+    pub(crate) fn pause_truncates(&self) {
+        self.state.borrow_mut().paused = Some(StorageOperation::Truncate);
+    }
+
+    #[cfg(test)]
     pub(crate) fn resume(&self) {
         let waiters = {
             let mut state = self.state.borrow_mut();
@@ -668,17 +673,33 @@ impl DurableFile for SimFile {
     }
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.read_into(offset, length, Vec::with_capacity(length))
+            .await
+    }
+
+    async fn read_into(
+        &self,
+        offset: u64,
+        length: usize,
+        mut buffer: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        if length == 0 {
+            buffer.clear();
+            return Ok(buffer);
+        }
         let (start, skip, extent) = if self.direct {
             covering_extent(offset, length)?
         } else {
             (offset, 0, length)
         };
         let bytes = self.read_aligned(start, extent).await?;
-        bytes
+        let slice = bytes
             .as_slice()
             .get(skip..skip + length)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        buffer.clear();
+        buffer.extend_from_slice(slice);
+        Ok(buffer)
     }
 
     async fn write_aligned(&mut self, offset: u64, bytes: Owned<BLOCK_SIZE>) -> io::Result<()> {
@@ -721,6 +742,7 @@ impl DurableFile for SimFile {
     }
 
     async fn truncate(&self, length: u64) -> io::Result<()> {
+        self.storage.wait_for(StorageOperation::Truncate).await;
         self.storage
             .perform(StorageOperation::Truncate, |state, _| {
                 let length = usize::try_from(length).map_err(|_| invalid("length overflow"))?;

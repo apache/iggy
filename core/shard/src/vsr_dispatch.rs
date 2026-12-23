@@ -197,6 +197,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                 group,
                 timestamp_monotonic,
                 target,
+                ..
             } => {
                 sender
                     .commit_reply(*view, *group, *timestamp_monotonic, *target)
@@ -254,6 +255,7 @@ where
                 // heartbeat advertises a view like the rest. Gated today only
                 // because its sole emitter rides the tick, which persists first.
                 | VsrAction::SendCommit { .. }
+                | VsrAction::SendCommitReply { .. }
         );
         debug_assert!(
             !advertises_view || !consensus.needs_superblock_persist(),

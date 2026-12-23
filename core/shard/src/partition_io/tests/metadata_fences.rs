@@ -157,6 +157,72 @@ async fn given_unreadable_committed_entries_only_when_the_walk_drops_them_should
     assert_eq!(reopened.last_op(), Some(UNREADABLE - 1));
 }
 
+/// If committed operations 3 and 5 fail to read while operation 4 is readable,
+/// the fallback must omit only ops 3 and 5 in one rewrite so readable committed
+/// op 4 survives (even if this backup holds the last copy) and the WAL reopens.
+#[compio::test]
+async fn given_unreadable_committed_ops_3_and_5_when_walk_drops_them_should_keep_readable_op_4() {
+    const HEAD: u64 = 5;
+    const COMMIT: u64 = 5;
+    const TICKS: usize = 1_000;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let path = directory.path().join("metadata.wal");
+    let prepares = metadata_prepares(HEAD, 0);
+    let mut owner = metadata_backup(&bus, &path, &prepares).await;
+    owner.plane.inner_mut().0.superblock = Some(Rc::new(HeldSuperblock {
+        entered: RefCell::new(None),
+        held: RefCell::new(None),
+    }));
+    let offset_of = |op: usize| -> u64 {
+        prepares[..op - 1]
+            .iter()
+            .map(|prepare| u64::from(prepare.header().size))
+            .sum()
+    };
+    let mut wal = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // Flip a body byte in op 3 (corrupting payload without changing saved
+    // checksums) and a header byte in op 5, leaving committed op 4 intact.
+    wal.seek(SeekFrom::Start(
+        offset_of(3) + size_of::<PrepareHeader>() as u64,
+    ))
+    .unwrap();
+    wal.write_all(&[0xFF]).unwrap();
+    wal.seek(SeekFrom::Start(
+        offset_of(5) + std::mem::offset_of!(PrepareHeader, view) as u64,
+    ))
+    .unwrap();
+    wal.write_all(&[0xAA]).unwrap();
+    wal.sync_all().unwrap();
+
+    owner.repair_retry_ticks.set(1);
+    let metadata = &owner.plane.inner().0;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap();
+    let held = |op: u64| journal.header(usize::try_from(op).unwrap()).is_some();
+    consensus.advance_commit_max(COMMIT);
+
+    for _ in 0..TICKS {
+        owner.tick_metadata().await;
+        if !held(3) {
+            break;
+        }
+    }
+
+    assert!(!held(3), "unreadable op 3 must be omitted");
+    assert!(!held(5), "damaged op 5 must be omitted");
+    assert!(held(4), "readable committed op 4 must be preserved");
+    assert!(
+        journal.entry(prepares[3].header()).await.is_some(),
+        "preserved op 4 must remain readable"
+    );
+    assert!(!consensus.is_storage_recovering());
+    assert_eq!(consensus.history_certificate().map(|cert| cert.op), Some(4));
+    let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+    let ops: Vec<u64> = reopened.iter_headers_from(0).iter().map(|h| h.op).collect();
+    assert_eq!(ops, vec![1, 2, 4]);
+}
+
 /// The primary counts each `PrepareOk` toward a commit, and the install can still
 /// drop what a transferring replica vouches for.
 #[compio::test]

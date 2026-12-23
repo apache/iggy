@@ -233,6 +233,28 @@ pub trait DurableFile {
     /// # Errors
     /// Returns an error if the complete range cannot be read.
     fn read(&self, offset: u64, length: usize) -> impl Future<Output = io::Result<Vec<u8>>>;
+    /// Read `length` bytes at `offset` into `buffer`, reusing its allocation
+    /// when possible.
+    ///
+    /// # Errors
+    /// Returns an error if the complete range cannot be read.
+    fn read_into(
+        &self,
+        offset: u64,
+        length: usize,
+        mut buffer: Vec<u8>,
+    ) -> impl Future<Output = io::Result<Vec<u8>>> {
+        async move {
+            if length == 0 {
+                buffer.clear();
+                return Ok(buffer);
+            }
+            let bytes = self.read(offset, length).await?;
+            buffer.clear();
+            buffer.extend_from_slice(&bytes);
+            Ok(buffer)
+        }
+    }
     /// # Errors
     /// Returns an error if any part of the write fails.
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> impl Future<Output = io::Result<()>>;
@@ -574,6 +596,10 @@ impl DurableFile for DataFile {
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         self.read_vec(offset, length).await
+    }
+
+    async fn read_into(&self, offset: u64, length: usize, buffer: Vec<u8>) -> io::Result<Vec<u8>> {
+        self.read_vec_into(offset, length, buffer).await
     }
 
     async fn write(&mut self, offset: u64, bytes: Vec<u8>) -> io::Result<()> {

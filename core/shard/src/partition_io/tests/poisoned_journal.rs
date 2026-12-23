@@ -45,6 +45,7 @@ async fn given_a_poisoned_metadata_journal_when_a_step_would_act_on_it_should_st
         "progress",
         "repair",
         "pipeline",
+        "poisoned_append",
     ] {
         let child = Process::new(std::env::current_exe().unwrap())
             .args([
@@ -159,6 +160,7 @@ async fn act_on_a_poisoned_journal(step: &str) {
             };
             dispatch_vsr_actions(consensus, journal, &[rebuild]).await;
         }
+        "poisoned_append" => Box::pin(act_on_poisoned_primary_append()).await,
         _ => {
             let acks = VsrAction::SendPrepareOk {
                 view: 0,
@@ -170,6 +172,71 @@ async fn act_on_a_poisoned_journal(step: &str) {
             dispatch_vsr_actions(consensus, journal, &[acks]).await;
         }
     }
+}
+
+/// Primary with two pipelined prepares where op 2 passes `screen_prepare` while
+/// the journal is healthy, then hits a poisoned journal at `append` while op 3
+/// already advanced the sequencer: `hand_back_failed_append` must exit with
+/// status 5 (`MetadataJournalPoisoned`), not status 2 (`Overtaken`).
+async fn act_on_poisoned_primary_append() {
+    let primary_dir = tempfile::tempdir().unwrap();
+    let primary_bus = Rc::new(IggyMessageBus::new(0));
+    primary_bus.set_replica_forward_fn(Box::new(|_, _, _| Ok(())));
+    let (mut primary_owner, _sender) = test_owner(&primary_bus, None);
+    let primary_consensus = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        Rc::clone(&primary_bus),
+        LocalPipeline::new(),
+    );
+    primary_consensus.init();
+    let primary_journal = PrepareJournal::open(&primary_dir.path().join("metadata.wal"), 0)
+        .await
+        .unwrap();
+    let mut prepares = metadata_prepares(3, 0);
+    let op_1 = prepares.remove(0);
+    let op_2 = prepares.remove(0);
+    let op_3 = prepares.remove(0);
+    primary_journal.append(op_1).await.unwrap();
+    primary_consensus.sequencer().set_sequence(1);
+    primary_consensus.pipeline_message(PlaneKind::Metadata, &op_2);
+    primary_owner.plane.inner_mut().0.consensus = Some(primary_consensus);
+    primary_owner.plane.inner_mut().0.journal = Some(primary_journal);
+    let primary_metadata = &primary_owner.plane.inner().0;
+    let gate = primary_metadata.hold_journal_writes().await;
+    let mut replicate = std::pin::pin!(primary_metadata.on_replicate(op_2));
+    assert!(
+        futures::poll!(&mut replicate).is_pending(),
+        "op 2 must pass screen_prepare and park on journal_gate"
+    );
+    // Advance the sequencer with op 3 after op 2 passed preflight.
+    primary_metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &op_3);
+    let mode = std::fs::metadata(primary_dir.path()).unwrap().permissions();
+    std::fs::set_permissions(primary_dir.path(), Permissions::from_mode(0o300)).unwrap();
+    primary_metadata
+        .journal
+        .as_ref()
+        .unwrap()
+        .drain(1..=1)
+        .await
+        .unwrap_err();
+    std::fs::set_permissions(primary_dir.path(), mode).unwrap();
+    assert!(
+        primary_metadata
+            .journal
+            .as_ref()
+            .unwrap()
+            .poison_reason()
+            .is_some()
+    );
+    drop(gate);
+    replicate.await;
 }
 
 /// Root reads a directory whatever its mode, and then nothing fails here.

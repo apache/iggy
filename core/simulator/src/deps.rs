@@ -366,6 +366,42 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         Ok(doomed.len())
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal drops the entries from its in-memory maps at once"
+    )]
+    async fn remove_ops(&self, ops: &[u64]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if self.fail_next_truncate.replace(false) {
+            return Err(std::io::Error::other("injected journal truncation failure"));
+        }
+        if ops.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "journal removal requires 1-based operations",
+            ));
+        }
+        #[cfg(debug_assertions)]
+        let _guard = JournalAccessGuard::new(&self.accessing);
+        let headers = unsafe { &mut *self.headers.get() };
+        let offsets = unsafe { &mut *self.offsets.get() };
+        let doomed: Vec<u64> = headers
+            .keys()
+            .copied()
+            .filter(|op| ops.contains(op))
+            .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        self.rewrite_from_index();
+        for op in &doomed {
+            headers.remove(op);
+            offsets.remove(op);
+        }
+        self.last_op.set(headers.keys().copied().max());
+        Ok(doomed.len())
+    }
+
     /// The snapshot watermark: entries at or below it are evictable.
     ///
     /// Load-bearing even though this journal retains every entry. The repair server

@@ -304,15 +304,15 @@ where
             }
             Err(error) => {
                 stop_on_poisoned_journal(journal.handle());
-                // `remove_range` reads every kept entry including those above
-                // `stuck_op`, so a fault spanning multiple entries fails the
-                // single-op rewrite. Probe above `stuck_op` to distinguish that
+                // `remove_range` reads and verifies every kept entry, so a fault
+                // spanning multiple entries fails the single-op rewrite. Scan
+                // resident entries to distinguish other unreadable/damaged ops
                 // from an unrelated write error (for example `ENOSPC`).
-                let highest_unreadable = highest_unreadable_above(journal.handle(), stuck_op).await;
+                let unreadable = unreadable_ops_in_journal(journal.handle(), stuck_op).await;
                 if !still_drop_target() {
                     return;
                 }
-                let Some(highest_unreadable) = highest_unreadable else {
+                if unreadable.len() <= 1 {
                     // A failed removal keeps the header. Retrying it every tick
                     // only repeats the same storage error.
                     self.metadata_walk_stuck_op.set(stuck_op);
@@ -326,12 +326,12 @@ where
                          past it until it is restarted"
                     );
                     return;
-                };
-                self.fallback_drop_unwalkable_range(
+                }
+                self.fallback_drop_unwalkable_ops(
                     consensus,
                     journal,
                     stuck_op,
-                    highest_unreadable,
+                    &unreadable,
                     still_drop_target,
                 )
                 .await;
@@ -340,16 +340,16 @@ where
     }
 
     /// Fallback for [`Self::drop_unwalkable_metadata_entry`] when the rewrite
-    /// cannot read one or more entries above `stuck_op`. Drops only up to
-    /// `highest_unreadable` while every unreadable op is committed; if the
-    /// damage reaches above `commit_max`, persists storage recovery and a
-    /// lowered certificate first before truncating from `stuck_op`.
-    async fn fallback_drop_unwalkable_range(
+    /// cannot read or verify additional entries besides `stuck_op`. Omits only
+    /// the unreadable operations in one rewrite so readable committed entries
+    /// between them survive. If any dropped op lies above `commit_max`, records
+    /// storage recovery first.
+    async fn fallback_drop_unwalkable_ops(
         &self,
         consensus: &VsrConsensus<B>,
         journal: &MJ,
         stuck_op: u64,
-        highest_unreadable: u64,
+        unreadable: &[u64],
         still_drop_target: impl Fn() -> bool,
     ) where
         B: MessageBus,
@@ -362,17 +362,16 @@ where
                 Error = iggy_common::IggyError,
             > + StreamsFrontend,
     {
-        let drops_uncommitted = highest_unreadable > consensus.commit_max();
+        let drops_uncommitted = unreadable.iter().any(|&op| op > consensus.commit_max());
         if drops_uncommitted {
             consensus.begin_storage_recovery();
-            let (op, checksum) = metadata_wal_head(journal.handle(), stuck_op);
-            consensus.lower_history_certificate(stuck_op, op, checksum);
-        } else if consensus
-            .history_certificate()
-            .is_some_and(|certificate| (stuck_op..=highest_unreadable).contains(&certificate.op))
+        }
+        if let Some(certificate) = consensus.history_certificate()
+            && unreadable.binary_search(&certificate.op).is_ok()
         {
-            let (op, checksum) = metadata_wal_head(journal.handle(), stuck_op);
-            consensus.lower_history_certificate(stuck_op, op, checksum);
+            let (op, checksum) =
+                metadata_wal_head_excluding(journal.handle(), certificate.op, unreadable);
+            consensus.lower_history_certificate(certificate.op, op, checksum);
         }
         if (consensus.history_certificate_needs_persist()
             || consensus.storage_recovering_needs_persist())
@@ -388,26 +387,18 @@ where
             return;
         }
         self.metadata_walk_stuck_op.set(stuck_op);
-        let result = if drops_uncommitted {
-            journal.handle().truncate_from(stuck_op).await
-        } else {
-            journal
-                .handle()
-                .remove_range(stuck_op..=highest_unreadable)
-                .await
-        };
-        match result {
+        match journal.handle().remove_ops(unreadable).await {
             Ok(removed) => {
                 consensus.note_journal_mutation();
                 tracing::warn!(
                     target: "shard",
                     shard = self.id,
                     stuck_op,
-                    highest_unreadable,
+                    unreadable_count = unreadable.len(),
                     drops_uncommitted,
                     removed,
-                    "metadata commit walk hit unreadable entries above op {stuck_op}; dropped \
-                     {removed} entries so repair can refill them"
+                    "metadata commit walk hit unreadable entries besides op {stuck_op}; omitted \
+                     {removed} unreadable entries in one rewrite so repair can refill them"
                 );
             }
             Err(fallback_error) => {
@@ -416,9 +407,9 @@ where
                     target: "shard",
                     shard = self.id,
                     stuck_op,
-                    highest_unreadable,
+                    unreadable_count = unreadable.len(),
                     %fallback_error,
-                    "could not drop unreadable entries starting at op {stuck_op}; journal repair \
+                    "could not omit unreadable entries starting at op {stuck_op}; journal repair \
                      skips ops it already holds a header for, so this replica will not walk \
                      past it until it is restarted"
                 );
@@ -566,6 +557,7 @@ where
         let (local_actions, mut wire_actions) = split_local_actions(actions);
         dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &local_actions).await;
         if metadata.persist_superblock_if_needed(consensus).await {
+            self.queue_metadata_commit_reply(consensus);
             commit_batch::queue_commits(&self.commit_outbox, consensus, &mut wire_actions);
             dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &wire_actions).await;
         }
@@ -831,20 +823,30 @@ where
     }
 }
 
-/// Highest op above `stuck_op` whose header is resident in `journal` but whose
-/// body cannot be read back, or `None` when every entry above `stuck_op` reads
-/// cleanly.
-async fn highest_unreadable_above<J>(journal: &J, stuck_op: u64) -> Option<u64>
+/// All resident ops in `journal` whose body cannot be read or verified,
+/// returned in ascending op order (always including `stuck_op`).
+async fn unreadable_ops_in_journal<J>(journal: &J, stuck_op: u64) -> Vec<u64>
 where
     J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
 {
-    let last_op = journal.last_op()?;
-    let start = stuck_op.checked_add(1)?;
-    if start > last_op {
-        return None;
-    }
-    let mut highest = None;
+    let Some(last_op) = journal.last_op() else {
+        return Vec::new();
+    };
+    let start = journal
+        .slot_count()
+        .map_or(1, |slots| {
+            last_op
+                .saturating_sub(slots as u64)
+                .saturating_add(1)
+                .max(1)
+        })
+        .min(stuck_op);
+    let mut unreadable = Vec::new();
     for op in start..=last_op {
+        if op == stuck_op {
+            unreadable.push(op);
+            continue;
+        }
         let Ok(slot) = usize::try_from(op) else {
             break;
         };
@@ -852,8 +854,33 @@ where
             continue;
         };
         if journal.entry(&header).await.is_none() {
-            highest = Some(op);
+            unreadable.push(op);
         }
     }
-    highest
+    unreadable
+}
+
+/// Highest resident entry below `bound` that is not in the sorted `excluded`
+/// slice, falling back to `(snapshot_op, 0)`.
+fn metadata_wal_head_excluding<J>(journal: &J, bound: u64, excluded: &[u64]) -> (u64, u128)
+where
+    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    let floor = journal.snapshot_op();
+    let top = journal
+        .last_op()
+        .unwrap_or(floor)
+        .min(bound.saturating_sub(1));
+    (floor..=top)
+        .rev()
+        .find_map(|op| {
+            if excluded.binary_search(&op).is_ok() {
+                return None;
+            }
+            usize::try_from(op)
+                .ok()
+                .and_then(|slot| journal.header(slot))
+                .map(|header| (op, header.checksum))
+        })
+        .unwrap_or((floor, 0))
 }

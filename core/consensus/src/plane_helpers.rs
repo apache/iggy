@@ -248,7 +248,7 @@ where
     Ok(consensus.is_acting_primary()
         && !consensus.has_observed_newer_view()
         && !consensus.is_transferring()
-        // Peers must not see a view that a crash of this primary would forget.
+        // A prepare names the view, and a crash before the write lands would lose it.
         && !consensus.needs_superblock_persist()
         && header.view == consensus.view())
 }

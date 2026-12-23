@@ -258,7 +258,7 @@ where
         // leaves the op claimed with nothing durable behind it and no protocol path
         // back, so the process stops rather than serving on it.
         if let Err(e) = journal.handle().append(message.clone()).await {
-            hand_back_failed_append(consensus, &header, &e);
+            hand_back_failed_append(consensus, journal.handle(), &header, &e);
             return;
         }
 
@@ -544,7 +544,7 @@ where
             match journal.handle().truncate_from(header.op).await {
                 Ok(_) => consensus.note_journal_mutation(),
                 Err(error) => {
-                    hand_back_failed_append(consensus, header, &error);
+                    hand_back_failed_append(consensus, journal.handle(), header, &error);
                     return SlotPrep::Stop;
                 }
             }
@@ -692,16 +692,23 @@ where
     );
 }
 
-/// Hand back the op of a prepare whose journal append failed, for
-/// [`Plane::on_replicate`]. Stops the process when the claim cannot be
-/// reversed.
-fn hand_back_failed_append<B>(
+/// Hand back the op of a prepare whose journal append or truncate failed, for
+/// [`Plane::on_replicate`]. Stops the process with `MetadataJournalPoisoned`
+/// before attempting rollback if the failure poisoned the journal, or with
+/// `UnreconcilableLogFrontier` when the claim cannot be reversed.
+fn hand_back_failed_append<B, J>(
     consensus: &VsrConsensus<B>,
+    journal: &J,
     header: &PrepareHeader,
     error: &std::io::Error,
 ) where
     B: MessageBus,
+    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
 {
+    // Check poison before rollback: if another prepare advanced the sequence
+    // before this poisoned failure returned, rollback would return `Overtaken`
+    // and exit with status 2 instead of status 5.
+    journal::stop_on_poisoned_journal(journal);
     let rollback = consensus.rollback_pipelined_prepare(header);
     error!(
         target: "iggy.metadata.diag",

@@ -404,23 +404,128 @@ const fn breaks_chain(previous_op: u64, previous_checksum: u128, header: &Prepar
         && header.parent != previous_checksum
 }
 
-/// The entries that a rewrite keeps, in an order that the scan accepts.
+/// Reorder the entries that a rewrite keeps in place so the boot scan accepts
+/// them.
 ///
 /// A view repair can leave an entry of an older view right below a repaired one
 /// that does not chain to it. Op order would store the two side by side, so each
 /// run of chained entries goes behind the runs above it.
-fn order_for_scan(mut live: Vec<(PrepareHeader, u64)>) -> Vec<(PrepareHeader, u64)> {
+fn order_for_scan(live: &mut [(PrepareHeader, u64)]) {
     live.sort_unstable_by_key(|(header, _)| header.op);
-    live.chunk_by(|(below, _), (above, _)| !breaks_chain(below.op, below.checksum, above))
-        .rev()
-        .flatten()
-        .copied()
-        .collect()
+    let mut runs =
+        live.chunk_by_mut(|(below, _), (above, _)| !breaks_chain(below.op, below.checksum, above));
+    if let Some(first) = runs.next()
+        && let Some(second) = runs.next()
+    {
+        first.reverse();
+        second.reverse();
+        for run in runs {
+            run.reverse();
+        }
+        live.reverse();
+    }
 }
 
 fn valid_body_checksum(header: &PrepareHeader, body: &[u8]) -> bool {
     header.checksum_body == CHECKSUM_BODY_UNSEALED
         || u128::from(XxHash3_64::oneshot(body)) == header.checksum_body
+}
+
+/// Verify raw entry bytes read from `offset` against the indexed `expected`
+/// header and both integrity checksums without copying into a `Message`.
+fn verify_retained_entry_bytes(
+    expected: &PrepareHeader,
+    bytes: &[u8],
+    offset: u64,
+    scratch: &mut Owned<16>,
+) -> io::Result<()> {
+    if bytes.len() != expected.size as usize || bytes.len() < HEADER_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal entry op {} at offset {offset} has {} bytes, expected {}",
+                expected.op,
+                bytes.len(),
+                expected.size,
+            ),
+        ));
+    }
+    let header = decode_entry_header(scratch, &bytes[..HEADER_SIZE])
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+    if bytemuck::bytes_of(&header) != bytemuck::bytes_of(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal index points op {} at offset {offset}, whose header on disk no longer \
+                 matches the index (found op {})",
+                expected.op, header.op,
+            ),
+        ));
+    }
+    if !valid_header_checksum(&header) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal entry op {} at offset {offset} failed header checksum verification",
+                expected.op,
+            ),
+        ));
+    }
+    if !valid_body_checksum(&header, &bytes[HEADER_SIZE..]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal entry op {} at offset {offset} failed body checksum verification",
+                expected.op,
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Decode and verify an entry read from `offset` against the indexed `expected`
+/// header, including both header and body checksums.
+fn verify_entry_bytes(
+    expected: &PrepareHeader,
+    bytes: &[u8],
+    offset: u64,
+) -> io::Result<Message<PrepareHeader>> {
+    let msg: Message<PrepareHeader> = Message::try_from(Owned::<MESSAGE_ALIGN>::copy_from_slice(
+        bytes,
+    ))
+    .map_err(|e: iggy_binary_protocol::consensus::ConsensusError| {
+        io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+    })?;
+    if bytemuck::bytes_of(msg.header()) != bytemuck::bytes_of(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal index points op {} at offset {offset}, whose header on disk no longer \
+                 matches the index (found op {})",
+                expected.op,
+                msg.header().op,
+            ),
+        ));
+    }
+    if !valid_header_checksum(msg.header()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal entry op {} at offset {offset} failed header checksum verification",
+                expected.op,
+            ),
+        ));
+    }
+    if !valid_body_checksum(msg.header(), msg.body()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal entry op {} at offset {offset} failed body checksum verification",
+                expected.op,
+            ),
+        ));
+    }
+    Ok(msg)
 }
 
 /// Clears `drain_in_flight` on every exit path of `drain()`: success,
@@ -434,20 +539,31 @@ impl Drop for DrainInFlightGuard<'_> {
     }
 }
 
-/// Poisons the journal unless [`Self::disarm`] runs. A rewrite whose future is
-/// dropped between its rename and the reopen returns no error that could do it.
-struct InterruptedRewriteGuard<'a> {
+/// Poisons the journal unless [`Self::disarm`] runs. An append or rewrite whose
+/// future is dropped mid-mutation returns no error that could poison it.
+struct InterruptedIoGuard<'a> {
     poisoned: &'a OnceCell<PoisonState>,
     stage: Option<&'static str>,
 }
 
-impl InterruptedRewriteGuard<'_> {
+impl<'a> InterruptedIoGuard<'a> {
+    const fn new(poisoned: &'a OnceCell<PoisonState>, stage: &'static str) -> Self {
+        Self {
+            poisoned,
+            stage: Some(stage),
+        }
+    }
+
+    const fn set_stage(&mut self, stage: &'static str) {
+        self.stage = Some(stage);
+    }
+
     fn disarm(mut self) {
         self.stage = None;
     }
 }
 
-impl Drop for InterruptedRewriteGuard<'_> {
+impl Drop for InterruptedIoGuard<'_> {
     fn drop(&mut self) {
         if let Some(stage) = self.stage {
             // A step that failed has poisoned the journal with its own cause.
@@ -462,10 +578,12 @@ impl Drop for InterruptedRewriteGuard<'_> {
     }
 }
 
-/// Poison stage names of one `rewrite_wal` caller, for the steps past its commit
-/// point. `poison` keeps a `&'static str`, so the names cannot be built at runtime.
+/// Poison stage names of one `rewrite_wal` caller, for the steps from its
+/// rename onward. `poison` keeps a `&'static str`, so the names cannot be built
+/// at runtime.
 struct RewriteStages {
     interrupted: &'static str,
+    rename: &'static str,
     sync_parent: &'static str,
     reopen: &'static str,
 }
@@ -473,14 +591,23 @@ struct RewriteStages {
 impl RewriteStages {
     const TRUNCATE_FROM: Self = Self {
         interrupted: "truncate_from: dropped during the rename or after it",
+        rename: "truncate_from: rename over WAL",
         sync_parent: "truncate_from: parent dir fsync",
         reopen: "truncate_from: storage reopen after rename",
     };
 
     const DRAIN: Self = Self {
         interrupted: "drain: dropped during the rename or after it",
+        rename: "drain: rename over WAL",
         sync_parent: "drain: parent dir fsync",
         reopen: "drain: storage reopen after rename",
+    };
+
+    const RECOVERY: Self = Self {
+        interrupted: "open: dropped during recovery rewrite",
+        rename: "open: recovery rename over WAL",
+        sync_parent: "open: recovery parent dir fsync",
+        reopen: "open: recovery storage reopen after rename",
     };
 }
 
@@ -563,7 +690,13 @@ where
         }
         sweep_tmp_files(&storage, &[path.with_extension("wal.tmp")]).await;
         let storage = FileStorage::open_with_storage(path, storage).await?;
-        Self::scan(storage, snapshot_op, slot_count, TailHandling::Repair).await
+        let journal = Self::scan(storage, snapshot_op, slot_count, TailHandling::Repair).await?;
+        // A prior process whose fsync and rollback truncate both failed can
+        // leave clean, unsynced bytes in the page cache. Rewriting and syncing
+        // through a fresh file guarantees every recovered entry is durable on
+        // disk before the replica can acknowledge it.
+        journal.sync_recovered_entries().await?;
+        Ok(journal)
     }
 
     async fn scan(
@@ -583,10 +716,12 @@ where
         // Reused 16-aligned scratch (PrepareHeader has u128 fields). Avoids
         // per-iteration 4 KiB-aligned alloc; bytes never become a `Message`.
         let mut aligned = Owned::<16>::zeroed(HEADER_SIZE);
+        let mut header_buf = Vec::with_capacity(HEADER_SIZE);
+        let mut body_buf = Vec::new();
 
         while pos + HEADER_SIZE as u64 <= file_len {
             // Read the 256-byte header
-            let header_buf = storage.read_at(pos, HEADER_SIZE).await?;
+            header_buf = storage.read_into_at(pos, HEADER_SIZE, header_buf).await?;
             let header = match decode_entry_header(&mut aligned, &header_buf) {
                 Ok(header) => header,
                 Err(reason) => {
@@ -655,29 +790,18 @@ where
                 // Skip the body read too, so a WAL written entirely by a pre-sealing
                 // build scans without touching its payload.
                 unsealed_entries += 1;
-            } else {
-                let body = storage
-                    .read_at(pos + HEADER_SIZE as u64, header.size as usize - HEADER_SIZE)
-                    .await?;
-                if !valid_body_checksum(&header, &body) {
-                    // The header passed the structural checks above, so `entry_size`
-                    // is trustworthy. Bytes following this entry mean a later append
-                    // completed after it, so this is interior bit-rot of a durable
-                    // entry, NOT a torn tail: one append+fsync per entry means a torn
-                    // write can only be the final entry. Truncating forward would
-                    // discard the committed entries that follow, so refuse boot. A
-                    // cluster repairs the entry from a peer, and a solo node keeps
-                    // its WAL for manual recovery instead of silently losing
-                    // committed data.
-                    if pos + entry_size < file_len {
-                        return Err(Self::interior_body_damage(
-                            pos, entry_size, file_len, &header,
-                        ));
-                    }
-                    tail.damaged(&storage, pos, "prepare body checksum mismatch at tail")
-                        .await?;
-                    break;
-                }
+            } else if !Self::verify_scanned_body(
+                &storage,
+                pos,
+                entry_size,
+                file_len,
+                &header,
+                &mut body_buf,
+                &mut tail,
+            )
+            .await?
+            {
+                break;
             }
 
             last_op = Self::index_scanned_entry(
@@ -713,6 +837,46 @@ where
         })
     }
 
+    /// Read and verify one sealed entry body into the reused `body_buf`.
+    /// Returns `Ok(true)` if the body verified, `Ok(false)` if a torn tail was
+    /// truncated and scanning must stop, or `Err` on interior corruption / I/O
+    /// error.
+    async fn verify_scanned_body(
+        storage: &FileStorage<S>,
+        pos: u64,
+        entry_size: u64,
+        file_len: u64,
+        header: &PrepareHeader,
+        body_buf: &mut Vec<u8>,
+        tail: &mut TailHandling<'_>,
+    ) -> Result<bool, JournalError> {
+        let reused = std::mem::take(body_buf);
+        *body_buf = storage
+            .read_into_at(
+                pos + HEADER_SIZE as u64,
+                header.size as usize - HEADER_SIZE,
+                reused,
+            )
+            .await?;
+        if valid_body_checksum(header, body_buf) {
+            return Ok(true);
+        }
+        // The header passed the structural checks above, so `entry_size` is
+        // trustworthy. Bytes following this entry mean a later append completed
+        // after it, so this is interior bit-rot of a durable entry, NOT a torn
+        // tail: one append+fsync per entry means a torn write can only be the
+        // final entry. Truncating forward would discard the committed entries
+        // that follow, so refuse boot.
+        if pos + entry_size < file_len {
+            return Err(Self::interior_body_damage(
+                pos, entry_size, file_len, header,
+            ));
+        }
+        tail.damaged(storage, pos, "prepare body checksum mismatch at tail")
+            .await?;
+        Ok(false)
+    }
+
     /// Index an entry the scan verified, at `pos`, and return the new highest
     /// op. Refuses, as append does, an entry whose slot holds another op that
     /// is not snapshotted.
@@ -730,11 +894,17 @@ where
         // Match append's collision fence while rebuilding the index. Reopening
         // with fewer configured slots can otherwise hide an unsnapshotted op
         // even though its bytes remain in the WAL. A duplicate op deliberately
-        // keeps the latest entry, and a snapshotted op is safe to evict.
+        // keeps the latest entry, a snapshotted op is safe to evict, and a
+        // checkpointed entry following a live one in the same slot (for example
+        // after `order_for_scan` or an index resize) leaves the live entry in
+        // place instead of blocking restart.
         if let Some(existing) = headers[slot]
             && existing.op != header.op
             && existing.op > snapshot_op
         {
+            if header.op <= snapshot_op {
+                return Ok(last_op);
+            }
             return Err(JournalError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -946,39 +1116,21 @@ where
         if let Some(state) = self.poisoned.get() {
             return Err(Self::poisoned_io_error(state));
         }
-        let (offset, size, checksum) = {
+        let (offset, stored) = {
             let headers = self.headers.borrow();
             let offsets = self.offsets.borrow();
             let slot = slot_for_op(header.op, self.slot_count);
-            let stored = match headers[slot].as_ref() {
+            let stored = match headers[slot] {
                 Some(h) if h.op == header.op => h,
                 _ => return Ok(None),
             };
             let Some(offset) = offsets[slot] else {
                 return Ok(None);
             };
-            (offset, stored.size as usize, stored.checksum)
+            (offset, stored)
         };
-        let buf = self.storage.read_at(offset, size).await?;
-        let msg: Message<PrepareHeader> = Message::try_from(
-            Owned::<MESSAGE_ALIGN>::copy_from_slice(&buf),
-        )
-        .map_err(|e: iggy_binary_protocol::consensus::ConsensusError| {
-            io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-        })?;
-        // An offset that outlived a rewrite of the file reads another entry.
-        if msg.header().checksum != checksum {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "journal index points op {} at offset {offset}, which holds op {} with \
-                     another header checksum",
-                    header.op,
-                    msg.header().op,
-                ),
-            ));
-        }
-        Ok(Some(msg))
+        let buf = self.storage.read_at(offset, stored.size as usize).await?;
+        Ok(Some(verify_entry_bytes(&stored, &buf, offset)?))
     }
 
     /// Replace the WAL with the `live` entries, in the given order, and point the
@@ -987,7 +1139,8 @@ where
     ///
     /// A failure before the rename leaves the old WAL in place and removes the tmp
     /// file. Cancellation schedules cleanup of this attempt's scratch path.
-    /// A failure after rename poisons the journal under the matching name in `stages`.
+    /// A failure at or after rename poisons the journal under the matching name in
+    /// `stages`.
     async fn rewrite_wal(
         &self,
         live: &[(PrepareHeader, u64)],
@@ -1003,11 +1156,13 @@ where
         .await?;
         let prepared = async {
             let mut write_pos: u64 = 0;
+            let mut aligned = Owned::<16>::zeroed(HEADER_SIZE);
             for (header, old_offset) in live {
                 let bytes = self
                     .storage
                     .read_at(*old_offset, header.size as usize)
                     .await?;
+                verify_retained_entry_bytes(header, &bytes, *old_offset, &mut aligned)?;
                 let _charge = DISK_USAGE.charge(u64::from(header.size));
                 tmp.write(write_pos, bytes).await?;
                 write_pos += u64::from(header.size);
@@ -1020,14 +1175,15 @@ where
             return Err(error);
         }
         // Before the rename, which can still take effect after its future is dropped.
-        let interrupted = InterruptedRewriteGuard {
-            poisoned: &self.poisoned,
-            stage: Some(stages.interrupted),
-        };
+        let interrupted = InterruptedIoGuard::new(&self.poisoned, stages.interrupted);
         if let Err(error) = storage.rename(guard.path(), wal_path).await {
+            // Storage cannot guarantee `wal_path` stayed on the old inode if
+            // `rename` reports an error after moving the directory entry.
+            // Poison immediately so later writes cannot land in an unlinked fd.
+            let poisoned = self.poison(stages.rename, error);
             interrupted.disarm();
             guard.cleanup().await;
-            return Err(error);
+            return Err(poisoned);
         }
         guard.defuse();
 
@@ -1054,11 +1210,109 @@ where
         Ok(())
     }
 
+    /// Partition indexed entries into survivors (ordered for the boot scan) and
+    /// count entries matched by `remove`.
+    fn partition_entries(
+        &self,
+        mut remove: impl FnMut(u64) -> bool,
+    ) -> (Vec<(PrepareHeader, u64)>, usize) {
+        let mut removed = 0usize;
+        let mut live: Vec<(PrepareHeader, u64)> = Vec::new();
+        {
+            let headers = self.headers.borrow();
+            let offsets = self.offsets.borrow();
+            for slot in 0..self.slot_count {
+                if let (Some(header), Some(offset)) = (&headers[slot], offsets[slot]) {
+                    if remove(header.op) {
+                        removed += 1;
+                    } else {
+                        live.push((*header, offset));
+                    }
+                }
+            }
+        }
+        order_for_scan(&mut live);
+        (live, removed)
+    }
+
+    /// Update slot offsets to match the rewritten `live` layout and clear every
+    /// slot matched by `remove`.
+    fn apply_rewritten_index(
+        &self,
+        live: &[(PrepareHeader, u64)],
+        mut remove: impl FnMut(u64) -> bool,
+    ) {
+        let mut headers = self.headers.borrow_mut();
+        let mut offsets = self.offsets.borrow_mut();
+        let mut pos: u64 = 0;
+        for (header, _) in live {
+            let slot = slot_for_op(header.op, self.slot_count);
+            offsets[slot] = Some(pos);
+            pos += u64::from(header.size);
+        }
+        for slot in 0..self.slot_count {
+            if let Some(header) = &headers[slot]
+                && remove(header.op)
+            {
+                headers[slot] = None;
+                offsets[slot] = None;
+            }
+        }
+    }
+
+    /// Rewrite and sync recovered entries into a fresh file before boot returns
+    /// the journal, so cached bytes from an earlier failed writeback + failed
+    /// rollback truncate cannot be acknowledged and then erased by power loss.
+    async fn sync_recovered_entries(&self) -> io::Result<()> {
+        let (live, _) = self.partition_entries(|_| false);
+        if live.is_empty() {
+            return Ok(());
+        }
+        self.rewrite_wal(&live, &RewriteStages::RECOVERY).await?;
+        self.apply_rewritten_index(&live, |_| false);
+        Ok(())
+    }
+
+    /// Remove every resident entry matched by `remove` in one WAL rewrite,
+    /// leaving `snapshot_op` untouched and updating `last_op`.
+    async fn remove_matching(&self, mut remove: impl FnMut(u64) -> bool) -> io::Result<usize> {
+        if let Some(state) = self.poisoned.get() {
+            return Err(Self::poisoned_io_error(state));
+        }
+        // Shares the drain guard: both rewrite the same WAL
+        // path, so letting them overlap would race the swap.
+        if self.drain_in_flight.replace(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "drain or truncate already in flight: concurrent rewrites would race the WAL",
+            ));
+        }
+        let _guard = DrainInFlightGuard(&self.drain_in_flight);
+
+        let (live, removed) = self.partition_entries(&mut remove);
+        if removed == 0 {
+            return Ok(0);
+        }
+
+        self.rewrite_wal(&live, &RewriteStages::TRUNCATE_FROM)
+            .await?;
+
+        // `snapshot_op` is deliberately untouched.
+        self.apply_rewritten_index(&live, &mut remove);
+        // Unlike a prefix drain, removing entries can move the head.
+        self.last_op
+            .set(live.iter().map(|(header, _)| header.op).max());
+
+        Ok(removed)
+    }
+
     /// Cut an append whose fsync failed off the WAL and return its error.
     ///
     /// The kernel reports the failure once and keeps the lost pages readable. An
     /// append behind them would leave a hole on the disk, and a restarted process
     /// would read the entry back. Poisons the journal when the bytes cannot go.
+    /// The caller keeps its [`InterruptedIoGuard`] armed across this call so
+    /// cancelling the rollback truncate poisons the journal too.
     async fn undo_append(
         &self,
         offset: u64,
@@ -1089,74 +1343,30 @@ where
     /// Preserve entries outside the repair range and leave removed ops refillable.
     ///
     /// # Errors
-    /// I/O error if the rewrite fails. Past the rename the journal is poisoned on any
-    /// failure, as in `drain`: serving a pre-truncation offset or appending at a stale
-    /// `write_offset` is worse than a hard stop. Ops are 1-based.
+    /// I/O error if the rewrite fails. At or past the rename the journal is poisoned
+    /// on any failure, as in `drain`: serving a pre-truncation offset or appending at
+    /// a stale `write_offset` is worse than a hard stop. Ops are 1-based.
     async fn remove_range(&self, ops: RangeInclusive<u64>) -> io::Result<usize> {
-        if let Some(state) = self.poisoned.get() {
-            return Err(Self::poisoned_io_error(state));
-        }
         if *ops.start() == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "journal removal requires 1-based operations",
             ));
         }
-        // Shares the drain guard: both rewrite the same WAL
-        // path, so letting them overlap would race the swap.
-        if self.drain_in_flight.replace(true) {
+        self.remove_matching(|op| ops.contains(&op)).await
+    }
+
+    async fn remove_ops(&self, ops: &[u64]) -> io::Result<usize> {
+        if ops.contains(&0) {
             return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "drain or truncate already in flight: concurrent rewrites would race the WAL",
+                io::ErrorKind::InvalidInput,
+                "journal removal requires 1-based operations",
             ));
         }
-        let _guard = DrainInFlightGuard(&self.drain_in_flight);
-
-        let mut removed = 0usize;
-        let mut live: Vec<(PrepareHeader, u64)> = Vec::new();
-        {
-            let headers = self.headers.borrow();
-            let offsets = self.offsets.borrow();
-            for slot in 0..self.slot_count {
-                if let (Some(header), Some(offset)) = (&headers[slot], offsets[slot]) {
-                    if ops.contains(&header.op) {
-                        removed += 1;
-                    } else {
-                        live.push((*header, offset));
-                    }
-                }
-            }
-        }
-        if removed == 0 {
+        if ops.is_empty() {
             return Ok(0);
         }
-        let live = order_for_scan(live);
-
-        self.rewrite_wal(&live, &RewriteStages::TRUNCATE_FROM)
-            .await?;
-
-        // `snapshot_op` is deliberately untouched. See the doc comment.
-        let mut headers = self.headers.borrow_mut();
-        let mut offsets = self.offsets.borrow_mut();
-        let mut pos: u64 = 0;
-        for (header, _) in &live {
-            let slot = slot_for_op(header.op, self.slot_count);
-            offsets[slot] = Some(pos);
-            pos += u64::from(header.size);
-        }
-        for slot in 0..self.slot_count {
-            if let Some(header) = &headers[slot]
-                && ops.contains(&header.op)
-            {
-                headers[slot] = None;
-                offsets[slot] = None;
-            }
-        }
-        // Unlike a prefix drain, removing a suffix moves the head.
-        self.last_op
-            .set(live.iter().map(|(header, _)| header.op).max());
-
-        Ok(removed)
+        self.remove_matching(|op| ops.contains(&op)).await
     }
 
     type Header = PrepareHeader;
@@ -1246,22 +1456,7 @@ where
         let _drain_guard = DrainInFlightGuard(&self.drain_in_flight);
         let end_op = *ops.end();
 
-        let mut drained = 0usize;
-        let mut live: Vec<(PrepareHeader, u64)> = Vec::new();
-        {
-            let headers = self.headers.borrow();
-            let offsets = self.offsets.borrow();
-            for slot in 0..self.slot_count {
-                if let (Some(h), Some(off)) = (&headers[slot], offsets[slot]) {
-                    if ops.contains(&h.op) {
-                        drained += 1;
-                    } else {
-                        live.push((*h, off));
-                    }
-                }
-            }
-        }
-        let live = order_for_scan(live);
+        let (live, drained) = self.partition_entries(|op| ops.contains(&op));
 
         self.rewrite_wal(&live, &RewriteStages::DRAIN).await?;
 
@@ -1277,22 +1472,7 @@ where
         }
 
         // Rebuild offsets for the compacted layout and clear drained slots.
-        let mut headers = self.headers.borrow_mut();
-        let mut offsets = self.offsets.borrow_mut();
-        let mut pos: u64 = 0;
-        for (header, _) in &live {
-            let slot = slot_for_op(header.op, self.slot_count);
-            offsets[slot] = Some(pos);
-            pos += u64::from(header.size);
-        }
-        for slot in 0..self.slot_count {
-            if let Some(h) = &headers[slot]
-                && ops.contains(&h.op)
-            {
-                headers[slot] = None;
-                offsets[slot] = None;
-            }
-        }
+        self.apply_rewritten_index(&live, |op| ops.contains(&op));
 
         Ok(drained)
     }
@@ -1371,10 +1551,34 @@ where
         // `write_append` consumes it without copying, reserving its file
         // offset synchronously and returning it so the index records the
         // exact bytes written even when two appends interleave.
-        let offset = self.storage.write_append(entry.into_owned()).await?;
+        //
+        // Arm the poison guard before the reservation: dropping the future
+        // during the write, sync, or rollback truncate can leave a hole or a
+        // stray truncate worker that would corrupt or erase a later append.
+        let before_offset = self.storage.file_len();
+        let mut interrupted = InterruptedIoGuard::new(
+            &self.poisoned,
+            "append: dropped before completion or rollback",
+        );
+        let offset = match self.storage.write_append(entry.into_owned()).await {
+            Ok(offset) => offset,
+            Err(error) => {
+                let result = if self.storage.file_len() == before_offset {
+                    error
+                } else {
+                    self.poison("append: write failed below a later append", error)
+                };
+                interrupted.disarm();
+                return Err(result);
+            }
+        };
         if let Err(error) = self.storage.fsync().await {
-            return Err(self.undo_append(offset, &header, error).await);
+            interrupted.set_stage("append: rollback dropped before completion");
+            let result = self.undo_append(offset, &header, error).await;
+            interrupted.disarm();
+            return Err(result);
         }
+        interrupted.disarm();
         // The failed fsync of another append took the only report of this
         // entry's lost pages.
         if let Some(state) = self.poisoned.get() {
@@ -1399,22 +1603,23 @@ where
         if self.poisoned.get().is_some() {
             return None;
         }
-        let (size, offset, checksum) = {
+        let (stored, offset) = {
             let headers = self.headers.borrow();
             let offsets = self.offsets.borrow();
             let slot = slot_for_op(header.op, self.slot_count);
-            let stored = headers[slot].as_ref()?;
+            let stored = headers[slot]?;
             if stored.op != header.op {
                 return None;
             }
-            (stored.size as usize, offsets[slot]?, stored.checksum)
+            (stored, offsets[slot]?)
         };
 
-        let buffer = self.storage.read_at(offset, size).await.ok()?;
-        let entry: Self::Entry =
-            Message::try_from(Owned::<MESSAGE_ALIGN>::copy_from_slice(&buffer)).ok()?;
-        // An offset that outlived a rewrite of the file reads another entry.
-        (entry.header().checksum == checksum).then_some(entry)
+        let buffer = self
+            .storage
+            .read_at(offset, stored.size as usize)
+            .await
+            .ok()?;
+        verify_entry_bytes(&stored, &buffer, offset).ok()
     }
 }
 
@@ -1451,6 +1656,7 @@ mod tests {
     use tempfile::tempdir;
 
     mod contract;
+    use contract::UnreadableDir;
 
     /// An entry as the primary's `project` produces it: body checksum sealed.
     fn make_prepare(op: u64, body_size: usize) -> Message<PrepareHeader> {
@@ -2881,255 +3087,6 @@ mod tests {
         assert!(journal.header(1).is_some());
         assert!(journal.header(2).is_some());
         assert_eq!(journal.iter_headers_from(1).len(), 2);
-    }
-
-    /// Takes read permission off a directory. Creates and renames inside it still
-    /// work, but a read-only open of the directory, as the rewrite does for its
-    /// fsync, fails with `EACCES`. Drop restores the mode, also after a failed
-    /// assertion, so the temp dir can be removed.
-    struct UnreadableDir<'a> {
-        path: &'a Path,
-        mode: u32,
-    }
-
-    impl<'a> UnreadableDir<'a> {
-        /// `None` when the directory stays readable, as it does for root.
-        fn new(path: &'a Path) -> Option<Self> {
-            let mode = std::fs::metadata(path).unwrap().permissions().mode();
-            std::fs::set_permissions(path, Permissions::from_mode(0o300)).unwrap();
-            let guard = Self { path, mode };
-            std::fs::read_dir(path).is_err().then_some(guard)
-        }
-    }
-
-    impl Drop for UnreadableDir<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(self.path, Permissions::from_mode(self.mode));
-        }
-    }
-
-    #[compio::test]
-    async fn truncate_from_poisons_when_the_rename_cannot_be_made_durable() {
-        // The rename already swapped the WAL, so the index no longer describes the
-        // file. A plain error would let the next append write at a stale offset.
-        const STAGE: &str = RewriteStages::TRUNCATE_FROM.sync_parent;
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("journal.wal");
-        let journal = PrepareJournal::open(&path, 0).await.unwrap();
-        for op in 1..=4 {
-            journal.append(make_prepare(op, 64)).await.unwrap();
-        }
-        let Some(unreadable) = UnreadableDir::new(dir.path()) else {
-            return;
-        };
-
-        let error = journal
-            .truncate_from(3)
-            .await
-            .expect_err("an unreadable WAL directory must fail the truncation");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(journal.poison_reason(), Some(STAGE));
-        let error = journal
-            .append(make_prepare(5, 64))
-            .await
-            .expect_err("a poisoned journal must refuse appends");
-        assert!(
-            error.to_string().contains(STAGE),
-            "unexpected error: {error}"
-        );
-
-        drop(unreadable);
-        drop(journal);
-        let journal = PrepareJournal::open(&path, 0).await.unwrap();
-        assert_eq!(
-            journal.last_op(),
-            Some(2),
-            "the failure came after the rename, so the WAL on disk is the truncated one"
-        );
-    }
-
-    #[compio::test]
-    async fn drain_poisons_when_the_rename_cannot_be_made_durable() {
-        // Same commit point as in `truncate_from`, reached through the other caller.
-        const STAGE: &str = RewriteStages::DRAIN.sync_parent;
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("journal.wal");
-        let journal = PrepareJournal::open(&path, 0).await.unwrap();
-        for op in 1..=4 {
-            journal.append(make_prepare(op, 64)).await.unwrap();
-        }
-        let Some(unreadable) = UnreadableDir::new(dir.path()) else {
-            return;
-        };
-
-        let error = journal
-            .drain(1..=2)
-            .await
-            .expect_err("an unreadable WAL directory must fail the drain");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(journal.poison_reason(), Some(STAGE));
-        assert_eq!(
-            journal.snapshot_op(),
-            0,
-            "the snapshot floor must not move past a drain that failed"
-        );
-        let error = journal
-            .append(make_prepare(5, 64))
-            .await
-            .expect_err("a poisoned journal must refuse appends");
-        assert!(
-            error.to_string().contains(STAGE),
-            "unexpected error: {error}"
-        );
-
-        drop(unreadable);
-        drop(journal);
-        let journal = PrepareJournal::open(&path, 2).await.unwrap();
-        assert!(
-            journal.header(1).is_none(),
-            "the failure came after the rename, so the WAL on disk is the drained one"
-        );
-        assert_eq!(journal.last_op(), Some(4));
-    }
-
-    #[compio::test]
-    async fn concurrent_drains_are_refused_not_raced() {
-        // Both drains would replace the same WAL and rebuild its index.
-        // Exactly one may run; the other must leave the journal untouched.
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("journal.wal");
-        let journal = PrepareJournal::open(&path, 0).await.unwrap();
-        for op in 1..=8 {
-            journal.append(make_prepare(op, 64)).await.unwrap();
-        }
-
-        let results: [_; 2] = futures::join!(journal.drain(1..=4), journal.drain(1..=4)).into();
-        let (winners, losers): (Vec<_>, Vec<_>) =
-            results.into_iter().partition(std::result::Result::is_ok);
-        assert_eq!(
-            winners.len(),
-            1,
-            "exactly one concurrent drain may perform the WAL rewrite: {winners:?} / {losers:?}"
-        );
-        assert_eq!(winners[0].as_ref().unwrap(), &4, "winner drains ops 1..=4");
-        assert_eq!(
-            losers[0].as_ref().unwrap_err().kind(),
-            io::ErrorKind::ResourceBusy,
-            "loser must be refused before rewriting the WAL: {losers:?}"
-        );
-
-        // The journal must remain fully usable after the refused call.
-        assert!(journal.poisoned.get().is_none(), "refusal must not poison");
-        for op in 5..=8 {
-            assert!(journal.header(op).is_some(), "live op {op} lost");
-        }
-        journal.append(make_prepare(9, 32)).await.unwrap();
-        let h = *journal.header(9).unwrap();
-        let entry = journal.entry_at(&h).await.unwrap().unwrap();
-        assert_eq!(entry.header().op, 9);
-    }
-
-    #[compio::test]
-    async fn entry_read_during_a_drain_returns_the_live_entry() {
-        // Equal sizes and a live suffix longer than each drained prefix: a stale
-        // offset then lands on another entry of the rewritten file, not past its end.
-        const FIRST_DRAIN_TO: u64 = 2;
-        const SECOND_DRAIN_TO: u64 = 4;
-        const LAST_OP: u64 = 8;
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("journal.wal");
-        let journal = PrepareJournal::open(&path, 0).await.unwrap();
-        let mut appended = Vec::new();
-        for op in 1..=LAST_OP {
-            let prepare = make_prepare(op, 64);
-            appended.push(prepare.deep_copy());
-            journal.append(prepare).await.unwrap();
-        }
-        let live_after = |drained_to: u64| &appended[drained_to as usize..];
-
-        let mut drain = Box::pin(journal.drain(1..=FIRST_DRAIN_TO));
-        let mut reads_mid_drain = 0;
-        let removed = loop {
-            if let std::task::Poll::Ready(removed) = futures::poll!(&mut drain) {
-                break removed.unwrap();
-            }
-            assert_live_entries(&journal, live_after(FIRST_DRAIN_TO)).await;
-            reads_mid_drain += 1;
-        };
-        assert_eq!(removed, FIRST_DRAIN_TO as usize);
-        assert!(reads_mid_drain > 0, "the drain never suspended");
-        assert_live_entries(&journal, live_after(FIRST_DRAIN_TO)).await;
-
-        // Submitted on the old file and completed after the reopen replaced it.
-        let probe = &appended[LAST_OP as usize - 1];
-        let mut in_flight = Box::pin(journal.entry(probe.header()));
-        assert!(futures::poll!(&mut in_flight).is_pending());
-        assert_eq!(
-            journal.drain(1..=SECOND_DRAIN_TO).await.unwrap(),
-            (SECOND_DRAIN_TO - FIRST_DRAIN_TO) as usize
-        );
-        let read = in_flight
-            .await
-            .expect("a read in flight across the reopen must find its entry");
-        assert_eq!(
-            read.as_slice(),
-            probe.as_slice(),
-            "the read crossed the reopen"
-        );
-        assert_live_entries(&journal, live_after(SECOND_DRAIN_TO)).await;
-    }
-
-    // Every production caller appends under the gate that a rewrite of the
-    // WAL holds too. This proves that the debug tripwire catches an append
-    // that bypassed it. Compiled out of release builds.
-    #[cfg(debug_assertions)]
-    #[compio::test]
-    #[should_panic(expected = "append while a drain or remove_range rewrites the WAL")]
-    async fn given_a_parked_drain_when_appending_should_trip_the_rewrite_guard() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("journal.wal");
-        let journal = PrepareJournal::open(&path, 0).await.unwrap();
-        for op in 1..=4 {
-            journal.append(make_prepare(op, 64)).await.unwrap();
-        }
-        let mut drain = Box::pin(journal.drain(1..=2));
-        assert!(
-            futures::poll!(&mut drain).is_pending(),
-            "the drain never suspended"
-        );
-
-        let _ = journal.append(make_prepare(5, 64)).await;
-    }
-
-    #[compio::test]
-    async fn given_a_slot_at_the_offset_of_another_entry_when_reading_should_refuse_it() {
-        const BODY: usize = 64;
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("journal.wal");
-        let journal = PrepareJournal::open(&path, 0).await.unwrap();
-        let first = make_identity_sealed_prepare(1, BODY, 0);
-        let second = make_identity_sealed_prepare(2, BODY, first.header().checksum);
-        let probe = *first.header();
-        journal.append(first).await.unwrap();
-        journal.append(second).await.unwrap();
-        // What a rewrite would leave if an entry kept an offset of the
-        // replaced file.
-        {
-            let mut offsets = journal.offsets.borrow_mut();
-            offsets[slot_for_op(1, journal.slot_count)] =
-                offsets[slot_for_op(2, journal.slot_count)];
-        }
-
-        assert!(
-            journal.entry(&probe).await.is_none(),
-            "op 1 read the entry of op 2"
-        );
-        let error = journal
-            .entry_at(&probe)
-            .await
-            .map(|entry| entry.map(|entry| entry.header().op))
-            .expect_err("op 1 read the entry of another op");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     /// Reads each of `expected`, which must return its own bytes.

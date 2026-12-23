@@ -48,6 +48,7 @@ use journal::superblock::{
 };
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
+use std::cell::OnceCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -1111,18 +1112,62 @@ async fn recover_history(
     Ok(history)
 }
 
+/// Lazily collects and sorts WAL headers on the iterator's first read so paths
+/// that ignore the headers (such as a solo restart or an anchored certificate)
+/// pay zero collection or sorting cost, while sharing the sorted slice when a
+/// second consumer also reads it.
+struct LazyJournalHeaders<'a> {
+    journal: &'a PrepareJournal,
+    cached: &'a OnceCell<Vec<PrepareHeader>>,
+    index: usize,
+}
+
+impl Iterator for LazyJournalHeaders<'_> {
+    type Item = PrepareHeader;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let headers = self
+            .cached
+            .get_or_init(|| self.journal.iter_headers_from(0));
+        let header = headers.get(self.index).copied()?;
+        self.index += 1;
+        Some(header)
+    }
+}
+
 /// What the WAL of `journal` proves about the log of the recorded view.
 fn journal_history(
     journal: &PrepareJournal,
     recovered_state: Option<&VsrState>,
     solo: bool,
 ) -> HistoryRecovery {
-    let history = HistoryRecovery::new(recovered_state, solo, journal.iter_headers_from(0));
-    recovered_state
-        .and_then(|state| state.adopted_view.as_ref())
-        .map_or(history, |adopted| {
-            history.retain_adopted_suffix(adopted, journal.iter_headers_from(0))
-        })
+    let cached = OnceCell::new();
+    let history = HistoryRecovery::new(
+        recovered_state,
+        solo,
+        LazyJournalHeaders {
+            journal,
+            cached: &cached,
+            index: 0,
+        },
+    );
+    let Some(adopted) = recovered_state.and_then(|state| state.adopted_view.as_ref()) else {
+        return history;
+    };
+    cached.into_inner().map_or_else(
+        || {
+            let adopted_cache = OnceCell::new();
+            history.retain_adopted_suffix(
+                adopted,
+                LazyJournalHeaders {
+                    journal,
+                    cached: &adopted_cache,
+                    index: 0,
+                },
+            )
+        },
+        |headers| history.retain_adopted_suffix(adopted, headers),
+    )
 }
 
 /// The record of a target that this node entered before the restart while its

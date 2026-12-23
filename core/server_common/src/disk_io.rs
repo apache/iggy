@@ -21,6 +21,7 @@
 use std::io;
 use std::path::Path;
 
+use compio::buf::{IntoInner, IoBuf};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAt, AsyncReadAtExt, AsyncWriteAt};
 use derive_more::{Display, FromStr};
@@ -183,14 +184,41 @@ impl DataFile {
     /// # Errors
     /// Returns a read error or `UnexpectedEof` for an incomplete range.
     pub async fn read_vec(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.read_vec_into(offset, length, Vec::with_capacity(length))
+            .await
+    }
+
+    /// Read `length` bytes at `offset` into `buffer`, reusing its allocation
+    /// when it already has enough capacity.
+    ///
+    /// # Errors
+    /// Returns a read error or `UnexpectedEof` for an incomplete range.
+    pub async fn read_vec_into(
+        &self,
+        offset: u64,
+        length: usize,
+        mut buffer: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        if length == 0 {
+            buffer.clear();
+            return Ok(buffer);
+        }
         match self {
             Self::Buffered(file) => {
-                let compio::BufResult(result, bytes) =
-                    file.read_exact_at(vec![0; length], offset).await;
+                buffer.resize(length, 0);
+                let compio::BufResult(result, slice) =
+                    file.read_exact_at(buffer.slice(..length), offset).await;
                 result?;
+                let mut bytes = slice.into_inner();
+                bytes.truncate(length);
                 Ok(bytes)
             }
-            Self::Direct(_) => Ok(self.read_range(offset, length).await?.as_slice().to_vec()),
+            Self::Direct(_) => {
+                let bytes = self.read_range(offset, length).await?;
+                buffer.clear();
+                buffer.extend_from_slice(bytes.as_slice());
+                Ok(buffer)
+            }
         }
     }
 

@@ -377,9 +377,6 @@ where
         if !live {
             partition.renew_transfer_tail_for_repair(peer, self.ticks());
         }
-        if let Some(learner) = learner {
-            partition.note_staged(learner, header.from_op.saturating_sub(1));
-        }
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
         let Some(taken) = take_partition_range(
@@ -412,7 +409,6 @@ where
             cluster,
             self_id,
             live,
-            learner,
         };
         self.send_partition_range(&header, partition, serve, taken, landed)
             .await
@@ -430,7 +426,6 @@ where
             cluster,
             self_id,
             live,
-            learner,
         }: PartitionServe,
         TakenRange {
             from_op,
@@ -529,11 +524,6 @@ where
                 served_through,
                 "served partition repair range"
             );
-        }
-        if let Some(learner) = learner
-            && !range_evicted
-        {
-            partition.note_staged(learner, served_through);
         }
         Some(served_through)
     }
@@ -1512,8 +1502,6 @@ struct PartitionServe {
     self_id: u8,
     /// A replay to a voter, not a pull repair.
     live: bool,
-    /// The requester when it is a learner.
-    learner: Option<u8>,
 }
 
 /// The prepares that [`take_partition_range`] took for one serve.

@@ -55,11 +55,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// The primary index this replica names to clients and peers: that of the
-    /// current view, or `None` while this replica is that primary but ceded the
-    /// role at boot.
+    /// current view, or `None` while this replica is primary-by-index but is
+    /// not acting (ceded at boot, not in `Normal`, or behind a newer view).
     #[must_use]
     pub fn advertised_primary_node(&self) -> Option<u8> {
-        if self.has_ceded_primaryship() && self.is_primary() {
+        if self.is_primary() && (!self.is_acting_primary() || self.has_observed_newer_view()) {
             None
         } else {
             Some(self.primary_node(self.view()))
@@ -968,7 +968,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             return PrepareRollback::TailMismatch;
         }
-        let mut ops = Vec::with_capacity(usize::try_from(sequence - header.op + 1).unwrap_or(0));
         let mut expected_parent = header.parent;
         for op in header.op..=sequence {
             let Some(entry) = pipeline.entry_by_op(op) else {
@@ -981,14 +980,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             if op == header.op && entry_header.checksum != header.checksum {
                 return PrepareRollback::TailMismatch;
             }
-            ops.push((op, entry_header.checksum));
             expected_parent = entry_header.checksum;
         }
-        for (op, checksum) in ops.into_iter().rev() {
+        let mut checksum = expected_parent;
+        for op in (header.op..=sequence).rev() {
             let Some(removed) = pipeline.remove_tail(op, checksum) else {
                 return PrepareRollback::TailMismatch;
             };
-            drop(removed);
+            checksum = removed.header.parent;
         }
         drop(pipeline);
         self.sequencer.set_sequence(header.op.saturating_sub(1));

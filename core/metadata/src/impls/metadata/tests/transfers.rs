@@ -1644,7 +1644,7 @@ async fn given_a_failed_superblock_write_when_an_install_lowers_the_binding_shou
     assert!(
         matches!(
             installed,
-            Err(SnapshotError::HistoryBindingNotDurable {
+            Err(SnapshotError::TransferSuperblockNotDurable {
                 snapshot_seq: TRANSFER_FLOOR
             })
         ),

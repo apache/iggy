@@ -1402,7 +1402,7 @@ where
                     error,
                     SnapshotError::Io(_)
                         | SnapshotError::Persist { .. }
-                        | SnapshotError::HistoryBindingNotDurable { .. }
+                        | SnapshotError::TransferSuperblockNotDurable { .. }
                 ) {
                     let _: bool = self.burn_decode_failure(generation);
                 }

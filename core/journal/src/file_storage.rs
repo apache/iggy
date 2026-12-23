@@ -114,6 +114,19 @@ where
         self.file().read(offset, length).await
     }
 
+    /// Read `length` bytes at `offset` into `buffer`, reusing its allocation.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the read fails.
+    pub async fn read_into_at(
+        &self,
+        offset: u64,
+        length: usize,
+        buffer: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        self.file().read_into(offset, length, buffer).await
+    }
+
     /// Append write at the next free offset; returns the offset written to.
     ///
     /// Reserves the region by advancing `write_offset` **synchronously,
@@ -134,7 +147,13 @@ where
     /// silently dropping the committed op that now sits above the gap. Rolling
     /// back lets the next append reuse the slot instead. In the rare
     /// interleave where another append already reserved after us, rolling back
-    /// would clobber its slot, so the gap is left for recovery in that case.
+    /// would clobber its slot, so the caller must poison the journal instead of
+    /// letting later appends land behind the gap.
+    ///
+    /// Dropping the future after the reservation advances `write_offset` leaves
+    /// the write in an unknown state (either unwritten hole or in-flight kernel
+    /// write), so callers must arm a drop guard that poisons the journal unless
+    /// the append completes or rolls back.
     ///
     /// # Errors
     /// Returns an I/O error if the write fails.

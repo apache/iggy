@@ -46,7 +46,8 @@ use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 
 use super::completion::PollCompletionLane;
 use super::test_support::{
-    PollTestMetadata, partition_with_messages, partitions_config, primary_with_pending_view_write,
+    PollTestMetadata, grant_quorum_lease, partition_with_messages, partitions_config,
+    primary_with_pending_view_write,
 };
 use crate::shards_table::{PapayaShardsTable, ShardsTable};
 use crate::{
@@ -1413,19 +1414,91 @@ async fn given_primary_with_a_pending_view_write_when_reading_primary_should_ans
     owner.expire_held_reads();
     assert_eq!(owner.held_read_count(), 1);
 
-    let landed = owner
-        .plane
-        .partitions()
-        .get_mut_by_ns(&namespace)
-        .unwrap()
-        .persist_superblock_if_needed()
-        .await;
+    let landed = {
+        let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        let landed = partition.persist_superblock_if_needed().await;
+        grant_quorum_lease(partition.consensus());
+        landed
+    };
     assert!(landed);
     owner.expire_held_reads();
 
     assert!(matches!(
         replies.try_recv(),
         Ok(PartitionReadReply::Primary { .. })
+    ));
+    assert_eq!(owner.held_read_count(), 0);
+}
+
+#[compio::test]
+async fn given_primary_awaiting_initial_quorum_lease_when_reading_primary_should_answer_after_commit_reply()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = PollTestBus::default();
+    let (owner, created_revision) = owner_with_unbuilt_partition(&bus, namespace, &[]);
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        3,
+        namespace.inner(),
+        bus.clone(),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    assert!(consensus.awaiting_initial_quorum_lease());
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        partitions_config().segment_size,
+    );
+    partition.set_created_revision(created_revision);
+    owner.enqueue_reconcile_op(ReconcileOp::InsertOwned {
+        namespace,
+        partition: Box::new(partition),
+        epoch: created_revision,
+    });
+    owner.apply_reconcile_ops();
+
+    let replies = read_primary(&owner, namespace).await;
+    assert_eq!(owner.held_read_count(), 1);
+    assert!(replies.try_recv().is_err());
+
+    let reply_entry = {
+        let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+        let consensus = partition.consensus();
+        consensus.tick_clock().advance();
+        consensus
+            .tick(consensus::PlaneKind::Partitions)
+            .into_iter()
+            .find_map(|action| {
+                if let consensus::VsrAction::SendCommit {
+                    view,
+                    group,
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    Some(iggy_binary_protocol::CommitReplyEntry::new(
+                        group,
+                        consensus.partition_incarnation(),
+                        view,
+                        timestamp_monotonic,
+                        1,
+                        consensus.configuration_epoch(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .expect("initial partition heartbeat")
+    };
+    let batch = crate::commit_batch::encode_commit_reply_batch(1, 1, &[reply_entry])
+        .expect("commit reply batch");
+    owner.on_commit_reply(&batch);
+
+    assert!(matches!(
+        replies.try_recv(),
+        Ok(PartitionReadReply::Primary { primary: 0, .. })
     ));
     assert_eq!(owner.held_read_count(), 0);
 }
@@ -1465,13 +1538,12 @@ async fn given_primary_with_a_pending_view_write_when_looking_up_the_primary_now
     ));
     assert_eq!(owner.held_read_count(), 0);
 
-    let landed = owner
-        .plane
-        .partitions()
-        .get_mut_by_ns(&namespace)
-        .unwrap()
-        .persist_superblock_if_needed()
-        .await;
+    let landed = {
+        let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        let landed = partition.persist_superblock_if_needed().await;
+        grant_quorum_lease(partition.consensus());
+        landed
+    };
     assert!(landed);
 
     assert!(matches!(
@@ -2201,6 +2273,7 @@ fn insert_built_partition(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_quorum_lease(&consensus);
     let mut partition = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,

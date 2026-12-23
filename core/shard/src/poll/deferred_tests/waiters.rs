@@ -315,6 +315,7 @@ async fn given_a_pending_view_write_when_checking_a_primary_poll_should_refuse_u
     for landed in [false, true] {
         if landed {
             assert!(partition.persist_superblock_if_needed().await);
+            grant_quorum_lease(partition.consensus());
         }
         for primary in [false, true] {
             let expected = if primary && !landed {

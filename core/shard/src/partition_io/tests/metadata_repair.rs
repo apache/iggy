@@ -303,6 +303,7 @@ async fn given_delayed_old_repair_when_a_probe_announces_an_appending_head_shoul
         consensus.set_incarnation(u128::from(replica) + 1);
         consensus.init();
         consensus.mark_superblock_durable(0, 0);
+        crate::test_support::grant_quorum_lease(&consensus, PlaneKind::Metadata);
         let journal =
             PrepareJournal::open(&directory.path().join(format!("metadata-{replica}.wal")), 0)
                 .await
@@ -470,6 +471,7 @@ async fn given_delayed_old_repair_when_a_probe_announces_an_appending_head_shoul
     }
     assert_eq!(consensus(PRIMARY).view(), 1);
     assert!(consensus(PRIMARY).is_normal());
+    crate::test_support::grant_quorum_lease(consensus(PRIMARY), PlaneKind::Metadata);
     assert_eq!(consensus(PRIMARY).sequencer().current_sequence(), ROOT_OP);
     for pending in &frames {
         pending.borrow_mut().clear();
@@ -763,6 +765,7 @@ async fn metadata_owners(
         consensus.set_incarnation(u128::from(replica) + 1);
         consensus.init();
         consensus.mark_superblock_durable(0, 0);
+        crate::test_support::grant_quorum_lease(&consensus, PlaneKind::Metadata);
         let journal =
             PrepareJournal::open(&directory.path().join(format!("metadata-{replica}.wal")), 0)
                 .await
@@ -1578,6 +1581,7 @@ async fn given_an_install_that_erased_the_tail_when_the_probe_is_answered_should
     let (owner, _sender) = test_owner(&bus, None);
     let partitions = owner.plane.partitions();
     let mut primary = repairing_replica(&bus, namespace, (REPAIR_PRIMARY, 2), PAIR_BACKUP, 0, 0);
+    crate::test_support::grant_quorum_lease(primary.consensus(), PlaneKind::Partitions);
     primary.set_repair(None);
     primary.set_partition_dir(directory.path().to_str().unwrap().to_owned());
     assert!(primary.persist_superblock_if_needed().await);

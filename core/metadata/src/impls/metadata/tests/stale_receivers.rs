@@ -245,7 +245,7 @@ async fn given_an_unproven_receiver_with_blocked_superblock_when_an_install_drop
     assert!(
         matches!(
             installed,
-            Err(SnapshotError::HistoryBindingNotDurable {
+            Err(SnapshotError::TransferSuperblockNotDurable {
                 snapshot_seq: TRANSFER_FLOOR
             })
         ),
@@ -315,7 +315,7 @@ async fn given_an_unvouched_boundary_under_a_vouched_suffix_when_installing_shou
     assert!(
         matches!(
             refused,
-            Err(SnapshotError::HistoryBindingNotDurable {
+            Err(SnapshotError::TransferSuperblockNotDurable {
                 snapshot_seq: TRANSFER_FLOOR
             })
         ),
