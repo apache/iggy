@@ -615,8 +615,15 @@ all shards. The default zero sets no bound, so a partition that answers late
 holds up only its own sends; one writes a single request at a time.
 
 Binary driver retries and transport reconnection happen inside background workers.
-The Python API does not currently expose a background error callback, so a write
-that fails at its operation deadline is logged by the Rust SDK and its messages
+A write that the server refused without committing it, with code 58 or 4109,
+goes out again after a pause until the partition accepts it or `shutdown()`
+starts. A 4109 refusal repeats until the batch fits on the data disk of the
+partition primary above `[node] free_space_reserve`. A write whose outcome stays
+unknown is replayed until a replay proves its commit. The write keeps its
+partition and its buffer space meanwhile, so the later sends of that partition
+wait, and a `BackpressureMode.block()` send can wait as long. The Python API
+does not currently expose a background error callback, so a write that fails for
+good, or fails once shutdown starts, is logged by the Rust SDK and its messages
 are dropped from the worker queue. An uncertain chunk remains retained by the
 client for recovery; it may already have committed.
 

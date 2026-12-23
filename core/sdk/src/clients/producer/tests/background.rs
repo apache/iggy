@@ -950,34 +950,79 @@ async fn given_a_topic_that_grew_when_the_route_of_a_key_is_not_in_use_should_co
 /// More refusals than one operation deadline retries.
 const REFUSALS: usize = 120;
 
+/// The refusals that prove that a write stored nothing.
+const WROTE_NOTHING: [IggyError; 2] = [
+    IggyError::TransientNotAccepted,
+    IggyError::FreeSpaceReserveReached,
+];
+
 #[tokio::test(start_paused = true)]
 async fn given_a_background_write_refused_past_its_deadline_when_the_partition_accepts_should_deliver_it()
  {
-    let (cluster, plain) = connected_producer().await;
-    let producer = background_producer(plain.core.client.clone());
-    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
-    cluster.script(
-        &endpoint(0),
-        SEND_MESSAGES_CODE,
-        refusals.take(REFUSALS).chain([confirmation(0)]),
-    );
-    let started = Instant::now();
+    for refusal in WROTE_NOTHING {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_producer(plain.core.client.clone());
+        let refusals = std::iter::repeat_with(|| Answer::Refuse(refusal.clone()));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            refusals.take(REFUSALS).chain([confirmation(0)]),
+        );
+        let started = Instant::now();
 
-    let result = producer
-        .core
-        .send_to_partition(
-            producer.stream(),
-            producer.topic(),
-            PartitionBatch::new(vec![message(b"new")]),
+        let result = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                PartitionBatch::new(vec![message(b"new")]),
+                None,
+                0,
+            )
+            .await
+            .map_err(PartitionSendError::into_error);
+
+        assert!(result.is_ok(), "{refusal:?}: {result:?}");
+        assert!(started.elapsed() > OPERATION_TIMEOUT, "{refusal:?}");
+        assert_eq!(
+            cluster.received(SEND_MESSAGES_CODE).len(),
+            REFUSALS + 1,
+            "{refusal:?}"
+        );
+    }
+}
+
+/// The idempotent loop resends a refused chunk itself, with the same producer section. A resend
+/// from the plain loop would start a new epoch.
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_background_write_refused_past_its_deadline_when_the_partition_accepts_should_deliver_it()
+ {
+    for refusal in WROTE_NOTHING {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_builder(plain.core.client.clone())
+            .idempotent()
+            .build();
+        let refusals = std::iter::repeat_with(|| Answer::Refuse(refusal.clone()));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            refusals.take(REFUSALS).chain([confirmation(0)]),
+        );
+        let started = Instant::now();
+
+        let result = write(&producer, b"new").await;
+
+        assert!(result.is_ok(), "{refusal:?}: {result:?}");
+        assert!(started.elapsed() > OPERATION_TIMEOUT, "{refusal:?}");
+        let sections = sent_producers(&cluster);
+        assert_eq!(sections.len(), REFUSALS + 1, "{refusal:?}");
+        let first = super::producer(sections[0].producer_id(), 0, 0);
+        assert_eq!(
+            sections.iter().find(|section| **section != first),
             None,
-            0,
-        )
-        .await
-        .map_err(PartitionSendError::into_error);
-
-    assert!(result.is_ok(), "{result:?}");
-    assert!(started.elapsed() > OPERATION_TIMEOUT);
-    assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), REFUSALS + 1);
+            "{refusal:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1015,33 +1060,38 @@ async fn given_a_background_write_with_an_unknown_outcome_when_a_replay_proves_t
 
 #[tokio::test(start_paused = true)]
 async fn given_ended_write_retries_when_a_background_write_is_refused_should_report_it() {
-    let (cluster, plain) = connected_producer().await;
-    let producer = background_producer(plain.core.client.clone());
-    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
-    cluster.script(
-        &endpoint(0),
-        SEND_MESSAGES_CODE,
-        refusals.take(REFUSALS).chain([confirmation(0)]),
-    );
-    producer.core.end_write_retries();
+    for refusal in WROTE_NOTHING {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_producer(plain.core.client.clone());
+        let refusals = std::iter::repeat_with(|| Answer::Refuse(refusal.clone()));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            refusals.take(REFUSALS).chain([confirmation(0)]),
+        );
+        producer.core.end_write_retries();
 
-    let result = producer
-        .core
-        .send_to_partition(
-            producer.stream(),
-            producer.topic(),
-            PartitionBatch::new(vec![message(b"new")]),
-            None,
-            0,
-        )
-        .await
-        .map_err(PartitionSendError::into_error);
+        let result = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                PartitionBatch::new(vec![message(b"new")]),
+                None,
+                0,
+            )
+            .await
+            .map_err(PartitionSendError::into_error);
 
-    let Err(IggyError::ProducerSendFailed { cause, .. }) = result else {
-        panic!("expected a failed send, got {result:?}");
-    };
-    assert_eq!(*cause, IggyError::TransientNotAccepted);
-    assert!(cluster.received(SEND_MESSAGES_CODE).len() < REFUSALS);
+        let Err(IggyError::ProducerSendFailed { cause, .. }) = result else {
+            panic!("{refusal:?}: expected a failed send, got {result:?}");
+        };
+        assert_eq!(*cause, refusal);
+        assert!(
+            cluster.received(SEND_MESSAGES_CODE).len() < REFUSALS,
+            "{refusal:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

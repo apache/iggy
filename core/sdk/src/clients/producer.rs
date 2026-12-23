@@ -49,7 +49,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, timeout, timeout_at};
 use topic_orders::TopicOrders;
-use tracing::{error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 #[cfg(test)]
 use mockall::automock;
@@ -494,6 +494,7 @@ impl ProducerCore {
         let mut uncertain = None;
         let mut resends = 0;
         let mut retry = 0;
+        let mut warned = false;
         loop {
             let mut partitioning = BinarySendPartitioning::new(&explicit)
                 .with_producer(chunk.producer())
@@ -555,6 +556,7 @@ impl ProducerCore {
                         && self.wrote_nothing(&error)
                         && self.pause_before_rewrite(retry).await =>
                 {
+                    log_reserve_resend(&error, &mut warned, stream, topic);
                     retry = retry.saturating_add(1);
                 }
                 Err(error) => {
@@ -974,6 +976,7 @@ impl ProducerCore {
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         let mut retry = 0_u32;
+        let mut warned = false;
         loop {
             match self
                 .send_chunk(stream, topic, partitioning, chunk, messages)
@@ -989,6 +992,7 @@ impl ProducerCore {
                 Err(error)
                     if self.wrote_nothing(&error) && self.pause_before_rewrite(retry).await =>
                 {
+                    log_reserve_resend(&error, &mut warned, stream, topic);
                     retry = retry.saturating_add(1);
                 }
                 result => return result,
@@ -1002,7 +1006,10 @@ impl ProducerCore {
         if let IggyError::LaneBlocked(op) = error {
             self.uncertain_operations().contains(op)
         } else {
-            *error == IggyError::TransientNotAccepted
+            matches!(
+                error,
+                IggyError::TransientNotAccepted | IggyError::FreeSpaceReserveReached
+            )
         }
     }
 
@@ -1088,6 +1095,30 @@ const fn leaves_unknown(cause: &IggyError) -> bool {
 /// attempts.
 fn write_retry_pause(retry: u32) -> Duration {
     backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, rand::random())
+}
+
+/// Logs a background write that goes out again after its partition refused it below the
+/// free-space reserve. Only the first such resend of a write warns, because the refusal lasts
+/// until the data disk of the partition primary has room again.
+fn log_reserve_resend(
+    error: &IggyError,
+    warned: &mut bool,
+    stream: &Identifier,
+    topic: &Identifier,
+) {
+    if *error != IggyError::FreeSpaceReserveReached {
+        return;
+    }
+    if *warned {
+        debug!(
+            "Sending again a background write to topic: {topic} in stream: {stream}, which its partition refused below the free-space reserve."
+        );
+    } else {
+        *warned = true;
+        warn!(
+            "A partition of topic: {topic} in stream: {stream} refused a background write below its free-space reserve. The producer sends the write again until the partition accepts it or the producer shuts down."
+        );
+    }
 }
 
 /// Appends messages to one topic of one stream.
