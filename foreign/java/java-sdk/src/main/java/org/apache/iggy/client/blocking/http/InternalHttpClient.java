@@ -44,6 +44,7 @@ import org.apache.hc.core5.http.impl.io.HttpRequestExecutor;
 import org.apache.hc.core5.http.io.HttpClientConnection;
 import org.apache.hc.core5.http.io.HttpClientResponseHandler;
 import org.apache.hc.core5.http.io.HttpResponseInformationCallback;
+import org.apache.hc.core5.http.io.entity.ByteArrayEntity;
 import org.apache.hc.core5.http.io.support.ClassicRequestBuilder;
 import org.apache.hc.core5.http.protocol.HttpContext;
 import org.apache.hc.core5.io.CloseMode;
@@ -100,6 +101,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -137,6 +139,12 @@ final class InternalHttpClient implements Closeable {
 
     private static final long FREE_SPACE_FIRST_PAUSE_MILLIS = 50;
     private static final long FREE_SPACE_MAX_PAUSE_MILLIS = 1000;
+
+    /** The code of the server's refusal below the free-space reserve, as the server spells it. */
+    private static final String FREE_SPACE_REFUSAL_CODE = "free_space_reserve_reached";
+
+    /** The largest body of a 507 that a write reads. The server's refusal is a short object. */
+    private static final int MAX_REFUSAL_BODY_BYTES = 4096;
 
     /**
      * Deferred requests occupy their connection for the whole readiness wait, so
@@ -440,10 +448,19 @@ final class InternalHttpClient implements Closeable {
         if (!(error instanceof ObjectNode)) {
             return new IggyMalformedResponseException(missingError(status));
         }
+        String code = textOrNull(error, "code");
+        // fromString also maps the numeric id and the enum name to this error. The server sends neither, and only its
+        // refusal proves that the partition committed nothing of a write answered with a 507.
+        if (status == HttpStatus.SC_INSUFFICIENT_STORAGE
+                && IggyErrorCode.fromString(code) == IggyErrorCode.FREE_SPACE_RESERVE_REACHED
+                && !FREE_SPACE_REFUSAL_CODE.equals(code)) {
+            return new IggyMalformedResponseException(
+                    "HTTP 507 response carries the code " + code + ", which the server does not send");
+        }
         return IggyServerException.fromHttpResponse(
                 // The server sends a numeric id.
                 error.path("id").isIntegralNumber() ? textOrNull(error, "id") : null,
-                textOrNull(error, "code"),
+                code,
                 textOrNull(error, "reason"),
                 textOrNull(error, "field"));
     }
@@ -515,7 +532,7 @@ final class InternalHttpClient implements Closeable {
         if (retry == WriteRetry.NEVER) {
             context.setRequestConfig(noRedirects);
         }
-        executeOnce(request, context, response -> {
+        executeOnce(request, context, retryDeadlineNanos(), response -> {
             int status = response.getCode();
             try {
                 if (retry == WriteRetry.NEVER && !isSuccessful(status)) {
@@ -663,7 +680,7 @@ final class InternalHttpClient implements Closeable {
     }
 
     /**
-     * Sends a request. A 507 that carries {@code FREE_SPACE_RESERVE_REACHED} proves that the server stored
+     * Sends a request. A 507 that carries {@code FREE_SPACE_RESERVE_REACHED} proves that the partition committed
      * nothing, so the request is sent again as a new one after a pause that doubles up to one second, until a
      * retry would start past {@code deadlineNanos}.
      */
@@ -672,7 +689,7 @@ final class InternalHttpClient implements Closeable {
         long pauseMillis = FREE_SPACE_FIRST_PAUSE_MILLIS;
         while (true) {
             try {
-                return executeOnce(request, HttpClientContext.create(), responseHandler);
+                return executeOnce(request, HttpClientContext.create(), deadlineNanos, responseHandler);
             } catch (IggyServerException refusal) {
                 if (refusal.getErrorCode() != IggyErrorCode.FREE_SPACE_RESERVE_REACHED
                         || !pauseBefore(deadlineNanos, pauseMillis)) {
@@ -686,13 +703,20 @@ final class InternalHttpClient implements Closeable {
     /**
      * Sends a request once, with the resends of the retry strategy. A write answered with a 507, or with an error
      * that a send is repeated after, reports an unknown outcome unless the answer is the server's refusal, because a
-     * proxy can send it after the server stored the write.
+     * proxy can send it after the server stored the write. The body of a 507 to a write must arrive whole by
+     * {@code deadlineNanos}.
      */
     private <T> T executeOnce(
-            ClassicHttpRequest request, HttpClientContext context, HttpClientResponseHandler<T> responseHandler) {
+            ClassicHttpRequest request,
+            HttpClientContext context,
+            long deadlineNanos,
+            HttpClientResponseHandler<T> responseHandler) {
         try {
             return httpClient.execute(request, context, response -> {
                 context.setAttribute(RESPONSE_STATUS, response.getCode());
+                if (writeAnsweredWith507(request, context)) {
+                    bufferRefusal(response, deadlineNanos);
+                }
                 return responseHandler.handleResponse(response);
             });
         } catch (IggyServerException refusal) {
@@ -704,10 +728,37 @@ final class InternalHttpClient implements Closeable {
             if (unrepeatable && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
                 throw deferredFailure(true, e);
             }
-            if (writeAnsweredWith507(request, context)) {
-                throw unknownOutcome("the body of an HTTP 507 could not be read", e);
-            }
             throw new IggyConnectionException("HTTP request failed", e);
+        }
+    }
+
+    /**
+     * Keeps the body of a 507 to a write for the response handler. The server's refusal is a short object, so a longer
+     * body proves nothing. A timer closes the connection at {@code deadlineNanos}, so a body that is still arriving
+     * cannot hold the write past its retry budget. Either way the write reports an unknown outcome.
+     */
+    private void bufferRefusal(ClassicHttpResponse response, long deadlineNanos) {
+        HttpEntity entity = response.getEntity();
+        if (entity == null) {
+            return;
+        }
+        ScheduledFuture<?> abort = null;
+        try {
+            abort = deadlines.schedule(
+                    () -> ((ModalCloseable) response).close(CloseMode.IMMEDIATE),
+                    deadlineNanos - System.nanoTime(),
+                    TimeUnit.NANOSECONDS);
+            byte[] body = entity.getContent().readNBytes(MAX_REFUSAL_BODY_BYTES + 1);
+            if (body.length > MAX_REFUSAL_BODY_BYTES) {
+                throw new IOException("The body exceeds " + MAX_REFUSAL_BODY_BYTES + " bytes");
+            }
+            response.setEntity(new ByteArrayEntity(body, null));
+        } catch (IOException | RejectedExecutionException unread) {
+            // A graceful close reads the rest of the body first. The timer refuses the task once the client closes.
+            ((ModalCloseable) response).close(CloseMode.IMMEDIATE);
+            throw unknownOutcome("the body of an HTTP 507 was not read whole", unread);
+        } finally {
+            cancelTimer(abort);
         }
     }
 
