@@ -31,7 +31,7 @@ use crate::{
 };
 use consensus::{
     ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet,
-    Sequencer as _, StateTransferStage, TimeoutManager,
+    Sequencer as _, StateTransferStage, Status, TimeoutManager,
 };
 use iggy_binary_protocol::{
     CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, Operation,
