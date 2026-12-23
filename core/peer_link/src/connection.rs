@@ -17,7 +17,7 @@
 
 use crate::error::{LinkError, SettingsError};
 use crate::fetch::FetchedBatch;
-use crate::session::{Bound, Session};
+use crate::session::{Bound, Registration, Session};
 use crate::settings::PeerLinkSettings;
 use crate::transport::{ReadHalf, TlsContext, WriteHalf, dial};
 use crate::wire::{ReplyHead, eviction_error, payload_frame, request_frame, stamp_header};
@@ -131,7 +131,22 @@ impl Connection {
                 (session.fence(), session.identity())
             };
             let Some(identity) = identity else {
-                break register(&mut read, &mut write, settings, &session).await?;
+                let registration = session.borrow_mut().registration();
+                match registration {
+                    Registration::Run(done) => {
+                        let _running = Registering {
+                            session: &session,
+                            fence,
+                            _done: done,
+                        };
+                        break register(&mut read, &mut write, settings, &session).await?;
+                    }
+                    Registration::Wait(running) => {
+                        // Only ever closed, by the end of the registration.
+                        let _: Option<()> = running.recv().await.ok();
+                        continue;
+                    }
+                }
             };
             match bind(&mut read, &mut write, &session).await {
                 Ok(bound) => {
@@ -249,6 +264,22 @@ impl Connection {
             .try_send(Vec::from(frame))
             .map_err(|_| LinkError::ConnectionLost)?;
         answered.await.unwrap_or(Err(LinkError::ConnectionLost))
+    }
+}
+
+/// The registration of the session that one connection runs at `fence`,
+/// ended when it is dropped, also with the call that ran it.
+struct Registering<'a> {
+    session: &'a RefCell<Session>,
+    fence: u64,
+    _done: async_channel::Sender<()>,
+}
+
+impl Drop for Registering<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.session.borrow_mut().end_registration(self.fence) {
+            warn!(%error, "cannot start a new peer session");
+        }
     }
 }
 

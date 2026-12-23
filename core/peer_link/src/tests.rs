@@ -85,7 +85,7 @@ fn text(value: &str) -> Text {
     Text(value.as_bytes().to_vec())
 }
 
-fn settings(addresses: Vec<SocketAddr>) -> PeerLinkSettings {
+pub fn settings(addresses: Vec<SocketAddr>) -> PeerLinkSettings {
     let credentials =
         Credentials::UsernamePassword("iggy".to_string(), SecretString::from("secret"));
     let mut settings = PeerLinkSettings::new(addresses, credentials);

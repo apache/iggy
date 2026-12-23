@@ -34,6 +34,8 @@ mod fetch;
 mod link;
 mod routes;
 mod session;
+#[cfg(test)]
+mod session_tests;
 mod settings;
 mod transport;
 mod wire;

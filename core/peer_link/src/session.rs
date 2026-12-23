@@ -33,6 +33,12 @@ const BINDS_BEHIND_BEFORE_NEW_SESSION: u32 = 3;
 /// and never name two requests, also across a new session, because the peer
 /// answers a request whose id it has already seen from this client with the
 /// outcome of the first. Only the attempts of one write share an id.
+///
+/// One connection registers the client at each fence, and the others wait
+/// for it and bind what it registered. A node of another cluster at one of
+/// the link's addresses then refuses the bind of a client it never saw,
+/// where two registrations at once could both commit at the same op and
+/// give both clusters the one session.
 pub struct Session {
     client_id: u128,
     bind_secret: BindSecret,
@@ -42,6 +48,15 @@ pub struct Session {
     next_request: u64,
     metadata_watermark: u64,
     binds_behind: u32,
+    registration: Option<async_channel::Receiver<()>>,
+}
+
+/// Who registers the client of the current fence.
+pub enum Registration {
+    /// The caller does, and drops the sender once it is done.
+    Run(async_channel::Sender<()>),
+    /// Another connection does: the receiver closes once it is done.
+    Wait(async_channel::Receiver<()>),
 }
 
 /// The session a link holds on the peer cluster now.
@@ -97,6 +112,7 @@ impl Session {
             next_request: 1,
             metadata_watermark: 0,
             binds_behind: 0,
+            registration: None,
         })
     }
 
@@ -120,6 +136,32 @@ impl Session {
 
     pub(crate) const fn bound(&self) -> Option<Bound> {
         self.bound
+    }
+
+    /// Starts the one registration of this fence, or names the one that
+    /// runs. [`Self::end_registration`] ends it.
+    pub(crate) fn registration(&mut self) -> Registration {
+        if let Some(running) = &self.registration {
+            return Registration::Wait(running.clone());
+        }
+        let (done, running) = async_channel::bounded(1);
+        self.registration = Some(running);
+        Registration::Run(done)
+    }
+
+    /// The registration of the fence `fence` ended. One that bound nothing
+    /// leaves the client behind for a new one, as a cluster may have
+    /// committed it without the link learning of it, so no other cluster
+    /// registers the same client after it.
+    pub(crate) fn end_registration(&mut self, fence: u64) -> Result<(), LinkError> {
+        if self.fence != fence {
+            return Ok(());
+        }
+        self.registration = None;
+        if self.bound.is_none() {
+            self.renew()?;
+        }
+        Ok(())
     }
 
     pub(crate) const fn bind_at(
@@ -187,6 +229,10 @@ impl Session {
         {
             return Ok(());
         }
+        self.renew()
+    }
+
+    fn renew(&mut self) -> Result<(), LinkError> {
         *self = Self {
             fence: self.fence.saturating_add(1),
             next_request: self.next_request,
