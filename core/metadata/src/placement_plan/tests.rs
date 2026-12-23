@@ -1920,7 +1920,7 @@ fn given_a_node_newly_sustained_unreachable_when_reading_status_should_drop_the_
     // caches that blocker.
     let mut context = context(0b1001);
     assert_eq!(
-        placement_status(&inner, &record, Some(&context)).1,
+        placement_status(&inner, &record, Some(&context), &[]).1,
         WireClusterBlocker::FailureBudget
     );
     // A second missed probe makes node 2 sustained unreachable, so the plan can
@@ -1931,7 +1931,7 @@ fn given_a_node_newly_sustained_unreachable_when_reading_status_should_drop_the_
         PlacementPlan::Step(WirePlacementStep::WaiveMoveWait { node: 2, .. })
     ));
     assert_eq!(
-        placement_status(&inner, &record, Some(&context)).1,
+        placement_status(&inner, &record, Some(&context), &[]).1,
         WireClusterBlocker::None,
         "the status must follow the plan, not the stale blocker cached before the node \
          became sustained unreachable"
