@@ -180,6 +180,9 @@ pub struct PrimaryRebalance {
     live_nodes: u32,
     /// The local voter can still follow while overloaded or out of receive slots.
     local_follower: bool,
+    /// When the oldest answer that makes a peer ready in `eligible` grows too
+    /// old to count, as placement last got it.
+    eligible_until: Option<Instant>,
     replication_pass: PartitionReplicationPass,
     /// When this node started coordinating `view`.
     view_since: Instant,
@@ -870,6 +873,7 @@ impl Default for PrimaryRebalance {
             replication: PartitionReplication::default(),
             live_nodes: u32::MAX,
             local_follower: false,
+            eligible_until: None,
             replication_pass: PartitionReplicationPass::default(),
             view_since: Instant::now(),
             next_quorum_scan: Instant::now(),
@@ -938,6 +942,7 @@ where
         let metadata = self.plane.metadata();
         if let Some(consensus) = metadata.consensus.as_ref()
             && state.view == Some(consensus.view())
+            && state.installed_at == consensus.installed_at()
             && let Some(local) = state.eligible.get_mut(usize::from(consensus.node_id()))
         {
             *local = false;
@@ -953,7 +958,7 @@ where
             );
         } else {
             state.keep_granted_moves();
-            metadata.observe_replica_readiness(&[], 0, 0);
+            metadata.observe_replica_readiness(&[], 0, 0, None);
         }
     }
 
@@ -1169,7 +1174,7 @@ where
             if self.id == 0 {
                 self.credit_held_probe(consensus);
             }
-            metadata.observe_replica_readiness(&[], 0, 0);
+            metadata.observe_replica_readiness(&[], 0, 0, None);
             metadata.observe_tiered_storage_readiness(false);
             if self.id == 0 {
                 metadata
@@ -1318,15 +1323,27 @@ where
             state.stable_ticks = self.partition_ticks().collect();
             state.keep_granted_moves();
         }
-        let local_follower =
-            !self.is_leaving() && !state.eligible[usize::from(consensus.node_id())];
+        let local_follower = !self.is_leaving()
+            && state.eligible.get(usize::from(consensus.node_id())) == Some(&false);
+        // A create can come before the next tick finds that an answer expired.
+        let eligible_until = (0..)
+            .zip(consensus.members().nodes())
+            .filter(|&(replica, node)| {
+                replica != consensus.replica()
+                    && state.eligible.get(usize::from(*node)) == Some(&true)
+            })
+            .filter_map(|(replica, _)| state.peers.get(usize::from(replica))?.ready_at)
+            .min()
+            .map(|ready| ready + PROBE_TIMEOUT);
         if changed
             || readiness_known != state.readiness_known
             || live_nodes != state.live_nodes
             || local_follower != state.local_follower
+            || eligible_until != state.eligible_until
         {
             state.readiness_known = readiness_known;
             state.local_follower = local_follower;
+            state.eligible_until = eligible_until;
             if readiness_known {
                 // A remote reply cannot distinguish overload from departure.
                 let local = 1_u32
@@ -1334,9 +1351,14 @@ where
                     .unwrap_or(0);
                 let followers = if local_follower { local } else { 0 };
                 let unconfirmed = live_nodes & !node_mask(&state.eligible) & !local;
-                metadata.observe_replica_readiness(&state.eligible, followers, unconfirmed);
+                metadata.observe_replica_readiness(
+                    &state.eligible,
+                    followers,
+                    unconfirmed,
+                    eligible_until,
+                );
             } else {
-                metadata.observe_replica_readiness(&[], 0, 0);
+                metadata.observe_replica_readiness(&[], 0, 0, None);
             }
         }
         if live_nodes != state.live_nodes {
@@ -2567,7 +2589,9 @@ where
             target = request.target,
             "rebalancing partition primary after target readiness confirmation"
         );
-        partition.primary_tenure.note_handoff(request.expected_view);
+        partition
+            .primary_tenure
+            .note_handoff(request.configuration_epoch, request.expected_view);
         let (local, wire) = split_local_actions(actions);
         dispatch_partition_journal_actions(consensus, partition, &local).await;
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire).await;

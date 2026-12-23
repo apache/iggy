@@ -49,7 +49,8 @@ where
     ///
     /// # Errors
     /// If this node is not a voter of `configuration`, its epoch does not
-    /// follow the installed one, or an op above the commit point remains.
+    /// follow the installed one, an op above the commit point remains, or a
+    /// state transfer still installs.
     pub fn enter_configuration(
         &mut self,
         configuration: GroupConfiguration,
@@ -81,6 +82,11 @@ where
         let commit = self.commit_min.get();
         if commit != op || !self.pipeline.borrow().is_empty() {
             return Err(EntryError::Uncommitted { commit, op });
+        }
+        // An install publishes its history before its last writes, and then
+        // ends the transfer that an entry in between would have reset.
+        if self.state_transfer_stage.get() == StateTransferStage::Installing {
+            return Err(EntryError::Installing);
         }
         let pipeline = std::mem::take(&mut *self.pipeline.borrow_mut());
         let mut entered = Self::with_member_index(
@@ -260,6 +266,8 @@ where
             heartbeat_watermark,
             heartbeats_sent,
             quorum_evidence,
+            quorum_window_started_micros,
+            quorum_lease_established,
             heartbeat_schedule,
             heartbeat_due,
             group_idle,
@@ -390,6 +398,10 @@ where
             .replace(heartbeat_watermark.into_inner());
         self.heartbeats_sent.replace(heartbeats_sent.into_inner());
         self.quorum_evidence.replace(quorum_evidence.into_inner());
+        self.quorum_window_started_micros
+            .replace(quorum_window_started_micros.into_inner());
+        self.quorum_lease_established
+            .replace(quorum_lease_established.into_inner());
         self.heartbeat_schedule
             .replace(heartbeat_schedule.into_inner());
         self.heartbeat_due.replace(heartbeat_due.into_inner());
@@ -796,6 +808,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // A metadata replica with no history holds view 0's empty log until boot
         // restores what recovery decided. Partitions keep no certificate.
         let empty_history = (group == METADATA_GROUP).then_some(HistoryCertificate::new(0, 0, 0));
+        let initial_monotonic_micros = message_bus.monotonic_micros();
         Self {
             cluster,
             replica: Cell::new(replica),
@@ -875,7 +888,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             timeouts: RefCell::new(TimeoutManager::new(TickClock::default())),
             heartbeat_watermark: Cell::new((0, 0)),
             heartbeats_sent: RefCell::new(VecDeque::new()),
-            quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)]),
+            quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)].into()),
+            quorum_window_started_micros: Cell::new(initial_monotonic_micros),
+            quorum_lease_established: Cell::new(false),
             heartbeat_schedule: Cell::new(HeartbeatSchedule::default()),
             heartbeat_due: Cell::new(false),
             group_idle: Cell::new(false),

@@ -265,7 +265,14 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 20 adds move abandonment, deadline aborts, producer state in import fences
 /// and signed preparation. Metadata formats 28 through 30 and partition formats
 /// 11 and 12 carry the corresponding recovery state.
-pub const REPLICA_WIRE_REVISION: u32 = 20;
+///
+/// Revision 21 counts a partition learner as staged only once the learner
+/// confirms its durable applied prefix in a `PrepareProgress` of kind 1 with
+/// `replica = 255`. An earlier learner never sends that frame, so a move to one
+/// would stay in staging, and an earlier source drops it. A
+/// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
+/// move it replaces is one of them, which an earlier build applies.
+pub const REPLICA_WIRE_REVISION: u32 = 21;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

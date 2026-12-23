@@ -39,6 +39,10 @@ A factor of one provides no replica redundancy. A factor of two stops writes whe
 
 When creating a topic, the coordinator checks the write quorum for the requested replication factor or the cluster default if you omit it. When adding partitions, it uses the topic's stored factor when available. A peer can decline primaries because it is recovering or shutting down. As soon as the coordinator starts handing off its primaries for shutdown, it stops counting its own copy toward the write quorum for new partitions. If it cannot confirm enough copies, it returns `TransientNotAccepted`.
 
+At startup and after a metadata view change, the coordinator waits for each voter to answer its first readiness probe or for the probe to fail or time out. The readiness report expires as soon as the oldest positive peer answer expires. Until the coordinator refreshes the report, `CreateTopic` and `CreatePartitions` can return `TransientNotAccepted` even if enough other voters are ready.
+
+On `TransientNotAccepted`, retry the same request with backoff. Placement can resume once the coordinator has a fresh report for the current view, an eligible primary and a write quorum.
+
 ## Route clients
 
 Rust, Go, Java, C# and Node.js have native partition routing. Python, C++ and PHP use the Rust SDK through bindings. Swift has its own TCP client. Follow the individual [SDK guides](/docs/sdk/introduction) for supported recovery operations.
