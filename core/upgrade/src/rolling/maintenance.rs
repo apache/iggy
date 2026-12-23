@@ -17,11 +17,28 @@
 
 use super::{
     ClusterControl, ControlError, ExpectedPrior, IntendedEffect, MembershipRevision, OperationId,
-    RecoveryCause, RecoveryChoice, RollingController, RollingError, SlotExecutor, StepIntent,
-    StepOutcome, StepTarget, WithheldReason,
+    Phase, PlanState, RecoveryCause, RecoveryChoice, RollingController, RollingError, RollingPlan,
+    SlotExecutor, StepIntent, StepOutcome, StepTarget, WithheldReason, slot_progress,
 };
 use iggy::prelude::ClusterOperationState;
 use tokio::time::Instant;
+
+/// Whether `plan` may hold a maintenance window open.
+///
+/// A recorded window that did not close yet counts, and so does an open whose
+/// outcome is still unknown. Without one, a resume applies a cancellation with
+/// no recovery action first.
+#[must_use]
+pub fn holds_window(plan: &PlanState<RollingPlan>) -> bool {
+    plan.outstanding()
+        .is_some_and(|intent| intent.effect == IntendedEffect::OpenMaintenance)
+        || plan.plan.order.iter().any(|slot| {
+            !matches!(
+                slot_progress(plan, *slot).phase,
+                Phase::Untouched | Phase::Closed
+            )
+        })
+}
 
 /// The classification of one open dispatch: either the step reached a terminal
 /// outcome, or the loop retries with this failure detail.

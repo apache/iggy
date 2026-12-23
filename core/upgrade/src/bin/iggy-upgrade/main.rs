@@ -56,7 +56,7 @@ use upgrade::restart::{
 };
 use upgrade::rolling::{
     RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy, Survey,
-    cancel_marker, deployment_observation, rolling_plan, survey,
+    cancel_marker, deployment_observation, holds_window, rolling_plan, survey,
 };
 use upgrade::selection::{self, FileSelectors, SelectionError};
 use upgrade::staging::{self, StagingError, StagingRequest};
@@ -1178,7 +1178,24 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     {
         controller.request_cancel()?;
     }
-    report(controller.drive(false).await?, true)
+    let progress = controller.drive(false).await?;
+    let halted = matches!(progress, RollProgress::Halted(_));
+    let code = report(progress, true)?;
+    if halted {
+        print(
+            if controller
+                .journal()
+                .state()
+                .open_plan()
+                .is_some_and(holds_window)
+            {
+                "Cancellation was recorded. Take the recovery action, then run resume to apply it."
+            } else {
+                "Cancellation was recorded. No maintenance window is open, so run resume to apply it."
+            },
+        )?;
+    }
+    Ok(code)
 }
 
 fn controller(
@@ -1501,11 +1518,6 @@ fn report(progress: RollProgress, cancelling: bool) -> Result<ExitCode, CommandE
         }
         RollProgress::Halted(recovery) => {
             print(&format!("The plan halted. {recovery}"))?;
-            if cancelling {
-                print(
-                    "Cancellation was recorded. Take the recovery action, then run resume to apply it.",
-                )?;
-            }
             Ok(ExitCode::from(HALTED))
         }
     }

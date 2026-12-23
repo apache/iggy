@@ -200,6 +200,7 @@ async fn given_a_recorded_window_cancelled_by_an_operator_when_resuming_should_o
         matches!(&halted, RollProgress::Halted(recovery) if recovery.cause == RecoveryCause::StopNotSafe),
         "{halted:?}"
     );
+    assert!(holds_window(&controller.open_plan().unwrap()));
     cancel_window(&world, OperationId(1)).await;
     world.state().blocker = None;
 

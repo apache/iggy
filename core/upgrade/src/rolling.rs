@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod activation;
 mod maintenance;
 mod orphan;
 mod replacement;
@@ -39,7 +40,9 @@ use crate::release::{ReleaseIdentity, ReleaseKey};
 use crate::supervisor::{
     ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SelectedExecutable, SlotExecutor,
 };
+use activation::release_gate;
 use iggy::prelude::ClusterOperationState;
+pub use maintenance::holds_window;
 use orphan::Maintenance;
 use replacement::unsignalled_stop;
 use roster::{closing_roster_gate, closing_unready_voter, roster_gate};
@@ -901,13 +904,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         match self.cluster.release_state(&members).await {
             Ok(state) if state == plan.plan.release_state && state.pending_activation.is_none() => {
             }
-            Ok(_) => {
-                return Gate::Halt(
-                    RecoveryCause::MaintenanceRefused,
-                    RecoveryChoice::ClearBlockerThenResume,
-                    "release activation or replica authentication changed after assessment".into(),
-                );
-            }
+            Ok(state) => return release_gate(&plan.plan.release_state, &state),
             Err(error) => return Gate::Wait(error.to_string()),
         }
         Gate::Open(Authorization {

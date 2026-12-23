@@ -366,9 +366,11 @@ A server that still answers after dispatch was authorized can already be shuttin
 
 Rolling upgrades write journal format 3. The supervisor can resume a format 2 roll, but treats a pending stop from that format as possibly dispatched. Once it takes ownership, a format 2 supervisor cannot resume the roll.
 
-A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
+A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation. If no maintenance window is open, `resume` applies the cancellation without a recovery action.
 
 If a maintenance window is cancelled through the server API before the supervisor stops its node, the supervisor records the window as closed and opens a new one for that node when the plan continues. Use `cancel` to stop a roll, not a cancellation of its window.
+
+Do not activate a release while a rolling plan is open. Before each window the supervisor compares the activation level and replica authentication with the accepted plan. A published activation level never goes down, so a changed level halts the plan with `maintenance_refused` and `cancel_then_reassess`. If only replica authentication changed, restore the setting and use `resume`.
 
 If a stop was forced or the stop reply was lost, preserve the remaining replicas. Inspect the affected disk and make sure that the cluster can repair every copy before resuming. A restore does not keep that copy: it installs the backup over the stopped disk once it confirms the process exited, so confirm the exit and resume instead of repairing the disk. A process exit alone cannot establish that the server shut down gracefully. If a complete journal record is corrupt, `status` reports the last trusted state and the damaged byte position. Later effects are unknown. Preserve the journal and recover it from a verified backup before continuing.
 
@@ -394,7 +396,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `wrong_disk` | `reattach_disk_then_resume` means put the original disk back on its assigned slot. |
 | `target_start_failed` | `repair_forward_or_coordinated_restore` means correct the startup problem on the selected build or restore the complete backup. |
 | `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
-| `foreign_occupant` | `cancel_then_reassess` means the plan cannot continue on the cluster as it is now. Use `cancel` and `resume` to end the plan, then assess again before a new roll. |
+| `foreign_occupant`, `maintenance_refused` | `cancel_then_reassess` means the plan cannot continue on the cluster as it is now. Use `cancel` and `resume` to end the plan, then assess again before a new roll. |
 | `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
 | `backup_failed`, `rehearsal_failed`, `preflight_refused` | For `fix_then_resume_or_cancel`, correct the reported disk, capacity or configuration issue. Resume the restart or cancel to return to the source before selection. |
 | `selection_unresolved` | For `reconcile_selection_then_resume`, resolve the selector conflict, run `select` and resume. A restart holds every slot stopped for this. A restore checks the selectors before its first stop, so the conflict can halt it while every slot still runs; resolve it and resume, or cancel before the first stop. |

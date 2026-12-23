@@ -82,6 +82,8 @@ pub enum Twist {
     ExternalRestart(NodeSlot),
     /// The slot reports another disk.
     SwapDisk(NodeSlot, DiskIncarnation),
+    /// A release activation to this level completes.
+    Activate(ActivationLevel),
 }
 
 /// Something the fake machine did.
@@ -124,6 +126,7 @@ pub struct WorldState {
     pub most_down: usize,
     pub releases: BTreeMap<Digest, ReleaseIdentity>,
     pub source: Digest,
+    pub release: ReleaseState,
     pub cancellation: Option<(Call, usize, PathBuf)>,
     faults: Vec<(Call, usize, Fault)>,
     twists: Vec<(Call, usize, Twist)>,
@@ -193,6 +196,11 @@ impl FakeWorld {
             most_down: 0,
             releases,
             source,
+            release: ReleaseState {
+                activation_level: ActivationLevel(1),
+                pending_activation: None,
+                replica_auth: false,
+            },
             cancellation: None,
             faults: Vec::new(),
             twists: Vec::new(),
@@ -342,6 +350,10 @@ impl WorldState {
                     node.reported_disk = Some(disk);
                 }
             }
+            Twist::Activate(level) => {
+                self.release.activation_level = level;
+                self.release.pending_activation = None;
+            }
         }
     }
 
@@ -422,11 +434,7 @@ impl ClusterControl for FakeWorld {
         Ok(self.state().partitions.clone())
     }
     async fn release_state(&self, _members: &MembersView) -> Result<ReleaseState, ControlError> {
-        Ok(ReleaseState {
-            activation_level: ActivationLevel(1),
-            pending_activation: None,
-            replica_auth: false,
-        })
+        Ok(self.state().release)
     }
 
     async fn lifetime(&self) -> Result<ClusterLifetime, ControlError> {
