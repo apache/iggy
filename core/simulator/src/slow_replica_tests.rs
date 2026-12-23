@@ -38,14 +38,18 @@
 //! replaced as fast as before.
 
 use bytes::Bytes;
-use consensus::{PartitionsHandle, Status, TimeoutManager};
-use iggy_binary_protocol::{Command, Operation, PrepareHeader, ReplyHeader, RequestPreparesHeader};
+use consensus::{MetadataHandle, PartitionsHandle, Status, TimeoutManager};
+use iggy_binary_protocol::{
+    Command, Operation, PrepareHeader, ReplyHeader, RequestPreparesHeader, WireIdentifier,
+};
+use metadata::impls::metadata::StreamsFrontend;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::metrics::PrepareDelivery;
-use shard::{CONSENSUS_TICK_INTERVAL, DEFAULT_PARTITION_IO_CAPACITY};
+use shard::{CONSENSUS_TICK_INTERVAL, DEFAULT_PARTITION_IO_CAPACITY, PROBE_TIMEOUT};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::Simulator;
 use crate::client::SimClient;
@@ -622,6 +626,103 @@ fn given_a_departing_coordinator_when_a_create_arrives_before_the_next_tick_shou
         Some(iggy_common::IggyError::TransientNotAccepted.as_code())
     );
     assert!(!reply.header().has_committed_result());
+}
+
+/// The metadata primary counts a peer ready while the peer's newest ready
+/// answer is at most `PROBE_TIMEOUT` old, and gives placement what it counts
+/// at its ticks. A create that arrives after the answer of a crashed peer
+/// expired, but before the next tick, must not place a partition on it. Once
+/// that tick counts the peer out, creates go on without it.
+#[test]
+fn given_a_crashed_peer_when_a_create_arrives_after_its_readiness_expired_should_place_nothing_on_it()
+ {
+    /// Ticks in which the next probe of `SLOW` goes out and its answer lands.
+    /// They are also the ticks until an answer is `PROBE_TIMEOUT` old, which
+    /// still counts.
+    const PROBE_TIMEOUT_TICKS: u128 =
+        PROBE_TIMEOUT.as_millis() / CONSENSUS_TICK_INTERVAL.as_millis();
+    const PAST_EXPIRY: Duration = Duration::from_millis(1);
+    let (mut sim, client, _) = partition_freshness_cluster(3, SEED);
+    // The send time of the newest probe that `SLOW` answered as ready.
+    let ready_answer = |sim: &Simulator| {
+        sim.replicas[usize::from(LEADER)].shards[0]
+            .peer_observations()
+            .into_iter()
+            .find(|observation| observation.node == SLOW && observation.ready)
+            .and_then(|observation| observation.answered_at)
+    };
+    let earlier = ready_answer(&sim);
+    // An answer lands while a step delivers packets, at the time of the step.
+    let fresh = (0..PROBE_TIMEOUT_TICKS).any(|_| {
+        sim.step();
+        ready_answer(&sim).is_some_and(|answered| Some(answered) != earlier)
+    });
+    assert!(fresh, "replica {SLOW} answered no probe as ready");
+    sim.replica_crash(SLOW);
+    for _ in 0..PROBE_TIMEOUT_TICKS {
+        sim.step();
+    }
+    sim.executor.advance_time(PAST_EXPIRY);
+
+    let expired = create_topic_on_leader(&mut sim, &client);
+    sim.step();
+    let after_tick = create_topic_on_leader(&mut sim, &client);
+
+    let refused = Some(iggy_common::IggyError::TransientNotAccepted.as_code());
+    assert_eq!(
+        (expired, after_tick),
+        ((refused, false, Vec::new()), (Some(0), true, Vec::new())),
+        "a create {PAST_EXPIRY:?} past the expiry of the answer of replica {SLOW}, then one \
+         after the next tick: (result code, committed, members of each partition placed on \
+         replica {SLOW})"
+    );
+}
+
+/// Deliver a create of a topic with a factor of two to the metadata primary
+/// with no tick before it, and answer its result code, whether it committed,
+/// and the members of each of its partitions that `SLOW` stores.
+fn create_topic_on_leader(
+    sim: &mut Simulator,
+    client: &SimClient,
+) -> (Option<u32>, bool, Vec<Vec<u8>>) {
+    const STREAM: &str = "freshness";
+    const TOPIC: &str = "after-expiry";
+    /// More partitions than live nodes, so the least loaded node leads one
+    /// of them, and that is `SLOW` while placement counts it ready.
+    const PARTITIONS: u32 = 3;
+    let request = client.create_topic_with_factor(STREAM, TOPIC, PARTITIONS, Some(2));
+    let request_id = request.header().request;
+    let leader = &sim.replicas[usize::from(LEADER)].shards[0];
+    leader.deliver_client_request(client.client_id(), request.into_generic());
+    sim.run_pumps();
+    let reply = (0..ELECTION_TICKS_MAX)
+        .flat_map(|_| sim.step())
+        .find(|reply| reply.header().request == request_id)
+        .expect("create reply");
+    let on_slow = sim.replicas[usize::from(LEADER)].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| {
+            let stream = inner.resolve_stream_id(&WireIdentifier::named(STREAM).unwrap())?;
+            let topic = inner.resolve_topic_id(stream, &WireIdentifier::named(TOPIC).unwrap())?;
+            let partitions = &inner.items.get(stream)?.topics.get(topic)?.partitions;
+            Some(
+                partitions
+                    .iter()
+                    .filter_map(|partition| partition.members)
+                    .map(|members| members.nodes().to_vec())
+                    .filter(|nodes| nodes.contains(&SLOW))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    (
+        iggy_binary_protocol::result_code(reply.body()),
+        reply.header().has_committed_result(),
+        on_slow,
+    )
 }
 
 /// A node that leaves hands off the groups it leads, and gets none back,

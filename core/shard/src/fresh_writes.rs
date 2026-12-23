@@ -1101,6 +1101,16 @@ where
         let Some(partition) = partitions.get_by_ns(&namespace) else {
             return (None, false);
         };
+        // A send staged while the partition still took placed sends must not
+        // be sealed once it stopped (it opened a cut or began a handover
+        // drain): the object would claim its offsets under a view the cut
+        // moved past. Its producer is answered as not accepted and sends
+        // again where the partition is now, while proofs of the batches it
+        // already committed still go out.
+        let takes_placed_sends = partition.takes_placed_sends();
+        if sending.contains(&namespace) && !takes_placed_sends {
+            self.deny_sends_of(namespace, sequence);
+        }
         let mut cursors = fresh.cursors.borrow_mut();
         let cursor = cursors
             .entry(namespace)
@@ -1119,7 +1129,7 @@ where
                     .copied()
                     .collect()
             });
-        let (earlier, sealed) = if sending.contains(&namespace) {
+        let (earlier, sealed) = if sending.contains(&namespace) && takes_placed_sends {
             self.staged_messages(namespace, sequence)
         } else {
             (0, 0)
