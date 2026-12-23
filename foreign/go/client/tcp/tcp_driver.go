@@ -304,6 +304,15 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		}
 	}()
 	finishUncertain := func() error { retain = mutation; return ierror.OperationUncertain{OperationID: operation.id} }
+	outOfTime := func() error {
+		if uncertain && mutation {
+			return finishUncertain()
+		}
+		if uncertain {
+			return ierror.ErrTransientNotCommitted
+		}
+		return refusal
+	}
 	sessionChanged := func(sent bool) error {
 		if progress && sent {
 			return ierror.ErrTransientNotCommitted
@@ -333,13 +342,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			return nil, stopped
 		}
 		if ctx.Err() != nil {
-			if uncertain && mutation {
-				return nil, finishUncertain()
-			}
-			if uncertain {
-				return nil, ierror.ErrTransientNotCommitted
-			}
-			return nil, refusal
+			return nil, outOfTime()
 		}
 		var link *tcpLink
 		var route pollRoute
@@ -392,13 +395,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			// Nothing to send to, so the deadline does not report an older refusal.
 			refusal = ierror.ErrTransientNotAccepted
 			if waitErr := c.pauseUntil(ctx, nextLookupBackoff(&lookupDelay), readyLink); waitErr != nil {
-				if uncertain && mutation {
-					return nil, finishUncertain()
-				}
-				if uncertain {
-					return nil, ierror.ErrTransientNotCommitted
-				}
-				return nil, refusal
+				return nil, outOfTime()
 			}
 			if err == nil && operation.query != nil && c.links.routeUnavailable(route.primary) {
 				c.polls.invalidate(route, false)
@@ -426,13 +423,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				refusal = ierror.ErrTransientNotAccepted
 				if waitErr := c.pause(ctx, nextLookupBackoff(&lookupDelay)); waitErr != nil {
-					if uncertain && mutation {
-						return nil, finishUncertain()
-					}
-					if uncertain {
-						return nil, ierror.ErrTransientNotCommitted
-					}
-					return nil, refusal
+					return nil, outOfTime()
 				}
 				continue
 			}
@@ -493,22 +484,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				c.links.invalidateMetadataPrimary(link)
 			}
 			if ctx.Err() != nil {
-				if uncertain && mutation {
-					return nil, finishUncertain()
-				}
-				if uncertain {
-					return nil, ierror.ErrTransientNotCommitted
-				}
-				return nil, refusal
+				return nil, outOfTime()
 			}
 			if err = c.pause(ctx, nextLookupBackoff(&lookupDelay)); err != nil {
-				if uncertain && mutation {
-					return nil, finishUncertain()
-				}
-				if uncertain {
-					return nil, ierror.ErrTransientNotCommitted
-				}
-				return nil, refusal
+				return nil, outOfTime()
 			}
 			continue
 		}
@@ -598,9 +577,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		case errors.Is(err, ierror.ErrDeferredPollCapacityExceeded),
 			errors.Is(err, ierror.ErrFreeSpaceReserveReached):
 			// The primary parks no more deferred requests of the session, or
-			// has no room on its data disk, and stored nothing. The route is
-			// right, so the same primary is asked again, and the deadline
-			// reports this refusal, as in the Rust SDK.
+			// has no room on its data disk, and its partition committed
+			// nothing. The route is right, so the same primary is asked again,
+			// and the deadline reports this refusal, as in the Rust SDK.
 			refusal = err
 		case errors.Is(err, ierror.ErrNotPrimary) && operation.replica != nil:
 			// The caller chose the replica, so its refusal is the answer.
@@ -648,13 +627,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			return nil, err
 		}
 		if waitErr := c.pause(ctx, nextLookupBackoff(&lookupDelay)); waitErr != nil {
-			if uncertain && mutation {
-				return nil, finishUncertain()
-			}
-			if uncertain {
-				return nil, ierror.ErrTransientNotCommitted
-			}
-			return nil, refusal
+			return nil, outOfTime()
 		}
 		err = nil
 	}
