@@ -4163,34 +4163,6 @@ const PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS: u128 =
 /// The smallest batch of queued reports sent per tick.
 const PARTITION_PLACEMENT_REPORTS_PER_TICK_MIN: usize = 64;
 
-/// The status of `partition` at `view` with its counters as they are now. No
-/// node in sync makes it a retraction.
-fn status_entry<B, SB>(
-    namespace: IggyNamespace,
-    partition: &IggyPartition<B, SB>,
-    configuration_epoch: u64,
-    view: u32,
-    in_sync_nodes: u32,
-) -> PartitionStatusEntry
-where
-    B: MessageBus,
-    SB: SuperblockStore,
-{
-    let stats = &partition.stats;
-    PartitionStatusEntry {
-        namespace: namespace.inner(),
-        created_revision: partition.created_revision(),
-        configuration_epoch,
-        view,
-        commit: partition.consensus().commit_min(),
-        current_offset: stats.current_offset(),
-        messages_count: stats.messages_count_inconsistent(),
-        size_bytes: stats.size_bytes_inconsistent(),
-        segments_count: stats.segments_count_inconsistent(),
-        in_sync_nodes,
-    }
-}
-
 /// Floor under the gap detector's debounce, in ticks.
 ///
 /// The debounce reads `[cluster] repair_gap_debounce_interval`, and
