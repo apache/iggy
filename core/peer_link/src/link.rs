@@ -1301,17 +1301,13 @@ impl PeerLink {
             return Err(LinkError::Unreachable);
         }
         let settings = &self.inner.settings;
-        let opened = compio::time::timeout(
-            settings.connect_timeout,
-            Connection::open(
-                node.address,
-                self.inner.tls.as_ref(),
-                settings,
-                Rc::clone(&self.inner.session),
-            ),
-        )
-        .await
-        .unwrap_or(Err(LinkError::Unreachable));
+        let opened = Box::pin(Connection::open(
+            node.address,
+            self.inner.tls.as_ref(),
+            settings,
+            Rc::clone(&self.inner.session),
+        ))
+        .await;
         match opened {
             Ok(connection) => {
                 let connection = Rc::new(connection);

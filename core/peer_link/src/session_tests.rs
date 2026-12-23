@@ -363,6 +363,83 @@ async fn one_cluster_of_two(
 }
 
 #[compio::test]
+async fn given_a_registration_that_stalls_on_one_node_when_another_node_waits_for_it_should_connect_that_node_in_its_own_time()
+ {
+    let sessions = Rc::new(RefCell::new(ClusterSessions {
+        next_op: 100,
+        ..ClusterSessions::default()
+    }));
+    let stalls = Rc::new(Cell::new(false));
+    let uncommitted = Rc::new(Cell::new(0_u32));
+    let stalled_node = FakePeer::start({
+        let (sessions, stalls) = (Rc::clone(&sessions), Rc::clone(&stalls));
+        move |request: &Request| {
+            if stalls.get() && request.header.operation == Operation::Register {
+                return Some(Answer::Silent);
+            }
+            sessions.borrow_mut().answer("a", request)
+        }
+    })
+    .await;
+    let healthy_node = FakePeer::start({
+        let (sessions, uncommitted) = (Rc::clone(&sessions), Rc::clone(&uncommitted));
+        move |request: &Request| {
+            if request.header.operation == Operation::Register && uncommitted.get() > 0 {
+                uncommitted.set(uncommitted.get() - 1);
+                return Some(Answer::Status(IggyError::TransientNotCommitted));
+            }
+            sessions.borrow_mut().answer("b", request)
+        }
+    })
+    .await;
+    sessions.borrow_mut().roster = vec![stalled_node.address, healthy_node.address];
+    let mut link_settings = settings(vec![healthy_node.address]);
+    link_settings.connect_timeout = CONNECT_TIMEOUT;
+    link_settings.request_timeout = CONNECT_TIMEOUT * 4;
+    let link = PeerLink::new(link_settings).unwrap();
+    link.connect().await.unwrap();
+    sessions.borrow_mut().by_client.clear();
+    let refused = link
+        .call_node::<_, Text>(
+            GET_GEO_POSITIONS_CODE,
+            healthy_node.address,
+            &Text(Vec::new()),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(link.session(), None, "the link let go of the ended session");
+    stalls.set(true);
+    // The healthy node commits the registration only on the third try, which
+    // takes longer than is left of a connect timeout that the wait shared.
+    uncommitted.set(2);
+    let empty = Text(Vec::new());
+
+    let (stalled, waited) = futures::join!(
+        link.call_node::<_, Text>(GET_GEO_POSITIONS_CODE, stalled_node.address, &empty),
+        async {
+            while stalled_node.with_operation(Operation::Register).is_empty() {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+            link.call_node::<_, Text>(GET_GEO_POSITIONS_CODE, healthy_node.address, &empty)
+                .await
+        },
+    );
+
+    assert!(
+        matches!(stalled, Err(LinkError::Unreachable)),
+        "{stalled:?}"
+    );
+    assert_eq!(
+        waited.ok(),
+        Some(Text(b"b".to_vec())),
+        "the healthy node timed out while it waited for the stalled registration"
+    );
+}
+
+/// The connect timeout of a link whose registration stalls on one node.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
+
+#[compio::test]
 async fn given_a_reset_session_when_an_old_connection_pings_should_name_the_session_it_bound() {
     let sessions = Rc::new(RefCell::new(ClusterSessions {
         next_op: 100,

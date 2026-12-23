@@ -113,18 +113,24 @@ struct Pending {
 
 impl Connection {
     /// Connects, then registers the session of the link or binds the one it
-    /// already has. The caller bounds the call with its connect timeout.
+    /// already has, within `settings.connect_timeout`. The wait for the
+    /// registration of another connection does not count: that one runs
+    /// within its own timeout, and this node may answer in time.
     pub(crate) async fn open(
         address: SocketAddr,
         tls: Option<&TlsContext>,
         settings: &PeerLinkSettings,
         session: Rc<RefCell<Session>>,
     ) -> Result<Self, LinkError> {
+        let mut deadline = Instant::now() + settings.connect_timeout;
         let host = settings.host_name(address.ip());
-        let (mut read, mut write) = dial(address, tls, host).await.map_err(|error| {
-            debug!(%address, %error, "cannot connect to the peer node");
-            LinkError::Unreachable
-        })?;
+        let (mut read, mut write) = before(deadline, async {
+            dial(address, tls, host).await.map_err(|error| {
+                debug!(%address, %error, "cannot connect to the peer node");
+                LinkError::Unreachable
+            })
+        })
+        .await?;
         let bound = loop {
             let (fence, identity) = {
                 let session = session.borrow();
@@ -139,16 +145,22 @@ impl Connection {
                             fence,
                             _done: done,
                         };
-                        break register(&mut read, &mut write, settings, &session).await?;
+                        break before(
+                            deadline,
+                            register(&mut read, &mut write, settings, &session),
+                        )
+                        .await?;
                     }
                     Registration::Wait(running) => {
+                        let waited = Instant::now();
                         // Only ever closed, by the end of the registration.
                         let _: Option<()> = running.recv().await.ok();
+                        deadline += waited.elapsed();
                         continue;
                     }
                 }
             };
-            match bind(&mut read, &mut write, &session).await {
+            match before(deadline, bind(&mut read, &mut write, &session)).await {
                 Ok(bound) => {
                     session.borrow_mut().note_bound();
                     break bound;
@@ -270,6 +282,17 @@ impl Connection {
             .map_err(|_| LinkError::ConnectionLost)?;
         answered.await.unwrap_or(Err(LinkError::ConnectionLost))
     }
+}
+
+/// `step` of opening a connection, which fails as unreachable once
+/// `deadline` passes.
+async fn before<T>(
+    deadline: Instant,
+    step: impl Future<Output = Result<T, LinkError>>,
+) -> Result<T, LinkError> {
+    compio::time::timeout(deadline.saturating_duration_since(Instant::now()), step)
+        .await
+        .unwrap_or(Err(LinkError::Unreachable))
 }
 
 /// The registration of the session that one connection runs at `fence`,
