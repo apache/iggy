@@ -435,7 +435,8 @@ const fn iggy_error_to_kafka_code(err: &IggyError) -> i16 {
         IggyError::TransientNotCommitted
         | IggyError::OperationUncertain(_)
         | IggyError::OperationNotRetained(_) => ERROR_REQUEST_TIMED_OUT,
-        // The primary wrote nothing because its data disk is below the free-space reserve.
+        // The batch would take the free space on the data disk of the partition primary below the
+        // free-space reserve, so the partition committed nothing.
         // Redpanda answers a full disk with the same retriable code.
         IggyError::FreeSpaceReserveReached => ERROR_KAFKA_STORAGE_ERROR,
         // The outcome was forgotten; a retry after client eviction could duplicate the write.

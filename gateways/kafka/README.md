@@ -782,7 +782,7 @@ One partition, one Iggy send. Each partition answers for itself.
 | 35 | Transactional or control batch | Fails. |
 | 6 | Request budget ran out. Or the send did not reach Iggy by the deadline, or Iggy refused it: no primary, partition busy or recreated, client shut down. Nothing written. | Retries. |
 | 7 | Deadline passed: after the send went out, waiting for decode memory, or behind the producer's own earlier send. Or connection lost mid-send. Possibly written. | Retries. Can duplicate. |
-| 56 | Until the deadline, the batch would take the free space on the data disk of the partition primary below `node.free_space_reserve`. Nothing written. Produce v3 gets 6 instead, because it predates 56. | Retries. |
+| 56 | Until the deadline, the batch would take the free space on the data disk of the partition primary below `node.free_space_reserve`. The partition committed nothing of the batch. A geo topic stores it in the object store first, so an origin recovery with `geo.recover_unproven` can take it back. Produce v3 gets 6 instead, because it predates 56. | Retries. |
 
 Partition cap: `max_frame_size` decompressed bytes, `max_frame_size / 64` record slots, 3 headers
 per slot. Past it: 10.
@@ -1207,7 +1207,8 @@ end of the partition and its records to the Fetches that it wakes.
   (44). See `metadata.partitions_max` below
 - A send refused below the free-space reserve of the partition primary
   (`FreeSpaceReserveReached`, 4109) → `KAFKA_STORAGE_ERROR` (56), which Kafka clients retry.
-  Nothing was written. The SDK already retried it until its deadline. Produce v3 predates 56 and
+  The partition committed nothing of the batch, but a geo topic stored it in the object store
+  first. The SDK already retried it until its deadline. Produce v3 predates 56 and
   gets `NOT_LEADER_OR_FOLLOWER` (6), as a Kafka broker answers it. See `node.free_space_reserve`
   below
 - Anything else → `UNKNOWN_SERVER_ERROR` (-1)

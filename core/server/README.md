@@ -299,14 +299,17 @@ policy. Rust and Python use their configured retry schedule rather than
 
 A 503 answer to a write means that nothing was admitted, so the write can be sent
 again. A 507 answer to a send, body `id` 4109 (`FreeSpaceReserveReached`), means
-the same: the free space on the data disk of the partition primary would fall
-below `[node] free_space_reserve` once the batch is written. It carries
-`Retry-After: 1`. The Rust, Python, C# and Java SDKs send it again until their
-retry budget ends: 30 seconds in Rust, Python and C#, and the request timeout in
-Java, 30 seconds when none is set. Python resends it through the Rust
-`HttpClient`. A 507 without that body is not the server's, because a proxy can
-answer 507 after the server stored the send. The SDKs never resend it. Rust,
-Python and Java report it as 57, and C# throws
+that the partition committed nothing of the batch: the free space on the data
+disk of the partition primary would fall below `[node] free_space_reserve` once
+the batch is written. It carries `Retry-After: 1`. The Rust, Python, C# and Java
+SDKs send it again until their retry budget ends: 30 seconds in Rust, Python and
+C#, and the request timeout in Java, 30 seconds when none is set. Python resends
+it through the Rust `HttpClient`. A topic in the `geo` mode stores the batch in
+the object store before the reserve check, so an origin recovery with
+`[geo] recover_unproven` can take back the refused batch and its resend. A 507
+without that body is not the server's, because a proxy can answer 507 after the
+server stored the send. The SDKs never resend it. Rust, Python and Java report
+it as 57, and C# throws
 `VsrRequestOutcomeUnknownException`. A 502 or 504 answer to a write means that
 its outcome is unknown, and the write can still commit. The body `id` 57
 (`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names

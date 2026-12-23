@@ -1128,8 +1128,9 @@ func TestSendBinaryRequest_StampsTheSendContextOnEveryAttempt(t *testing.T) {
 	}
 }
 
-// A primary below its free-space reserve stored nothing and is still the
-// primary, so the same request goes to it again without a roster refresh.
+// A primary that refuses a batch for its free-space reserve commits nothing of
+// it and is still the primary, so the same request goes to it again without a
+// roster refresh.
 func TestSendBinaryRequest_ResendsToTheSamePrimaryBelowTheFreeSpaceReserve(t *testing.T) {
 	client, serverConn := newPipeClient(t)
 	sends := 0

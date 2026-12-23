@@ -727,7 +727,7 @@ export class CommandResponseStream extends EventEmitter {
           lastRefusal.fromServer = true;
         } else if (code === DEFERRED_POLL_CAPACITY_EXCEEDED || code === FREE_SPACE_RESERVE_REACHED) {
           // The primary parks no more deferred requests of this session for
-          // now, or has no room on its data disk and stored nothing. It still
+          // now, or has no room on its data disk and committed nothing. It still
           // leads the partition, so the call keeps its route.
         } else if (code !== undefined) {
           if (operation?.uncertain)

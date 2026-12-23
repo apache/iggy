@@ -569,7 +569,8 @@ fn request_timeout(timeout_ms: i32) -> Duration {
 /// unless the send still runs and keeps it.
 ///
 /// 7 means nothing was written, or the send may still land and a retry duplicate it. 6 means that
-/// it never went out. 56 means that the primary had no room on its data disk and wrote nothing.
+/// it never went out. 56 means that the primary had no room on its data disk, and the partition
+/// committed nothing.
 async fn send_by(
     bridge: &IggyBridge,
     (turn, admission): Held,

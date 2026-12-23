@@ -733,7 +733,7 @@ impl HttpClient {
             }
             let response = response.map_err(|_| IggyError::InvalidHttpRequest)?;
             let status = response.status();
-            // Only the server's refusal proves that a 507 stored nothing.
+            // Only the server's refusal proves that a write answered with 507 committed nothing.
             let error = if may_commit && status == StatusCode::INSUFFICIENT_STORAGE {
                 let body = refusal_body(response, deadline).await;
                 if !body.as_deref().is_some_and(is_free_space_refusal) {
@@ -1024,7 +1024,7 @@ pub(super) fn refusal_retry_deadline() -> Instant {
 /// object store refused for good returns `TieredReadFailed`, as over the binary transports. The
 /// cluster membership refusals also preserve their binary error IDs. A recognized ID takes
 /// precedence over HTTP status 401, 403 or 404. `FreeSpaceReserveReached` is not one of them,
-/// because only the server's 507 proves that a write stored nothing.
+/// because only the server's 507 proves that the partition committed nothing of a write.
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [

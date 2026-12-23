@@ -962,8 +962,8 @@ impl ProducerCore {
         .await
     }
 
-    /// Sends one chunk of a background write until it commits. Nothing of a refused chunk
-    /// reached a partition, so it goes out again after a pause. A chunk with an unknown outcome
+    /// Sends one chunk of a background write until it commits. A partition committed nothing of
+    /// a refused chunk, so it goes out again after a pause. A chunk with an unknown outcome
     /// is replayed until its commit is proved. Only an idempotent chunk goes out as a new
     /// request after that, once its session and the retained request are gone. All of it stops
     /// once [`ProducerCoreBackend::end_write_retries`] is called.
@@ -1376,12 +1376,12 @@ fn log_reserve_resend(
 ///   [`ErrorCtx`](crate::clients::producer_error_callback::ErrorCtx) instead, once no further
 ///   automatic retry will be attempted. The default callback logs the failure and drops the context.
 ///   Implement [`ErrorCallback`] when failed sends must be retained. Until
-///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which nothing
-///   stored, and replays a write with an unknown outcome until a replay proves its commit or the
-///   server refuses the replay for good. Its partition stays busy meanwhile, so the later sends
-///   of that partition keep their order. Once the retries end, the sends that wait in a partition
-///   whose write was refused fail with `TransientNotAccepted`, and the ones behind a write that is
-///   still uncertain fail with `LaneBlocked(op)`. None of them was sent.
+///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which no
+///   partition committed, and replays a write with an unknown outcome until a replay proves its
+///   commit or the server refuses the replay for good. Its partition stays busy meanwhile, so the
+///   later sends of that partition keep their order. Once the retries end, the sends that wait in
+///   a partition whose write was refused fail with `TransientNotAccepted`, and the ones behind a
+///   write that is still uncertain fail with `LaneBlocked(op)`. None of them was sent.
 ///
 /// # Idempotent sends
 ///

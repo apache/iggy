@@ -1506,7 +1506,7 @@ final class PollRouter {
 
     /**
      * Whether the primary refused for lack of room, deferred poll capacity or the free-space reserve of its data disk.
-     * It stored nothing and is still the primary, so the route stays and the same primary is asked again.
+     * It committed nothing and is still the primary, so the route stays and the same primary is asked again.
      */
     private static boolean isCapacityRefusal(IggyServerException refusal) {
         return refusal != null

@@ -1131,8 +1131,8 @@ mod tests {
     }
 
     /// A proxy can answer 507 after the server stored the send, and only the server's whole
-    /// refusal with error 4109 proves that nothing was stored. The 201 after the 507 would
-    /// answer a resend, which must not happen.
+    /// refusal with error 4109 proves that the partition committed nothing. The 201 after the
+    /// 507 would answer a resend, which must not happen.
     #[tokio::test(start_paused = true)]
     async fn given_a_507_that_is_not_the_servers_when_sending_should_report_an_unknown_outcome() {
         let not_the_servers = [
@@ -1205,8 +1205,8 @@ mod tests {
         }
     }
 
-    /// Error 4109 proves that nothing was stored only with the server's 507, so its body under
-    /// another status keeps the meaning of the status.
+    /// Error 4109 proves that the partition committed nothing only with the server's 507, so its
+    /// body under another status keeps the meaning of the status.
     #[tokio::test(start_paused = true)]
     async fn given_a_4109_body_under_another_status_when_sending_should_report_the_status() {
         let server = ScriptedServer::start(vec![

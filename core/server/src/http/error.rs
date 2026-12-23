@@ -132,8 +132,8 @@ impl IntoResponse for CustomError {
                     // would make HTTP clients resend a read that no resend
                     // changes, so this is a 4xx that names the dependency.
                     IggyError::TieredReadFailed => StatusCode::FAILED_DEPENDENCY,
-                    // Nothing was stored, and the node takes the write again
-                    // once its data disk has room.
+                    // The partition committed nothing, and the node takes the
+                    // write again once its data disk has room.
                     IggyError::FreeSpaceReserveReached => StatusCode::INSUFFICIENT_STORAGE,
                     IggyError::TransientNotAccepted
                     | IggyError::DeferredPollCapacityExceeded

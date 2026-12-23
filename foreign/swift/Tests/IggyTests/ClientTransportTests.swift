@@ -903,7 +903,7 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
-    /// A primary below its free-space reserve stored nothing and is still the
+    /// A primary below its free-space reserve committed nothing and is still the
     /// primary, so the send goes out again on the same connection, with a new
     /// request id and the same body, until the primary has room again.
     @Test func aSendBelowTheFreeSpaceReserveIsSentAgainUntilThereIsRoom() async throws {

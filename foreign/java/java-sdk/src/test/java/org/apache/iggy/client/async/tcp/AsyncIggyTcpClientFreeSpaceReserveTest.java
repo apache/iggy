@@ -51,7 +51,7 @@ import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailov
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A primary below its free-space reserve stored nothing and is still the primary, so a send goes to it again on the
+ * A primary below its free-space reserve committed nothing and is still the primary, so a send goes to it again on the
  * same route until its deadline, which ends the send with that refusal, as in Rust.
  */
 class AsyncIggyTcpClientFreeSpaceReserveTest {

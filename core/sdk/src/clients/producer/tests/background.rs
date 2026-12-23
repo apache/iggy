@@ -960,7 +960,7 @@ async fn given_a_topic_that_grew_when_the_route_of_a_key_is_not_in_use_should_co
 /// More refusals than one operation deadline retries.
 const REFUSALS: usize = 120;
 
-/// The refusals that prove that a write stored nothing.
+/// The refusals that prove that the partition committed nothing of a write.
 const WROTE_NOTHING: [IggyError; 2] = [
     IggyError::TransientNotAccepted,
     IggyError::FreeSpaceReserveReached,
