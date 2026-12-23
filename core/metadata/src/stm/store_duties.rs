@@ -573,9 +573,11 @@ impl StreamsInner {
             })
     }
 
-    /// The placing partitions that `node` stores no copy of in a cluster of
+    /// The partitions of topics that keep a long-term log, in the `geo` or
+    /// the `geo_tiered` mode, that `node` stores no copy of in a cluster of
     /// `static_nodes` static nodes, by namespace and incarnation. Their groups
-    /// may still place batches in objects `node` wrote.
+    /// may still hold placed batches in objects `node` wrote, also after a
+    /// switch to `geo_tiered`.
     #[must_use]
     pub fn placing_partitions_without(
         &self,
@@ -585,7 +587,7 @@ impl StreamsInner {
         let mut lacking = Vec::new();
         for (_, stream) in &self.items {
             for (topic_id, topic) in &stream.topics {
-                if !topic.resolved.runtime.places_batches {
+                if !topic.resolved.runtime.keeps_long_term_log() {
                     continue;
                 }
                 for partition in &topic.partitions {
@@ -1068,6 +1070,31 @@ mod tests {
         assert_eq!(lacks(&inner, 0), []);
         assert_eq!(lacks(&inner, 2), [first]);
         assert_eq!(lacks(&inner, 3), [second]);
+    }
+
+    /// A topic switched to `geo_tiered` places no new batch, and the batches
+    /// it placed before stay in the objects that hold them.
+    #[test]
+    fn given_a_moved_partition_of_a_topic_switched_to_geo_tiered_when_listing_what_a_node_lacks_should_name_it()
+     {
+        let mut inner = movable();
+        partition_mut(&mut inner, 0).members =
+            Some(ReplicaSet::new(&[0, 1, 3]).expect("replica set"));
+        let runtime = &mut inner
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
+            .resolved
+            .runtime;
+        runtime.long_term_log = true;
+        runtime.places_batches = false;
+        let first = (
+            IggyNamespace::new(0, 0, 0),
+            partition(&inner, 0).created_revision,
+        );
+
+        assert_eq!(inner.placing_partitions_without(2, 3), [first]);
     }
 
     #[test]

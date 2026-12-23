@@ -168,8 +168,9 @@ fn named_objects(directory: &Path) -> Vec<u128> {
         .collect()
 }
 
-/// Once the rewrite caught up, nothing reads the fresh objects again, and
-/// the sweep leaves none behind.
+/// Once the rewrite caught up and the primary stored a manifest that lists
+/// it, nothing reads the fresh objects again, and the sweep leaves none
+/// behind.
 #[compio::test]
 async fn given_sends_in_long_term_segments_when_sweeps_run_past_the_grace_should_delete_their_fresh_objects()
  {
@@ -191,6 +192,7 @@ async fn given_sends_in_long_term_segments_when_sweeps_run_past_the_grace_should
         assert_eq!(fresh_objects(store).len(), 2);
 
         rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
         let unnamed_since = past_grace(now);
         sweep(&owner, unnamed_since).await;
         assert_eq!(
@@ -203,8 +205,91 @@ async fn given_sends_in_long_term_segments_when_sweeps_run_past_the_grace_should
     .await;
 
     assert_eq!(fresh_objects(store), Vec::<u128>::new());
-    assert_eq!(store.keys().len(), 2, "the long-term log and its index");
+    assert_eq!(
+        store.keys().len(),
+        3,
+        "the long-term log, its index and the manifest"
+    );
     assert_eq!(owner.metrics().fresh_objects_deleted_value(), 2);
+}
+
+/// A recovery from the store alone starts at the floor of the stored
+/// manifest. A long-term segment that no stored manifest lists holds the
+/// sends for this replica, and not for such a recovery, so their objects
+/// stay until a manifest that lists it is stored.
+#[compio::test]
+async fn given_sends_in_long_term_segments_no_stored_manifest_lists_when_sweeps_run_past_the_grace_should_keep_their_fresh_objects()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    let store = executor.0.store();
+    let now = IggyTimestamp::now();
+
+    pumped(&owner, async {
+        let _first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        let _second = submit_send(&owner, 2, 100);
+        until(&owner, |owner| committed_sends(owner) == 2).await;
+        rewrite_up_to(&owner, 1).await;
+
+        sweep(&owner, now).await;
+        sweep(&owner, past_grace(now)).await;
+        assert_eq!(
+            fresh_objects(store).len(),
+            2,
+            "no stored manifest lists the long-term segment"
+        );
+
+        store_manifest(&owner, &executor, namespace()).await;
+        sweep(&owner, past_grace(now)).await;
+    })
+    .await;
+
+    assert_eq!(fresh_objects(store), Vec::<u128>::new());
+}
+
+/// The stored manifest lags the floor this replica commits, and under a
+/// steady stream of sends the floor moves on before each store. Two objects
+/// became unnamed while the floor was where the stored manifest still is,
+/// so it lists every batch they hold, and they go once their grace passed,
+/// though the floor moved past it since.
+#[compio::test]
+async fn given_objects_unnamed_at_the_stored_floor_when_the_floor_moves_on_before_the_next_store_should_delete_them_after_the_grace()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    let store = executor.0.store();
+    // So the second rewrite does not wait out the pace of an idle partition.
+    owner.set_long_term_rewrite_max_interval(crate::rewrite_pacing::REWRITE_INTERVAL_MIN);
+    let now = IggyTimestamp::now();
+
+    let objects = pumped(&owner, async {
+        let _first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        let _second = submit_send(&owner, 2, 100);
+        until(&owner, |owner| committed_sends(owner) == 2).await;
+        rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
+        // No manifest is stored from here on.
+        owner.set_manifest_publisher(None);
+        sweep(&owner, now).await;
+
+        let _third = submit_send(&owner, 3, 100);
+        until(&owner, |owner| committed_sends(owner) == 3).await;
+        rewrite_up_to(&owner, 2).await;
+        let objects = fresh_objects(store);
+        assert_eq!(objects.len(), 3);
+        sweep(&owner, past_grace(now)).await;
+        objects
+    })
+    .await;
+
+    assert_eq!(long_term_floor(&owner, namespace()), Some(2));
+    assert_eq!(
+        fresh_objects(store),
+        [objects[2]],
+        "the objects unnamed at the stored floor go"
+    );
 }
 
 /// Rewrites through the owner's writer, and ends every segment at `up_to` at
@@ -258,6 +343,7 @@ async fn given_a_send_above_the_long_term_floor_when_sweeps_run_should_keep_its_
 
         // The segment ends between the two sends of the second object.
         rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
         sweep(&owner, now).await;
         sweep(&owner, past_grace(now)).await;
         sweep(&owner, past_grace(past_grace(now))).await;
@@ -368,6 +454,7 @@ async fn given_an_object_two_partitions_share_when_one_is_rewritten_should_keep_
         assert_eq!(named_objects(other_directory.path()), [objects[1]]);
 
         rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
         assert_eq!(long_term_floor(&owner, other), None);
         sweep(&owner, now).await;
         sweep(&owner, rewritten_at).await;
@@ -378,6 +465,7 @@ async fn given_an_object_two_partitions_share_when_one_is_rewritten_should_keep_
         );
 
         rewrite_partition_up_to(&owner, other, 0).await;
+        store_manifest(&owner, &executor, other).await;
         sweep(&owner, rewritten_at).await;
         assert_eq!(
             fresh_objects(store),
@@ -524,6 +612,78 @@ async fn given_a_released_placing_partition_and_an_inherited_namespace_when_swee
     .await;
     assert_eq!(fresh_objects(store), [written[0].get()]);
     assert_eq!(owner.metrics().fresh_objects_deleted_value(), 1);
+}
+
+/// A switch of the topic to `geo_tiered` places no new batch, and the
+/// batches a partition placed before stay in the objects that hold them. A
+/// partition this node no longer stores keeps those objects past the grace
+/// after the switch too.
+#[compio::test]
+async fn given_a_released_partition_of_a_topic_switched_to_geo_tiered_when_sweeps_run_past_the_grace_should_keep_its_objects()
+ {
+    let moved = IggyNamespace::new(0, 0, 1);
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        let topic = &mut inner
+            .items
+            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+            .expect("stream")
+            .topics[0];
+        topic.resolved.runtime.long_term_log = true;
+        topic.partitions[1].members = Some(ReplicaSet::new(&[2]).expect("moved voters"));
+    });
+    let owner = Box::pin(placing(owner, directory.path())).await;
+    let (owner, executor) = with_swept_store(owner);
+    owner
+        .plane
+        .partitions()
+        .remove(&moved)
+        .expect("release source");
+    let store = executor.0.store();
+    let written = FreshObjectId::new(owner.partition_consensus.self_replica_id, 0, 1, 0).unwrap();
+    let sealed = SealedFreshObject::seal(
+        FreshObjectHeader {
+            object_id: written,
+            cluster_uid: 1,
+            sealed_at: 1,
+        },
+        &[FreshPartition {
+            namespace: moved.inner(),
+            created_revision: 1,
+            view: 0,
+            claimed_first_offset: 0,
+            proven_below: 0,
+            batches: vec![FreshBatch {
+                blob: b"placed before the switch".as_slice(),
+                message_count: 1,
+                origin_timestamp: 0,
+                blob_checksum: iggy_common::calculate_checksum(b"placed before the switch"),
+                producer: None,
+            }],
+            proofs: Vec::new(),
+        }],
+    )
+    .expect("encoded batch object");
+    store
+        .put(
+            &layout().fresh_key(written.get()),
+            PutBody::from_bytes(sealed.bytes),
+            &PutOptions::default(),
+        )
+        .await
+        .expect("stored batch");
+    let now = IggyTimestamp::now();
+
+    pumped(&owner, async {
+        sweep(&owner, now).await;
+        sweep(&owner, now).await;
+        sweep(&owner, past_grace(now)).await;
+        sweep(&owner, past_grace(now)).await;
+    })
+    .await;
+
+    assert_eq!(fresh_objects(store), [written.get()]);
 }
 
 /// A retired node whose objects passed to this one keeps it sweeping until

@@ -42,8 +42,10 @@
 //!
 //! A shard answers that it cannot tell while a placing partition that is
 //! still committed may be missing batches its group holds: one outside
-//! normal status, one a state transfer is replacing or waits to replace,
-//! one fenced for a rebuild, and one this shard should hold and does not.
+//! normal status, one recovering its storage after a restart, one whose
+//! journal has yet to prove the log of the view it took, a learner, one a
+//! state transfer is replacing or waits to replace, one fenced for a
+//! rebuild, and one this shard should hold and does not.
 //! The sweep then deletes nothing, and the first shard reports it held until
 //! a sweep settles. A partition whose delete committed holds no sweep back.
 //!
@@ -605,17 +607,19 @@ where
         replica: u8,
         listing: &FreshListing,
         in_use: &BTreeSet<u128>,
-        floors: ProofFloors,
+        mut floors: ProofFloors,
         now: IggyTimestamp,
     ) {
         let sweeps = &self.fresh_sweeps;
         let (settled, unnamed) = {
             let mut states = sweeps.state.borrow_mut();
-            let settled =
-                states
-                    .entry(replica)
-                    .or_default()
-                    .settle(listing, in_use, now, FRESH_OBJECT_GRACE);
+            let settled = states.entry(replica).or_default().settle(
+                listing,
+                in_use,
+                &mut floors,
+                now,
+                FRESH_OBJECT_GRACE,
+            );
             (settled, states.values().map(FreshSweep::len).sum())
         };
         self.metrics.set_fresh_objects(

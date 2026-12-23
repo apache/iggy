@@ -41,12 +41,13 @@
 //! passes twice the limit: nothing but the rewrite takes those messages off
 //! the local disk, and it stops while the store does not answer.
 
+use crate::fresh_writes::SendTenure;
 use crate::fresh_writes::micros;
 use crate::poll::ConsumerAttachment;
 use crate::rewrite_pacing::{backlog_delay, backlog_refuses};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, RestorableMetadataStm, Sender};
-use consensus::PartitionsHandle;
+use consensus::{Consensus, PartitionsHandle};
 use iggy_binary_protocol::{GenericHeader, Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
@@ -89,6 +90,7 @@ struct HeldSend {
     /// The bus's monotonic clock before which it does not leave, for the
     /// backlog of its partition.
     due_at: Option<u64>,
+    tenure: Option<SendTenure>,
 }
 
 /// The sends of one partition that wait here.
@@ -120,6 +122,20 @@ impl SendRoutes {
     /// Bytes of the requests of every send that waits here.
     pub(crate) const fn held_bytes(&self) -> u64 {
         self.held_bytes.get()
+    }
+
+    /// Whether a send of `namespace` waits here, the first of which arrived
+    /// in a tenure that `matches`.
+    pub(crate) fn holds_from(
+        &self,
+        namespace: IggyNamespace,
+        matches: impl FnOnce(Option<SendTenure>) -> bool,
+    ) -> bool {
+        self.held
+            .borrow()
+            .get(&namespace)
+            .and_then(|held| held.sends.front())
+            .is_some_and(|send| matches(send.tenure))
     }
 
     /// When the first send of a partition that waits here for its backlog
@@ -162,14 +178,18 @@ where
     SB: SuperblockStore,
 {
     /// Where `request` goes. Only a `SendMessages` to a partition here that
-    /// keeps the long-term log and that this replica leads can take the
-    /// object store or wait. Any other request goes to its partition, which
-    /// answers a backup's with where the primary is.
+    /// keeps the long-term log and that this replica leads in normal status
+    /// can take the object store or wait. Any other request goes to its
+    /// partition, which answers a backup's with where the primary is.
+    ///
+    /// The sends of the partition that arrived in an earlier tenure are
+    /// answered first, so `request` waits behind none of them.
     pub(crate) fn route_send(&self, request: &RoutedRequestHeader) -> SendRoute {
         let namespace = IggyNamespace::from_raw(request.group);
         if request.operation != Operation::SendMessages {
             return SendRoute::Direct;
         }
+        self.end_sends_of_other_tenures(namespace);
         if self
             .fresh_writes
             .routes
@@ -190,7 +210,8 @@ where
             .partitions()
             .get_by_ns(&namespace)
             .filter(|partition| {
-                partition.consensus().is_primary() && partition.keeps_long_term_log()
+                let consensus = partition.consensus();
+                consensus.is_primary() && consensus.is_normal() && partition.keeps_long_term_log()
             })
             .map(IggyPartition::places_batches);
         match places {
@@ -227,9 +248,7 @@ where
     }
 
     /// Count a send that goes to its partition, if the partition keeps the
-    /// long-term log, until the returned guard drops. The offsets the
-    /// object store's sends of the partition were expected to commit at no
-    /// longer hold once this one takes the next.
+    /// long-term log, until the returned guard drops.
     pub(crate) fn count_direct_send(&self, namespace: IggyNamespace) -> Option<DirectSend> {
         let keeps_long_term_log = self
             .plane
@@ -239,7 +258,6 @@ where
         if !keeps_long_term_log {
             return None;
         }
-        self.forget_fresh_claim(namespace);
         let routes = &self.fresh_writes.routes;
         *routes.direct.borrow_mut().entry(namespace).or_default() += 1;
         Some(DirectSend {
@@ -257,6 +275,7 @@ where
     /// Send on the sends that wait here and whose way is clear, in the order
     /// they came to each partition. The pump calls it after every event.
     pub(crate) async fn release_held_sends(&self) {
+        self.deny_held_sends_of_other_tenures();
         let waiting: Vec<IggyNamespace> = self
             .fresh_writes
             .routes
@@ -343,6 +362,29 @@ where
             }
         }
     }
+
+    /// Answer as not accepted the sends that wait here for each partition
+    /// whose tenure is no longer the one they arrived in, or that arrived in
+    /// none. They arrived in the tenures of the partition in order, so the
+    /// first one tells for all.
+    fn deny_held_sends_of_other_tenures(&self) {
+        let stale: Vec<IggyNamespace> = self
+            .fresh_writes
+            .routes
+            .held
+            .borrow()
+            .iter()
+            .filter(|(namespace, held)| {
+                held.sends
+                    .front()
+                    .is_some_and(|send| !self.in_send_tenure(**namespace, send.tenure))
+            })
+            .map(|(namespace, _)| *namespace)
+            .collect();
+        for namespace in stale {
+            self.deny_held_sends(namespace);
+        }
+    }
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -375,9 +417,10 @@ where
     }
 
     /// How the long-term backlog of the partition of `request` lets it go
-    /// on. Only a send that goes to a partition this replica leads with its
-    /// messages waits for the backlog here: a placed send waits in the fresh
-    /// writes, and a backup answers with where the primary is.
+    /// on. Only a send that goes to a partition this replica leads in normal
+    /// status with its messages waits for the backlog here: a placed send
+    /// waits in the fresh writes, and any other replica answers with where
+    /// the primary is.
     fn backlog_pace(&self, request: &RoutedRequestHeader) -> BacklogPace {
         if request.operation != Operation::SendMessages {
             return BacklogPace::Now;
@@ -388,7 +431,9 @@ where
             .partitions()
             .get_by_ns(&namespace)
             .filter(|partition| {
-                partition.consensus().is_primary()
+                let consensus = partition.consensus();
+                consensus.is_primary()
+                    && consensus.is_normal()
                     && partition.keeps_long_term_log()
                     && !partition.places_batches()
             })
@@ -447,6 +492,7 @@ where
             reply,
             attachment,
             due_at,
+            tenure: self.send_tenure(namespace),
         });
         routes
             .held_bytes

@@ -85,6 +85,10 @@ During `staging`, a bound learner can copy the source history. The source keeps 
 
 From the cut until the target takes over, the partition refuses writes, polls and offset reads with `TransientNotAccepted`. Clients can retry them. A move that waits for a target node to hold the cut still shows `staging` and no cut, although the partition is already unavailable. If the wait passes 10 seconds, the source primary logs a warning that names the target nodes. Restore one of them to let the move continue. The partition serves again once a quorum of the target voters is up.
 
+A partition of a `geo` or `geo_tiered` topic, or of a topic with `tiered_storage`, also needs the object store before the cut. The source primary and every target member each check that their node verified the store root and that it can read the segments the copy keeps only in the store. The move stays in `staging` until all of them pass, however long that takes, and the source keeps serving writes. The nodes repeat the check on their own, so the move goes on once the store answers. You can still cancel it while it waits. After the cut the handover no longer waits for the store.
+
+If a move stays in `staging`, read `store_blocker` in the [status](#read-the-status) of its group. It names a node whose check failed and the reason. Restore that node's access to the store, or cancel the move. The field is empty when no check failed, also while a node has yet to report its first one. It can name a source node that is not the primary, whose check does not hold the move.
+
 A cancellation request can race the cut. Only one decision can commit in the source log. If cancellation wins, the move becomes `abandoned` and the source keeps serving. If the cut wins, the target must finish the handover. If the source loses quorum before either decision, restore its voters and query the same operation again. A timeout does not tell you which request won.
 
 ### Check witnesses and cleanup

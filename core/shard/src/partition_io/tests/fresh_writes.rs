@@ -187,7 +187,7 @@ fn place_partition(owner: &IoTestShard, partition: IggyNamespace) -> IggyNamespa
 /// Make the last partition of the shard a primary in normal status that
 /// places its batches and commits nothing: the other replica of its group
 /// never answers. Once its pipeline is full, it has no room for a request.
-fn place_stuck_partition(owner: &IoTestShard) -> IggyNamespace {
+pub(super) fn place_stuck_partition(owner: &IoTestShard) -> IggyNamespace {
     place_partition(owner, stuck_partition(owner))
 }
 
@@ -221,6 +221,39 @@ fn stuck_partition(owner: &IoTestShard) -> IggyNamespace {
     stuck
 }
 
+/// Answer the prepares `ops` of `partition` for the replica of its group
+/// that never answers by itself.
+pub(super) async fn acknowledge(
+    owner: &IoTestShard,
+    partition: IggyNamespace,
+    ops: RangeInclusive<u64>,
+) {
+    for op in ops {
+        let prepare = owner
+            .plane
+            .partitions()
+            .get_by_ns(&partition)
+            .unwrap()
+            .consensus()
+            .with_pipeline(|pipeline| pipeline.entry_by_op(op).unwrap().header);
+        let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
+            |_, ack: &mut PrepareOkHeader| {
+                ack.command = Command::PrepareOk;
+                ack.cluster = prepare.cluster;
+                ack.replica = 1;
+                ack.view = prepare.view;
+                ack.op = prepare.op;
+                ack.prepare_checksum = prepare.checksum;
+                ack.operation = prepare.operation;
+                ack.group = prepare.group;
+                ack.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+                ack.seal();
+            },
+        );
+        owner.on_message(MessageBag::PrepareOk(ack)).await;
+    }
+}
+
 /// Submit one send of a message of `payload_len` bytes, as a producer does.
 /// Returns where its answer arrives.
 pub(super) fn submit_send(
@@ -238,10 +271,18 @@ pub(super) fn submit_send_to(
     request: u64,
     payload_len: usize,
 ) -> Receiver<Option<Message<GenericHeader>>> {
+    submit_request(owner, sized_send_request(partition, request, payload_len))
+}
+
+/// Submit `request`, as its producer does. Returns where its answer arrives.
+pub(super) fn submit_request(
+    owner: &IoTestShard,
+    request: Message<RoutedRequestHeader>,
+) -> Receiver<Option<Message<GenericHeader>>> {
     let (reply, answer) = channel(1);
     owner.senders[0]
         .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
-            request: sized_send_request(partition, request, payload_len),
+            request,
             reply,
             attachment: None,
         }))
@@ -282,6 +323,18 @@ async fn submit_send_to_when_room(
             Err(crossfire::TrySendError::Disconnected(_)) => panic!("the shard's inbox is gone"),
         }
     }
+}
+
+/// The status of the answer to a send, once it is there.
+pub(super) fn status(answer: &Receiver<Option<Message<GenericHeader>>>) -> u32 {
+    answer
+        .try_recv()
+        .unwrap()
+        .unwrap()
+        .try_into_typed::<iggy_binary_protocol::ReplyHeader>()
+        .unwrap()
+        .header()
+        .status
 }
 
 /// Objects with data this shard stored: every object it stored but those
@@ -409,6 +462,42 @@ async fn rewrite_partition_up_to(owner: &IoTestShard, partition: IggyNamespace, 
     .await;
 }
 
+/// Store the manifest of `partition` in the store of [`swept_owner`], as
+/// its primary does once its long-term log changed, and wait until the
+/// stored one lists the partition's long-term floor.
+pub(super) async fn store_manifest(
+    owner: &IoTestShard,
+    executor: &Shared,
+    partition: IggyNamespace,
+) {
+    if owner.manifest_publisher().is_none() {
+        owner.set_manifest_publisher(Some(Rc::new(ExecutorManifestPublisher::new(
+            executor.clone(),
+            layout(),
+        ))));
+    }
+    let (revision, floor) = {
+        let partitions = owner.plane.partitions();
+        let held = partitions.get_by_ns(&partition).unwrap();
+        (held.created_revision(), held.long_term_floor())
+    };
+    let key = layout().manifest_key(&partitions::object_prefix(partition, revision));
+    owner.request_publish_manifest(partition, revision, IggyTimestamp::now());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(stored) = executor.0.store().get_range(&key, 0..u64::MAX).await
+            && PartitionManifest::decode(&stored.bytes).is_ok_and(|stored| stored.floor == floor)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no manifest at the floor was stored"
+        );
+        compio::time::sleep(TASK_POLL_INTERVAL).await;
+    }
+}
+
 /// The long-term floor of `partition`.
 fn long_term_floor(owner: &IoTestShard, partition: IggyNamespace) -> Option<u64> {
     owner
@@ -493,8 +582,12 @@ impl GatedUploader {
         settle.send(stores).unwrap();
     }
 
+    pub(super) fn store(&self) -> &MemoryStore {
+        self.uploader.executor().store()
+    }
+
     fn keys(&self) -> Vec<String> {
-        self.uploader.executor().store().keys()
+        self.store().keys()
     }
 }
 

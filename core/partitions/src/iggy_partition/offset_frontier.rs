@@ -815,6 +815,22 @@ where
         }
     }
 
+    /// The messages of the sends that wait in the request queue for a slot in
+    /// the prepare queue. They take their offsets from [`Self::mint_frontier`]
+    /// on, in the order they wait, unless the partition refuses them when it
+    /// prepares them.
+    #[must_use]
+    pub fn queued_send_messages(&self) -> u64 {
+        self.consensus.with_pipeline(|pipeline| {
+            pipeline
+                .pending_requests()
+                .filter(|entry| entry.message.header().operation == Operation::SendMessages)
+                .filter_map(|entry| stored_header(entry.message.body()).ok())
+                .map(|batch| u64::from(batch.message_count))
+                .sum()
+        })
+    }
+
     /// One past the highest offset this replica holds and may not lose: named by
     /// a sized segment, or committed and still resident in the journal. `0` when
     /// it holds nothing.

@@ -35,23 +35,51 @@
 //! copy is fenced and rebuilt after it diverged or its files were damaged,
 //! and a state transfer replaces what the copy holds. The group still holds
 //! the placed batches then, and the copy that comes back reads them again.
-//! Until it does, the replica cannot tell which objects it needs, and it
-//! deletes none.
+//! A copy that restarted after it lost writes is in normal status before it
+//! repaired the committed ops it lost, and so is a copy that waits for the
+//! next attempt of a state transfer, one that took the view of its group
+//! before its journal proved the log of that view, and a learner, which
+//! copies its group without a vote. Until a copy holds its group's batches
+//! again, the replica cannot tell which objects it needs, and it deletes
+//! none.
 //!
 //! An object that nothing names waits out a grace period before it is
 //! deleted. A poll that planned a read of it before the floor passed it
-//! ends in that time, and so does a batch that other replicas hold and this
-//! one is still repairing.
+//! ends in that time. Nothing bounds how long a repair takes, so the grace
+//! does not stand in for one.
 //!
 //! An object can also hold the proof rows of batches that other objects
 //! hold, and a reader of the store alone needs a row for as long as no
 //! long-term segment holds its batch. So before an object that is due goes,
 //! the delete reads its index, and keeps the object while one of its rows
 //! is of a batch above the long-term floor of its partition on this replica.
-//! A kept object is due again at the next sweep, which reads it again.
+//! A store that fails the read, for a moment or for good, keeps the object
+//! too: it may refuse a read and still take a delete. So does an index that
+//! is damaged. The placement of a batch leads to its messages without the
+//! index, and a partition that moved to other replicas can still name one of
+//! the object's batches. An object of another format goes only while no such
+//! partition is left. A kept object is due again at the next sweep, which
+//! reads it again.
+//!
+//! The floor this replica committed is not the one a reader of the store
+//! alone starts from: an origin recovery starts at the floor of the stored
+//! manifest, which only the primary stores and which lags the commit. A
+//! long-term segment that no stored manifest lists holds nothing for such
+//! a recovery. So the delete also keeps an object while the stored manifest
+//! of a partition with a row in it does not list every batch the row holds
+//! or proves. A row of batches carries no offsets, but every batch of it
+//! that committed is at or below the floor of its partition when a sweep
+//! first found the object unnamed, and so below the floor of any later
+//! sweep. A batch that commits later is no exception: a copy that holds
+//! its placed batches holds every op of its view's log in its journal,
+//! committed or not, and names the objects of those ops. The delete checks
+//! such a row against the floor of an earlier sweep, which the stored
+//! manifest has long reached under a steady stream of writes, and a row of
+//! proofs against the last batch it proves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use consensus::Consensus;
@@ -59,17 +87,19 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    ErrorClass, FreshIndex, FreshObjectError, FreshObjectId, KeyLayout, ListRequest, ObjectStore,
-    ObjectStoreError, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken,
+    FreshIndex, FreshObjectError, FreshObjectId, FreshProofRow, KeyLayout, ListRequest,
+    ObjectPrefix, ObjectStore, ObjectStoreError, TierExecutor, TierJobCancelled, TierJobClass,
+    TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::sharding::IggyNamespace;
 use tracing::warn;
 
+use crate::chain_rebuild::read_manifest;
 use crate::object_delete::delete_objects;
 use crate::placed_read::PlacedReadPlan;
-use crate::{IggyPartition, IggyPartitions};
+use crate::{IggyPartition, IggyPartitions, ManifestRead, object_prefix};
 
 /// How long a fresh object that no placed batch names stays in the store.
 pub const FRESH_OBJECT_GRACE: Duration = Duration::from_mins(10);
@@ -216,7 +246,9 @@ pub type FreshListOutcome = Result<FreshListing, TierJobCancelled>;
 pub struct FreshDeleted {
     /// Those the store failed to delete.
     pub failed: Vec<u128>,
-    /// Those kept for their proof rows, or whose index could not be read.
+    /// Those kept for their proof rows, for a partition held elsewhere or for
+    /// a stored manifest behind the floor, or whose index or manifest could
+    /// not be read.
     pub kept: Vec<u128>,
 }
 
@@ -233,7 +265,13 @@ pub type FreshDeleteOutcome = Result<FreshDeleted, TierJobCancelled>;
 pub struct ProofFloors {
     local: BTreeMap<(u64, u64), Option<u64>>,
     remote: BTreeSet<(u64, u64)>,
+    /// The floors of an earlier sweep that ran once every object the delete
+    /// is for was unnamed, `None` to check their batches against `local`.
+    unnamed_by: Option<Arc<FloorMap>>,
 }
+
+/// Long-term floors by the namespace and the incarnation of a partition.
+type FloorMap = BTreeMap<(u64, u64), Option<u64>>;
 
 impl ProofFloors {
     /// The partition of `namespace` and `created_revision` has its long-term
@@ -283,6 +321,34 @@ impl ProofFloors {
                 })
         })
     }
+
+    /// The partitions with a row in `index` that have a long-term floor
+    /// here, each with the lowest floor a stored manifest must have to list
+    /// every batch of the row that committed and every batch it proves.
+    /// For an object that [`Self::needs`] does not keep. A row of neither
+    /// needs none.
+    fn stored_floors_needed<'a>(
+        &'a self,
+        index: &'a FreshIndex,
+    ) -> impl Iterator<Item = ((u64, u64), u64)> + 'a {
+        index.directory().iter().filter_map(|row| {
+            let partition = (row.namespace, row.created_revision);
+            let committed = (*self.local.get(&partition)?)?;
+            let batches = (row.batch_count > 0).then(|| {
+                self.unnamed_by
+                    .as_ref()
+                    .and_then(|floors| *floors.get(&partition)?)
+                    .map_or(committed, |floor| floor.min(committed))
+            });
+            let proofs = index
+                .proofs_of(row)
+                .iter()
+                .filter_map(FreshProofRow::end_offset)
+                .max()
+                .map(|end| end.saturating_sub(1));
+            Some((partition, batches.max(proofs)?))
+        })
+    }
 }
 
 /// Lists and deletes the fresh objects of a replica, behind a pointer, so
@@ -298,7 +364,8 @@ pub trait FreshObjectSweeper {
     ) -> LocalBoxFuture<'static, FreshListOutcome>;
 
     /// Delete the fresh objects `objects`, but those whose proof rows
-    /// `floors` still needs.
+    /// `floors` still needs, and those of a partition whose stored manifest
+    /// does not list every batch they hold or prove, by `floors`.
     fn delete(
         &self,
         objects: Vec<u128>,
@@ -361,11 +428,27 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                 move |store| async move {
                     let mut kept = Vec::new();
                     let mut keys = Vec::with_capacity(objects.len());
+                    let mut unread = 0_usize;
+                    let mut first_failure: Option<Unread> = None;
+                    let mut stored_floors = BTreeMap::new();
                     for id in objects {
-                        match needs_proofs(&*store, &layout, id, &floors).await {
+                        match keeps(&*store, &layout, id, &floors, &mut stored_floors).await {
                             Ok(false) => keys.push(layout.fresh_key(id)),
-                            Ok(true) | Err(_) => kept.push(id),
+                            Ok(true) => kept.push(id),
+                            Err(unread_by) => {
+                                kept.push(id);
+                                unread += 1;
+                                let _: &mut Unread = first_failure.get_or_insert(unread_by);
+                            }
                         }
+                    }
+                    if let Some(error) = first_failure {
+                        warn!(
+                            %error,
+                            objects = unread,
+                            "a read that the delete of due fresh objects needs failed; they \
+                             stay until a later sweep reads them"
+                        );
                     }
                     let failed = delete_objects(&*store, &keys)
                         .await
@@ -379,40 +462,141 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
     }
 }
 
-/// Whether the fresh object `id` holds a proof row that `floors` needs, from
-/// a read of its index. An object that is gone, or that holds no index this
-/// build reads, needs nothing.
+/// The floor of the manifest a delete job read for a partition.
+#[derive(Debug, Clone, Copy)]
+enum StoredFloor {
+    Read(Option<u64>),
+    /// The store failed the read.
+    Unread,
+}
+
+/// Why the delete could not decide on an object, which it keeps.
+#[derive(Debug, thiserror::Error)]
+enum Unread {
+    /// A read of the store failed.
+    #[error(transparent)]
+    Failed(ObjectStoreError),
+    /// The object starts as a fresh object does, and its index is damaged.
+    #[error("the index of a fresh object does not decode: {0}")]
+    Damaged(FreshObjectError),
+    /// The read of the manifest of one of its partitions failed for an
+    /// earlier object of the job.
+    #[error("the manifest of one of its partitions was not read")]
+    ManifestFailedBefore,
+}
+
+/// What an object that was read starts with.
+enum ObjectStart {
+    Index(FreshIndex),
+    /// The magic of an index that this build does not read.
+    OtherFormat,
+    /// The object is gone or empty.
+    Nothing,
+}
+
+/// Whether the delete keeps the fresh object `id`, from a read of its
+/// index: for a proof row that `floors` needs, or for a row of a partition
+/// whose stored manifest does not list every batch the row holds or proves.
+/// `stored_floors` holds the floors of the manifests the job read, so each
+/// is read once. An object of another format does not say whose batches it
+/// holds, so it is kept while `floors` has a partition held elsewhere, which
+/// may name one of them. An object that is gone or empty is not kept.
 ///
 /// # Errors
-/// A transient error of the store, after which the object is kept until a
-/// later sweep reads it.
-async fn needs_proofs<S: ObjectStore>(
+/// Any other error of the store, transient or not, and an index that is
+/// damaged, after which the object is kept until a later sweep reads it: a
+/// store that refuses the read may still take the delete. A manifest whose
+/// read failed keeps the objects of its partition for the rest of the job
+/// without another read, each for that failure.
+async fn keeps<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     id: u128,
     floors: &ProofFloors,
-) -> Result<bool, ObjectStoreError> {
+    stored_floors: &mut BTreeMap<(u64, u64), StoredFloor>,
+) -> Result<bool, Unread> {
     if floors.is_empty() {
         return Ok(false);
     }
+    let index = match read_index(store, layout, id).await? {
+        ObjectStart::Index(index) => index,
+        ObjectStart::OtherFormat => return Ok(!floors.remote.is_empty()),
+        ObjectStart::Nothing => return Ok(false),
+    };
+    if floors.needs(&index) {
+        return Ok(true);
+    }
+    for (partition, needed) in floors.stored_floors_needed(&index) {
+        let stored = match stored_floors.get(&partition) {
+            Some(StoredFloor::Read(stored)) => *stored,
+            Some(StoredFloor::Unread) => return Err(Unread::ManifestFailedBefore),
+            None => {
+                let (namespace, created_revision) = partition;
+                let prefix = object_prefix(IggyNamespace::from_raw(namespace), created_revision);
+                let read = stored_manifest_floor(store, layout, &prefix).await;
+                let _: Option<StoredFloor> = stored_floors.insert(
+                    partition,
+                    read.as_ref()
+                        .map_or(StoredFloor::Unread, |stored| StoredFloor::Read(*stored)),
+                );
+                read.map_err(Unread::Failed)?
+            }
+        };
+        if stored < Some(needed) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The index of the fresh object `id`, or what it starts with instead.
+///
+/// # Errors
+/// An error of the store other than an object that is gone or empty, and an
+/// index that is damaged.
+async fn read_index<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    id: u128,
+) -> Result<ObjectStart, Unread> {
     let key = layout.fresh_key(id);
     let mut read = INDEX_READ_BYTES;
     loop {
         let prefix = match store.get_range(&key, 0..read).await {
             Ok(range) => range.bytes,
-            Err(error) if error.class() == ErrorClass::Transient => return Err(error),
-            Err(_) => return Ok(false),
+            Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::InvalidRange { .. }) => {
+                return Ok(ObjectStart::Nothing);
+            }
+            Err(error) => return Err(Unread::Failed(error)),
         };
         match FreshIndex::decode(&prefix, FreshObjectId::from_raw(id)) {
-            Ok(index) => return Ok(floors.needs(&index)),
+            Ok(index) => return Ok(ObjectStart::Index(index)),
             // Read again once, for the length the header names, unless the
             // object ends before it.
             Err(FreshObjectError::Incomplete { have, need }) if have == read && need > read => {
                 read = need;
             }
-            Err(_) => return Ok(false),
+            Err(FreshObjectError::UnknownMagic(_)) => return Ok(ObjectStart::OtherFormat),
+            Err(error) => return Err(Unread::Damaged(error)),
         }
     }
+}
+
+/// The floor of the manifest stored under `prefix`. `None` without one, for
+/// one that lists no segment, and for one this build does not decode: none
+/// of them lists a segment a recovery from the store would read.
+///
+/// # Errors
+/// An error of the store other than a missing or empty manifest.
+async fn stored_manifest_floor<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    prefix: &ObjectPrefix,
+) -> Result<Option<u64>, ObjectStoreError> {
+    Ok(match read_manifest(store, layout, prefix).await? {
+        ManifestRead::Read(manifest) => manifest.floor,
+        ManifestRead::Absent | ManifestRead::TooLarge { .. } | ManifestRead::Undecodable(_) => None,
+    })
 }
 
 /// List the fresh objects under `layout` that `replica` wrote, scope by
@@ -494,17 +678,43 @@ pub struct FreshSettled {
     pub found_unnamed: usize,
 }
 
-/// What the sweeps of a replica keep between them: the fresh objects that
-/// nothing names, each with when a sweep first found it so, and where the
-/// listing of each scope stopped.
+/// Floors of earlier sweeps that a sweep keeps, each a quarter of the grace
+/// after the one before, so the oldest is about a grace old.
+const FLOOR_HISTORY_MAX: usize = 5;
+
+/// What the sweeps of a replica keep between them.
 ///
-/// A sweep lists only a part of a scope that holds more keys than its share.
-/// The objects of the other parts stay here as they were, and their grace
-/// period runs on.
+/// The fresh objects that nothing names, each with when a sweep first found
+/// it so, where the listing of each scope stopped, and the floors of a few
+/// earlier sweeps. A sweep lists only a part of a scope that holds more keys
+/// than its share. The objects of the other parts stay here as they were,
+/// and their grace period runs on.
 #[derive(Debug, Default)]
 pub struct FreshSweep {
-    unnamed: BTreeMap<u128, IggyTimestamp>,
+    unnamed: BTreeMap<u128, Unnamed>,
     cursors: BTreeMap<FreshListScope, FreshListCursor>,
+    /// Sweeps taken in so far.
+    settled: u64,
+    /// Oldest first. Told apart by their number, not their time, which a
+    /// clock that steps back would put out of order.
+    floor_history: VecDeque<SweptFloors>,
+}
+
+/// An object that nothing names.
+#[derive(Debug, Clone, Copy)]
+struct Unnamed {
+    /// When the first sweep that found it unnamed ran.
+    since: IggyTimestamp,
+    /// The number of that sweep.
+    found_by: u64,
+}
+
+/// The long-term floors one sweep found.
+#[derive(Debug)]
+struct SweptFloors {
+    sweep: u64,
+    at: IggyTimestamp,
+    floors: Arc<FloorMap>,
 }
 
 impl FreshSweep {
@@ -534,13 +744,20 @@ impl FreshSweep {
     /// An object is deleted once every sweep since one first listed it
     /// found it unnamed for `grace`, whether those sweeps listed it again or
     /// not. One that a sweep finds named again starts over.
+    ///
+    /// `floors` are the long-term floors the sweep found. It takes the
+    /// floors of the oldest earlier sweep that ran once every due object
+    /// was unnamed, which the delete checks the batches of those objects
+    /// against.
     pub fn settle(
         &mut self,
         listing: &FreshListing,
         in_use: &BTreeSet<u128>,
+        floors: &mut ProofFloors,
         now: IggyTimestamp,
         grace: Duration,
     ) -> FreshSettled {
+        self.settled += 1;
         for listed in &listing.scopes {
             match &listed.end {
                 FreshListEnd::Truncated(continuation) => {
@@ -580,25 +797,63 @@ impl FreshSweep {
         });
         let mut found_unnamed = 0;
         for id in objects.difference(in_use) {
-            let _: &mut IggyTimestamp = self.unnamed.entry(*id).or_insert_with(|| {
+            let _: &mut Unnamed = self.unnamed.entry(*id).or_insert_with(|| {
                 found_unnamed += 1;
-                now
+                Unnamed {
+                    since: now,
+                    found_by: self.settled,
+                }
             });
         }
-        let grace = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
-        let due = self
+        let grace_micros = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
+        let due: Vec<(u128, Unnamed)> = self
             .unnamed
             .iter()
-            .filter(|(_, since)| now.as_micros().saturating_sub(since.as_micros()) >= grace)
-            .map(|(id, _)| *id)
+            .filter(|(_, unnamed)| {
+                now.as_micros().saturating_sub(unnamed.since.as_micros()) >= grace_micros
+            })
+            .map(|(id, unnamed)| (*id, *unnamed))
             .collect();
-        FreshSettled { due, found_unnamed }
+        self.record_floors(floors, now, grace);
+        let last_found = due.iter().map(|(_, unnamed)| unnamed.found_by).max();
+        floors.unnamed_by = last_found.and_then(|last_found| {
+            self.floor_history
+                .iter()
+                .find(|swept| swept.sweep >= last_found)
+                .map(|swept| Arc::clone(&swept.floors))
+        });
+        FreshSettled {
+            due: due.into_iter().map(|(id, _)| id).collect(),
+            found_unnamed,
+        }
+    }
+
+    /// Keep the local floors of this sweep, unless the newest kept is not
+    /// a quarter of `grace` old yet. A clock that stepped back keeps none
+    /// for a while, which leaves the delete to the floors of this sweep.
+    fn record_floors(&mut self, floors: &ProofFloors, now: IggyTimestamp, grace: Duration) {
+        let spacing = u64::try_from((grace / 4).as_micros()).unwrap_or(u64::MAX);
+        if self
+            .floor_history
+            .back()
+            .is_some_and(|newest| now.as_micros().saturating_sub(newest.at.as_micros()) < spacing)
+        {
+            return;
+        }
+        self.floor_history.push_back(SweptFloors {
+            sweep: self.settled,
+            at: now,
+            floors: Arc::new(floors.local.clone()),
+        });
+        while self.floor_history.len() > FLOOR_HISTORY_MAX {
+            let _: Option<SweptFloors> = self.floor_history.pop_front();
+        }
     }
 
     /// Forget the objects a delete removed.
     pub fn forget(&mut self, deleted: &[u128]) {
         for id in deleted {
-            let _: Option<IggyTimestamp> = self.unnamed.remove(id);
+            let _: Option<Unnamed> = self.unnamed.remove(id);
         }
     }
 
@@ -678,11 +933,20 @@ where
 
     /// Whether this copy holds every placed batch that its group committed
     /// and that names an object of this replica. A copy outside normal
-    /// status may miss some, and so may one that a state transfer is
-    /// replacing or that lost its files and waits for one.
+    /// status may miss some, and so may one that recovers its storage after
+    /// a restart, one whose journal has yet to prove the log of the view it
+    /// took, a learner, one that a state transfer is replacing or that waits
+    /// for the next attempt of one, or one that lost its files and waits for
+    /// one.
     fn holds_its_placed_batches(&self) -> bool {
         let consensus = self.consensus();
-        consensus.is_normal() && !consensus.is_transferring() && !self.requires_state_transfer()
+        consensus.is_normal()
+            && !consensus.is_storage_recovering()
+            && !consensus.view_log_unproven()
+            && !consensus.is_learner()
+            && !consensus.is_transferring()
+            && self.transfer_rearm.is_none()
+            && !self.requires_state_transfer()
     }
 }
 
@@ -750,11 +1014,18 @@ mod tests {
     use super::*;
     use crate::PartitionsConfig;
     use bytes::Bytes;
-    use consensus::{LocalPipeline, VsrConsensus};
-    use iggy_common::{IggyByteSize, PartitionStats};
-    use iggy_object_store::{InlineTierExecutor, MemoryStore, PutBody, PutOptions, TierScope};
+    use consensus::{
+        AdoptedView, ConfigurationEpoch, ConsensusClock, GroupConfiguration, LearnerSet,
+        LocalPipeline, ReplicaSet, StateTransferStage, VsrConsensus,
+    };
+    use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation};
+    use iggy_object_store::{
+        DeleteOutcome, InlineTierExecutor, ListPage, MemoryStore, ObjectMeta, ObjectRange, PutBody,
+        PutOptions, PutOutcome, TierScope,
+    };
     use message_bus::IggyMessageBus;
     use server_common::sharding::ShardId;
+    use std::cell::{Cell, RefCell};
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
@@ -844,7 +1115,13 @@ mod tests {
     /// and nothing is named.
     fn due(sweep: &mut FreshSweep, listing: &FreshListing, now: IggyTimestamp) -> Vec<u128> {
         sweep
-            .settle(listing, &BTreeSet::new(), now, FRESH_OBJECT_GRACE)
+            .settle(
+                listing,
+                &BTreeSet::new(),
+                &mut ProofFloors::default(),
+                now,
+                FRESH_OBJECT_GRACE,
+            )
             .due
     }
 
@@ -1046,7 +1323,13 @@ mod tests {
         assert_eq!(due(&mut sweep, &listing, at(100)), NONE);
         assert_eq!(
             sweep
-                .settle(&listing, &named, at(400), FRESH_OBJECT_GRACE)
+                .settle(
+                    &listing,
+                    &named,
+                    &mut ProofFloors::default(),
+                    at(400),
+                    FRESH_OBJECT_GRACE
+                )
                 .due,
             NONE
         );
@@ -1068,7 +1351,13 @@ mod tests {
         let rest = listing_of(scope, Some(first), &[second], FreshListEnd::Complete);
         assert_eq!(due(&mut sweep, &start, at(100)), NONE);
 
-        let settled = sweep.settle(&rest, &BTreeSet::from([first]), at(200), FRESH_OBJECT_GRACE);
+        let settled = sweep.settle(
+            &rest,
+            &BTreeSet::from([first]),
+            &mut ProofFloors::default(),
+            at(200),
+            FRESH_OBJECT_GRACE,
+        );
 
         assert_eq!((settled.found_unnamed, sweep.len()), (1, 1));
         assert_eq!(due(&mut sweep, &start, at(700)), NONE);
@@ -1082,8 +1371,15 @@ mod tests {
         let listing = listing(&[id(REPLICA, 1), id(REPLICA, 2)]);
         let in_use = BTreeSet::from([id(REPLICA, 2)]);
 
-        sweep.settle(&listing, &in_use, at(100), FRESH_OBJECT_GRACE);
-        let settled = sweep.settle(&listing, &in_use, at(10_000), FRESH_OBJECT_GRACE);
+        let mut floors = ProofFloors::default();
+        sweep.settle(&listing, &in_use, &mut floors, at(100), FRESH_OBJECT_GRACE);
+        let settled = sweep.settle(
+            &listing,
+            &in_use,
+            &mut floors,
+            at(10_000),
+            FRESH_OBJECT_GRACE,
+        );
 
         assert_eq!(settled.due, vec![id(REPLICA, 1)]);
     }
@@ -1291,6 +1587,23 @@ mod tests {
     /// A shard whose one partition [`placing`] places its batches, a
     /// single-replica primary in normal status.
     fn shard_of_one_placing_partition() -> IggyPartitions<IggyMessageBus> {
+        let consensus = VsrConsensus::new(
+            1,
+            0,
+            1,
+            placing().inner(),
+            IggyMessageBus::new(0),
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        shard_of_placing_copy(consensus)
+    }
+
+    /// A shard whose one partition [`placing`] places its batches, with
+    /// `consensus`.
+    fn shard_of_placing_copy(
+        consensus: VsrConsensus<IggyMessageBus>,
+    ) -> IggyPartitions<IggyMessageBus> {
         let size = IggyByteSize::from(1024 * 1024);
         let partitions = IggyPartitions::new(
             ShardId::new(0),
@@ -1305,15 +1618,6 @@ mod tests {
                 path_layout: crate::PartitionPathLayout::default(),
             },
         );
-        let consensus = VsrConsensus::new(
-            1,
-            0,
-            1,
-            placing().inner(),
-            IggyMessageBus::new(0),
-            LocalPipeline::new(),
-        );
-        consensus.init();
         let mut partition = IggyPartition::with_in_memory_storage(
             Arc::new(PartitionStats::default()),
             consensus,
@@ -1351,6 +1655,116 @@ mod tests {
         let copy = partitions.get_mut_by_ns(&placing()).unwrap();
         copy.materialization_missing = true;
         assert!(copy.consensus().is_normal() && !copy.consensus().is_transferring());
+
+        assert_eq!(planned_reads(&partitions), (None, Some(0)));
+    }
+
+    /// A copy that restarted after a power loss is in normal status once it
+    /// takes the view of its group, while it still repairs committed ops
+    /// whose writes it lost, and the placed batches of those ops name
+    /// objects of this replica.
+    #[test]
+    fn given_a_copy_recovering_its_storage_in_normal_status_when_planning_reads_should_not_tell_until_its_delete_commits()
+     {
+        let partitions = shard_of_one_placing_partition();
+        assert_eq!(planned_reads(&partitions), (Some(1), Some(1)));
+
+        let copy = partitions.get_mut_by_ns(&placing()).unwrap();
+        copy.consensus().begin_storage_recovery();
+        assert!(copy.consensus().is_normal() && !copy.consensus().is_transferring());
+        assert!(!copy.requires_state_transfer());
+
+        assert_eq!(planned_reads(&partitions), (None, Some(0)));
+    }
+
+    /// A copy whose state transfer failed waits out a backoff before the next
+    /// attempt, back in the idle stage, and still lacks the committed ops the
+    /// transfer was to bring.
+    #[test]
+    fn given_a_copy_between_two_state_transfer_attempts_when_planning_reads_should_not_tell_until_its_delete_commits()
+     {
+        let partitions = shard_of_one_placing_partition();
+        assert_eq!(planned_reads(&partitions), (Some(1), Some(1)));
+
+        let copy = partitions.get_mut_by_ns(&placing()).unwrap();
+        copy.schedule_transfer_rearm(2, 1_024);
+        assert!(copy.transfer_rearm.is_some());
+        assert_eq!(
+            copy.consensus().state_transfer_stage(),
+            StateTransferStage::Idle
+        );
+        assert!(copy.consensus().is_normal() && !copy.consensus().is_transferring());
+        assert!(!copy.requires_state_transfer());
+
+        assert_eq!(planned_reads(&partitions), (None, Some(0)));
+    }
+
+    /// A copy that took the `StartView` of its group is in normal status
+    /// before its journal proved that it holds the log of the view, and it
+    /// applies no op above its commit until then. A placed batch of such an
+    /// op names an object of this replica that nothing else on it names.
+    #[test]
+    fn given_a_copy_whose_view_log_is_unproven_in_normal_status_when_planning_reads_should_not_tell_until_its_delete_commits()
+     {
+        let partitions = shard_of_one_placing_partition();
+        assert_eq!(planned_reads(&partitions), (Some(1), Some(1)));
+
+        let copy = partitions.get_mut_by_ns(&placing()).unwrap();
+        let consensus = copy.consensus();
+        consensus.restore_adopted_view(Some(&AdoptedView {
+            view: consensus.view(),
+            group: placing().inner(),
+            partition_incarnation: copy.created_revision(),
+            op_head: 3,
+            commit_max: 3,
+            headers: Vec::new(),
+        }));
+        consensus.resume_adopted_view();
+        assert!(consensus.view_log_unproven());
+        assert!(consensus.is_normal() && !consensus.is_transferring());
+        assert!(!consensus.is_storage_recovering() && !copy.requires_state_transfer());
+
+        assert_eq!(planned_reads(&partitions), (None, Some(0)));
+    }
+
+    /// A learner copies its group without a vote and in normal status, and
+    /// only the voters are sure to hold every op it committed. A learner left
+    /// in place after a move holds no op committed after the move.
+    #[test]
+    fn given_a_learner_copy_in_normal_status_when_planning_reads_should_not_tell_until_its_delete_commits()
+     {
+        const LEARNER: u8 = 3;
+        let source = GroupConfiguration::derived(ReplicaSet::all(3));
+        let target = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, LEARNER]).unwrap(),
+            &[
+                StorageIncarnation::from(100),
+                StorageIncarnation::from(101),
+                StorageIncarnation::from(103),
+            ],
+        )
+        .unwrap();
+        let consensus = VsrConsensus::learner(
+            1,
+            LEARNER,
+            source,
+            LearnerSet::incoming(&source.members(), &target).unwrap(),
+            placing().inner(),
+            IggyMessageBus::new(0),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .unwrap();
+        consensus.init();
+        let partitions = shard_of_placing_copy(consensus);
+
+        let copy = partitions.get_by_ns(&placing()).unwrap();
+        let consensus = copy.consensus();
+        assert!(consensus.is_learner());
+        assert!(consensus.is_normal() && !consensus.is_transferring());
+        assert!(!consensus.is_storage_recovering() && !consensus.view_log_unproven());
+        assert!(!copy.requires_state_transfer());
 
         assert_eq!(planned_reads(&partitions), (None, Some(0)));
     }
@@ -1419,7 +1833,8 @@ mod tests {
 
     /// An object that proves a batch above the long-term floor stays, and
     /// goes once the floor passes the last batch it proves. One whose index
-    /// is longer than the first read is read again whole.
+    /// is longer than the first read is read again whole. The primary stores
+    /// a manifest that lists each floor before the delete runs.
     #[compio::test]
     async fn given_objects_that_prove_batches_above_the_floor_when_deleting_should_keep_them_until_the_floor_passes()
      {
@@ -1430,8 +1845,12 @@ mod tests {
         assert!(large_bytes.len() as u64 > INDEX_READ_BYTES);
         store_bytes(store, small, small_bytes).await;
         store_bytes(store, large, large_bytes).await;
-        let delete =
-            |floor| sweeper.delete(vec![small, large], floors(floor), TierScope::new().token());
+        let delete = async |floor| {
+            store_manifest(store, floor).await;
+            sweeper
+                .delete(vec![small, large], floors(floor), TierScope::new().token())
+                .await
+        };
 
         let deleted = delete(None).await.unwrap();
         assert_eq!(deleted.kept, [small, large], "a group moved away keeps all");
@@ -1444,12 +1863,15 @@ mod tests {
             [large],
             "the floor holds both batches of the first"
         );
-        assert_eq!(store.keys(), vec![layout().fresh_key(large)]);
+        assert_eq!(
+            store.keys(),
+            vec![manifest_key(), layout().fresh_key(large)]
+        );
         let deleted = delete(Some(1_098)).await.unwrap();
         assert_eq!(deleted.kept, [large], "its last batch is above the floor");
         let deleted = delete(Some(1_099)).await.unwrap();
         assert_eq!(deleted, FreshDeleted::default());
-        assert_eq!(store.keys(), Vec::<String>::new());
+        assert_eq!(store.keys(), vec![manifest_key()]);
     }
 
     /// Proof rows keep an object only for a partition this replica holds, in
@@ -1483,6 +1905,385 @@ mod tests {
                 .unwrap();
             assert_eq!(deleted, FreshDeleted::default());
             assert_eq!(store.keys(), Vec::<String>::new());
+        }
+    }
+
+    /// The error a store gives for a read of `key`.
+    type Refusal = fn(&str) -> ObjectStoreError;
+
+    /// A memory store whose reads of the keys that start with
+    /// `refused_keys` fail with the error `refusal` makes, while it still
+    /// takes every other call.
+    #[derive(Default)]
+    struct RefusesReads {
+        inner: MemoryStore,
+        refusal: Cell<Option<Refusal>>,
+        refused_keys: RefCell<String>,
+    }
+
+    impl ObjectStore for RefusesReads {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            self.inner.put(key, body, options).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: std::ops::Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            match self.refusal.get() {
+                Some(refusal) if key.starts_with(self.refused_keys.borrow().as_str()) => {
+                    Err(refusal(key))
+                }
+                _ => self.inner.get_range(key, range).await,
+            }
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.inner.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.inner.list(request).await
+        }
+    }
+
+    /// A store that refuses reads for good, as one that lost the permission
+    /// to read or moved the object to an archive, tells nothing of the proof
+    /// rows the object holds.
+    #[compio::test]
+    async fn given_a_store_that_refuses_index_reads_when_deleting_objects_proving_batches_above_the_floor_should_keep_them()
+     {
+        let sweeper =
+            ExecutorFreshSweeper::new(InlineTierExecutor::new(RefusesReads::default()), layout());
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        store_bytes(&store.inner, proof, proof_bytes).await;
+        let refusals: [Refusal; 4] = [
+            |_| ObjectStoreError::Auth("403 AccessDenied".to_owned()),
+            |key| ObjectStoreError::Archived {
+                key: key.to_owned(),
+            },
+            |_| ObjectStoreError::InvalidRequest("400".to_owned()),
+            |_| ObjectStoreError::Malformed("no body".to_owned()),
+        ];
+
+        for refusal in refusals {
+            store.refusal.set(Some(refusal));
+            let deleted = sweeper
+                .delete(vec![proof], floors(Some(9)), TierScope::new().token())
+                .await
+                .unwrap();
+            assert_eq!(deleted.kept, [proof], "{}", refusal("the key"));
+            assert_eq!(store.inner.keys(), vec![layout().fresh_key(proof)]);
+        }
+    }
+
+    /// A partition that moved to other replicas has no floor here, and only
+    /// its holders know whether its rows are still needed, so a refused read
+    /// of the index of one of its objects cannot let the object go.
+    #[compio::test]
+    async fn given_a_store_that_refuses_index_reads_when_deleting_objects_of_a_partition_held_elsewhere_should_keep_them()
+     {
+        let sweeper =
+            ExecutorFreshSweeper::new(InlineTierExecutor::new(RefusesReads::default()), layout());
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        store_bytes(&store.inner, proof, proof_bytes).await;
+        let mut moved = ProofFloors::default();
+        moved.retain_remote(proving(), REVISION);
+        let moved = Rc::new(moved);
+        store.refusal.set(Some(|_| {
+            ObjectStoreError::Auth("403 AccessDenied".to_owned())
+        }));
+
+        let deleted = sweeper
+            .delete(vec![proof], Rc::clone(&moved), TierScope::new().token())
+            .await
+            .unwrap();
+        assert_eq!(deleted.kept, [proof]);
+        assert_eq!(store.inner.keys(), vec![layout().fresh_key(proof)]);
+
+        store.refusal.set(None);
+        let deleted = sweeper
+            .delete(vec![proof], moved, TierScope::new().token())
+            .await
+            .unwrap();
+        assert_eq!(deleted.kept, [proof], "the read succeeds");
+        assert_eq!(store.inner.keys(), vec![layout().fresh_key(proof)]);
+    }
+
+    /// A partition that moved to other replicas names the batch of an object
+    /// whose index is damaged. The placement of the batch still leads to its
+    /// messages, which nothing else holds, so the object stays, and it stays
+    /// for a partition of this replica as well: another read may find the
+    /// index whole.
+    #[compio::test]
+    async fn given_an_object_with_a_damaged_index_and_whole_messages_when_deleting_it_should_keep_it()
+     {
+        const MESSAGES: &[u8] = b"batch";
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let (batch, sealed) = batch_object(6);
+        let index = FreshIndex::decode(&sealed, FreshObjectId::from_raw(batch)).unwrap();
+        let mut damaged = sealed.to_vec();
+        let checksum = usize::try_from(index.index_len()).unwrap() - 8;
+        damaged[checksum] ^= 1;
+        assert!(matches!(
+            FreshIndex::decode(&damaged, FreshObjectId::from_raw(batch)),
+            Err(FreshObjectError::ChecksumMismatch { .. })
+        ));
+        store_bytes(store, batch, Bytes::from(damaged)).await;
+        store_manifest(store, Some(11)).await;
+        let mut moved = ProofFloors::default();
+        moved.retain_remote(proving(), REVISION);
+
+        for floors in [Rc::new(moved), floors(Some(11))] {
+            let deleted = sweeper
+                .delete(vec![batch], floors, TierScope::new().token())
+                .await
+                .unwrap();
+            assert_eq!(deleted.kept, [batch]);
+            let position = index.positions()[0];
+            let read = store
+                .get_range(
+                    &layout().fresh_key(batch),
+                    position..position + MESSAGES.len() as u64,
+                )
+                .await
+                .unwrap();
+            assert_eq!(read.bytes, MESSAGES, "the placement still reads them");
+        }
+    }
+
+    /// An object of another format may hold a batch that a partition held
+    /// elsewhere names, so it stays while there is one.
+    #[compio::test]
+    async fn given_an_object_of_another_format_when_a_partition_is_held_elsewhere_should_keep_it() {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let other = id(REPLICA, 7);
+        store_object(
+            store,
+            &layout().fresh_key(other),
+            b"IGGYFRS9 of another build",
+        )
+        .await;
+        let mut moved = ProofFloors::default();
+        moved.retain_remote(proving(), REVISION);
+
+        let deleted = sweeper
+            .delete(vec![other], Rc::new(moved), TierScope::new().token())
+            .await
+            .unwrap();
+
+        assert_eq!(deleted.kept, [other]);
+        assert_eq!(store.keys(), vec![layout().fresh_key(other)]);
+    }
+
+    /// An object that is gone, or empty, holds no index that keeps it.
+    #[compio::test]
+    async fn given_objects_without_an_index_when_deleting_them_should_delete_them() {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let empty = id(REPLICA, 3);
+        store_object(store, &layout().fresh_key(empty), b"").await;
+
+        let deleted = sweeper
+            .delete(
+                vec![id(REPLICA, 2), empty],
+                floors(Some(9)),
+                TierScope::new().token(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, FreshDeleted::default());
+        assert_eq!(store.keys(), Vec::<String>::new());
+    }
+
+    /// An object of one batch of [`proving`] and no proof rows, as a send
+    /// that comes after a pause leaves.
+    fn batch_object(sequence: u64) -> (u128, Bytes) {
+        use iggy_object_store::{FreshBatch, FreshObjectHeader, FreshPartition, SealedFreshObject};
+
+        let object_id = FreshObjectId::from_raw(id(REPLICA, sequence));
+        let sealed = SealedFreshObject::seal(
+            FreshObjectHeader {
+                object_id,
+                cluster_uid: 1,
+                sealed_at: 1,
+            },
+            &[FreshPartition {
+                namespace: proving().inner(),
+                created_revision: REVISION,
+                view: 0,
+                claimed_first_offset: 10,
+                proven_below: 10,
+                batches: vec![FreshBatch {
+                    blob: b"batch".as_slice(),
+                    message_count: 1,
+                    origin_timestamp: 0,
+                    blob_checksum: iggy_common::calculate_checksum(b"batch"),
+                    producer: None,
+                }],
+                proofs: Vec::new(),
+            }],
+        )
+        .unwrap();
+        (object_id.get(), sealed.bytes)
+    }
+
+    fn manifest_key() -> String {
+        layout().manifest_key(&crate::object_prefix(proving(), REVISION))
+    }
+
+    /// Store a manifest of [`proving`] whose floor is `floor`.
+    async fn store_manifest(store: &MemoryStore, floor: Option<u64>) {
+        let manifest = iggy_object_store::PartitionManifest {
+            prefix: crate::object_prefix(proving(), REVISION),
+            published_at: 1,
+            writer: iggy_object_store::ManifestWriter::default(),
+            floor,
+            trim_point: None,
+            segments_keyed_by_both_offsets: true,
+            may_hold_unpublished_whole_batches: false,
+            segments: Vec::new(),
+        };
+        store
+            .put(
+                &manifest_key(),
+                PutBody::from_bytes(manifest.encode()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A recovery from the store alone starts at the floor of the stored
+    /// manifest, which can be behind the floor this replica committed. An
+    /// object of a partition whose stored manifest is behind stays, whether
+    /// it holds proof rows or batches, and so does one whose manifest the
+    /// store does not give.
+    #[compio::test]
+    async fn given_a_stored_manifest_behind_the_committed_floor_when_deleting_objects_of_its_partition_should_keep_them_until_it_catches_up()
+     {
+        let sweeper =
+            ExecutorFreshSweeper::new(InlineTierExecutor::new(RefusesReads::default()), layout());
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        let (batch, batch_bytes) = batch_object(6);
+        let delete = async || {
+            store_bytes(&store.inner, proof, proof_bytes.clone()).await;
+            store_bytes(&store.inner, batch, batch_bytes.clone()).await;
+            sweeper
+                .delete(
+                    vec![proof, batch],
+                    floors(Some(11)),
+                    TierScope::new().token(),
+                )
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(delete().await.kept, [proof, batch], "no manifest is stored");
+        store_object(&store.inner, &manifest_key(), b"").await;
+        assert_eq!(delete().await.kept, [proof, batch], "an empty manifest");
+        for floor in [None, Some(9)] {
+            store_manifest(&store.inner, floor).await;
+            assert_eq!(delete().await.kept, [proof, batch], "{floor:?}");
+        }
+        store_manifest(&store.inner, Some(11)).await;
+        *store.refused_keys.borrow_mut() = manifest_key();
+        store.refusal.set(Some(|_| {
+            ObjectStoreError::Auth("403 AccessDenied".to_owned())
+        }));
+        assert_eq!(
+            delete().await.kept,
+            [proof, batch],
+            "the store refuses the read of the manifest"
+        );
+        store.refusal.set(None);
+        assert_eq!(delete().await, FreshDeleted::default());
+        assert_eq!(store.inner.keys(), vec![manifest_key()]);
+    }
+    /// Under a steady stream of writes the stored manifest is behind the
+    /// floor this replica committed at every sweep. An object of batches
+    /// that a sweep found unnamed at the floor the stored manifest reached
+    /// goes once its grace passed. One that proves batches the stored
+    /// manifest does not list stays, though the committed floor passed them.
+    #[compio::test]
+    async fn given_a_stored_manifest_at_the_floor_where_objects_became_unnamed_when_the_floor_moved_on_should_delete_only_those_it_lists_all_of()
+     {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 6);
+        let (batch, batch_bytes) = batch_object(6);
+        store_bytes(store, proof, proof_bytes).await;
+        store_bytes(store, batch, batch_bytes).await;
+        store_manifest(store, Some(11)).await;
+        let listed = listing(&[proof, batch]);
+        let mut sweep = FreshSweep::default();
+        let unnamed = sweep.settle(
+            &listed,
+            &BTreeSet::new(),
+            &mut (*floors(Some(11))).clone(),
+            at(100),
+            FRESH_OBJECT_GRACE,
+        );
+        assert_eq!(unnamed.found_unnamed, 2);
+
+        let mut moved_on = (*floors(Some(20))).clone();
+        let settled = sweep.settle(
+            &listed,
+            &BTreeSet::new(),
+            &mut moved_on,
+            at(100 + FRESH_OBJECT_GRACE.as_secs()),
+            FRESH_OBJECT_GRACE,
+        );
+        assert_eq!(settled.due, [proof, batch]);
+        let deleted = sweeper
+            .delete(settled.due, Rc::new(moved_on), TierScope::new().token())
+            .await
+            .unwrap();
+
+        assert_eq!(deleted.kept, [proof], "it proves batches up to 15");
+        assert_eq!(deleted.failed, NONE);
+        assert!(!store.keys().contains(&layout().fresh_key(batch)));
+    }
+
+    /// A delete job reads the manifest of a partition once, for the first of
+    /// its objects. When the store refuses that read, every later object of
+    /// the partition in the job stays for the same failure, and none counts
+    /// as kept for a manifest that is behind.
+    #[compio::test]
+    async fn given_a_refused_manifest_read_when_deciding_on_later_objects_of_its_partition_should_count_each_as_unread()
+     {
+        let store = RefusesReads::default();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        let (batch, batch_bytes) = batch_object(6);
+        store_bytes(&store.inner, proof, proof_bytes).await;
+        store_bytes(&store.inner, batch, batch_bytes).await;
+        store_manifest(&store.inner, Some(11)).await;
+        *store.refused_keys.borrow_mut() = manifest_key();
+        store.refusal.set(Some(|_| {
+            ObjectStoreError::Auth("403 AccessDenied".to_owned())
+        }));
+        let floors = floors(Some(11));
+        let mut stored_floors = BTreeMap::new();
+
+        for object in [proof, batch] {
+            let decided = keeps(&store, &layout(), object, &floors, &mut stored_floors).await;
+            assert!(decided.is_err(), "{object:x}: {decided:?}");
         }
     }
 }

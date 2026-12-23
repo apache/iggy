@@ -703,7 +703,7 @@ pub async fn head_log<S: ObjectStore>(
     (start, stored)
 }
 
-async fn read_manifest<S: ObjectStore>(
+pub async fn read_manifest<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: &ObjectPrefix,

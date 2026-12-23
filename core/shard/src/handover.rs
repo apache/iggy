@@ -544,7 +544,8 @@ where
         if record.phase == MovePhase::Cancelling {
             return drive_cancellation(&mut handovers, record, partition, now);
         }
-        if store_gates(&record.phase) && (partition.is_tiered() || partition.places_batches()) {
+        if store_gates(&record.phase) && (partition.is_tiered() || partition.keeps_long_term_log())
+        {
             let verified = self
                 .plane
                 .metadata()

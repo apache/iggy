@@ -45,11 +45,20 @@
 //! as not accepted, so the producers send them again and no later send of a
 //! partition commits ahead of an earlier one. The same answer goes to every
 //! waiting send of a partition that stopped being a primary in normal
-//! status.
+//! status, and to every send that arrived in an earlier view of a partition
+//! that leads again: another primary may have committed later sends of the
+//! same producers in between.
 //!
 //! The partition checks a request again when it gets it. A send it then
-//! refuses, such as a duplicate, leaves its messages in the object with
-//! nothing that names them.
+//! refuses, such as one that skips a batch of its producer, leaves its
+//! messages in the object with nothing that names them. Each object claims
+//! the offsets its batches are expected to take, from what the partition
+//! minted and holds queued when the object is sealed and from the sends that
+//! wait here ahead of them, so a refused send counts in no claim of an
+//! object sealed after the refusal. An object sealed before it counts the
+//! send, so a send known to be a copy goes into no object: it is answered at
+//! once, as its partition answers a copy, or as not known to have committed
+//! while the first copy waits here.
 //!
 //! An object describes itself: its index names the partition of each batch,
 //! and carries the proof rows of the batches that the partitions this shard
@@ -86,7 +95,7 @@ use crate::send_routes::SendRoutes;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, Sender, ShardFrame};
 use bytes::Bytes;
-use consensus::PartitionsHandle;
+use consensus::{Consensus, PartitionsHandle};
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{self, Placement};
 use iggy_binary_protocol::{GenericHeader, PrepareHeader, RoutedRequestHeader};
@@ -98,7 +107,7 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{MessageBus, is_auto_commit_client};
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::{
     FreshObjectUploader, FreshProofs, FreshUploadOutcome, IggyPartition, RebuiltProofs,
@@ -199,7 +208,52 @@ struct StagedSend {
     batch: BatchHeader,
     /// XXH3 of its messages, as its placement records it.
     blob_checksum: u64,
+    tenure: Option<SendTenure>,
 }
+
+/// What a producer repeats when it sends a send again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SendIdentity {
+    /// The request of a session.
+    Request {
+        client: u128,
+        session: u64,
+        request: u64,
+    },
+    /// The batch of an idempotent producer, which can come again through
+    /// another client.
+    Batch {
+        producer_id: u64,
+        epoch: u16,
+        base_sequence: u32,
+        message_count: u32,
+    },
+}
+
+impl SendIdentity {
+    /// The identities of the send with the header `header` and the batch
+    /// `batch`.
+    fn all_of(
+        header: &RoutedRequestHeader,
+        batch: &BatchHeader,
+    ) -> impl Iterator<Item = Self> + use<> {
+        let request = (!is_auto_commit_client(header.client)).then_some(Self::Request {
+            client: header.client,
+            session: header.session,
+            request: header.request,
+        });
+        let batch = batch.producer.map(|producer| Self::Batch {
+            producer_id: producer.producer_id(),
+            epoch: producer.epoch(),
+            base_sequence: producer.base_sequence(),
+            message_count: batch.message_count,
+        });
+        request.into_iter().chain(batch)
+    }
+}
+
+/// The sends of each partition that are not answered, by what names them.
+type UnansweredSends = BTreeSet<(IggyNamespace, SendIdentity)>;
 
 /// A send held back because the rewrites of its partition fell behind, or
 /// because its partition holds whole batches no stored manifest lists.
@@ -214,6 +268,8 @@ struct DelayedSend {
     /// Until when it may wait behind unpublished whole batches, once it
     /// started to.
     whole_tail_deadline: Option<u64>,
+    /// Taken when it is held, see [`IggyShard::hold_fresh_send`].
+    tenure: Option<SendTenure>,
 }
 
 impl DelayedSend {
@@ -232,6 +288,7 @@ impl DelayedSend {
             due_at,
             interval_micros,
             whole_tail_deadline,
+            tenure: None,
         }
     }
 }
@@ -301,9 +358,6 @@ struct SealCursor {
     /// The offset of the first proof row that no object that is stored or
     /// uploading carries.
     next_to_seal: u64,
-    /// The offset the writer expects the next batch it seals to commit at.
-    /// `None` once a send was refused, until the next seal predicts again.
-    next_claim: Option<u64>,
 }
 
 impl SealCursor {
@@ -314,7 +368,6 @@ impl SealCursor {
             next_to_seal: partition
                 .fresh_proofs()
                 .map_or(0, FreshProofs::first_unproven),
-            next_claim: None,
         }
     }
 
@@ -324,6 +377,40 @@ impl SealCursor {
     ) -> bool {
         self.created_revision == partition.created_revision()
             && self.view == partition.consensus().view()
+    }
+}
+
+/// The tenure of its partition's primary in which a send arrived. A send
+/// that waits here never goes to its partition in a later one: while the
+/// replica was out of the role, another primary may have committed later
+/// sends of the same producer. A view number alone does not name a tenure,
+/// since a replica can lead the same view again in a new configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendTenure {
+    created_revision: u64,
+    configuration_epoch: u64,
+    view: u32,
+}
+
+impl SendTenure {
+    /// The tenure that a send of `partition` arriving now arrives in. `None`
+    /// when this replica does not lead the partition in normal status, as
+    /// while it campaigns for a view it would lead: another primary may
+    /// still commit sends of the view before.
+    fn led_by<B: MessageBus, SB: SuperblockStore>(
+        partition: &IggyPartition<B, SB>,
+    ) -> Option<Self> {
+        let consensus = partition.consensus();
+        (consensus.is_primary() && consensus.is_normal()).then(|| Self::of(partition))
+    }
+
+    fn of<B: MessageBus, SB: SuperblockStore>(partition: &IggyPartition<B, SB>) -> Self {
+        let consensus = partition.consensus();
+        Self {
+            created_revision: partition.created_revision(),
+            configuration_epoch: consensus.configuration_epoch(),
+            view: consensus.view(),
+        }
     }
 }
 
@@ -388,6 +475,9 @@ pub struct FreshWrites {
     /// may be in no journal yet, so nothing else says that its object is
     /// needed.
     awaited: Rc<RefCell<BTreeMap<u128, usize>>>,
+    /// The sends counted in [`Self::awaited`]. No two of them are copies of
+    /// one another, see [`IggyShard::answer_copied_send`].
+    unanswered: Rc<RefCell<UnansweredSends>>,
     /// Of each partition this shard sealed for, where that stands.
     cursors: RefCell<BTreeMap<IggyNamespace, SealCursor>>,
     /// The partitions whose proof rows wait for an object, each with when
@@ -438,6 +528,7 @@ impl FreshWrites {
             started_at,
             undelivered: Rc::default(),
             awaited: Rc::default(),
+            unanswered: Rc::default(),
             cursors: RefCell::default(),
             proofs_waiting: RefCell::default(),
             cluster_uid: Cell::new(0),
@@ -470,8 +561,13 @@ impl FreshWrites {
     }
 
     /// Keep `send` at the end of the queue of `namespace`, its bytes in the
-    /// share of its partition, and its object among the awaited ones.
+    /// share of its partition, its object among the awaited ones, and itself
+    /// among the unanswered sends.
     fn stage_send(&self, namespace: IggyNamespace, send: StagedSend) {
+        self.unanswered.borrow_mut().extend(
+            SendIdentity::all_of(send.request.header(), &send.batch)
+                .map(|identity| (namespace, identity)),
+        );
         *self
             .awaited
             .borrow_mut()
@@ -486,6 +582,17 @@ impl FreshWrites {
             .entry(namespace)
             .or_default()
             .push_back(send);
+    }
+
+    /// Whether the sends of `namespace` that wait here arrived in `tenure`.
+    /// They arrived in the tenures of the partition in order, so the head
+    /// tells for all.
+    fn staged_in(&self, namespace: IggyNamespace, tenure: SendTenure) -> bool {
+        self.staged
+            .borrow()
+            .get(&namespace)
+            .and_then(VecDeque::front)
+            .is_none_or(|send| send.tenure == Some(tenure))
     }
 
     /// Whether the object `sequence` still takes sends or is not stored.
@@ -561,14 +668,6 @@ impl FreshWrites {
             .filter(|(carried, _)| *carried == namespace)
             .map(|(_, first)| *first)
             .fold(next_to_seal, u64::min)
-    }
-
-    /// A send of `namespace` was refused, so the batches sealed after it no
-    /// longer commit where they were expected to.
-    fn forget_claim(&self, namespace: IggyNamespace) {
-        if let Some(cursor) = self.cursors.borrow_mut().get_mut(&namespace) {
-            cursor.next_claim = None;
-        }
     }
 
     /// The proof rows of `namespace` from `first` on, which waited since
@@ -784,13 +883,6 @@ where
             .saturating_add(fresh.whole_tail_bytes.get())
     }
 
-    /// A send of `namespace` went to its partition with its messages, so
-    /// the batches sealed after it no longer commit where they were
-    /// expected to.
-    pub(crate) fn forget_fresh_claim(&self, namespace: IggyNamespace) {
-        self.fresh_writes.forget_claim(namespace);
-    }
-
     /// Whether a send of `namespace` waits on this shard: staged for an
     /// object, or held back for its partition's rewrite backlog.
     pub(crate) fn holds_fresh_sends_of(&self, namespace: IggyNamespace) -> bool {
@@ -805,6 +897,54 @@ where
                 .borrow()
                 .get(&namespace)
                 .is_some_and(|sends| !sends.is_empty())
+    }
+
+    /// The tenure that a send of `namespace` arriving now arrives in, see
+    /// [`SendTenure::led_by`].
+    pub(crate) fn send_tenure(&self, namespace: IggyNamespace) -> Option<SendTenure> {
+        self.plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .and_then(SendTenure::led_by)
+    }
+
+    /// Whether a send of `namespace` that arrived in `tenure` may still go
+    /// to its partition: it arrived in a tenure, and that one goes on.
+    pub(crate) fn in_send_tenure(
+        &self,
+        namespace: IggyNamespace,
+        tenure: Option<SendTenure>,
+    ) -> bool {
+        tenure.is_some() && tenure == self.send_tenure(namespace)
+    }
+
+    /// Answer as not accepted the sends of `namespace` that wait on this
+    /// shard, wherever they wait, when they arrived in another tenure than
+    /// the one that goes on now. Asked before a send joins them: it would be
+    /// refused with them, and with none left of an earlier tenure, the first
+    /// send of each queue tells for all of it.
+    pub(crate) fn end_sends_of_other_tenures(&self, namespace: IggyNamespace) {
+        let fresh = &self.fresh_writes;
+        let ended = |tenure| !self.in_send_tenure(namespace, tenure);
+        let stale = fresh
+            .staged
+            .borrow()
+            .get(&namespace)
+            .and_then(VecDeque::front)
+            .is_some_and(|send| ended(send.tenure))
+            || fresh
+                .delayed
+                .borrow()
+                .get(&namespace)
+                .and_then(VecDeque::front)
+                .is_some_and(|send| ended(send.tenure))
+            || fresh.routes.holds_from(namespace, ended);
+        if !stale {
+            return;
+        }
+        self.deny_staged_sends(namespace);
+        self.deny_delayed_fresh_sends(namespace);
+        self.deny_held_sends(namespace);
     }
 
     /// Test shorthand for [`Self::offer_fresh_send_attached`] with no
@@ -880,9 +1020,8 @@ where
         // Asked before any work on the messages: the partition would refuse
         // the request after the upload, and the producer would have waited
         // for an object that nothing names.
-        if !self
-            .plane
-            .partitions()
+        let partitions = self.plane.partitions();
+        if !partitions
             .get_by_ns(&namespace)
             .is_some_and(IggyPartition::takes_placed_sends)
         {
@@ -925,17 +1064,19 @@ where
         if self.fresh_send_over_pending_bytes(namespace, u64::from(header.size)) {
             return deny(&IggyError::TransientNotAccepted);
         }
-        let admitted = match convert_request_message(namespace, request, ChecksumMode::Skip) {
-            Ok(admitted) => admitted,
-            Err(error) => return deny(&error),
-        };
         // Checked here as the seal places it, so that no send in a window
         // keeps it from being sealed.
-        let (batch, blob_checksum, bytes) = match admitted_batch(&admitted).and_then(|batch| {
-            let blob = admitted_blob(&admitted)?;
-            Ok((batch, placement::blob_checksum(blob), blob.len() as u64))
-        }) {
-            Ok(admitted_send) => admitted_send,
+        let admission = convert_request_message(namespace, request, ChecksumMode::Skip)
+            .and_then(|admitted| Ok((admitted_batch(&admitted)?, admitted)));
+        let (batch, admitted) = match admission {
+            Ok(admission) => admission,
+            Err(error) => return deny(&error),
+        };
+        if self.answer_copied_send(namespace, &admitted, &batch, &reply) {
+            return false;
+        }
+        let (blob_checksum, bytes) = match admitted_blob(&admitted) {
+            Ok(blob) => (placement::blob_checksum(blob), blob.len() as u64),
             Err(error) => return deny(&error),
         };
         // A send is never split, and one that does not fit starts the next
@@ -971,6 +1112,7 @@ where
                 bytes,
                 batch,
                 blob_checksum,
+                tenure: self.send_tenure(namespace),
             },
         );
         drop(slot);
@@ -978,6 +1120,46 @@ where
             let _: Option<u64> = self.close_fresh_window();
         }
         false
+    }
+
+    /// Answer `admitted`, the send of `batch` to `namespace` in its admitted
+    /// form, when it is a copy of an earlier one: as the partition that
+    /// holds that one answers it, or as not known to have committed while it
+    /// waits here or its answer is on the way. Returns whether it did.
+    ///
+    /// A copy takes no offset. In an object, it would shift the offsets that
+    /// every later batch sealed before its refusal claims.
+    fn answer_copied_send(
+        &self,
+        namespace: IggyNamespace,
+        admitted: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
+        reply: &SubmitReply,
+    ) -> bool {
+        let header = admitted.header();
+        let held = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .and_then(|partition| partition.answer_to_copy(admitted));
+        if let Some(answer) = held {
+            // A producer that stopped waiting has no use for the answer.
+            let _: Option<()> = reply.try_send(Some(answer.into_generic())).ok();
+            return true;
+        }
+        let waits = {
+            let unanswered = self.fresh_writes.unanswered.borrow();
+            SendIdentity::all_of(header, batch)
+                .any(|identity| unanswered.contains(&(namespace, identity)))
+        };
+        if waits {
+            let _: bool = Self::answer_partition_submit_deny(
+                header,
+                Some(reply.clone()),
+                &IggyError::TransientNotCommitted,
+            );
+        }
+        waits
     }
 
     /// A window numbered next, for a first send whose upload interval is
@@ -1173,12 +1355,13 @@ where
         if sealed == 0 && proof_rows.is_empty() {
             return (None, more_proofs(cursor.next_to_seal));
         }
+        // Predicted again at each seal, so a send that the partition did not
+        // take, whenever and wherever it was refused, counts in no later claim.
         let claimed_first_offset = if sealed > 0 {
-            let claim = cursor
-                .next_claim
-                .unwrap_or_else(|| partition.mint_frontier().saturating_add(earlier));
-            cursor.next_claim = Some(claim.saturating_add(sealed));
-            claim
+            partition
+                .mint_frontier()
+                .saturating_add(partition.queued_send_messages())
+                .saturating_add(earlier)
         } else {
             0
         };
@@ -1349,7 +1532,11 @@ where
         behind.max(delayed)
     }
 
-    fn hold_fresh_send(&self, namespace: IggyNamespace, send: DelayedSend) {
+    /// Every held send enters here, when it arrives or again after a release
+    /// that found its tenure current, so the tenure taken here is the one it
+    /// arrived in.
+    fn hold_fresh_send(&self, namespace: IggyNamespace, mut send: DelayedSend) {
+        send.tenure = self.send_tenure(namespace);
         let fresh = &self.fresh_writes;
         if send.whole_tail_deadline.is_some() {
             fresh.whole_tail_bytes.set(
@@ -1372,13 +1559,14 @@ where
     /// partition that were not due, so none of them overtakes it. When one
     /// is refused, every later send of its partition held here or in
     /// [`SendRoutes`] is refused with it, so none commits ahead of the send
-    /// its producer sends again.
+    /// its producer sends again. The held sends of a partition that left the
+    /// tenure they arrived in are refused before any leaves.
     fn release_delayed_fresh_sends(&self, now: u64)
     where
         M: StreamsFrontend,
     {
         let fresh = &self.fresh_writes;
-        self.end_stale_whole_tail_holds();
+        self.end_stale_holds();
         let mut released = Vec::new();
         fresh.delayed.borrow_mut().retain(|namespace, sends| {
             if sends.front().is_none_or(|send| send.due_at > now) {
@@ -1448,6 +1636,7 @@ where
     }
 
     /// Answer at once, as not accepted, the held sends of each partition
+    /// whose tenure is no longer the one they arrived in, and of each one
     /// that no longer holds them behind its unpublished whole batches: it
     /// stopped placing its batches, or it refuses requests, or it is gone.
     /// They would otherwise wait out [`WHOLE_TAIL_HOLD_MAX`] for a publish
@@ -1456,24 +1645,31 @@ where
     /// of the partition waits in [`SendRoutes`] behind them and is refused
     /// with them, so the order holds whatever the partition does next. The
     /// pump calls it after every event.
-    pub(crate) fn end_stale_whole_tail_holds(&self) {
+    pub(crate) fn end_stale_holds(&self) {
         let partitions = self.plane.partitions();
         let mut stale = Vec::new();
         self.fresh_writes
             .delayed
             .borrow_mut()
             .retain(|namespace, sends| {
-                let holds_whole_tail = sends.iter().any(|send| send.whole_tail_deadline.is_some());
-                let still_held = partitions.get_by_ns(namespace).is_some_and(|partition| {
-                    partition.places_batches()
-                        && (partition.takes_placed_sends()
-                            || partition.waits_for_whole_tail_publish())
-                });
-                if !holds_whole_tail || still_held {
+                let Some(first) = sends.front() else {
                     return true;
+                };
+                let still_held = partitions.get_by_ns(namespace).is_some_and(|partition| {
+                    // All of them arrived in one tenure, see
+                    // [`Self::end_sends_of_other_tenures`].
+                    let tenure = SendTenure::led_by(partition);
+                    tenure.is_some()
+                        && tenure == first.tenure
+                        && (partition.places_batches()
+                            && (partition.takes_placed_sends()
+                                || partition.waits_for_whole_tail_publish())
+                            || sends.iter().all(|send| send.whole_tail_deadline.is_none()))
+                });
+                if !still_held {
+                    stale.push((*namespace, std::mem::take(sends)));
                 }
-                stale.push((*namespace, std::mem::take(sends)));
-                false
+                still_held
             });
         for (namespace, sends) in stale {
             self.deny_delayed(sends);
@@ -1985,7 +2181,8 @@ where
     /// Hand the waiting sends of `namespace` to its partition, in the order
     /// they came: each one whose object is stored, while the partition has
     /// room for a request. Answers them all as not accepted when the
-    /// partition no longer takes placed sends.
+    /// partition no longer takes placed sends, or when the head arrived in
+    /// another tenure of the partition.
     async fn feed_staged_sends(&self, namespace: IggyNamespace)
     where
         MJ: JournalHandle,
@@ -1997,16 +2194,12 @@ where
         loop {
             let partitions = self.plane.partitions();
             let room = partitions.get_by_ns(&namespace).and_then(|partition| {
-                partition
-                    .takes_placed_sends()
-                    .then(|| partition.has_request_room())
+                (partition.takes_placed_sends()
+                    && fresh.staged_in(namespace, SendTenure::of(partition)))
+                .then(|| partition.has_request_room())
             });
             let Some(room) = room else {
-                let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
-                let dropped = fresh.staged.borrow_mut().remove(&namespace);
-                for send in dropped.into_iter().flatten() {
-                    self.deny_staged_send(namespace, send);
-                }
+                self.deny_staged_sends(namespace);
                 return;
             };
             let send = {
@@ -2035,25 +2228,24 @@ where
                 attachment,
                 object_id,
                 bytes,
+                batch,
                 ..
             }) = send
             else {
                 return;
             };
+            let identities = SendIdentity::all_of(request.header(), &batch);
             self.release_staged_send(namespace, bytes);
             if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
                 self.answer_refused_staged_send(
                     namespace,
                     object_id,
+                    identities,
                     request.header(),
                     reply,
                     &error,
                 );
-                let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
-                let remaining = fresh.staged.borrow_mut().remove(&namespace);
-                for staged in remaining.into_iter().flatten() {
-                    self.deny_staged_send(namespace, staged);
-                }
+                self.deny_staged_sends(namespace);
                 self.deny_held_sends(namespace);
                 self.deny_delayed_fresh_sends(namespace);
                 return;
@@ -2065,6 +2257,7 @@ where
             // Awaited off the pump, as for any other submit: the commit that
             // fires the receiver needs the pump to keep draining acks.
             let awaited = Rc::clone(&fresh.awaited);
+            let unanswered = Rc::clone(&fresh.unanswered);
             let object = object_id.get();
             let commit_latency = self.metrics.fresh_commit_latency();
             let handed_at = Instant::now();
@@ -2072,6 +2265,7 @@ where
             self.bus.spawn(async move {
                 let committed = receiver.await.ok().map(Message::into_generic);
                 commit_latency.observe(handed_at.elapsed().as_secs_f64());
+                forget_unanswered(&unanswered, namespace, identities);
                 if settle_awaited(&awaited, object)
                     && let Some(remote) = remote
                 {
@@ -2128,6 +2322,17 @@ where
             .set(fresh.staged_sends.get().saturating_sub(1));
     }
 
+    /// Answer every send of `namespace` that waits for its upload, or for
+    /// room in the partition, as not accepted.
+    fn deny_staged_sends(&self, namespace: IggyNamespace) {
+        let fresh = &self.fresh_writes;
+        let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
+        let denied = fresh.staged.borrow_mut().remove(&namespace);
+        for send in denied.into_iter().flatten() {
+            self.deny_staged_send(namespace, send);
+        }
+    }
+
     /// Answer `send` as not accepted, and with it every send of its
     /// partition that waits behind it for a switch of the mode, for the
     /// backlog or for unpublished whole batches.
@@ -2136,6 +2341,7 @@ where
         self.answer_refused_staged_send(
             namespace,
             send.object_id,
+            SendIdentity::all_of(send.request.header(), &send.batch),
             send.request.header(),
             send.reply,
             &IggyError::TransientNotAccepted,
@@ -2145,17 +2351,18 @@ where
     }
 
     /// Answer one staged send with `error`. Its object stops waiting for it,
-    /// and its partition forgets the offset claim, so recovery never sees a
-    /// claim gap.
+    /// and `identities`, what names it, leave the unanswered sends, so a copy
+    /// that comes later is taken.
     fn answer_refused_staged_send(
         &self,
         namespace: IggyNamespace,
         object_id: FreshObjectId,
+        identities: impl Iterator<Item = SendIdentity>,
         header: &RoutedRequestHeader,
         reply: SubmitReply,
         error: &IggyError,
     ) {
-        self.fresh_writes.forget_claim(namespace);
+        forget_unanswered(&self.fresh_writes.unanswered, namespace, identities);
         let object = object_id.get();
         if settle_awaited(&self.fresh_writes.awaited, object)
             && let Some(remote) = self.plane.partitions().remote_segments()
@@ -2205,6 +2412,18 @@ fn sends_of(
         let first = queue.partition_point(|send| send.object < sequence);
         queue.range(first..)
     })
+}
+
+/// The send of `namespace` that `identities` name was answered.
+fn forget_unanswered(
+    unanswered: &RefCell<UnansweredSends>,
+    namespace: IggyNamespace,
+    identities: impl Iterator<Item = SendIdentity>,
+) {
+    let mut unanswered = unanswered.borrow_mut();
+    for identity in identities {
+        let _: bool = unanswered.remove(&(namespace, identity));
+    }
 }
 
 /// One send of `object` was answered. Returns whether it was the last.
