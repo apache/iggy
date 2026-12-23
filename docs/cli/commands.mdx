@@ -260,7 +260,7 @@ iggy user revoke operator -s 1:s_msg
 
 `user revoke` with a stream ID on its own (`-s 1`) removes all of the user's permissions for the stream and its topics, and a topic ID without permissions (`-s 1#2`) removes only those for the topic. `user grant` rejects both forms. `user revoke` removes only the permissions you name, so a broader one can still allow the same action, see [How permissions cascade](/docs/server/security#how-permissions-cascade).
 
-Both commands read the current permissions and send the full set back, so if another admin changes the same user's permissions in between, the later write wins. Over HTTP, a follower can return permissions that are slightly out of date, and the command then writes them back. In a cluster, use TCP, QUIC or WebSocket, or the HTTP address of the primary.
+Both commands read the current permissions and send the full set back, so if another admin changes the same user's permissions in between, the later write wins. In a cluster, a node that lags behind can return slightly older permissions, and the command then writes them back.
 
 ## pat
 
