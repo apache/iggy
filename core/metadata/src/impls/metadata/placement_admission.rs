@@ -43,6 +43,7 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::time::Instant;
 use tracing::warn;
 
 impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
@@ -92,16 +93,25 @@ where
             .observe(self.mux_stm.streams(), reports);
     }
 
-    /// Initial placement uses readiness only within the metadata view that observed it.
-    /// A full receiver can follow. An unconfirmed peer ranks below ready
-    /// followers but ahead of an unreachable peer when the factor demands it.
-    pub fn observe_replica_readiness(&self, eligible: &[bool], followers: u32, unconfirmed: u32) {
+    /// Initial placement uses readiness only within the metadata view that observed it,
+    /// and only until `eligible_until`, when the oldest answer that makes a peer
+    /// ready may be too old to count. A full receiver can follow. An unconfirmed
+    /// peer ranks below ready followers but ahead of an unreachable peer when the
+    /// factor demands it.
+    pub fn observe_replica_readiness(
+        &self,
+        eligible: &[bool],
+        followers: u32,
+        unconfirmed: u32,
+        eligible_until: Option<Instant>,
+    ) {
         if let Some(consensus) = self.consensus.as_ref() {
             self.placement.borrow_mut().observe_replicas(
                 consensus.view(),
                 eligible,
                 followers,
                 unconfirmed,
+                eligible_until,
             );
         }
     }
@@ -454,6 +464,12 @@ where
     ) -> Result<Vec<CreatedPartitionAssignment>, IggyError> {
         let mut counts = self.placement_counts()?;
         let racks = self.placement_racks();
+        let now = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?
+            .message_bus()
+            .monotonic_now();
         self.allocator
             .allocate_many(partitions_count as usize)
             .into_iter()
@@ -464,6 +480,7 @@ where
                     view,
                     replication_factor,
                     &racks,
+                    now,
                 )?;
                 Ok(CreatedPartitionAssignment {
                     partition_id: u32::try_from(offset).map_err(|_| IggyError::InvalidCommand)?,

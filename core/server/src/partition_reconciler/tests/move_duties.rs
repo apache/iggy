@@ -15,15 +15,40 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::partition_reconciler::{
-    SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy, owes_source_copy,
+use super::groups::{change_view, commit_partition_submit};
+use super::{
+    CLUSTER_ID, FailureCause, FailureRecord, ReconcilerCtx, StorageDates, TestLanes, TestMux,
+    assignment, build_test_shard_with_inbox, reconcile_pass, registry, seed_delete_topic,
+    seed_topic, test_config,
 };
-use iggy_common::StorageIncarnation;
+use crate::partition_reconciler::MountedRole::{Learner, Voter, VoterWithoutPrimary};
+use crate::partition_reconciler::{
+    MountedCopy, STRANDED_COPY_GRACE, SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy,
+    owes_source_copy,
+};
+use bytes::Bytes;
+use consensus::{MetadataHandle, PartitionsHandle, Sequencer, Status};
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_binary_protocol::{Command, Operation, RoutedRequestHeader};
+use iggy_common::{Durability, StorageIncarnation};
+use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::{MovePhase, MoveRecord, StoredConfiguration, node_mask};
+use server_common::Message;
+use server_common::send_messages::{
+    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+};
+use server_common::sharding::IggyNamespace;
+use shard::shards_table::ShardsTable;
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Instant;
+use tempfile::TempDir;
 
 const SOURCE_ONLY: u8 = 2;
 const INCOMING: u8 = 3;
+/// Partition 0 of topic 0 of stream 0.
+const MOVED: IggyNamespace = IggyNamespace::from_raw(0);
 
 #[test]
 fn given_a_source_only_copy_when_target_witnesses_are_missing_should_hold_it() {
@@ -113,17 +138,7 @@ fn given_a_move_when_choosing_incoming_copies_should_mount_target_nodes_until_co
     assert!(incoming_copy(&staging, 0));
     assert!(!incoming_copy(&staging, SOURCE_ONLY));
 
-    let cut = moved(
-        [0, 1, 2],
-        [0, 1, 3],
-        MovePhase::CutCommitted {
-            cut_op: 9,
-            cut_checksum: 5,
-            cut_view: 1,
-            target_view: 3,
-        },
-    );
-    assert!(incoming_copy(&cut, INCOMING));
+    assert!(incoming_copy(&moved([0, 1, 2], [0, 1, 3], cut()), INCOMING));
     assert!(!incoming_copy(
         &moved([0, 1, 2], [0, 1, 3], confirmed()),
         INCOMING
@@ -132,29 +147,65 @@ fn given_a_move_when_choosing_incoming_copies_should_mount_target_nodes_until_co
 
 #[test]
 fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
-    let cut = MovePhase::CutCommitted {
-        cut_op: 9,
-        cut_checksum: 5,
-        cut_view: 1,
-        target_view: 3,
-    };
-    // (phase, learner, epoch, committed voter epoch, left behind)
+    let staging = MovePhase::Staging;
+    // (phase, node, role, epoch, committed voter epoch, left behind)
     let cases = [
-        (MovePhase::Staging, true, 0, None, false),
-        (cut, true, 0, None, true),
-        (confirmed(), false, 0, Some(1), true),
-        (confirmed(), false, 1, Some(1), false),
-        (cut, false, 0, Some(0), false),
-        (confirmed(), false, 0, None, false),
+        (staging, INCOMING, Learner, 0, None, false),
+        (cut(), INCOMING, Learner, 0, None, true),
+        (cut(), INCOMING, Learner, 1, None, true),
+        (confirmed(), 0, Voter, 0, Some(1), true),
+        (confirmed(), 0, Voter, 1, Some(1), false),
+        (confirmed(), SOURCE_ONLY, Voter, 0, None, false),
+        (cut(), 0, Voter, 0, Some(0), false),
+        (cut(), 0, VoterWithoutPrimary, 0, Some(0), true),
+        (cut(), 0, VoterWithoutPrimary, 1, Some(0), false),
+        (cut(), SOURCE_ONLY, VoterWithoutPrimary, 0, Some(0), false),
+        (staging, 0, VoterWithoutPrimary, 0, Some(0), false),
+        (confirmed(), 0, VoterWithoutPrimary, 0, Some(1), true),
+        (confirmed(), 0, VoterWithoutPrimary, 1, Some(1), false),
     ];
-    for (phase, learner, epoch, committed, expected) in cases {
+    for (phase, node, role, epoch, committed, expected) in cases {
         let record = moved([0, 1, 2], [0, 1, 3], phase);
+        let copy = MountedCopy { node, epoch, role };
         assert_eq!(
-            left_behind_copy(Some(&record), learner, epoch, committed),
+            left_behind_copy(Some(&record), copy, committed),
             expected,
-            "{phase:?} learner {learner} epoch {epoch} committed {committed:?}"
+            "{phase:?} {copy:?} committed {committed:?}"
         );
     }
+}
+
+#[test]
+fn given_a_cut_when_every_voter_leaves_should_keep_learners_until_confirmation() {
+    let learner = MountedCopy {
+        node: INCOMING,
+        epoch: 0,
+        role: Learner,
+    };
+    assert!(
+        !left_behind_copy(Some(&moved([0, 1, 2], [3, 4, 5], cut())), learner, None),
+        "the sealed source is the only copy of the history the target can reach"
+    );
+    let mut partial = moved([0, 1, 2], [2, 3, 4], cut());
+    assert!(
+        left_behind_copy(Some(&partial), learner, None),
+        "a target copy holds a recorded cut, and the source may miss the vote of node 2"
+    );
+    partial
+        .retained_donors
+        .insert(5, StorageIncarnation::from(105));
+    assert!(
+        left_behind_copy(Some(&partial), learner, None),
+        "an earlier donor is no voter of this source"
+    );
+    assert!(
+        left_behind_copy(
+            Some(&moved([0, 1, 2], [3, 4, 5], confirmed())),
+            learner,
+            None
+        ),
+        "a confirming target quorum holds the history to rebuild from"
+    );
 }
 
 #[test]
@@ -163,17 +214,293 @@ fn given_a_voter_below_the_committed_epoch_when_no_move_covers_it_should_name_it
     let mut source = later.source.clone();
     source.epoch = 1;
     let later = MoveRecord { source, ..later };
+    let at_epoch = |epoch| MountedCopy {
+        node: 0,
+        epoch,
+        role: Voter,
+    };
 
     assert!(
-        left_behind_copy(None, false, 0, Some(1)),
+        left_behind_copy(None, at_epoch(0), Some(1)),
         "a member cut off across a completed reorder"
     );
     assert!(
-        left_behind_copy(Some(&later), false, 0, Some(1)),
+        left_behind_copy(Some(&later), at_epoch(0), Some(1)),
         "a member still below the source of the next move"
     );
-    assert!(!left_behind_copy(None, false, 1, Some(1)));
-    assert!(left_behind_copy(None, true, 0, None));
+    assert!(!left_behind_copy(None, at_epoch(1), Some(1)));
+    let learner = MountedCopy {
+        role: Learner,
+        ..at_epoch(0)
+    };
+    assert!(left_behind_copy(None, learner, None));
+}
+
+/// A restart puts the copy into the target, and so must a node that stays up.
+/// Its history is one of the few that the target has, so no file may go.
+#[compio::test]
+async fn given_a_voter_without_a_primary_when_it_missed_the_recorded_cut_should_load_its_files_into_the_target()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, _lanes) = voter_that_missed_the_cut(&tmp).await;
+    let partitions = ctx.shard.plane.partitions();
+    reconcile_pass(&ctx).await;
+    assert_eq!(
+        voter(&ctx).map(|copy| (copy.epoch, copy.last_op, copy.topic_messages)),
+        Some((0, 1, 1)),
+        "the source may still bring the cut within the grace"
+    );
+
+    end_grace(&ctx);
+    reconcile_pass(&ctx).await;
+    assert!(
+        !partitions.contains(&MOVED) && !partitions.is_tombstoned(&MOVED),
+        "the copy is unmounted, and no fence blocks its next mount"
+    );
+    reconcile_pass(&ctx).await;
+
+    let reloaded = voter(&ctx).expect("the copy comes back");
+    assert_eq!(
+        (reloaded.epoch, reloaded.last_op, reloaded.trusted),
+        (1, 1, false),
+        "the copy keeps its history and votes in the target once it is proven"
+    );
+    let other = TempDir::new().unwrap();
+    drop(voter_that_missed_the_cut(&other).await);
+    let (restarted, _restarted_lanes) = moving_node(&other, 0);
+    record_cut(&restarted);
+    reconcile_pass(&restarted).await;
+    assert_eq!(
+        Some(reloaded),
+        voter(&restarted),
+        "a reload leaves the copy that a restart leaves"
+    );
+}
+
+/// Three copies elect no primary while two of them are empty, so a stranded
+/// learner may not lose what it pulled either.
+#[compio::test]
+async fn given_a_learner_when_it_missed_the_recorded_cut_should_load_its_files_into_the_target() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, _lanes) = moving_node(&tmp, INCOMING);
+    let partitions = ctx.shard.plane.partitions();
+    reconcile_pass(&ctx).await;
+    assert_eq!(
+        partitions.with_partition(&MOVED, |partition| partition.consensus().is_learner()),
+        Some(true)
+    );
+    let directory =
+        ctx.config
+            .get_partition_path(MOVED.stream_id(), MOVED.topic_id(), MOVED.partition_id());
+    let pulled = Path::new(&directory).join("pulled");
+    std::fs::write(&pulled, []).unwrap();
+    record_cut(&ctx);
+    reconcile_pass(&ctx).await;
+    end_grace(&ctx);
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+
+    assert!(!partitions.is_tombstoned(&MOVED), "the load refused it");
+    assert_eq!(voter(&ctx).map(|copy| copy.epoch), Some(1));
+    assert!(pulled.exists(), "the learner lost its files");
+}
+
+/// The tombstone of a failed unmount names no reason. A retry that deletes
+/// would destroy the history that the unmount had to keep.
+#[compio::test]
+async fn given_a_failed_unmount_of_a_left_behind_copy_when_retried_should_keep_its_files() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, _lanes) = voter_that_missed_the_cut(&tmp).await;
+    fail_unmount(&ctx);
+
+    reconcile_pass(&ctx).await;
+    assert!(
+        !ctx.shard.plane.partitions().contains(&MOVED),
+        "the retry unmounts the copy"
+    );
+    reconcile_pass(&ctx).await;
+
+    assert_eq!(
+        voter(&ctx).map(|copy| (copy.epoch, copy.last_op)),
+        Some((1, 1))
+    );
+    assert!(ctx.failure_state.borrow().is_empty());
+}
+
+#[compio::test]
+async fn given_a_failed_unmount_when_its_partition_is_recreated_should_serve_nothing_of_the_old_one()
+ {
+    const RECREATE_OP: u64 = 100;
+    let tmp = TempDir::new().unwrap();
+    let (ctx, _lanes) = voter_that_missed_the_cut(&tmp).await;
+    let deleted = open_move(&ctx).partition_incarnation;
+    fail_unmount(&ctx);
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_delete_topic(mux, RECREATE_OP, 0, 0);
+    seed_topic(mux, RECREATE_OP + 1, 0, "recreated", vec![assignment(0, 1)]);
+
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+
+    assert_eq!(
+        voter(&ctx).map(|copy| (copy.epoch, copy.last_op, copy.topic_messages)),
+        Some((0, 0, 0))
+    );
+    let recreated = mux.streams().created_revision_for_namespace(MOVED);
+    assert_ne!(recreated, Some(deleted));
+    assert_eq!(ctx.shard.shards_table().epoch_for(MOVED), recreated);
+    assert!(ctx.failure_state.borrow().is_empty());
+}
+
+/// Node 0 stored one message, never got the recorded cut and changes its view.
+async fn voter_that_missed_the_cut(tmp: &TempDir) -> (Rc<ReconcilerCtx>, TestLanes) {
+    let (ctx, lanes) = moving_node(tmp, 0);
+    reconcile_pass(&ctx).await;
+    commit_partition_submit(&ctx.shard, MOVED, write_request(&ctx)).await;
+    record_cut(&ctx);
+    change_view(&ctx.shard, MOVED);
+    (ctx, lanes)
+}
+
+/// A node whose metadata holds the move of [`MOVED`] from node [`SOURCE_ONLY`]
+/// to node [`INCOMING`]. It runs on the disk that the move binds to it.
+fn moving_node(tmp: &TempDir, node: u8) -> (Rc<ReconcilerCtx>, TestLanes) {
+    const NODES: u8 = 4;
+    const STATIC_ROSTER: u32 = 0b1111;
+    const MOVE_OP: u64 = 10;
+    const LANE_CAPACITY: usize = 16;
+    let config = test_config(tmp);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, TestMux::default(), LANE_CAPACITY);
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let members = [0, 1, SOURCE_ONLY];
+    streams.seed_namespace_on(MOVED, MOVED.inner(), 0, Durability::Persisted, &members);
+    streams.seed_partition_move(MOVED, STATIC_ROSTER, &[0, 1, INCOMING], MOVE_OP);
+    let ctx = ReconcilerCtx::new(shard, Rc::new(config), CLUSTER_ID, node, NODES);
+    let mut disk = StorageDates::default();
+    disk.incarnation = Some(StorageIncarnation::from(0x10 + u128::from(node)));
+    ctx.storage_dates.set(Some(disk));
+    (Rc::new(ctx), lanes)
+}
+
+fn open_move(ctx: &ReconcilerCtx) -> MoveRecord {
+    let streams = ctx.shard.plane.metadata().mux_stm.streams();
+    streams.partition_move(MOVED).expect("the seeded move")
+}
+
+fn record_cut(ctx: &ReconcilerCtx) {
+    let record = open_move(ctx);
+    ctx.shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .seed_cluster_report(
+            ReportClusterTransitionRequest::CutCommitted {
+                operation_id: record.operation_id,
+                namespace: record.namespace,
+                partition_incarnation: record.partition_incarnation,
+                source_epoch: record.source.epoch,
+                cut_op: 2,
+                cut_checksum: 5,
+                cut_view: 0,
+            },
+            record.operation_id + 1,
+        );
+    assert!(matches!(
+        open_move(ctx).phase,
+        MovePhase::CutCommitted { .. }
+    ));
+}
+
+/// What a teardown leaves whose writers did not settle in time.
+fn fail_unmount(ctx: &ReconcilerCtx) {
+    ctx.shard.plane.partitions().tombstone(MOVED);
+    ctx.shard.shards_table().remove(&MOVED);
+    ctx.failure_state.borrow_mut().insert(
+        (MOVED, FailureCause::Unmount),
+        FailureRecord {
+            attempts: 1,
+            next_retry_at: Instant::now(),
+        },
+    );
+}
+
+fn write_request(ctx: &ReconcilerCtx) -> Message<RoutedRequestHeader> {
+    let payload = Bytes::from_static(b"kept");
+    let mut messages = IggyMessages::with_capacity(1);
+    messages.push(IggyMessage {
+        header: IggyMessageHeader {
+            id: 1,
+            payload_length: u32::try_from(payload.len()).unwrap(),
+            ..Default::default()
+        },
+        payload,
+        user_headers: None,
+    });
+    SendMessagesOwned::from_messages(MOVED, &messages)
+        .unwrap()
+        .encode_request(RoutedRequestHeader {
+            command: Command::Request,
+            operation: Operation::SendMessages,
+            client: 1,
+            session: 1,
+            request: 1,
+            group: MOVED.inner(),
+            partition_incarnation: open_move(ctx).partition_incarnation,
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// A mounted voter copy of [`MOVED`], and what its topic counts on this node.
+#[derive(Debug, PartialEq, Eq)]
+struct VoterCopy {
+    epoch: u64,
+    last_op: u64,
+    view: u32,
+    status: Status,
+    trusted: bool,
+    topic_messages: u64,
+}
+
+fn voter(ctx: &ReconcilerCtx) -> Option<VoterCopy> {
+    let stats =
+        registry(ctx).partition_get(MOVED.stream_id(), MOVED.topic_id(), MOVED.partition_id());
+    ctx.shard
+        .plane
+        .partitions()
+        .with_partition(&MOVED, |partition| {
+            let consensus = partition.consensus();
+            assert!(!consensus.is_learner());
+            VoterCopy {
+                epoch: consensus.configuration_epoch(),
+                last_op: consensus.sequencer().current_sequence(),
+                view: consensus.view(),
+                status: consensus.status(),
+                trusted: !consensus.awaits_recovery_view(),
+                topic_messages: stats
+                    .expect("a mounted partition is counted")
+                    .parent()
+                    .messages_count_inconsistent(),
+            }
+        })
+}
+
+fn end_grace(ctx: &ReconcilerCtx) {
+    let mut stranded = ctx.stranded_copies.borrow_mut();
+    let since = stranded.get_mut(&MOVED).expect("the copy is left behind");
+    *since = since
+        .checked_sub(STRANDED_COPY_GRACE)
+        .expect("the monotonic clock is past the grace");
+}
+
+const fn cut() -> MovePhase {
+    MovePhase::CutCommitted {
+        cut_op: 9,
+        cut_checksum: 5,
+        cut_view: 1,
+        target_view: 3,
+    }
 }
 
 #[test]

@@ -246,7 +246,7 @@ fn given_a_live_receiver_without_capacity_when_planning_should_require_its_relea
 #[test]
 fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive_replicas() {
     let metadata = placement_metadata();
-    metadata.observe_replica_readiness(&[false, true, true], 0, 0);
+    metadata.observe_replica_readiness(&[false, true, true], 0, 0, None);
     let first = metadata
         .prepare_request(placement_request(1, "first", 4))
         .unwrap();
@@ -260,7 +260,7 @@ fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive
         .prepare_request(placement_request(2, "second", 2))
         .unwrap();
     assert_eq!(assigned_views(&second), [1, 2]);
-    metadata.observe_replica_readiness(&[true; 3], 0, 0);
+    metadata.observe_replica_readiness(&[true; 3], 0, 0, None);
     let returned = metadata
         .prepare_request(placement_request(3, "returned", 2))
         .unwrap();

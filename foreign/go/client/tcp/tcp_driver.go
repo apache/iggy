@@ -695,6 +695,16 @@ func fencedByHistory(code command.Code) bool {
 }
 
 func (c *IggyTcpClient) readOnLink(ctx context.Context, link *tcpLink, code command.Code, body []byte, captured *iggcon.PartitionContext) ([]byte, error) {
+	return c.readInSlot(ctx, link, code, body, captured, false)
+}
+
+// probeLink pings link for the heartbeat, in the probe slot of the link.
+func (c *IggyTcpClient) probeLink(ctx context.Context, link *tcpLink) error {
+	_, err := c.readInSlot(ctx, link, command.PingCode, nil, nil, true)
+	return err
+}
+
+func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code command.Code, body []byte, captured *iggcon.PartitionContext, probe bool) ([]byte, error) {
 	if link == nil {
 		return nil, ierror.ErrTransientNotAccepted
 	}
@@ -714,6 +724,7 @@ func (c *IggyTcpClient) readOnLink(ctx context.Context, link *tcpLink, code comm
 		return nil, err
 	}
 	owned := newOperationFrame(frame, nil)
+	owned.probe = probe
 	defer owned.release()
 	reply, _ := link.exchange(ctx, owned)
 	c.mtx.Lock()

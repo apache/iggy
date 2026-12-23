@@ -463,6 +463,25 @@ impl HttpInner {
                 .is_some_and(VsrConsensus::is_normal)
     }
 
+    /// True when this node is the settled metadata primary: normal, unceded,
+    /// not transferring, without an observed newer view, holding a fresh
+    /// quorum lease, past its recovery barrier, and having applied its view
+    /// start.
+    pub(in crate::http) fn is_settled_metadata_primary(&self) -> bool {
+        self.is_metadata_primary()
+            && self
+                .shard
+                .plane
+                .metadata()
+                .consensus
+                .as_ref()
+                .is_some_and(|consensus| {
+                    consensus::is_settled_primary(consensus)
+                        && consensus.has_quorum_lease()
+                        && consensus.applied_view_start()
+                })
+    }
+
     pub(in crate::http) fn metadata_primary_node(&self) -> Option<u8> {
         let metadata = self.shard.plane.metadata();
         let consensus = metadata.consensus.as_ref()?;
@@ -493,23 +512,38 @@ impl HttpInner {
         path_and_query: &str,
         client_ip: Option<IpAddr>,
     ) -> ReadError {
-        let location = self.metadata_primary_node().and_then(|primary| {
-            let peer = self.node_http_authority(primary)?;
-            if peer.incarnation.is_bound() {
-                Some(format!(
-                    "{}://{}{path_and_query}",
-                    self.forward.scheme, peer.endpoint
-                ))
-            } else {
-                primary_redirect_location(
-                    &self.roster,
-                    primary,
-                    self.forward.scheme,
-                    path_and_query,
-                    client_ip,
-                )
-            }
-        });
+        let self_id = self.shard.replica_topology().self_replica_id;
+        let primary = self.metadata_primary_node();
+        if primary == Some(self_id)
+            && self
+                .shard
+                .plane
+                .metadata()
+                .consensus
+                .as_ref()
+                .is_some_and(|group| !group.has_quorum_lease())
+        {
+            return ReadError::AwaitingQuorum;
+        }
+        let location = primary
+            .filter(|&primary| primary != self_id)
+            .and_then(|primary| {
+                let peer = self.node_http_authority(primary)?;
+                if peer.incarnation.is_bound() {
+                    Some(format!(
+                        "{}://{}{path_and_query}",
+                        self.forward.scheme, peer.endpoint
+                    ))
+                } else {
+                    primary_redirect_location(
+                        &self.roster,
+                        primary,
+                        self.forward.scheme,
+                        path_and_query,
+                        client_ip,
+                    )
+                }
+            });
         location.map_or(ReadError::NotPrimary, ReadError::RedirectToPrimary)
     }
 
