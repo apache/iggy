@@ -1795,7 +1795,6 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     let consensus = md.consensus.as_ref().unwrap();
     let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
     let wal_path = metadata_dir.join("journal.wal");
-    let saved_wal = metadata_dir.join("journal.saved");
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
     let incoming_state = TestMux::default();
     incoming_state.users().ensure_root_user("restored", "hash");
@@ -1803,15 +1802,13 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
     let bytes = snapshot.encode().unwrap();
 
-    // Keep the open WAL readable but make the truncate's rename fail, after
-    // the new snapshot and its superblock pairing have reached disk.
-    std::fs::rename(&wal_path, &saved_wal).unwrap();
-    std::fs::create_dir(&wal_path).unwrap();
-    let failed = md
-        .install_state_transfer(&bytes, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0)
-        .await;
-    std::fs::remove_dir(&wal_path).unwrap();
-    std::fs::rename(&saved_wal, &wal_path).unwrap();
+    // The truncate fails after the new snapshot and its superblock pairing have
+    // reached disk.
+    let failed = with_damaged_wal(
+        &wal_path,
+        md.install_state_transfer(&bytes, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0),
+    )
+    .await;
     assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
     assert_eq!(consensus.commit_min(), 0);
     assert_eq!(
@@ -1906,7 +1903,6 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
     let md = transfer_receiver(directory.path(), true).await;
     let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
     let wal_path = metadata_dir.join("journal.wal");
-    let saved_wal = metadata_dir.join("journal.saved");
     let incoming_state = TestMux::default();
     incoming_state.users().ensure_root_user("restored", "hash");
     let offer = |created_at| {
@@ -1917,16 +1913,14 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
         (snapshot.encode().unwrap(), table)
     };
 
-    // Keep the open WAL readable but make the truncate's rename fail, after
-    // the snapshot and its superblock pairing have reached disk.
+    // The truncate fails after the snapshot and its superblock pairing have
+    // reached disk.
     let (first, table) = offer(1);
-    std::fs::rename(&wal_path, &saved_wal).unwrap();
-    std::fs::create_dir(&wal_path).unwrap();
-    let failed = md
-        .install_state_transfer(&first, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0)
-        .await;
-    std::fs::remove_dir(&wal_path).unwrap();
-    std::fs::rename(&saved_wal, &wal_path).unwrap();
+    let failed = with_damaged_wal(
+        &wal_path,
+        md.install_state_transfer(&first, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0),
+    )
+    .await;
     assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
     let durable = std::fs::read(metadata_dir.join("snapshot.bin")).unwrap();
 
@@ -1997,24 +1991,21 @@ async fn given_a_pending_checkpoint_after_failed_transfer_when_retried_should_ke
 
     let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
     let wal_path = metadata_dir.join("journal.wal");
-    let saved_wal = metadata_dir.join("journal.saved");
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
     let mut snapshot = IggySnapshot::create(&TestMux::default(), INSTALLED, 1).unwrap();
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-    std::fs::rename(&wal_path, &saved_wal).unwrap();
-    std::fs::create_dir(&wal_path).unwrap();
-    let failed = md
-        .install_state_transfer(
+    let failed = with_damaged_wal(
+        &wal_path,
+        md.install_state_transfer(
             &snapshot.encode().unwrap(),
             Vec::new(),
             table,
             INSTALLED,
             INSTALLED,
             0,
-        )
-        .await;
-    std::fs::remove_dir(&wal_path).unwrap();
-    std::fs::rename(&saved_wal, &wal_path).unwrap();
+        ),
+    )
+    .await;
     assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
     assert_eq!(consensus.commit_min(), TRANSFER_FLOOR - 1);
     assert_eq!(coordinator.last_checkpoint().0, INSTALLED);
@@ -2525,4 +2516,21 @@ const fn transfer_restart(coordinated: bool) -> (HistoryRecovery, Option<u64>) {
         },
         Some(TRANSFER_FLOOR - 1),
     )
+}
+
+/// Runs `install` while the first entry of the WAL does not verify. Its truncate
+/// then fails before the rename, which leaves the journal usable for a retry. A
+/// failed rename would poison it.
+async fn with_damaged_wal<F: Future>(wal_path: &Path, install: F) -> F::Output {
+    let intact = std::fs::read(wal_path).unwrap();
+    let mut damaged = intact.clone();
+    damaged[0] ^= DAMAGE_MASK;
+    std::fs::write(wal_path, damaged).unwrap();
+    let output = install.await;
+    assert!(
+        std::fs::read(wal_path).unwrap()[1..] == intact[1..],
+        "the install must fail before it replaces the WAL"
+    );
+    std::fs::write(wal_path, intact).unwrap();
+    output
 }

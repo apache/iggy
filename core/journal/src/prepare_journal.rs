@@ -1313,9 +1313,15 @@ where
     /// the journal, so cached bytes from an earlier failed writeback + failed
     /// rollback truncate cannot be acknowledged and then erased by power loss.
     async fn sync_recovered_entries(&self) -> io::Result<()> {
-        let (live, _) = self.partition_entries(|_| false);
+        let (mut live, _) = self.partition_entries(|_| false);
         if live.is_empty() {
             return Ok(());
+        }
+        let live_bytes: u64 = live.iter().map(|(header, _)| u64::from(header.size)).sum();
+        if live_bytes == self.storage.file_len() {
+            // The scan accepted this order, and a boot that recovery refuses
+            // after the open must leave the WAL bytes as they were.
+            live.sort_unstable_by_key(|(_, offset)| *offset);
         }
         self.rewrite_wal(
             &live,

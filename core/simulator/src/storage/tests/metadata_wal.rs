@@ -397,7 +397,8 @@ fn given_contiguous_and_disjoint_entries_when_reopening_should_copy_wal_in_exten
         assert_ops(&reopened, &expected).await;
 
         // Also cover extent-size splits, an oversized entry (> 256 KiB), and a
-        // physical discontinuity (op 26 appended before op 25).
+        // physical discontinuity (the snapshotted op 25 appended again after
+        // op 26, so the rewrite drops its first copy).
         let mut parent = reopened.header(20).unwrap().checksum;
         for op in 21..=23_u8 {
             let payload = vec![op; 100 * 1024];
@@ -410,7 +411,9 @@ fn given_contiguous_and_disjoint_entries_when_reopening_should_copy_wal_in_exten
         let op25 = prepare_with_payload(25, oversized.header().checksum, &[25; 64]);
         let op26 = prepare_with_payload(26, op25.header().checksum, &[26; 64]);
         reopened.append(oversized).await.unwrap();
+        reopened.append(op25.deep_copy()).await.unwrap();
         reopened.append(op26).await.unwrap();
+        reopened.set_snapshot_op(25);
         reopened.append(op25).await.unwrap();
         drop(reopened);
 
