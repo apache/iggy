@@ -466,8 +466,8 @@ impl RackCache {
 
     /// The partitions of a topic of `count` that a balanced send prefers, as
     /// [`balanced_partitions`] picks them from the primaries that
-    /// `primary_of` names. Recomputed at most every
-    /// [`BALANCED_PARTITIONS_TTL`].
+    /// `primary_of` names. Once every primary is known, recomputed at most
+    /// every [`BALANCED_PARTITIONS_TTL`].
     pub fn balanced_partitions(
         &mut self,
         rack: &str,
@@ -484,19 +484,20 @@ impl RackCache {
         {
             return Arc::clone(&balanced.partitions);
         }
-        let (partitions, _every_primary_known) = balanced_partitions(count, |partition| {
+        let (partitions, every_primary_known) = balanced_partitions(count, |partition| {
             primary_of(partition).map(|primary| self.rack_of(primary) == Some(rack))
         });
         let partitions: Arc<[u32]> = partitions.into();
-        // Cached even while a primary is unknown, so repeated sends do not
-        // recompute the set under the locks. The set still includes the
-        // unknown partitions, so a send learns their primaries, and the short
-        // TTL bounds how long a learned primary stays unreflected.
-        self.topic_mut(stream_id, topic_id).balanced = Some(BalancedPartitions {
-            count,
-            due: now + BALANCED_PARTITIONS_TTL,
-            partitions: Arc::clone(&partitions),
-        });
+        // While the sends still learn primaries, each one changes the choice.
+        // A set kept from before the first primary in the rack was learned
+        // spreads every send of the TTL over all partitions.
+        if every_primary_known {
+            self.topic_mut(stream_id, topic_id).balanced = Some(BalancedPartitions {
+                count,
+                due: now + BALANCED_PARTITIONS_TTL,
+                partitions: Arc::clone(&partitions),
+            });
+        }
         partitions
     }
 
@@ -712,6 +713,26 @@ mod tests {
             (vec![1], true)
         );
         assert_eq!(balanced_partitions(0, |_| Some(true)), (Vec::new(), true));
+    }
+
+    #[test]
+    fn given_unknown_primaries_when_balancing_should_recompute_until_every_primary_is_known() {
+        let (stream_id, topic_id) = ids();
+        let mut cache = cache();
+        let now = Instant::now();
+        let mut balanced = |primaries: [Option<u8>; 4]| {
+            cache
+                .balanced_partitions(RACK, &stream_id, &topic_id, 4, now, |partition| {
+                    primaries[partition as usize]
+                })
+                .to_vec()
+        };
+        assert_eq!(balanced([None; 4]), Vec::<u32>::new());
+        assert_eq!(balanced([Some(1), None, None, None]), [0, 1, 2, 3]);
+        assert_eq!(balanced([Some(1), Some(0), Some(3), None]), [0, 3]);
+        assert_eq!(balanced([Some(1), Some(0), Some(3), Some(0)]), [0]);
+        // Every primary is known, so the set stands for the TTL.
+        assert_eq!(balanced([Some(0); 4]), [0]);
     }
 
     #[test]
