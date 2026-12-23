@@ -1687,9 +1687,11 @@ fn log_state(
              offsets that the shadow holds, and the link pulls again once the origin passes \
              the shadow's end"
         ),
-        PullState::Fenced => error!(
+        PullState::Fenced => warn!(
             target: "shard", origin, namespace_raw, ?before,
-            "the origin fenced the linked shadow partition"
+            "the origin fenced a read of the linked shadow partition: the origin's partition is \
+             another incarnation, or the origin node that served the read does not know the \
+             topic's create yet; the link reads again after a backoff"
         ),
     }
 }

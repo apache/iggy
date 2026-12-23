@@ -1068,10 +1068,13 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   what the origin wrote at them again. A batch of the origin that starts below the shadow's end
   and reaches past it is skipped, because a partition appends whole batches only, and its
   offsets above the shadow's end count in `geo_link_skipped_offsets_total`.
-- `fenced`: the origin's partition is another incarnation than the one adopted, because the
-  topic was deleted and created again. The link never pulls into that shadow partition again.
-  The listing of the peer detaches the old shadow topic and adopts the new one, as
-  [Link to a peer](#link-to-a-peer) describes.
+- `fenced`: the origin fenced the last read, because its partition is another incarnation than
+  the one the read named. Either the topic was deleted and created again, and the listing of
+  the peer then detaches the old shadow topic and adopts the new one, as
+  [Link to a peer](#link-to-a-peer) describes, or the origin node that served the read does not
+  know the create of the topic yet. The link reads again after the wait above, and the next
+  read that the origin answers ends the state. A read of the old incarnation stays fenced, so
+  the shadow never pulls messages of another history.
 
 An empty shadow partition starts at the first offset that the origin still holds, so a shadow of
 a topic whose retention already removed its first messages starts above zero. When the origin
@@ -2456,7 +2459,7 @@ Each shard exports these for the linked shadow partitions it pulls, with the lab
 | `geo_link_skipped_offsets_total` | counter | Offsets that the shadow partition skipped, because the origin removed them before the link pulled them.                                                                     |
 | `geo_link_pull_state`            | gauge   | 1 for the state of the pull, 0 for the others: `pulling`, `catching_up`, `waiting_for_link`, `origin_lost_tail` or `fenced`. See [How the link pulls](#how-the-link-pulls). |
 
-A partition's series go when this node stops leading its log, except a `fenced` state, which stays.
+A partition's series go when this node stops leading its log.
 
 ### Link holds
 
@@ -2488,8 +2491,8 @@ Alert on these first:
 - `geo_shadow_topics_unlinked` above 0: a peer has `geo_link` topics and no link to pull them.
 - `geo_link_pull_state` other than `pulling` or `catching_up`, or
   `geo_link_time_lag_milliseconds` that keeps growing: a linked shadow topic falls behind its
-  origin, and the origin holds more of its bucket for it. `origin_lost_tail` and `fenced` need an
-  operator.
+  origin, and the origin holds more of its bucket for it. `origin_lost_tail` needs an operator,
+  and so does a `fenced` state that lasts.
 - `geo_link_skipped_offsets_total` that grows: a linked shadow topic lost messages that its
   origin removed before the link pulled them.
 - `geo_link_hold_bytes` that keeps growing on the origin: a peer does not pull, and the origin's

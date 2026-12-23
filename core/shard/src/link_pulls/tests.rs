@@ -348,39 +348,50 @@ fn given_a_gap_in_the_middle_when_the_origin_proves_it_gone_should_continue_afte
 
 #[test]
 fn given_a_post_gap_batch_that_did_not_commit_when_read_again_should_report_the_gap_once() {
-    let mut follow = PartitionFollow::new();
+    // The origin proves offsets 50..80 gone with a reply of no records
+    // before the batch past the gap, or with that batch as the first of the
+    // reply that hands it over.
+    for (case, proven_alone) in [("a reply of no records", true), ("the handover", false)] {
+        let mut follow = PartitionFollow::new();
+        if proven_alone {
+            let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+            assert_eq!(step.skipped(), 30, "{case}");
+            assert_eq!(follow.fetch_from(50), 80, "{case}");
+        }
 
-    // The origin proved offsets 50..80 gone.
-    let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
-    assert_eq!(step.skipped(), 30);
-    assert_eq!(follow.fetch_from(50), 80);
+        let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+        assert_eq!(
+            spans(&step),
+            [(80, 84, HandoverGap::AfterGap { from: 50 })],
+            "{case}"
+        );
+        assert_eq!(
+            step.skipped(),
+            if proven_alone { 0 } else { 30 },
+            "{case}: the gap is reported with the read that proved it"
+        );
 
-    // The batch past the gap is handed over, and the skip is not reported
-    // again now that it stands behind the handover.
-    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
-    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
-    assert_eq!(
-        step.skipped(),
-        0,
-        "the gap was reported with the first read"
-    );
+        // The partition did not commit the handed over batch, so the shadow
+        // stays at 50 and reads the same batch again.
+        follow.on_not_committed();
+        assert_eq!(
+            follow.fetch_from(50),
+            80,
+            "{case}: the next read still resumes past the proven gap"
+        );
+        let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
 
-    // The partition did not commit the handed over batch, so the shadow
-    // stays at 50 and reads the same batch again.
-    follow.on_not_committed();
-    assert_eq!(
-        follow.fetch_from(50),
-        80,
-        "the next read still resumes past the proven gap"
-    );
-    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
-
-    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
-    assert_eq!(
-        step.skipped(),
-        0,
-        "a write that failed does not count the skip a second time"
-    );
+        assert_eq!(
+            spans(&step),
+            [(80, 84, HandoverGap::AfterGap { from: 50 })],
+            "{case}"
+        );
+        assert_eq!(
+            step.skipped(),
+            0,
+            "{case}: a write that failed does not count the skip a second time"
+        );
+    }
 }
 
 #[test]
@@ -482,14 +493,56 @@ fn given_a_held_cut_piece_when_a_wait_brought_nothing_should_drop_it_and_probe()
         "the piece of 10.. waits for its rest"
     );
 
-    // The origin lost the tail it cut: the read from 11 waited its full time
-    // and brought nothing, which the rest of a cut batch never does, so it
-    // is gone. The piece is dropped and the shadow's last offset is probed.
+    // The read from 11 waited out its wait and brought nothing, which hints
+    // that the origin lost the tail it cut. The piece is dropped, and the
+    // probe of the shadow's last offset decides.
     let from = follow.fetch_from(10);
     let step = follow.on_not_read(10, from, true);
 
     assert_eq!(step.next, NextRead::Probe);
     assert_eq!(follow.fetch_from(10), 10, "the held cut piece is dropped");
+}
+
+#[test]
+fn given_a_held_cut_piece_of_an_empty_shadow_when_a_wait_brought_nothing_should_drop_it_and_read_from_the_start()
+ {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 0, reply(vec![piece(0, 0, 1)], 20, 1));
+    assert!(step.handovers.is_empty());
+    assert_eq!(
+        follow.fetch_from(0),
+        1,
+        "the piece of 0.. waits for its rest"
+    );
+
+    let step = follow.on_not_read(0, 1, true);
+
+    assert_eq!(
+        step.next,
+        NextRead::Now,
+        "an empty shadow has no offset to probe"
+    );
+    assert_eq!(
+        follow.fetch_from(0),
+        0,
+        "the held cut piece is dropped, so the read does not wait past it"
+    );
+}
+
+#[test]
+fn given_a_held_cut_piece_when_another_partition_ended_the_wait_should_keep_it() {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));
+    assert!(step.handovers.is_empty());
+
+    let step = follow.on_not_read(10, 11, false);
+
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(
+        follow.fetch_from(10),
+        11,
+        "the read did not wait for the rest, so the piece waits for it"
+    );
 }
 
 #[test]
@@ -611,6 +664,7 @@ fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_th
 
 #[test]
 fn given_a_fenced_read_when_the_origin_may_be_lagging_should_back_off_and_read_again() {
+    let (min, max) = (Duration::from_millis(50), Duration::from_millis(300));
     let mut follow = PartitionFollow::new();
 
     // An origin node whose metadata lags the create of a recreated topic
@@ -619,10 +673,22 @@ fn given_a_fenced_read_when_the_origin_may_be_lagging_should_back_off_and_read_a
     // backs off and reads again until the origin serves it, or the scan
     // drops the member once the origin retires it.
     let step = read(&mut follow, 10, failed(LinkError::Fenced));
-
     assert!(step.handovers.is_empty());
     assert_eq!(step.next, NextRead::AfterBackoff);
-    assert_eq!(follow.state(), PullState::WaitingForLink);
+    assert_eq!(
+        follow.state(),
+        PullState::Fenced,
+        "the state tells a fence apart from a link that does not answer"
+    );
+    let step = read(&mut follow, 10, failed(LinkError::Fenced));
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), Duration::from_millis(100));
+
+    // The origin node knows the create now and serves the read.
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert_eq!(follow.state(), PullState::Pulling);
 }
 
 #[test]
