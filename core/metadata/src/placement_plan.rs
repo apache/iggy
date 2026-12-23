@@ -703,6 +703,7 @@ fn status_plan(
         && entry.operation_id == record.operation_id
         && entry.revisions == revisions
         && entry.context.available == context.available
+        && entry.context.sustained_unreachable == context.sustained_unreachable
         && entry.context.racks == context.racks
         && entry.context.primaries == context.primaries
         && entry.context.metadata_primary == context.metadata_primary

@@ -463,6 +463,158 @@ fn given_a_pending_create_topic_when_admitting_create_partitions_should_refuse_t
 }
 
 #[test]
+fn given_a_committed_topic_being_deleted_when_admitting_create_partitions_should_refuse_transiently()
+ {
+    let add_partitions = || {
+        let body = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::named("existing").unwrap(),
+            partitions_count: 1,
+        }
+        .to_bytes();
+        pat_request(2, 1, Operation::CreatePartitions, &body)
+    };
+    let with_topic = || {
+        let mut metadata = placement_metadata();
+        metadata.mux_stm = Rc::new(TestMux::new((
+            users_with_topic_manager(),
+            (stream_with_one_partition().into(), ()),
+        )));
+        metadata
+    };
+
+    let metadata = with_topic();
+    assert!(
+        metadata.prepare_request(add_partitions()).is_ok(),
+        "a committed topic that nobody is deleting takes new partitions"
+    );
+
+    // A delete of that same topic is in flight. A recreate with another factor
+    // follows it, so the committed factor is about to change and placing new
+    // partitions against it would commit a factor the topic no longer has.
+    let metadata = with_topic();
+    let delete_body = DeleteTopicRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::named("existing").unwrap(),
+    }
+    .to_bytes();
+    let delete = metadata
+        .prepare_request(pat_request(1, 1, Operation::DeleteTopic, &delete_body))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &delete);
+    assert!(matches!(
+        metadata.prepare_request(add_partitions()),
+        Err(IggyError::TransientNotAccepted)
+    ));
+}
+
+/// A header-only prepare that carries `operation`, enough for the admission
+/// scanners that read only an op from each pipeline entry.
+fn lifecycle_prepare(op: u64, operation: Operation) -> Message<PrepareHeader> {
+    Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
+        |_, header: &mut PrepareHeader| {
+            header.command = Command::Prepare;
+            header.operation = operation;
+            header.op = op;
+            header.checksum = u128::from(op) << 64;
+            header.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
+        },
+    )
+}
+
+fn create_partitions_on(topic: &str) -> Message<RoutedRequestHeader> {
+    let body = WireCreatePartitionsRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::named(topic).unwrap(),
+        partitions_count: 1,
+    }
+    .to_bytes();
+    pat_request(2, 1, Operation::CreatePartitions, &body)
+}
+
+#[test]
+fn given_an_unrelated_create_topic_in_flight_when_admitting_create_partitions_on_a_committed_topic_should_place_it()
+ {
+    let mut metadata = placement_metadata();
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (stream_with_one_partition().into(), ()),
+    )));
+    // A create of an unrelated topic cannot overwrite the committed "existing"
+    // topic, so it must not hold a create of that topic's partitions.
+    let unrelated = metadata
+        .prepare_request(placement_request(1, "unrelated", 2))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &unrelated);
+    assert!(
+        metadata
+            .prepare_request(create_partitions_on("existing"))
+            .is_ok(),
+        "an unrelated topic create must not block partitions on a committed topic"
+    );
+}
+
+#[test]
+fn given_a_pending_rename_or_shadow_restore_when_admitting_create_partitions_on_a_committed_topic_should_refuse_transiently()
+ {
+    for operation in [
+        Operation::UpdateTopicResolved,
+        Operation::UpdateStreamResolved,
+        Operation::ShadowTopic,
+    ] {
+        let mut metadata = placement_metadata();
+        metadata.mux_stm = Rc::new(TestMux::new((
+            users_with_topic_manager(),
+            (stream_with_one_partition().into(), ()),
+        )));
+        metadata
+            .consensus
+            .as_ref()
+            .unwrap()
+            .pipeline_message(PlaneKind::Metadata, &lifecycle_prepare(1, operation));
+        assert!(
+            matches!(
+                metadata.prepare_request(create_partitions_on("existing")),
+                Err(IggyError::TransientNotAccepted)
+            ),
+            "a pending {operation:?} may change the factor the create reads"
+        );
+    }
+}
+
+#[test]
+fn given_a_pending_rename_or_shadow_restore_when_admitting_create_partitions_on_an_absent_topic_should_refuse_transiently()
+ {
+    for operation in [
+        Operation::UpdateTopicResolved,
+        Operation::UpdateStreamResolved,
+        Operation::ShadowTopic,
+    ] {
+        let metadata = placement_metadata();
+        metadata
+            .consensus
+            .as_ref()
+            .unwrap()
+            .pipeline_message(PlaneKind::Metadata, &lifecycle_prepare(1, operation));
+        assert!(
+            matches!(
+                metadata.prepare_request(create_partitions_on("absent")),
+                Err(IggyError::TransientNotAccepted)
+            ),
+            "a pending {operation:?} may resolve the absent target to a topic with a factor"
+        );
+    }
+}
+
+#[test]
 fn given_rolled_back_placement_when_admitting_another_batch_should_release_reservations() {
     let metadata = placement_metadata();
     let consensus = metadata.consensus.as_ref().unwrap();
