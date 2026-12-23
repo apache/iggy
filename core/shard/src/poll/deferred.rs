@@ -401,9 +401,12 @@ struct PartitionStatus {
     view_started: bool,
     primary: bool,
     /// A backup that sends readers to the primary: it applied less than all
-    /// but [`MAX_REPLICA_READ_LAG`] of the commits it knows, or it reads
-    /// another cluster's log without a copy in this cluster's store, which
-    /// each zone would then fetch across regions on its own.
+    /// but [`MAX_REPLICA_READ_LAG`] of the commits it knows, it stopped
+    /// hearing its primary or votes to leave its view, so its committed line
+    /// may already be stale while it still counts as a normal backup, or it
+    /// reads another cluster's geo link log, of which only the primary keeps a
+    /// copy in this cluster's store, so each zone would otherwise fetch it
+    /// across regions on its own.
     refers_readers: bool,
     /// The configuration epoch installed on the partition.
     epoch: u64,
@@ -433,7 +436,9 @@ impl PartitionStatus {
                 .commit_max()
                 .saturating_sub(consensus.commit_min())
                 > MAX_REPLICA_READ_LAG
-                || (partition.peer_log().is_some() && partition.peer_copy().is_none()),
+                || consensus.heartbeat_timed_out()
+                || consensus.votes_to_leave_view()
+                || partition.peer_log().is_some(),
             epoch: consensus.configuration_epoch(),
             incarnation,
         }
@@ -2083,12 +2088,33 @@ where
     fn reject_deferred_poll(&self, id: u64, waiter: &Waiter, error: IggyError) {
         let _: u64 = self.metrics.deferred_polls.failed.inc();
         self.remove_deferred_poll(id, waiter);
+        // A backup that fails its own tiered read answers NotPrimary, so the
+        // rack reader goes on at the primary rather than surfacing an object
+        // store failure that only this node saw. The primary keeps the failure,
+        // because no other node can serve the read instead.
+        let error = if error == IggyError::TieredReadFailed
+            && !waiter.request.context.primary
+            && !self.serves_as_primary(waiter.namespace)
+        {
+            IggyError::NotPrimary
+        } else {
+            error
+        };
         // The only reply on this channel of one slot, as the waiter is gone:
         // an error means that the requester stopped waiting.
         let _: Option<()> = waiter
             .reply
             .try_send(PartitionReadReply::Rejected(error))
             .ok();
+    }
+
+    /// Whether this node is the primary of the partition, so a read it failed
+    /// has no better node to go to.
+    fn serves_as_primary(&self, namespace: IggyNamespace) -> bool {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| partition.consensus().is_primary())
+            .unwrap_or(false)
     }
 
     async fn finish_deferred_poll(&self, id: u64, waiter: Waiter, result: PollReadResult) {
