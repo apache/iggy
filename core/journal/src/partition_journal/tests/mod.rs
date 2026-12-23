@@ -23,10 +23,14 @@
 
 use super::*;
 use compio::fs::File;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::batch::{BATCH_MESSAGE_HEADER_SIZE, BatchHeader};
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
+use iggy_binary_protocol::{Operation, prepare_body_checksum};
 use server_common::disk_io::DataFile;
+use server_common::send_messages::{
+    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+};
+use server_common::sharding::IggyNamespace;
 use std::cell::RefCell;
 use std::rc::Rc;
 use tempfile::tempdir;
@@ -536,19 +540,34 @@ fn timed_segment_prepare(
     let template = sized_prepare(op, parent, size_of::<PrepareHeader>() + body_length);
     let mut bytes = Owned::copy_from_slice(template.as_slice());
     let body = &mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..];
-    let mut batch = BatchHeader::new(42, 0, body_length as u64, 1);
-    batch.base_offset = offset;
-    batch.base_timestamp = base_timestamp;
-    batch.batch_checksum = batch.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
-    batch.encode_into(body);
-    let checksum = XxHash3_64::oneshot(body);
-    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-        &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
-    );
-    header.checksum_body = u128::from(checksum);
-    header.checksum = header.identity_checksum();
+    let mut messages = IggyMessages::with_capacity(1);
+    messages.push(IggyMessage {
+        header: IggyMessageHeader {
+            id: u128::from(op),
+            ..IggyMessageHeader::default()
+        },
+        payload: vec![
+            u8::try_from(op).unwrap();
+            body_length
+                .checked_sub(ONE_MESSAGE_OVERHEAD)
+                .expect("the body holds a batch of one message")
+        ]
+        .into(),
+        user_headers: None,
+    });
+    let mut batch = SendMessagesOwned::from_messages(IggyNamespace::new(0, 0, 42), &messages)
+        .expect("a batch of one message");
+    batch.header.base_offset = offset;
+    batch.header.base_timestamp = base_timestamp;
+    batch.header.batch_checksum = batch.header.checksum_for_blob(&batch.blob);
+    batch.header.encode_into(body);
+    body[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
+    seal_prepare(bytes.as_mut_slice());
     Message::try_from(bytes).unwrap()
 }
+
+/// The body bytes of a batch of one message, besides its payload.
+const ONE_MESSAGE_OVERHEAD: usize = BATCH_HEADER_SIZE + BATCH_MESSAGE_HEADER_SIZE;
 
 fn prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
     sized_prepare(op, parent, size_of::<PrepareHeader>() + 16)
@@ -557,7 +576,6 @@ fn prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
 fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader> {
     let mut buffer = Owned::<4096>::zeroed(length);
     buffer.as_mut_slice()[size_of::<PrepareHeader>()..].fill(u8::try_from(op).unwrap());
-    let checksum_body = XxHash3_64::oneshot(&buffer.as_slice()[size_of::<PrepareHeader>()..]);
     let length = buffer.as_slice().len();
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..size_of::<PrepareHeader>()],
@@ -568,7 +586,17 @@ fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader>
     header.op = op;
     header.parent = parent;
     header.size = u32::try_from(length).unwrap();
-    header.checksum_body = u128::from(checksum_body);
-    header.checksum = header.identity_checksum();
+    seal_prepare(buffer.as_mut_slice());
     Message::try_from(buffer).unwrap()
+}
+
+/// Seal the prepare `frame` as its primary does: the body checksum, then the
+/// identity that covers it.
+fn seal_prepare(frame: &mut [u8]) {
+    let header_bytes = ..size_of::<PrepareHeader>();
+    let header = *bytemuck::checked::from_bytes::<PrepareHeader>(&frame[header_bytes]);
+    let checksum_body = prepare_body_checksum(header.operation, frame, header.size);
+    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(&mut frame[header_bytes]);
+    header.checksum_body = checksum_body;
+    header.checksum = header.identity_checksum();
 }

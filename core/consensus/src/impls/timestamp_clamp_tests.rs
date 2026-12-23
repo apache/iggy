@@ -147,14 +147,9 @@ fn given_recovering_replica_when_start_view_incarnation_foreign_should_ignore() 
 }
 
 #[test]
-fn given_partition_operation_when_projecting_should_seal_controls_but_not_batches() {
-    // A partition produce prepare already carries a
-    // verified `batch_checksum` over the same bytes, so a second full-payload hash
-    // is pure cost on the produce path, and it would describe bytes that never reach
-    // the journal: `stamp_prepare_for_persistence` rewrites the command header
-    // inside the sealed region. `0` is the designed "nothing to verify" sentinel, so
-    // a durable partition journal skips verification rather than reading every entry
-    // as corrupt.
+fn given_an_operation_of_either_plane_when_projecting_should_seal_its_body() {
+    // The prepare identity covers `checksum_body`, so two prepares at one op with
+    // equal headers and different bodies never share an identity.
     let seal = |namespace: u64, operation: Operation| -> u128 {
         // Fixed clock: `project` stamps the prepare timestamp, and Miri covers this
         // crate, where a real clock read is an unsupported syscall.
@@ -183,19 +178,14 @@ fn given_partition_operation_when_projecting_should_seal_controls_but_not_batche
         msg.project(&consensus).header().checksum_body
     };
 
-    assert_ne!(
-        seal(METADATA_GROUP, Operation::CreateStream),
-        0,
-        "a metadata prepare must be sealed: the WAL scan verifies it after a crash"
-    );
-    assert_ne!(seal(1, Operation::InstallConsumerGroupOwner), 0);
-    assert_ne!(seal(1, Operation::TransitionPartitionHistory), 0);
-    assert_eq!(
-        seal(1, Operation::SendMessages),
-        0,
-        "a produce body checksum stays zero because persistence rewrites the body; \
-         its prepare header identity is still sealed"
-    );
+    for (namespace, operation) in [
+        (METADATA_GROUP, Operation::CreateStream),
+        (1, Operation::InstallConsumerGroupOwner),
+        (1, Operation::TransitionPartitionHistory),
+        (1, Operation::SendMessages),
+    ] {
+        assert_ne!(seal(namespace, operation), 0, "{operation:?}");
+    }
 }
 
 #[test]

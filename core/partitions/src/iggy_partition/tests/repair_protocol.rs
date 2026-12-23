@@ -743,6 +743,97 @@ fn pipeline_prepare(op: u64, operation: Operation) -> Message<PrepareHeader> {
     })
 }
 
+/// A frame that the view's primary stamped is the view's prepare at its op, so
+/// an unproven entry held there that differs from it is not. In the fenced
+/// window, which holds nothing acknowledged, the entry is dropped as a broken
+/// proof drops it, and the view's frame lands once the cut does.
+#[compio::test]
+async fn given_a_held_unproven_entry_when_a_proven_frame_differs_should_drop_it_in_the_fenced_window()
+ {
+    const STEPS_MAX: usize = 64;
+    let (_directory, mut partition, stale) = partition_with_pending_durable_ack().await;
+    let persistence = partition.persistence.as_ref().unwrap().clone();
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    let view = partition.consensus().view() + 1;
+    partition.consensus.set_view(view);
+    partition.consensus().set_log_view(view);
+    partition.consensus().restore_commit_state(0, 1);
+    partition.set_repair(Some(RepairSession {
+        view,
+        ..armed_session(1, 0)
+    }));
+    partition.consensus().fence_view_log(1, u64::MAX);
+    let canonical = checksummed_segment_prepare(1, 0, 0, b"canonical").transmute_header(
+        |mut header, next: &mut PrepareHeader| {
+            header.view = view;
+            *next = header;
+        },
+    );
+    assert_ne!(canonical.header().checksum, stale.checksum);
+    let held = |partition: &IggyPartition<RecordingBus>| {
+        partition
+            .log
+            .journal()
+            .inner
+            .repair_header(1)
+            .map(|header| header.checksum)
+    };
+
+    partition.apply_repaired_prepare(canonical.clone()).await;
+    assert_eq!(partition.unproven_drop_from, None);
+    assert_eq!(held(&partition), Some(stale.checksum));
+
+    partition.fence_view_window(1, None);
+    // A frame of an earlier view proves nothing against the held entry.
+    partition
+        .apply_repaired_prepare(checksummed_segment_prepare(1, 0, 0, b"earlier"))
+        .await;
+    assert_eq!(partition.unproven_drop_from, None);
+    assert_eq!(held(&partition), Some(stale.checksum));
+    partition.apply_repaired_prepare(canonical.clone()).await;
+    assert_eq!(
+        partition.unproven_drop_from,
+        Some(1),
+        "the held entry that the view's frame contradicts stayed"
+    );
+
+    let config = repair_config();
+    for _ in 0..STEPS_MAX {
+        if partition.unproven_drop_from.is_none() {
+            break;
+        }
+        match partition.resume_io(&config).await {
+            crate::PartitionIoStep::Ready(plan) => {
+                execute_partition_io_plan(&mut partition, &config, plan).await;
+            }
+            crate::PartitionIoStep::Pending => {
+                persistence
+                    .drain_with_timeout(compio::runtime::time::sleep)
+                    .await
+                    .unwrap();
+            }
+            crate::PartitionIoStep::Progress | crate::PartitionIoStep::ViewApplied { .. } => {}
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
+        }
+    }
+    assert_eq!(
+        partition.unproven_drop_from, None,
+        "the cut did not land in {STEPS_MAX} I/O steps"
+    );
+    partition.apply_repaired_prepare(canonical.clone()).await;
+    assert_eq!(held(&partition), Some(canonical.header().checksum));
+}
+
 #[compio::test]
 async fn given_held_repair_frame_when_peer_re_serves_it_should_keep_stall_budget() {
     const IDLE_TICKS: u32 = 7;

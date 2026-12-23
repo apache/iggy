@@ -712,6 +712,7 @@ where
         let Ok(id) = u32::try_from(id) else {
             return stored;
         };
+        let stored = stored.and_then(|offset| self.settled_offset(kind, id, offset));
         self.geo_positions()
             .and_then(|positions| positions.read_offset(kind, id, stored))
             .unwrap_or(stored)

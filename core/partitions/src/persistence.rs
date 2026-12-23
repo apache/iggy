@@ -227,6 +227,10 @@ impl<S: DurableStorage + Clone> Logs<S> {
             WalOpenOptions {
                 capacity,
                 sparse,
+                // A crash while the first command created this log can leave it
+                // without a frontier. The one published here keeps the data log's
+                // view, as `command_log` does when it creates the log.
+                new_log_view: data.certified_log_view().unwrap_or(0),
                 ..WalOpenOptions::default()
             },
         )
@@ -1434,6 +1438,25 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                     *previous = epoch;
                     self.checkpoint_requested
                         .set(self.checkpoint_requested.get().max(*through_op));
+                    true
+                }
+                // The appends kept below this cut extend the log that an earlier
+                // cut or reset leaves.
+                Mutation::Truncate {
+                    epoch: previous,
+                    from_op: earlier,
+                } if *earlier < from_op => {
+                    *previous = epoch;
+                    true
+                }
+                Mutation::Reset {
+                    epoch: previous,
+                    op,
+                    ..
+                } if *op < from_op => {
+                    *previous = epoch;
+                    self.checkpoint_requested
+                        .set(self.checkpoint_requested.get().max(*op));
                     true
                 }
                 Mutation::Barrier { .. } => true,

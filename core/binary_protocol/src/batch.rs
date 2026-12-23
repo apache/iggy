@@ -41,6 +41,12 @@ pub const BATCH_HEADER_SIZE: usize = 256;
 /// Size of a message frame header inside the blob.
 pub const BATCH_MESSAGE_HEADER_SIZE: usize = 48;
 
+/// Byte offset of `base_offset` inside the batch header.
+pub const BATCH_BASE_OFFSET_OFFSET: usize = 8;
+
+/// Byte offset of `base_timestamp` inside the batch header.
+pub const BATCH_BASE_TIMESTAMP_OFFSET: usize = 16;
+
 /// Byte offset of `batch_checksum` inside the batch header.
 pub const BATCH_CHECKSUM_OFFSET: usize = 40;
 

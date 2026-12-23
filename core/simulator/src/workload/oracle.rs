@@ -27,7 +27,8 @@
 //!   they both hold, the real consensus property (see
 //!   [`super::state_checker`]),
 //! - live replicas that committed the same `SendMessages` prepare hold the same
-//!   applied message data for it, which the prepare identity leaves out,
+//!   applied message data for it, including the batch bytes that its primary
+//!   stamps and the prepare identity leaves out,
 //! - on a serial run, the workload's predicted [`Shadow`] equals the metadata
 //!   committed on the leader, the payoff of the name-keyed shadow,
 //! - every consumer group owner the leader settled on a workload namespace is

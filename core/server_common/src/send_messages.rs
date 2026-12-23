@@ -1014,7 +1014,9 @@ mod tests {
     use super::*;
     use bytes::BufMut;
     use iggy_binary_protocol::requests::messages::{RawMessage, SendMessagesEncoder};
-    use iggy_binary_protocol::{Command, Operation, WireEncode, WireIdentifier, WirePartitioning};
+    use iggy_binary_protocol::{
+        Command, Operation, WireEncode, WireIdentifier, WirePartitioning, prepare_body_checksum,
+    };
     use iggy_common::Aes256GcmEncryptor;
     use std::hash::Hasher;
 
@@ -1742,6 +1744,36 @@ mod tests {
         assert_eq!(after.header.batch_length, before.header.batch_length);
         // Nothing that expects the blob after the header takes it for a batch.
         assert!(decode_prepare_slice(stamped.as_slice()).is_err());
+    }
+
+    #[test]
+    fn given_a_projected_send_when_its_primary_stamps_it_should_keep_its_body_checksum() {
+        let whole = prepare_with_messages(&sample_messages());
+        let placed = placed_prepare(&whole);
+        let whole = Message::try_from(whole).expect("prepare");
+        for projected in [whole, placed] {
+            let sealed = body_checksum(&projected);
+            let before = projected.as_slice().to_vec();
+
+            let (stamped, ..) =
+                stamp_prepare_for_persistence(projected, 900, 1_700_000_000_000_000)
+                    .expect("stamp");
+
+            assert_ne!(
+                stamped.as_slice(),
+                before.as_slice(),
+                "the stamp wrote nothing"
+            );
+            assert_eq!(body_checksum(&stamped), sealed);
+        }
+    }
+
+    fn body_checksum(prepare: &Message<PrepareHeader>) -> u128 {
+        prepare_body_checksum(
+            Operation::SendMessages,
+            prepare.as_slice(),
+            prepare.header().size,
+        )
     }
 
     #[test]

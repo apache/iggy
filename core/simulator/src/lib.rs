@@ -3135,6 +3135,14 @@ mod slow_node_handoff_tests;
 mod stale_prepare_commit_tests;
 
 #[cfg(test)]
+mod prepare_identity_tests;
+
+#[cfg(test)]
+mod dropped_auto_commit_tests;
+#[cfg(test)]
+mod restart_timestamp_floor_tests;
+
+#[cfg(test)]
 mod placed_batches_tests;
 
 #[cfg(test)]

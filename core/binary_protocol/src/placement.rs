@@ -77,7 +77,7 @@ const BLOB_CHECKSUM_OFFSET: usize = 32;
 const VERSION_OFFSET: usize = 40;
 const RESERVED_OFFSET: usize = 44;
 const PROVEN_BELOW_OFFSET: usize = 48;
-const CHECKSUM_OFFSET: usize = 56;
+pub(crate) const CHECKSUM_OFFSET: usize = 56;
 
 /// Where the blob of a batch sits in the object store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -31,7 +31,7 @@ Environment:
   HELM_CHECKSUM        SHA256 checksum for the Helm tarball
   KIND_VERSION         kind release version (default: v0.31.0)
   KIND_CHECKSUM        SHA256 checksum for the kind binary
-  HELM_DOCS_VERSION    helm-docs release version (default: v1.14.2)
+  HELM_DOCS_VERSION    helm-docs release version (default: v1.15.1)
   HELM_DOCS_CHECKSUM   SHA256 checksum for the helm-docs tarball
   HELM_TOOLS_BIN_DIR   Target binary directory (default: /usr/local/bin)
 EOF
@@ -65,8 +65,8 @@ HELM_VERSION="${HELM_VERSION:-v4.1.3}"
 HELM_CHECKSUM="${HELM_CHECKSUM:-02ce9722d541238f81459938b84cf47df2fdf1187493b4bfb2346754d82a4700}"
 KIND_VERSION="${KIND_VERSION:-v0.31.0}"
 KIND_CHECKSUM="${KIND_CHECKSUM:-eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa}"
-HELM_DOCS_VERSION="${HELM_DOCS_VERSION:-v1.14.2}"
-HELM_DOCS_CHECKSUM="${HELM_DOCS_CHECKSUM:-a8cf72ada34fad93285ba2a452b38bdc5bd52cc9a571236244ec31022928d6cc}"
+HELM_DOCS_VERSION="${HELM_DOCS_VERSION:-v1.15.1}"
+HELM_DOCS_CHECKSUM="${HELM_DOCS_CHECKSUM:-cf91a800baa3da3443ffb0842317b0f9d2ecffb2deb598ddefd2bc53cd634b88}"
 HELM_TOOLS_BIN_DIR="${HELM_TOOLS_BIN_DIR:-/usr/local/bin}"
 
 require_command() {

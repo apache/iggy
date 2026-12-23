@@ -480,6 +480,7 @@ where
             self.consensus.restore_commit_state(checkpoint, commit);
             self.recovered_commit = commit;
         }
+        self.observe_restored_timestamp(head);
         // Recovery can reuse completed writes whose last barrier was interrupted.
         // Include them once before reclaiming any recovered WAL history.
         for segment in self.log.segments() {
@@ -497,6 +498,30 @@ where
         self.report_wal_backlog_to_reserve();
         self.consensus.resume_adopted_view();
         Ok(())
+    }
+
+    /// Lift the floor of prepare timestamps to the prepare journaled at `op`,
+    /// or to the newest batch of the segments when none is journaled there.
+    /// Consensus keeps the floor in memory, so without it a primary whose clock
+    /// stepped back since the restored log was stamped would stamp new batches
+    /// below committed ones.
+    pub(crate) fn observe_restored_timestamp(&self, op: u64) {
+        let restored = self
+            .log
+            .journal()
+            .inner
+            .repair_header(op)
+            .map(|header| header.timestamp)
+            .or_else(|| {
+                self.log
+                    .segments()
+                    .iter()
+                    .map(|segment| segment.max_timestamp)
+                    .max()
+            });
+        if let Some(timestamp) = restored {
+            self.consensus.observe_prepare_timestamp(timestamp);
+        }
     }
 
     async fn restore_certified_log_view(
@@ -1240,11 +1265,15 @@ where
             return false;
         }
         // An install certifies the WAL it reset. Until it publishes its consensus,
-        // the sequencer still names the history that the install replaces.
+        // the sequencer still names the history that the install replaces. Until a
+        // view's truncation lands, the WAL still holds the ops that the view replaced.
         if self.materialization_missing
             || matches!(
                 self.transition,
-                Some(PendingPartitionTransition::Install(_))
+                Some(
+                    PendingPartitionTransition::Install(_)
+                        | PendingPartitionTransition::Truncate { .. }
+                )
             )
         {
             return false;

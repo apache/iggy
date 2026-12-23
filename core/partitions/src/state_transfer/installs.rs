@@ -28,7 +28,7 @@ use crate::segment_chain::{ChainRecord, LiveChain, decode_chain};
 use crate::state_transfer::TransferSlot;
 use crate::types::PartitionsConfig;
 use consensus::{Consensus as _, Sequencer as _};
-use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_binary_protocol::{Operation, PrepareHeader, prepare_body_checksum};
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -1421,6 +1421,7 @@ where
         self.recover_install_tail(install, install.commit_op);
         self.consensus()
             .install_checkpoint(install.commit_op, install.offsets_wire.prepare_checksum);
+        self.observe_restored_timestamp(install.commit_op);
         // The cleared journal and pipeline held any unapplied install, and the
         // checkpoint already carries every owner installed up to commit_op.
         self.pending_owner_install.set(None);
@@ -1666,11 +1667,12 @@ where
                 || (header.checksum != 0 && header.identity_checksum() != header.checksum)
                 || (header.checksum_body != 0
                     && header.checksum_body
-                        != u128::from(iggy_common::calculate_checksum(
-                            &offsets_wire.checkpoint_prepare[size_of::<PrepareHeader>()..],
-                        )))
+                        != prepare_body_checksum(
+                            header.operation,
+                            &offsets_wire.checkpoint_prepare,
+                            header.size,
+                        ))
                 || (header.operation == Operation::SendMessages
-                    && header.checksum_body == 0
                     && decode_prepare_batch(prepare.as_slice()).is_err())
             {
                 return Err(ConsumerOffsetsWireError::InvalidPrepareChecksum.into());

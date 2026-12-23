@@ -87,8 +87,8 @@ pub use consensus::{
     RequestStateTransferHeader, RoutedRequestHeader, SIZE_FIELD_OFFSET, SegmentDeleteHeader,
     SegmentDeleteKind, StartViewChangeHeader, StartViewHeader, StateChunkHeader,
     StateTransferTargetHeader, batch_entries, batch_frame_size, frame_body, frame_checksum_bytes,
-    prepare_identity_checksum_bytes, read_size_field, result_code, result_section_len,
-    write_rejection_section,
+    prepare_body_checksum, prepare_body_cover, prepare_identity_checksum_bytes, read_size_field,
+    result_code, result_section_len, write_rejection_section,
 };
 pub use dispatch::{
     COMMAND_TABLE, CommandMeta, command_index, lookup_by_operation, lookup_command,
