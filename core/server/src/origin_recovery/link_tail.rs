@@ -705,4 +705,43 @@ mod tests {
             "the operator accepts the loss and the recovery restarts at the store's end"
         );
     }
+
+    #[test]
+    fn given_a_gap_several_batches_into_the_shadow_when_judging_should_answer_with_a_gap_and_not_loop()
+     {
+        // The shadow continues the log whole for two batches from the store's
+        // end, 100..110 and 110..120, then skips 120..130 and resumes at
+        // 130..140. The gap sits past the first break the judge would find if
+        // it checked only the first batch, so this pins the scan over every
+        // batch that keeps a mid-copy gap from reaching the pull, where a
+        // non-contiguous batch fails the read and the recovery retries it
+        // without end.
+        let batches = vec![
+            whole_batch(STORE_END, 10),
+            whole_batch(STORE_END + 10, 10),
+            whole_batch(STORE_END + 30, 10),
+        ];
+
+        let answer = answer_of(&read_with(batches, STORE_END + 39), STORE_END, SHADOW);
+
+        assert_eq!(
+            answer,
+            PeerAnswer::Gap {
+                first: STORE_END + 30,
+                end: STORE_END + 40
+            },
+            "a contiguous prefix before the gap is not taken as a tail the recovery can pull"
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, false),
+            TailChoice::Wait,
+            "without the loss accepted the recovery waits, rather than pulling into the gap and \
+             failing the read every few seconds without end"
+        );
+        assert_eq!(
+            choose(&[answer], STORE_END, true),
+            TailChoice::AcceptLoss,
+            "with the loss accepted the recovery restarts at the store's end below the gap"
+        );
+    }
 }
