@@ -405,6 +405,7 @@ fn resolve_connectors_api_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
 
     fn key(value: &str) -> String {
         value.to_string()
@@ -442,5 +443,30 @@ mod tests {
             Some(key("env"))
         );
         assert_eq!(resolve_connectors_api_key(None, None, Some(key(""))), None);
+    }
+
+    #[test]
+    fn given_removed_id_flags_when_creating_stream_or_topic_should_reject_them() {
+        for args in [
+            vec!["iggy", "stream", "create", "-s", "1", "prod"],
+            vec!["iggy", "stream", "create", "--stream-id", "1", "prod"],
+            vec![
+                "iggy", "topic", "create", "-t", "1", "prod", "events", "2", "none",
+            ],
+            vec![
+                "iggy",
+                "topic",
+                "create",
+                "--topic-id",
+                "1",
+                "prod",
+                "events",
+                "2",
+                "none",
+            ],
+        ] {
+            let error = IggyConsoleArgs::try_parse_from(&args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{args:?}");
+        }
     }
 }
