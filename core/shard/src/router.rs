@@ -44,7 +44,9 @@ use message_bus::{
 };
 use metadata::impls::metadata::PartitionPlacementView;
 use metadata::stm::migration::MigrationGate;
-use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
+use partitions::{
+    FatalCommit, IggyPartition, LocalEnvelope, PartitionIncarnation, PersistenceCompletion,
+};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::collections::{BTreeMap, VecDeque};
@@ -1866,7 +1868,7 @@ where
         }
     }
 
-    async fn on_clean_partition(
+    pub(crate) async fn on_clean_partition(
         &self,
         namespace: IggyNamespace,
         now: IggyTimestamp,
@@ -1893,43 +1895,46 @@ where
         // Pump-side: the single writer of partition state. The timer
         // task already resolved the retention decision off-pump, so
         // this only mutates, serialized with reads on the same loop.
-        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
-            let removal = partition
-                .clean_expired_segments(now, message_expiry, max_bytes)
-                .await;
-            if removal.segments > 0 {
-                // Any unlink invalidates what this shard is SERVING:
-                // the offer names files that are gone and the payload
-                // cache can answer from RAM without touching disk, so a
-                // puller would install deleted messages. Neither cache
-                // can notice on its own -- one is keyed on the
-                // partition's commit_op, which retention does not move,
-                // the other on a checksum over the deleted bytes.
-                self.drop_partition_transfer_state(namespace, partition);
-                tracing::debug!(
-                    shard = self.id,
-                    namespace_raw = namespace.inner(),
-                    segments = removal.segments,
-                    messages = removal.messages,
-                    "segment cleaner removed sealed segments"
-                );
-            }
-            if removal.budget_spent {
-                // The pass stopped on its per-frame budget with more to
-                // remove. Leaving the rest to the next interval tick
-                // caps reclaim at one budget per interval, which a
-                // producer outruns forever on small segments. Re-stage
-                // as a frame rather than looping, so the pump keeps
-                // interleaving consensus ticks between passes. This
-                // terminates: a pass re-arms only when MORE than a full
-                // budget was removable and it retires exactly the
-                // budget, so the backlog strictly shrinks; a pass held
-                // by the consumer barrier stops at or below the budget
-                // and does not re-arm at all.
-                self.request_clean_partition(namespace, now, message_expiry, max_bytes);
-            }
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        let removal = partition
+            .clean_expired_segments(now, message_expiry, max_bytes)
+            .await;
+        if removal.segments > 0 {
+            // Any unlink invalidates what this shard is SERVING:
+            // the offer names files that are gone and the payload
+            // cache can answer from RAM without touching disk, so a
+            // puller would install deleted messages. Neither cache
+            // can notice on its own -- one is keyed on the
+            // partition's commit_op, which retention does not move,
+            // the other on a checksum over the deleted bytes.
+            self.drop_partition_transfer_state(namespace, partition);
+            tracing::debug!(
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                segments = removal.segments,
+                messages = removal.messages,
+                "segment cleaner removed sealed segments"
+            );
         }
-        self.report_retention_start(namespace);
+        if removal.budget_spent {
+            // The pass stopped on its per-frame budget with more to
+            // remove. Leaving the rest to the next interval tick
+            // caps reclaim at one budget per interval, which a
+            // producer outruns forever on small segments. Re-stage
+            // as a frame rather than looping, so the pump keeps
+            // interleaving consensus ticks between passes. This
+            // terminates: a pass re-arms only when MORE than a full
+            // budget was removable and it retires exactly the
+            // budget, so the backlog strictly shrinks; a pass held
+            // by the consumer barrier stops at or below the budget
+            // and does not re-arm at all. The re-staged pass reports
+            // the start it reaches.
+            self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+        } else {
+            self.report_retention_start(namespace, partition);
+        }
     }
 
     /// Report this voter's first retained offset to the metadata primary when
@@ -1939,51 +1944,43 @@ where
     /// covers its promised range. Nothing is reported until the physical start
     /// passes the committed floor, and the floor rises only once every voter
     /// has reported, so a source whose copies diverge is still refused.
-    fn report_retention_start(&self, namespace: IggyNamespace)
+    ///
+    /// The report repeats on every pass while the start stays above the
+    /// floor. The metadata primary drops a repeat it already recorded, and
+    /// the repeat is what rebuilds its record after a restore.
+    fn report_retention_start(&self, namespace: IggyNamespace, partition: &IggyPartition<B, SB>)
     where
         M: RestorableMetadataStm,
     {
-        let Some((node, created_revision, configuration_epoch, start_offset)) = self
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .and_then(|partition| {
-                let consensus = partition.consensus();
-                (!consensus.is_learner()).then(|| {
-                    (
-                        consensus.node_id(),
-                        partition.created_revision(),
-                        consensus.configuration_epoch(),
-                        partition.migration_start_offset(),
-                    )
-                })
-            })
-        else {
+        let consensus = partition.consensus();
+        if consensus.is_learner() || !partition.expires_own_segments() {
             return;
-        };
-        let Some((committed_revision, committed_floor)) = self
+        }
+        let created_revision = partition.created_revision();
+        let start_offset = partition.migration_start_offset();
+        let Some((committed_revision, committed_start)) = self
             .plane
             .metadata()
             .mux_stm
             .streams()
-            .with_committed_partition(namespace, |partition| {
+            .with_committed_partition(namespace, |committed| {
                 (
-                    partition.created_revision,
-                    partition.migration_start_offset(),
+                    committed.created_revision,
+                    committed.migration_start_offset(),
                 )
             })
         else {
             return;
         };
-        if committed_revision != created_revision || start_offset <= committed_floor {
+        if committed_revision != created_revision || start_offset <= committed_start {
             return;
         }
         self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
-            ReportClusterTransitionRequest::MigrationRetentionStart {
+            ReportClusterTransitionRequest::RetentionStart {
                 namespace: namespace.inner(),
                 incarnation: created_revision,
-                configuration_epoch,
-                node,
+                configuration_epoch: consensus.configuration_epoch(),
+                node: consensus.node_id(),
                 start_offset,
             },
         ));

@@ -25,6 +25,7 @@ use crate::stm::cluster::tests::{
     resolved_request,
 };
 use crate::stm::consumer_group::ConsumerGroup;
+use crate::stm::retention_floor::RetentionFloor;
 use crate::stm::snapshot::{
     ACTIVATED_SNAPSHOT_FORMAT_VERSION, MIGRATION_SNAPSHOT_FORMAT_VERSION, MetadataSnapshot,
     Snapshot,
@@ -752,6 +753,31 @@ fn given_a_capturing_export_when_applying_should_refuse_a_catalog_change_and_adm
         Operation::JoinConsumerGroup,
         refused.code
     ));
+}
+
+#[test]
+fn given_a_capturing_export_when_reading_ready_retention_floors_should_hold_every_floor() {
+    let (mut inner, op) = activated();
+    let partition = &inner.items[0].topics[0].partitions[0];
+    let (incarnation, configuration_epoch) =
+        (partition.created_revision, partition.configuration_epoch);
+    for node in 0..3 {
+        let start = ReportClusterTransitionRequest::RetentionStart {
+            namespace: IggyNamespace::new(0, 0, 0).inner(),
+            incarnation,
+            configuration_epoch,
+            node,
+            start_offset: 20,
+        };
+        assert_eq!(report(&mut inner, start, op + u64::from(node)).code, 0);
+    }
+    assert_eq!(inner.ready_retention_floors(3).len(), 1);
+
+    let _export = begin(&mut inner, 1, 1, op + 3);
+    assert_eq!(
+        inner.ready_retention_floors(3),
+        Vec::<RetentionFloor>::new()
+    );
 }
 
 #[test]

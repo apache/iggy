@@ -273,12 +273,12 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
 ///
-/// Revision 22 adds the `MigrationRetentionStart` cluster transition report, by
+/// Revision 22 adds the `RetentionStart` cluster transition report, by
 /// which a voter tells the metadata primary the first offset it still retains
 /// after local retention trimmed its prefix. The metadata primary raises the
-/// partition's deletion floor to the lowest start every voter reports, so a
-/// source that retention trimmed equally on all voters covers its promised
-/// range. An earlier build cannot decode the report. It carries no snapshot
+/// partition's deletion floor to the offset below the lowest start every
+/// voter reports, so a source that retention trimmed equally on all voters
+/// covers its promised range. An earlier build cannot decode the report. It carries no snapshot
 /// state, so metadata and partition transfer formats are unchanged.
 pub const REPLICA_WIRE_REVISION: u32 = 22;
 

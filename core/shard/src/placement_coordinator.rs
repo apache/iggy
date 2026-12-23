@@ -29,8 +29,8 @@ use message_bus::MessageBus;
 use metadata::placement_plan::{PlacementPlan, PlacementWalk, group_movement, plan_slice};
 use metadata::stm::cluster::{ClusterState, metadata_target_quorum_check};
 use metadata::stm::placement_operation::PlacementRecord;
+use metadata::stm::retention_floor::RetentionFloor;
 use server_common::Message;
-use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
@@ -43,6 +43,14 @@ pub const PLACEMENT_PLAN_CHUNK: usize = 1024;
 /// How long a step stays proposed before the same step may go again. A
 /// committed step changes the operation's revision, so only a lost one waits.
 pub const PLACEMENT_STEP_RETRY: Duration = Duration::from_secs(2);
+/// How often the metadata primary walks the reported retention starts. The
+/// walk runs on the shard that drives metadata consensus, and a floor waits
+/// for every voter's cleaner pass anyway.
+pub const RETENTION_FLOOR_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a proposed deletion floor stays proposed before the same floor
+/// may go again. A committed floor forgets its reports, so only a lost one
+/// waits.
+pub const RETENTION_FLOOR_RETRY: Duration = Duration::from_secs(5);
 
 /// Shard 0 of the metadata primary: the steps it proposed and when.
 #[derive(Debug, Default)]
@@ -55,6 +63,8 @@ pub struct PlacementCoordinator {
     walks: BTreeMap<u64, PlacementWalk>,
     /// The view a handoff of the metadata primaryship left, and when.
     handoff: Option<(u32, Instant)>,
+    /// The deletion floors proposed from the voters' retention starts.
+    retention_floors: RetentionFloorProposals,
 }
 
 impl PlacementCoordinator {
@@ -73,6 +83,50 @@ impl PlacementCoordinator {
         if let Some(discarded) = self.proposed.remove(&operation_id) {
             let _: Option<PlacementWalk> = self.walks.insert(operation_id, discarded.previous_walk);
         }
+    }
+}
+
+/// When the retention starts are walked next, and per `(namespace,
+/// incarnation)` the floor proposed last and when.
+#[derive(Debug, Default)]
+struct RetentionFloorProposals {
+    next_walk: Option<Instant>,
+    proposed: BTreeMap<(u64, u64), (u64, Instant)>,
+}
+
+impl RetentionFloorProposals {
+    fn walk_due(&mut self, now: Instant) -> bool {
+        if self.next_walk.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.next_walk = Some(now + RETENTION_FLOOR_INTERVAL);
+        true
+    }
+
+    /// The floors of `ready` to propose at `now`: each one not proposed
+    /// within [`RETENTION_FLOOR_RETRY`]. Keeps a proposal only while its
+    /// partition is ready, so one that committed or is held is forgotten.
+    fn due(&mut self, ready: Vec<RetentionFloor>, now: Instant) -> Vec<RetentionFloor> {
+        let mut proposed = BTreeMap::new();
+        let mut due = Vec::new();
+        for floor in ready {
+            let key = (floor.namespace.inner(), floor.created_revision);
+            let at = match self.proposed.get(&key) {
+                Some(&(up_to_offset, at))
+                    if up_to_offset == floor.up_to_offset
+                        && now.saturating_duration_since(at) < RETENTION_FLOOR_RETRY =>
+                {
+                    at
+                }
+                _ => {
+                    due.push(floor);
+                    now
+                }
+            };
+            let _: Option<(u64, Instant)> = proposed.insert(key, (floor.up_to_offset, at));
+        }
+        self.proposed = proposed;
+        due
     }
 }
 
@@ -152,33 +206,23 @@ where
         if self.id != 0 || !consensus.is_primary() || !consensus_ready(consensus) {
             return;
         }
-        let replica_count = consensus.replica_count();
-        let pending: Vec<(IggyNamespace, u64, u64)> = metadata.mux_stm.streams().read(|inner| {
-            inner
-                .retention_starts
-                .reported_incarnations()
-                .filter_map(|(namespace_raw, incarnation)| {
-                    let namespace = IggyNamespace::from_raw(namespace_raw);
-                    let partition = inner.committed_partition(namespace)?;
-                    if partition.created_revision != incarnation {
-                        return None;
-                    }
-                    let members = partition.replica_set(replica_count);
-                    let up_to_offset = inner.retention_starts.ready_watermark(
-                        namespace_raw,
-                        incarnation,
-                        members.nodes(),
-                        partition.deleted_up_to_offset,
-                    )?;
-                    Some((namespace, incarnation, up_to_offset))
-                })
-                .collect()
-        });
-        for (namespace, created_revision, up_to_offset) in pending {
+        let now = self.bus.monotonic_now();
+        let floors = {
+            let mut coordinator = self.placement_coordinator.borrow_mut();
+            if !coordinator.retention_floors.walk_due(now) {
+                return;
+            }
+            let ready = metadata
+                .mux_stm
+                .streams()
+                .read(|inner| inner.ready_retention_floors(consensus.replica_count()));
+            coordinator.retention_floors.due(ready, now)
+        };
+        for floor in floors {
             self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
-                namespace,
-                created_revision,
-                up_to_offset,
+                namespace: floor.namespace,
+                created_revision: floor.created_revision,
+                up_to_offset: floor.up_to_offset,
             });
         }
     }
@@ -486,9 +530,11 @@ mod tests {
         METADATA_VIEW, REPLICAS, SOURCE, TARGET, TestShard, owner, owner_at,
     };
     use crate::primary_rebalance::{PROBE_INTERVAL, PROBE_TIMEOUT};
+    use crate::{LifecycleFrame, ShardFrame};
     use iggy_binary_protocol::PrimaryRebalanceKind;
     use journal::superblock::PingPongSuperblock;
     use metadata::impls::metadata::StreamsFrontend;
+    use server_common::sharding::IggyNamespace;
 
     const OPERATION: u64 = 51;
     const OPERATION_REVISION: u64 = 9;
@@ -504,6 +550,53 @@ mod tests {
         assert!(coordinator.plan_due(now + tick, 2));
         assert!(!coordinator.plan_due(now + PLACEMENT_PLAN_INTERVAL, 2));
         assert!(coordinator.plan_due(now + tick + PLACEMENT_PLAN_INTERVAL, 2));
+    }
+
+    #[compio::test]
+    async fn given_every_voter_reported_when_ticking_should_propose_the_floor_once_per_retry() {
+        let (shard, inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let streams = shard.plane.metadata().mux_stm.streams();
+        streams.seed_namespace(namespace, namespace.inner(), 0);
+        let incarnation = streams.created_revision_for_namespace(namespace).unwrap();
+        for node in 0..REPLICAS {
+            let start = ReportClusterTransitionRequest::RetentionStart {
+                namespace: namespace.inner(),
+                incarnation,
+                configuration_epoch: 0,
+                node,
+                start_offset: 20,
+            };
+            streams.seed_cluster_report(start, 10 + u64::from(node));
+        }
+        let proposed = || {
+            let mut floors = Vec::new();
+            while let Ok(frame) = inbox.try_recv() {
+                if let ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                    MetadataSubmit::RetentionTruncate {
+                        namespace: proposed,
+                        created_revision,
+                        up_to_offset,
+                    },
+                )) = frame
+                {
+                    floors.push((proposed, created_revision, up_to_offset));
+                }
+            }
+            floors
+        };
+        let start = shard.bus.monotonic_now();
+
+        shard.tick_retention_floor_commit();
+        assert_eq!(proposed(), [(namespace, incarnation, 19)]);
+        shard.tick_retention_floor_commit();
+        shard.bus.now.set(Some(start + RETENTION_FLOOR_INTERVAL));
+        shard.tick_retention_floor_commit();
+        assert_eq!(proposed(), [], "the proposed floor waits for its commit");
+
+        shard.bus.now.set(Some(start + RETENTION_FLOOR_RETRY));
+        shard.tick_retention_floor_commit();
+        assert_eq!(proposed(), [(namespace, incarnation, 19)]);
     }
 
     #[compio::test]

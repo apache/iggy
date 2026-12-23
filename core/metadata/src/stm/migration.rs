@@ -2179,7 +2179,7 @@ impl ClusterState {
                 ),
             ),
             ReportClusterTransitionRequest::MigrationExpired { .. }
-            | ReportClusterTransitionRequest::MigrationRetentionStart { .. }
+            | ReportClusterTransitionRequest::RetentionStart { .. }
             | ReportClusterTransitionRequest::BindStaticDisk { .. }
             | ReportClusterTransitionRequest::CutCommitted { .. }
             | ReportClusterTransitionRequest::MoveAbandoned { .. }

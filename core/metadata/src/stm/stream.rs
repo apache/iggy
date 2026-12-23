@@ -251,9 +251,9 @@ impl Partition {
     /// Earliest offset allowed across a migration even when a consumer delays local trimming.
     #[must_use]
     pub const fn migration_start_offset(&self) -> u64 {
-        match self.deleted_up_to_offset {
-            0 => 0,
-            last => last.saturating_add(1),
+        match self.delete_watermark() {
+            None => 0,
+            Some(last) => last.saturating_add(1),
         }
     }
 
@@ -1970,6 +1970,8 @@ impl StreamsInner {
             self.cluster
                 .migration
                 .retire_partition(namespace.inner(), partition.created_revision);
+            self.retention_starts
+                .forget(namespace.inner(), partition.created_revision);
             self.recent_partition_changes.push(
                 self.revision,
                 PartitionChange {
@@ -2127,6 +2129,8 @@ impl StreamsInner {
             .is_some_and(Topic::skips_object_deletes);
         self.placement_index.remove(&before);
         self.placement_index.insert(&after);
+        self.retention_starts
+            .forget(namespace.inner(), partition_incarnation);
         self.revision = self.revision.wrapping_add(1);
         self.recent_partition_changes.push(
             self.revision,

@@ -310,7 +310,7 @@ wire_code_enum! {
         /// Abort an undecided export at its original deadline.
         MigrationExpired = 34,
         /// A voter reports the first offset it still retains after local retention.
-        MigrationRetentionStart = 35,
+        RetentionStart = 35,
     }
 }
 
@@ -677,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             WireClusterTransitionKind::from_code(35).unwrap(),
-            WireClusterTransitionKind::MigrationRetentionStart
+            WireClusterTransitionKind::RetentionStart
         );
         assert!(WireClusterTransitionKind::from_code(36).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());

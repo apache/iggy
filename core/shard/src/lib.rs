@@ -479,13 +479,14 @@ pub enum MetadataSubmit {
     /// A `SegmentDelete` query that another node sent. Shard 0 resolves it and
     /// answers that node.
     ForwardedSegmentDelete(Message<SegmentDeleteHeader>),
-    /// The primary of a tiered partition decided that retention removes its
-    /// segments up to `up_to_offset`. Shard 0 commits that as a
+    /// Retention removes the segments of a partition up to `up_to_offset`,
+    /// as the primary of a tiered partition decided or as every voter's
+    /// reported retained start shows. Shard 0 commits that as a
     /// `TruncatePartition` when this node leads the metadata group, and
     /// relays it to the node that does otherwise. No reply: the next timed
     /// pass decides again.
     RetentionTruncate {
-        /// The tiered partition.
+        /// The partition.
         namespace: IggyNamespace,
         /// The incarnation the offset was read from. Slab ids are reused
         /// after a delete, so the namespace alone can name a later partition.

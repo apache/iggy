@@ -1766,6 +1766,15 @@ fn given_a_relayed_transition_report_when_it_speaks_for_another_node_should_refu
     };
     assert!(reports_for_itself(&bound_release(BACKUP), BACKUP));
     assert!(!reports_for_itself(&bound_release(2), BACKUP));
+    let retention_start = |node| ReportClusterTransitionRequest::RetentionStart {
+        namespace: 1,
+        incarnation: 7,
+        configuration_epoch: 0,
+        node,
+        start_offset: 20,
+    };
+    assert!(reports_for_itself(&retention_start(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&retention_start(2), BACKUP));
 
     let placement = ReportClusterTransitionRequest::AdvancePlacement {
         operation_id: 9,

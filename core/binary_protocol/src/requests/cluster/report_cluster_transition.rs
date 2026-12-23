@@ -50,8 +50,8 @@ use std::borrow::Cow;
 ///                         [node:1][disk:16]
 /// MigrationUnsealed: [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
 ///                    [node:1][unseal_op:8]
-/// MigrationRetentionStart: [namespace:8][incarnation:8][configuration_epoch:8]
-///                    [node:1][start_offset:8]
+/// RetentionStart: [namespace:8][incarnation:8][configuration_epoch:8]
+///                 [node:1][start_offset:8]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
@@ -305,7 +305,7 @@ pub enum ReportClusterTransitionRequest {
     /// A voter reports the first offset it still holds after local retention
     /// trimmed its prefix, so the metadata primary can raise the deletion
     /// floor to the offset every voter has already dropped.
-    MigrationRetentionStart {
+    RetentionStart {
         /// Packed namespace of the partition group.
         namespace: u64,
         /// Group creation revision.
@@ -454,7 +454,7 @@ const FINISH_ACTIVATION_SIZE: usize = 8;
 const MIGRATION_PRODUCER_STATE_SIZE: usize = 8 * 4 + 1 + 16;
 const MIGRATION_SEALED_SIZE: usize = 8 * 7 + 1 + 16 * 2;
 const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
-const MIGRATION_RETENTION_START_SIZE: usize = 8 * 3 + 1 + 8;
+const RETENTION_START_SIZE: usize = 8 * 3 + 1 + 8;
 
 impl ReportClusterTransitionRequest {
     /// Discriminant that precedes the report on the wire.
@@ -486,9 +486,7 @@ impl ReportClusterTransitionRequest {
                 WireClusterTransitionKind::MigrationProducerState
             }
             Self::MigrationUnsealed { .. } => WireClusterTransitionKind::MigrationUnsealed,
-            Self::MigrationRetentionStart { .. } => {
-                WireClusterTransitionKind::MigrationRetentionStart
-            }
+            Self::RetentionStart { .. } => WireClusterTransitionKind::RetentionStart,
         }
     }
 
@@ -513,7 +511,7 @@ impl ReportClusterTransitionRequest {
                     | MIGRATION_PRODUCER_STATE_SIZE
                     | MIGRATION_SEALED_SIZE
                     | MIGRATION_UNSEALED_SIZE
-                    | MIGRATION_RETENTION_START_SIZE
+                    | RETENTION_START_SIZE
             )
         )
     }
@@ -564,7 +562,7 @@ impl ReportClusterTransitionRequest {
             | Self::MigrationProducerState { .. }
             | Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
-            | Self::MigrationRetentionStart { .. }
+            | Self::RetentionStart { .. }
             | Self::AdvancePlacement { .. } => None,
         }
     }
@@ -618,7 +616,7 @@ impl ReportClusterTransitionRequest {
             Self::MigrationProducerState { .. } => MIGRATION_PRODUCER_STATE_SIZE,
             Self::MigrationSealed { .. } => MIGRATION_SEALED_SIZE,
             Self::MigrationUnsealed { .. } => MIGRATION_UNSEALED_SIZE,
-            Self::MigrationRetentionStart { .. } => MIGRATION_RETENTION_START_SIZE,
+            Self::RetentionStart { .. } => RETENTION_START_SIZE,
         }
     }
 }
@@ -898,7 +896,7 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u8(node);
                 buf.put_u64_le(unseal_op);
             }
-            Self::MigrationRetentionStart {
+            Self::RetentionStart {
                 namespace,
                 incarnation,
                 configuration_epoch,
@@ -1140,7 +1138,7 @@ impl WireDecode for ReportClusterTransitionRequest {
                 node: check_node_id(read_u8(buf, at + 32)?, at + 32)?,
                 unseal_op: read_u64_le(buf, at + 33)?,
             },
-            WireClusterTransitionKind::MigrationRetentionStart => Self::MigrationRetentionStart {
+            WireClusterTransitionKind::RetentionStart => Self::RetentionStart {
                 namespace: read_u64_le(buf, at)?,
                 incarnation: read_u64_le(buf, at + 8)?,
                 configuration_epoch: read_u64_le(buf, at + 16)?,
@@ -1361,7 +1359,7 @@ mod tests {
                 node: 2,
                 unseal_op: 10,
             },
-            ReportClusterTransitionRequest::MigrationRetentionStart {
+            ReportClusterTransitionRequest::RetentionStart {
                 namespace: 0x0304,
                 incarnation: 6,
                 configuration_epoch: 7,

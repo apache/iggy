@@ -915,8 +915,9 @@ where
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
-    /// retention of a tiered topic, decided by the partition primary), not by
-    /// a client `DeleteSegments`.
+    /// retention of a tiered topic, decided by the partition primary, or a
+    /// deletion floor every voter's retained start covers), not by a client
+    /// `DeleteSegments`.
     ///
     /// Same in-process path as the PAT cleaner's delete: the reserved
     /// internal client `0`, no request preflight, no receipt. The watermark

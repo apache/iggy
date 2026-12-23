@@ -895,6 +895,8 @@ mod peer_copies;
 
 mod peer_manifest_follows;
 
+mod retention_starts;
+
 mod segment_uploads;
 
 mod tier_service_uploads;

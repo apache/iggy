@@ -517,11 +517,7 @@ where
         // log of a partition that follows another cluster's. The primary of
         // a `geo_link` partition decides too, tiered or not, because the
         // peers that pull it hold its retention.
-        if self.commits_retention()
-            || self.peer_log.is_some()
-            || self.migration_seal().is_some()
-            || self.imports_open()
-        {
+        if self.retention_decided_elsewhere() {
             return SegmentRemoval::default();
         }
         // Its segments hold placed batches, whose size and age say nothing
@@ -1151,6 +1147,23 @@ where
             .tiering
             .as_ref()
             .map(|pending| pending.prefix)
+    }
+
+    /// Whether this replica's own retention pass decides what leaves its log
+    /// by the topic's limits, so its first retained offset is one that the
+    /// metadata floor can follow. A committed truncation, the long-term log,
+    /// another cluster's manifests, a migration seal or an open import decide
+    /// it otherwise, and their local start says nothing of what is readable.
+    #[must_use]
+    pub fn expires_own_segments(&self) -> bool {
+        !self.retention_decided_elsewhere() && !self.keeps_long_term_log()
+    }
+
+    fn retention_decided_elsewhere(&self) -> bool {
+        self.commits_retention()
+            || self.peer_log.is_some()
+            || self.migration_seal().is_some()
+            || self.imports_open()
     }
 
     /// Whether the primary commits what retention removes from this
