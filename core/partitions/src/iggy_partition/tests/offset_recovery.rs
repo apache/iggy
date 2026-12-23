@@ -446,6 +446,7 @@ async fn given_ack_scan_before_deferred_truncation_when_resynchronizing_should_r
         assert_eq!(discarded_op, installed_op + 1);
 
         partition.consensus.set_view(1);
+        partition.consensus.mark_superblock_durable(1, 0);
         let stale_ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
             .transmute_header(|_, header: &mut PrepareOkHeader| {
                 header.command = Command::PrepareOk;

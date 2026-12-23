@@ -346,7 +346,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Only the metadata replica records its recovery: a partition copy is fenced
     /// again from its own files on every load, so the record would cost two
     /// superblock writes per restarted copy and change nothing.
-    pub(super) const fn storage_recovering_needs_persist(&self) -> bool {
+    #[must_use]
+    pub const fn storage_recovering_needs_persist(&self) -> bool {
         self.group == METADATA_GROUP
             && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }
