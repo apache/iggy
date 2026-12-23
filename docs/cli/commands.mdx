@@ -258,9 +258,9 @@ iggy user grant operator -g r_usr -s 1:s_msg
 iggy user revoke operator -s 1:s_msg
 ```
 
-`user revoke` with a stream ID on its own (`-s 1`) removes all of the user's permissions for the stream and its topics, and a topic ID without permissions (`-s 1#2`) removes only those for the topic. `user grant` rejects both forms. `user revoke` removes only the permissions you name, so a broader one can still allow the same action, see [How permissions cascade](/docs/server/security#how-permissions-cascade).
+`user revoke` with a stream ID on its own (`-s 1`) removes all of the user's permissions for the stream and its topics, and a topic ID without permissions (`-s 1#2`) removes only those for the topic. `user grant` rejects both forms. `user revoke` removes only the permissions you name, so any other grant that covers the action still allows it, whether broader or narrower: after `user revoke u -s 1:p_msg` a `1#2:p_msg` grant still lets the user poll topic 2 of stream 1. See the [permission matrix](/docs/server/security#permission-matrix) and [How permissions cascade](/docs/server/security#how-permissions-cascade).
 
-Both commands read the current permissions and send the full set back, so if another admin changes the same user's permissions in between, the later write wins. In a cluster, a node that lags behind can return slightly older permissions, and the command then writes them back.
+Both commands read the current permissions and send the full set back if it changed, so if another admin changes the same user's permissions in between, the later write wins. If a stream or topic that the user has permissions for is deleted in between and a new one takes its ID, the user gets those permissions on the new one. Do not delete and recreate streams or topics while you run these commands. In a cluster, a node that lags behind can return older permissions. The command then writes those back, which can apply them to a recently recreated stream or topic, or prints `unchanged` even when the latest permissions differ.
 
 ## pat
 
