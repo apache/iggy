@@ -610,14 +610,19 @@ fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_th
 }
 
 #[test]
-fn given_a_fenced_partition_when_read_should_stop_for_good() {
+fn given_a_fenced_read_when_the_origin_may_be_lagging_should_back_off_and_read_again() {
     let mut follow = PartitionFollow::new();
 
+    // An origin node whose metadata lags the create of a recreated topic
+    // fences a read of the new incarnation, though its history is only
+    // behind, not gone. One fence can no longer stop the pull for good: it
+    // backs off and reads again until the origin serves it, or the scan
+    // drops the member once the origin retires it.
     let step = read(&mut follow, 10, failed(LinkError::Fenced));
 
     assert!(step.handovers.is_empty());
-    assert_eq!(step.next, NextRead::Never);
-    assert_eq!(follow.state(), PullState::Fenced);
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.state(), PullState::WaitingForLink);
 }
 
 #[test]
