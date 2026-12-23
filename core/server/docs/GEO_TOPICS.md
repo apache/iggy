@@ -1637,6 +1637,8 @@ peer](#keep-a-copy-of-a-peer).
   until the position is bound to it.
 - Deleting a group in one cluster stores a tombstone for its name, which keeps its old position
   from coming back from the other clusters. The other clusters keep their groups of that name.
+  The leader of a partition stores the tombstone only once its node's metadata holds the delete.
+  A new leader whose metadata has not caught up with the group's creation keeps its position.
 - Membership, generations and partition assignments do not move. Consumers join and rebalance in
   the cluster they connect to.
 - A consumer that reads the topic with its shadow topics joins an ordinary group of its name on

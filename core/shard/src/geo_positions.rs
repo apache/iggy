@@ -972,7 +972,7 @@ where
                         .map(|linked| (linked.local, true)),
                 )
                 .collect();
-            let groups: BTreeMap<(usize, usize), Vec<LocalGroup>> = logs
+            let groups: BTreeMap<(usize, usize), (Vec<LocalGroup>, u64)> = logs
                 .iter()
                 .filter_map(|(local, linked)| {
                     let topic = inner
@@ -984,7 +984,10 @@ where
                     if *linked {
                         groups.retain(|group| !is_link_group_name(&group.name));
                     }
-                    Some(((local.stream_id, local.topic_id), groups))
+                    Some((
+                        (local.stream_id, local.topic_id),
+                        (groups, topic.next_consumer_group_id),
+                    ))
                 })
                 .collect();
             (logs, groups)
@@ -997,9 +1000,11 @@ where
             if scope.is_some_and(|topics| !topics.contains(&(local.stream_id, local.topic_id))) {
                 continue;
             }
-            let local_groups = groups
+            let (local_groups, next_group_id) = groups
                 .get(&(local.stream_id, local.topic_id))
-                .map_or(&[][..], Vec::as_slice);
+                .map_or((&[][..], 0), |(groups, next_group_id)| {
+                    (groups.as_slice(), *next_group_id)
+                });
             for (partition_id, namespace, created_revision) in &local.partitions {
                 let Some(partition) = partitions
                     .get_by_ns(namespace)
@@ -1014,7 +1019,7 @@ where
                     continue;
                 }
                 if !in_flight.contains(namespace) {
-                    let notes = partition.geo_notes(local_groups);
+                    let notes = partition.geo_notes(local_groups, next_group_id);
                     if !notes.is_empty() {
                         proposals.push((*namespace, NOTE_GEO_POSITIONS, encode_notes(&notes)));
                     }
@@ -1054,14 +1059,14 @@ where
         {
             return;
         }
-        let Some(groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
+        let Some((groups, next_group_id)) = self.plane.metadata().mux_stm.streams().read(|inner| {
             let stream = inner.items.get(namespace.stream_id())?;
             let topic = stream.topics.get(namespace.topic_id())?;
             let mut groups = topic_groups(topic);
             if holds_link_log(stream, topic) {
                 groups.retain(|group| !is_link_group_name(&group.name));
             }
-            Some(groups)
+            Some((groups, topic.next_consumer_group_id))
         }) else {
             return;
         };
@@ -1073,7 +1078,7 @@ where
             else {
                 return;
             };
-            partition.geo_notes(&groups)
+            partition.geo_notes(&groups, next_group_id)
         };
         if !notes.is_empty() {
             self.propose_geo_commands(
