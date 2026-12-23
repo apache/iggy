@@ -42,19 +42,22 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::future::join_all;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, IggyExpiry, IggyTimestamp};
-use iggy_object_store::PartitionManifest;
+use iggy_object_store::{ManifestSegment, PartitionManifest};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use partitions::{DiskIndexFiles, IndexFiles, MissingSegment, RemoteObjects};
+use partitions::peer_manifests::PeerManifestCommitError;
+use partitions::{
+    DiskIndexFiles, IggyPartition, IndexFiles, MissingSegment, PeerManifestRefusal, RemoteObjects,
+};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
@@ -82,6 +85,35 @@ pub struct ListedPeerManifest {
     pub etag: String,
 }
 
+/// Which peer streams a listing can prune when a partition is absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerManifestCoverage {
+    /// A regular pass covers every stream except those whose listing failed.
+    Full {
+        /// Streams whose previous manifests must be kept.
+        failed: BTreeSet<u64>,
+    },
+    /// An early refresh covers only streams it successfully listed.
+    Early {
+        /// Streams whose listing succeeded, even if it returned no keys.
+        listed: BTreeSet<u64>,
+    },
+}
+
+impl PeerManifestCoverage {
+    /// A full pass without any failures.
+    pub const ALL: Self = Self::Full {
+        failed: BTreeSet::new(),
+    };
+
+    fn covers(&self, stream_id: u64) -> bool {
+        match self {
+            Self::Full { failed } => !failed.contains(&stream_id),
+            Self::Early { listed } => listed.contains(&stream_id),
+        }
+    }
+}
+
 /// Payload for [`LifecycleFrame::PeerManifestsListed`].
 pub struct ListedPeerManifests {
     /// The geo peer whose listing found the manifests.
@@ -90,9 +122,8 @@ pub struct ListedPeerManifests {
     pub now: IggyTimestamp,
     /// The monotonic time when shard 0 started the listing pass.
     pub listed_at: u64,
-    /// Peer stream IDs covered by an early subset listing, or `None` when
-    /// the listing covered every wanted stream of `origin`.
-    pub listed_streams: Option<Vec<u64>>,
+    /// The peer streams covered by this pass.
+    pub coverage: PeerManifestCoverage,
     /// The manifests that the listing found.
     pub manifests: Vec<ListedPeerManifest>,
 }
@@ -148,13 +179,19 @@ enum MissingObjectState {
 }
 
 impl MissingObjects {
-    fn settle(&mut self, manifest: &PartitionManifest, listed_at: u64) {
+    fn settle(
+        &mut self,
+        manifest: &PartitionManifest,
+        listed_at: u64,
+        refusal: Option<&RefusedManifest>,
+    ) {
         self.segments.retain(|segment, state| {
-            if !lists_segment(manifest, *segment) {
+            let Some(entry) = listed_segment(manifest, *segment) else {
                 return false;
-            }
+            };
             if let MissingObjectState::RefreshPending { requested_at } = state
                 && listed_at >= *requested_at
+                && !refusal.is_some_and(|refused| refused.can_retry(entry))
             {
                 *state = MissingObjectState::Exhausted;
             }
@@ -163,17 +200,62 @@ impl MissingObjects {
     }
 }
 
-fn lists_segment(manifest: &PartitionManifest, segment: MissingSegment) -> bool {
-    let Ok(index) = manifest
+fn listed_segment(
+    manifest: &PartitionManifest,
+    segment: MissingSegment,
+) -> Option<&ManifestSegment> {
+    let index = manifest
         .segments
         .binary_search_by_key(&segment.start_offset, |entry| entry.start_offset)
-    else {
-        return false;
-    };
-    manifest
+        .ok()?;
+    let entry = &manifest.segments[index];
+    (manifest
         .segments_keyed_by_both_offsets
-        .then_some(manifest.segments[index].end_offset)
-        == segment.keyed_end_offset
+        .then_some(entry.end_offset)
+        == segment.keyed_end_offset)
+        .then_some(entry)
+}
+
+struct RefusedManifest {
+    etag: String,
+    retryable_offsets: Vec<(u64, u64)>,
+}
+
+impl RefusedManifest {
+    fn new(etag: String, manifest: &PartitionManifest, error: PeerManifestCommitError) -> Self {
+        let mut retryable_offsets = Vec::new();
+        if !matches!(
+            error,
+            PeerManifestCommitError::Refused(
+                PeerManifestRefusal::Diverged { .. }
+                    | PeerManifestRefusal::OtherIncarnation { .. }
+                    | PeerManifestRefusal::KeyScheme { .. }
+            )
+        ) {
+            for entry in &manifest.segments {
+                if let Some((_, end)) = retryable_offsets.last_mut()
+                    && entry.start_offset.checked_sub(1) == Some(*end)
+                {
+                    *end = entry.end_offset;
+                } else {
+                    retryable_offsets.push((entry.start_offset, entry.end_offset));
+                }
+            }
+        }
+        Self {
+            etag,
+            retryable_offsets,
+        }
+    }
+
+    fn can_retry(&self, segment: &ManifestSegment) -> bool {
+        let index = self
+            .retryable_offsets
+            .partition_point(|&(_, end)| end < segment.start_offset);
+        self.retryable_offsets
+            .get(index)
+            .is_some_and(|&(start, end)| start <= segment.start_offset && end >= segment.end_offset)
+    }
 }
 
 struct ProposedManifest {
@@ -193,7 +275,7 @@ struct Follow {
     proposed: Option<ProposedManifest>,
     /// The etag of a manifest that the peer log refused. The shard reads it
     /// again only once the etag changes.
-    refused: Option<String>,
+    refused: Option<RefusedManifest>,
     /// When a listing first found an etag the partition has not committed,
     /// in microseconds since the Unix epoch.
     behind_since: Option<u64>,
@@ -280,7 +362,7 @@ where
             objects.created_revision = created_revision;
         }
         if let Some(committed) = partition.committed_peer_manifest() {
-            if !lists_segment(committed, segment) {
+            if listed_segment(committed, segment).is_none() {
                 return IggyError::TransientNotAccepted;
             }
             if let Some(follow) = self
@@ -291,7 +373,7 @@ where
                 && follow.created_revision == created_revision
                 && let Some(listed_at) = follow.observe_commit(committed)
             {
-                objects.settle(committed, listed_at);
+                objects.settle(committed, listed_at, None);
             }
         }
         match objects.segments.entry(segment) {
@@ -337,7 +419,7 @@ where
                 if let Some(manifest) = partition.committed_peer_manifest() {
                     objects
                         .segments
-                        .retain(|segment, _| lists_segment(manifest, *segment));
+                        .retain(|segment, _| listed_segment(manifest, *segment).is_some());
                 }
                 !objects.segments.is_empty()
             });
@@ -370,21 +452,20 @@ where
             origin,
             now,
             self.bus.monotonic_micros(),
-            None,
+            PeerManifestCoverage::ALL,
             manifests,
         );
     }
 
     /// Hand shard `shard` the manifests from a listing of `origin` started at
-    /// monotonic timestamp `listed_at`. `listed_streams` names the peer stream
-    /// IDs covered by an early subset pass, or `None` for a full pass.
+    /// monotonic timestamp `listed_at` with the given stream coverage.
     pub fn send_peer_manifests_listed_for(
         &self,
         shard: u16,
         origin: String,
         now: IggyTimestamp,
         listed_at: u64,
-        listed_streams: Option<Vec<u64>>,
+        coverage: PeerManifestCoverage,
         manifests: Vec<ListedPeerManifest>,
     ) {
         let Some(sender) = self.senders.get(usize::from(shard)) else {
@@ -397,7 +478,7 @@ where
                     origin,
                     now,
                     listed_at,
-                    listed_streams,
+                    coverage,
                     manifests,
                 }),
             )))
@@ -411,7 +492,7 @@ where
         origin: &str,
         now: IggyTimestamp,
         listed_at: u64,
-        listed_streams: Option<&[u64]>,
+        coverage: &PeerManifestCoverage,
         manifests: Vec<ListedPeerManifest>,
     ) where
         MJ: JournalHandle,
@@ -438,15 +519,12 @@ where
         let partitions = self.plane.partitions();
         let mut follows = self.peer_manifest_follows.follows.borrow_mut();
         let mut reads = Vec::new();
-        let covers_stream = |peer_stream_id: u64| {
-            listed_streams.is_none_or(|streams| streams.contains(&peer_stream_id))
-        };
         // A partition that left the listing, or whose primary moved away,
         // starts afresh when it comes back. Subset listings only prune streams
         // that were actually listed.
         follows.retain(|namespace, follow| {
             follow.origin != origin
-                || !covers_stream(follow.peer_stream_id)
+                || !coverage.covers(follow.peer_stream_id)
                 || listed
                     .get(namespace)
                     .is_some_and(|manifest| manifest.created_revision == follow.created_revision)
@@ -478,26 +556,27 @@ where
             follow.created_revision = manifest.created_revision;
             if let Some(committed) = partition.committed_peer_manifest() {
                 if let Some(started) = follow.observe_commit(committed) {
-                    self.settle_missing_objects(
-                        manifest.namespace,
-                        manifest.created_revision,
-                        committed,
-                        started,
-                    );
+                    self.settle_missing_objects(manifest.namespace, partition, started, None);
                 }
                 if follow.committed.as_ref() == Some(&manifest.etag) {
                     follow.behind_since = None;
-                    self.settle_missing_objects(
-                        manifest.namespace,
-                        manifest.created_revision,
-                        committed,
-                        listed_at,
-                    );
+                    self.settle_missing_objects(manifest.namespace, partition, listed_at, None);
                     continue;
                 }
             }
             let _: &mut u64 = follow.behind_since.get_or_insert(now.as_micros());
-            if follow.reading.is_some() || follow.refused.as_ref() == Some(&manifest.etag) {
+            if let Some(refused) = &follow.refused
+                && refused.etag == manifest.etag
+            {
+                self.settle_missing_objects(
+                    manifest.namespace,
+                    partition,
+                    listed_at,
+                    Some(refused),
+                );
+                continue;
+            }
+            if follow.reading.is_some() {
                 continue;
             }
             follow.reading = Some(listed_at);
@@ -535,15 +614,16 @@ where
     fn settle_missing_objects(
         &self,
         namespace: IggyNamespace,
-        created_revision: u64,
-        committed: &PartitionManifest,
+        partition: &IggyPartition<B, SB>,
         listed_at: u64,
+        refusal: Option<&RefusedManifest>,
     ) {
         let mut missing = self.peer_manifest_follows.missing_objects.borrow_mut();
         if let Some(objects) = missing.get_mut(&namespace)
-            && objects.created_revision == created_revision
+            && objects.created_revision == partition.created_revision()
+            && let Some(committed) = partition.committed_peer_manifest()
         {
-            objects.settle(committed, listed_at);
+            objects.settle(committed, listed_at, refusal);
         }
     }
 
@@ -631,15 +711,17 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
+        let namespace = finished.namespace;
+        let listed_at = finished.listed_at;
         let (requests, taken) = {
             let mut follows = self.peer_manifest_follows.follows.borrow_mut();
             let Some(follow) = follows
-                .get_mut(&finished.namespace)
+                .get_mut(&namespace)
                 .filter(|follow| follow.created_revision == finished.created_revision)
             else {
                 return;
             };
-            if follow.reading != Some(finished.listed_at) || follow.origin != finished.origin {
+            if follow.reading != Some(listed_at) || follow.origin != finished.origin {
                 return;
             }
             follow.reading = None;
@@ -650,7 +732,7 @@ where
                         .record_peer_manifest_read_failure(&finished.origin);
                     tracing::debug!(
                         shard = self.id,
-                        namespace_raw = finished.namespace.inner(),
+                        namespace_raw = namespace.inner(),
                         origin = finished.origin,
                         error,
                         "reading a peer manifest failed; the next listing reads it again"
@@ -658,17 +740,14 @@ where
                     return;
                 }
             };
-            if !self.peer_manifest_identity_matches(
-                &finished.origin,
-                finished.namespace,
-                finished.identity,
-            ) {
+            if !self.peer_manifest_identity_matches(&finished.origin, namespace, finished.identity)
+            {
                 return;
             }
             let Some(partition) = self
                 .plane
                 .partitions()
-                .get_by_ns(&finished.namespace)
+                .get_by_ns(&namespace)
                 .filter(|partition| partition.created_revision() == finished.created_revision)
                 .filter(|partition| partition.state_machines_current())
             else {
@@ -680,14 +759,7 @@ where
                     follow.committed = Some(finished.etag);
                     follow.behind_since = None;
                     follow.proposed = None;
-                    if let Some(committed) = partition.committed_peer_manifest() {
-                        self.settle_missing_objects(
-                            finished.namespace,
-                            finished.created_revision,
-                            committed,
-                            finished.listed_at,
-                        );
-                    }
+                    self.settle_missing_objects(namespace, partition, listed_at, None);
                     return;
                 }
                 Ok(requests) => {
@@ -698,7 +770,7 @@ where
                     follow.proposed = Some(ProposedManifest {
                         etag: finished.etag,
                         manifest,
-                        listed_at: finished.listed_at,
+                        listed_at,
                     });
                     (requests, taken)
                 }
@@ -706,20 +778,22 @@ where
                     self.metrics.record_peer_manifest_refused(&finished.origin);
                     tracing::warn!(
                         shard = self.id,
-                        namespace_raw = finished.namespace.inner(),
+                        namespace_raw = namespace.inner(),
                         origin = finished.origin,
                         etag = finished.etag,
                         %error,
                         "refused a peer manifest; the shadow partition keeps the log it has"
                     );
-                    follow.refused = Some(finished.etag);
+                    let refused = RefusedManifest::new(finished.etag, &manifest, error);
+                    self.settle_missing_objects(namespace, partition, listed_at, Some(&refused));
+                    follow.refused = Some(refused);
                     return;
                 }
             }
         };
         // The copy starts with the commit, so a shadow that serves what its
         // copy holds waits for the copy alone.
-        self.on_peer_manifest_taken(finished.namespace, finished.created_revision, &taken);
+        self.on_peer_manifest_taken(namespace, finished.created_revision, &taken);
         self.metrics
             .record_peer_manifest_commands(&finished.origin, requests.len());
         for request in requests {

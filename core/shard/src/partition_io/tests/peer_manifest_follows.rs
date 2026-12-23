@@ -19,16 +19,17 @@
 //! listing found changed and commits them.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use super::segment_uploads::{namespace, pumped, until};
 use super::*;
-use crate::ListedPeerManifest;
 use crate::peer_manifest_follows::{MANIFESTS_PER_PASS, PeerManifestSource, peer_manifest_passes};
 use crate::peers::{
     IdentityBracket, PeerIdentity, PeerStatus, PeerStore, PeerStores, SharedPeerStatus,
 };
 use crate::tier_service::TierServiceConfig;
+use crate::{ListedPeerManifest, PeerManifestCoverage};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::{GeoMode, IggyError};
@@ -543,7 +544,13 @@ async fn given_a_partition_that_follows_nothing_when_listed_should_read_nothing(
     )]);
 
     owner
-        .on_peer_manifests_listed(ORIGIN, IggyTimestamp::now(), 0, None, listed(&owner, "e1"))
+        .on_peer_manifests_listed(
+            ORIGIN,
+            IggyTimestamp::now(),
+            0,
+            &PeerManifestCoverage::ALL,
+            listed(&owner, "e1"),
+        )
         .await;
     compio::time::sleep(TASK_POLL_INTERVAL * 10).await;
 
@@ -636,6 +643,128 @@ fn miss(owner: &IoTestShard, segment: MissingSegment) -> IggyError {
 }
 
 #[compio::test]
+async fn given_a_permanent_refusal_when_a_segment_is_missing_should_exhaust_on_fresh_and_cached_etags()
+ {
+    let applied = manifest(2);
+    let mut divergent = applied.clone();
+    divergent.segments[0].size += 1;
+    let mut other_incarnation = applied.clone();
+    other_incarnation.prefix.created_revision += 1;
+    let mut other_scheme = applied.clone();
+    other_scheme.segments_keyed_by_both_offsets = true;
+    for refused in [divergent, other_incarnation, other_scheme] {
+        let (owner, store) = follower();
+        publish(&store, &applied).await;
+        pumped(&owner, async {
+            let now = IggyTimestamp::now();
+            owner.send_peer_manifests_listed(0, ORIGIN.to_owned(), now, listed(&owner, "e1"));
+            until(&owner, |owner| committed(owner).is_some()).await;
+            assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+
+            publish(&store, &refused).await;
+            owner.send_peer_manifests_listed(0, ORIGIN.to_owned(), now, listed(&owner, "e2"));
+            until(&owner, |owner| counts(owner).2 == 1).await;
+            assert_eq!(miss(&owner, FIRST), IggyError::TieredReadFailed);
+
+            let second = MissingSegment {
+                start_offset: 10,
+                ..FIRST
+            };
+            assert_eq!(miss(&owner, second), IggyError::TransientNotAccepted);
+            owner
+                .on_peer_manifests_listed(
+                    ORIGIN,
+                    now,
+                    0,
+                    &PeerManifestCoverage::ALL,
+                    listed(&owner, "e2"),
+                )
+                .await;
+            assert_eq!(miss(&owner, second), IggyError::TransientNotAccepted);
+            owner
+                .on_peer_manifests_listed(
+                    ORIGIN,
+                    now,
+                    owner.bus.monotonic_micros(),
+                    &PeerManifestCoverage::ALL,
+                    listed(&owner, "e2"),
+                )
+                .await;
+            assert_eq!(miss(&owner, second), IggyError::TieredReadFailed);
+            assert_eq!(counts(&owner), (0, 2, 1));
+            assert_eq!(committed(&owner).as_ref(), Some(&applied));
+        })
+        .await;
+    }
+}
+
+#[compio::test]
+async fn given_a_regressing_manifest_when_segments_are_missing_should_exhaust_only_lost_offsets() {
+    let (owner, store) = follower();
+    publish(&store, &manifest(2)).await;
+    pumped(&owner, async {
+        let now = IggyTimestamp::now();
+        owner.send_peer_manifests_listed(0, ORIGIN.to_owned(), now, listed(&owner, "e1"));
+        until(&owner, |owner| committed(owner).is_some()).await;
+        let second = MissingSegment {
+            start_offset: 10,
+            ..FIRST
+        };
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        assert_eq!(miss(&owner, second), IggyError::TransientNotAccepted);
+        publish(&store, &manifest(1)).await;
+        owner.send_peer_manifests_listed(0, ORIGIN.to_owned(), now, listed(&owner, "e2"));
+        until(&owner, |owner| counts(owner).2 == 1).await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        assert_eq!(miss(&owner, second), IggyError::TieredReadFailed);
+    })
+    .await;
+}
+
+#[compio::test]
+async fn given_a_lagging_stream_when_a_full_pass_partly_fails_should_prune_only_unwanted_follows() {
+    let (owner, _store) = follower();
+    let start = IggyTimestamp::from(1_000_000_u64);
+    owner
+        .on_peer_manifests_listed(
+            ORIGIN,
+            start,
+            1,
+            &PeerManifestCoverage::ALL,
+            listed(&owner, "e1"),
+        )
+        .await;
+
+    let check_lag = |behind: u64, seconds: u64| {
+        let scrape = owner.metrics().scrape();
+        assert!(scrape.contains(&format!(
+            "geo_shadow_partitions_behind{{origin=\"{ORIGIN}\"}} {behind}\n"
+        )));
+        assert!(scrape.contains(&format!(
+            "geo_shadow_manifest_lag_seconds{{origin=\"{ORIGIN}\"}} {seconds}\n"
+        )));
+    };
+    check_lag(1, 0);
+    let early = PeerManifestCoverage::Early {
+        listed: BTreeSet::from([8]),
+    };
+    let failed = |stream_id| PeerManifestCoverage::Full {
+        failed: BTreeSet::from([stream_id]),
+    };
+    for (second, coverage, behind, lag) in [
+        (2, early, 1, 1),
+        (3, failed(PEER_PREFIX.stream_id), 1, 2),
+        (4, failed(8), 0, 0),
+    ] {
+        let now = IggyTimestamp::from(second * 1_000_000);
+        owner
+            .on_peer_manifests_listed(ORIGIN, now, second, &coverage, Vec::new())
+            .await;
+        check_lag(behind, lag);
+    }
+}
+
+#[compio::test]
 async fn given_a_missing_origin_object_when_the_listing_omits_the_partition_should_retry() {
     let (owner, store, status) = follower_through(|store| store);
     publish(&store, &manifest(2)).await;
@@ -655,15 +784,35 @@ async fn given_a_missing_origin_object_when_the_listing_omits_the_partition_shou
         let now = IggyTimestamp::now();
         let listed_at = owner.bus.monotonic_micros();
         owner
-            .on_peer_manifests_listed(ORIGIN, now, listed_at, Some(&[8]), Vec::new())
+            .on_peer_manifests_listed(
+                ORIGIN,
+                now,
+                listed_at,
+                &PeerManifestCoverage::Early {
+                    listed: BTreeSet::from([8]),
+                },
+                Vec::new(),
+            )
             .await;
         assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
         owner
-            .on_peer_manifests_listed(ORIGIN, now, listed_at, None, Vec::new())
+            .on_peer_manifests_listed(
+                ORIGIN,
+                now,
+                listed_at,
+                &PeerManifestCoverage::ALL,
+                Vec::new(),
+            )
             .await;
         assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
         owner
-            .on_peer_manifests_listed(ORIGIN, now, 0, None, listed(&owner, "e1"))
+            .on_peer_manifests_listed(
+                ORIGIN,
+                now,
+                0,
+                &PeerManifestCoverage::ALL,
+                listed(&owner, "e1"),
+            )
             .await;
         until(&owner, |owner| {
             owner.inbox_len() == 0 && counts(owner).1 == 2
@@ -672,7 +821,13 @@ async fn given_a_missing_origin_object_when_the_listing_omits_the_partition_shou
         compio::time::sleep(TASK_POLL_INTERVAL * 10).await;
         assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
         owner
-            .on_peer_manifests_listed(ORIGIN, now, listed_at, None, listed(&owner, "e1"))
+            .on_peer_manifests_listed(
+                ORIGIN,
+                now,
+                listed_at,
+                &PeerManifestCoverage::ALL,
+                listed(&owner, "e1"),
+            )
             .await;
         assert_eq!(miss(&owner, FIRST), IggyError::TieredReadFailed);
         assert!(status.take_manifest_refresh_streams().is_empty());

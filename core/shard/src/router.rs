@@ -1530,17 +1530,11 @@ where
                     origin,
                     now,
                     listed_at,
-                    listed_streams,
+                    coverage,
                     manifests,
                 } = *listed;
-                self.on_peer_manifests_listed(
-                    &origin,
-                    now,
-                    listed_at,
-                    listed_streams.as_deref(),
-                    manifests,
-                )
-                .await;
+                self.on_peer_manifests_listed(&origin, now, listed_at, &coverage, manifests)
+                    .await;
             }
             LifecycleFrame::PeerManifestRead(finished) => {
                 self.on_peer_manifest_read(*finished).await;

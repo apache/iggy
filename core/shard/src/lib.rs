@@ -108,7 +108,7 @@ pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 pub use peer_manifest_follows::{
-    FinishedPeerManifestRead, ListedPeerManifest, ListedPeerManifests,
+    FinishedPeerManifestRead, ListedPeerManifest, ListedPeerManifests, PeerManifestCoverage,
 };
 pub use poll::deferred::{
     ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,

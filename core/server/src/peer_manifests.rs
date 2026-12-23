@@ -65,7 +65,7 @@ use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::shards_table::PartitionShards;
-use shard::{ListedPeerManifest, PeerCopyTarget};
+use shard::{ListedPeerManifest, PeerCopyTarget, PeerManifestCoverage};
 use tracing::{debug, warn};
 
 use crate::shell::{ShellBus, ShellShard};
@@ -190,15 +190,14 @@ impl PeerManifestLister {
                         .is_some_and(|streams| streams.contains(&peer_stream_id))
             })
         });
-        let full_origins: BTreeSet<String> = due
+        let full_origins: BTreeMap<_, _> = peers
             .iter()
-            .map(|wanted| wanted.origin.as_str())
-            .filter(|origin| regular_due(origin))
-            .map(str::to_owned)
+            .filter(|peer| regular_due(peer.origin()) && peer.service().is_some())
+            .map(|peer| (peer.origin().to_owned(), OriginListing::full()))
             .collect();
         let scope = TierScope::new();
         let listings = prepare_listings(&peers, due, &scope);
-        if listings.is_empty() {
+        if listings.is_empty() && full_origins.is_empty() {
             return;
         }
         lister_state.running = Some(scope);
@@ -416,7 +415,7 @@ fn hand_out<B, MJ, S, SB>(
     origin: &str,
     now: IggyTimestamp,
     listed_at: u64,
-    listed_streams: Option<&[u64]>,
+    coverage: &PeerManifestCoverage,
     origin_manifests: Vec<ListedPeerManifest>,
     partition_shards: PartitionShards,
 ) where
@@ -443,7 +442,7 @@ fn hand_out<B, MJ, S, SB>(
             origin.to_owned(),
             now,
             listed_at,
-            listed_streams.map(<[u64]>::to_vec),
+            coverage.clone(),
             manifests,
         );
     }
@@ -465,6 +464,42 @@ struct PassSchedule {
     monotonic_now: u64,
     interval: u64,
     partition_shards: PartitionShards,
+}
+
+struct OriginListing {
+    coverage: PeerManifestCoverage,
+    manifests: Vec<ListedPeerManifest>,
+}
+
+impl OriginListing {
+    const fn full() -> Self {
+        Self {
+            coverage: PeerManifestCoverage::ALL,
+            manifests: Vec::new(),
+        }
+    }
+
+    const fn early() -> Self {
+        Self {
+            coverage: PeerManifestCoverage::Early {
+                listed: BTreeSet::new(),
+            },
+            manifests: Vec::new(),
+        }
+    }
+
+    fn listed(&mut self, stream_id: u64, manifests: Vec<ListedPeerManifest>) {
+        if let PeerManifestCoverage::Early { listed } = &mut self.coverage {
+            let _: bool = listed.insert(stream_id);
+        }
+        self.manifests.extend(manifests);
+    }
+
+    fn failed(&mut self, stream_id: u64) {
+        if let PeerManifestCoverage::Full { failed } = &mut self.coverage {
+            let _: bool = failed.insert(stream_id);
+        }
+    }
 }
 
 fn prepare_listings<B: ShellBus + Unpin>(
@@ -497,7 +532,7 @@ async fn run_listings<B, MJ, S, SB>(
     shard: Rc<ShellShard<B, MJ, S, SB>>,
     state: Rc<RefCell<State>>,
     listings: Vec<StreamListing>,
-    full_origins: BTreeSet<String>,
+    mut found: BTreeMap<String, OriginListing>,
     schedule: PassSchedule,
 ) where
     B: ShellBus + Unpin,
@@ -506,10 +541,11 @@ async fn run_listings<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let mut found: BTreeMap<String, Vec<ListedPeerManifest>> = BTreeMap::new();
-    let mut listed_streams: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut failed: BTreeMap<String, bool> = BTreeMap::new();
     for (wanted, layout, list) in listings {
+        let listing = found
+            .entry(wanted.origin.clone())
+            .or_insert_with(OriginListing::early);
         match list().await {
             Ok(keys) => {
                 shard.metrics().record_peer_manifest_list(
@@ -517,14 +553,7 @@ async fn run_listings<B, MJ, S, SB>(
                     Some(schedule.now.as_micros() / 1_000_000),
                 );
                 let _: &mut bool = failed.entry(wanted.origin.clone()).or_insert(false);
-                listed_streams
-                    .entry(wanted.origin.clone())
-                    .or_default()
-                    .push(wanted.peer_stream_id);
-                found
-                    .entry(wanted.origin.clone())
-                    .or_default()
-                    .extend(listed(&layout, &wanted, keys));
+                listing.listed(wanted.peer_stream_id, listed(&layout, &wanted, keys));
             }
             Err(error) => {
                 shard
@@ -536,23 +565,23 @@ async fn run_listings<B, MJ, S, SB>(
                     error,
                     "listing the manifests of a geo peer stream failed; the next pass lists them again"
                 );
-                let _: Option<bool> = failed.insert(wanted.origin.clone(), true);
+                listing.failed(wanted.peer_stream_id);
+                let _: Option<bool> = failed.insert(wanted.origin, true);
             }
         }
     }
-    for (origin, manifests) in found {
-        let subset = if full_origins.contains(&origin) && failed.get(&origin) == Some(&false) {
-            None
-        } else {
-            listed_streams.remove(&origin)
-        };
+    for (origin, listing) in found {
+        if matches!(&listing.coverage, PeerManifestCoverage::Early { listed } if listed.is_empty())
+        {
+            continue;
+        }
         hand_out(
             &shard,
             &origin,
             schedule.now,
             schedule.monotonic_now,
-            subset.as_deref(),
-            manifests,
+            &listing.coverage,
+            listing.manifests,
             schedule.partition_shards,
         );
     }
@@ -917,6 +946,28 @@ mod tests {
         assert!(!selection.holds("dc-c", "__shadow_dc-c_orders", "eu"));
         assert!(!selection.holds("dc-d", "__shadow_dc-d_orders", "eu"));
         assert_eq!(selection.origins().collect::<Vec<_>>(), ["dc-b"]);
+    }
+
+    #[test]
+    fn given_a_failed_stream_when_listing_should_exclude_it_from_full_and_early_passes() {
+        let mut full = OriginListing::full();
+        let mut early = OriginListing::early();
+        for listing in [&mut full, &mut early] {
+            listing.failed(7);
+            listing.listed(8, Vec::new());
+        }
+        assert_eq!(
+            full.coverage,
+            PeerManifestCoverage::Full {
+                failed: BTreeSet::from([7])
+            }
+        );
+        assert_eq!(
+            early.coverage,
+            PeerManifestCoverage::Early {
+                listed: BTreeSet::from([8])
+            }
+        );
     }
 
     #[test]

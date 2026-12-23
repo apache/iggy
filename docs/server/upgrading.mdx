@@ -248,7 +248,7 @@ To roll back, stop every replica and restore all replica directories and object 
 
 ## Upgrade from replica wire revision 18 to 21
 
-Check the [storage preflight scope](#storage-preflight) for the target release.
+Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-22) with the build for your target revision.
 
 Revision 19 adds the replicated records that move a cluster's data to an independent cluster. These include new `ManageCluster` actions, cluster transitions and a partition seal command. Each voter handles the `AttestMigration` read locally. Revision 19 keeps the maximum client protocol at 0.12.6 and still accepts clients from 0.12.3. A client that negotiated an older protocol cannot read a migration operation.
 
@@ -259,6 +259,8 @@ Revision 21 changes how a partition move decides that a new copy is ready. The s
 ## Upgrade from replica wire revision 21 to 22
 
 Revision 22 flags new `ShadowTopic` follow operations to reject updates after an origin retires. It replays earlier entries under their original rules. Revision 21 rejects the new flag, so replicas on the two revisions cannot share a cluster. The client protocol, snapshots, partition checkpoints and `IGGYTOP3` topic object format stay the same.
+
+Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-22) with the revision 22 build. If your 0.10.1-edge.15 cluster on revision 21 already runs at activation level 2, **perform the restart manually**. The `iggy-upgrade` catalog allows this step only at activation level 1.
 
 At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.15 on revision 22 from these builds.
 
@@ -279,11 +281,16 @@ Revision 20 keeps metadata snapshot format 25 for a cluster without move or memb
 
 Before granting an export, verify that your signer uses the opening statement from Rust SDK 0.12.1-edge.8. It includes the fence root derived from the sealed source ranges. A signature from 0.12.1-edge.7 omits that field and leaves the destination closed. The grant is permanent.
 
-Revision 22 refuses replica links from revisions 17 through 21. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together.
+## Coordinated restart for replica wire revisions 19 through 22
 
-Run `iggy-server --storage-preflight` from the revision 22 build on each stopped replica and resolve every refusal. Restart all replicas with the same revision 22 build and verify reads and writes before resuming traffic.
+Check the [storage preflight scope](#storage-preflight) for your target release. Revision 22 refuses replica links from revisions 17 through 21.
 
-`iggy-upgrade restart` runs these steps for a deployment it supervises. See [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-22).
+1. Finish membership changes, pause clients and stop all voters and learners.
+2. Back up the complete data directory of each replica and all object-store roots at the same recovery point.
+3. Run `iggy-server --storage-preflight --replica-id N` from the target build with each stopped replica's ID and configuration. Resolve every refusal.
+4. Restart all replicas with the same target build. Verify reads and writes before resuming traffic.
+
+For a supervised deployment with a matching catalog step, see [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-17) with the target image. For [revision 22](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-22), verify the image's wire revision before restarting.
 
 To roll back, stop all replicas and restore those copies together before you start the original build. You lose writes after the backup.
 
