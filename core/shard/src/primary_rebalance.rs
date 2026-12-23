@@ -195,8 +195,9 @@ pub struct PrimaryRebalance {
     /// The earliest probe of the view with evidence whose commit this node
     /// has not applied yet. Its credit waits for that commit.
     held_probe: Option<HeldProbe>,
-    /// When this node's partition admission last opened under this authority.
-    /// A probe sent before then carried no fresh quorum evidence.
+    /// When this coordinator first held quorum evidence under this authority,
+    /// or its partition admission last opened. A probe sent before then
+    /// carried no evidence that its peer could credit.
     admission_opened: Option<Instant>,
     /// Moves a source carried out, watched until the target holds the
     /// partition for `MOVE_WATCH_INTERVAL`, loses it to a view change, or
@@ -383,9 +384,10 @@ struct Peer {
     /// The peer answered a probe of this view, or one timed out or never left
     /// this node, so `ready_at` reflects the peer rather than the view's start.
     heard: bool,
-    /// The peer answered the newest probe that left this node, so it accepts no
-    /// older probe after the next one.
-    replied: bool,
+    /// When the peer's answer to the newest probe that left this node arrived.
+    /// The peer then accepts no older probe after the next one, and received
+    /// that probe before this moment.
+    replied_at: Option<Instant>,
     missed_rounds: u8,
     missed_at: Option<Instant>,
     disconnected_since: Option<Instant>,
@@ -558,7 +560,7 @@ impl PrimaryRebalance {
         peer.ready_at = (header.ready == 1).then_some(now);
         peer.tiered_storage_ready_at = (header.tiered_storage_ready == 1).then_some(now);
         peer.answered(now);
-        peer.replied = true;
+        peer.replied_at = Some(now);
         true
     }
 
@@ -1451,9 +1453,9 @@ where
             if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
                 peer.timeout(now);
             }
-            // A backup that answered a probe sent before admission opened
-            // would otherwise wait a full interval for its own credit. The
-            // re-probe is stamped at or after the opening, so it runs once.
+            // A backup that answered a probe sent before the opening would
+            // otherwise wait a full interval for its own credit. The re-probe
+            // is stamped at or after the opening, so it runs once.
             let missed_opening = peer.nonce.is_none()
                 && admission_opened
                     .is_some_and(|opened| peer.sent_at.is_some_and(|sent| sent < opened));
@@ -1468,7 +1470,9 @@ where
                 continue;
             }
             let nonce = self.next_forward_nonce(consensus.replica());
-            peer.replied &= peer.nonce.is_none();
+            if peer.nonce.is_some() {
+                peer.replied_at = None;
+            }
             peer.nonce = Some(nonce);
             peer.sent_at = Some(now);
             peer.status_burst = false;
@@ -2273,14 +2277,18 @@ where
                     .collect();
                 self.observe_partition_views(&views);
             }
-            if let Some(sent) = evidence
-                && self.credit_partition_admission(
+            if let Some(sent) = evidence {
+                let opened = self.credit_partition_admission(
                     consensus,
                     now,
                     now.saturating_duration_since(sent),
-                )
-            {
-                self.primary_rebalance.borrow_mut().admission_opened = Some(now);
+                );
+                // Admission can stay open from the configuration or view before,
+                // and the probes sent before this evidence still carried none.
+                let mut state = self.primary_rebalance.borrow_mut();
+                if opened || state.admission_opened.is_none() {
+                    state.admission_opened = Some(now);
+                }
             }
         }
     }
@@ -2528,6 +2536,11 @@ where
         view: u32,
         commit: u64,
     ) -> Option<bool> {
+        // The new primary probes as it starts the view, and its probe can
+        // arrive before the StartView that lets this node judge the commit.
+        if consensus.view() == view && consensus.status() != Status::Normal {
+            return Some(false);
+        }
         let floor = consensus.probe_commit_floor(view)?;
         (commit >= floor).then(|| self.plane.metadata().applied_frontier().get() >= commit)
     }
@@ -2616,26 +2629,28 @@ where
                     .members()
                     .member(target)
                     .and_then(|member| state.peers.get(usize::from(member)))
-                    .filter(|peer| peer.replied)
-                    .and_then(|_| {
-                        state.quorum_evidence(
+                    .and_then(|peer| peer.replied_at)
+                    .and_then(|replied| {
+                        let sent = state.quorum_evidence(
                             &consensus.members(),
                             consensus.replica(),
                             consensus.quorum_replication(),
                             self.bus.monotonic_now(),
-                        )
+                        )?;
+                        Some((replied, sent))
                     })
             };
-            header.quorum_age_ns =
-                evidence.map_or(PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE, |sent| {
-                    u64::try_from(
-                        self.bus
-                            .monotonic_now()
-                            .saturating_duration_since(sent)
-                            .as_nanos(),
-                    )
-                    .unwrap_or(PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE)
-                });
+            // Aged at the answer to the previous probe and not at this send.
+            // The peer received that probe before the answer left it, and ages
+            // the evidence from that receipt on. An age taken at this send
+            // would count the time between the two probes twice.
+            header.quorum_age_ns = evidence.map_or(
+                PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE,
+                |(replied, sent)| {
+                    u64::try_from(replied.saturating_duration_since(sent).as_nanos())
+                        .unwrap_or(PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE)
+                },
+            );
         }
         if target == header.replica {
             return self.send_local_rebalance(0, LocalRebalance::Wire(header));
