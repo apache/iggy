@@ -516,7 +516,7 @@ async fn given_a_partition_that_follows_nothing_when_listed_should_read_nothing(
     )]);
 
     owner
-        .on_peer_manifests_listed(ORIGIN, IggyTimestamp::now(), listed(&owner, "e1"))
+        .on_peer_manifests_listed(ORIGIN, IggyTimestamp::now(), 0, None, listed(&owner, "e1"))
         .await;
     compio::time::sleep(TASK_POLL_INTERVAL * 10).await;
 
@@ -581,14 +581,91 @@ async fn given_a_missing_origin_object_when_polled_should_refresh_only_live_stor
             owner.remap_missing_shadow_object(namespace(), missing, IggyError::TieredReadFailed)
         };
         assert_eq!(read(false), IggyError::TieredReadFailed);
-        assert!(!status.take_manifest_refresh_request());
+        assert!(status.take_manifest_refresh_streams().is_empty());
         let expected = if refresh {
             IggyError::TransientNotAccepted
         } else {
             IggyError::TieredReadFailed
         };
         assert_eq!(read(true), expected);
-        assert_eq!(status.take_manifest_refresh_request(), refresh);
-        assert!(!status.take_manifest_refresh_request());
+        let requested = status.take_manifest_refresh_streams();
+        if refresh {
+            assert_eq!(requested, std::iter::once(PEER_PREFIX.stream_id).collect());
+            // A retry while the refresh is still pending must not request a
+            // second listing.
+            assert_eq!(read(true), IggyError::TransientNotAccepted);
+            assert_eq!(
+                status.take_manifest_refresh_streams(),
+                std::collections::BTreeSet::new()
+            );
+        } else {
+            assert_eq!(requested, std::collections::BTreeSet::new());
+        }
     }
+}
+
+#[compio::test]
+async fn given_a_missing_origin_object_when_a_post_miss_listing_keeps_the_same_manifest_should_return_tiered_read_failed()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        let stream = inner
+            .items
+            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+            .unwrap();
+        stream.shadow = Some(ShadowStream {
+            origin: ORIGIN.to_owned(),
+            cluster_uid: PEER_CLUSTER,
+            stream_id: PEER_PREFIX.stream_id,
+        });
+        stream.topics[0].shadow = Some(ShadowTopic {
+            created_revision: PEER_PREFIX.created_revision,
+            ..ShadowTopic::default()
+        });
+    });
+    let status = SharedPeerStatus::default();
+    let store = Rc::new(MemoryStore::new());
+    owner.set_peer_stores(PeerStores::new(vec![PeerStore::new(
+        ORIGIN.to_owned(),
+        peer_layout(),
+        ReadOnlyStore::new(MemoryStore::new()),
+        Rc::clone(&bus),
+        &TierServiceConfig::default(),
+        status.clone(),
+    )]));
+    owner.set_peer_manifest_objects(vec![(
+        ORIGIN.to_owned(),
+        PeerManifestSource {
+            objects: store as Rc<dyn RemoteObjects>,
+            identity_key: peer_layout().identity_key(),
+            status: status.clone(),
+        },
+    )]);
+
+    assert_eq!(
+        owner.remap_missing_shadow_object(namespace(), true, IggyError::TieredReadFailed),
+        IggyError::TransientNotAccepted
+    );
+    assert_eq!(
+        status.take_manifest_refresh_streams(),
+        std::iter::once(PEER_PREFIX.stream_id).collect()
+    );
+
+    // A listing started after the miss finds no newer manifest for the stream.
+    let listed_at = bus.monotonic_micros().saturating_add(1);
+    owner
+        .on_peer_manifests_listed(
+            ORIGIN,
+            IggyTimestamp::now(),
+            listed_at,
+            Some(&[PEER_PREFIX.stream_id]),
+            Vec::new(),
+        )
+        .await;
+
+    assert_eq!(
+        owner.remap_missing_shadow_object(namespace(), true, IggyError::TieredReadFailed),
+        IggyError::TieredReadFailed
+    );
+    assert!(status.take_manifest_refresh_streams().is_empty());
 }

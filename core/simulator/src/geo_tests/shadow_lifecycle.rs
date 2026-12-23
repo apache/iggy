@@ -526,10 +526,28 @@ fn given_a_shadow_lagging_past_origin_delete_delay_when_polled_should_not_return
     world.bucket(ORIGIN).set_cut(ClusterId(1), true);
     let fresh_payload = payload(1);
     send(&mut world, ORIGIN, &client, namespace, &fresh_payload);
+    // Rewrite the second send into its own long-term segment, then advance the
+    // origin's wall clock past message_expiry (1 min) to trim and republish
+    // the manifest, and past LONG_TERM_DELETE_DELAY (1 h) to delete the old
+    // segment objects without triggering consensus view changes or spinning
+    // 400k idle steps.
+    let skews_micros = [
+        0_i64,
+        120_000_000,
+        120_000_000,
+        3_800_000_000,
+        3_800_000_000,
+        3_800_000_000,
+    ];
     let mut deleted = false;
-    for _ in 0..70 {
+    for skew in skews_micros {
+        world
+            .sim(ORIGIN)
+            .executor
+            .timer()
+            .set_realtime_skew_micros(skew);
         world.run_segment_cleaner(ORIGIN);
-        for _ in 0..6_000 {
+        for _ in 0..300 {
             world.step();
         }
         let current_keys = world.bucket(ORIGIN).keys();

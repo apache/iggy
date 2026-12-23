@@ -45,7 +45,7 @@
 //! shadow partition waits for.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -64,7 +64,6 @@ use metadata::stm::shadow::peer_stream_name;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::peers::PeerStore;
 use shard::shards_table::PartitionShards;
 use shard::{ListedPeerManifest, PeerCopyTarget};
 use tracing::{debug, warn};
@@ -162,51 +161,42 @@ impl PeerManifestLister {
             return;
         }
         let peers = shell.peer_stores();
-        let refresh_origins: Vec<&str> = peers
+        let refresh_streams: BTreeMap<String, BTreeSet<u64>> = peers
             .iter()
-            .filter(|peer| peer.shared_status().take_manifest_refresh_request())
-            .map(PeerStore::origin)
+            .filter_map(|peer| {
+                let streams = peer.shared_status().take_manifest_refresh_streams();
+                (!streams.is_empty()).then(|| (peer.origin().to_owned(), streams))
+            })
             .collect();
         let regular = monotonic_now >= lister_state.next_pass_at;
         if regular {
             lister_state.next_pass_at = monotonic_now.saturating_add(interval);
-        } else if refresh_origins.is_empty() {
+        } else if refresh_streams.is_empty() {
             return;
         }
-        lister_state.apply_refresh_requests(&refresh_origins);
-        let wanted_streams = shell
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .read(|inner| wanted(inner, place));
-        let due: Vec<Wanted> = wanted_streams
-            .into_iter()
-            .filter(|wanted| {
-                refresh_origins.contains(&wanted.origin.as_str())
-                    || (regular
-                        && lister_state
-                            .backoff
-                            .get(&wanted.origin)
-                            .is_none_or(|(_, next_at)| monotonic_now >= *next_at))
+        let regular_due = |origin: &str| {
+            regular
+                && lister_state
+                    .backoff
+                    .get(origin)
+                    .is_none_or(|(_, next_at)| monotonic_now >= *next_at)
+        };
+        let due: Vec<Wanted> = shell.plane.metadata().mux_stm.streams().read(|inner| {
+            wanted(inner, place, |origin, peer_stream_id| {
+                regular_due(origin)
+                    || refresh_streams
+                        .get(origin)
+                        .is_some_and(|streams| streams.contains(&peer_stream_id))
             })
+        });
+        let full_origins: BTreeSet<String> = due
+            .iter()
+            .map(|wanted| wanted.origin.as_str())
+            .filter(|origin| regular_due(origin))
+            .map(str::to_owned)
             .collect();
-        let mut listings = Vec::new();
         let scope = TierScope::new();
-        for wanted in due {
-            let Some(peer) = peers.get(&wanted.origin) else {
-                continue;
-            };
-            let Some(service) = peer.service() else {
-                continue;
-            };
-            let layout = peer.layout().clone();
-            let service = service.clone();
-            let token = scope.token();
-            let prefix = layout.stream_manifests_prefix(wanted.peer_stream_id);
-            let list = move || list_all(service.clone(), token.clone(), prefix.clone());
-            listings.push((wanted, layout, list));
-        }
+        let listings = prepare_listings(&peers, due, &scope);
         if listings.is_empty() {
             return;
         }
@@ -217,40 +207,19 @@ impl PeerManifestLister {
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         shell.bus.spawn(async move {
-            let shard = task_shard;
-            let mut found: BTreeMap<String, Vec<ListedPeerManifest>> = BTreeMap::new();
-            let mut failed: BTreeMap<String, bool> = BTreeMap::new();
-            for (wanted, layout, list) in listings {
-                match list().await {
-                    Ok(keys) => {
-                        shard.metrics().record_peer_manifest_list(
-                            &wanted.origin,
-                            Some(now.as_micros() / 1_000_000),
-                        );
-                        let _: &mut bool = failed.entry(wanted.origin.clone()).or_insert(false);
-                        found
-                            .entry(wanted.origin.clone())
-                            .or_default()
-                            .extend(listed(&layout, &wanted, keys));
-                    }
-                    Err(error) => {
-                        shard
-                            .metrics()
-                            .record_peer_manifest_list(&wanted.origin, None);
-                        debug!(
-                            origin = wanted.origin,
-                            stream_id = wanted.peer_stream_id,
-                            error,
-                            "listing the manifests of a geo peer stream failed; the next pass lists them again"
-                        );
-                        let _: Option<bool> = failed.insert(wanted.origin.clone(), true);
-                    }
-                }
-            }
-            state.borrow_mut().settle(failed, monotonic_now, interval);
-            for (origin, manifests) in found {
-                hand_out(&shard, &origin, now, manifests, place.partition_shards);
-            }
+            run_listings(
+                task_shard,
+                state,
+                listings,
+                full_origins,
+                PassSchedule {
+                    now,
+                    monotonic_now,
+                    interval,
+                    partition_shards: place.partition_shards,
+                },
+            )
+            .await;
         });
     }
 
@@ -345,12 +314,6 @@ impl CopySelection {
 }
 
 impl State {
-    fn apply_refresh_requests(&mut self, refresh_origins: &[&str]) {
-        for origin in refresh_origins {
-            let _: Option<(u32, u64)> = self.backoff.remove(*origin);
-        }
-    }
-
     /// End a pass: start the wait of each peer whose listing failed, and end
     /// it for each one whose listings succeeded.
     fn settle(
@@ -451,6 +414,8 @@ fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
     now: IggyTimestamp,
+    listed_at: u64,
+    listed_streams: Option<&[u64]>,
     origin_manifests: Vec<ListedPeerManifest>,
     partition_shards: PartitionShards,
 ) where
@@ -472,23 +437,146 @@ fn hand_out<B, MJ, S, SB>(
         let Ok(owner) = u16::try_from(owner) else {
             continue;
         };
-        shard.send_peer_manifests_listed(owner, origin.to_owned(), now, manifests);
+        shard.send_peer_manifests_listed_for(
+            owner,
+            origin.to_owned(),
+            now,
+            listed_at,
+            listed_streams.map(<[u64]>::to_vec),
+            manifests,
+        );
+    }
+}
+
+type StreamListing = (
+    Wanted,
+    KeyLayout,
+    Box<
+        dyn FnOnce() -> futures::future::LocalBoxFuture<
+            'static,
+            Result<Vec<(String, String)>, String>,
+        >,
+    >,
+);
+
+struct PassSchedule {
+    now: IggyTimestamp,
+    monotonic_now: u64,
+    interval: u64,
+    partition_shards: PartitionShards,
+}
+
+fn prepare_listings<B: ShellBus + Unpin>(
+    peers: &shard::peers::PeerStores<B>,
+    due: Vec<Wanted>,
+    scope: &TierScope,
+) -> Vec<StreamListing> {
+    let mut listings: Vec<StreamListing> = Vec::new();
+    for wanted in due {
+        let Some(peer) = peers.get(&wanted.origin) else {
+            continue;
+        };
+        let Some(service) = peer.service() else {
+            continue;
+        };
+        let layout = peer.layout().clone();
+        let service = service.clone();
+        let token = scope.token();
+        let prefix = layout.stream_manifests_prefix(wanted.peer_stream_id);
+        listings.push((
+            wanted,
+            layout,
+            Box::new(move || Box::pin(list_all(service, token, prefix))),
+        ));
+    }
+    listings
+}
+
+async fn run_listings<B, MJ, S, SB>(
+    shard: Rc<ShellShard<B, MJ, S, SB>>,
+    state: Rc<RefCell<State>>,
+    listings: Vec<StreamListing>,
+    full_origins: BTreeSet<String>,
+    schedule: PassSchedule,
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let mut found: BTreeMap<String, Vec<ListedPeerManifest>> = BTreeMap::new();
+    let mut listed_streams: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut failed: BTreeMap<String, bool> = BTreeMap::new();
+    for (wanted, layout, list) in listings {
+        match list().await {
+            Ok(keys) => {
+                shard.metrics().record_peer_manifest_list(
+                    &wanted.origin,
+                    Some(schedule.now.as_micros() / 1_000_000),
+                );
+                let _: &mut bool = failed.entry(wanted.origin.clone()).or_insert(false);
+                listed_streams
+                    .entry(wanted.origin.clone())
+                    .or_default()
+                    .push(wanted.peer_stream_id);
+                found
+                    .entry(wanted.origin.clone())
+                    .or_default()
+                    .extend(listed(&layout, &wanted, keys));
+            }
+            Err(error) => {
+                shard
+                    .metrics()
+                    .record_peer_manifest_list(&wanted.origin, None);
+                debug!(
+                    origin = wanted.origin,
+                    stream_id = wanted.peer_stream_id,
+                    error,
+                    "listing the manifests of a geo peer stream failed; the next pass lists them again"
+                );
+                let _: Option<bool> = failed.insert(wanted.origin.clone(), true);
+            }
+        }
+    }
+    state
+        .borrow_mut()
+        .settle(failed, schedule.monotonic_now, schedule.interval);
+    for (origin, manifests) in found {
+        let subset = if full_origins.contains(&origin) {
+            None
+        } else {
+            listed_streams.remove(&origin)
+        };
+        hand_out(
+            &shard,
+            &origin,
+            schedule.now,
+            schedule.monotonic_now,
+            subset.as_deref(),
+            manifests,
+            schedule.partition_shards,
+        );
     }
 }
 
 /// The shadow partitions whose primary this node is, as their last reported
-/// view names it, grouped by peer stream. A detached shadow topic takes no
-/// new data, and nothing of a retired origin is followed, so both are left
-/// out. So is a linked shadow topic, which follows no manifest: the link
-/// between the clusters appends to its own log.
-fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
+/// view names it, grouped by peer stream. Only `(origin, peer_stream_id)`
+/// pairs accepted by `include` allocate partition maps. A detached shadow
+/// topic takes no new data, and nothing of a retired origin is followed, so
+/// both are left out. So is a linked shadow topic, which follows no manifest:
+/// the link between the clusters appends to its own log.
+fn wanted(
+    inner: &StreamsInner,
+    place: NodePlace,
+    include: impl Fn(&str, u64) -> bool,
+) -> Vec<Wanted> {
     let mut wanted = Vec::new();
     for (stream_id, stream) in &inner.items {
-        let Some(source) = stream
-            .shadow
-            .as_ref()
-            .filter(|source| !inner.retired_origins.contains_key(&source.origin))
-        else {
+        let Some(source) = stream.shadow.as_ref().filter(|source| {
+            !inner.retired_origins.contains_key(&source.origin)
+                && include(&source.origin, source.stream_id)
+        }) else {
             continue;
         };
         let mut partitions = HashMap::new();
@@ -789,7 +877,7 @@ mod tests {
             partition_shards: PartitionShards::new(1, false),
         };
 
-        let mut followed: Vec<(String, u64, u64)> = wanted(&inner, place)
+        let mut followed: Vec<(String, u64, u64)> = wanted(&inner, place, |_, _| true)
             .into_iter()
             .flat_map(|wanted| {
                 let origin = wanted.origin.clone();
@@ -831,15 +919,46 @@ mod tests {
     }
 
     #[test]
-    fn given_one_refresh_when_another_origin_is_healthy_should_keep_the_regular_deadline() {
+    fn given_a_failed_early_refresh_when_settling_should_keep_the_failure_count_until_success() {
+        let interval = micros(Duration::from_secs(5));
         let mut state = State {
             next_pass_at: 100,
             ..State::default()
         };
         let _: Option<(u32, u64)> = state.backoff.insert("lagging".to_owned(), (2, 200));
-        state.apply_refresh_requests(&["lagging"]);
-        assert!(!state.backoff.contains_key("lagging"));
+        state.settle(
+            BTreeMap::from([("lagging".to_owned(), true)]),
+            120,
+            interval,
+        );
+        assert_eq!(
+            state.backoff.get("lagging"),
+            Some(&(3, 120 + backoff(interval, 3))),
+            "a failed early pass must advance backoff rather than resetting it"
+        );
         assert_eq!(state.next_pass_at, 100);
+        state.settle(
+            BTreeMap::from([("lagging".to_owned(), false)]),
+            150,
+            interval,
+        );
+        assert!(!state.backoff.contains_key("lagging"));
+    }
+
+    #[test]
+    fn given_an_early_stream_refresh_when_selecting_wanted_should_filter_before_building_maps() {
+        let inner = shadow_streams();
+        let place = NodePlace {
+            self_replica_id: 0,
+            replica_count: 1,
+            partition_shards: PartitionShards::new(1, false),
+        };
+        let only_stream_8 = wanted(&inner, place, |origin, stream_id| {
+            origin == "dc-b" && stream_id == 8
+        });
+        assert_eq!(only_stream_8.len(), 1);
+        assert_eq!(only_stream_8[0].origin, "dc-b");
+        assert_eq!(only_stream_8[0].peer_stream_id, 8);
     }
 
     #[test]

@@ -61,7 +61,6 @@ fn object(key: TopicKey, stream_name: &str, published_at: u64) -> TopicObject {
         tombstone_grace: 0,
         read_cache_size: None,
         read_ahead: None,
-        metadata_revision: 0,
     }
 }
 
@@ -159,7 +158,8 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         | ShadowTopicRequest::StartTiering { .. }
         | ShadowTopicRequest::ProveTopics { .. }
         | ShadowTopicRequest::FinishRecovery { .. }
-        | ShadowTopicRequest::RestorePartitions { .. } => {}
+        | ShadowTopicRequest::RestorePartitions { .. }
+        | ShadowTopicRequest::LegacyUnchecked(_) => {}
     }
     apply(inner, &proposal);
 }
@@ -1715,4 +1715,47 @@ fn given_an_apply_gap_in_the_view_this_node_leads_when_passing_should_pause_and_
     assert_eq!(leads(false, true, false).gate(None), Gate::Stop);
     assert_eq!(leads(false, false, false).gate(Some(4)), Gate::Stop);
     assert_eq!(leads(true, true, true).gate(Some(4)), Gate::Stop);
+}
+
+#[test]
+fn given_a_detached_linked_shadow_when_store_confirms_absence_before_grace_should_not_remove_early()
+{
+    let (mut inner, stream_id) = adopted_from(TopicObject {
+        geo_mode: TopicGeoMode::GeoLink,
+        ..object(key(), "orders", 10)
+    });
+    detach(&mut inner, stream_id, NOW - 10);
+
+    let mut peers = view([]);
+    let peer = peers.get_mut(PEER).expect("peer view");
+    peer.complete = true;
+    let _: Option<u64> = peer
+        .missing_since
+        .insert(key(), NOW - micros(ABSENCE_CONFIRM));
+
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal,
+        None,
+        "store absence must not remove a detached geo_link shadow before its local grace expires"
+    );
+    assert!(matches!(
+        plan(
+            &inner,
+            &peers,
+            NOW + GRACE,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal,
+        Some(ShadowTopicRequest::RemoveTopic { target }) if target.created_revision == PEER_REVISION
+    ));
 }

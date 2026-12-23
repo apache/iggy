@@ -200,8 +200,8 @@ pub struct SharedPeerStatus {
     /// moves the status, so a pass on any shard sees one writer's view.
     check_requested: Arc<AtomicBool>,
     /// A shard's poll of a live shadow hit a missing remote object, and asks
-    /// shard 0 to list the peer's manifests at once without backoff.
-    manifest_refresh_requested: Arc<AtomicBool>,
+    /// shard 0 to list that peer stream's manifests at once without backoff.
+    manifest_refresh_streams: Arc<Mutex<std::collections::BTreeSet<u64>>>,
 }
 
 /// What the two reads of a peer's identity object around one pass found.
@@ -617,18 +617,26 @@ impl SharedPeerStatus {
         self.check_requested.swap(false, Ordering::AcqRel)
     }
 
-    /// Ask shard 0 to list the peer's manifests at once without backoff.
-    pub fn request_manifest_refresh(&self) {
-        self.manifest_refresh_requested
-            .store(true, Ordering::Release);
+    /// Ask shard 0 to list the manifests of `peer_stream_id` at once without
+    /// waiting for backoff or the regular interval.
+    pub fn request_manifest_refresh(&self, peer_stream_id: u64) {
+        let _: bool = self
+            .manifest_refresh_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer_stream_id);
     }
 
-    /// Whether a shard asked for an immediate manifest listing since the last
-    /// call.
+    /// Drain every peer stream ID for which a shard asked for an immediate
+    /// manifest listing since the last call.
     #[must_use]
-    pub fn take_manifest_refresh_request(&self) -> bool {
-        self.manifest_refresh_requested
-            .swap(false, Ordering::AcqRel)
+    pub fn take_manifest_refresh_streams(&self) -> std::collections::BTreeSet<u64> {
+        std::mem::take(
+            &mut *self
+                .manifest_refresh_streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Whether a pass may commit what it read between the two reads of

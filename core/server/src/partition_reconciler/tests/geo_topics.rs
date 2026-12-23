@@ -237,7 +237,6 @@ async fn given_a_committed_geo_topic_when_the_metadata_primary_reconciles_should
             tombstone_grace: 0,
             read_cache_size: None,
             read_ahead: None,
-            metadata_revision: 3,
         }
     );
     // The normal topic has no object.
@@ -479,7 +478,6 @@ async fn given_an_update_of_the_read_cache_of_a_geo_topic_when_the_metadata_prim
         TopicObject {
             published_at: sized.as_micros(),
             read_cache_size: Some(16 * MIB),
-            metadata_revision: 4,
             ..first.clone()
         }
     );
@@ -494,7 +492,6 @@ async fn given_an_update_of_the_read_cache_of_a_geo_topic_when_the_metadata_prim
             published_at: ahead.as_micros(),
             read_cache_size: Some(16 * MIB),
             read_ahead: Some(0),
-            metadata_revision: 5,
             ..first
         }
     );
@@ -548,7 +545,6 @@ async fn given_partitions_added_to_a_geo_topic_when_the_metadata_primary_reconci
         TopicObject {
             partition_count: 4,
             published_at: grown.as_micros(),
-            metadata_revision: 4,
             ..first
         }
     );
@@ -648,9 +644,8 @@ async fn given_a_restored_topic_when_deleted_before_republication_should_use_the
     geo_topics_pass(&ctx, start).await;
     let mut previous = stored_object(&objects, key);
     previous.cluster_uid = OWN_CLUSTER_UID - 1;
-    previous.metadata_revision = 99;
     previous
-        .put(objects.executor().store(), &object_layout())
+        .put_with_revision(objects.executor().store(), &object_layout(), 99)
         .await
         .unwrap();
     seed_delete_topic(&shard.plane.metadata().mux_stm, 4, 0, 0);
@@ -658,5 +653,10 @@ async fn given_a_restored_topic_when_deleted_before_republication_should_use_the
     let retired = stored_object(&objects, key);
     assert!(!retired.is_live());
     assert_eq!(retired.cluster_uid, OWN_CLUSTER_UID);
-    assert_eq!(retired.metadata_revision, 4);
+    assert_eq!(
+        TopicObject::read_metadata_revision(objects.executor().store(), &object_layout(), &key)
+            .await
+            .unwrap(),
+        Some(4)
+    );
 }

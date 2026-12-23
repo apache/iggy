@@ -426,6 +426,11 @@ where
                 next.location == SegmentLocation::Remote || self.disk_io() == DiskIo::Direct
             })
             .map(|_| snapshot(start_segment + walked));
+        let remote_store = if remote.is_some() {
+            crate::remote_segments::RemoteStoreKind::PeerCopy
+        } else {
+            crate::remote_segments::RemoteStoreKind::Primary
+        };
         let disk = DiskReadPlan {
             disk_io: self.disk_io(),
             cache: self.log.read_cache(),
@@ -435,7 +440,7 @@ where
                 (self.disk_io() == DiskIo::Direct)
                     .then(|| crate::object_prefix(self.namespace(), self.created_revision()))
             }),
-            index_fetches: self.index_fetches.fence(),
+            index_fetches: self.index_fetches.fence_for(remote_store),
             segments,
             next_segment,
             cut,

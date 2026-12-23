@@ -121,6 +121,8 @@ Revision 20 adds move abandonment, deadline aborts, producer state in import fen
 
 Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
 
+Revision 22 flags newly written `ShadowTopic` follow operations so they are refused once their origin is retired while preserving original replay rules for earlier journal entries. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -1330,8 +1332,8 @@ cluster, one operation at a time, so every node holds the same shadow streams:
 - A live object of a new peer stream creates its shadow stream.
 - A live object adds its topic to the shadow stream.
 - A renamed peer stream renames its shadow stream.
-- The primary detaches a shadow after a second read confirms the tombstone. That read must start at least one minute after the first read completes. The local `tombstone_grace` starts at the tombstone's timestamp.
-- If complete listings confirm two minutes of absence from the store, the primary removes the shadow even before detachment or the end of local grace.
+- The primary detaches a store-backed shadow after a second read confirms the tombstone. That read must start at least one minute after the first read completes. The local `tombstone_grace` starts at the tombstone's timestamp.
+- If complete listings confirm two minutes of absence from the store, the primary removes an attached or detached store-backed shadow even before detachment or the end of local grace. A `geo_link` shadow keeps its local log for its full local grace period.
 - A shadow stream without topics and without live objects is removed.
 - A shadow topic takes the `read_cache_size` and `read_ahead` that its live
   object sets, at its adoption and after each change, and a key that the
@@ -1436,7 +1438,7 @@ of this cluster's store while it puts what it reads. While a peer answers
 slowly, such copies can hold every upload slot of a shard, and the shard's own
 segment uploads wait for them.
 
-After a failed listing, the node doubles the wait before the next attempt, up to a minute. If a live shadow poll cannot find a segment in the origin's store, the node can list that origin sooner. A missing local copy does not trigger a refresh.
+After a failed listing, the node doubles the wait before the next attempt, up to a minute. If a live store-backed shadow poll cannot find a segment in the origin's store, the node can list that peer stream sooner once until a post-miss listing settles. A missing local copy does not trigger a refresh.
 
 The server refuses a manifest that goes back, names another partition
 incarnation or does not check. The shadow partition keeps what it holds. Once
@@ -1561,13 +1563,13 @@ Each shard exports:
 
 Streams, topics and users take their settings from one option catalog. The binary `DescribeOptions` command (13), `GET /options/{scope}` over HTTP (`stream`, `topic` or `user`) and `iggy options <scope>` list every key a client can see with its kind, default, description and five flags: updatable, resettable, secret, read-only and critical.
 
-Most keys are fixed at create. A topic's `compression_algorithm`, `segment_size`, `durability`, `consumer_offset_durability`, `partition_resize_policy`, `replication_factor`, `topic_type`, `geo_mode` and save thresholds, and a stream's `encryption_key`, are refused by an update with `OptionNotUpdatable` (4103). `compression_algorithm` is create-only because the server never applies it and stored batches carry no codec marker.
+Most keys are fixed at create. A topic's `compression_algorithm`, `segment_size`, `durability`, `consumer_offset_durability`, `partition_resize_policy`, `replication_factor`, `topic_type` and save thresholds, and a stream's `encryption_key`, are refused by an update with `OptionNotUpdatable` (4103). `compression_algorithm` is create-only because the server never applies it and stored batches carry no codec marker.
 
-A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `normal`. A geo topic's partitions upload each send to the object store before they commit it, see [geo topics](docs/GEO_TOPICS.md). The cluster accepts a geo topic only while every node passes the store identity check of [tiered storage](#tiered-storage). Until then, the server refuses it with `FeatureUnavailable` (5).
+A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `normal`. A geo topic's partitions share messages with other datacenters, see [geo topics](docs/GEO_TOPICS.md). Outside `geo_link`, the cluster accepts a geo topic only while every node passes the store identity check of [tiered storage](#tiered-storage). Until then, the server refuses it with `FeatureUnavailable` (5).
 
-Only a geo topic has a `geo_mode`: `geo` or `geo_tiered`. A geo topic without one is stored with `geo`. Clients cannot pick `geo_tiered` yet, and the server refuses it with `FeatureUnavailable` (5). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
+Only a geo topic has a `geo_mode`: `geo`, `geo_tiered` or `geo_link`. A geo topic without one is stored with `geo`. An update can switch a geo topic between `geo` and `geo_tiered` (moving from `geo_tiered` back to `geo` holds new placed sends until the manifest covers the whole-batch tail); switching to or from `geo_link` is refused with `OptionNotUpdatable` (4103). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
 
-A geo topic keeps its name and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023).
+A geo topic keeps its name and its options, all but its durations, its `read_cache_size` and `read_ahead`, its local retention and switching `geo_mode` between `geo` and `geo_tiered`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023).
 A new partition of a topic in the `geo` mode takes sends once the topic's object in the store counts it, one of a `geo_link` topic as soon as it commits, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
 
 A geo topic can set six durations, each of which overrides the server setting of the same name for this topic: `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`.
@@ -1675,7 +1677,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 21 when connecting to peers. Upgrading from revision 17, 18, 19 or 20 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 21.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 22 when connecting to peers. Upgrading from revision 17, 18, 19, 20 or 21 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 22.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1683,7 +1685,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19 or 20 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 21.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20 or 21 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 22.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

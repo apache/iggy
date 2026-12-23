@@ -107,7 +107,9 @@ use futures::FutureExt;
 pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
+pub use peer_manifest_follows::{
+    FinishedPeerManifestRead, ListedPeerManifest, ListedPeerManifests,
+};
 pub use poll::deferred::{
     ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
     OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
@@ -1849,8 +1851,10 @@ pub enum LifecycleFrame {
     /// at a `now` of its own. Does nothing on another shard or on one
     /// without a sweeper.
     SweepFreshObjects {
-        /// The time of the sweep.
+        /// The wall-clock time of the sweep, for object-age metrics.
         now: IggyTimestamp,
+        /// The monotonic time of the sweep, for grace periods.
+        monotonic_now: u64,
     },
     /// The listing that a [`Self::SweepFreshObjects`] pass started, sent by
     /// the task that ran it.
@@ -1872,8 +1876,8 @@ pub enum LifecycleFrame {
     /// does not take messages yet. The timer task stamps `now`. Does nothing
     /// on a shard without topic objects.
     CheckTopicObjects {
-        /// The time of the pass.
-        now: IggyTimestamp,
+        /// The monotonic time of the pass, in microseconds.
+        monotonic_now: u64,
     },
     /// The result of a read that a [`Self::CheckTopicObjects`] pass started,
     /// sent by the task that ran it.
@@ -1882,14 +1886,7 @@ pub enum LifecycleFrame {
     /// `origin` found for the shadow partitions the shard owns. The shard
     /// reads each one its partition has not committed, on the partitions
     /// whose primary this replica is.
-    PeerManifestsListed {
-        /// The geo peer whose listing found the manifests.
-        origin: String,
-        /// The time of the pass.
-        now: IggyTimestamp,
-        /// The manifests that the listing found.
-        manifests: Vec<ListedPeerManifest>,
-    },
+    PeerManifestsListed(Box<ListedPeerManifests>),
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),

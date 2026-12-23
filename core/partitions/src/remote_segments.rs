@@ -1198,6 +1198,20 @@ fn local_fault(path: &str, error: &std::io::Error) -> DiskFault {
     DiskFault::Retryable
 }
 
+/// Which object store a remote poll or index fetch targets. Faults and
+/// in-flight index fetches are shared only across polls targeting the same
+/// store so a switch between a local copy and the origin's store never mixes
+/// failures from one store into the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RemoteStoreKind {
+    /// The partition's primary remote store (this cluster's bucket for a
+    /// tiered topic, or the origin's bucket for a shadow topic).
+    #[default]
+    Primary,
+    /// This cluster's local `keep_copy` store for a shadow partition.
+    PeerCopy,
+}
+
 /// The index fetches of one partition incarnation.
 ///
 /// A fetch runs in a task of its own and ends by putting a file in the
@@ -1218,10 +1232,10 @@ pub struct IndexFetches {
     /// name their index file (see [`RemoteRange::index_file_name`]), so no
     /// second task writes the same file under the first.
     running: RefCell<Vec<(u64, Option<u64>)>>,
-    /// The fetches of `history` that polls can join, by start offset. They
-    /// live here and not in a segment's read state, which the read cache
+    /// The fetches of `history` that polls can join, by start offset and store.
+    /// They live here and not in a segment's read state, which the read cache
     /// replaces while a fetch still runs.
-    joinable: RefCell<Vec<(u64, IndexFetch)>>,
+    joinable: RefCell<Vec<(u64, RemoteStoreKind, IndexFetch)>>,
 }
 
 impl IndexFetches {
@@ -1236,12 +1250,19 @@ impl IndexFetches {
         }
     }
 
-    /// What a plan built now holds of the fetches.
+    /// What a plan built now holds of the fetches against [`RemoteStoreKind::Primary`].
+    #[cfg(test)]
     pub(crate) fn fence(self: &Rc<Self>) -> IndexFetchFence {
+        self.fence_for(RemoteStoreKind::Primary)
+    }
+
+    /// What a plan built now holds of the fetches against `store`.
+    pub(crate) fn fence_for(self: &Rc<Self>, store: RemoteStoreKind) -> IndexFetchFence {
         IndexFetchFence {
             fetches: Rc::clone(self),
             history: self.history.get(),
             replaces: self.replaces.get(),
+            store,
         }
     }
 
@@ -1272,7 +1293,7 @@ impl IndexFetches {
         self.replaces.set(self.replaces.get() + 1);
         self.joinable
             .borrow_mut()
-            .retain(|(start_offset, _)| !starts.contains(start_offset));
+            .retain(|(start_offset, _, _)| !starts.contains(start_offset));
     }
 }
 
@@ -1284,9 +1305,17 @@ pub struct IndexFetchFence {
     history: PollHistoryId,
     /// See [`IndexFetches::replace_segments`].
     replaces: u64,
+    /// The store that polls built with this fence read from.
+    store: RemoteStoreKind,
 }
 
 impl IndexFetchFence {
+    /// Which store polls built with this fence target.
+    #[must_use]
+    pub(crate) const fn store(&self) -> RemoteStoreKind {
+        self.store
+    }
+
     /// Wait for the fetch of the index of the segment at `start_offset`,
     /// which `start` begins unless one runs. `keyed_end_offset` is that of
     /// the segment's [`RemoteRange`].
@@ -1306,13 +1335,18 @@ impl IndexFetchFence {
         // A fetch that every poll stopped waiting for leaves its entry here.
         // One that failed keeps it for the next poll of its segment to learn
         // the failure from.
-        joinable.retain(|(joined, fetch)| *joined == start_offset || !fetch.succeeded());
-        if let Some((_, fetch)) = joinable.iter().find(|(joined, _)| *joined == start_offset) {
+        joinable.retain(|(joined, store, fetch)| {
+            (*joined == start_offset && *store == self.store) || !fetch.succeeded()
+        });
+        if let Some((_, _, fetch)) = joinable
+            .iter()
+            .find(|(joined, store, _)| *joined == start_offset && *store == self.store)
+        {
             return Some(fetch.wait());
         }
         let fetch = start(self.begin_keyed(start_offset, keyed_end_offset)?);
         let wait = fetch.wait();
-        joinable.push((start_offset, fetch));
+        joinable.push((start_offset, self.store, fetch));
         Some(wait)
     }
 
@@ -1324,7 +1358,9 @@ impl IndexFetchFence {
             self.fetches
                 .joinable
                 .borrow_mut()
-                .retain(|(joined, fetch)| *joined != start_offset || !fetch.is_over());
+                .retain(|(joined, store, fetch)| {
+                    *joined != start_offset || *store != self.store || !fetch.is_over()
+                });
         }
     }
 

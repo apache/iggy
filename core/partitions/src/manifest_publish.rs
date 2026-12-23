@@ -515,6 +515,8 @@ pub struct ManifestPublishes {
     /// The view this state belongs to, `None` until the replica acts as the
     /// primary.
     view: Option<u32>,
+    /// The configuration epoch this state belongs to.
+    configuration_epoch: u64,
     prior_configuration_end: Option<u64>,
     /// What the last manifest this view stored holds.
     published: Option<ManifestProgress>,
@@ -838,14 +840,16 @@ where
         let marked = manifest.may_hold_unpublished_whole_batches;
         let paced = self.keeps_long_term_log();
         let view = self.consensus().view();
+        let configuration_epoch = manifest.writer.configuration_epoch;
         let prior_configuration_end =
-            (paced && manifest.writer.configuration_epoch != 0).then(|| self.offset_frontier());
+            (paced && configuration_epoch != 0).then(|| self.offset_frontier());
         let publishes = self.manifest_publishes.get_or_insert_default();
-        if publishes.view != Some(view) {
-            // Entering a new configuration drops this state even if the view number repeats.
+        if publishes.view != Some(view) || publishes.configuration_epoch != configuration_epoch {
+            // Reset whenever either the view or the configuration epoch moves.
             // The first committed frontier bounds every placement before the move.
             **publishes = ManifestPublishes {
                 view: Some(view),
+                configuration_epoch,
                 prior_configuration_end,
                 ..ManifestPublishes::default()
             };
@@ -1043,9 +1047,10 @@ where
     }
 
     fn manifest_publishes_in_current_view(&self) -> Option<&ManifestPublishes> {
-        self.manifest_publishes
-            .as_deref()
-            .filter(|publishes| publishes.view == Some(self.consensus().view()))
+        self.manifest_publishes.as_deref().filter(|publishes| {
+            publishes.view == Some(self.consensus().view())
+                && publishes.configuration_epoch == self.consensus().configuration_epoch()
+        })
     }
 }
 

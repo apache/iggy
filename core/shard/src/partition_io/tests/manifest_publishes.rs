@@ -159,7 +159,7 @@ async fn given_a_parked_manifest_publish_when_the_pump_ticks_should_settle_it_wi
 
     while sender
         .try_send(ShardFrame::lifecycle(LifecycleFrame::CheckTopicObjects {
-            now,
+            monotonic_now: now.as_micros(),
         }))
         .is_ok()
     {}

@@ -152,9 +152,10 @@ pub const REREAD_INTERVAL: Duration = Duration::from_secs(30);
 pub const ABSENCE_CONFIRM: Duration = Duration::from_mins(2);
 
 /// How long a tombstone must remain on a second read of the peer's store
-/// before the pass detaches the shadow topic: one origin sweep interval, so a
-/// transient tombstone written by a deposed primary is repaired before the
-/// peer acts on it.
+/// before the pass detaches the shadow topic. Waiting at least one origin
+/// sweep interval gives a caught-up origin primary a pass to repair a
+/// transient tombstone that bypassed the revision fence, though repair can
+/// take longer if the origin has no caught-up primary or is slow to read.
 pub const TOMBSTONE_CONFIRM: Duration = crate::geo_topics::SWEEP_INTERVAL;
 
 /// The most operations one pass proposes. The next pass goes on.
@@ -1479,7 +1480,8 @@ const fn grown_topic(proposal: &ShadowTopicRequest) -> Option<(u32, u32)> {
         | ShadowTopicRequest::StartTiering { .. }
         | ShadowTopicRequest::ProveTopics { .. }
         | ShadowTopicRequest::FinishRecovery { .. }
-        | ShadowTopicRequest::RestorePartitions { .. } => None,
+        | ShadowTopicRequest::RestorePartitions { .. }
+        | ShadowTopicRequest::LegacyUnchecked(_) => None,
     }
 }
 
@@ -2103,19 +2105,12 @@ fn retire(
                 created_revision: shadow.created_revision,
             };
             if let Some(deleted_at) = shadow.deleted_at {
-                if detached_should_remove(
-                    origin,
-                    source,
-                    topic_id,
-                    &shadow,
-                    deleted_at,
-                    (view, sibling),
-                    followed,
-                    (now, monotonic_now, tombstone_grace),
-                ) {
+                if now >= deleted_at.saturating_add(tombstone_grace) {
                     return Some(ShadowTopicRequest::RemoveTopic { target: target() });
                 }
-                continue;
+                if view.share.is_link() || shadow.is_linked() {
+                    continue;
+                }
             }
             let Some(lineage) = followed else {
                 continue;
@@ -2130,6 +2125,21 @@ fn retire(
                 && (shadow.is_unproven() || source.cluster_uid != lineage.read_as);
             let may_lack =
                 succeeded && may_lack_from_recovery(origin, &key, lineage.read_as, (view, sibling));
+            if shadow.is_detached() {
+                if absence_confirmed(
+                    origin,
+                    view,
+                    &shadow,
+                    &key,
+                    lineage.read_as,
+                    succeeded,
+                    may_lack,
+                    monotonic_now,
+                ) {
+                    return Some(ShadowTopicRequest::RemoveTopic { target: target() });
+                }
+                continue;
+            }
             if view.share.is_link() {
                 let linked = LinkedShadow {
                     topic,
@@ -2239,53 +2249,6 @@ fn retire_store_topic(
         }
         None => None,
     }
-}
-
-/// Whether a detached shadow topic should be removed now: either the peer's
-/// own tombstone grace passed, or the origin purged the topic's object and its
-/// absence has been confirmed for [`ABSENCE_CONFIRM`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares the local retirement context for detached shadow topics"
-)]
-fn detached_should_remove(
-    origin: &str,
-    source: &ShadowStream,
-    topic_id: usize,
-    shadow: &ShadowTopic,
-    deleted_at: u64,
-    (view, sibling): (&PeerView, Option<&PeerView>),
-    followed: Option<Lineage>,
-    (now, monotonic_now, tombstone_grace): (u64, u64, u64),
-) -> bool {
-    if now >= deleted_at.saturating_add(tombstone_grace) {
-        return true;
-    }
-    if view.share.is_link() {
-        return false;
-    }
-    let Some(lineage) = followed else {
-        return false;
-    };
-    let key = TopicKey {
-        stream_id: source.stream_id,
-        topic_id: topic_id as u64,
-        created_revision: shadow.created_revision,
-    };
-    let succeeded =
-        shadow.is_linked() && (shadow.is_unproven() || source.cluster_uid != lineage.read_as);
-    let may_lack =
-        succeeded && may_lack_from_recovery(origin, &key, lineage.read_as, (view, sibling));
-    absence_confirmed(
-        origin,
-        view,
-        shadow,
-        &key,
-        lineage.read_as,
-        succeeded,
-        may_lack,
-        monotonic_now,
-    )
 }
 
 /// Whether a peer's store has confirmed `key` gone for at least
@@ -2684,6 +2647,7 @@ fn describe(proposal: &ShadowTopicRequest) -> String {
             "add {} partitions to topic {} of stream {}, up to {partition_count}",
             create.request.partitions_count, target.topic_id, target.stream_id
         ),
+        ShadowTopicRequest::LegacyUnchecked(inner) => describe(inner),
     }
 }
 

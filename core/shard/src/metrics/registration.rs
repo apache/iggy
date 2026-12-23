@@ -365,6 +365,12 @@ impl ShardMetrics {
             self.fresh_objects_proving.clone(),
         );
         registry.register(
+            "fresh_objects_unreadable",
+            "fresh objects of this replica kept across sweeps because their index could not be \
+             read while remote partitions exist",
+            self.fresh_objects_unreadable.clone(),
+        );
+        registry.register(
             "fresh_listings_truncated",
             "listings of the last sweep of fresh objects that stopped at their share of keys, \
              of one per shard and one for the replica",

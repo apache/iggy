@@ -81,6 +81,21 @@ pub struct ListedPeerManifest {
     pub etag: String,
 }
 
+/// Payload for [`LifecycleFrame::PeerManifestsListed`].
+pub struct ListedPeerManifests {
+    /// The geo peer whose listing found the manifests.
+    pub origin: String,
+    /// The wall-clock time of the pass.
+    pub now: IggyTimestamp,
+    /// The monotonic time when shard 0 started the listing pass.
+    pub listed_at: u64,
+    /// Peer stream IDs covered by an early subset listing, or `None` when
+    /// the listing covered every wanted stream of `origin`.
+    pub listed_streams: Option<Vec<u64>>,
+    /// The manifests that the listing found.
+    pub manifests: Vec<ListedPeerManifest>,
+}
+
 /// What the task reading a peer manifest hands back to the pump.
 pub struct FinishedPeerManifestRead {
     pub(crate) namespace: IggyNamespace,
@@ -114,13 +129,60 @@ pub struct PeerManifestFollows {
     /// such a read as in flight until it sees the result, so the next listing
     /// takes them from here.
     undelivered: Rc<RefCell<Vec<FinishedPeerManifestRead>>>,
+    /// Per-partition memory of a missing origin object on the current committed
+    /// manifest so retries request at most one early refresh and stop remapping
+    /// once a post-miss listing leaves the manifest unchanged.
+    missing_objects: RefCell<HashMap<IggyNamespace, MissingObjectState>>,
     /// This shard's numbers for the commands it proposes.
     requests: Cell<u64>,
+}
+
+/// Identifies the committed peer manifest state of a shadow partition so we
+/// can tell whether a post-miss listing advanced the partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManifestFingerprint {
+    published_at: u64,
+    floor: Option<u64>,
+    trim_point: Option<u64>,
+    segment_count: usize,
+    first_segment: Option<(u64, u64)>,
+}
+
+impl ManifestFingerprint {
+    fn of(manifest: Option<&PartitionManifest>) -> Option<Self> {
+        let manifest = manifest?;
+        Some(Self {
+            published_at: manifest.published_at,
+            floor: manifest.floor,
+            trim_point: manifest.trim_point,
+            segment_count: manifest.segments.len(),
+            first_segment: manifest
+                .segments
+                .first()
+                .map(|segment| (segment.start_offset, segment.end_offset)),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MissingObjectState {
+    RefreshPending {
+        origin: String,
+        peer_stream_id: u64,
+        created_revision: u64,
+        fingerprint: Option<ManifestFingerprint>,
+        requested_at: u64,
+    },
+    Exhausted {
+        created_revision: u64,
+        fingerprint: Option<ManifestFingerprint>,
+    },
 }
 
 #[derive(Default)]
 struct Follow {
     origin: String,
+    peer_stream_id: u64,
     created_revision: u64,
     /// The etag of the manifest that the partition committed.
     committed: Option<String>,
@@ -140,17 +202,19 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    /// Ask shard 0 to list the manifests of `origin` on its next pass without
-    /// waiting for backoff or the poll interval.
-    pub fn request_peer_manifest_refresh(&self, origin: &str) {
+    /// Ask shard 0 to list the manifests of `peer_stream_id` under `origin` on
+    /// its next pass without waiting for backoff or the poll interval.
+    pub fn request_peer_manifest_refresh(&self, origin: &str, peer_stream_id: u64) {
         if let Some(peer) = self.peer_stores.borrow().get(origin) {
-            peer.shared_status().request_manifest_refresh();
+            peer.shared_status()
+                .request_manifest_refresh(peer_stream_id);
         }
     }
 
-    /// The origin of `namespace` when it is a live, store-backed shadow
-    /// partition whose manifests the peer lister still refreshes.
-    fn live_store_shadow_origin(&self, namespace: IggyNamespace) -> Option<String>
+    /// The `(origin, peer_stream_id)` of `namespace` when it is a live,
+    /// store-backed shadow partition whose manifests the peer lister still
+    /// refreshes.
+    fn live_store_shadow_source(&self, namespace: IggyNamespace) -> Option<(String, u64)>
     where
         M: StreamsFrontend,
     {
@@ -162,13 +226,15 @@ where
             }
             let topic = stream.topics.get(namespace.topic_id())?;
             let shadow = topic.shadow?;
-            (!shadow.is_detached() && !shadow.is_linked()).then(|| source.origin.clone())
+            (!shadow.is_detached() && !shadow.is_linked())
+                .then(|| (source.origin.clone(), source.stream_id))
         })
     }
 
     /// When a poll of a live, store-backed shadow partition hits a missing
-    /// remote object, treat it as a stale manifest rather than a permanent
-    /// tiered read error and ask shard 0 to refresh that peer immediately.
+    /// remote object, treat it as a stale manifest once and ask shard 0 to
+    /// refresh that stream immediately. Once a listing started after the miss
+    /// settles without advancing the manifest, return `TieredReadFailed`.
     pub(crate) fn remap_missing_shadow_object(
         &self,
         namespace: IggyNamespace,
@@ -178,14 +244,56 @@ where
     where
         M: StreamsFrontend,
     {
-        if missing_remote_object
-            && matches!(error, IggyError::TieredReadFailed)
-            && let Some(origin) = self.live_store_shadow_origin(namespace)
-        {
-            self.request_peer_manifest_refresh(&origin);
-            return IggyError::TransientNotAccepted;
+        if !missing_remote_object || !matches!(error, IggyError::TieredReadFailed) {
+            return error;
         }
-        error
+        let Some((origin, peer_stream_id)) = self.live_store_shadow_source(namespace) else {
+            return error;
+        };
+        let (created_revision, fingerprint) = self
+            .plane
+            .partitions()
+            .peek_by_ns(&namespace)
+            .map_or((0, None), |partition| {
+                (
+                    partition.created_revision(),
+                    ManifestFingerprint::of(partition.committed_peer_manifest()),
+                )
+            });
+        let mut missing = self.peer_manifest_follows.missing_objects.borrow_mut();
+        match missing.get(&namespace) {
+            Some(MissingObjectState::RefreshPending {
+                created_revision: recorded_revision,
+                fingerprint: recorded_fingerprint,
+                ..
+            }) if *recorded_revision == created_revision
+                && *recorded_fingerprint == fingerprint =>
+            {
+                return IggyError::TransientNotAccepted;
+            }
+            Some(MissingObjectState::Exhausted {
+                created_revision: recorded_revision,
+                fingerprint: recorded_fingerprint,
+            }) if *recorded_revision == created_revision
+                && *recorded_fingerprint == fingerprint =>
+            {
+                return error;
+            }
+            _ => {}
+        }
+        let _: Option<MissingObjectState> = missing.insert(
+            namespace,
+            MissingObjectState::RefreshPending {
+                origin: origin.clone(),
+                peer_stream_id,
+                created_revision,
+                fingerprint,
+                requested_at: self.bus.monotonic_micros(),
+            },
+        );
+        drop(missing);
+        self.request_peer_manifest_refresh(&origin, peer_stream_id);
+        IggyError::TransientNotAccepted
     }
 }
 
@@ -200,9 +308,9 @@ where
         *self.peer_manifest_follows.objects.borrow_mut() = objects;
     }
 
-    /// Hand shard `shard` the manifests that a listing of the peer `origin`
-    /// found for the shadow partitions it owns. A refused frame is picked up
-    /// by the next listing.
+    /// Hand shard `shard` the manifests that a full listing of the peer
+    /// `origin` found for the shadow partitions it owns. A refused frame is
+    /// picked up by the next listing.
     pub fn send_peer_manifests_listed(
         &self,
         shard: u16,
@@ -210,16 +318,42 @@ where
         now: IggyTimestamp,
         manifests: Vec<ListedPeerManifest>,
     ) {
+        self.send_peer_manifests_listed_for(
+            shard,
+            origin,
+            now,
+            self.bus.monotonic_micros(),
+            None,
+            manifests,
+        );
+    }
+
+    /// Hand shard `shard` the manifests from a listing of `origin` started at
+    /// monotonic timestamp `listed_at`. `listed_streams` names the peer stream
+    /// IDs covered by an early subset pass, or `None` for a full pass.
+    pub fn send_peer_manifests_listed_for(
+        &self,
+        shard: u16,
+        origin: String,
+        now: IggyTimestamp,
+        listed_at: u64,
+        listed_streams: Option<Vec<u64>>,
+        manifests: Vec<ListedPeerManifest>,
+    ) {
         let Some(sender) = self.senders.get(usize::from(shard)) else {
             return;
         };
         // The next listing of shard 0 hands the manifests out again.
         let _: Option<()> = sender
-            .try_send(ShardFrame::lifecycle(LifecycleFrame::PeerManifestsListed {
-                origin,
-                now,
-                manifests,
-            }))
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::PeerManifestsListed(
+                Box::new(ListedPeerManifests {
+                    origin,
+                    now,
+                    listed_at,
+                    listed_streams,
+                    manifests,
+                }),
+            )))
             .ok();
     }
 
@@ -229,6 +363,8 @@ where
         &self,
         origin: &str,
         now: IggyTimestamp,
+        listed_at: u64,
+        listed_streams: Option<&[u64]>,
         manifests: Vec<ListedPeerManifest>,
     ) where
         MJ: JournalHandle,
@@ -255,10 +391,15 @@ where
         let partitions = self.plane.partitions();
         let mut follows = self.peer_manifest_follows.follows.borrow_mut();
         let mut reads = Vec::new();
+        let covers_stream = |peer_stream_id: u64| {
+            listed_streams.is_none_or(|streams| streams.contains(&peer_stream_id))
+        };
         // A partition that left the listing, or whose primary moved away,
-        // starts afresh when it comes back.
+        // starts afresh when it comes back. Subset listings only prune streams
+        // that were actually listed.
         follows.retain(|namespace, follow| {
             follow.origin != origin
+                || !covers_stream(follow.peer_stream_id)
                 || listed
                     .get(namespace)
                     .is_some_and(|manifest| manifest.created_revision == follow.created_revision)
@@ -273,24 +414,20 @@ where
             };
             let retired = partition.take_retired_peer_indexes();
             if !retired.is_empty() {
-                let files = self.peer_stores().get(origin).map_or_else(
-                    || Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>,
-                    crate::peers::PeerStore::index_files,
-                );
-                self.bus.spawn(async move {
-                    for path in retired {
-                        // A poll may never have fetched the file, and one that stays
-                        // costs disk space only.
-                        let _: Option<()> = files.remove(&path).await.ok();
-                    }
-                });
+                self.spawn_retired_peer_index_removal(origin, retired);
             }
-            if partition.peer_log().is_none() || !partition.state_machines_current() {
+            let Some(peer_log) = partition.peer_log() else {
+                let _: Option<Follow> = follows.remove(&manifest.namespace);
+                continue;
+            };
+            if !partition.state_machines_current() {
                 let _: Option<Follow> = follows.remove(&manifest.namespace);
                 continue;
             }
+            let peer_stream_id = peer_log.prefix().stream_id;
             let follow = follows.entry(manifest.namespace).or_default();
             origin.clone_into(&mut follow.origin);
+            follow.peer_stream_id = peer_stream_id;
             follow.created_revision = manifest.created_revision;
             if let Some((etag, target)) = &follow.proposed
                 && partition
@@ -316,6 +453,13 @@ where
             self.metrics.record_peer_manifest_read(origin);
             reads.push(manifest);
         }
+        self.settle_missing_objects_after_listing(
+            origin,
+            listed_at,
+            listed_streams,
+            partitions,
+            &follows,
+        );
         if !reads.is_empty() {
             self.spawn_peer_manifest_reads(&source, origin, reads);
         }
@@ -327,6 +471,71 @@ where
                 (count + 1, lag.max(now.as_micros().saturating_sub(since)))
             });
         self.metrics.set_shadow_manifest_lag(origin, behind, lag);
+    }
+
+    /// Remove retired peer index files asynchronously without blocking the pump.
+    fn spawn_retired_peer_index_removal(&self, origin: &str, retired: Vec<String>) {
+        let files = self.peer_stores().get(origin).map_or_else(
+            || Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>,
+            crate::peers::PeerStore::index_files,
+        );
+        self.bus.spawn(async move {
+            for path in retired {
+                // A poll may never have fetched the file, and one that stays
+                // costs disk space only.
+                let _: Option<()> = files.remove(&path).await.ok();
+            }
+        });
+    }
+
+    /// Settle pending missing-object remaps once a listing started after the
+    /// miss finishes without starting a read or proposing a newer manifest.
+    fn settle_missing_objects_after_listing(
+        &self,
+        origin: &str,
+        listed_at: u64,
+        listed_streams: Option<&[u64]>,
+        partitions: &partitions::IggyPartitions<B, SB>,
+        follows: &HashMap<IggyNamespace, Follow>,
+    ) {
+        let mut missing = self.peer_manifest_follows.missing_objects.borrow_mut();
+        missing.retain(|namespace, state| {
+            let MissingObjectState::RefreshPending {
+                origin: miss_origin,
+                peer_stream_id,
+                created_revision,
+                fingerprint,
+                requested_at,
+            } = state
+            else {
+                return true;
+            };
+            let covered = listed_streams.is_none_or(|streams| streams.contains(peer_stream_id));
+            if miss_origin != origin || !covered || listed_at < *requested_at {
+                return true;
+            }
+            let Some(partition) = partitions
+                .peek_by_ns(namespace)
+                .filter(|partition| partition.created_revision() == *created_revision)
+            else {
+                return false;
+            };
+            let current = ManifestFingerprint::of(partition.committed_peer_manifest());
+            if current != *fingerprint {
+                return false;
+            }
+            if follows
+                .get(namespace)
+                .is_some_and(|follow| follow.reading || follow.proposed.is_some())
+            {
+                return true;
+            }
+            *state = MissingObjectState::Exhausted {
+                created_revision: *created_revision,
+                fingerprint: *fingerprint,
+            };
+            true
+        });
     }
 
     /// Where this shard reads the manifests of the peer `origin`.
@@ -442,6 +651,11 @@ where
                 Ok(requests) if requests.is_empty() => {
                     follow.committed = Some(finished.etag);
                     follow.behind_since = None;
+                    self.exhaust_pending_missing_object(
+                        finished.namespace,
+                        finished.created_revision,
+                        ManifestFingerprint::of(partition.committed_peer_manifest()),
+                    );
                     return;
                 }
                 Ok(requests) => {
@@ -463,6 +677,11 @@ where
                         "refused a peer manifest; the shadow partition keeps the log it has"
                     );
                     follow.refused = Some(finished.etag);
+                    self.exhaust_pending_missing_object(
+                        finished.namespace,
+                        finished.created_revision,
+                        ManifestFingerprint::of(partition.committed_peer_manifest()),
+                    );
                     return;
                 }
             }
@@ -479,6 +698,29 @@ where
             let (reply, _unread) = channel(1);
             self.dispatch_partition_submit(request, reply, None, None)
                 .await;
+        }
+    }
+
+    fn exhaust_pending_missing_object(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        current: Option<ManifestFingerprint>,
+    ) {
+        let mut missing = self.peer_manifest_follows.missing_objects.borrow_mut();
+        if let Some(state) = missing.get_mut(&namespace)
+            && let MissingObjectState::RefreshPending {
+                created_revision: recorded_revision,
+                fingerprint,
+                ..
+            } = state
+            && *recorded_revision == created_revision
+            && *fingerprint == current
+        {
+            *state = MissingObjectState::Exhausted {
+                created_revision,
+                fingerprint: current,
+            };
         }
     }
 

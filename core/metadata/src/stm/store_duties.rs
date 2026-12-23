@@ -573,9 +573,10 @@ impl StreamsInner {
             })
     }
 
-    /// The placing partitions that `node` stores no copy of in a cluster of
-    /// `static_nodes` static nodes, by namespace and incarnation. Their groups
-    /// may still place batches in objects `node` wrote.
+    /// The partitions with a long-term log (`geo` or `geo_tiered`) that `node`
+    /// does not host in a cluster of `static_nodes` static nodes, by namespace
+    /// and incarnation. Objects `node` wrote before a move or mode switch may
+    /// still hold batches or proofs for them.
     #[must_use]
     pub fn placing_partitions_without(
         &self,

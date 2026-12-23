@@ -228,6 +228,9 @@ pub struct FreshDeleted {
     pub kept: Vec<u128>,
     /// Remote rows first confirmed below their published floor in this job.
     pub covered: Vec<u128>,
+    /// Objects kept while remote partitions exist because their fresh index
+    /// could not be decoded or hit a permanent read error.
+    pub unreadable: Vec<u128>,
 }
 
 /// What a delete ended as, or a cancellation before it finished.
@@ -274,16 +277,6 @@ impl ProofFloors {
         self.local.is_empty() && self.remote.is_empty()
     }
 
-    /// Without a store read, every remote row keeps its object.
-    #[must_use]
-    pub fn needs(&self, index: &FreshIndex) -> bool {
-        self.needs_local(index)
-            || index.directory().iter().any(|row| {
-                self.remote
-                    .contains_key(&(row.namespace, row.created_revision))
-            })
-    }
-
     /// Whether any local partition row in `index` still needs the object.
     #[must_use]
     fn needs_local(&self, index: &FreshIndex) -> bool {
@@ -309,6 +302,7 @@ struct RemoteFloor {
 
 enum Retention {
     Keep,
+    Unreadable,
     StartGrace,
     Delete,
 }
@@ -389,6 +383,7 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                 move |store| async move {
                     let mut kept = Vec::new();
                     let mut covered = Vec::new();
+                    let mut unreadable = Vec::new();
                     let mut keys = Vec::with_capacity(objects.len());
                     let mut remote_floors = BTreeMap::new();
                     for id in objects {
@@ -397,6 +392,10 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                             Ok(Retention::StartGrace) => {
                                 kept.push(id);
                                 covered.push(id);
+                            }
+                            Ok(Retention::Unreadable) => {
+                                kept.push(id);
+                                unreadable.push(id);
                             }
                             Ok(Retention::Keep) | Err(_) => kept.push(id),
                         }
@@ -410,6 +409,7 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                         failed,
                         kept,
                         covered,
+                        unreadable,
                     }
                 },
             )
@@ -432,9 +432,10 @@ async fn retention<S: ObjectStore>(
     let index = loop {
         let prefix = match store.get_range(&key, 0..read).await {
             Ok(range) => range.bytes,
-            Err(error) if error.class() == ErrorClass::Transient || !floors.remote.is_empty() => {
+            Err(error) if error.class() == ErrorClass::Transient => {
                 return Err(error);
             }
+            Err(_) if !floors.remote.is_empty() => return Ok(Retention::Unreadable),
             Err(_) => return Ok(Retention::Delete),
         };
         match FreshIndex::decode(&prefix, FreshObjectId::from_raw(id)) {
@@ -442,7 +443,7 @@ async fn retention<S: ObjectStore>(
             Err(FreshObjectError::Incomplete { have, need }) if have == read && need > read => {
                 read = need;
             }
-            Err(_) if !floors.remote.is_empty() => return Ok(Retention::Keep),
+            Err(_) if !floors.remote.is_empty() => return Ok(Retention::Unreadable),
             Err(_) => return Ok(Retention::Delete),
         }
     };
@@ -500,7 +501,11 @@ async fn read_remote_manifest_floor<S: ObjectStore>(
     {
         return None;
     }
-    let end = manifest.floor?.checked_add(1)?;
+    let end = match manifest.floor {
+        Some(floor) => floor.checked_add(1)?,
+        None if manifest.segments.is_empty() => 0,
+        None => return None,
+    };
     // The metadata and the decoded bytes must belong to the same conditional put.
     let head = store.head(&layout.manifest_key(&prefix)).await.ok()?;
     if head.etag != etag {
@@ -604,8 +609,9 @@ pub struct FreshSettled {
 /// period runs on.
 #[derive(Debug, Default)]
 pub struct FreshSweep {
-    unnamed: BTreeMap<u128, IggyTimestamp>,
+    unnamed: BTreeMap<u128, u64>,
     covered: BTreeSet<u128>,
+    unreadable_warned: BTreeSet<u128>,
     cursors: BTreeMap<FreshListScope, FreshListCursor>,
 }
 
@@ -640,7 +646,7 @@ impl FreshSweep {
         &mut self,
         listing: &FreshListing,
         in_use: &BTreeSet<u128>,
-        now: IggyTimestamp,
+        monotonic_now: u64,
         grace: Duration,
     ) -> FreshSettled {
         for listed in &listing.scopes {
@@ -681,44 +687,67 @@ impl FreshSweep {
                     .any(|listed| listed.covers(*id))
         });
         self.covered.retain(|id| self.unnamed.contains_key(id));
+        self.unreadable_warned
+            .retain(|id| self.unnamed.contains_key(id));
         let mut found_unnamed = 0;
         for id in objects.difference(in_use) {
-            let _: &mut IggyTimestamp = self.unnamed.entry(*id).or_insert_with(|| {
+            let _: &mut u64 = self.unnamed.entry(*id).or_insert_with(|| {
                 found_unnamed += 1;
-                now
+                monotonic_now
             });
         }
         let grace = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
         let due = self
             .unnamed
             .iter()
-            .filter(|(_, since)| now.as_micros().saturating_sub(since.as_micros()) >= grace)
+            .filter(|(_, since)| monotonic_now.saturating_sub(**since) >= grace)
             .map(|(id, _)| *id)
             .collect();
         FreshSettled { due, found_unnamed }
     }
 
-    /// Require a full grace period after all remote rows first pass the manifest check.
-    pub fn start_remote_grace(&mut self, objects: &[u128], now: IggyTimestamp) {
+    /// Require a full monotonic grace period after all remote rows first pass
+    /// the manifest check.
+    pub fn start_remote_grace(&mut self, objects: &[u128], monotonic_now: u64) {
         for id in objects {
             if let Some(since) = self.unnamed.get_mut(id)
                 && self.covered.insert(*id)
             {
-                *since = now;
+                *since = monotonic_now;
             }
         }
     }
 
-    /// The objects whose remote coverage started a grace period in an earlier job.
-    pub fn remember_coverage(&self, floors: &mut ProofFloors) {
-        floors.covered.clone_from(&self.covered);
+    /// Record objects whose fresh index could not be read while remote
+    /// partitions exist, returning the subset seen as unreadable for the first
+    /// time so the caller can warn once per object.
+    pub fn note_unreadable(&mut self, objects: &[u128]) -> Vec<u128> {
+        objects
+            .iter()
+            .copied()
+            .filter(|id| self.unnamed.contains_key(id) && self.unreadable_warned.insert(*id))
+            .collect()
+    }
+
+    /// Objects kept across sweeps because their fresh index could not be read.
+    #[must_use]
+    pub fn unreadable_count(&self) -> usize {
+        self.unreadable_warned.len()
+    }
+
+    /// Copy only the covered IDs that are in `due` into `floors`.
+    pub fn remember_coverage(&self, due: &[u128], floors: &mut ProofFloors) {
+        floors
+            .covered
+            .extend(due.iter().copied().filter(|id| self.covered.contains(id)));
     }
 
     /// Forget the objects a delete removed.
     pub fn forget(&mut self, deleted: &[u128]) {
         for id in deleted {
-            let _: Option<IggyTimestamp> = self.unnamed.remove(id);
+            let _: Option<u64> = self.unnamed.remove(id);
             let _: bool = self.covered.remove(id);
+            let _: bool = self.unreadable_warned.remove(id);
         }
     }
 
@@ -959,15 +988,15 @@ mod tests {
         FreshListEnd::Truncated("next".to_owned())
     }
 
-    fn at(seconds: u64) -> IggyTimestamp {
-        IggyTimestamp::from(seconds * 1_000_000)
+    fn at(seconds: u64) -> u64 {
+        seconds * 1_000_000
     }
 
-    /// The objects that are due at `now` when the sweep takes in `listing`
-    /// and nothing is named.
-    fn due(sweep: &mut FreshSweep, listing: &FreshListing, now: IggyTimestamp) -> Vec<u128> {
+    /// The objects that are due at `monotonic_now` when the sweep takes in
+    /// `listing` and nothing is named.
+    fn due(sweep: &mut FreshSweep, listing: &FreshListing, monotonic_now: u64) -> Vec<u128> {
         sweep
-            .settle(listing, &BTreeSet::new(), now, FRESH_OBJECT_GRACE)
+            .settle(listing, &BTreeSet::new(), monotonic_now, FRESH_OBJECT_GRACE)
             .due
     }
 
@@ -1395,16 +1424,25 @@ mod tests {
         let mut listed = listing(&[id(REPLICA, 1)]);
         listed.oldest = UNIX_EPOCH.checked_sub(Duration::from_secs(10));
 
-        assert_eq!(listed.oldest_age(at(5)), Duration::from_secs(15));
+        assert_eq!(
+            listed.oldest_age(IggyTimestamp::from(at(5))),
+            Duration::from_secs(15)
+        );
     }
 
     #[test]
     fn given_no_object_older_than_the_sweep_when_ageing_the_listing_should_answer_zero() {
         let mut listed = listing(&[id(REPLICA, 1)]);
-        listed.oldest = Some(SystemTime::from(at(20)));
+        listed.oldest = Some(SystemTime::from(IggyTimestamp::from(at(20))));
 
-        assert_eq!(listed.oldest_age(at(5)), Duration::ZERO);
-        assert_eq!(listing(&NONE).oldest_age(at(5)), Duration::ZERO);
+        assert_eq!(
+            listed.oldest_age(IggyTimestamp::from(at(5))),
+            Duration::ZERO
+        );
+        assert_eq!(
+            listing(&NONE).oldest_age(IggyTimestamp::from(at(5))),
+            Duration::ZERO
+        );
     }
 
     fn placing() -> IggyNamespace {
@@ -1682,5 +1720,119 @@ mod tests {
             assert_eq!(deleted, FreshDeleted::default());
             assert_eq!(store.keys(), Vec::<String>::new());
         }
+    }
+
+    #[compio::test]
+    async fn given_a_moved_empty_partition_with_valid_empty_manifest_when_deleting_abandoned_upload_should_start_grace()
+     {
+        use iggy_object_store::{FreshBatch, FreshObjectHeader, FreshPartition, SealedFreshObject};
+
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let object_id = FreshObjectId::from_raw(id(REPLICA, 5));
+        let abandoned = object_id.get();
+        let sealed = SealedFreshObject::seal(
+            FreshObjectHeader {
+                object_id,
+                cluster_uid: 1,
+                sealed_at: 1,
+            },
+            &[FreshPartition {
+                namespace: proving().inner(),
+                created_revision: REVISION,
+                view: 0,
+                claimed_first_offset: 0,
+                proven_below: 0,
+                batches: vec![FreshBatch {
+                    message_count: 1,
+                    origin_timestamp: 1,
+                    blob_checksum: 1,
+                    producer: None,
+                    blob: b"abandoned-batch".as_slice(),
+                }],
+                proofs: Vec::new(),
+            }],
+        )
+        .unwrap();
+        store_bytes(store, abandoned, sealed.bytes).await;
+        let prefix = crate::object_prefix(proving(), REVISION);
+        let key = layout().manifest_key(&prefix);
+        let manifest = PartitionManifest {
+            prefix,
+            published_at: 1,
+            writer: ManifestWriter {
+                cluster_uid: 1,
+                configuration_epoch: 3,
+                view: 0,
+            },
+            floor: None,
+            trim_point: None,
+            segments_keyed_by_both_offsets: true,
+            may_hold_unpublished_whole_batches: false,
+            segments: Vec::new(),
+        };
+        let mut options = PutOptions::default();
+        let _: Option<String> = options
+            .metadata
+            .insert(PRIOR_CONFIGURATION_END.to_owned(), "0".to_owned());
+        store
+            .put(&key, PutBody::from_bytes(manifest.encode()), &options)
+            .await
+            .unwrap();
+
+        let mut floors = ProofFloors::default();
+        floors.retain_remote(proving(), REVISION, 3);
+        let first = sweeper
+            .delete(
+                vec![abandoned],
+                Rc::new(floors.clone()),
+                TierScope::new().token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.covered, vec![abandoned]);
+        assert_eq!(first.kept, vec![abandoned]);
+
+        // A non-zero prior_end still keeps the object even on an empty manifest.
+        let _: Option<String> = options
+            .metadata
+            .insert(PRIOR_CONFIGURATION_END.to_owned(), "1".to_owned());
+        store
+            .put(&key, PutBody::from_bytes(manifest.encode()), &options)
+            .await
+            .unwrap();
+        let blocked = sweeper
+            .delete(vec![abandoned], Rc::new(floors), TierScope::new().token())
+            .await
+            .unwrap();
+        assert_eq!(blocked.covered, Vec::<u128>::new());
+        assert_eq!(blocked.kept, vec![abandoned]);
+    }
+
+    #[compio::test]
+    async fn given_an_unreadable_fresh_object_when_remote_floors_exist_should_report_unreadable_once()
+     {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let corrupt = id(REPLICA, 9);
+        store_object(store, &layout().fresh_key(corrupt), b"not-a-fresh-index").await;
+        let mut floors = ProofFloors::default();
+        floors.retain_remote(proving(), REVISION, 3);
+
+        let result = sweeper
+            .delete(vec![corrupt], Rc::new(floors), TierScope::new().token())
+            .await
+            .unwrap();
+        assert_eq!(result.kept, vec![corrupt]);
+        assert_eq!(result.unreadable, vec![corrupt]);
+
+        let mut sweep = FreshSweep::default();
+        let _: Vec<u128> = due(&mut sweep, &listing(&[corrupt]), at(100));
+        assert_eq!(sweep.note_unreadable(&result.unreadable), vec![corrupt]);
+        assert_eq!(
+            sweep.note_unreadable(&result.unreadable),
+            Vec::<u128>::new()
+        );
+        assert_eq!(sweep.unreadable_count(), 1);
     }
 }

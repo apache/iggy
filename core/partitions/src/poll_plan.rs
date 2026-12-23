@@ -35,7 +35,7 @@ use crate::placed_read::PlacedReadPlan;
 use crate::read_runtime::ReadRuntime;
 use crate::remote_blocks::{LocalFile, LocalSegment, LocalSegmentId, NextSegment};
 use crate::remote_segments::{
-    IndexFetch, IndexFetchFence, ReadPolicy, RemoteRange, RemoteSegments,
+    IndexFetch, IndexFetchFence, ReadPolicy, RemoteRange, RemoteSegments, RemoteStoreKind,
 };
 use crate::{Fragment, PollFragments, PollingConsumer};
 use futures::future::Either;
@@ -151,6 +151,7 @@ impl Default for SealedSegmentReadState {
 /// See [`SealedSegmentReadState::remote_failure`].
 #[derive(Debug, Clone, Copy)]
 pub struct RemoteFailure {
+    pub(crate) store: RemoteStoreKind,
     pub(crate) fault: DiskFault,
     /// Failures in a row, which set how long the next one is remembered.
     pub(crate) failures: u32,
@@ -282,27 +283,38 @@ enum SegmentBytes<'a> {
 }
 
 impl SealedSegmentReadState {
-    /// The failure remembered before a wait on the store that starts at
-    /// `now`, or its fault as `Err` while the backoff still runs.
-    fn remembered_failure(&self, now: Instant) -> Result<Option<RemoteFailure>, DiskFault> {
-        let remembered = self.remote_failure.get();
+    /// The failure remembered before a wait on `store` that starts at `now`,
+    /// or its fault as `Err` while the backoff still runs for the same store.
+    fn remembered_failure(
+        &self,
+        store: RemoteStoreKind,
+        now: Instant,
+    ) -> Result<Option<RemoteFailure>, DiskFault> {
+        let remembered = self
+            .remote_failure
+            .get()
+            .filter(|failure| failure.store == store);
         match remembered {
             Some(failure) if now < failure.until => Err(failure.fault),
             _ => Ok(remembered),
         }
     }
 
-    /// Remember how a wait on the store ended at `now`: a fault for longer
+    /// Remember how a wait on `store` ended at `now`: a fault for longer
     /// than the `previous` one in a row, and an answer clears it.
     fn remember_outcome(
         &self,
+        store: RemoteStoreKind,
         previous: Option<RemoteFailure>,
         fault: Option<DiskFault>,
         now: Instant,
     ) {
         self.remote_failure.set(fault.map(|fault| {
-            let failures = previous.map_or(1, |failure| failure.failures.saturating_add(1));
+            let failures = previous
+                .filter(|failure| failure.store == store)
+                .map_or(1, |failure| failure.failures.saturating_add(1));
             RemoteFailure {
+                store,
                 fault,
                 failures,
                 until: now + remote_failure_backoff(failures),
@@ -1769,7 +1781,8 @@ impl DiskReadPlan {
         wait: impl Future<Output = Result<T, DiskFault>>,
     ) -> Result<T, DiskFault> {
         let now = runtime.now();
-        let remembered = state.remembered_failure(now)?;
+        let store = self.index_fetches.store();
+        let remembered = state.remembered_failure(store, now)?;
         let result = match self.deadline {
             None => wait.await,
             Some(deadline) if deadline <= now => return Err(DiskFault::Retryable),
@@ -1778,7 +1791,12 @@ impl DiskReadPlan {
                 .await
                 .unwrap_or(Err(DiskFault::Retryable)),
         };
-        state.remember_outcome(remembered, result.as_ref().err().copied(), runtime.now());
+        state.remember_outcome(
+            store,
+            remembered,
+            result.as_ref().err().copied(),
+            runtime.now(),
+        );
         result
     }
 
@@ -1800,7 +1818,8 @@ impl DiskReadPlan {
         let runtime = remote.runtime();
         let state = &segment.read_state;
         let now = runtime.now();
-        let remembered = state.remembered_failure(now)?;
+        let store = self.index_fetches.store();
+        let remembered = state.remembered_failure(store, now)?;
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             return Err(DiskFault::Retryable);
         }
@@ -1826,7 +1845,7 @@ impl DiskReadPlan {
         self.index_fetches.forget_finished(segment.start_offset);
         // A cancelled fetch belonged to files that were replaced under it.
         let result = ended.ok_or(DiskFault::Retryable)?;
-        state.remember_outcome(remembered, result.err(), runtime.now());
+        state.remember_outcome(store, remembered, result.err(), runtime.now());
         result
     }
 

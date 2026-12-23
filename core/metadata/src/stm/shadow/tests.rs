@@ -1754,6 +1754,34 @@ fn given_a_retired_origin_when_late_shadow_follow_ops_apply_should_refuse_them()
 }
 
 #[test]
+fn given_a_retired_origin_when_replaying_a_pre_revision_22_adoption_should_preserve_the_original_commit()
+ {
+    let (mut inner, stream_id) = shadowed();
+    assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
+
+    let mut adopt = adoption(stream_id, 2);
+    if let ShadowTopicRequest::AdoptTopic { target, create, .. } = &mut adopt {
+        target.topic_id += 1;
+        target.created_revision += 1;
+        create.request.name = name("legacy-late-topic");
+    }
+    let mut legacy_bytes = adopt.to_bytes().to_vec();
+    assert_ne!(legacy_bytes[0] & 0x80, 0, "new adoption carries guard bit");
+    legacy_bytes[0] &= !0x80;
+    let decoded = ShadowTopicRequest::decode_from(&legacy_bytes).expect("legacy entry decodes");
+    assert_eq!(decoded.to_bytes().as_ref(), legacy_bytes.as_slice());
+
+    let reply = apply(&mut inner, 5, &decoded);
+    assert_eq!(reply.code, 0, "legacy replay preserves committed adoption");
+    assert!(
+        inner.items[stream_id as usize]
+            .topics
+            .get((PEER_TOPIC + 1) as usize)
+            .is_some()
+    );
+}
+
+#[test]
 fn given_a_retired_origin_when_cleanup_remove_ops_apply_should_allow_them() {
     let (mut inner, stream_id) = shadowed();
     let empty_source = ShadowStream {

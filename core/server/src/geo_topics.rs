@@ -63,8 +63,8 @@ use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{CompressionAlgorithm, GeoMode, IggyExpiry, IggyTimestamp, MaxTopicSize};
 use iggy_object_store::{
-    TierJobCancelled, TierScope, TierScopeToken, TopicCompression, TopicGeoMode, TopicKey,
-    TopicObject, TopicRead, TopicState,
+    ObjectStoreError, TierJobCancelled, TierScope, TierScopeToken, TopicCompression, TopicGeoMode,
+    TopicKey, TopicObject, TopicRead, TopicState,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -195,6 +195,7 @@ impl GeoTopics {
         if sweep {
             state.next_sweep_at = monotonic_now.saturating_add(micros(SWEEP_INTERVAL));
         }
+        let metadata_revision = committed.metadata_revision;
         let scope = TierScope::new();
         let token = scope.token();
         state.tasks += 1;
@@ -211,8 +212,12 @@ impl GeoTopics {
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         shard.bus.spawn(async move {
-            task.run(puts, sweep.then_some((committed, tombstone_grace)))
-                .await;
+            task.run(
+                puts,
+                metadata_revision,
+                sweep.then_some((committed, tombstone_grace)),
+            )
+            .await;
         });
     }
 
@@ -242,10 +247,15 @@ struct Task {
 }
 
 impl Task {
-    async fn run(self, puts: Vec<TopicObject>, sweep: Option<(Committed, u64)>) {
+    async fn run(
+        self,
+        puts: Vec<TopicObject>,
+        metadata_revision: u64,
+        sweep: Option<(Committed, u64)>,
+    ) {
         let mut stopped = false;
         for object in puts {
-            if self.put(object).await.is_err() {
+            if self.put(object, metadata_revision).await.is_err() {
                 stopped = true;
                 break;
             }
@@ -263,9 +273,17 @@ impl Task {
 
     /// Store `object` over what the store holds under its key. `Err` when
     /// the task's scope ended.
-    async fn put(&self, object: TopicObject) -> Result<(), TierJobCancelled> {
+    async fn put(
+        &self,
+        object: TopicObject,
+        metadata_revision: u64,
+    ) -> Result<(), TierJobCancelled> {
         let key = object.key;
-        match self.objects.put(object.clone(), self.token.clone()).await? {
+        match self
+            .objects
+            .put(object.clone(), metadata_revision, self.token.clone())
+            .await?
+        {
             Ok(()) => {
                 if object.is_live() {
                     debug!(?key, "stored the object of a geo topic");
@@ -277,6 +295,11 @@ impl Task {
                     );
                 }
             }
+            Err(ObjectStoreError::PreconditionFailed { .. }) => debug!(
+                ?key,
+                metadata_revision,
+                "skipped storing a geo topic object superseded by a newer or concurrent write"
+            ),
             Err(error) => warn!(
                 ?key,
                 %error,
@@ -311,20 +334,17 @@ impl Task {
             };
             match (committed.objects.get(&key), read) {
                 (Some(object), TopicRead::Found(found))
-                    if found.cluster_uid == object.cluster_uid
-                        && found.metadata_revision > object.metadata_revision => {}
-                (Some(object), TopicRead::Found(found))
                     if unstamped(&found) == unstamped(object) =>
                 {
                     self.record(unstamped(&found));
                 }
-                (Some(object), _) => self.put(object.clone()).await?,
+                (Some(object), _) => {
+                    self.put(object.clone(), committed.metadata_revision)
+                        .await?;
+                }
                 // A topic that metadata holds and the node cannot describe
                 // keeps what the store holds of it.
                 (None, _) if committed.incarnations.contains(&key) => {}
-                (None, TopicRead::Found(found))
-                    if found.cluster_uid == committed.cluster_uid
-                        && found.metadata_revision > committed.metadata_revision => {}
                 (None, TopicRead::Found(found)) => {
                     self.retire(found, committed, tombstone_grace).await?;
                 }
@@ -340,7 +360,8 @@ impl Task {
         // restores the store.
         for object in committed.objects.values() {
             if !listed_keys.contains(&object.key) {
-                self.put(object.clone()).await?;
+                self.put(object.clone(), committed.metadata_revision)
+                    .await?;
             }
         }
         Ok(())
@@ -360,10 +381,9 @@ impl Task {
             TopicState::Live => {
                 let tombstone = TopicObject {
                     cluster_uid: committed.cluster_uid,
-                    metadata_revision: committed.metadata_revision,
                     ..found.into_tombstone(self.now.as_micros().max(1))
                 };
-                return self.put(tombstone).await;
+                return self.put(tombstone, committed.metadata_revision).await;
             }
             TopicState::Tombstone { deleted_at } => deleted_at,
         };
@@ -453,7 +473,6 @@ impl Committed {
                     cluster_uid,
                     max_message_size,
                     now,
-                    metadata_revision,
                 ) {
                     let _: Option<TopicObject> = objects.insert(object.key, object);
                 }
@@ -478,7 +497,6 @@ fn topic_object(
     cluster_uid: u128,
     max_message_size: u64,
     now: IggyTimestamp,
-    metadata_revision: u64,
 ) -> Option<TopicObject> {
     let created_revision = topic.partitions.first()?.created_revision;
     if topic
@@ -535,16 +553,14 @@ fn topic_object(
             .read_cache
             .read_ahead
             .map(|bytes| bytes.as_bytes_u64()),
-        metadata_revision,
     })
 }
 
-/// `object` without the moment or metadata op it was built at, which two
-/// objects of the same content can differ in.
+/// `object` without the moment it was built at, which two objects of the same
+/// content can differ in.
 fn unstamped(object: &TopicObject) -> TopicObject {
     TopicObject {
         published_at: 0,
-        metadata_revision: 0,
         ..object.clone()
     }
 }

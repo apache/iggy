@@ -2200,7 +2200,7 @@ cluster's:
 | `record`      | The retirement of the lost cluster: the rebuilt cluster's `cluster_uid` and, per partition, where F, P and Q end. Written once, never changed.       |
 | `report.json` | What each partition took and dropped, for operators.                                                                                                 |
 
-The rebuilt cluster replaces `<prefix>/meta/identity` with its own identity. A node of the lost cluster that comes back finds the new identity at its next check, within a minute, and stops writes. A peer reads the lost cluster's fresh batches only below the cutover of each partition in the record. The rebuilt cluster owns the log from that point.
+The rebuilt cluster replaces `<prefix>/meta/identity` with its own identity. A node of the lost cluster that comes back finds the new identity at its next check, within a minute, and stops writes. The rebuilt cluster recovers the lost cluster's fresh batches only up to the cutover of each partition in the record, and peers read only published segments. The rebuilt cluster owns the log from that point.
 
 A peer follows the recovery record from the lost cluster to its successor. It skips this lookup if the bucket identity already matches the cluster that its shadow streams follow. If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
 
@@ -2292,9 +2292,9 @@ per peer:
   check does not pass, and a recovery record under the peer's root only when the object names a
   cluster that the shadow streams did not come from;
 - each manifest or positions pass that reads an object of the peer reads the identity object
-  before and after it: two more gets at most every `[geo] manifest_poll_interval` per shard for
-  each 16 changed manifests that it reads, and every `[geo] positions_poll_interval` per node
-  while the peer's positions change;
+  before and after it: two more gets per group of up to 16 changed manifests per shard on both
+  regular `[geo] manifest_poll_interval` passes and early refresh passes, and every
+  `[geo] positions_poll_interval` per node while the peer's positions change;
 - the metadata primary lists the peer's topic objects every 5 seconds, reads each new object,
   and reads each known object again every 30 seconds;
 - every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a geo or
@@ -2310,7 +2310,7 @@ per peer:
   answer that did not change since the last one is 9 bytes;
 - gets for the segments and indexes that polls of the shadow topics read.
 
-Polls read segments and indexes. When an origin object is missing, polls can also trigger extra manifest listings for that origin before the next interval or retry. Requests that arrive during a pass share the next refresh. The node never reads the peer's fresh objects.
+Polls read segments and indexes. When an origin object is missing, a poll can also trigger one early manifest listing for that peer stream before the next interval or backoff expires. Requests that arrive while a pass runs share the next refresh. The node never reads the peer's fresh objects.
 
 In a test where the peer stored about a hundred fresh objects a second for 30 s and no consumer
 read the shadow topic, the node sent the peer's bucket six listings of the manifests and three
@@ -2337,9 +2337,19 @@ Requests to a cluster's own bucket:
 - listings of the replica's fresh objects every minute, and the deletes of fresh and long-term
   objects.
 
-A fresh object can outlive the 10-minute local grace period. A move can leave batches or proofs on the former writer. The new primary records its first committed offset frontier for the view in the manifest's object metadata. The former writer waits until the manifest covers that frontier and the proofs of each moved partition. It then waits another 10 minutes for outstanding polls. If it cannot verify coverage, it keeps the object. This also applies after a switch to `geo_tiered`.
+A fresh object can outlive the 10-minute local grace period. A move can leave batches or proofs
+on the former writer. The new primary records its first committed offset frontier for the view
+in the manifest's object metadata (`prior_end`). For each moved partition row, a row that holds
+batches waits until the current configuration's manifest covers `prior_end`, while a row that
+holds only proofs waits until the manifest covers each proof's end offset and does not require
+full frontier coverage. Once every moved row passes, the former writer waits another 10 minutes
+for outstanding polls. If it cannot verify coverage, it keeps the object. This also applies
+after a switch to `geo_tiered`.
 
-Retention controls the lifetime of the long-term segment. Each replica keeps 320 bytes per batch on disk. On GCS, soft delete keeps a deleted fresh object billable for its retention period, seven days by default.
+Retention controls the lifetime of the long-term segment. Each replica keeps 320 bytes per
+batch on disk. On GCS, a bucket with soft delete on keeps each deleted fresh object billable
+for its retention period, seven days by default, so turn soft delete off on the bucket to avoid
+it.
 
 ## Metrics
 
@@ -2399,17 +2409,18 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 
 The first shard of each node sweeps the fresh objects that this replica wrote.
 
-| Metric                            | Kind    | Meaning                                                                                      |
-| --------------------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                    |
-| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                 |
-| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                      |
-| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                               |
-| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                        |
-| `fresh_objects_proving`           | gauge   | Objects kept for proofs, remote coverage, grace after a move or a failed read.               |
-| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low. |
-| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                          |
-| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.         |
+| Metric                            | Kind    | Meaning                                                                                         |
+| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                       |
+| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                    |
+| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                         |
+| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                  |
+| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                           |
+| `fresh_objects_proving`           | gauge   | Objects kept for proofs, remote coverage, grace after a move or a failed read.                  |
+| `fresh_objects_unreadable`        | gauge   | Objects kept across sweeps because their index could not be read while remote partitions exist. |
+| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.    |
+| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                             |
+| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.            |
 
 A sweep deletes nothing while a placing partition of this node is rebuilt or waits for a state
 transfer, since the rebuilt copy still reads those objects. `fresh_sweeps_held` is then 1, and
@@ -2572,7 +2583,7 @@ service per peer with the same caps, so the reads of a slow peer take no slot of
 bucket. A copy of `keep_copy` that streams through the node takes one of `jobs.uploads` too, see
 [How fast the copy keeps up](#how-fast-the-copy-keeps-up).
 
-This version closes fresh objects early at 4 MiB and allows three attempts and 10 seconds per fresh object. Long-term segments hold up to 64 MiB. The grace period for unnamed fresh objects is 10 minutes. A move can extend that period until the new primary confirms coverage and another 10 minutes pass. An unlisted long-term object stays for one hour.
+This version closes fresh objects early at 4 MiB and allows three attempts and 10 seconds per fresh object. Regular rewrites cap long-term segments at 64 MiB, while merges near the segment count limit can reach 1 GiB. The grace period for unnamed fresh objects is 10 minutes. A move can extend that period until the new primary confirms coverage and another 10 minutes pass. An unlisted long-term object stays for one hour.
 
 ## Limits of this version
 
@@ -2624,7 +2635,10 @@ This version closes fresh objects early at 4 MiB and allows three attempts and 1
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
   restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It
   does not compare the shadow's incarnation with the bucket's.
-- **Upgrade shadow readers first.** This build reads `IGGYTOP3` and `IGGYTOP4` topic objects and writes `IGGYTOP4`. A reader that only accepts `IGGYTOP3` skips new topic objects and cannot recover an origin from them. Support for `IGGYMAN2` partition manifests alone does not imply support for `IGGYTOP4`. Builds through 0.10.1-edge.2 also cannot decode this build's manifests.
+- **Peers on older builds stop following this build's manifests.** This build writes manifests
+  that 0.10.1-edge.2 and earlier builds cannot decode, so their shadows of this cluster's topics
+  take no new segment until they are upgraded. Upgrade the clusters that hold shadows first, see
+  the upgrade guide of the server.
 - **A restored topic takes the node's segment size**, not the one the lost cluster gave it.
 - **A peer follows one recovery at a time.** The rebuilt cluster names only the cluster it
   recovered, so a peer that missed a recovery refuses the cluster after it.

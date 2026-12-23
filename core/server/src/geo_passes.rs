@@ -138,6 +138,6 @@ impl GeoPasses {
         let wait = u64::try_from(TOPIC_OBJECT_RETRY.as_micros()).unwrap_or(u64::MAX);
         self.next_topic_object_check_at
             .set(monotonic_now.saturating_add(wait));
-        shard.request_check_topic_objects(IggyTimestamp::from(monotonic_now));
+        shard.request_check_topic_objects(monotonic_now);
     }
 }

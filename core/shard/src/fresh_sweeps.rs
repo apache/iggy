@@ -109,7 +109,10 @@ pub struct FinishedFreshDelete {
 struct Sweep {
     id: u64,
     replica: u8,
+    /// Wall-clock timestamp for object-age reporting.
     now: IggyTimestamp,
+    /// Monotonic timestamp for local and remote grace periods.
+    monotonic_now: u64,
     /// `None` until the listing ended.
     listing: Option<FreshListing>,
     /// The answer of each shard, by its id.
@@ -122,7 +125,7 @@ struct Sweep {
 
 /// A sweep after the last shard's answer, while it deletes.
 struct Deleting {
-    now: IggyTimestamp,
+    monotonic_now: u64,
     /// The objects that are due and in no delete job yet.
     due: VecDeque<u128>,
     /// What keeps a due object for its proof rows.
@@ -141,24 +144,23 @@ struct Deleting {
 /// Sweeps in a row that a shard which could not tell held back.
 #[derive(Debug, Clone, Copy)]
 struct HeldSweeps {
-    /// The time of the first of them.
-    since: IggyTimestamp,
+    /// Monotonic timestamp of the first of them.
+    since: u64,
     warned: bool,
 }
 
 impl HeldSweeps {
-    const fn starting_at(now: IggyTimestamp) -> Self {
+    const fn starting_at(monotonic_now: u64) -> Self {
         Self {
-            since: now,
+            since: monotonic_now,
             warned: false,
         }
     }
 
-    /// Take one more held sweep, at `now`. Returns how long the sweeps have
-    /// been held, the first time that is longer than `grace`.
-    fn held_at(&mut self, now: IggyTimestamp, grace: Duration) -> Option<Duration> {
-        let held_for =
-            Duration::from_micros(now.as_micros().saturating_sub(self.since.as_micros()));
+    /// Take one more held sweep, at `monotonic_now`. Returns how long the
+    /// sweeps have been held, the first time that is longer than `grace`.
+    fn held_at(&mut self, monotonic_now: u64, grace: Duration) -> Option<Duration> {
+        let held_for = Duration::from_micros(monotonic_now.saturating_sub(self.since));
         if self.warned || held_for <= grace {
             return None;
         }
@@ -253,6 +255,12 @@ where
     /// any other stages nothing, and a sweep staged while one runs is
     /// dropped.
     pub fn request_sweep_fresh_objects(&self, now: IggyTimestamp) {
+        self.request_sweep_fresh_objects_at(now, now.as_micros());
+    }
+
+    /// Like [`Self::request_sweep_fresh_objects`], supplying separate
+    /// wall-clock and monotonic timestamps.
+    pub fn request_sweep_fresh_objects_at(&self, now: IggyTimestamp, monotonic_now: u64) {
         if self.id != 0 {
             return;
         }
@@ -264,6 +272,7 @@ where
         let _: Option<()> = sender
             .try_send(ShardFrame::lifecycle(LifecycleFrame::SweepFreshObjects {
                 now,
+                monotonic_now,
             }))
             .ok();
     }
@@ -288,10 +297,10 @@ where
             return;
         }
         sweeps.next_sweep_at.set(Some(next));
-        self.on_sweep_fresh_objects(IggyTimestamp::from(self.bus.realtime_micros()));
+        self.on_sweep_fresh_objects(IggyTimestamp::from(self.bus.realtime_micros()), now);
     }
 
-    pub(crate) fn on_sweep_fresh_objects(&self, now: IggyTimestamp)
+    pub(crate) fn on_sweep_fresh_objects(&self, now: IggyTimestamp, monotonic_now: u64)
     where
         M: StreamsFrontend,
     {
@@ -333,6 +342,7 @@ where
                 id,
                 replica: swept.get(turn).copied().unwrap_or(own),
                 now,
+                monotonic_now,
                 listing: None,
                 reports: vec![None; self.senders.len()],
                 floors: ProofFloors::default(),
@@ -424,6 +434,7 @@ where
         {
             // Nothing to ask the shards about.
             let now = sweep.now;
+            let monotonic_now = sweep.monotonic_now;
             *slot = None;
             drop(slot);
             self.settle_fresh_sweep(
@@ -432,6 +443,7 @@ where
                 &BTreeSet::new(),
                 ProofFloors::default(),
                 now,
+                monotonic_now,
             );
             return;
         }
@@ -550,10 +562,10 @@ where
             return;
         };
         let Some(shard_in_use) = report.in_use else {
-            let now = waiting.now;
+            let monotonic_now = waiting.monotonic_now;
             *slot = None;
             drop(slot);
-            self.hold_fresh_sweep(report.shard, now);
+            self.hold_fresh_sweep(report.shard, monotonic_now);
             return;
         };
         let Some(answer) = waiting.reports.get_mut(report.shard as usize) else {
@@ -572,19 +584,26 @@ where
             return;
         };
         let in_use: BTreeSet<u128> = sweep.reports.into_iter().flatten().flatten().collect();
-        self.settle_fresh_sweep(sweep.replica, &listing, &in_use, sweep.floors, sweep.now);
+        self.settle_fresh_sweep(
+            sweep.replica,
+            &listing,
+            &in_use,
+            sweep.floors,
+            sweep.now,
+            sweep.monotonic_now,
+        );
     }
 
     /// `shard` cannot tell which fresh objects it needs, so the sweep at
-    /// `now` deletes nothing. Warns once the sweeps have been held for
-    /// longer than the grace of an object, once per run of held sweeps.
-    fn hold_fresh_sweep(&self, shard: u16, now: IggyTimestamp) {
+    /// `monotonic_now` deletes nothing. Warns once the sweeps have been held
+    /// for longer than the grace of an object, once per run of held sweeps.
+    fn hold_fresh_sweep(&self, shard: u16, monotonic_now: u64) {
         let sweeps = &self.fresh_sweeps;
         let mut held = sweeps
             .held
             .get()
-            .unwrap_or_else(|| HeldSweeps::starting_at(now));
-        if let Some(held_for) = held.held_at(now, FRESH_OBJECT_GRACE) {
+            .unwrap_or_else(|| HeldSweeps::starting_at(monotonic_now));
+        if let Some(held_for) = held.held_at(monotonic_now, FRESH_OBJECT_GRACE) {
             tracing::warn!(
                 shard,
                 held_for_secs = held_for.as_secs(),
@@ -610,13 +629,14 @@ where
         in_use: &BTreeSet<u128>,
         mut floors: ProofFloors,
         now: IggyTimestamp,
+        monotonic_now: u64,
     ) {
         let sweeps = &self.fresh_sweeps;
         let (settled, unnamed) = {
             let mut states = sweeps.state.borrow_mut();
             let state = states.entry(replica).or_default();
-            let settled = state.settle(listing, in_use, now, FRESH_OBJECT_GRACE);
-            state.remember_coverage(&mut floors);
+            let settled = state.settle(listing, in_use, monotonic_now, FRESH_OBJECT_GRACE);
+            state.remember_coverage(&settled.due, &mut floors);
             (settled, states.values().map(FreshSweep::len).sum())
         };
         self.metrics.set_fresh_objects(
@@ -629,7 +649,7 @@ where
         self.metrics.set_fresh_sweeps_held(false);
         sweeps.settled.set(sweeps.settled.get() + 1);
         *sweeps.deleting.borrow_mut() = Some(Box::new(Deleting {
-            now,
+            monotonic_now,
             due: settled.due.into(),
             floors: Rc::new(floors),
             failed: 0,
@@ -700,6 +720,7 @@ where
             failed,
             kept,
             covered,
+            unreadable,
         } = finished.outcome.unwrap_or_else(|_| FreshDeleted {
             failed: finished.objects.clone(),
             ..FreshDeleted::default()
@@ -716,13 +737,24 @@ where
                 "some fresh objects were not deleted; the next sweep sends them again"
             );
         }
-        let observed = IggyTimestamp::from(self.bus.realtime_micros());
-        let now = sweeps.deleting.borrow().as_ref().map_or(observed, |job| {
-            IggyTimestamp::from(job.now.as_micros().max(observed.as_micros()))
-        });
+        let observed = self.bus.monotonic_micros();
+        let monotonic_now = sweeps
+            .deleting
+            .borrow()
+            .as_ref()
+            .map_or(observed, |job| job.monotonic_now.max(observed));
+        let mut newly_unreadable = Vec::new();
         for state in sweeps.state.borrow_mut().values_mut() {
-            state.start_remote_grace(&covered, now);
+            state.start_remote_grace(&covered, monotonic_now);
+            newly_unreadable.extend(state.note_unreadable(&unreadable));
             state.forget(&deleted);
+        }
+        for object in newly_unreadable {
+            tracing::warn!(
+                shard = self.id,
+                object = format_args!("{object:032x}"),
+                "kept an unreadable fresh object while remote partitions exist; inspect or clean it up once no moved partition needs it"
+            );
         }
         self.metrics.record_fresh_objects_deleted(deleted.len());
         if let Some(deleting) = sweeps.deleting.borrow_mut().as_mut() {
@@ -747,8 +779,14 @@ where
             return;
         };
         let due = deleting.due.len() + deleting.failed + unsent;
+        let unreadable: usize = sweeps
+            .state
+            .borrow()
+            .values()
+            .map(FreshSweep::unreadable_count)
+            .sum();
         self.metrics
-            .set_fresh_sweep_backlog(deleting.truncated, due, deleting.kept);
+            .set_fresh_sweep_backlog(deleting.truncated, due, deleting.kept, unreadable);
         // Only a sweep that got something done is followed at once, so a
         // store that refuses deletes is not asked without a pause.
         let more_to_delete = due > 0 && deleting.deleted > 0;
@@ -770,8 +808,8 @@ mod tests {
 
     const START: Duration = Duration::from_secs(1_000);
 
-    fn at(elapsed: Duration) -> IggyTimestamp {
-        IggyTimestamp::from(micros(START + elapsed))
+    fn at(elapsed: Duration) -> u64 {
+        micros(START + elapsed)
     }
 
     #[test]

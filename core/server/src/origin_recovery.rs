@@ -1596,7 +1596,6 @@ mod tests {
             tombstone_grace: 0,
             read_cache_size: Some(4 * 1024 * 1024),
             read_ahead: None,
-            metadata_revision: 0,
         }
     }
 
@@ -1635,7 +1634,7 @@ mod tests {
         *damaged.last_mut().unwrap() ^= 1;
         for (row, bytes, marker) in [
             ("an older format", older, "IGGYTOP2"),
-            ("damaged bytes", damaged, "IGGYTOP4"),
+            ("damaged bytes", damaged, "IGGYTOP3"),
             ("no topic object", b"garbage".to_vec(), "garbage"),
         ] {
             let store = MemoryStore::new();
@@ -1922,7 +1921,8 @@ mod tests {
                 | ShadowTopicRequest::StartTiering { .. }
                 | ShadowTopicRequest::ProveTopics { .. }
                 | ShadowTopicRequest::FinishRecovery { .. }
-                | ShadowTopicRequest::AddPartitions { .. }) => {
+                | ShadowTopicRequest::AddPartitions { .. }
+                | ShadowTopicRequest::LegacyUnchecked(_)) => {
                     panic!("a restore of a topic: {other:?}")
                 }
             }
