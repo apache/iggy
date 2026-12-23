@@ -24,7 +24,7 @@ Helm pulls the latest stable chart by default. To pin a release, add `--version 
 | Component image | Server image | Client protocol |
 | --- | --- | --- |
 | Kafka gateway `0.2.0` | `0.10.0` | `0.12.2` |
-| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.15` from the same checkout | `0.12.7` |
+| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.16` from the same checkout | `0.12.7` |
 | Connectors `0.7.0-edge.1` | `0.10.1-edge.4` with support for protocol `0.12.4` | `0.12.4` |
 
 Development images can change under the same tag. Check the protocol of the exact build before combining images. Server `0.10.0` cannot run the cluster examples below.
@@ -447,15 +447,9 @@ helm install iggy-n3 "$chart" -n antithesis \
 
 The join overlay sets the reserved ID, endpoint, seed addresses and Secret reference for node 3. For another node, update all four and list the current voters as seeds.
 
-A learner can appear in `members` before it saves `join.record` on its PVC. Wait for the installation to succeed and the Pod to become Ready before removing the Secret reference. The following upgrade restarts the Pod on the same disk.
+A learner can appear in `members` before it saves `join.record` on its PVC. Wait for the installation to succeed and the Pod to become Ready. Leave the join Secret and its reference in place for now. Removing the reference restarts the Pod, and a learner that restarted can become a voter only while every other voter of the next group is online.
 
-```bash
-helm upgrade iggy-n3 "$chart" -n antithesis --reuse-values \
-  --set-string 'server.cluster.join.existingSecret.name=' --wait --timeout 10m
-iggy_cluster members
-```
-
-Keep the PVC, join settings and operation ID on subsequent upgrades. Once node 3 is a bound learner, start redistribution. Iggy promotes the learner to a metadata voter before moving partition copies onto it.
+Once node 3 is a bound learner, start redistribution. Iggy promotes the learner to a metadata voter before moving partition copies onto it.
 
 ```bash
 iggy_cluster redistribute 3
@@ -463,7 +457,20 @@ read -r -p 'Redistribution operation ID: ' redistribution_id
 iggy_cluster operation --operation-id "$redistribution_id"
 ```
 
-Repeat the last command until redistribution completes. Check `iggy_cluster members` for the new voter. For a lost reply, [look up the request ID](/docs/cli/commands#cluster) before retrying.
+The operation ID only confirms that the cluster accepted the request. Node 3 can still be a learner. Repeat the last command until redistribution completes. For a lost reply, [look up the request ID](/docs/cli/commands#cluster) before retrying.
+
+Remove the Secret reference only when `iggy_cluster members` lists node 3 as a voter and every voter is online. The upgrade restarts the Pod on the same disk and takes its vote away until it is back.
+
+```bash
+iggy_cluster members
+helm upgrade iggy-n3 "$chart" -n antithesis --reuse-values \
+  --set-string 'server.cluster.join.existingSecret.name=' --wait --timeout 10m
+iggy_cluster members
+```
+
+Keep the PVC, join settings and operation ID on subsequent upgrades.
+
+If node 3 restarted before its promotion and a voter is down, the redistribution or replacement is accepted and then waits with the blocker `unavailable_voter`, which names the voter to restore. Bring that voter back and the operation continues. If the voter is lost, cancel the operation and admit another spare with a new PVC. Keep its Secret reference until the spare is a voter too. See [Check the next voter group](/docs/clustering/deploy#check-the-next-voter-group).
 
 ## Scale in
 
@@ -548,7 +555,11 @@ Check reachability on the metadata primary and verify that a test write and read
 
 ## Upgrade a cluster to replica wire revision 22
 
-[Revision 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuses replica links from revisions 17 through 21. Verify the image reports wire revision 22 because the published 0.10.1-edge.15 image uses revision 21. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 22 image. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with a revision 22 image.
+
+## Upgrade a cluster to replica wire revision 23
+
+[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 23 image. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
 
 ## Kafka gateway
 

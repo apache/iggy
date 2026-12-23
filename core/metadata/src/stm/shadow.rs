@@ -496,7 +496,7 @@ pub enum ShadowTopicRequest {
         source: ShadowStream,
     },
     /// A request decoded from an older journal entry written before revision
-    /// 22, which did not refuse `CreateStream`, `RenameStream`, `AdoptTopic`,
+    /// 23, which did not refuse `CreateStream`, `RenameStream`, `AdoptTopic`,
     /// `DetachTopic`, `FollowSuccessor` or `ProveTopics` on a retired origin.
     /// Kept so journal replay reproduces what the older build committed.
     LegacyUnchecked(Box<Self>),
@@ -536,7 +536,7 @@ const FINISH_RECOVERY: u8 = 16;
 /// [`FOLLOW_SUCCESSOR`] with the revision that the recovery ended at.
 const FOLLOW_PROVEN_SUCCESSOR: u8 = 17;
 
-/// Set on the `kind` byte of requests produced from revision 22 onward for the
+/// Set on the `kind` byte of requests produced from revision 23 onward for the
 /// six follow operations that now refuse a retired origin. Older journal
 /// entries omit this bit and replay under the original rules so replicas with
 /// different checkpoints reach the same state.
@@ -1406,7 +1406,7 @@ impl StateHandler for ShadowTopicRequest {
 
 /// Refuse any shadow follow operation for an origin that already retired,
 /// while leaving cleanup and recovery operations allowed. When replaying a
-/// pre-revision-22 entry (`check_legacy_follow == false`), preserve the
+/// pre-revision-23 entry (`check_legacy_follow == false`), preserve the
 /// original rules that refused only `SetReadCache`, `AddPartitions`,
 /// `SetGeoMode` and `StartTiering`.
 fn retired_origin_refusal(

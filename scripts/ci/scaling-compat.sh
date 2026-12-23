@@ -48,7 +48,7 @@ if [[ "$partition" != storage ]]; then
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
   revision_edge_13=96cac3ac56f15bd6c19ac15a1f1b13e8e33f4a82
   revision_edge_14=787383138138317c2b5e7537185d75ca6f46a849
-  revision_edge_15="server-0.10.1-edge.15"
+  revision_edge_15=9d555553255a02dcf71cb7871c9f54550afb1eba
   for edge in 11 12 13 14 15; do
     tag="refs/tags/server-0.10.1-edge.$edge"
     pin="revision_edge_$edge"
@@ -629,7 +629,7 @@ for edge in 4 11 12 13 14 15; do
   esac
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 22 edge.15 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 23 edge.16 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
@@ -650,4 +650,4 @@ if [[ $evidence_cases != 16 ]]; then
   echo "Incomplete upgrade evidence: $evidence_cases of 16 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (16 exact test executions including the wire 18 protocol change and eight stopped builds restarting on wire 22).'
+report 'Upgrade evidence passed (16 exact test executions including the wire 18 protocol change and eight stopped builds restarting on wire 23).'
