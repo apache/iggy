@@ -2564,19 +2564,26 @@ where
         let consensus = partition.consensus();
         // An overloaded primary commits with fewer voters than a view change
         // needs, and the grant can outwait pending work while a backup goes
-        // away. Recheck that a view change quorum still answers before shedding
+        // away. Recheck the voters the handoff counts on before shedding
         // leadership, so the partition is not left with a view change that
         // nobody can finish.
-        if request.shedding
-            && self.handoff_candidates(consensus, 0).count_ones() as usize + 1
-                < consensus.quorum_view_change()
-        {
-            tracing::info!(
-                namespace_raw = namespace.inner(),
-                target = request.target,
-                "overloaded primary keeps a partition: too few voters remain to finish its view change"
-            );
-            return;
+        if request.shedding {
+            let takers = self.shed_takers(consensus, namespace);
+            let target_takes = 1_u32
+                .checked_shl(u32::from(request.target))
+                .is_some_and(|bit| takers & bit != 0);
+            let voters = takers.count_ones() as usize + 1;
+            if !target_takes || voters < consensus.quorum_view_change() {
+                tracing::info!(
+                    namespace_raw = namespace.inner(),
+                    target = request.target,
+                    target_takes,
+                    voters,
+                    quorum = consensus.quorum_view_change(),
+                    "overloaded primary keeps a partition: its target or a view change quorum no longer takes it"
+                );
+                return;
+            }
         }
         let actions = consensus.request_primary_transfer(request.expected_view, request.target);
         if actions.is_empty() {
@@ -2596,6 +2603,28 @@ where
         let (local, wire) = split_local_actions(actions);
         dispatch_partition_journal_actions(consensus, partition, &local).await;
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire).await;
+    }
+
+    /// The voters other than this node that may take the partition of
+    /// `namespace` from it now, one bit per node. While a shedding pass walks,
+    /// those are the members it hands partitions to, see
+    /// [`Self::handoff_candidates`], whose latest heartbeat answer takes this
+    /// partition. A node that recovered, or that began to leave, holds no
+    /// answers of that pass, so then every in-sync member that frames reach
+    /// counts.
+    fn shed_takers(&self, consensus: &VsrConsensus<B>, namespace: IggyNamespace) -> u32 {
+        match &*self.primary_handoff.borrow() {
+            PrimaryHandoff::Walking {
+                shedding: true,
+                leaving,
+                answers,
+                ..
+            } => self.handoff_candidates(consensus, *leaving) & answers.takers(namespace),
+            PrimaryHandoff::Off
+            | PrimaryHandoff::Walking { .. }
+            | PrimaryHandoff::Done
+            | PrimaryHandoff::Shed { .. } => self.handoff_candidates(consensus, 0),
+        }
     }
 
     fn rebalance_incarnation_current(&self, namespace: IggyNamespace, revision: u64) -> bool {

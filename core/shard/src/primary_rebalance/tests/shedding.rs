@@ -88,63 +88,124 @@ fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
 }
 
 /// The quorum an overloaded handoff needs can fall while the grant waits for
-/// pending work to drain. The source rechecks the view change quorum before it
-/// hands leadership away, so it keeps a partition no remaining voter could take
-/// over, instead of leaving it without a primary.
+/// pending work to drain. The source rechecks the view change quorum and its
+/// target before it hands leadership away, so it keeps a partition no
+/// remaining voter could take over, instead of leaving it without a primary.
+/// A grant of the coordinator has no such recheck.
 #[compio::test]
 async fn given_an_overloaded_grant_when_a_voter_falls_before_it_applies_should_keep_the_partition()
 {
     const VOTERS: u8 = 4;
-    for (offline, hands_off) in [(1 << 3, true), ((1 << 3) | (1 << TARGET), false)] {
+    const LAST: u8 = VOTERS - 1;
+    for (offline, target, shedding, hands_off, case) in [
+        (
+            1 << LAST,
+            SOURCE,
+            true,
+            true,
+            "a view change quorum still answers",
+        ),
+        (
+            (1 << LAST) | (1 << TARGET),
+            SOURCE,
+            true,
+            false,
+            "too few voters remain to finish the view change",
+        ),
+        (1 << LAST, LAST, true, false, "the target went away"),
+        (
+            (1 << LAST) | (1 << TARGET),
+            SOURCE,
+            false,
+            true,
+            "a grant of the coordinator",
+        ),
+    ] {
         let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
         let namespace = IggyNamespace::new(1, 1, 0);
         insert_led_partition(&shard, namespace);
-        let now = shard.bus.monotonic_now();
-        shard.bus.now.set(Some(now));
         shard.bus.links_down.set(offline);
-        let created_revision = shard
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .unwrap()
-            .created_revision();
-        let request = PreparedPrimaryTransfer {
-            created_revision,
-            configuration_epoch: 0,
-            expected_view: 0,
-            target: SOURCE,
-            expires_at: now + GRANT_TIMEOUT,
-            shedding: true,
-        };
 
-        // The view change a granted transfer starts sends frames this bus does
-        // not record. The reachability of each voter is read from `links_down`,
-        // not the connection, so the quorum recheck still sees the loss.
-        shard.bus.disconnected.set(true);
-        shard.apply_primary_transfer(namespace, request).await;
-        shard.bus.disconnected.set(false);
+        let status = apply_grant(&shard, namespace, target, shedding).await;
 
-        let status = shard
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .unwrap()
-            .consensus()
-            .status();
-        if hands_off {
-            assert_eq!(
-                status,
-                Status::ViewChange,
-                "a view change quorum still answers"
-            );
+        let expected = if hands_off {
+            Status::ViewChange
         } else {
-            assert_eq!(
-                status,
-                Status::Normal,
-                "too few voters remain to finish the view change"
-            );
-        }
+            Status::Normal
+        };
+        assert_eq!(status, expected, "{case}");
     }
+}
+
+/// While its pass walks, an overloaded primary rechecks the voters the pass
+/// counts on: those whose latest heartbeat answer takes the partition. Voters
+/// that turned it down since, or a target that did, make it keep the partition.
+#[compio::test]
+async fn given_a_shedding_pass_when_voters_turn_the_handoff_down_before_the_grant_applies_should_keep_the_partition()
+ {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    for (refusing, hands_off) in [
+        (&[][..], true),
+        (&[TARGET, LAST][..], false),
+        (&[SOURCE][..], false),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        set_overloaded(&shard, true);
+        shard.tick_primary_shedding();
+        answer_heartbeats(&shard, &[SOURCE, TARGET, LAST], 0);
+        answer_heartbeats(&shard, refusing, CommitReplyEntry::LEAVING);
+
+        let status = apply_grant(&shard, namespace, SOURCE, true).await;
+
+        let expected = if hands_off {
+            Status::ViewChange
+        } else {
+            Status::Normal
+        };
+        assert_eq!(status, expected, "refusing {refusing:?}");
+    }
+}
+
+/// Apply a grant to hand the partition of `namespace` to `target`, and return
+/// the status of its group after.
+async fn apply_grant(
+    shard: &TestShard,
+    namespace: IggyNamespace,
+    target: u8,
+    shedding: bool,
+) -> Status {
+    let now = shard.bus.monotonic_now();
+    shard.bus.now.set(Some(now));
+    let created_revision = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision();
+    let request = PreparedPrimaryTransfer {
+        created_revision,
+        configuration_epoch: 0,
+        expected_view: 0,
+        target,
+        expires_at: now + GRANT_TIMEOUT,
+        shedding,
+    };
+    // The view change a granted transfer starts sends frames this bus does not
+    // record. The reachability of each voter is read from `links_down`, not the
+    // connection, so the recheck still sees each loss.
+    shard.bus.disconnected.set(true);
+    shard.apply_primary_transfer(namespace, request).await;
+    shard.bus.disconnected.set(false);
+    shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .status()
 }
 
 #[test]
