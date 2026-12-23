@@ -510,16 +510,27 @@ where
             Some((factor, inner.cluster.draining_nodes()))
         });
         let Some((factor, draining)) = committed else {
+            // The topic is not committed. A create of it, or a rename, shadow
+            // restore or other lifecycle intent that could resolve to it, is
+            // about to give it a factor, so refuse transiently until the
+            // pipeline drains and the create reads a settled target.
             let creating_topic = self
                 .pending_placement_headers()?
                 .iter()
                 .any(|header| header.operation == Operation::CreateTopicWithAssignments);
-            return if creating_topic {
+            return if creating_topic || self.pending_topic_lifecycle()? {
                 Err(IggyError::TransientNotAccepted)
             } else {
                 Ok(None)
             };
         };
+        // A delete or recreate of the topic waiting in the pipeline is about to
+        // change the factor just read, so placing against it would commit
+        // partitions with a factor the topic no longer has. Refuse transiently
+        // until the pipeline settles.
+        if self.pending_topic_lifecycle()? {
+            return Err(IggyError::TransientNotAccepted);
+        }
         if factor.is_none() && draining != 0 {
             let nodes = self
                 .static_roster
@@ -533,6 +544,32 @@ where
         factor
             .map(|factor| u8::try_from(factor).map_err(|_| IggyError::InvalidReplicationFactor))
             .transpose()
+    }
+
+    /// Whether the prepare pipeline holds an operation that deletes a topic,
+    /// renames a topic or stream, or restores a shadow, so a committed
+    /// replication factor a create reads, or the resolution of the create's
+    /// own target, may be about to change. A `CreateTopic` cannot overwrite a
+    /// committed topic, so it is not one of these: the absent-topic branch
+    /// guards against a create of the target on its own. Refuses transiently
+    /// on a pipeline gap, as [`pending_headers`] does.
+    fn pending_topic_lifecycle(&self) -> Result<bool, IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let headers = pending_headers(consensus, |header| {
+            matches!(
+                header.operation,
+                Operation::DeleteTopic
+                    | Operation::DeleteStream
+                    | Operation::CompleteLifecycle
+                    | Operation::UpdateTopicResolved
+                    | Operation::UpdateStreamResolved
+                    | Operation::ShadowTopic
+            )
+        })?;
+        Ok(!headers.is_empty())
     }
 
     /// Partitions the creates in the prepare pipeline add when they commit.

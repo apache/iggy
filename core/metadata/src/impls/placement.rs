@@ -84,6 +84,10 @@ pub(super) struct PlacementCounts {
     /// Bit `n` for each node an evacuation empties or a maintenance window
     /// rests, which takes no new partition.
     pub(super) draining: u32,
+    /// Voters still in the roster, with the retired slots of a sparse voter
+    /// set left out. An all-nodes topic's write quorum spans these, not the
+    /// full slot range a replacement leaves behind.
+    pub(super) active_voters: u8,
 }
 
 impl PlacementCounts {
@@ -92,6 +96,7 @@ impl PlacementCounts {
             primaries: vec![0; usize::from(nodes)],
             replicas: vec![0; usize::from(nodes)],
             draining: 0,
+            active_voters: nodes,
         }
     }
 
@@ -300,8 +305,10 @@ impl PlacementState {
         let mut counts = self.counts(inner, node_slots(inner, nodes));
         counts.draining = inner.cluster.draining_nodes();
         if let Some(configuration) = inner.cluster.metadata_configuration() {
-            counts.draining |= node_mask(ReplicaSet::all(counts.nodes()).nodes())
-                & !node_mask(&configuration.members);
+            let slots = counts.nodes();
+            let voters = node_mask(&configuration.members);
+            counts.draining |= node_mask(ReplicaSet::all(slots).nodes()) & !voters;
+            counts.active_voters = u8::try_from(voters.count_ones()).unwrap_or(slots);
         }
         counts
     }
@@ -436,6 +443,17 @@ impl PlacementState {
             .min_by_key(|node| (load(*node), *node))
             .ok_or(IggyError::TransientNotAccepted)?;
         let Some(factor) = replication_factor else {
+            // An all-nodes topic stores on every node, so its write quorum spans
+            // all of them. The follower loop below never runs for it, so count
+            // the nodes that can acknowledge a write here instead.
+            let acknowledging = (0..nodes)
+                .filter(|&node| {
+                    !drained(node) && (ready(node) || self.followers & node_mask(&[node]) != 0)
+                })
+                .count();
+            if acknowledging < quorum_replication(counts.active_voters) {
+                return Err(IggyError::TransientNotAccepted);
+            }
             counts.record(None, u32::from(primary));
             return Ok((Vec::new(), u32::from(primary)));
         };
