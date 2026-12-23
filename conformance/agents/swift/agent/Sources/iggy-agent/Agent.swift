@@ -127,11 +127,12 @@ actor Agent {
             let transport: String = try args.required("transport")
             let address: String = try args.required("address")
             let login: Login? = try args.optional("login")
+            let rack: String? = try args.optional("rack")
             try args.finish()
             guard transport == "tcp" else {
                 throw Unsupported("the \(transport) transport")
             }
-            let client = IggyClient(configuration: ClientConfiguration(address: address))
+            let client = IggyClient(configuration: ClientConfiguration(address: address, clientRack: rack))
             do {
                 try await client.connect()
                 if let login {

@@ -47,7 +47,7 @@ const protocolVersion = 1
 var capabilities = []string{
 	"reader", "consumer", "resolve_operation", "abandon_operation", "raw_command",
 	"raw_command_replica", "describe_options", "metadata_changes", "connection_info",
-	"cluster_metadata", "cluster_scaling", "wire_operation_ids",
+	"cluster_metadata", "cluster_scaling", "wire_operation_ids", "client_rack",
 }
 
 type request struct {
@@ -465,6 +465,7 @@ type createClientArgs struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	} `json:"login"`
+	Rack *string `json:"rack"`
 }
 
 func (a *agent) createClient(ctx context.Context, entity string, raw json.RawMessage) reply {
@@ -475,7 +476,11 @@ func (a *agent) createClient(ctx context.Context, entity string, raw json.RawMes
 	if args.Transport != "tcp" {
 		return unsupported("the %s transport", args.Transport)
 	}
-	created, err := client.NewIggyClient(client.WithTcp(tcp.WithServerAddress(args.Address)))
+	options := []tcp.Option{tcp.WithServerAddress(args.Address)}
+	if args.Rack != nil {
+		options = append(options, tcp.WithClientRack(*args.Rack))
+	}
+	created, err := client.NewIggyClient(client.WithTcp(options...))
 	if err != nil {
 		return sdkError(err)
 	}

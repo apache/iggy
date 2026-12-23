@@ -148,6 +148,7 @@ create_entities:
 | `login` | `root` (the default), `none`, or `{username, password}`. |
 | `node` | `default` (the single node), `no_quorum`, `leader` or `follower`. |
 | `through_proxy` | `true` connects the client through a fault proxy of its own. `check` refuses it with a `node` other than `default`, because a cluster client moves to the addresses that the nodes advertise. |
+| `rack` | The rack of the client. The orchestrator passes it in the `rack` argument of `create`. It needs the `client_rack` capability. |
 
 A call such as `build_reader` creates an entity of another kind. Its `save_result_as` names the new entity.
 
@@ -406,6 +407,7 @@ not announce:
 | `describe_options`, `metadata_changes`, `connection_info` | `describe_options`, `get_metadata_changes`, `get_connection_info` |
 | `cluster_metadata` | `get_cluster_metadata` |
 | `wire_operation_ids` | None. The SDK uses the request number on the wire as the recovery id of 14006 to 14010, so a test can match the id against a frame `request`. |
+| `client_rack` | None. The agent gives the `rack` of a client entity to the SDK client that it creates. |
 
 ## Canonical results
 
