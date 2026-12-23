@@ -30,7 +30,7 @@ use iggy_binary_protocol::responses::users::login_register::LoginRegisterRespons
 use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION;
 use iggy_binary_protocol::{WireDecode, WireEncode, WireError, WireName};
 use iggy_common::IggyError;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -459,3 +459,62 @@ async fn given_a_reset_session_when_a_call_queued_on_an_old_connection_goes_out_
 const PINGS: Duration = Duration::from_millis(350);
 /// How long the peer holds the call that takes the only slot.
 const HELD: Duration = Duration::from_millis(300);
+
+#[compio::test]
+async fn given_a_node_that_holds_another_session_of_the_client_when_binding_should_sign_in_again() {
+    let closed = Cell::new(false);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_GEO_POSITIONS_CODE if !closed.replace(true) => Some(Answer::Close),
+        // The bind of the next connection, not the one of the sign-in.
+        BIND_SESSION_CODE if request.connection == 1 && request.header.session == 100 => {
+            Some(Answer::Status(IggyError::InvalidSession(100)))
+        }
+        GET_GEO_POSITIONS_CODE => Some(Answer::Payload(Vec::new())),
+        _ => None,
+    })
+    .await;
+    let link = PeerLink::new(settings(vec![peer.address])).unwrap();
+
+    let sent = link.send(GET_GEO_POSITIONS_CODE, &Text(Vec::new())).await;
+
+    assert!(sent.is_ok(), "{sent:?}");
+    let registrations = peer.with_operation(Operation::Register);
+    assert_eq!(registrations.len(), 2);
+    assert_ne!(
+        registrations[0].header.client,
+        registrations[1].header.client
+    );
+    let calls = peer.with_code(GET_GEO_POSITIONS_CODE);
+    assert_eq!(calls.last().unwrap().header.session, 101);
+}
+
+#[compio::test]
+async fn given_a_bound_connection_when_the_node_answers_that_it_holds_another_session_should_start_a_new_one()
+ {
+    let refused = Cell::new(false);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_GEO_POSITIONS_CODE if !refused.replace(true) => {
+            Some(Answer::Status(IggyError::InvalidSession(100)))
+        }
+        GET_GEO_POSITIONS_CODE => Some(Answer::Payload(Vec::new())),
+        _ => None,
+    })
+    .await;
+    let link = PeerLink::new(settings(vec![peer.address])).unwrap();
+    link.connect().await.unwrap();
+    let first = link.session().unwrap();
+
+    let refusal = link.send(GET_GEO_POSITIONS_CODE, &Text(Vec::new())).await;
+    let lost = link.session();
+    link.send(GET_GEO_POSITIONS_CODE, &Text(Vec::new()))
+        .await
+        .unwrap();
+
+    assert!(refusal.is_err(), "{refusal:?}");
+    assert_eq!(
+        lost, None,
+        "the link kept the session that the node refused"
+    );
+    assert_eq!(peer.with_operation(Operation::Register).len(), 2);
+    assert_ne!(link.session(), Some(first));
+}

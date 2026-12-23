@@ -153,10 +153,13 @@ impl Connection {
                     session.borrow_mut().note_bound();
                     break bound;
                 }
-                // The peer no longer knows the session, so the link starts
-                // a new one on this connection.
+                // The peer no longer knows the session, or holds another one
+                // of the client, so the link starts a new one on this
+                // connection.
                 Err(
-                    LinkError::Permission(IggyError::Unauthenticated) | LinkError::NotCommitted,
+                    LinkError::Permission(IggyError::Unauthenticated)
+                    | LinkError::NotCommitted
+                    | LinkError::Rejected(IggyError::InvalidSession(_)),
                 ) => session.borrow_mut().reset(fence, identity.session)?,
                 Err(LinkError::Transient(IggyError::TransientNotAccepted))
                     if session.borrow_mut().note_bind_behind() =>
