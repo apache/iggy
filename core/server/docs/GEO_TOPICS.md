@@ -1677,8 +1677,11 @@ stored in a bucket, and a peer that has only a bucket gets none.
   positions of every peer this node has a link to and that did not retire, for at most
   `[geo] positions_resume_timeout`. A peer that has a link and no bucket counts, and the bucket of
   a peer counts only for `geo` topics. Until a node has read the positions of its own partitions
-  once since it started, it answers the peers' requests with `TransientNotAccepted` (58), so they
-  ask again rather than take nothing.
+  of a log once since it started, it answers the peers' requests for that log with
+  `TransientNotAccepted` (58), so they ask again rather than take nothing. It has read them once
+  each of its replicas of the log leads a running view or follows one, so a replica that still
+  looks for its view after a restart keeps the answer back. A partition that no node of a peer
+  answers for keeps its group polls waiting, until the timeout.
 - A peer that has no link settings gets no positions of `geo_link` topics. The node that adopted
   shadow topics of such a peer logs it once and counts them in `geo_shadow_topics_unlinked`.
 

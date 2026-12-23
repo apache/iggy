@@ -71,8 +71,8 @@ pub struct LinkLocalLog {
     pub local: LocalLog,
 }
 
-/// The node did not finish its first round of positions since it started,
-/// so what it would answer may miss positions that its partitions hold.
+/// The node did not read the positions of its partitions of the log since it
+/// started, so what it would answer may miss positions that they hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the node did not read the positions of its partitions yet")]
 pub struct LinkPositionsNotReady;
@@ -97,6 +97,10 @@ struct HeldLog {
     positions: LogPositions,
     partitions: Vec<GeoPartitionPositions>,
     marker: u64,
+    /// A round since the node started found each replica of the log here
+    /// the primary of a running view or a backup in one, see
+    /// [`LinkPositions::record`].
+    read: bool,
 }
 
 /// Every log of a `geo_link` topic that a topic of this cluster holds, see
@@ -233,36 +237,44 @@ impl LinkPositions {
     /// forgotten. A log keeps the partitions the node stopped leading as it
     /// last held them: positions only rise, so a peer that reads every node
     /// keeps the new primary's.
-    pub fn record(&self, found: BTreeMap<LinkLog, LogPositions>, held: &BTreeSet<LinkLog>) {
+    ///
+    /// `unread` names the logs of which a replica here was neither the
+    /// primary of a running view nor a backup in one. Such a replica may
+    /// lead its partition once it finds its view, as after a restart, and
+    /// the round did not read it. So a log is answered only after a round
+    /// that did not name it.
+    pub fn record(
+        &self,
+        mut found: BTreeMap<LinkLog, LogPositions>,
+        held: &BTreeSet<LinkLog>,
+        unread: &BTreeSet<LinkLog>,
+    ) {
         let mut board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
         board.logs.retain(|link, _| held.contains(link));
-        for (link, reported) in found {
-            if !held.contains(&link) {
-                continue;
-            }
-            let mut positions = board
-                .logs
-                .get(&link)
-                .map_or_else(LogPositions::new, |previous| previous.positions.clone());
+        for link in held {
+            let reported = found.remove(link).unwrap_or_default();
+            let previous = board.logs.get(link);
+            let read = previous.is_some_and(|previous| previous.read) || !unread.contains(link);
+            let mut positions =
+                previous.map_or_else(LogPositions::new, |previous| previous.positions.clone());
             for (partition_id, holders) in reported {
                 let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
                     positions.insert(partition_id, without_link_holders(holders));
             }
-            if board
-                .logs
-                .get(&link)
-                .is_some_and(|previous| previous.positions == positions)
+            if previous
+                .is_some_and(|previous| previous.positions == positions && previous.read == read)
             {
                 continue;
             }
             let partitions = to_wire(&positions);
             let marker = positions_marker(&partitions);
             let _: Option<HeldLog> = board.logs.insert(
-                link,
+                link.clone(),
                 HeldLog {
                     positions,
                     partitions,
                     marker,
+                    read,
                 },
             );
         }
@@ -274,7 +286,8 @@ impl LinkPositions {
     /// from `from_partition_id`, see [`GEO_POSITIONS_PAGE_BYTES`].
     ///
     /// # Errors
-    /// [`LinkPositionsNotReady`] until the first round of every log ended.
+    /// [`LinkPositionsNotReady`] until the first round of every log ended,
+    /// and for a log until a round read it, see [`Self::record`].
     pub fn answer(
         &self,
         link: &LinkLog,
@@ -282,7 +295,7 @@ impl LinkPositions {
         from_partition_id: u32,
     ) -> Result<GeoPositionsResponse, LinkPositionsNotReady> {
         let board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
-        if !board.ready {
+        if !board.ready || board.logs.get(link).is_some_and(|held| !held.read) {
             return Err(LinkPositionsNotReady);
         }
         let marker = board
@@ -469,7 +482,11 @@ mod tests {
             .map(|index| (PositionHolder::Group(format!("{index:0>250}")), at(index)))
             .collect();
         let positions: LogPositions = (0..5).map(|id| (id, holders.clone())).collect();
-        board.record(BTreeMap::from([(link(1), positions.clone())]), &held);
+        board.record(
+            BTreeMap::from([(link(1), positions.clone())]),
+            &held,
+            &BTreeSet::new(),
+        );
 
         let mut collected = LogPositions::new();
         let mut markers = BTreeSet::new();
@@ -517,6 +534,7 @@ mod tests {
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(7))]))]),
             &held,
+            &BTreeSet::new(),
         );
         let (marker, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions, partition(&[(billing(), at(7))]));
@@ -527,6 +545,7 @@ mod tests {
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(8))]))]),
             &held,
+            &BTreeSet::new(),
         );
         let (changed, positions) = positions_of(board.answer(&link(1), marker, 0).unwrap());
         assert_ne!(changed, marker);
@@ -536,10 +555,42 @@ mod tests {
     #[test]
     fn given_a_log_the_node_leads_nothing_of_when_answering_should_hand_out_no_positions() {
         let board = LinkPositions::default();
-        board.record(BTreeMap::new(), &BTreeSet::from([link(1)]));
+        board.record(
+            BTreeMap::new(),
+            &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
+        );
         let (marker, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert!(positions.is_empty());
         assert_ne!(marker, 0);
+    }
+
+    #[test]
+    fn given_a_round_that_did_not_read_a_log_when_answering_should_refuse_it_until_a_round_reads_it()
+     {
+        let board = LinkPositions::default();
+        let held = BTreeSet::from([link(1), link(2)]);
+        board.record(BTreeMap::new(), &held, &BTreeSet::from([link(1)]));
+
+        assert_eq!(board.answer(&link(1), 0, 0), Err(LinkPositionsNotReady));
+        let (_, positions) = positions_of(board.answer(&link(2), 0, 0).unwrap());
+        assert!(positions.is_empty(), "the round read every replica of it");
+
+        board.record(
+            BTreeMap::from([(link(1), partition(&[(billing(), at(12))]))]),
+            &held,
+            &BTreeSet::new(),
+        );
+        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
+        assert_eq!(positions, partition(&[(billing(), at(12))]));
+
+        board.record(BTreeMap::new(), &held, &BTreeSet::from([link(1)]));
+        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
+        assert_eq!(
+            positions,
+            partition(&[(billing(), at(12))]),
+            "a later view change keeps what the node read"
+        );
     }
 
     #[test]
@@ -548,10 +599,11 @@ mod tests {
         let held = BTreeSet::from([link(1)]);
         let mut first = partition(&[(billing(), at(3))]);
         first.insert(1, BTreeMap::from([(billing(), at(4))]));
-        board.record(BTreeMap::from([(link(1), first)]), &held);
+        board.record(BTreeMap::from([(link(1), first)]), &held, &BTreeSet::new());
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(5))]))]),
             &held,
+            &BTreeSet::new(),
         );
         let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions[&0][&billing()], at(5));
@@ -564,8 +616,9 @@ mod tests {
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(3))]))]),
             &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
         );
-        board.record(BTreeMap::new(), &BTreeSet::new());
+        board.record(BTreeMap::new(), &BTreeSet::new(), &BTreeSet::new());
         let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert!(positions.is_empty());
     }
@@ -576,6 +629,7 @@ mod tests {
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(3))]))]),
             &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
         );
         let rebuilt = LinkLog {
             origin_cluster_uid: 0xB,
@@ -595,6 +649,7 @@ mod tests {
                 partition(&[(billing(), at(3)), (reserved(), at(9))]),
             )]),
             &held,
+            &BTreeSet::new(),
         );
         let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions, partition(&[(billing(), at(3))]));

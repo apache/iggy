@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{Consensus, MetadataHandle, PartitionsHandle};
 use crossfire::RecvError;
 use futures::future::join_all;
 use iggy_binary_protocol::{GenericHeader, PrepareHeader};
@@ -159,6 +159,10 @@ pub struct GeoPositionsReport {
     /// The partitions of the logs of `geo_link` topics that the shard
     /// leads, whose positions go to [`LinkPositions`] instead of the store.
     pub linked: Vec<PartitionPositions>,
+    /// The logs of `geo_link` topics of which a replica here was neither
+    /// the primary of a running view nor a backup in one, see
+    /// [`LinkPositions::record`].
+    pub(crate) unread_links: BTreeSet<GeoLog>,
 }
 
 /// What the store took of a round.
@@ -195,6 +199,8 @@ struct LedPositions {
     stored: Vec<PartitionPositions>,
     /// Of the logs of `geo_link` topics, which [`LinkPositions`] takes.
     linked: Vec<PartitionPositions>,
+    /// See [`GeoPositionsReport::unread_links`].
+    unread_links: BTreeSet<GeoLog>,
 }
 
 /// The positions that a geo peer publishes, for the partitions of one shard.
@@ -294,6 +300,16 @@ impl Round {
             }
         }
         (summary, linked)
+    }
+
+    /// The logs of `geo_link` topics that some shard did not read, see
+    /// [`GeoPositionsReport::unread_links`].
+    fn take_unread_links(&mut self) -> BTreeSet<GeoLog> {
+        self.reports
+            .iter_mut()
+            .flatten()
+            .flat_map(|report| std::mem::take(&mut report.unread_links))
+            .collect()
     }
 }
 
@@ -943,6 +959,7 @@ where
                         shard: self.id,
                         partitions: led.stored,
                         linked: led.linked,
+                        unread_links: led.unread_links,
                         carries_held_commits,
                     }),
                 )))
@@ -1016,6 +1033,11 @@ where
                     continue;
                 };
                 if !partition.state_machines_current() {
+                    // A replica that looks for its view, as after a restart,
+                    // may lead the partition once it finds it.
+                    if *linked && !partition.consensus().is_normal_backup() {
+                        let _: bool = led.unread_links.insert(local.log.clone());
+                    }
                     continue;
                 }
                 if !in_flight.contains(namespace) {
@@ -1329,6 +1351,7 @@ where
         if reporting_round.reports.iter().any(Option::is_none) {
             return;
         }
+        let unread_logs = reporting_round.take_unread_links();
         let (summary, linked) = reporting_round.take_positions();
         let round_id = reporting_round.id;
         let now = reporting_round.now;
@@ -1359,9 +1382,14 @@ where
         // A round of every log reads every partition the node leads, so only
         // its positions replace what a peer reads of this node.
         if every_log && let Some(settings) = &settings {
+            let unread: BTreeSet<LinkLog> = held_links
+                .iter()
+                .filter(|link| unread_logs.contains(&link.log))
+                .cloned()
+                .collect();
             settings
                 .link_positions
-                .record(link_round(linked, &held_links), &held_links);
+                .record(link_round(linked, &held_links), &held_links, &unread);
         }
         publisher.seen.extend(held.iter().cloned());
         let (mut puts, mut deletes) =

@@ -885,6 +885,8 @@ mod geo_commits;
 
 mod geo_link_positions;
 
+mod geo_link_rounds;
+
 mod geo_positions_resume;
 
 mod manifest_publishes;
