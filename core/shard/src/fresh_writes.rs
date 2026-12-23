@@ -272,12 +272,13 @@ struct Window {
 struct ClosedObject {
     id: FreshObjectId,
     bytes: Bytes,
-    /// The partitions with a send in the object, none for one that carries
-    /// proof rows alone.
-    partitions: BTreeSet<IggyNamespace>,
-    /// Of each partition whose proof rows it carries, the offset the first
-    /// of them starts at.
-    proofs: Vec<(IggyNamespace, u64)>,
+    /// The partitions with a send in the object, each with the revision it
+    /// was created at, none for one that carries proof rows alone. A topic
+    /// created in place of a deleted one takes the namespaces of its
+    /// partitions.
+    partitions: BTreeMap<IggyNamespace, u64>,
+    /// The proof rows it carries, by partition.
+    proofs: Vec<CarriedProofs>,
     /// When the oldest of those rows began to wait, on the bus's monotonic
     /// clock.
     proofs_since: Option<u64>,
@@ -291,6 +292,15 @@ struct ClosedObject {
     running: Option<TierScope>,
     /// When the next attempt starts, after one that failed.
     retry_at: Option<u64>,
+}
+
+/// The proof rows of one partition that an object carries.
+struct CarriedProofs {
+    namespace: IggyNamespace,
+    /// The revision the partition was created at.
+    created_revision: u64,
+    /// The offset the first of them starts at.
+    first: u64,
 }
 
 /// Where the sealing of one partition stands, in one view of one of its
@@ -549,18 +559,20 @@ impl FreshWrites {
         }
     }
 
-    /// The lowest offset of a proof row of `namespace` that no stored object
-    /// carries, for a writer whose next row to seal starts at
-    /// `next_to_seal`: the rows of an object still uploading count as not
-    /// stored.
-    fn unstored_from(&self, namespace: IggyNamespace, next_to_seal: u64) -> u64 {
+    /// The lowest offset of a proof row of `cursor`'s incarnation of
+    /// `namespace` that no stored object carries: the rows of an object
+    /// still uploading count as not stored.
+    fn unstored_from(&self, namespace: IggyNamespace, cursor: &SealCursor) -> u64 {
         self.closed
             .borrow()
             .values()
             .flat_map(|object| &object.proofs)
-            .filter(|(carried, _)| *carried == namespace)
-            .map(|(_, first)| *first)
-            .fold(next_to_seal, u64::min)
+            .filter(|carried| {
+                carried.namespace == namespace
+                    && carried.created_revision == cursor.created_revision
+            })
+            .map(|carried| carried.first)
+            .fold(cursor.next_to_seal, u64::min)
     }
 
     /// A send of `namespace` was refused, so the batches sealed after it no
@@ -1084,16 +1096,17 @@ where
         let proofs = sealed
             .iter()
             .filter_map(|partition| {
-                partition
-                    .proofs
-                    .first()
-                    .map(|first| (partition.namespace, first.base_offset))
+                partition.proofs.first().map(|first| CarriedProofs {
+                    namespace: partition.namespace,
+                    created_revision: partition.created_revision,
+                    first: first.base_offset,
+                })
             })
             .collect();
         let partitions = sealed
             .iter()
-            .map(|partition| partition.namespace)
-            .filter(|namespace| sending.contains(namespace))
+            .filter(|partition| sending.contains(&partition.namespace))
+            .map(|partition| (partition.namespace, partition.created_revision))
             .collect();
         let _: Option<ClosedObject> = fresh.closed.borrow_mut().insert(
             sequence,
@@ -1148,7 +1161,7 @@ where
         if !cursor.is_of(partition) {
             *cursor = SealCursor::of(partition);
         }
-        let unstored_from = fresh.unstored_from(namespace, cursor.next_to_seal);
+        let unstored_from = fresh.unstored_from(namespace, cursor);
         let proof_rows: Vec<FreshProofRow> = partition
             .fresh_proofs()
             .filter(|_| partition.proves_placed_batches())
@@ -1922,10 +1935,10 @@ where
             remote.cache_fresh_object(
                 object.id.get(),
                 object.bytes,
-                object.partitions.iter().copied(),
+                object.partitions.keys().copied(),
             );
         }
-        for namespace in object.partitions {
+        for namespace in object.partitions.into_keys() {
             self.feed_staged_sends(namespace).await;
         }
         self.drive_fresh_uploads();
@@ -1956,16 +1969,28 @@ where
     /// Give the object `sequence` up: answer its sends as not accepted, and
     /// with them the later sends of the same partitions. A later send that
     /// committed would sit ahead of the earlier one its producer sends
-    /// again.
+    /// again. A partition created anew since the object was sealed belongs
+    /// to another topic: of its sends only those in the object are
+    /// answered, and the proof rows of the one before are not sealed again.
     fn fail_fresh_object(&self, sequence: u64) -> Option<ClosedObject> {
         let object = self.take_settled_fresh_object(sequence, false)?;
         let since = object
             .proofs_since
             .unwrap_or_else(|| self.bus.monotonic_micros());
-        for (namespace, first) in &object.proofs {
-            self.fresh_writes.reseal_proofs(*namespace, *first, since);
+        let created_anew = |namespace: &IggyNamespace, created_revision: u64| {
+            self.plane
+                .partitions()
+                .get_by_ns(namespace)
+                .is_some_and(|partition| partition.created_revision() != created_revision)
+        };
+        for carried in &object.proofs {
+            if !created_anew(&carried.namespace, carried.created_revision) {
+                self.fresh_writes
+                    .reseal_proofs(carried.namespace, carried.first, since);
+            }
         }
-        for namespace in &object.partitions {
+        for (namespace, created_revision) in &object.partitions {
+            let anew = created_anew(namespace, *created_revision);
             let denied = self
                 .fresh_writes
                 .staged
@@ -1973,10 +1998,26 @@ where
                 .get_mut(namespace)
                 .map(|queue| {
                     let first = queue.partition_point(|send| send.object < sequence);
-                    queue.split_off(first)
+                    let last = if anew {
+                        queue.partition_point(|send| send.object <= sequence)
+                    } else {
+                        queue.len()
+                    };
+                    queue.drain(first..last).collect::<Vec<_>>()
                 });
             for send in denied.into_iter().flatten() {
-                self.deny_staged_send(*namespace, send);
+                if anew {
+                    self.release_staged_send(*namespace, send.bytes);
+                    self.answer_refused_staged_send(
+                        *namespace,
+                        send.object_id,
+                        send.request.header(),
+                        send.reply,
+                        &IggyError::TransientNotAccepted,
+                    );
+                } else {
+                    self.deny_staged_send(*namespace, send);
+                }
             }
         }
         Some(object)
