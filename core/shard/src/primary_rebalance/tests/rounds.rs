@@ -23,12 +23,19 @@ pub(super) fn coordinator_with_primaries_on_source(
     partitions: usize,
 ) -> (TestShard, Receiver<ShardFrame>) {
     let (shard, inbox) = owner();
-    arm(&shard, MovePhase::Capture);
+    observe_primaries_on_source(&shard, partitions, PARTITION_VIEW);
+    (shard, inbox)
+}
+
+/// Arm `shard` as a coordinator that planned no move yet, and let it observe
+/// `partitions` partitions in `view`, which `SOURCE` leads.
+fn observe_primaries_on_source(shard: &TestShard, partitions: usize, view: u32) {
+    arm(shard, MovePhase::Capture);
     shard.primary_rebalance.borrow_mut().pending.clear();
     let metadata = shard.plane.metadata();
     let streams = metadata.mux_stm.streams();
     let last = IggyNamespace::new(1, 1, partitions - 1);
-    streams.seed_namespace(last, last.inner(), PARTITION_VIEW);
+    streams.seed_namespace(last, last.inner(), view);
     let views: Vec<_> = (0..partitions)
         .map(|partition| {
             let namespace = IggyNamespace::new(1, 1, partition);
@@ -36,12 +43,11 @@ pub(super) fn coordinator_with_primaries_on_source(
                 namespace,
                 created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
                 configuration_epoch: 0,
-                view: PARTITION_VIEW,
+                view,
             }
         })
         .collect();
     metadata.observe_partition_views(&views);
-    (shard, inbox)
 }
 
 /// How many planned moves go to `target`.
@@ -406,6 +412,63 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
         (planned_to(&shard, TARGET), planned_to(&shard, 0)),
         (1, to_other)
     );
+}
+
+/// A node out of its move allowance takes no primary, but it is still a ready
+/// voter, so it still gives the primaries it leads away.
+#[compio::test]
+async fn given_a_backed_off_source_when_planning_a_round_should_still_move_its_primaries_away() {
+    const PARTITIONS: usize = 12;
+    const MOVES: usize = PARTITIONS - PARTITIONS / REPLICAS as usize;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(SOURCE)] = TargetBackoff {
+        until: Some(planned_at + MOVE_HOLD_INTERVAL),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+
+    tick_with_ready_peers(&shard, planned_at).await;
+
+    assert_eq!(
+        (
+            planned_to(&shard, 0),
+            planned_to(&shard, SOURCE),
+            planned_to(&shard, TARGET)
+        ),
+        (MOVES / 2, 0, MOVES / 2),
+        "moves planned to each node"
+    );
+}
+
+/// Two of four voters out of their move allowance still count toward the
+/// quorum a move needs, so the round moves primaries to the one node left
+/// that may take them.
+#[compio::test]
+async fn given_four_voters_when_two_are_out_of_their_move_allowance_should_still_count_them_toward_the_quorum()
+ {
+    const VOTERS: u8 = 4;
+    const PARTITIONS: usize = 8;
+    const BACKED_OFF: [u8; 2] = [TARGET, 3];
+    // Node 0 leads the metadata in view `VOTERS`, and `SOURCE` the partitions
+    // in the view after it.
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, u32::from(VOTERS));
+    observe_primaries_on_source(&shard, PARTITIONS, u32::from(VOTERS) + 1);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    for node in BACKED_OFF {
+        shard.primary_rebalance.borrow_mut().backoffs[usize::from(node)] = TargetBackoff {
+            until: Some(planned_at + MOVE_HOLD_INTERVAL),
+            wait: MOVE_HOLD_INTERVAL,
+            ..TargetBackoff::default()
+        };
+    }
+
+    tick_with_ready_peers(&shard, planned_at).await;
+
+    assert_eq!(planned_to(&shard, 0), PARTITIONS / 2);
+    for node in BACKED_OFF {
+        assert_eq!(planned_to(&shard, node), 0, "node {node}");
+    }
 }
 
 /// A backed-off target that holds what it got proves more with each move, so
