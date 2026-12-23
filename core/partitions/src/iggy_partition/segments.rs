@@ -25,7 +25,7 @@ use super::{
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
-use crate::link_trim::{LinkTrimHold, TrimLinkedSegments};
+use crate::link_trim::{LinkTrimHold, TRIM_LINKED_SEGMENTS, TrimLinkedSegments};
 use crate::segment::{Segment, SegmentLocation};
 use crate::state_machine::MachineCommand;
 use iggy_binary_protocol::{Operation, PrepareHeader};
@@ -631,18 +631,28 @@ where
     }
 
     /// The trim that the primary commits for a truncation through
-    /// `watermark` that metadata committed: as far as `hold` lets it reach
-    /// over this copy. `None` on any replica but a current primary, and when
-    /// the committed trim reaches as far already.
+    /// `watermark` that metadata committed: to the end of the last sealed
+    /// segment that `hold` lets leave this copy. `None` on any replica but a
+    /// current primary, while a trim waits to commit, and when the committed
+    /// trim reaches as far already.
     #[must_use]
     pub fn link_trim(&self, watermark: u64, hold: &LinkHold) -> Option<TrimLinkedSegments> {
         if !self.state_machines_current() {
             return None;
         }
-        let up_to = self
+        let limit = self
             .link_hold_limit(hold)
             .map_or(watermark, |limit| limit.min(watermark));
-        if self.link_trim_point().is_some_and(|point| point >= up_to) {
+        let up_to = self
+            .log
+            .segments()
+            .iter()
+            .take_while(|segment| segment.sealed && segment.end_offset <= limit)
+            .last()?
+            .end_offset;
+        if self.link_trim_point().is_some_and(|point| point >= up_to)
+            || self.command_in_flight(TRIM_LINKED_SEGMENTS)
+        {
             return None;
         }
         let holds = hold

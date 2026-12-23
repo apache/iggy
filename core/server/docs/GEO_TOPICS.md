@@ -1183,18 +1183,21 @@ returns, counting the missing offsets in `geo_link_skipped_offsets_total`, see
 keeps past the topic's own retention.
 
 The primary judges the holds from its own copy of the partition, and a committed truncation does
-not say which view asked for it. A primary deposed during a stall, or one whose truncation was on
-its way when the peer stored its first position, can so commit a truncation past a hold. So a
-replica of a `geo_link` partition that a peer holds removes nothing past a trim that the
-partition's own log commits. On every pass that enforces a truncation, the primary of the current
-view commits how far it may go while the holds it applied stand, up to the cap judged with its own
-clock, and it sends no trim while a store of a held position waits in its pipeline. The log
-orders that trim after every position the peers stored before it. No replica removes a held
-segment, whether it applied the hold yet or not, and a deposed primary commits no trim at all.
-When it removes the segments, each replica also stops below the holds that it applied, up to the
-same cap judged with its own clock. A client's `DeleteSegments` on the topic takes the same steps,
-so a hold within the cap keeps back the segments it names, as the origin's own consumers do. A
-truncation held back this way stays pending and goes ahead once the hold moves or passes the cap.
+not say which view asked for it. A primary cut off from its backups, or one whose truncation was
+on its way when the peer stored its first position, can so commit a truncation past a hold. So a
+replica of a `geo_link` partition on a node that names peers removes nothing past a trim that the
+partition's own log commits, even before its copy of the metadata has a link group. On every pass
+that enforces a truncation, the primary of the current view commits how far it may go while the
+holds it applied stand, up to the cap judged with its own clock, and ends the trim at the last
+sealed segment that may leave. It sends no trim while another waits to commit, or while a store
+of a held position waits in its pipeline. The log orders that trim after every position the peers
+stored before it. No replica removes a held segment, whether it applied the hold yet or not, and
+a deposed primary commits no trim at all. When it removes the segments, each replica also stops
+below the holds that it applied, up to the same cap judged with its own clock, and stops at any
+position of a group newer than the link groups it knew when the removal started. A client's
+`DeleteSegments` on the topic takes the same steps, so a hold within the cap keeps back the
+segments it names, as the origin's own consumers do. A truncation held back this way stays
+pending and goes ahead once the hold moves or passes the cap.
 
 While a peer is down:
 
