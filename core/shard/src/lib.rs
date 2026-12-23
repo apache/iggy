@@ -3093,6 +3093,7 @@ where
     partition_sleep_check_cursor: Cell<usize>,
     partition_missed_wakeup_warn: Cell<WarnPace>,
     primary_handoff: RefCell<primary_rebalance::PrimaryHandoff>,
+    primary_declines: primary_rebalance::PrimaryDeclines,
     pump_overload: overload::PumpOverload,
     replication_replay_cursor: Cell<Option<(u64, u8)>>,
     /// Namespaces whose report to shard 0 changed, oldest first, each once:

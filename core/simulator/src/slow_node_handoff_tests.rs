@@ -28,10 +28,12 @@
 //! instead: the coordinator backs off from it, and it takes no group that it
 //! has not kept up with while traffic flowed.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use consensus::PartitionsHandle;
-use iggy_binary_protocol::Command;
+use iggy_binary_protocol::requests::cluster::WireClusterAction;
+use iggy_binary_protocol::{Command, PrimaryRebalanceHeader, PrimaryRebalanceKind};
 use message_bus::MessageBus;
 use server_common::sharding::IggyNamespace;
 use shard::overload::OverloadThresholds;
@@ -39,6 +41,7 @@ use shard::{CONSENSUS_TICK_INTERVAL, MOVE_WATCH_INTERVAL, SHED_PASS_INTERVAL};
 
 use crate::Simulator;
 use crate::client::SimClient;
+use crate::membership_growth_tests::manage;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::cluster;
 use crate::workload::{
@@ -66,6 +69,15 @@ const LOADED_CLIENTS: u8 = 30;
 const READY_WINDOW: Duration = Duration::from_secs(5);
 /// The span over which every group must commit while replica 2 sits out.
 const PROGRESS_TICKS: u64 = 1_000;
+
+thread_local! {
+    /// The latest probe of a primary move to [`MAINTAINED`] that the network
+    /// held back.
+    static HELD_PROBE: RefCell<Option<Packet>> = const { RefCell::new(None) };
+}
+
+/// The node that a maintenance window keeps from taking primaries.
+const MAINTAINED: u8 = 1;
 
 fn ticks(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis() / CONSENSUS_TICK_INTERVAL.as_millis()).unwrap_or(u64::MAX)
@@ -97,24 +109,17 @@ impl Run {
     /// `clients` clients, so that every group commits several times a
     /// second.
     fn loaded(clients: u8) -> Self {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
-        let ids: Vec<u128> = (1..=u128::from(clients)).collect();
-        let sim = Simulator::with_shards(
-            usize::from(REPLICAS),
-            1,
-            ids.iter().copied(),
-            PacketSimulatorOptions {
-                node_count: REPLICAS,
-                client_count: clients,
-                seed: SEED,
-                ..PacketSimulatorOptions::default()
-            },
-        );
-        Self::spread(sim, ids.into_iter().map(SimClient::new).collect())
+        let sim = simulator(clients);
+        Self::spread(sim, (1..=u128::from(clients)).map(SimClient::new).collect())
+    }
+
+    /// [`Self::new`] with an operator: a client that the workload does not
+    /// drive, which changes the cluster.
+    fn operated() -> (Self, SimClient) {
+        let mut sim = simulator(2);
+        let operator = SimClient::new(2);
+        sim.register_client_with_primary(&operator);
+        (Self::spread(sim, vec![SimClient::new(1)]), operator)
     }
 
     fn spread(mut sim: Simulator, clients: Vec<SimClient>) -> Self {
@@ -205,6 +210,26 @@ impl Run {
         })
     }
 
+    /// Whether `replica` kept up with the group that `probe` asks it to lead
+    /// for as long as a target of a primary move must.
+    fn kept_up(&self, replica: u8, probe: &Packet) -> bool {
+        let header: &PrimaryRebalanceHeader = bytemuck::checked::from_bytes(
+            &probe.message.as_slice()[..size_of::<PrimaryRebalanceHeader>()],
+        );
+        let namespace = IggyNamespace::from_raw(header.namespace);
+        self.sim.replicas[usize::from(replica)]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .is_some_and(|partition| {
+                let consensus = partition.consensus();
+                let now = consensus.message_bus().monotonic_now();
+                partition.catch_up.steady_for(now, READY_WINDOW)
+                    && consensus.commit_min() >= header.commit
+            })
+    }
+
     fn primaries_lost(&self, replica: u8) -> u64 {
         self.sim.replicas[usize::from(replica)]
             .shards
@@ -223,17 +248,53 @@ impl Run {
     /// Tick until replica 2 leads nothing, at most `limit` ticks. Returns the
     /// ticks it took.
     fn until_slow_leads_nothing(&mut self, limit: u64) -> u64 {
+        self.until_leads_nothing(SLOW, limit)
+    }
+
+    /// Tick until `replica` leads nothing, at most `limit` ticks. Returns the
+    /// ticks it took.
+    fn until_leads_nothing(&mut self, replica: u8, limit: u64) -> u64 {
         for tick in 0..limit {
-            if self.led_by(SLOW) == 0 {
+            if self.led_by(replica) == 0 {
                 return tick;
             }
             self.tick();
         }
         panic!(
-            "replica {SLOW} still leads after {limit} ticks: {:?}",
+            "replica {replica} still leads after {limit} ticks: {:?}",
             self.led()
         );
     }
+
+    /// Open a maintenance window on `node` through `operator`.
+    fn maintain(&mut self, operator: &SimClient, node: u8) {
+        let _operation = manage(
+            &mut self.sim,
+            operator,
+            1,
+            WireClusterAction::MaintainNode { node },
+        );
+    }
+}
+
+/// A cluster of [`REPLICAS`] with clients `1..=clients`.
+fn simulator(clients: u8) -> Simulator {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    Simulator::with_shards(
+        usize::from(REPLICAS),
+        1,
+        1..=u128::from(clients),
+        PacketSimulatorOptions {
+            node_count: REPLICAS,
+            client_count: clients,
+            seed: SEED,
+            ..PacketSimulatorOptions::default()
+        },
+    )
 }
 
 fn slow_egress(sim: &mut Simulator, delay_ticks: u64) {
@@ -255,6 +316,29 @@ fn cut_all_but_rebalancing(sim: &mut Simulator, cut: bool) {
         *sim.network
             .link_drop_packet_fn(ProcessId::Replica(SLOW), ProcessId::Replica(peer)) =
             cut.then_some(drop_unless_rebalancing as fn(&Packet) -> bool);
+    }
+}
+
+/// Hold back each probe of a primary move to [`MAINTAINED`] in
+/// [`HELD_PROBE`], or let them through again.
+fn hold_move_probes(sim: &mut Simulator, hold: bool) {
+    fn hold_move_probe(packet: &Packet) -> bool {
+        if packet.message.header().command != Command::PrimaryRebalance {
+            return false;
+        }
+        let header: &PrimaryRebalanceHeader = bytemuck::checked::from_bytes(
+            &packet.message.as_slice()[..size_of::<PrimaryRebalanceHeader>()],
+        );
+        if header.kind != PrimaryRebalanceKind::PartitionProbe {
+            return false;
+        }
+        HELD_PROBE.with_borrow_mut(|held| *held = Some(packet.clone()));
+        true
+    }
+    for peer in (0..sim.replica_count).filter(|&peer| peer != MAINTAINED) {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(MAINTAINED)) =
+            hold.then_some(hold_move_probe as fn(&Packet) -> bool);
     }
 }
 
@@ -295,6 +379,73 @@ fn given_a_replica_whose_pumps_run_one_tick_in_four_when_it_leads_groups_should_
     assert!(replies > 0, "the healthy replicas stopped committing");
     for healthy in (0..run.sim.replica_count).filter(|&replica| replica != SLOW) {
         assert!(!run.overloaded(healthy), "replica {healthy}");
+    }
+}
+
+/// A node in maintenance takes no new primary, so that it can stop. An
+/// overloaded node hands its groups to the other nodes only.
+#[test]
+fn given_a_node_in_maintenance_when_an_overloaded_node_hands_off_should_give_it_no_group() {
+    const SHEDDING: u8 = 0;
+    const TAKER: u8 = 2;
+    let (mut run, operator) = Run::operated();
+    run.maintain(&operator, MAINTAINED);
+    run.until_leads_nothing(MAINTAINED, MEASURE_TICKS);
+    assert!(run.led_by(SHEDDING) > 0, "{:?}", run.led());
+
+    run.sim
+        .throttle_replica(SHEDDING, THROTTLE_RUN, THROTTLE_EVERY);
+    for tick in 0..handoff_ticks() + MEASURE_TICKS {
+        run.tick();
+        assert_eq!(
+            run.led_by(MAINTAINED),
+            0,
+            "a group went to replica {MAINTAINED} in maintenance at tick {tick}: {:?}",
+            run.led()
+        );
+    }
+    assert!(run.overloaded(SHEDDING));
+    assert_eq!(run.led_by(TAKER), GROUPS, "{:?}", run.led());
+}
+
+/// The coordinator probes a node that recovered from an overload for a
+/// primary move just before the node enters maintenance, and the node
+/// answers once the window is open. The move must be dropped.
+#[test]
+fn given_a_move_probe_in_flight_when_its_target_enters_maintenance_should_drop_the_move() {
+    let (mut run, operator) = Run::operated();
+    run.sim
+        .throttle_replica(MAINTAINED, THROTTLE_RUN, THROTTLE_EVERY);
+    run.until_leads_nothing(MAINTAINED, handoff_ticks());
+    run.sim.unthrottle_replica(MAINTAINED);
+
+    // The replica turns down a probe of a group that it did not keep up with
+    // for the window. The test drops such a probe, its move expires, and the
+    // coordinator probes again later.
+    let recovery_ticks = ticks(OverloadThresholds::DEFAULT.recovery_interval);
+    hold_move_probes(&mut run.sim, true);
+    let probe = (0..recovery_ticks + MEASURE_TICKS)
+        .find_map(|_| {
+            run.tick();
+            HELD_PROBE
+                .with_borrow_mut(Option::take)
+                .filter(|probe| run.kept_up(MAINTAINED, probe))
+        })
+        .unwrap_or_else(|| panic!("no primary move went to replica {MAINTAINED}"));
+    hold_move_probes(&mut run.sim, false);
+    run.maintain(&operator, MAINTAINED);
+    run.sim
+        .network
+        .submit_link(probe.from, probe.to, probe.message, probe.link);
+
+    for tick in 0..MEASURE_TICKS {
+        run.tick();
+        assert_eq!(
+            run.led_by(MAINTAINED),
+            0,
+            "a group went to replica {MAINTAINED} in maintenance at tick {tick}: {:?}",
+            run.led()
+        );
     }
 }
 

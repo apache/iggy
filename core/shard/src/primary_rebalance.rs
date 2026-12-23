@@ -128,6 +128,7 @@ const PARTITION_REPLICATION_CHUNK: usize = 1024;
 
 mod answers;
 mod authority;
+mod declines;
 mod grants;
 mod losses;
 mod metadata_target;
@@ -138,6 +139,7 @@ mod shedding;
 pub mod tests;
 
 use answers::{HeartbeatAnswers, HeartbeatTerm};
+pub use declines::PrimaryDeclines;
 use grants::{CededView, GrantLog};
 #[cfg(test)]
 use losses::on_probation;
@@ -2453,7 +2455,7 @@ where
             .get(usize::from(target))
             .is_some_and(|backoff| backoff.blocks(now))
             || state.lost_primaries.iter().any(|lost| lost.node == target);
-        if held_back {
+        if held_back || self.node_drains(target) {
             return false;
         }
         if target == consensus.node_id() {
@@ -2518,6 +2520,7 @@ where
                                 && partition.consensus().is_primary()
                         } else {
                             self.accepts_primary_placement()
+                                && !self.declines_partition_primaries()
                                 && partition_ready(partition, &header, self.primary_probation())
                         }
                 }));
@@ -2559,6 +2562,8 @@ where
             || self.bus.monotonic_now() >= request.expires_at
             // The link can drop after the last turn of the drain.
             || !self.bus.replica_is_up(request.target)
+            // The target can enter maintenance while the drain runs.
+            || self.node_drains(request.target)
         {
             return;
         }

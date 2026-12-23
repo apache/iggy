@@ -231,6 +231,7 @@ where
             overloaded: self.node_overloaded(),
             leaving: self.is_leaving(),
             probation: self.primary_probation(),
+            declines: self.declines_partition_primaries(),
         }
     }
 }
@@ -476,10 +477,17 @@ pub(super) fn least_given<B: MessageBus>(
 /// The node-wide part of the answer to a partition handoff. It is read from
 /// every shard of the node, so a batch of heartbeats reads it once.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one state of the node that the answers read on its own"
+)]
 pub struct NodeHandoffState {
     pub overloaded: bool,
     leaving: bool,
     probation: bool,
+    /// The node takes no new primary for a reason that its pump does not
+    /// show, see `declines_partition_primaries`.
+    declines: bool,
 }
 
 impl NodeHandoffState {
@@ -496,7 +504,8 @@ impl NodeHandoffState {
         }
     }
 
-    /// A healthy copy can still decline primaryship until the node recovers from overload or probation.
+    /// A healthy copy can still decline primaryship until the node recovers from overload or
+    /// probation, or for as long as it declines new primaries.
     pub(crate) fn partition_reply_flags<B: MessageBus, SB: SuperblockStore>(
         self,
         partition: &IggyPartition<B, SB>,
@@ -508,7 +517,8 @@ impl NodeHandoffState {
             || !partition.holds_known_commits()
         {
             CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING
-        } else if self.overloaded || !partition_kept_up(partition, self.probation) {
+        } else if self.overloaded || self.declines || !partition_kept_up(partition, self.probation)
+        {
             CommitReplyEntry::LEAVING
         } else {
             0
