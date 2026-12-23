@@ -190,13 +190,9 @@ pub async fn handle(
         records: state.max_frame_size / FRAME_BYTES_PER_RECORD,
     };
     let budget = DecompressionBudget::new(per_partition, per_partition.times(REQUEST_ALLOWANCES));
-    let zstd = if api_version >= ZSTD_MIN_VERSION {
-        Zstd::Allowed
-    } else {
-        Zstd::Refused
-    };
     let (board, held) = (&state.probe_board, (turn, admission));
-    let responses = write_request(bridge, held, board, &request, budget, zstd, deadline).await;
+    let responses =
+        write_request(bridge, held, board, &request, budget, api_version, deadline).await;
 
     // Kafka closes an `acks=0` connection on any error, so the client refreshes metadata.
     if request.acks == ACKS_NONE {
@@ -378,9 +374,14 @@ async fn write_request(
     board: &ProbeBoard,
     request: &ProduceRequest,
     budget: DecompressionBudget,
-    zstd: Zstd,
+    api_version: i16,
     deadline: Deadline,
 ) -> Vec<TopicProduceResponse> {
+    let zstd = if api_version >= ZSTD_MIN_VERSION {
+        Zstd::Allowed
+    } else {
+        Zstd::Refused
+    };
     let max_send = bridge.max_send_bytes();
     let writes_producers = bridge.writes_producers();
     let mut held = Some(held);
@@ -421,7 +422,7 @@ async fn write_request(
             };
             held = kept;
             wrote |= outcome.is_ok();
-            responses.push(partition_outcome(partition.index, outcome));
+            responses.push(partition_outcome(api_version, partition.index, outcome));
         }
         if wrote {
             board.wrote(name);
@@ -455,6 +456,7 @@ fn plan(
 }
 
 fn partition_outcome(
+    version: i16,
     index: i32,
     outcome: std::result::Result<Option<u64>, Refusal>,
 ) -> PartitionProduceResponse {
@@ -467,6 +469,12 @@ fn partition_outcome(
             }),
         ),
         Err(Refusal { code, message }) => {
+            let code =
+                if code == ERROR_KAFKA_STORAGE_ERROR && version < KAFKA_STORAGE_ERROR_MIN_VERSION {
+                    ERROR_NOT_LEADER_OR_FOLLOWER
+                } else {
+                    code
+                };
             let response = partition_response(index, code)
                 .with_error_message(message.map(StrBytes::from_string));
             // The Java producer retries a 59 unchanged while the log start is unknown, until the
@@ -726,19 +734,7 @@ fn encode_uniform_response(version: i16, req: &ProduceRequest, error_code: i16) 
 /// # Errors
 ///
 /// Returns an error when `kafka_protocol` cannot encode the response at `version`.
-fn encode_written_response(
-    version: i16,
-    mut responses: Vec<TopicProduceResponse>,
-) -> Result<Bytes> {
-    if version < KAFKA_STORAGE_ERROR_MIN_VERSION {
-        for partition in responses
-            .iter_mut()
-            .flat_map(|topic| topic.partition_responses.iter_mut())
-            .filter(|partition| partition.error_code == ERROR_KAFKA_STORAGE_ERROR)
-        {
-            partition.error_code = ERROR_NOT_LEADER_OR_FOLLOWER;
-        }
-    }
+fn encode_written_response(version: i16, responses: Vec<TopicProduceResponse>) -> Result<Bytes> {
     let resp = ProduceResponse::default().with_responses(responses);
     encode_message(&resp, version, RESPONSE_BASE_BYTES)
 }
@@ -855,8 +851,8 @@ mod tests {
             (9, ERROR_KAFKA_STORAGE_ERROR),
         ] {
             let topic = TopicProduceResponse::default().with_partition_responses(vec![
-                partition_response(0, ERROR_KAFKA_STORAGE_ERROR),
-                partition_response(1, ERROR_NONE),
+                partition_outcome(version, 0, Err(ERROR_KAFKA_STORAGE_ERROR.into())),
+                partition_outcome(version, 1, Ok(Some(0))),
             ]);
 
             let mut answer = encode_written_response(version, vec![topic]).unwrap();
@@ -923,11 +919,13 @@ mod tests {
 
     #[test]
     fn given_an_unknown_producer_when_answered_should_name_a_log_start() {
-        let unknown = partition_outcome(0, Err(ERROR_UNKNOWN_PRODUCER_ID.into()));
+        let unknown =
+            partition_outcome(RANGE.max_version, 0, Err(ERROR_UNKNOWN_PRODUCER_ID.into()));
         assert_eq!(unknown.error_code, ERROR_UNKNOWN_PRODUCER_ID);
         assert_eq!(unknown.log_start_offset, 0);
 
-        let timed_out = partition_outcome(0, Err(ERROR_REQUEST_TIMED_OUT.into()));
+        let timed_out =
+            partition_outcome(RANGE.max_version, 0, Err(ERROR_REQUEST_TIMED_OUT.into()));
         assert_eq!(timed_out.log_start_offset, UNKNOWN_OFFSET);
     }
 
@@ -1545,7 +1543,7 @@ mod tests {
     #[test]
     fn given_a_codec_refusal_when_answered_should_carry_its_reason() {
         let refusal = Refusal::from(RecordCodecError::RepeatedHeaderName("a".to_string()));
-        let response = partition_outcome(0, Err(refusal));
+        let response = partition_outcome(RANGE.max_version, 0, Err(refusal));
 
         assert_eq!(response.error_code, ERROR_INVALID_RECORD);
         assert_eq!(
@@ -1554,7 +1552,12 @@ mod tests {
             "Java shows this text instead of a generic one"
         );
         assert_eq!(
-            partition_outcome(0, Err(Refusal::from(ERROR_REQUEST_TIMED_OUT))).error_message,
+            partition_outcome(
+                RANGE.max_version,
+                0,
+                Err(Refusal::from(ERROR_REQUEST_TIMED_OUT))
+            )
+            .error_message,
             None
         );
     }
