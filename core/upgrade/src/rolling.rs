@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod maintenance;
 mod orphan;
 mod survey;
 use crate::assessment::{Assessment, GroupEvidence, Supervision};
@@ -557,7 +558,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
 
     async fn settle(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
         match intent.effect {
-            IntendedEffect::OpenMaintenance => self.settle_open(intent).await,
+            IntendedEffect::OpenMaintenance => self.settle_open(intent, true).await,
             IntendedEffect::StopProcess => self.settle_stop(intent, true).await,
             IntendedEffect::StartProcess { .. } => self.settle_start(intent, true).await,
             IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
@@ -805,7 +806,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                         "Opening a maintenance window on {slot} at {}.",
                         authorization.revision
                     );
-                    return self.settle_open(&intent).await;
+                    return self.settle_open(&intent, false).await;
                 }
                 Gate::Wait(reason) if Instant::now() < deadline => {
                     tracing::debug!(
@@ -893,94 +894,6 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             metadata_view: members.metadata_view,
             floor: None,
         })
-    }
-
-    async fn settle_open(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
-        let slot = intent.target.slot;
-        let revision = intent
-            .expected
-            .revision
-            .ok_or(RollingError::IncompleteStep("an open names its revision"))?;
-        let deadline = Instant::now() + self.policy.request_budget;
-        loop {
-            let failure = match self.cluster.operation_by_request(intent.request).await {
-                Ok(Some(view)) if view.maintenance && view.slot == slot => {
-                    return self.finish(
-                        intent,
-                        StepOutcome::MaintenanceOpened {
-                            operation: view.operation,
-                            revision: view.revision,
-                        },
-                    );
-                }
-                Ok(Some(view)) => {
-                    return self.halt(
-                        Some(slot),
-                        RecoveryCause::MaintenanceRefused,
-                        RecoveryChoice::ClearBlockerThenResume,
-                        format!(
-                            "request {} started {} on another node",
-                            intent.request, view.operation
-                        ),
-                    );
-                }
-                Ok(None) => match self
-                    .cluster
-                    .open_maintenance(intent.request, revision, slot)
-                    .await
-                {
-                    Ok(mutation) => {
-                        tracing::info!(
-                            slot = slot.0,
-                            operation = mutation.operation.0,
-                            "The maintenance window {} on {slot} is open.",
-                            mutation.operation
-                        );
-                        return self.finish(
-                            intent,
-                            StepOutcome::MaintenanceOpened {
-                                operation: mutation.operation,
-                                revision: mutation.revision,
-                            },
-                        );
-                    }
-                    Err(ControlError::RevisionChanged) => {
-                        return self.withhold(
-                            intent,
-                            WithheldReason::RevisionChanged,
-                            "the revision moved",
-                        );
-                    }
-                    Err(ControlError::OperationActive) => {
-                        return self.withhold(
-                            intent,
-                            WithheldReason::OperationActive,
-                            "another operation is active",
-                        );
-                    }
-                    Err(error @ (ControlError::RequestMismatch | ControlError::Refused(_))) => {
-                        self.withhold(intent, WithheldReason::Refused, &error.to_string())?;
-                        return self.halt(
-                            Some(slot),
-                            RecoveryCause::MaintenanceRefused,
-                            RecoveryChoice::ClearBlockerThenResume,
-                            error.to_string(),
-                        );
-                    }
-                    Err(error) => error.to_string(),
-                },
-                Err(error) => error.to_string(),
-            };
-            if Instant::now() >= deadline {
-                return self.halt(
-                    Some(slot),
-                    RecoveryCause::ClusterUnreachable,
-                    RecoveryChoice::RestoreConnectivityThenResume,
-                    failure,
-                );
-            }
-            self.pause().await;
-        }
     }
 
     async fn stop(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
@@ -1199,7 +1112,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     if prepared && self.take_cancel_marker()? {
                         return self.withhold(
                             intent,
-                            WithheldReason::Refused,
+                            WithheldReason::Cancelled,
                             "cancelled before stop dispatch was authorized",
                         );
                     }
@@ -1408,7 +1321,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         }
         self.withhold(
             intent,
-            WithheldReason::Refused,
+            WithheldReason::Cancelled,
             "cancelled before stop dispatch was authorized",
         )?;
         Ok(true)

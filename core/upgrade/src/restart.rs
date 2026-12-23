@@ -1428,7 +1428,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         };
         let outcome = match intent.effect {
             IntendedEffect::Coordinated(_) if withheld => Ok(StepOutcome::Withheld {
-                reason: WithheldReason::Refused,
+                reason: WithheldReason::Cancelled,
                 detail: "the plan was cancelled before the step took effect".to_owned(),
             }),
             IntendedEffect::StopProcess => {
@@ -1536,7 +1536,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         }
         if plan.cancel_requested && prepared && occupants.as_slice() == [*process] {
             return Ok(Some(StepOutcome::Withheld {
-                reason: WithheldReason::Refused,
+                reason: WithheldReason::Cancelled,
                 detail: "cancelled before stop dispatch was authorized".to_owned(),
             }));
         }

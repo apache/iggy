@@ -30,6 +30,8 @@ use iggy::prelude::ClusterOperationBlocker;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+mod maintenance_window;
+
 const SOURCE: Digest = TARGET;
 const TARGET: Digest = Digest([2; 32]);
 const HISTORICAL: Digest = Digest([3; 32]);
