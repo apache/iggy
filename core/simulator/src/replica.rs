@@ -846,8 +846,11 @@ fn restore_recovered_consensus(
     } else {
         consensus.init();
     }
-    if !solo && fence_storage {
-        consensus.require_recovery_view();
+    if fence_storage {
+        consensus.fence_entry();
+        if !solo {
+            consensus.require_recovery_view();
+        }
     }
     if let Some(head) = recovered.restored_op {
         let commit_watermark = recovered.recovered_commit;

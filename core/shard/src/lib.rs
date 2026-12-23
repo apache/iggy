@@ -2695,7 +2695,7 @@ where
     /// at `RepairDone`. Metadata never needs a commit floor -- its WAL keeps
     /// the full prefix -- so only the stream identity is tracked.
     metadata_repair: RefCell<Option<MetadataRepairSession>>,
-    metadata_cut_pull: Cell<Option<metadata_cut_repair::CutPull>>,
+    metadata_cut: metadata_cut_repair::CutProgress,
 
     /// In-flight metadata state transfer (cluster-restart rejoin); tail
     /// repair takes over at install.

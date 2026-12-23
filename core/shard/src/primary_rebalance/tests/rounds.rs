@@ -44,6 +44,22 @@ pub(super) fn coordinator_with_primaries_on_source(
     (shard, inbox)
 }
 
+/// Learners at `nodes` next to the voters of [`owner`].
+fn spares(nodes: &[u8]) -> LearnerSet {
+    let learners: Vec<Learner> = nodes
+        .iter()
+        .map(|&node| Learner {
+            node,
+            incarnation: StorageIncarnation::from(u128::from(node) + 1),
+        })
+        .collect();
+    LearnerSet::new(
+        &GroupConfiguration::derived(ReplicaSet::all(REPLICAS)).members(),
+        &learners,
+    )
+    .unwrap()
+}
+
 /// How many planned moves go to `target`.
 fn planned_to(shard: &TestShard, target: u8) -> usize {
     let state = shard.primary_rebalance.borrow();
@@ -807,14 +823,14 @@ async fn given_a_target_probe_when_a_heartbeat_or_old_nonce_arrives_should_count
     shard.on_primary_rebalance(stale, Vec::new()).await;
     assert_eq!(futures::poll!(&mut probe), Poll::Pending);
     shard.on_primary_rebalance(answer, Vec::new()).await;
-    assert_eq!(probe.await, 0b11);
+    assert_eq!(probe.await.confirmed, 0b11);
     let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1]));
     assert_eq!(futures::poll!(&mut next), Poll::Pending);
     shard.on_primary_rebalance(answer, Vec::new()).await;
     shard.bus.now.set(Some(
         shard.bus.monotonic_now() + FRESH_TARGET_PROBE_WAIT + Duration::from_secs(1),
     ));
-    assert_eq!(next.await, 0b01);
+    assert_eq!(next.await.confirmed, 0b01);
 }
 
 #[compio::test]
@@ -832,7 +848,7 @@ async fn given_a_target_probe_when_the_metadata_view_changes_before_the_replies_
     answer.ready = 1;
     shard.on_primary_rebalance(answer, Vec::new()).await;
     assert_eq!(
-        probe.await,
+        probe.await.confirmed,
         0,
         "evidence gathered across a view change confirms nobody, the primary included"
     );
@@ -854,7 +870,7 @@ async fn given_a_target_voter_whose_link_flaps_down_after_answering_ready_should
         }
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
-    assert_eq!(probe.await, 0b011);
+    assert_eq!(probe.await.confirmed, 0b011);
     shard.bus.links_down.set(0);
     let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
     assert_eq!(futures::poll!(&mut next), Poll::Pending);
@@ -867,10 +883,78 @@ async fn given_a_target_voter_whose_link_flaps_down_after_answering_ready_should
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
     assert_eq!(
-        next.await,
+        next.await.confirmed,
         0b111,
         "a fresh round after the link returns confirms it again"
     );
+}
+
+#[compio::test]
+async fn given_a_fenced_learner_when_a_source_voter_disconnects_after_its_answer_should_not_count_either()
+ {
+    const SOURCE: u8 = 1;
+    const LEARNER: u8 = 3;
+    for (links_down, expected) in [
+        (0, 0b01011),
+        (1 << SOURCE, 0b00001),
+        (1 << LEARNER, 0b00011),
+    ] {
+        let (shard, _inbox) = owner();
+        shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .unwrap()
+            .register_learners(spares(&[LEARNER]))
+            .unwrap();
+        let mut probe = pin!(shard.probe_metadata_target_voters(&[0, SOURCE, LEARNER]));
+        assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+        let challenge = shard.bus.sent.borrow().last().unwrap().1;
+        let answer = |replica| {
+            let mut answer = challenge;
+            answer.replica = replica;
+            answer.kind = PrimaryRebalanceKind::MetadataReply;
+            answer.ready = 1;
+            answer
+        };
+        shard.on_primary_rebalance(answer(SOURCE), Vec::new()).await;
+        assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+        shard.bus.links_down.set(links_down);
+        let mut fenced = answer(LEARNER);
+        fenced.nonce |= super::super::metadata_target::FENCED_ENTRY;
+        shard.on_primary_rebalance(fenced, Vec::new()).await;
+
+        let voters = probe.await;
+
+        assert_eq!(voters.confirmed, expected, "down {links_down:#b}");
+        assert_eq!(
+            voters.waiting,
+            u32::from(links_down == 1 << SOURCE) << LEARNER,
+            "down {links_down:#b}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_two_targets_when_both_were_probed_should_keep_a_result_for_each() {
+    let (shard, _inbox) = owner();
+    for target in [&[0, 1][..], &[0, 2], &[0, 1]] {
+        let mut probe = pin!(shard.probe_metadata_target_voters(target));
+        assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+        let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+        answer.replica = target[1];
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+        assert_eq!(probe.await.confirmed, 1 | 1 << target[1]);
+    }
+    let kept: Vec<(u32, u32)> = shard
+        .metadata_target_probes()
+        .iter()
+        .map(|probe| (probe.target_mask, probe.voters.confirmed))
+        .collect();
+    assert_eq!(kept, [(0b101, 0b101), (0b011, 0b011)]);
 }
 
 #[compio::test]
@@ -886,7 +970,117 @@ async fn given_a_two_voter_target_when_the_backup_cannot_contact_its_peer_should
     let reply = backup.bus.sent.borrow().last().unwrap().1;
     assert_eq!(reply.ready, 0);
     primary.on_primary_rebalance(reply, Vec::new()).await;
-    assert_eq!(round.await, 1);
+    assert_eq!(round.await.confirmed, 1);
+}
+
+#[compio::test]
+async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_target_that_needs_its_vote()
+ {
+    const LEARNER: u8 = 3;
+    for (target, links_down, restarted, ready) in [
+        (&[0, 1, 2, 3][..], 0, true, 1),
+        // Voters 0 and 1 commit in a group of four, but three have to elect.
+        (&[0, 1, 2, 3][..], 1 << 2, true, 0),
+        (&[0, 1, 2, 3][..], 1 << 2, false, 1),
+        (&[0, 1, 2, 3, 4][..], 1 << 2, true, 0),
+        (&[0, 1, 2, 3, 4][..], 1 << 2, false, 1),
+        (&[0, 1, 2, 3, 4][..], 1 << 4, true, 1),
+    ] {
+        let (primary, _inbox) = owner();
+        let mut round = pin!(primary.probe_metadata_target_voters(target));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let probe = primary.bus.sent.borrow().last().unwrap().1;
+        let bus = Rc::new(RecordingBus::default());
+        bus.now.set(Some(Instant::now()));
+        let voters = GroupConfiguration::derived(ReplicaSet::all(REPLICAS));
+        let learners = spares(&[LEARNER]);
+        let mut consensus = VsrConsensus::learner(
+            CLUSTER,
+            LEARNER,
+            voters,
+            learners,
+            METADATA_GROUP,
+            Rc::clone(&bus),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .unwrap();
+        consensus.set_view(METADATA_VIEW);
+        if restarted {
+            consensus.fence_entry();
+        }
+        let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, consensus, None);
+        learner.bus.links_down.set(links_down);
+        learner.on_primary_rebalance(probe, Vec::new()).await;
+        let reply = learner.bus.sent.borrow().last().unwrap().1;
+        assert_eq!(
+            reply.ready, ready,
+            "{target:?} down {links_down:#b} {restarted}"
+        );
+        let mut state = learner.primary_rebalance.borrow_mut();
+        let logged = if ready == 1 { 0 } else { links_down };
+        assert_eq!(
+            state.logged_missing_voters, logged,
+            "{target:?} down {links_down:#b} {restarted}"
+        );
+        assert!(!state.should_log_missing_voters(logged), "logged once");
+        assert!(state.should_log_missing_voters(1 << 1), "another voter");
+        assert!(!state.should_log_missing_voters(0), "nothing is missing");
+        assert!(state.should_log_missing_voters(1 << 1), "missing again");
+    }
+}
+
+#[compio::test]
+async fn given_a_fenced_learner_when_a_connected_source_voter_is_behind_should_not_count_its_vote()
+{
+    let (primary, _inbox) = owner();
+    let voters = GroupConfiguration::derived(ReplicaSet::all(REPLICAS));
+    let learners = spares(&[3, 4]);
+    primary
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()
+        .unwrap()
+        .register_learners(learners.clone())
+        .unwrap();
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    bus.links_down.set(1 << 4);
+    let mut group = VsrConsensus::learner(
+        CLUSTER,
+        3,
+        voters,
+        learners,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .unwrap();
+    group.set_view(METADATA_VIEW);
+    group.fence_entry();
+    let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, group, None);
+    for (caught_up, expected) in [(false, 0b00011), (true, 0b01111)] {
+        let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1, 2, 3, 4]));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let probe = primary.bus.sent.borrow().last().unwrap().1;
+        learner.on_primary_rebalance(probe, Vec::new()).await;
+        let reply = learner.bus.sent.borrow().last().unwrap().1;
+        primary.on_primary_rebalance(reply, Vec::new()).await;
+        for (replica, ready) in [(1, true), (2, caught_up), (4, false)] {
+            let mut answer = probe;
+            answer.replica = replica;
+            answer.kind = PrimaryRebalanceKind::MetadataReply;
+            answer.ready = u8::from(ready);
+            primary.on_primary_rebalance(answer, Vec::new()).await;
+        }
+        assert_eq!(
+            round.await.confirmed,
+            expected,
+            "source voter 2 caught up: {caught_up}"
+        );
+    }
 }
 
 #[compio::test]
@@ -910,7 +1104,7 @@ async fn given_overlapping_target_probes_when_running_should_serialize_and_prese
         answer.ready = 1;
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
-    assert_eq!(first.await, 0b111);
+    assert_eq!(first.await.confirmed, 0b111);
 
     assert_eq!(futures::poll!(&mut second), Poll::Pending);
     assert!(shard.bus.sent.borrow().len() > first_sent);
@@ -923,7 +1117,7 @@ async fn given_overlapping_target_probes_when_running_should_serialize_and_prese
         answer.ready = 1;
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
-    assert_eq!(second.await, 0b111);
+    assert_eq!(second.await.confirmed, 0b111);
 }
 
 #[compio::test]

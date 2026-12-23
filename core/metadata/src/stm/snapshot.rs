@@ -33,7 +33,7 @@ use std::sync::Arc;
 /// fields change, including nested fields: `MessagePack` encodes structs
 /// positionally, so a layout change can reinterpret bytes without an error.
 ///
-/// [`MetadataSnapshot::decode`] accepts versions 21 through 26. It checks the
+/// [`MetadataSnapshot::decode`] accepts versions 21 through 31. It checks the
 /// version before deserializing the payload.
 ///
 /// Version 2: `status` sits at reply-header offset 216 (version 1 carried a
@@ -128,6 +128,12 @@ pub const ACTIVATED_SNAPSHOT_FORMAT_VERSION: u32 = 29;
 /// gained `migration` as a trailing field after `activation`, which a
 /// migration requires to be present.
 pub const MIGRATION_SNAPSHOT_FORMAT_VERSION: u32 = 30;
+/// Metadata format once `ClusterState` records a released disk.
+///
+/// `ClusterState` gained `released_disks` as a trailing field after
+/// `migration`, written only while the set is non-empty so older builds report
+/// [`SnapshotError::UnsupportedFormatVersion`] instead of a length mismatch.
+pub const RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION: u32 = 31;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -473,7 +479,7 @@ impl MetadataSnapshot {
     ///
     /// # Errors
     /// [`SnapshotError::UnsupportedFormatVersion`] when the stamped version is
-    /// outside [`MIN_READABLE_SNAPSHOT_FORMAT_VERSION`]..=[`MIGRATION_SNAPSHOT_FORMAT_VERSION`],
+    /// outside [`MIN_READABLE_SNAPSHOT_FORMAT_VERSION`]..=[`RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION`],
     /// or [`SnapshotError::Deserialize`] if `MessagePack` deserialization fails.
     /// [`SnapshotError::InvalidState`] for a root that lists segment files and
     /// for state that does not restore.
@@ -553,20 +559,37 @@ impl MetadataSnapshot {
             .streams
             .as_ref()
             .is_some_and(|streams| !streams.cluster.migration.is_empty());
-        if activated
-            != (matches!(
-                self.version,
-                26 | 27 | ACTIVATED_SNAPSHOT_FORMAT_VERSION | MIGRATION_SNAPSHOT_FORMAT_VERSION
-            ))
-        {
+        let has_released_disks = self
+            .streams
+            .as_ref()
+            .is_some_and(|streams| !streams.cluster.released_disks.is_empty());
+        if has_released_disks != (self.version == RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION) {
             return Err(SnapshotError::InvalidState(
-                "snapshot reader version disagrees with the metadata activation barrier",
+                "snapshot reader version disagrees with the released disks set",
             ));
         }
-        if migrated != (matches!(self.version, 27 | MIGRATION_SNAPSHOT_FORMAT_VERSION)) {
-            return Err(SnapshotError::InvalidState(
-                "snapshot reader version disagrees with the migration state",
-            ));
+        if has_released_disks {
+            if migrated && !activated {
+                return Err(SnapshotError::InvalidState(
+                    "snapshot reader version disagrees with the metadata activation barrier",
+                ));
+            }
+        } else {
+            if activated
+                != matches!(
+                    self.version,
+                    26 | 27 | ACTIVATED_SNAPSHOT_FORMAT_VERSION | MIGRATION_SNAPSHOT_FORMAT_VERSION
+                )
+            {
+                return Err(SnapshotError::InvalidState(
+                    "snapshot reader version disagrees with the metadata activation barrier",
+                ));
+            }
+            if migrated != matches!(self.version, 27 | MIGRATION_SNAPSHOT_FORMAT_VERSION) {
+                return Err(SnapshotError::InvalidState(
+                    "snapshot reader version disagrees with the migration state",
+                ));
+            }
         }
         if let Some(streams) = &self.streams {
             streams.validate_segments_folded()?;
@@ -617,7 +640,9 @@ impl MetadataSnapshot {
 
     pub(crate) fn stamp_activation_floor(&mut self) {
         if let Some(streams) = &self.streams {
-            if !streams.cluster.migration.is_empty() {
+            if !streams.cluster.released_disks.is_empty() {
+                self.version = RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION;
+            } else if !streams.cluster.migration.is_empty() {
                 self.version = MIGRATION_SNAPSHOT_FORMAT_VERSION;
             } else if streams.cluster.activation.requires_activated_snapshot() {
                 self.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION;
@@ -994,15 +1019,30 @@ pub fn peek_sequence_number(encoded: &[u8]) -> Result<u64, SnapshotError> {
 }
 
 fn ensure_readable_format_version(version: u32) -> Result<(), SnapshotError> {
-    if (MIN_READABLE_SNAPSHOT_FORMAT_VERSION..=MIGRATION_SNAPSHOT_FORMAT_VERSION).contains(&version)
+    if (MIN_READABLE_SNAPSHOT_FORMAT_VERSION..=RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION)
+        .contains(&version)
     {
         Ok(())
     } else {
         Err(SnapshotError::UnsupportedFormatVersion {
             found: version,
-            expected: MIGRATION_SNAPSHOT_FORMAT_VERSION,
+            expected: RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION,
         })
     }
+}
+
+/// Whether `version` is one of the current snapshot formats whose listed
+/// segment files can serve as an incremental checkpoint floor.
+#[must_use]
+pub(crate) const fn is_current_segment_format(version: u32) -> bool {
+    matches!(
+        version,
+        SNAPSHOT_FORMAT_VERSION
+            | MOVEMENT_SNAPSHOT_FORMAT_VERSION
+            | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+            | MIGRATION_SNAPSHOT_FORMAT_VERSION
+            | RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION
+    )
 }
 
 /// Trait for metadata snapshot implementations.

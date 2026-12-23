@@ -265,8 +265,9 @@ fn check_disk_binding(
     Ok(())
 }
 
-/// A retained placement names its operation. After pruning, only the
-/// released admission and the metadata position of its release remain.
+/// A retained placement names its operation. After pruning, the released
+/// admission and the metadata position of its release remain, and after that
+/// only the record that the slot released the disk.
 fn retirement(
     cluster: &ClusterState,
     node: u8,
@@ -327,6 +328,15 @@ fn retirement(
             disk,
             retired_at: admission.updated_op,
             admission_id: admission.operation_id,
+        })
+        .or_else(|| {
+            (cluster.node_disk(node).is_none() && cluster.is_released_disk(node, disk)).then(|| {
+                ServerError::StoragePreflightReleasedDisk {
+                    path: path.to_owned(),
+                    node,
+                    disk,
+                }
+            })
         })
 }
 
@@ -556,6 +566,14 @@ mod tests {
                 .to_string()
                 .contains("retired at metadata op 9, admitted by operation 5")
         );
+
+        let _: Option<AdmissionRecord> = cluster.admissions.remove(&5);
+        assert!(check_disk_binding(&cluster, 3, disk, None, path).is_ok());
+        let _: bool = cluster.released_disks.insert((3, disk));
+        assert!(matches!(
+            check_disk_binding(&cluster, 3, disk, None, path),
+            Err(ServerError::StoragePreflightReleasedDisk { node: 3, .. })
+        ));
     }
 
     #[test]
@@ -916,6 +934,7 @@ mod tests {
         )
         .await
         .unwrap()
+        .identity
         .storage_incarnation;
         (directory, config, disk)
     }

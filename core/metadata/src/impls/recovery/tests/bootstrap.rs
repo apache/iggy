@@ -394,6 +394,68 @@ async fn given_a_target_entry_under_a_source_record_when_recovering_should_finis
 }
 
 #[test]
+fn given_a_learner_that_the_cut_does_not_name_when_its_disk_is_past_the_cut_should_follow_the_target()
+ {
+    let (bootstrap, _) = cut_bootstrap();
+    let learner = Learner {
+        node: 4,
+        incarnation: StorageIncarnation::from(104),
+    };
+    let bootstrapped = BootstrappedIdentity {
+        identity: ReplicaIdentity {
+            replica_id: 4,
+            replica_count: 1,
+            ..CLUSTERED
+        },
+        storage: learner.incarnation,
+        bootstrap: MetadataBootstrap {
+            node: 4,
+            ..bootstrap.clone()
+        },
+    };
+    assert!(!bootstrapped.is_solo(), "a learner is no sole voter");
+    assert!(
+        BootstrappedIdentity {
+            identity: ReplicaIdentity {
+                replica_count: 1,
+                ..CLUSTERED
+            },
+            ..bootstrapped.clone()
+        }
+        .is_solo()
+    );
+
+    let identity = MetadataRecoveryIdentity::Bootstrapped(Box::new(bootstrapped));
+    for (snapshot_op, wal_epoch, followed) in [
+        (2, None, bootstrap.source),
+        (3, None, bootstrap.target),
+        (2, Some(bootstrap.source.epoch()), bootstrap.source),
+        (2, Some(bootstrap.target.epoch()), bootstrap.target),
+    ] {
+        let header = wal_epoch.map(|epoch| PrepareHeader {
+            op: snapshot_op + 1,
+            configuration_epoch: u64::from(epoch),
+            ..PrepareHeader::default()
+        });
+        let mut restore = MetadataRestore::Learner {
+            source: bootstrap.source,
+            learner,
+            target_epoch: bootstrap.target.epoch(),
+        };
+        restore_learner(&mut restore, &identity, snapshot_op, header.as_slice());
+        assert_eq!(
+            restore,
+            MetadataRestore::Learner {
+                source: followed,
+                learner,
+                target_epoch: bootstrap.target.epoch(),
+            },
+            "snapshot at op {snapshot_op}, WAL epoch {wal_epoch:?}"
+        );
+    }
+}
+
+#[test]
 fn given_an_admitted_learner_when_restoring_should_check_the_group_without_granting_a_vote() {
     let identity = ReplicaIdentity {
         replica_id: 3,
