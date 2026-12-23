@@ -52,6 +52,7 @@ use crate::partition_repair_driver_tests::{
 use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
 use iggy_binary_protocol::{Command, PrimaryRebalanceHeader, RoutedRequestHeader, WireDecode};
 use metadata::stm::stream::Streams;
+use std::time::Duration;
 
 /// Replica 0 leads the metadata plane at view 0, so this one is a backup
 /// for the whole run and is the node the client re-homes onto.
@@ -1201,7 +1202,7 @@ fn split(sim: &mut Simulator, minority_nodes: [u8; 2], majority_nodes: [u8; 3]) 
 }
 
 /// The consensus ticks in `duration`.
-fn ticks_in(duration: std::time::Duration) -> u128 {
+pub fn ticks_in(duration: Duration) -> u128 {
     duration.as_millis() / shard::CONSENSUS_TICK_INTERVAL.as_millis()
 }
 
@@ -1277,6 +1278,153 @@ fn given_an_empty_same_view_restart_when_a_partition_is_created_should_advance_m
         sim.step();
     }
     panic!("first committed metadata must restore backup credit after an empty restart");
+}
+
+/// The evidence lasts the heartbeat timeout plus a margin, so the view change
+/// that a failed metadata primary starts after that timeout ends while the
+/// nodes that stay still hold it, and the new primary renews it in time.
+#[test]
+fn given_a_healthy_three_node_cluster_when_the_metadata_primary_fails_should_keep_the_nodes_that_stay_admitted()
+ {
+    let failover = fail_metadata_primary(0xF2E5_0050, Duration::ZERO);
+    assert_eq!(
+        failover.closed,
+        [0, 0],
+        "the nodes that stay refused partition requests: {failover:?}"
+    );
+}
+
+/// A view change slowed past the margin outlasts the evidence. The nodes that
+/// stay keep it for the window less the two probe rounds it can lag behind
+/// the failure, and the new primary renews it once they start the new view,
+/// even when its probe arrives before the view does.
+#[test]
+fn given_a_slow_view_change_after_the_metadata_primary_fails_should_close_the_nodes_that_stay_only_past_the_window()
+ {
+    let failover = fail_metadata_primary(0xB007, Duration::from_millis(2_200));
+    let window = failover.window.expect("partition freshness is armed");
+    let rounds = shard::PARTITION_REPORT_INTERVAL * 2;
+    assert!(
+        failover
+            .held
+            .iter()
+            .all(|held| *held >= ticks_in(window.saturating_sub(rounds))),
+        "the nodes that stay keep the evidence of the old primary: {failover:?}"
+    );
+    assert!(
+        failover.closed.iter().all(|closed| *closed > 0),
+        "the view change outlasts the evidence: {failover:?}"
+    );
+    assert!(
+        failover
+            .reopened
+            .iter()
+            .all(|reopened| *reopened < ticks_in(shard::PARTITION_REPORT_INTERVAL) / 2),
+        "the new primary renews the evidence at once: {failover:?}"
+    );
+}
+
+/// How the nodes that stay admitted partition requests after the metadata
+/// primary failed, in ticks.
+#[derive(Debug)]
+struct Failover {
+    /// How long the evidence of partition admission lasts.
+    window: Option<Duration>,
+    /// The time each node admitted after the failure.
+    held: [u128; 2],
+    /// The longest time each node refused.
+    closed: [u128; 2],
+    /// The longest time from each node starting the new view to admitting.
+    reopened: [u128; 2],
+}
+
+/// Fail the metadata primary of a healthy three-node cluster and hold the
+/// votes of the view change between the nodes that stay for `slowed` once it
+/// starts.
+fn fail_metadata_primary(seed: u64, slowed: Duration) -> Failover {
+    const VOTES: [Command; 3] = [
+        Command::StartViewChange,
+        Command::DoViewChange,
+        Command::StartView,
+    ];
+    const STAYING: [u8; 2] = [1, 2];
+    let (mut sim, _client, _namespace) = partition_freshness_cluster(3, seed);
+    advance_freshness_time(&mut sim, Duration::from_secs(3));
+    assert!((0..3).all(|replica| partition_fresh(&sim, replica)));
+    sim.replica_crash(0);
+    let mut failover = Failover {
+        window: sim.replicas[1].shards[0]
+            .plane
+            .metadata()
+            .applied_frontier()
+            .partition_freshness_window(),
+        held: [0; 2],
+        closed: [0; 2],
+        reopened: [0; 2],
+    };
+    let mut closed = [0_u128; 2];
+    let mut entered = [None::<u128>; 2];
+    let mut held_until = None;
+    for step in 0..ticks_in(Duration::from_secs(20)) {
+        sim.step();
+        let groups = STAYING.map(|replica| {
+            sim.metadata_consensus(usize::from(replica))
+                .map(|group| (group.view(), group.status()))
+        });
+        let view_change = groups
+            .iter()
+            .any(|group| group.is_some_and(|(_, status)| status != Status::Normal));
+        if held_until.is_none() && view_change && !slowed.is_zero() {
+            held_until = Some(step + ticks_in(slowed));
+            set_votes(&mut sim, &VOTES, STAYING, false);
+        }
+        if held_until == Some(step) {
+            set_votes(&mut sim, &VOTES, STAYING, true);
+        }
+        for (index, replica) in STAYING.into_iter().enumerate() {
+            let fresh = partition_fresh(&sim, replica);
+            if fresh && failover.held[index] == step {
+                failover.held[index] += 1;
+            }
+            closed[index] = if fresh { 0 } else { closed[index] + 1 };
+            failover.closed[index] = failover.closed[index].max(closed[index]);
+            if groups[index].is_some_and(|(view, status)| view > 0 && status == Status::Normal) {
+                let since = *entered[index].get_or_insert(step);
+                if !fresh {
+                    failover.reopened[index] = failover.reopened[index].max(step - since + 1);
+                }
+            }
+        }
+    }
+    let primary = sim
+        .metadata_primary_index()
+        .expect("a new metadata primary");
+    assert_ne!(primary, 0, "the failed primary cannot lead again");
+    assert!(
+        STAYING
+            .iter()
+            .all(|&replica| partition_fresh(&sim, replica)),
+        "the new primary renews the evidence of the nodes that stay: {failover:?}"
+    );
+    failover
+}
+
+/// Open or close the routes of `votes` between the replicas of `nodes`.
+fn set_votes(sim: &mut Simulator, votes: &[Command], nodes: [u8; 2], open: bool) {
+    for from in nodes {
+        for to in nodes.into_iter().filter(|to| *to != from) {
+            let filter = sim
+                .network
+                .link_filter_mut(ProcessId::Replica(from), ProcessId::Replica(to));
+            for vote in votes {
+                if open {
+                    filter.insert(*vote);
+                } else {
+                    filter.remove(*vote);
+                }
+            }
+        }
+    }
 }
 
 #[test]

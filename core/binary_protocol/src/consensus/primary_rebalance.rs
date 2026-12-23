@@ -94,7 +94,8 @@ pub struct PrimaryRebalanceHeader {
     /// `MetadataProbe`: the metadata primary's applied frontier. `SourceReply`: the source's
     /// `commit_max`, which the `PartitionProbe` and the grant carry on. Zero in a `MetadataReply`.
     pub commit: u64,
-    /// Metadata primary's quorum-evidence age at send, or `NO_QUORUM_EVIDENCE`.
+    /// Metadata primary's quorum-evidence age when the answer to its previous probe of the peer
+    /// arrived, or `NO_QUORUM_EVIDENCE`.
     pub quorum_age_ns: u64,
     /// View of the partition's group. Zero in the metadata kinds.
     pub partition_view: u32,

@@ -195,9 +195,16 @@ pub struct PrimaryRebalance {
     /// The earliest probe of the view with evidence whose commit this node
     /// has not applied yet. Its credit waits for that commit.
     held_probe: Option<HeldProbe>,
-    /// When this node's partition admission last opened under this authority.
-    /// A probe sent before then carried no fresh quorum evidence.
+    /// When this coordinator first held quorum evidence under this authority,
+    /// or its partition admission last opened. A probe sent before then
+    /// carried no evidence that its peer could credit.
     admission_opened: Option<Instant>,
+    /// The newest metadata probe of a configuration that this node has not
+    /// entered yet. Each node enters a new configuration when it finds it, so
+    /// the primary can probe a node before the node enters. The node answers
+    /// that probe once it enters, so its primary does not wait out
+    /// [`PROBE_TIMEOUT`] before the probe that renews its evidence.
+    early_probe: Option<EarlyProbe>,
     /// Moves a source carried out, watched until the target holds the
     /// partition for `MOVE_WATCH_INTERVAL`, loses it to a view change, or
     /// stops answering probes as ready. A later move of a partition replaces
@@ -383,9 +390,10 @@ struct Peer {
     /// The peer answered a probe of this view, or one timed out or never left
     /// this node, so `ready_at` reflects the peer rather than the view's start.
     heard: bool,
-    /// The peer answered the newest probe that left this node, so it accepts no
-    /// older probe after the next one.
-    replied: bool,
+    /// When the peer's answer to the newest probe that left this node arrived.
+    /// The peer then accepts no older probe after the next one, and received
+    /// that probe before this moment.
+    replied_at: Option<Instant>,
     missed_rounds: u8,
     missed_at: Option<Instant>,
     disconnected_since: Option<Instant>,
@@ -558,7 +566,7 @@ impl PrimaryRebalance {
         peer.ready_at = (header.ready == 1).then_some(now);
         peer.tiered_storage_ready_at = (header.tiered_storage_ready == 1).then_some(now);
         peer.answered(now);
-        peer.replied = true;
+        peer.replied_at = Some(now);
         true
     }
 
@@ -731,8 +739,37 @@ impl PrimaryRebalance {
             installed_at: self.installed_at,
             received_probe: self.received_probe,
             held_probe: self.held_probe,
+            early_probe: self.early_probe.take(),
             ..Self::default()
         };
+    }
+
+    /// Keep `header`, a metadata probe of a configuration newer than this
+    /// node's, unless a newer one is kept already.
+    fn hold_early_probe(
+        &mut self,
+        header: PrimaryRebalanceHeader,
+        statuses: Vec<PartitionStatusEntry>,
+    ) {
+        let order =
+            |probe: &PrimaryRebalanceHeader| (probe.configuration_epoch, probe.view, probe.nonce);
+        if self
+            .early_probe
+            .as_ref()
+            .is_none_or(|held| order(&held.header) < order(&header))
+        {
+            self.early_probe = Some(EarlyProbe { header, statuses });
+        }
+    }
+
+    /// The kept probe of the configuration `epoch` that this node entered.
+    /// One of an older configuration is dropped, one of a newer kept.
+    fn take_entered_probe(&mut self, epoch: u64) -> Option<EarlyProbe> {
+        let held = self.early_probe.as_ref()?.header.configuration_epoch;
+        if held > epoch {
+            return None;
+        }
+        self.early_probe.take().filter(|_| held == epoch)
     }
 
     /// Send time of the oldest of the newest voter answers a write quorum
@@ -798,6 +835,13 @@ impl PrimaryRebalance {
                     && (phase == MovePhase::Capture || pending.probe.commit == header.commit)
             })
     }
+}
+
+/// A metadata probe that arrived before this node entered its configuration,
+/// with the partition reports it carried.
+struct EarlyProbe {
+    header: PrimaryRebalanceHeader,
+    statuses: Vec<PartitionStatusEntry>,
 }
 
 /// A metadata probe that waits for this node to apply its commit.
@@ -882,6 +926,7 @@ impl Default for PrimaryRebalance {
             received_probe: None,
             held_probe: None,
             admission_opened: None,
+            early_probe: None,
             moves: BTreeMap::new(),
             next_watch: Instant::now(),
             last_target_probe: None,
@@ -1148,6 +1193,13 @@ where
         };
         if self.id == 0 {
             self.sync_probe_configuration(consensus);
+            let entered = self
+                .primary_rebalance
+                .borrow_mut()
+                .take_entered_probe(consensus.configuration_epoch());
+            if let Some(EarlyProbe { header, statuses }) = entered {
+                self.on_primary_rebalance(header, statuses).await;
+            }
             self.retain_partition_directories(
                 self.bus.monotonic_now(),
                 consensus.is_primary()
@@ -1407,6 +1459,7 @@ where
             next_move: now,
             next_watch: now,
             received_probe: state.received_probe,
+            early_probe: state.early_probe.take(),
             ..PrimaryRebalance::default()
         };
     }
@@ -1451,9 +1504,9 @@ where
             if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
                 peer.timeout(now);
             }
-            // A backup that answered a probe sent before admission opened
-            // would otherwise wait a full interval for its own credit. The
-            // re-probe is stamped at or after the opening, so it runs once.
+            // A backup that answered a probe sent before the opening would
+            // otherwise wait a full interval for its own credit. The re-probe
+            // is stamped at or after the opening, so it runs once.
             let missed_opening = peer.nonce.is_none()
                 && admission_opened
                     .is_some_and(|opened| peer.sent_at.is_some_and(|sent| sent < opened));
@@ -1468,7 +1521,9 @@ where
                 continue;
             }
             let nonce = self.next_forward_nonce(consensus.replica());
-            peer.replied &= peer.nonce.is_none();
+            if peer.nonce.is_some() {
+                peer.replied_at = None;
+            }
             peer.nonce = Some(nonce);
             peer.sent_at = Some(now);
             peer.status_burst = false;
@@ -1947,8 +2002,15 @@ where
     fn sync_probe_configuration(&self, consensus: &VsrConsensus<B>) {
         let mut state = self.primary_rebalance.borrow_mut();
         if state.installed_at != consensus.installed_at() {
+            // Evidence of touch with the quorum of the configuration before
+            // must not count in this one, so only a probe of this one or a
+            // later one is kept.
+            let early_probe = state.early_probe.take().filter(|probe| {
+                probe.header.configuration_epoch >= consensus.configuration_epoch()
+            });
             *state = PrimaryRebalance {
                 installed_at: consensus.installed_at(),
+                early_probe,
                 ..PrimaryRebalance::default()
             };
             self.plane
@@ -2069,11 +2131,21 @@ where
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
         };
-        if self.id != 0
-            || header.cluster != consensus.cluster()
-            || consensus.role_of(header.replica).is_none()
-            || header.view != consensus.view()
+        if self.id != 0 || header.cluster != consensus.cluster() {
+            return;
+        }
+        if header.kind == PrimaryRebalanceKind::MetadataProbe
+            && header.configuration_epoch > consensus.configuration_epoch()
+            && !metadata_target::is_challenge(header.nonce)
         {
+            // Its view and its primary are those of a configuration this
+            // node checks once it enters it.
+            self.primary_rebalance
+                .borrow_mut()
+                .hold_early_probe(header, statuses);
+            return;
+        }
+        if consensus.role_of(header.replica).is_none() || header.view != consensus.view() {
             return;
         }
         let now = self.bus.monotonic_now();
@@ -2273,14 +2345,18 @@ where
                     .collect();
                 self.observe_partition_views(&views);
             }
-            if let Some(sent) = evidence
-                && self.credit_partition_admission(
+            if let Some(sent) = evidence {
+                let opened = self.credit_partition_admission(
                     consensus,
                     now,
                     now.saturating_duration_since(sent),
-                )
-            {
-                self.primary_rebalance.borrow_mut().admission_opened = Some(now);
+                );
+                // Admission can stay open from the configuration or view before,
+                // and the probes sent before this evidence still carried none.
+                let mut state = self.primary_rebalance.borrow_mut();
+                if opened || state.admission_opened.is_none() {
+                    state.admission_opened = Some(now);
+                }
             }
         }
     }
@@ -2528,6 +2604,11 @@ where
         view: u32,
         commit: u64,
     ) -> Option<bool> {
+        // The new primary probes as it starts the view, and its probe can
+        // arrive before the StartView that lets this node judge the commit.
+        if consensus.view() == view && consensus.status() != Status::Normal {
+            return Some(false);
+        }
         let floor = consensus.probe_commit_floor(view)?;
         (commit >= floor).then(|| self.plane.metadata().applied_frontier().get() >= commit)
     }
@@ -2616,26 +2697,28 @@ where
                     .members()
                     .member(target)
                     .and_then(|member| state.peers.get(usize::from(member)))
-                    .filter(|peer| peer.replied)
-                    .and_then(|_| {
-                        state.quorum_evidence(
+                    .and_then(|peer| peer.replied_at)
+                    .and_then(|replied| {
+                        let sent = state.quorum_evidence(
                             &consensus.members(),
                             consensus.replica(),
                             consensus.quorum_replication(),
                             self.bus.monotonic_now(),
-                        )
+                        )?;
+                        Some((replied, sent))
                     })
             };
-            header.quorum_age_ns =
-                evidence.map_or(PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE, |sent| {
-                    u64::try_from(
-                        self.bus
-                            .monotonic_now()
-                            .saturating_duration_since(sent)
-                            .as_nanos(),
-                    )
-                    .unwrap_or(PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE)
-                });
+            // Aged at the answer to the previous probe and not at this send.
+            // The peer received that probe before the answer left it, and ages
+            // the evidence from that receipt on. An age taken at this send
+            // would count the time between the two probes twice.
+            header.quorum_age_ns = evidence.map_or(
+                PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE,
+                |(replied, sent)| {
+                    u64::try_from(replied.saturating_duration_since(sent).as_nanos())
+                        .unwrap_or(PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE)
+                },
+            );
         }
         if target == header.replica {
             return self.send_local_rebalance(0, LocalRebalance::Wire(header));

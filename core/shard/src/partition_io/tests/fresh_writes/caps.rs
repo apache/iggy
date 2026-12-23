@@ -666,6 +666,119 @@ async fn given_an_object_the_store_fails_for_good_when_its_sends_and_the_later_o
     assert_eq!(committed_sends(&owner), 0);
 }
 
+/// A partition created in place of a deleted one belongs to another topic.
+/// The store failing for good an object of the deleted one answers the sends
+/// of that one, and the sends of the new one still commit.
+#[compio::test]
+async fn given_a_replaced_partition_when_the_store_fails_an_object_of_the_one_before_should_commit_the_sends_of_the_new_one()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 2);
+
+    pumped(&owner, async {
+        let deleted = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
+        let replacing = submit_send_of(&owner, created_revision, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+
+        for (attempt, started) in [(0, 3), (2, 4)] {
+            uploader.settle(attempt, false);
+            until(&owner, |_| uploader.started() == started).await;
+        }
+        uploader.settle(3, false);
+        until(&owner, |_| !deleted.is_empty()).await;
+        assert!(replacing.is_empty(), "the send of the new partition waits");
+
+        uploader.settle(1, true);
+        until(&owner, |_| !replacing.is_empty()).await;
+    })
+    .await;
+
+    assert_eq!(committed(&owner, namespace()), 1);
+}
+
+/// Delete the partition [`namespace`] the way a delete of its topic does,
+/// and mount the partition of a topic created anew in its place, with its
+/// segment files under `directory`. Returns the revision it was created at.
+async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
+    let partitions = owner.plane.partitions();
+    let created_revision = partitions
+        .get_by_ns(&namespace())
+        .unwrap()
+        .created_revision()
+        + 1;
+    partitions.tombstone(namespace());
+    owner.enqueue_reconcile_op(ReconcileOp::ConfirmRemove {
+        namespace: namespace(),
+    });
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        1,
+        namespace().inner(),
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(SEGMENT_BYTES),
+    );
+    partition.set_created_revision(created_revision);
+    partition.set_runtime_options(TopicRuntimeOptions {
+        messages_required_to_save: Some(1),
+        places_batches: true,
+        ..Default::default()
+    });
+    attach_segment_files(&mut partition, directory, false).await;
+    partition.register_builtin_state_machines().unwrap();
+    owner.enqueue_reconcile_op(ReconcileOp::InsertOwned {
+        namespace: namespace(),
+        partition: Box::new(partition),
+        epoch: created_revision,
+    });
+    until(owner, |owner| {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .is_some_and(|partition| partition.created_revision() == created_revision)
+    })
+    .await;
+    created_revision
+}
+
+/// [`submit_send`] to the incarnation of [`namespace`] created at
+/// `created_revision`.
+fn submit_send_of(
+    owner: &IoTestShard,
+    created_revision: u64,
+    request: u64,
+    payload_len: usize,
+) -> Receiver<Option<Message<GenericHeader>>> {
+    let (reply, answer) = channel(1);
+    let request = sized_send_request(namespace(), request, payload_len).transmute_header(
+        |old, header: &mut RoutedRequestHeader| {
+            *header = old;
+            header.partition_incarnation = created_revision;
+        },
+    );
+    owner.senders[0]
+        .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
+            request,
+            reply,
+            attachment: None,
+        }))
+        .unwrap();
+    answer
+}
+
 /// A partition that stops taking requests drops its waiting sends. Their
 /// object is kept while it uploads, and no longer.
 #[compio::test]
