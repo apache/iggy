@@ -1843,7 +1843,7 @@ impl<P: PlanPayload> JournalPrefix<P> {
             },
         );
         Some(format!(
-            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery."
+            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery. A journal copy from before a migration reservation does not record a later grant, so never use one to restore a migration source."
         ))
     }
 

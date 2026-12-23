@@ -224,6 +224,72 @@ async fn given_a_granted_source_when_its_guard_is_lost_or_swapped_should_block_r
 }
 
 #[tokio::test]
+async fn given_a_granted_source_when_its_journal_is_replaced_by_a_pre_reservation_copy_should_block_restore_and_start()
+ {
+    let directory = tempdir().expect("directory");
+    let mut source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    source.slots = (0..3)
+        .map(|id| {
+            let mut slot = voter(id, directory.path());
+            slot.data_directory = directory.path().join(format!("source-{id}"));
+            fs::create_dir(&slot.data_directory).expect("data directory");
+            write_identity(&slot.data_directory, id, 11 + u128::from(id));
+            slot
+        })
+        .collect();
+    drop(lock(&source).expect("deployment journal"));
+    let copy = directory.path().join("source-copy");
+    copy_directory(&source.journal, &copy);
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    for (deployment, uid) in [
+        (&source, plan.plan.source.uid),
+        (&target, plan.plan.target.uid),
+    ] {
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).expect("lock"),
+            uid,
+        )
+        .expect("reserve");
+    }
+    let mut world = Fake {
+        fail: Some(Effect::Attest),
+        source_directories: source
+            .slots
+            .iter()
+            .map(|slot| slot.data_directory.clone())
+            .collect(),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    assert!(journal.state().open_plan().expect("plan").granted());
+    ensure_voter_start(&source, NodeSlot(0)).expect("an original voter during the transfer");
+    drive(&mut journal, &mut world, false)
+        .await
+        .expect("complete");
+    let id = journal.state().latest_plan().expect("plan").plan.id;
+    drop(journal);
+    fs::remove_dir_all(&source.journal).expect("damaged journal");
+    fs::rename(&copy, &source.journal).expect("older copy");
+    assert!(matches!(
+        ensure_available(&source),
+        Err(MigrationError::SourceGranted(granted)) if granted == id
+    ));
+    assert!(matches!(
+        ensure_voter_start(&source, NodeSlot(0)),
+        Err(MigrationError::SourceGranted(granted)) if granted == id
+    ));
+    fs::write(grant_marker(&source.slots[0].data_directory), b"torn").expect("damaged marker");
+    assert!(matches!(
+        ensure_available(&source),
+        Err(MigrationError::Io { .. })
+    ));
+}
+
+#[tokio::test]
 async fn given_a_reserved_pair_when_restoring_should_block_both_until_the_target_is_verified() {
     let directory = tempdir().expect("directory");
     let source = deployment(directory.path(), "source");
@@ -737,6 +803,7 @@ struct Fake {
     lose_reply: Option<Effect>,
     hang: Option<Effect>,
     source_only: bool,
+    source_directories: Vec<PathBuf>,
 }
 
 impl Fake {
@@ -760,6 +827,10 @@ impl Fake {
 impl World for Fake {
     fn source_only(&self) -> bool {
         self.source_only
+    }
+
+    fn source_directories(&self) -> Vec<PathBuf> {
+        self.source_directories.clone()
     }
 
     async fn capture_revision(&mut self, _plan: &Plan) -> Result<u64> {
@@ -1012,6 +1083,30 @@ fn voter(slot: u8, path: &Path) -> SlotSettings {
         log_file: PathBuf::new(),
         tcp: String::new(),
         http: String::new(),
+    }
+}
+
+fn write_identity(data_directory: &Path, node: u8, incarnation: u128) {
+    let mut identity = Vec::new();
+    identity.extend_from_slice(&0x5349_444eu32.to_le_bytes());
+    identity.extend_from_slice(&1u16.to_le_bytes());
+    identity.extend_from_slice(&42u128.to_le_bytes());
+    identity.push(node);
+    identity.extend_from_slice(&incarnation.to_le_bytes());
+    identity.extend_from_slice(&calculate_checksum(&identity).to_le_bytes());
+    fs::write(data_directory.join(STORAGE_IDENTITY_FILE), identity).expect("identity");
+}
+
+fn copy_directory(from: &Path, to: &Path) {
+    fs::create_dir(to).expect("copy");
+    for entry in fs::read_dir(from).expect("entries") {
+        let entry = entry.expect("entry");
+        let destination = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_directory(&entry.path(), &destination);
+        } else {
+            let _bytes = fs::copy(entry.path(), destination).expect("file");
+        }
     }
 }
 

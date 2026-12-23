@@ -67,6 +67,8 @@ pub(super) trait World {
     fn source_only(&self) -> bool {
         false
     }
+    /// The data directories of the source voters, next to which a grant is recorded.
+    fn source_directories(&self) -> Vec<PathBuf>;
     fn release_target(&mut self, _plan: &Plan) -> Result<()> {
         Ok(())
     }
@@ -135,6 +137,13 @@ pub(super) struct Deployments<'a> {
 impl World for Deployments<'_> {
     fn source_only(&self) -> bool {
         self.destination.is_none()
+    }
+    fn source_directories(&self) -> Vec<PathBuf> {
+        self.source
+            .slots
+            .iter()
+            .map(|slot| slot.data_directory.clone())
+            .collect()
     }
     fn release_target(&mut self, plan: &Plan) -> Result<()> {
         let target = self

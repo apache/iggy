@@ -56,6 +56,7 @@ const KEY_PAYLOAD_BYTES: usize = size_of::<u32>() + size_of::<u128>() + 32;
 const REVOCATION_FORMAT: u32 = 1;
 const POINTER: &str = "migration.guard";
 const DIRECTORY: &str = "migration";
+const GRANT_SUFFIX: &str = ".migration-granted";
 
 /// The command the operator requested.
 #[derive(Debug)]
@@ -521,7 +522,7 @@ pub fn ensure_available(deployment: &Deployment) -> Result<()> {
     if pending(deployment)? {
         return Err(MigrationError::Reserved);
     }
-    Ok(())
+    check_grant_markers(deployment, false)
 }
 
 /// Check whether a voter can restart on its original disk during a transfer.
@@ -533,7 +534,76 @@ pub fn ensure_voter_start(deployment: &Deployment, slot: NodeSlot) -> Result<()>
     if pending(deployment)? && !pointer.try_exists().map_err(io_at(&pointer))? {
         return Err(MigrationError::Reserved);
     }
-    check_available(&deployment.journal, Some((deployment, slot)))
+    check_available(&deployment.journal, Some((deployment, slot)))?;
+    check_grant_markers(deployment, true)
+}
+
+/// Record a committed grant next to every source data directory, outside both
+/// the journal and the disks, so neither an older journal copy nor a restored
+/// backup can hide it.
+///
+/// # Errors
+/// Returns the first encoding or file failure.
+fn record_grant(directory: &Path, plan: &Plan, data_directories: &[PathBuf]) -> Result<()> {
+    let bytes = serde_json::to_vec(&Guard {
+        journal: directory.to_path_buf(),
+        generation: plan.generation,
+        uid: plan.plan.source.uid,
+        id: plan.plan.id,
+    })?;
+    for data_directory in data_directories {
+        let path = grant_marker(data_directory);
+        if read_if_present(&path)?.as_ref() != Some(&bytes) {
+            archive(&path, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a deployment whose source voters recorded a grant, unless `start`
+/// asks for a voter of the same transfer while the journal still holds it open.
+fn check_grant_markers(deployment: &Deployment, start: bool) -> Result<()> {
+    for launch in &deployment.slots {
+        let path = grant_marker(&launch.data_directory);
+        let Some(bytes) = read_if_present(&path)? else {
+            continue;
+        };
+        let marker: Guard = serde_json::from_slice(&bytes)
+            .map_err(|error| io_at(&path)(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        if start && transfer_open(deployment, &bytes, &marker)? {
+            continue;
+        }
+        return Err(MigrationError::SourceGranted(marker.id));
+    }
+    Ok(())
+}
+
+fn transfer_open(deployment: &Deployment, bytes: &[u8], marker: &Guard) -> Result<bool> {
+    let pointer = deployment.journal.join(POINTER);
+    if read_if_present(&pointer)?.as_deref() != Some(bytes) {
+        return Ok(false);
+    }
+    Ok(Journal::inspect(&marker.journal)?
+        .open_plan()
+        .is_some_and(|plan| {
+            plan.generation == marker.generation
+                && plan.plan.id == marker.id
+                && plan.plan.retire.is_none()
+        }))
+}
+
+fn grant_marker(data_directory: &Path) -> PathBuf {
+    let mut name = data_directory.file_name().unwrap_or_default().to_owned();
+    name.push(GRANT_SUFFIX);
+    data_directory.with_file_name(name)
+}
+
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_at(path)(error)),
+    }
 }
 
 fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> Result<()> {
@@ -1549,6 +1619,10 @@ async fn next_intent(
 ) -> Result<Option<MigrationIntent>> {
     let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
     let generation = plan.generation;
+    // Before any later intent, so the destination never opens without it.
+    if plan.granted() {
+        record_grant(journal.directory(), plan, &world.source_directories())?;
+    }
     if let Some(intent) = plan.outstanding_migration() {
         return Ok(Some(intent.clone()));
     }
