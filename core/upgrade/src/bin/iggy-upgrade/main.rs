@@ -52,7 +52,7 @@ use upgrade::restart::{
     AssessmentInputs, BackupSettings, COORDINATED_JOURNAL, Canary, CoordinatedKind,
     CoordinatedPlan, CoordinatedRestart, IdentityProof, LocalRestartExecutor, PinnedBuild,
     RECOVERY_SUFFIX, RecoveryRecord, RestartError, RestartSettings, RunOutcome,
-    recovery_record_path,
+    recovery_record_path, start_gate_refusal,
 };
 use upgrade::rolling::{
     RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy, Survey,
@@ -362,6 +362,7 @@ impl CommandError {
         if let Self::Migration(error) = self {
             return match error.as_ref() {
                 MigrationError::Pending
+                | MigrationError::CloseMissing
                 | MigrationError::CopyLagging { .. }
                 | MigrationError::PauseBudget { .. } => ExitCode::from(HALTED),
                 MigrationError::Window { .. }
@@ -768,16 +769,8 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
         } else {
             None
         };
-        if let Some(plan) = state.as_ref().and_then(|state| state.open_plan())
-            && plan.plan.kind == CoordinatedKind::Restore
-            && state
-                .as_ref()
-                .and_then(|state| state.selection.as_ref())
-                .is_none_or(|selection| selection.plan != plan.generation)
-        {
-            print(
-                "Restore in progress. All slots stay stopped until the complete restored set is selected.",
-            )?;
+        if let Some(refusal) = state.as_ref().and_then(start_gate_refusal) {
+            print(&refusal.to_string())?;
             return Ok(ExitCode::from(REFUSED));
         }
         let selection = state.as_ref().and_then(|state| state.selection.as_ref());
@@ -1712,6 +1705,7 @@ http="http://127.0.0.1:3000"
     fn given_migration_errors_when_exiting_should_distinguish_halt_refusal_and_failure() {
         for (error, code) in [
             (MigrationError::Pending, HALTED),
+            (MigrationError::CloseMissing, HALTED),
             (
                 MigrationError::Window {
                     remaining_seconds: 1,

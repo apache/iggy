@@ -1534,8 +1534,8 @@ async fn try_external_auth_login<B, MJ, S, SB>(
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{
-        FIRST_BOOT, SECOND_BOOT, SpyBus, TestMux, TestShard, prepare_message, register_reply,
-        request_message, test_shard,
+        FIRST_BOOT, SECOND_BOOT, SpyBus, TestMux, TestShard, acknowledge_heartbeat,
+        prepare_message, register_reply, request_message, test_shard,
     };
     use crate::session_manager::SessionBinding;
     use consensus::{LocalPipeline, Plane as _, PlaneKind, VsrConsensus};
@@ -1965,6 +1965,8 @@ mod tests {
         const ROTATION: u64 = EPOCH + 1;
         const VERIFIER: [u8; 32] = [0x5a; 32];
         let primary_bus = SpyBus::default();
+        // Password hashing is slow, so a running clock could end the lease.
+        primary_bus.monotonic.set(Some(1));
         let primary = Rc::new(test_shard(&primary_bus, 0, 3, FIRST_BOOT));
         let backup = Rc::new(test_shard(&SpyBus::default(), 1, 3, FIRST_BOOT));
         let original_hash = server_common::crypto::hash_password("original");
@@ -1977,6 +1979,7 @@ mod tests {
                 .ensure_root_user("root", &original_hash);
         }
         let metadata = primary.plane.metadata();
+        acknowledge_heartbeat(metadata.consensus.as_ref().expect("metadata consensus"));
         metadata
             .client_table
             .borrow_mut()

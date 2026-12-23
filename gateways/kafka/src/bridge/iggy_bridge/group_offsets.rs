@@ -28,8 +28,8 @@ use std::time::Duration;
 use futures::future::join_all;
 use futures::stream::{self, Stream, StreamExt};
 use iggy::prelude::{
-    Client, Consumer, ConsumerGroupClient, ConsumerOffsetClient, Identifier, IggyClient, IggyError,
-    StreamClient, TopicClient,
+    Checkpoint, Client, Consumer, ConsumerGroupClient, ConsumerOffsetClient, Identifier,
+    IggyClient, IggyError, PartitionContext, StreamClient, TopicClient,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -38,7 +38,8 @@ use tracing::{debug, error, info, warn};
 use super::group_index::Scanned;
 use super::{
     IggyBridge, KafkaTopicMetadata, LazyClient, OffsetGroups, REQUEST_TIMEOUT, SLOT_LIMIT,
-    ScannedGroups, TopicTarget, permit_by, resolve_blocker, write_with_recovery,
+    ScannedGroups, TopicTarget, permit_by, resolve_blocker, with_request_timeout,
+    write_with_recovery,
 };
 use crate::bridge::error::BridgeError;
 use crate::group::is_valid_group_id;
@@ -72,6 +73,31 @@ const OFFSET_SLOTS: usize = 4;
 
 /// The slot of a call that belongs to no partition. Any slot will do.
 const LISTING_SLOT: usize = 0;
+
+/// One offset of a Kafka group for Iggy.
+#[derive(Debug, Clone, Copy)]
+pub struct OffsetWrite<'a> {
+    pub(crate) topic: &'a TopicTarget,
+    pub(crate) partition: u32,
+    /// Deletes the stored offset when negative.
+    pub(crate) offset: i64,
+    /// The incarnation of the partition that the offset is for. Iggy refuses the write for any
+    /// other, as after the topic was created again. A zero context names none.
+    pub(crate) context: PartitionContext,
+}
+
+impl<'a> OffsetWrite<'a> {
+    /// `offset` for `partition` of `topic`, whatever its incarnation.
+    #[must_use]
+    pub fn new(topic: &'a TopicTarget, partition: u32, offset: i64) -> Self {
+        Self {
+            topic,
+            partition,
+            offset,
+            context: PartitionContext::default(),
+        }
+    }
+}
 
 /// The offset calls of one Kafka request. A request queues at most one call per slot, so a
 /// request with many partitions cannot hold up the others.
@@ -122,8 +148,8 @@ impl OffsetCalls {
 }
 
 impl IggyBridge {
-    /// Stores each `(topic, partition, offset)` of `commits` as a committed offset of Kafka group
-    /// `group`. One result per commit, in order.
+    /// Stores each offset of `commits` as a committed offset of Kafka group `group`. One result per
+    /// commit, in order.
     ///
     /// A negative offset deletes the key instead. Kafka consumers read any negative offset as
     /// none, and Iggy cannot store one. A key or a group that is not there counts as deleted. A
@@ -132,8 +158,8 @@ impl IggyBridge {
     ///
     /// Commits on one slot start one at a time, in the order given. A stored offset adds `group`
     /// to [`Self::offset_groups`] at once. Each topic that a commit stored to, or may have, counts
-    /// for [`Self::delete_offset_groups`] once no commit of the request can land, with the numeric
-    /// id of the Iggy group when a commit created it.
+    /// for [`Self::delete_listed_offset_groups`] once no commit of the request can land, with the
+    /// numeric id of the Iggy group when a commit created it.
     ///
     /// # Errors
     ///
@@ -143,7 +169,7 @@ impl IggyBridge {
     pub async fn commit_group_offsets(
         &self,
         group: &str,
-        commits: &[(&TopicTarget, u32, i64)],
+        commits: &[OffsetWrite<'_>],
         calls: &OffsetCalls,
     ) -> Vec<Result<(), BridgeError>> {
         let names = match OffsetNames::new(group) {
@@ -152,21 +178,30 @@ impl IggyBridge {
         };
         let storing = commits
             .iter()
-            .any(|&(_, _, offset)| offset >= 0)
+            .any(|commit| commit.offset >= 0)
             .then(|| Arc::new(self.group_index.storing(group)));
         // `join_all` polls each call once, in order, before any again, so calls on one slot
         // queue for it in order.
-        let results = join_all(commits.iter().map(|&(topic, partition, offset)| {
-            let slot = slot_of(topic, partition);
-            let (names, topic) = (Arc::clone(&names), topic.clone());
+        let results = join_all(commits.iter().map(|&commit| {
+            let slot = slot_of(commit.topic, commit.partition);
+            let (names, topic) = (Arc::clone(&names), commit.topic.clone());
+            let OffsetWrite {
+                partition,
+                offset,
+                context,
+                ..
+            } = commit;
             let storing = if offset >= 0 { storing.clone() } else { None };
             let held = storing.clone();
-            let commit = move |client: Arc<IggyClient>| async move {
+            let run = move |client: Arc<IggyClient>| async move {
+                let write = OffsetWrite {
+                    topic: &topic,
+                    partition,
+                    offset,
+                    context,
+                };
                 let mut created = None;
-                let written = commit_on(&client, &names, &topic, partition, offset, |id| {
-                    created = Some(id);
-                })
-                .await;
+                let written = commit_on(&client, &names, write, |id| created = Some(id)).await;
                 if let Some(storing) = storing
                     && may_have_stored(&written, created)
                 {
@@ -174,13 +209,13 @@ impl IggyBridge {
                 }
                 written
             };
-            self.commit_in_slot(slot, calls, commit, held)
+            self.commit_in_slot(slot, calls, run, held)
         }))
         .await;
         let stored = commits
             .iter()
             .zip(&results)
-            .any(|(&(_, _, offset), result)| offset >= 0 && result.is_ok());
+            .any(|(commit, result)| commit.offset >= 0 && result.is_ok());
         if stored {
             self.group_index.note(group);
         }
@@ -249,21 +284,19 @@ impl IggyBridge {
         self.read_in_slot(slot_of(topic, 0), calls, lookup).await
     }
 
-    /// Deletes the Iggy group that holds the offsets of each Kafka group of `groups`, on every
-    /// Kafka topic: [`Self::list_offset_groups`], then [`Self::delete_listed_offset_groups`].
+    /// The Iggy groups that `DeleteGroups` deletes for `groups`: [`Self::list_offset_groups`] by
+    /// the deadline of `calls`, on every Kafka topic or not at all.
     ///
     /// # Errors
     ///
-    /// The outer error holds for every group, and nothing was deleted: the listing failed, or did
-    /// not end by the deadline of `calls`, or [`IggyError::Unauthorized`] when the bridge user may
-    /// not list the groups of a Kafka topic, or may not read an override topic, which the listing
-    /// then leaves out. A group can hold offsets there. Per group, as
-    /// [`Self::delete_listed_offset_groups`].
-    pub async fn delete_offset_groups(
+    /// The listing failed, or did not end by the deadline. [`IggyError::Unauthorized`] when the
+    /// bridge user may not list the groups of a Kafka topic, or may not read an override topic,
+    /// which the listing then leaves out. A group can hold offsets there.
+    pub(crate) async fn list_groups_to_delete(
         &self,
         groups: &[&str],
         calls: &OffsetCalls,
-    ) -> Result<Vec<Result<bool, BridgeError>>, BridgeError> {
+    ) -> Result<OffsetGroupListing, BridgeError> {
         let listing = timeout_at(calls.deadline, self.list_offset_groups(groups))
             .await
             .map_err(|_elapsed| BridgeError::Timeout)??;
@@ -275,9 +308,12 @@ impl IggyBridge {
             );
             return Err(BridgeError::Iggy(IggyError::Unauthorized));
         }
-        Ok(self
-            .delete_listed_offset_groups(groups, &listing, calls)
-            .await)
+        Ok(listing)
+    }
+
+    /// Whether [`Self::delete_listed_offset_groups`] has an Iggy group of `group` to delete.
+    pub(crate) fn has_group_to_delete(&self, group: &str, listing: &OffsetGroupListing) -> bool {
+        listing.found.contains_key(group) || !self.group_index.stored_topics(group).is_empty()
     }
 
     /// The Iggy groups that hold the offsets of each Kafka group of `group_ids`, on every Kafka
@@ -756,7 +792,7 @@ impl IggyBridge {
     /// deadline of `calls`. A read that the deadline cuts off leaves its client behind, so the
     /// next read on the slot does not wait behind it in the SDK. A read that has not started by
     /// the deadline never starts.
-    async fn read_in_slot<T, F>(
+    pub(super) async fn read_in_slot<T, F>(
         &self,
         slot: usize,
         calls: &OffsetCalls,
@@ -824,7 +860,7 @@ impl Lane {
 
 /// The slot of `partition` of `topic`, the same at every call. The partitions of a topic take the
 /// slots in turn, so a topic with one partition per slot uses every slot.
-fn slot_of(topic: &TopicTarget, partition: u32) -> usize {
+pub(super) fn slot_of(topic: &TopicTarget, partition: u32) -> usize {
     let mut hasher = DefaultHasher::new();
     (&topic.stream_id, &topic.topic_id).hash(&mut hasher);
     let first = usize::from(hasher.finish().to_le_bytes()[0]);
@@ -1214,16 +1250,17 @@ pub(super) fn kafka_group_of(name: &str) -> Option<String> {
 async fn commit_on(
     client: &IggyClient,
     names: &OffsetNames,
-    topic: &TopicTarget,
-    partition: u32,
-    offset: i64,
+    write: OffsetWrite<'_>,
     created: impl FnOnce(u32),
 ) -> Result<(), BridgeError> {
     let deadline = (Instant::now() + SLOT_LIMIT).into_std();
-    let (consumer, stream_id, topic_id) = (&names.consumer, &topic.stream_id, &topic.topic_id);
-    let Ok(offset) = u64::try_from(offset) else {
+    let consumer = &names.consumer;
+    let (stream_id, topic_id) = (&write.topic.stream_id, &write.topic.topic_id);
+    let Ok(offset) = u64::try_from(write.offset) else {
+        // A deletion takes the partition of the position, and no offset.
+        let position = Checkpoint::new(write.partition, 0, write.context);
         return match write_with_recovery(client, deadline, || {
-            client.delete_consumer_offset(consumer, stream_id, topic_id, Some(partition))
+            client.delete_consumer_position(consumer, stream_id, topic_id, &position)
         })
         .await
         {
@@ -1233,21 +1270,46 @@ async fn commit_on(
             deleted => landed(deleted),
         };
     };
-    let store = || {
+    let store = async |context: PartitionContext| {
+        let position = Checkpoint::new(write.partition, offset, context);
         write_with_recovery(client, deadline, || {
-            client.store_consumer_offset(consumer, stream_id, topic_id, Some(partition), offset)
+            client.store_consumer_position(consumer, stream_id, topic_id, &position)
         })
+        .await
     };
-    match store().await {
+    match store(write.context).await {
         Err(IggyError::ConsumerGroupNameNotFound(..)) => {
             if let Some(id) = create_offset_group(client, stream_id, topic_id, &names.group).await?
             {
                 created(id);
             }
-            landed(store().await)
+            let context = context_with_group(client, write).await?;
+            landed(store(context).await)
         }
         stored => landed(stored),
     }
+}
+
+/// The context of `write`, once `client` made sure that its Iggy group exists.
+///
+/// The node that holds the partition can learn of the group later than the node that created it. A
+/// context names the metadata that a node must have before it answers, and that of `write` can be
+/// older than the group. Iggy answers this read with metadata that has all that `client` changed.
+async fn context_with_group(
+    client: &IggyClient,
+    write: OffsetWrite<'_>,
+) -> Result<PartitionContext, BridgeError> {
+    let (stream_id, topic_id) = (&write.topic.stream_id, &write.topic.topic_id);
+    let topic = with_request_timeout(client.get_topic(stream_id, topic_id)).await?;
+    let metadata_op = topic
+        .iter()
+        .flat_map(|topic| &topic.partitions)
+        .map(|partition| partition.context.metadata_op)
+        .fold(write.context.metadata_op, u64::max);
+    Ok(PartitionContext {
+        metadata_op,
+        ..write.context
+    })
 }
 
 /// Whether a commit that ended with `written` can have stored an offset, or created the Iggy
@@ -1755,7 +1817,7 @@ mod tests {
         let calls = OffsetCalls::new(later()).keeping(Arc::clone(&kept));
 
         let results = bridge
-            .commit_group_offsets("g", &[(&target("orders"), 0, 5)], &calls)
+            .commit_group_offsets("g", &[OffsetWrite::new(&target("orders"), 0, 5)], &calls)
             .await;
         drop(calls);
         timeout(Duration::from_secs(1), async {
@@ -1798,7 +1860,14 @@ mod tests {
         let calls = OffsetCalls::new(Instant::now() + Duration::from_millis(200));
 
         let results = bridge
-            .commit_group_offsets("g", &[(&orders, 0, 5), (&orders, free, 7)], &calls)
+            .commit_group_offsets(
+                "g",
+                &[
+                    OffsetWrite::new(&orders, 0, 5),
+                    OffsetWrite::new(&orders, free, 7),
+                ],
+                &calls,
+            )
             .await;
 
         assert!(matches!(results[0], Err(BridgeError::Timeout)));

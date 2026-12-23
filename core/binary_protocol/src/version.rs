@@ -266,14 +266,21 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// and signed preparation. Metadata formats 28 through 30 and partition formats
 /// 11 and 12 carry the corresponding recovery state.
 ///
-/// Revision 21 adds the `MigrationRetentionStart` cluster transition report, by
+/// Revision 21 counts a partition learner as staged only once the learner
+/// confirms its durable applied prefix in a `PrepareProgress` of kind 1 with
+/// `replica = 255`. An earlier learner never sends that frame, so a move to one
+/// would stay in staging, and an earlier source drops it. A
+/// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
+/// move it replaces is one of them, which an earlier build applies.
+///
+/// Revision 22 adds the `MigrationRetentionStart` cluster transition report, by
 /// which a voter tells the metadata primary the first offset it still retains
 /// after local retention trimmed its prefix. The metadata primary raises the
 /// partition's deletion floor to the lowest start every voter reports, so a
 /// source that retention trimmed equally on all voters covers its promised
 /// range. An earlier build cannot decode the report. It carries no snapshot
 /// state, so metadata and partition transfer formats are unchanged.
-pub const REPLICA_WIRE_REVISION: u32 = 21;
+pub const REPLICA_WIRE_REVISION: u32 = 22;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

@@ -124,8 +124,9 @@ where
         if self.plane.partitions().is_tombstoned(&namespace) {
             return Err(IggyError::TransientNotAccepted);
         }
+        self.authorize_partition_write(&request, attachment.as_ref())?;
         if let Some(attachment) = attachment {
-            self.validate_partition_attachment(&request, &attachment)?;
+            self.validate_partition_readiness(namespace, &attachment.metadata)?;
         }
         let partition = self
             .plane

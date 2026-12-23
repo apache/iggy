@@ -67,6 +67,8 @@ pub(super) trait World {
     fn source_only(&self) -> bool {
         false
     }
+    /// The data directories of the source voters, next to which a grant is recorded.
+    fn source_directories(&self) -> Vec<PathBuf>;
     fn release_target(&mut self, _plan: &Plan) -> Result<()> {
         Ok(())
     }
@@ -102,10 +104,14 @@ pub(super) const fn grant_target_changed(error: &MigrationError) -> bool {
 /// Translate a failed Close-operation lookup during revocation. A not-found
 /// operation is not proof the Close will never commit, so the revocation stays
 /// pending and keeps its signing key for a later resume to deliver, rather than
-/// recording a false delivery; any other error propagates.
+/// recording a false delivery. The not-found case surfaces as a dedicated
+/// halted error naming the missing Close, so an operator can tell it from a
+/// non-primary reply or an unconfirmed abort and knows to run
+/// `migrate --discard-revocation` when the Close can never be delivered; any
+/// other error propagates.
 pub(super) fn close_operation_missing(error: IggyError) -> MigrationError {
     if matches!(error, IggyError::ClusterOperationNotFound) {
-        MigrationError::Pending
+        MigrationError::CloseMissing
     } else {
         error.into()
     }
@@ -131,6 +137,13 @@ pub(super) struct Deployments<'a> {
 impl World for Deployments<'_> {
     fn source_only(&self) -> bool {
         self.destination.is_none()
+    }
+    fn source_directories(&self) -> Vec<PathBuf> {
+        self.source
+            .slots
+            .iter()
+            .map(|slot| slot.data_directory.clone())
+            .collect()
     }
     fn release_target(&mut self, plan: &Plan) -> Result<()> {
         let target = self
@@ -1930,11 +1943,10 @@ mod tests {
     }
 
     #[test]
-    fn given_a_missing_close_operation_when_revoking_should_stay_pending_not_delivered() {
-        assert!(matches!(
-            close_operation_missing(IggyError::ClusterOperationNotFound),
-            MigrationError::Pending
-        ));
+    fn given_a_missing_close_operation_when_revoking_should_halt_and_name_discard_revocation() {
+        let missing = close_operation_missing(IggyError::ClusterOperationNotFound);
+        assert!(matches!(missing, MigrationError::CloseMissing));
+        assert!(missing.to_string().contains("migrate --discard-revocation"));
         assert!(matches!(
             close_operation_missing(IggyError::Disconnected),
             MigrationError::Client(IggyError::Disconnected)

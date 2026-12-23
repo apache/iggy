@@ -43,6 +43,7 @@ use crate::bridge::topic_settings::TopicDefaults;
 
 mod change_log;
 mod cluster_id;
+mod commit_topics;
 mod consumer_offsets;
 mod coordinator_log;
 mod fetch;
@@ -59,6 +60,8 @@ mod topics;
 pub use change_log::{DeletedTopic, PermissionBoard, TopicShape, TopicShapes, UserAccess};
 use change_log::{Follower, TOPIC_DELETIONS_CAPACITY};
 pub use cluster_id::{CLUSTER_ID_TOPIC, ClusterIdCall, cluster_id_stream};
+pub(crate) use commit_topics::CommitTopic;
+use commit_topics::CommitTopics;
 pub use coordinator_log::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, CoordinatorLink,
     CoordinatorLogCall, LoggedRecord,
@@ -71,7 +74,7 @@ use group_index::GroupIndex;
 pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
 pub(crate) use group_offsets::LISTING_CALLS;
 use group_offsets::OffsetPool;
-pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing};
+pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing, OffsetWrite};
 pub(crate) use offsets::{LocatedRecord, RecordLookup};
 use produce::ProducePool;
 pub use produce::{PartitionBatch, ProduceTurn, Producer};
@@ -209,6 +212,8 @@ pub struct IggyBridge {
     auto_create_client: LazyClient,
     /// Group offset slots, each with a commit client and a read client. See `OffsetPool`.
     offset_pool: OffsetPool,
+    /// The topics that commits went to, with their partitions. See `commit_topic`.
+    commit_topics: CommitTopics,
     /// The Kafka groups that hold offsets. See `offset_groups`.
     group_index: GroupIndex,
     /// The client of the scan that finds those groups, so no offset call waits behind it.
@@ -326,6 +331,7 @@ impl IggyBridge {
             lookup_client: LazyClient::default(),
             auto_create_client: LazyClient::default(),
             offset_pool: OffsetPool::new(),
+            commit_topics: CommitTopics::default(),
             group_index: GroupIndex::following(),
             scan_client: LazyClient::default(),
             change_client: LazyClient::default(),
@@ -765,6 +771,7 @@ impl IggyBridge {
             probe_client: LazyClient::default(),
             lookup_client: LazyClient::default(),
             offset_pool: OffsetPool::new(),
+            commit_topics: CommitTopics::default(),
             group_index: GroupIndex::new(),
             change_client: LazyClient::default(),
             follower: FollowerTask::default(),

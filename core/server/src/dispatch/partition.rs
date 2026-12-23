@@ -25,7 +25,7 @@
 
 use crate::consumer_group::maybe_rewrite_consumer_offset_request;
 use crate::dispatch::authz::{
-    authorize_attached, authorize_partition_op, authorize_partition_read,
+    ServedReadEffect, authorize_attached, authorize_partition_op, authorize_partition_read,
     authorize_served_partition_read,
 };
 use crate::dispatch::failure::{
@@ -187,24 +187,18 @@ where
         return PartitionAdmission::Denied;
     }
     let metadata_watermark = shard.plane.metadata().applied_frontier().get();
-    let namespace = match resolved_namespace.map_or_else(
-        || {
-            resolve_partition_request_namespace(
-                shard,
-                header.operation,
-                request_body(&request),
-                consumer_session
-                    .as_ref()
-                    .map_or(vsr_client_id, |(parent, _)| *parent),
-            )
-        },
-        Ok,
-    ) {
-        Ok(namespace) => namespace,
-        Err(error) => {
-            deny_unresolved_namespace(shard, origin, &header, metadata_watermark, &error).await;
-            return PartitionAdmission::Denied;
-        }
+    let Some(namespace) = resolve_namespace_or_deny(
+        shard,
+        origin,
+        &header,
+        request_body(&request),
+        consumer_session.as_ref().map_or(vsr_client_id, |(p, _)| *p),
+        resolved_namespace,
+        metadata_watermark,
+    )
+    .await
+    else {
+        return PartitionAdmission::Denied;
     };
     // Dispatch-time RBAC. The partition plane is not replicated through the
     // metadata STM, so the in-apply gate cannot cover it; authorize here, on
@@ -230,26 +224,31 @@ where
     else {
         return PartitionAdmission::Denied;
     };
-    let attachment = consumer_session
-        .map(|(parent, session)| {
-            capture_offset_attachment(
-                shard.plane.metadata().mux_stm.streams(),
-                scope,
-                request_body(&request),
-                parent,
-                session,
-                header.operation,
-            )
-        })
-        .transpose();
-    let attachment = match attachment {
-        Ok(attachment) => attachment,
-        Err(error) => {
-            send_deny_reply(shard, origin, &header, error.as_code()).await;
-            return PartitionAdmission::Denied;
-        }
+    let Some(attachment) = capture_attachment_or_deny(
+        shard,
+        origin,
+        &header,
+        scope,
+        request_body(&request),
+        consumer_session,
+    )
+    .await
+    else {
+        return PartitionAdmission::Denied;
     };
-    if deny_unplaced(shard, origin, &header, scope, placement, admission_left).await {
+    if deny_unplaced(
+        shard,
+        origin,
+        &header,
+        request_body(&request),
+        acting_user_id,
+        scope,
+        placement,
+        attachment.as_ref(),
+        admission_left,
+    )
+    .await
+    {
         return PartitionAdmission::Denied;
     }
     // A group consumer-offset op carries the group NAME on the wire; the
@@ -328,6 +327,35 @@ where
 
 const fn remaining_admission_budget(arrived_us: u64, now: u64) -> Duration {
     PARTITION_ADMISSION_BUDGET.saturating_sub(Duration::from_micros(now.saturating_sub(arrived_us)))
+}
+
+/// Resolve the target partition namespace or send a deny reply.
+async fn resolve_namespace_or_deny<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    body: &[u8],
+    parent_client_id: u128,
+    resolved_namespace: Option<u64>,
+    metadata_watermark: u64,
+) -> Option<u64>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    match resolved_namespace.map_or_else(
+        || resolve_partition_request_namespace(shard, header.operation, body, parent_client_id),
+        Ok,
+    ) {
+        Ok(namespace) => Some(namespace),
+        Err(error) => {
+            deny_unresolved_namespace(shard, origin, header, metadata_watermark, &error).await;
+            None
+        }
+    }
 }
 
 /// Deny a partition request that [`admit_partition_request`] refuses. `true`
@@ -463,12 +491,20 @@ where
 /// Deny a partition request that this node cannot route: a view route,
 /// a partition it does not store, or one that is not routable inside the
 /// admission budget. `true` when it denied the request.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "re-validating session, freshness and RBAC after the routable wait needs the caller \
+              identity and body alongside the routing inputs"
+)]
 async fn deny_unplaced<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
     header: &RoutedRequestHeader,
+    body: &[u8],
+    acting_user_id: Option<u32>,
     scope: IggyNamespace,
     placement: WritePlacement,
+    attachment: Option<&ConsumerAttachment>,
     admission_left: impl Fn() -> Duration + Copy,
 ) -> bool
 where
@@ -498,7 +534,8 @@ where
     // this is an admission courtesy that keeps the steady state off that park
     // buffer, not a correctness gate. See `wait_for_partition_routable`, which
     // spells out why asking the owner there is no readiness gate either.
-    if !wait_for_partition_routable(shard, scope, admission_left).await {
+    let routable = wait_for_partition_routable(shard, scope, admission_left).await;
+    if routable == PartitionRoutable::Refused {
         // The op never reached the partition plane, so it is safe to re-issue
         // anywhere -- the same contract the plane itself answers for a
         // non-primary routing artifact. A status-0 empty reply here would
@@ -537,7 +574,107 @@ where
         .await;
         return true;
     }
+    routable == PartitionRoutable::AfterWait
+        && deny_stale_after_routable_wait(
+            shard,
+            origin,
+            header,
+            body,
+            acting_user_id,
+            scope,
+            attachment,
+        )
+        .await
+}
+
+/// Re-verify session validity, metadata freshness, and write permission after
+/// `wait_for_partition_routable` waited. `true` when it denied the request.
+async fn deny_stale_after_routable_wait<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    body: &[u8],
+    acting_user_id: Option<u32>,
+    scope: IggyNamespace,
+    attachment: Option<&ConsumerAttachment>,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if attachment.is_some_and(|attached| !attached.session.is_valid_at(shard.bus.realtime_micros()))
+    {
+        send_deny_reply(shard, origin, header, IggyError::StaleClient.as_code()).await;
+        return true;
+    }
+    if !shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .partition_requests_allowed(shard.bus.monotonic_now())
+    {
+        send_deny_reply(
+            shard,
+            origin,
+            header,
+            IggyError::TransientNotAccepted.as_code(),
+        )
+        .await;
+        return true;
+    }
+    if let Some(status) = authorize_partition_op(
+        shard,
+        header.operation,
+        body,
+        acting_user_id,
+        scope.stream_id(),
+        scope.topic_id(),
+    ) {
+        send_deny_reply(shard, origin, header, status).await;
+        return true;
+    }
     false
+}
+
+/// Capture the write's consumer attachment or send a deny reply. `None` when it
+/// denied the request.
+async fn capture_attachment_or_deny<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    scope: IggyNamespace,
+    body: &[u8],
+    consumer_session: Option<(u128, SessionAttachment)>,
+) -> Option<Option<ConsumerAttachment>>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let attachment = consumer_session
+        .map(|(parent, session)| {
+            capture_offset_attachment(
+                shard.plane.metadata().mux_stm.streams(),
+                scope,
+                body,
+                parent,
+                session,
+                header.operation,
+            )
+        })
+        .transpose();
+    match attachment {
+        Ok(attachment) => Some(attachment),
+        Err(error) => {
+            send_deny_reply(shard, origin, header, error.as_code()).await;
+            None
+        }
+    }
 }
 
 /// Rewrite the group name of a consumer offset request to the group id.
@@ -1242,6 +1379,7 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    let auto_commit = poll.args.auto_commit;
     let reply = shard
         .partition_read(namespace, PartitionRead::DeferredPoll(Box::new(poll)))
         .await;
@@ -1250,6 +1388,7 @@ where
         Some(attachment),
         namespace,
         request.header().partition_incarnation,
+        ServedReadEffect::for_poll_reply(auto_commit, reply.as_ref()),
         Permissioner::poll_messages,
     )?;
     match reply {
@@ -1353,6 +1492,7 @@ where
     if !crate::namespace::stores_partition(shard, namespace) {
         return Err(ReadPolledMessagesError::Rejected(IggyError::NotPrimary));
     }
+    let auto_commit = args.auto_commit;
     let read = PartitionRead::PollOnPrimary {
         consumer,
         args,
@@ -1370,6 +1510,7 @@ where
         Some(attachment),
         namespace,
         header.partition_incarnation,
+        ServedReadEffect::for_poll_reply(auto_commit, reply.as_ref()),
         Permissioner::poll_messages,
     )
     .map_err(ReadPolledMessagesError::Rejected)?;
@@ -1558,6 +1699,7 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
                 attachment,
                 namespace,
                 context.incarnation,
+                ServedReadEffect::ReadOnly,
                 Permissioner::get_consumer_offset,
             ) {
                 send_non_replicated_deny(shard, request, origin, error.as_code()).await;
@@ -1740,11 +1882,9 @@ where
 ///
 /// Without a row, one [`PartitionRead::Primary`] goes to the hash owner. The
 /// owner holds it until the partition can serve, and answers from the
-/// partition itself, never from a row. `Primary` and `Rejected` both let the
-/// request go on to the owner, which serves or refuses it. `NotFound` or no
-/// answer within `admission_left` means that the owner is not due to build
-/// the partition, or did not build it in time, and the request is refused
-/// here. With no time left the read is not sent.
+/// partition itself, never from a row. Only `Primary` permits dispatch to the
+/// owner. `Rejected`, `NotFound` or no answer within `admission_left` refuses
+/// the request here. With no time left the read is not sent.
 ///
 /// This is still no readiness gate. An earlier probe of the owner ran here, on
 /// the theory that the table could not be trusted; it could not close the
@@ -1756,7 +1896,7 @@ async fn wait_for_partition_routable<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
     admission_left: impl FnOnce() -> Duration,
-) -> bool
+) -> PartitionRoutable
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -1765,18 +1905,30 @@ where
     SB: SuperblockStore + 'static,
 {
     if shard.shards_table().shard_for(namespace).is_some() {
-        return true;
+        return PartitionRoutable::AtOnce;
     }
     let admission_left = admission_left();
     if admission_left.is_zero() {
-        return false;
+        return PartitionRoutable::Refused;
     }
-    matches!(
-        shard
-            .partition_read_budgeted(namespace, PartitionRead::Primary, admission_left)
-            .await,
-        Some(PartitionReadReply::Primary { .. } | PartitionReadReply::Rejected(_))
-    )
+    match shard
+        .partition_read_budgeted(namespace, PartitionRead::Primary, admission_left)
+        .await
+    {
+        Some(PartitionReadReply::Primary { .. }) => PartitionRoutable::AfterWait,
+        _ => PartitionRoutable::Refused,
+    }
+}
+
+/// The outcome of [`wait_for_partition_routable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionRoutable {
+    /// This shard holds a routing row, so nothing waited since admission.
+    AtOnce,
+    /// The owner answered that the partition serves.
+    AfterWait,
+    /// No proof of a serving owner came within the admission budget.
+    Refused,
 }
 
 /// A `PolledMessages` body with zero messages and a zero context: only the
