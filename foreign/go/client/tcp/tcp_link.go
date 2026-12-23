@@ -24,6 +24,8 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
@@ -33,6 +35,10 @@ const (
 	linkWriterCapacity  = 32
 	linkPendingCapacity = 256
 	linkReaderCapacity  = 64 * 1024
+	// linkSilenceTimeout is as long as the Rust SDK waits for the answer to a
+	// keepalive ping. It is apart from the heartbeat interval, so a ping that
+	// is answered late or refused costs no link.
+	linkSilenceTimeout = 30 * time.Second
 )
 
 type linkReply struct {
@@ -57,10 +63,16 @@ type tcpLink struct {
 	senders    sync.WaitGroup
 	closeOnce  sync.Once
 	done       sync.WaitGroup
+	// probe is the slot of the heartbeat ping. Requests that wait for their
+	// replies can hold every slot of capacity, and the ping still goes out.
+	// The server lets a ping pass its queue in the same way.
+	probe chan struct{}
+	// heard counts the reads that brought bytes from the peer.
+	heard atomic.Uint64
 }
 
 func newTCPLink(conn net.Conn, endpoint string) *tcpLink {
-	link := &tcpLink{bindGate: make(chan struct{}, 1), conn: conn, endpoint: endpoint, pending: make(map[uint64]*linkPending), capacity: make(chan struct{}, linkPendingCapacity), writes: make(chan *operationFrame, linkWriterCapacity), closed: make(chan struct{})}
+	link := &tcpLink{bindGate: make(chan struct{}, 1), conn: conn, endpoint: endpoint, pending: make(map[uint64]*linkPending), capacity: make(chan struct{}, linkPendingCapacity), probe: make(chan struct{}, 1), writes: make(chan *operationFrame, linkWriterCapacity), closed: make(chan struct{})}
 	link.done.Add(2)
 	go link.writeLoop()
 	go link.readLoop()
@@ -68,8 +80,12 @@ func newTCPLink(conn net.Conn, endpoint string) *tcpLink {
 }
 
 func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkReply, bool) {
+	slots := l.capacity
+	if frame.probe {
+		slots = l.probe
+	}
 	select {
-	case l.capacity <- struct{}{}:
+	case slots <- struct{}{}:
 	case <-ctx.Done():
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
 	case <-l.closed:
@@ -81,14 +97,14 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 	select {
 	case <-l.closed:
 		l.mu.Unlock()
-		<-l.capacity
+		<-slots
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
 	default:
 	}
 	// A select picks a ready case at random, so a cancelled caller must be refused before its frame is queued.
 	if l.pending[id] != nil || ctx.Err() != nil {
 		l.mu.Unlock()
-		<-l.capacity
+		<-slots
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
 	}
 	l.pending[id] = pending
@@ -102,7 +118,7 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 		}
 		l.mu.Unlock()
 		if !cancelled {
-			<-l.capacity
+			<-slots
 		}
 	}()
 	queued := frame.acquire()
@@ -261,7 +277,7 @@ func (l *tcpLink) writeLoop() {
 
 func (l *tcpLink) readLoop() {
 	defer l.done.Done()
-	reader := bufio.NewReaderSize(l.conn, linkReaderCapacity)
+	reader := bufio.NewReaderSize(heardReader{l}, linkReaderCapacity)
 	for {
 		var reply linkReply
 		if _, err := io.ReadFull(reader, reply.header[:]); err != nil {
@@ -301,6 +317,19 @@ func (l *tcpLink) readLoop() {
 		}
 		l.mu.Unlock()
 	}
+}
+
+// heardReader reads the connection of a link and counts each read that brings
+// bytes. A reply of many megabytes can take longer to arrive than the silence
+// that retires a link, so the count follows the bytes and not the frames.
+type heardReader struct{ link *tcpLink }
+
+func (r heardReader) Read(buffer []byte) (int, error) {
+	count, err := r.link.conn.Read(buffer)
+	if count > 0 {
+		r.link.heard.Add(1)
+	}
+	return count, err
 }
 
 // isBound reports whether the link carries the session of fence. A link binds

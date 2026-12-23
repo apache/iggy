@@ -399,7 +399,7 @@ where
     deferred_views: Vec<server_common::MessageBag>,
     /// Monotonic deadline of the drain before this source's cut.
     pub(crate) handover_drain: Option<std::time::Instant>,
-    /// Per staged learner node, the op through which the primary served it.
+    /// The last applied op confirmed by each staged learner.
     #[expect(
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"
@@ -496,7 +496,7 @@ where
     superblock_intent: Cell<Option<SuperblockIntent>>,
     superblock_running: Cell<Option<(SuperblockIntent, bool)>>,
     superblock_completed: Cell<Option<(SuperblockIntent, bool)>>,
-    pending_wire_actions: RefCell<Option<PendingWireActions>>,
+    pending_wire_actions: RefCell<Option<Box<PendingWireActions>>>,
     /// Consecutive failed superblock writes, and the clock reading after which
     /// the next attempt may run. A persistent `ENOSPC` / `EIO` would otherwise
     /// re-run a full `atomic_replace` on every 10 ms consensus tick. Reset on
@@ -1060,9 +1060,18 @@ const TIERING_RETRY_BACKOFF_BASE_MICROS: u64 = 1_000_000;
 const TIERING_RETRY_BACKOFF_MAX_SHIFT: u32 = 6;
 
 struct PendingWireActions {
+    configuration_epoch: u64,
     view: u32,
     log_view: u32,
     actions: Vec<consensus::VsrAction>,
+}
+
+impl PendingWireActions {
+    fn matches<B: MessageBus>(&self, consensus: &VsrConsensus<B>) -> bool {
+        self.configuration_epoch == consensus.configuration_epoch()
+            && self.view == consensus.view()
+            && self.log_view == consensus.log_view()
+    }
 }
 
 /// What a partition did with a flush that the shard budget asked for.
