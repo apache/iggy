@@ -1,0 +1,286 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The plan of a partition whose store holds a long-term segment that the
+//! retired cluster's last manifest does not list.
+
+use super::*;
+use iggy_binary_protocol::placement;
+use iggy_object_store::{
+    FreshBatch, FreshObjectHeader, FreshObjectId, FreshPartition, LongTermKey, ManifestSegment,
+    ManifestWriter, MemoryStore, SEGMENT_HASH_LEN, SealedFreshObject, SegmentMetadata,
+    SegmentObject,
+};
+use server_common::sharding::IggyNamespace;
+use std::time::Duration;
+
+const RETIRED: u128 = 0x0a0a;
+const SUCCESSOR: u128 = 0x0b0b;
+const NOW: u64 = 1_700_000_000_000_000;
+/// The last offset the manifest lists.
+const FLOOR: u64 = 9;
+/// The last offset of the segment that the manifest does not list.
+const LEFT_THROUGH: u64 = 14;
+const INDEX_ENTRY_LEN: usize = 24;
+
+fn topic(geo_mode: TopicGeoMode) -> RetiredTopic {
+    RetiredTopic {
+        key: TopicKey {
+            stream_id: 1,
+            topic_id: 2,
+            created_revision: 7,
+        },
+        stream_name: "orders".to_owned(),
+        topic_name: "payments".to_owned(),
+        partition_count: 1,
+        origin: "dc-a".to_owned(),
+        geo_mode,
+        compression: TopicCompression::None,
+        message_expiry: u64::MAX,
+        max_topic_size: u64::MAX,
+        deleted_at: None,
+        described_at: 1,
+        tombstone_grace: 0,
+        read_cache_size: None,
+        read_ahead: None,
+    }
+}
+
+fn layout() -> KeyLayout {
+    KeyLayout::new("iggy").unwrap()
+}
+
+async fn put(store: &MemoryStore, key: &str, bytes: Vec<u8>, metadata: UserMetadata) {
+    let options = PutOptions {
+        metadata,
+        ..PutOptions::default()
+    };
+    let _: PutOutcome = store
+        .put(key, PutBody::from_bytes(bytes), &options)
+        .await
+        .unwrap();
+}
+
+/// The store of the retired cluster, which stored the segment above
+/// [`FLOOR`] and died before a manifest listed it.
+async fn retired_store(prefix: ObjectPrefix, whole_batches: bool) -> MemoryStore {
+    let store = MemoryStore::new();
+    let identity = StoreIdentity {
+        cluster_uid: RETIRED,
+    };
+    assert!(identity.claim(&store, &layout()).await.unwrap());
+    let manifest = PartitionManifest {
+        prefix,
+        published_at: NOW,
+        writer: ManifestWriter::default(),
+        floor: Some(FLOOR),
+        trim_point: None,
+        segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: whole_batches,
+        segments: vec![ManifestSegment {
+            start_offset: 0,
+            end_offset: FLOOR,
+            start_timestamp: NOW,
+            end_timestamp: NOW + FLOOR,
+            max_timestamp: NOW + FLOOR,
+            size: 4096,
+            crc32c: 1,
+            hash: [2; SEGMENT_HASH_LEN],
+        }],
+    };
+    let manifest_key = layout().manifest_key(&prefix);
+    put(
+        &store,
+        &manifest_key,
+        manifest.encode(),
+        UserMetadata::default(),
+    )
+    .await;
+    let log = b"the batches of the segment".to_vec();
+    let metadata = UserMetadata::from(&SegmentMetadata {
+        start_offset: FLOOR + 1,
+        end_offset: LEFT_THROUGH,
+        start_timestamp: NOW + FLOOR + 1,
+        end_timestamp: NOW + LEFT_THROUGH,
+        max_timestamp: NOW + LEFT_THROUGH,
+        size: log.len() as u64,
+        hash: [3; SEGMENT_HASH_LEN],
+        starts_after_gap: false,
+    });
+    let key = |object| {
+        layout().long_term_key(&LongTermKey {
+            prefix,
+            start_offset: FLOOR + 1,
+            end_offset: LEFT_THROUGH,
+            object,
+        })
+    };
+    put(&store, &key(SegmentObject::Log), log, metadata).await;
+    put(
+        &store,
+        &key(SegmentObject::Index),
+        vec![0; INDEX_ENTRY_LEN],
+        UserMetadata::default(),
+    )
+    .await;
+    store
+}
+
+/// Store a fresh object whose batches, of these message counts, claim the
+/// offsets from `first` on. No proof names them.
+async fn put_unproven_batches(
+    store: &MemoryStore,
+    prefix: ObjectPrefix,
+    first: u64,
+    counts: &[u32],
+) {
+    let id = |id: u64| usize::try_from(id).unwrap();
+    let object_id = FreshObjectId::new(0, 1, NOW, 1).unwrap();
+    let batches = counts
+        .iter()
+        .map(|&message_count| {
+            let blob = vec![7; 16];
+            FreshBatch {
+                message_count,
+                origin_timestamp: NOW,
+                blob_checksum: placement::blob_checksum(&blob),
+                producer: None,
+                blob,
+            }
+        })
+        .collect();
+    let sealed = SealedFreshObject::seal(
+        FreshObjectHeader {
+            object_id,
+            cluster_uid: RETIRED,
+            sealed_at: NOW + 1_000,
+        },
+        &[FreshPartition {
+            namespace: IggyNamespace::new(
+                id(prefix.stream_id),
+                id(prefix.topic_id),
+                id(prefix.partition_id),
+            )
+            .inner(),
+            created_revision: prefix.created_revision,
+            view: 1,
+            claimed_first_offset: first,
+            proven_below: 0,
+            batches,
+            proofs: Vec::new(),
+        }],
+    )
+    .unwrap();
+    put(
+        store,
+        &layout().fresh_key(object_id.get()),
+        sealed.bytes.to_vec(),
+        UserMetadata::default(),
+    )
+    .await;
+}
+
+/// The plan and the report of the one partition of a topic in `geo_mode`.
+async fn recover(
+    store: &MemoryStore,
+    geo_mode: TopicGeoMode,
+) -> (PartitionRecovery, PartitionReport) {
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let topic = topic(geo_mode);
+    let scan = scan_fresh_objects(store, &layout(), RETIRED).await.unwrap();
+    let claimed_at = SystemTime::now() - Duration::from_mins(1);
+    let planned = recovery
+        .plan_placed(
+            (store, &layout()),
+            claimed_at,
+            &scan,
+            topic.key.partition_prefix(0),
+        )
+        .await
+        .unwrap();
+    let report = recovery.report(
+        SUCCESSOR,
+        IggyTimestamp::from(NOW),
+        &scan,
+        &[topic],
+        std::slice::from_ref(&planned),
+        &[],
+    );
+    (planned, report.partitions.into_iter().next().unwrap())
+}
+
+/// The batches of the segment would be adopted too, but under timestamps
+/// they did not commit at. The next segment of the rebuilt cluster could then
+/// take the key of the stored one with other bytes.
+#[compio::test]
+async fn given_a_geo_partition_with_a_segment_no_manifest_lists_when_recovering_should_publish_the_segment()
+ {
+    let prefix = topic(TopicGeoMode::Geo).key.partition_prefix(0);
+    let store = retired_store(prefix, false).await;
+    put_unproven_batches(&store, prefix, FLOOR + 1, &[2, 3, 1]).await;
+
+    let (planned, report) = recover(&store, TopicGeoMode::Geo).await;
+
+    assert_eq!(report.floor, Some(LEFT_THROUGH));
+    assert_eq!(report.segments_taken_back, 1);
+    assert_eq!(report.cutover_through, Some(LEFT_THROUGH + 1));
+    let adopted: Vec<_> = planned
+        .plan
+        .batches
+        .iter()
+        .map(|batch| batch.header.base_offset)
+        .collect();
+    assert_eq!(adopted, [LEFT_THROUGH + 1]);
+}
+
+/// The messages of the segment are in no fresh object, so the segment is
+/// all that the lost cluster left of them.
+#[compio::test]
+async fn given_a_geo_tiered_partition_with_a_segment_no_manifest_lists_when_recovering_should_publish_the_segment()
+ {
+    let prefix = topic(TopicGeoMode::GeoTiered).key.partition_prefix(0);
+    let store = retired_store(prefix, true).await;
+
+    let (planned, report) = recover(&store, TopicGeoMode::GeoTiered).await;
+
+    assert_eq!(report.floor, Some(LEFT_THROUGH));
+    assert_eq!(report.cutover_through, Some(LEFT_THROUGH));
+    assert_eq!(planned.plan.batches, []);
+    assert!(report.unuploaded_tail_lost);
+}
+
+#[compio::test]
+async fn given_a_root_another_cluster_claimed_when_reading_the_claim_should_refuse() {
+    let store = retired_store(topic(TopicGeoMode::Geo).key.partition_prefix(0), false).await;
+    let recovery = |retired_cluster_uid| OriginRecovery {
+        retired_cluster_uid,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+
+    let claimed = recovery(RETIRED).claimed_at(&store, &layout()).await;
+    let refused = recovery(SUCCESSOR).claimed_at(&store, &layout()).await;
+
+    assert!(claimed.is_ok());
+    assert!(matches!(refused, Err(OriginRecoveryError::ClaimChanged)));
+}

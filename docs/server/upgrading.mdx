@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Check the build identity if you used an earlier development build of this version.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 uses revision 22. Check the build identity if you used an earlier development build of this version.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -89,7 +89,7 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":3,"server":"0.10.1-edge.15","replica_wire_revision":21,"protocol_minimum":12291,"protocol_maximum":12296,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"checkpoint_linked":13,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
+{"format":3,"server":"0.10.1-edge.16","replica_wire_revision":22,"protocol_minimum":12291,"protocol_maximum":12296,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"checkpoint_linked":13,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12296`, is `client_protocol=0.12.8` in the log.
@@ -246,7 +246,7 @@ Existing clients can keep using the commands supported by their negotiated versi
 
 To roll back, stop every replica and restore all replica directories and object store roots from that recovery point before starting 0.10.1-edge.11.
 
-## Upgrade from replica wire revision 18 to 21
+## Upgrade from replica wire revision 18 to 22
 
 Check the [storage preflight scope](#storage-preflight) for the target release.
 
@@ -254,9 +254,11 @@ Revision 19 adds the replicated records that move a cluster's data to an indepen
 
 Revision 20 separates a request to cancel a partition move from the decision that the partition commits. It adds a deadline for supervised transfers. The server accepts client protocols 0.12.3 through 0.12.7. Use 0.12.7 for the new transfer operations.
 
-Revision 21 orders the segment removals of a `geo_link` partition that a peer holds after the positions that peers stored, through a trim point that the partition commits in its own log. It also keeps the link generation that each store of a peer's position names, and refuses a store from a shadow primary that a view change replaced. The server accepts client protocols 0.12.3 through 0.12.8. A shadow names the link generation in a store of its position only to an origin node that negotiated 0.12.8, because a node on 0.12.7 refuses such a store.
+Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. Earlier builds never send this confirmation, so a move to such a node would stay in `staging`. The stored formats and the client protocols stay the same as in revision 20.
 
-At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.15 on revision 21 from these builds.
+Revision 22 orders the segment removals of a `geo_link` partition that a peer holds after the positions that peers stored, through a trim point that the partition commits in its own log. It also keeps the link generation that each store of a peer's position names, and refuses a store from a shadow primary that a view change replaced. The server accepts client protocols 0.12.3 through 0.12.8. A shadow names the link generation in a store of its position only to an origin node that negotiated 0.12.8, because a node on 0.12.7 refuses such a store.
+
+At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.16 on revision 22 from these builds.
 
 | Source version | Replica wire revision | Maximum client protocol |
 | --- | --- | --- |
@@ -267,18 +269,19 @@ At activation level 1, the `iggy-upgrade` catalog lists direct coordinated resta
 | 0.10.1-edge.12 | 18 | 0.12.6 |
 | 0.10.1-edge.13 | 19 | 0.12.6 |
 | 0.10.1-edge.14 | 20 | 0.12.7 |
+| 0.10.1-edge.15 | 21 | 0.12.7 |
 
 The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
 
-Revision 20 keeps metadata snapshot format 25 for a cluster without move or membership transition records. Those records require format 28. Activation requires format 29 and migration records require format 30. Revision 20 reads metadata snapshots back to format 21. Partition checkpoints use format 9 for ordinary state, 11 for handover state and 12 after activation. Revision 21 writes partition checkpoint format 13 while a partition holds the link generation of a peer's position and reads formats 8 through 13. Revision 20 reads partition checkpoints 8 through 12. Revisions 17 and 18 read formats 21 through 26. See [Import a cluster](/docs/sdk/cluster-membership#import-a-cluster) for the destination steps, required credentials, signed handover and recovery limits.
+Revision 20 keeps metadata snapshot format 25 for a cluster without move or membership transition records. Those records require format 28. Activation requires format 29 and migration records require format 30. Revision 20 reads metadata snapshots back to format 21. Partition checkpoints use format 9 for ordinary state, 11 for handover state and 12 after activation. Revision 22 writes partition checkpoint format 13 while a partition holds the link generation of a peer's position and reads formats 8 through 13. Revisions 20 and 21 read partition checkpoints 8 through 12. Revisions 17 and 18 read formats 21 through 26. See [Import a cluster](/docs/sdk/cluster-membership#import-a-cluster) for the destination steps, required credentials, signed handover and recovery limits.
 
 Before granting an export, verify that your signer uses the opening statement from Rust SDK 0.12.1-edge.8. It includes the fence root derived from the sealed source ranges. A signature from 0.12.1-edge.7 omits that field and leaves the destination closed. The grant is permanent.
 
-Revision 21 refuses replica links from revisions 17 through 20. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together.
+Revision 22 refuses replica links from revisions 17, 18, 19, 20 and 21. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together.
 
-Run `iggy-server --storage-preflight` from the revision 21 build on each stopped replica and resolve every refusal. Restart all replicas with the same revision 21 build and verify reads and writes before resuming traffic.
+Run `iggy-server --storage-preflight` from the revision 22 build on each stopped replica and resolve every refusal. Restart all replicas with the same revision 22 build and verify reads and writes before resuming traffic.
 
-`iggy-upgrade restart` runs these steps for a deployment it supervises. See [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-21).
+`iggy-upgrade restart` runs these steps for a deployment it supervises. See [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-22).
 
 To roll back, stop all replicas and restore those copies together before you start the original build. You lose writes after the backup.
 
@@ -360,7 +363,11 @@ If the journal is lost while a maintenance window remains open, stop the origina
 
 If a rolling controller holds the journal, `cancel` leaves a request for the current plan generation. Check `status` to confirm cancellation. A later `resume` also reads the request if the original controller exited. When `assess --json` cannot record its digest because the journal is locked, it writes a warning to standard error.
 
-A cancellation stops new shutdown requests. A server that still answers can already be shutting down. If the journal records a pending stop, the supervisor waits for evidence that the process exited. If it cannot establish the outcome in time, it leaves the stop pending. Keep the maintenance window open until you resolve the stop.
+A cancellation stops new shutdown requests. If the journal shows that dispatch was never authorized, the supervisor withholds the prepared stop. It closes the maintenance window once it confirms the original process on its disk. If that process exited on its own, the plan halts with `node_did_not_return` and the window stays open. Restore the source on its original disk and use `resume`.
+
+A server that still answers after dispatch was authorized can already be shutting down. If dispatch may have occurred, the supervisor waits for evidence that the process exited. If it cannot establish the outcome in time, it leaves the stop pending. Keep the maintenance window open until you resolve the stop.
+
+Rolling upgrades write journal format 3. The supervisor can resume a format 2 roll, but treats a pending stop from that format as possibly dispatched. Once it takes ownership, a format 2 supervisor cannot resume the roll.
 
 A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
 
@@ -421,7 +428,7 @@ For example, the following restart samples partition 0 of topic `paid` in stream
 iggy-upgrade --deployment deployment.toml restart --target /opt/iggy/target/iggy-server --backup /backup/iggy --rehearsal /scratch/iggy --canary orders/paid/0 --object-store /mnt/iggy-store
 ```
 
-The supervisor writes journal format 2. Use `status` to inspect an earlier format 1 journal without claiming it. Resolve outstanding work with the original controller before switching journal formats.
+Coordinated restarts and restores use journal format 2. Use `status` to inspect an earlier format 1 journal without claiming it. Resolve outstanding work with the original controller before switching journal formats.
 
 The restart creates its own recovery point. If the coordinated journal contains a large plan or checkpoint, keep its `payload.*` files with the journal. Missing or changed payloads prevent recovery.
 
@@ -485,11 +492,15 @@ A cancellation retains the backup directory. If no recovery record exists, inspe
 
 Before the first coordinated selection, the start gate accepts configured slots with no selector. An orphan selector blocks startup. A completed roll on a selected deployment records the new executable and reconciles every selector before reporting success. If the controller exits between those steps, use `resume` to finish selection from the recorded process starts, even if a process has since exited.
 
-After a successful switch, update the deployment file and any service unit to name the selected executable and configuration before enabling normal restarts. Use `select --check` with both the slot and the executable. It refuses starts during a partially installed restore. If a coordinated controller is still running, stop it before using `cancel`. The `restart --cancel` form applies only to a restart. Once the new target has been selected, repair forward or restore the coordinated backup.
+After a successful switch, update the deployment file and service units to use the selected executable and configuration before enabling normal restarts. Run `select --check` with the slot and executable.
+
+The gate refuses starts until a restart selects the target after preflight or a restore selects the complete restored set. An unresolved selection also blocks starts. A cancellation request keeps the gate closed until the supervisor applies it. Use `restart --resume` to continue an interrupted restart or apply a pending cancellation.
+
+If a coordinated controller is still running, stop it before using `cancel`. The `restart --cancel` form applies only to a restart. Once the new target has been selected, repair forward or restore the coordinated backup.
 
 ## Move to an independent cluster
 
-Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run revision 21 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
+Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run revision 22 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
 
 Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).
 

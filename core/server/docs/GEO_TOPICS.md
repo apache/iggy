@@ -1310,6 +1310,14 @@ both kinds, every read serves them in offset order, and the long-term rewrite ta
 that restarts or a primary that changes during the switch reads the committed mode and goes on
 with it.
 
+After an origin recovery, that wait can be open-ended. The recovery can leave an adopted long-term
+segment under the key the partition's whole tail would take, and the rewrite then stores no segment
+while the only batch above the floor makes that key: it waits for a later batch to end the segment
+past the adopted key, and a partition held behind its whole tail commits none, so its sends go on
+being refused. Switch the topic back to `geo_tiered` to clear it. That mode takes the next send
+whole, without a hold, so the rewrite ends its segment past the adopted key and stores it, and the
+topic can be set to `geo` again.
+
 A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
 `persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
 change between a geo topic and a normal one.
@@ -2049,8 +2057,11 @@ the operator names the lost cluster: without that, a rebuilt cluster refuses the
 
 For each partition of each geo topic that the lost cluster held:
 
-- **The published messages**, from the long-term segments that the partition's manifest
-  lists, up to its floor F.
+- **The published messages**, from the partition's long-term segments, up to the floor F. Those
+  are the segments that its manifest lists, and the ones that the lost cluster stored after that
+  manifest and that follow it without a gap. The recovery takes such a segment only when the
+  bucket holds its `.log` and its `.index`, its metadata and size match its key, the store keeps a
+  checksum of it, and it is newer than the lost cluster's claim of the bucket.
 - **The proven messages.** Each fresh object of the self-describing format carries proof
   rows, which bind the batches that committed to their offsets and timestamps. The batches
   that proofs name from F on without a gap come back at exactly those offsets and
@@ -2067,8 +2078,9 @@ For each partition of each geo topic that the lost cluster held:
 For a partition of a `geo_tiered` topic the same holds, but only the batches that the topic
 wrote in the `geo` mode have fresh objects and proofs. What it committed in the `geo_tiered`
 mode past the last long-term rewrite lived only on the lost disks, and nothing in the bucket
-says how much of it there was. The recovery takes the long-term segments and any proven batches
-that follow them without a gap, and gives the next message the offset after the cutover.
+says how much of it there was. The recovery takes the long-term segments, also those that no
+manifest lists yet, and any proven batches that follow them without a gap, and gives the next
+message the offset after the cutover.
 
 The recovery flags such a partition with `unuploaded_tail_lost` in its report, and logs a
 warning that names the partition. That is every partition of a topic whose object names
@@ -2082,6 +2094,18 @@ One case can be under-reported. Right after a switch to `geo_tiered`, the leader
 before it has stored the manifest that says so, and the topic object in the bucket names the
 new mode only after the next pass of the metadata leader. A loss of every disk in that window
 can leave a partition with sends past its last rewrite and no flag.
+
+The recovery deletes no long-term segment itself, and the report lists each one above the
+manifest's floor that it did not take, and why. How long one stays depends on where its key sits.
+One that the rebuilt cluster's new segments pass with other bounds is dead at once, since the log
+never lists its key again. One whose key a rewrite of the rebuilt cluster registered, because a
+segment it planned would end there, stays until that registration expires, about an hour after the
+rewrite made it, and is dead from then on.
+In both cases the delete follows about an hour after it is dead, with no merge or trim, and the
+segment can be the only copy of what it holds, so copy what you need before. The recovery never
+writes over them: when its next segment would get the key of one, it ends that segment at another
+batch. A partition whose only batch above the floor makes that key rewrites nothing until the next
+batch commits.
 
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can
@@ -2153,7 +2177,8 @@ one starts from the position its peers hold.
 ### Procedure
 
 1. Stop the lost cluster for good, and revoke its credentials to the bucket. Nothing stops a
-   node of it that still runs from writing.
+   node of it that still runs from writing, except that it never replaces a manifest that the
+   rebuilt cluster stored: it logs the `cluster_uid` that owns the bucket and stores nothing.
 2. Read the lost cluster's `cluster_uid`, the second line of `<prefix>/meta/identity`.
 3. Start the rebuilt cluster on empty disks, with the same `[tiered_storage]` section and the
    same `[geo] origin` as the lost one on every node, and on replica 0 also:
@@ -2216,10 +2241,10 @@ Before it claims the bucket, under `<prefix>/meta/recovered/<cluster_uid>/`, whe
 `<cluster_uid>` is the rebuilt cluster's own, so that two clusters that recover the same lost
 one never write the same object:
 
-| Object                                            | Content                                                                                                                                                                                                                                                    |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its manifest and the batches taken above it, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. Its ids are in hex.  |
-| `<attempt>.tail-<page>`                           | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Each attempt of the recovery writes pages under an id of its own, which its plan names, and deletes the pages of a plan it replaces. Both are in hex. |
+| Object                                            | Content                                                                                                                                                                                                                                                               |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its long-term segments and the batches taken above them, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. Its ids are in hex. |
+| `<attempt>.tail-<page>`                           | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Each attempt of the recovery writes pages under an id of its own, which its plan names, and deletes the pages of a plan it replaces. Both are in hex.            |
 
 Then under `<prefix>/meta/recovery/<cluster_uid>/`, where `<cluster_uid>` is the lost
 cluster's:
@@ -2281,6 +2306,8 @@ The report lists, per partition:
 | `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                      |
 | `conflict_at`                       | The first offset two different proofs bind, when there is one.  |
 | `dropped`                           | Each batch left out, with its object, its offsets and why.      |
+| `segments_taken_back`               | Long-term segments taken that the manifest does not list.       |
+| `segments_left`                     | Each long-term segment above the manifest's floor that was not. |
 | `geo_mode`                          | `geo` or `geo_tiered`, as the topic object last named it.       |
 | `unuploaded_tail_lost`              | The lost disks may have held messages past the cutover.         |
 
@@ -2303,6 +2330,18 @@ proof names it past a gap), `invalid_proof` (its proof does not match the batch)
 `proofs_conflict` (two proofs disagree, so nothing is adopted), `adoption_off`, and
 `invalid_producer`. `skipped_objects` lists the fresh objects not read, such as
 `not_self_describing` ones.
+
+The reasons a long-term segment is left: `incomplete` (the bucket lacks its `.log` or a whole
+`.index`), `past_gap` (an offset before it is not taken), `overlaps` (it starts at or below the
+last offset of the segments taken), `earlier_cluster` (it is no newer than the lost cluster's claim
+of the bucket), `metadata` (its key or size contradicts its metadata), `no_checksum`, `gone`
+(deleted while the recovery ran), and `log_full` (the partition holds as many segments as it can).
+
+An `earlier_cluster` segment is not proof that a cluster before the lost one wrote it. Restoring or
+copying the store identity object moves the claim forward, as the orphan sweep in
+[Tiered storage](../README.md#tiered-storage) notes, so the lost cluster's own segments can carry
+this reason, including the only copy of committed messages. Check such a segment before you discard
+it.
 
 ## Cost
 
@@ -2648,8 +2687,8 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   topic, so one stalled consumer holds the local copy. The partition's stats count only what is
   on local disk.
 - **A `geo_tiered` topic loses its unrewritten tail with its origin.** A recovery of an origin
-  that lost every disk restores what the long-term segments and the proofs hold, and reports the
-  rest as lost without counting it.
+  that lost every disk restores what the long-term segments in the bucket, listed in a manifest or
+  not, and the proofs hold, and reports the rest as lost without counting it.
 - **A `geo_link` topic without `tiered_storage` is not recovered.** A cluster that lost every disk
   gets it back only by hand, from the shadow topic of a peer. The same holds for a topic whose
   object the bucket did not hold yet.

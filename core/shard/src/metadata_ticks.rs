@@ -435,6 +435,7 @@ where
         let (local_actions, mut wire_actions) = split_local_actions(actions);
         dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &local_actions).await;
         if metadata.persist_superblock_if_needed(consensus).await {
+            self.queue_metadata_commit_reply(consensus);
             commit_batch::queue_commits(&self.commit_outbox, consensus, &mut wire_actions);
             dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &wire_actions).await;
         }

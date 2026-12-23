@@ -117,9 +117,9 @@ async fn install_deleted_group_owner(
     );
 }
 
-/// Admit `request` on a single-replica partition and drive the commit until it
+/// Admit `request` on a partition primary and drive the commit until it
 /// applies or fences the partition. Returns the request's partition op.
-async fn commit_partition_submit(
+pub(super) async fn commit_partition_submit(
     shard: &Rc<TestShard>,
     namespace: IggyNamespace,
     request: Message<RoutedRequestHeader>,
@@ -141,6 +141,37 @@ async fn commit_partition_submit(
     .await
     .unwrap();
     op
+}
+
+/// Let both other voters move replica 0 of a three-copy partition out of view
+/// 0, into the next view that replica 0 leads. No vote of a log arrives, so
+/// the view change stays open.
+pub(super) fn change_view(shard: &TestShard, namespace: IggyNamespace) {
+    const NEXT_VIEW: u32 = 3;
+    shard
+        .plane
+        .partitions()
+        .with_partition(&namespace, |partition| {
+            for voter in [1, 2] {
+                let change =
+                    Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+                        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+                            header.command = Command::StartViewChange;
+                            header.size =
+                                u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+                            header.cluster = CLUSTER_ID;
+                            header.group = namespace.inner();
+                            header.replica = voter;
+                            header.view = NEXT_VIEW;
+                            header.seal();
+                        });
+                partition
+                    .consensus()
+                    .handle_start_view_change(PlaneKind::Partitions, change.header());
+            }
+            assert_eq!(partition.consensus().status(), Status::ViewChange);
+        })
+        .expect("the pass must build the partition");
 }
 
 /// One group cleanup pass that must submit exactly one owner retirement. The
@@ -741,8 +772,6 @@ async fn given_dead_group_offset_when_reconciling_should_defer_owner_retirement(
 #[compio::test]
 async fn given_view_change_when_the_group_sweep_runs_should_keep_the_mark() {
     const NODES: u8 = 3;
-    // Replica 0 leads every view that is a multiple of the replica count.
-    const NEXT_VIEW: u32 = 3;
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp);
     let mux = TestMux::default();
@@ -764,29 +793,8 @@ async fn given_view_change_when_the_group_sweep_runs_should_keep_the_mark() {
         &[0, 1, 2],
     );
     reconcile_pass(&ctx).await;
+    change_view(&shard, namespace);
     let partitions = shard.plane.partitions();
-    partitions
-        .with_partition(&namespace, |partition| {
-            for voter in [1, 2] {
-                let change =
-                    Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
-                        .transmute_header(|_, header: &mut StartViewChangeHeader| {
-                            header.command = Command::StartViewChange;
-                            header.size =
-                                u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
-                            header.cluster = CLUSTER_ID;
-                            header.group = namespace.inner();
-                            header.replica = voter;
-                            header.view = NEXT_VIEW;
-                            header.seal();
-                        });
-                partition
-                    .consensus()
-                    .handle_start_view_change(PlaneKind::Partitions, change.header());
-            }
-            assert_eq!(partition.consensus().status(), Status::ViewChange);
-        })
-        .expect("the pass must build the partition");
     let _ = partitions.take_consumer_group_offsets_dirty();
     partitions.mark_consumer_group_offsets_dirty(namespace);
 

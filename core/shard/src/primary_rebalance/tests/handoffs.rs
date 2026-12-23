@@ -1214,6 +1214,31 @@ async fn given_full_transfer_slots_when_placing_primaries_should_wait_for_capaci
     assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 1);
 }
 
+#[compio::test]
+async fn given_more_voters_in_the_same_view_when_handoff_precedes_the_tick_should_discard_old_readiness()
+ {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, 1, 0);
+    shard.tick_primary_rebalance().await;
+    assert!(shard.primary_rebalance.borrow().readiness_known);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::all(REPLICAS),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    consensus
+        .enter_configuration_in_place(target, consensus.view())
+        .unwrap();
+
+    shard.begin_primary_handoff();
+    assert_eq!(shard.peer_observations(), []);
+    shard.tick_primary_rebalance().await;
+    let state = shard.primary_rebalance.borrow();
+    assert!(!state.readiness_known);
+    assert_eq!(state.eligible, [false; REPLICAS as usize]);
+}
+
 /// A node that leaves takes no primary. The coordinator counts itself out, a
 /// peer answers the metadata probe as not ready, and each partition refuses
 /// its probe, which covers the moves planned before the coordinator knew.
