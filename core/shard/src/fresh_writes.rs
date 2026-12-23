@@ -89,6 +89,7 @@
 //! the one its producer sends again. The held sends of a partition that
 //! stops placing, or that refuses requests, are refused that way at once.
 
+use crate::poll::ConsumerAttachment;
 use crate::rewrite_pacing::backlog_delay;
 use crate::send_routes::SendRoutes;
 use crate::shards_table::ShardsTable;
@@ -196,6 +197,7 @@ struct StagedSend {
     /// and from then on the request that commits where they sit.
     request: Message<RoutedRequestHeader>,
     reply: SubmitReply,
+    attachment: Option<ConsumerAttachment>,
     /// The number of the object that holds the messages.
     object: u64,
     object_id: FreshObjectId,
@@ -258,6 +260,7 @@ type UnansweredSends = BTreeSet<(IggyNamespace, SendIdentity)>;
 struct DelayedSend {
     request: Message<RoutedRequestHeader>,
     reply: SubmitReply,
+    attachment: Option<ConsumerAttachment>,
     /// The bus's monotonic clock when the shard takes it.
     due_at: u64,
     /// The upload interval of the send, see [`Window::interval_micros`].
@@ -273,6 +276,7 @@ impl DelayedSend {
     const fn new(
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
         due_at: u64,
         interval_micros: u64,
         whole_tail_deadline: Option<u64>,
@@ -280,6 +284,7 @@ impl DelayedSend {
         Self {
             request,
             reply,
+            attachment,
             due_at,
             interval_micros,
             whole_tail_deadline,
@@ -837,13 +842,14 @@ where
             .set(micros(max));
     }
 
-    /// [`Self::offer_fresh_send`] with the `fresh_upload_interval` of the
-    /// send's topic. Whether it refused the send, as
-    /// [`Self::offer_fresh_send`] says.
+    /// [`Self::offer_fresh_send_attached`] with the `fresh_upload_interval` of
+    /// the send's topic. Whether it refused the send, as
+    /// [`Self::offer_fresh_send_attached`] says.
     pub(crate) fn offer_routed_fresh_send(
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
     ) -> bool
     where
         M: StreamsFrontend,
@@ -852,7 +858,7 @@ where
             .geo_durations(IggyNamespace::from_raw(request.header().group))
             .fresh_upload_interval
             .map(|interval| interval.get_duration());
-        self.offer_fresh_send(request, reply, upload_interval)
+        self.offer_fresh_send_attached(request, reply, attachment, upload_interval)
     }
 
     /// The share of the shard's pending bytes that the waiting sends of one
@@ -941,6 +947,21 @@ where
         self.deny_held_sends(namespace);
     }
 
+    /// Test shorthand for [`Self::offer_fresh_send_attached`] with no
+    /// [`ConsumerAttachment`].
+    #[cfg(test)]
+    pub(crate) fn offer_fresh_send(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: SubmitReply,
+        upload_interval: Option<Duration>,
+    ) -> bool
+    where
+        M: StreamsFrontend,
+    {
+        self.offer_fresh_send_attached(request, reply, None, upload_interval)
+    }
+
     /// Add the messages of `request` to the open window, and keep the
     /// request that commits where they sit. Answers the producer here when
     /// the send cannot be taken, and holds the send back a while when the
@@ -952,27 +973,33 @@ where
     /// Whether it refused the send. The caller then refuses the sends of the
     /// partition it keeps behind this one, which would otherwise commit
     /// ahead of the send its producer sends again.
-    pub(crate) fn offer_fresh_send(
+    fn offer_fresh_send_attached(
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
         upload_interval: Option<Duration>,
-    ) -> bool {
+    ) -> bool
+    where
+        M: StreamsFrontend,
+    {
         let interval_micros =
             upload_interval.map_or_else(|| self.fresh_writes.interval_micros.get(), micros);
-        let refused = self.admit_fresh_send(request, reply, true, interval_micros, None);
+        let refused =
+            self.admit_fresh_send(request, reply, attachment, true, interval_micros, None);
         self.drive_fresh_uploads();
         refused
     }
 
-    /// [`Self::offer_fresh_send`] without starting an upload. `may_delay` is
-    /// false for a send that was held back once already.
+    /// [`Self::offer_fresh_send_attached`] without starting an upload.
+    /// `may_delay` is false for a send that was held back once already.
     /// `whole_tail_deadline` is when a send that already waited behind
     /// unpublished whole batches stops waiting. Whether it refused the send.
     fn admit_fresh_send(
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
         may_delay: bool,
         interval_micros: u64,
         whole_tail_deadline: Option<u64>,
@@ -993,9 +1020,8 @@ where
         // Asked before any work on the messages: the partition would refuse
         // the request after the upload, and the producer would have waited
         // for an object that nothing names.
-        if !self
-            .plane
-            .partitions()
+        let partitions = self.plane.partitions();
+        if !partitions
             .get_by_ns(&namespace)
             .is_some_and(IggyPartition::takes_placed_sends)
         {
@@ -1008,7 +1034,14 @@ where
                 }
                 self.hold_fresh_send(
                     namespace,
-                    DelayedSend::new(request, reply, due_at, interval_micros, Some(deadline)),
+                    DelayedSend::new(
+                        request,
+                        reply,
+                        attachment,
+                        due_at,
+                        interval_micros,
+                        Some(deadline),
+                    ),
                 );
                 return false;
             }
@@ -1022,7 +1055,7 @@ where
             self.metrics.record_long_term_delayed_send();
             self.hold_fresh_send(
                 namespace,
-                DelayedSend::new(request, reply, due_at, interval_micros, None),
+                DelayedSend::new(request, reply, attachment, due_at, interval_micros, None),
             );
             return false;
         }
@@ -1037,18 +1070,14 @@ where
             .and_then(|admitted| Ok((admitted_batch(&admitted)?, admitted)));
         let (batch, admitted) = match admission {
             Ok(admission) => admission,
-            Err(error) => {
-                return deny(&error);
-            }
+            Err(error) => return deny(&error),
         };
         if self.answer_copied_send(namespace, &admitted, &batch, &reply) {
             return false;
         }
         let (blob_checksum, bytes) = match admitted_blob(&admitted) {
             Ok(blob) => (placement::blob_checksum(blob), blob.len() as u64),
-            Err(error) => {
-                return deny(&error);
-            }
+            Err(error) => return deny(&error),
         };
         // A send is never split, and one that does not fit starts the next
         // object.
@@ -1077,6 +1106,7 @@ where
             StagedSend {
                 request: admitted,
                 reply,
+                attachment,
                 object: window.sequence,
                 object_id: window.id,
                 bytes,
@@ -1283,6 +1313,16 @@ where
         let Some(partition) = partitions.get_by_ns(&namespace) else {
             return (None, false);
         };
+        // A send staged while the partition still took placed sends must not
+        // be sealed once it stopped (it opened a cut or began a handover
+        // drain): the object would claim its offsets under a view the cut
+        // moved past. Its producer is answered as not accepted and sends
+        // again where the partition is now, while proofs of the batches it
+        // already committed still go out.
+        let takes_placed_sends = partition.takes_placed_sends();
+        if sending.contains(&namespace) && !takes_placed_sends {
+            self.deny_sends_of(namespace, sequence);
+        }
         let mut cursors = fresh.cursors.borrow_mut();
         let cursor = cursors
             .entry(namespace)
@@ -1301,7 +1341,7 @@ where
                     .copied()
                     .collect()
             });
-        let (earlier, sealed) = if sending.contains(&namespace) {
+        let (earlier, sealed) = if sending.contains(&namespace) && takes_placed_sends {
             self.staged_messages(namespace, sequence)
         } else {
             (0, 0)
@@ -1521,7 +1561,10 @@ where
     /// [`SendRoutes`] is refused with it, so none commits ahead of the send
     /// its producer sends again. The held sends of a partition that left the
     /// tenure they arrived in are refused before any leaves.
-    fn release_delayed_fresh_sends(&self, now: u64) {
+    fn release_delayed_fresh_sends(&self, now: u64)
+    where
+        M: StreamsFrontend,
+    {
         let fresh = &self.fresh_writes;
         self.end_stale_holds();
         let mut released = Vec::new();
@@ -1542,6 +1585,7 @@ where
             while let Some(DelayedSend {
                 request,
                 reply,
+                attachment,
                 interval_micros,
                 whole_tail_deadline,
                 ..
@@ -1555,9 +1599,20 @@ where
                             .saturating_sub(u64::from(request.header().size)),
                     );
                 }
+                if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                    self.metrics.record_fresh_send_denied();
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    if matches!(error, IggyError::TransientNotAccepted) {
+                        refused = true;
+                        break;
+                    }
+                    continue;
+                }
                 if self.admit_fresh_send(
                     request,
                     reply,
+                    attachment,
                     false,
                     interval_micros,
                     whole_tail_deadline,
@@ -1750,7 +1805,10 @@ where
     /// whose attempt ran out of time. Takes the held sends that are due
     /// first. The pump calls it after a send, when an upload ends, at
     /// [`Self::fresh_uploads_deadline`] and on its tick.
-    pub(crate) fn drive_fresh_uploads(&self) {
+    pub(crate) fn drive_fresh_uploads(&self)
+    where
+        M: StreamsFrontend,
+    {
         let fresh = &self.fresh_writes;
         let now = self.bus.monotonic_micros();
         self.release_delayed_fresh_sends(now);
@@ -2167,6 +2225,7 @@ where
             let Some(StagedSend {
                 request,
                 reply,
+                attachment,
                 object_id,
                 bytes,
                 batch,
@@ -2177,6 +2236,20 @@ where
             };
             let identities = SendIdentity::all_of(request.header(), &batch);
             self.release_staged_send(namespace, bytes);
+            if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                self.answer_refused_staged_send(
+                    namespace,
+                    object_id,
+                    identities,
+                    request.header(),
+                    reply,
+                    &error,
+                );
+                self.deny_staged_sends(namespace);
+                self.deny_held_sends(namespace);
+                self.deny_delayed_fresh_sends(namespace);
+                return;
+            }
             let (sender, receiver) = consensus::oneshot_channel();
             partitions
                 .on_placed_request_with_reply(request, Some(sender))
@@ -2265,25 +2338,39 @@ where
     /// backlog or for unpublished whole batches.
     fn deny_staged_send(&self, namespace: IggyNamespace, send: StagedSend) {
         self.release_staged_send(namespace, send.bytes);
-        forget_unanswered(
-            &self.fresh_writes.unanswered,
+        self.answer_refused_staged_send(
             namespace,
+            send.object_id,
             SendIdentity::all_of(send.request.header(), &send.batch),
+            send.request.header(),
+            send.reply,
+            &IggyError::TransientNotAccepted,
         );
-        let object = send.object_id.get();
+        self.deny_held_sends(namespace);
+        self.deny_delayed_fresh_sends(namespace);
+    }
+
+    /// Answer one staged send with `error`. Its object stops waiting for it,
+    /// and `identities`, what names it, leave the unanswered sends, so a copy
+    /// that comes later is taken.
+    fn answer_refused_staged_send(
+        &self,
+        namespace: IggyNamespace,
+        object_id: FreshObjectId,
+        identities: impl Iterator<Item = SendIdentity>,
+        header: &RoutedRequestHeader,
+        reply: SubmitReply,
+        error: &IggyError,
+    ) {
+        forget_unanswered(&self.fresh_writes.unanswered, namespace, identities);
+        let object = object_id.get();
         if settle_awaited(&self.fresh_writes.awaited, object)
             && let Some(remote) = self.plane.partitions().remote_segments()
         {
             remote.settle_fresh_object(object);
         }
         self.metrics.record_fresh_send_denied();
-        let _: bool = Self::answer_partition_submit_deny(
-            send.request.header(),
-            Some(send.reply),
-            &IggyError::TransientNotAccepted,
-        );
-        self.deny_held_sends(namespace);
-        self.deny_delayed_fresh_sends(namespace);
+        let _: bool = Self::answer_partition_submit_deny(header, Some(reply), error);
     }
 
     /// The request sizes of the held sends of `namespace`, in the order

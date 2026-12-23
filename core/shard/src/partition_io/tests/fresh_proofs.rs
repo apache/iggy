@@ -531,7 +531,7 @@ async fn given_a_committed_send_sent_again_when_later_uploads_overlap_it_should_
     let recovery = plan_partition(
         CLUSTER_UID,
         object_prefix(namespace(), revision),
-        None,
+        None.into(),
         &scan,
         true,
     )

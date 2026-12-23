@@ -488,7 +488,16 @@ cargo run -p iggy-gateway-kafka
   `metadata.cluster.check.enable=false` names neither the cluster nor the node, and gets no check.
 - The owner of log partition 0 is the controller. Only the controller creates and deletes topics
   and adds partitions. The others answer `NOT_CONTROLLER` (41), and Kafka admin clients retry at
-  the controller.
+  the controller. When a gateway knows no controller, it also answers 41, and its Metadata and
+  DescribeCluster name controller -1. Kafka admin clients then wait and ask again. This is so while
+  no gateway owns partition 0, for example when the only gateway that runs starts again after a
+  crash. When the controller is gone and no gateway can load partition 0, another gateway becomes
+  the controller within 25 minutes. It is the one with the lowest node id that owns another
+  partition. A gateway that lists no other gateway is always the controller.
+- A new controller answers `NOT_CONTROLLER` (41) to CreatePartitions for its first 25 seconds, so
+  that it does not add partitions a second time beside the controller before it. This is so after
+  each restart of the controller, and also when the gateways first start. The Java admin client
+  retries for 60 seconds by default. A client that gives up sooner needs a second call.
 - The bridge's Iggy user creates the topics `coordinators` and `coordinator_owners` and the Iggy
   consumer group `kafka-gateways` in the stream `<default stream>.meta`, where the cluster id
   lives. It needs `manage_topics` there, or an operator creates the topics first and grants it
@@ -502,17 +511,19 @@ cargo run -p iggy-gateway-kafka
   would start at the deleted topic's offsets. Give every gateway's bridge user the same
   permissions, since gateways with and without the log name different coordinators.
 - With `IGGY_KAFKA_COORDINATOR_LOG=false`, the gateway with the lowest node id coordinates every
-  group, and while it is down the groups wait for it.
+  group, and while it is down the groups wait for it. The others answer every group and offset
+  request with `NOT_COORDINATOR` (16).
 - Gateways with and without the log name different coordinators for a group. To upgrade from a
   build without the log, set `IGGY_KAFKA_COORDINATOR_LOG=false` until every gateway runs this
   build, then turn it on with every gateway stopped. Turned on one gateway at a time, a group
   can have two coordinators until the last restart, and its records can be read twice.
 - An older build does not serve a log partition that a newer build wrote. Its groups wait for a
-  gateway of the newer build.
+  gateway of the newer build. If that is partition 0, topic changes wait up to 25 minutes for
+  another controller.
 - To add a gateway, restart the others with an `IGGY_KAFKA_BROKERS` that lists it, then start
   it. A gateway that owns log partitions but is missing from a list leaves their groups without
   a coordinator there: `FindCoordinator` answers `COORDINATOR_NOT_AVAILABLE` (15), and the
-  gateway log names it.
+  gateway log names it. If it owns partition 0, there is no controller there either.
 - To lower the takeover time after a crash, lower Iggy's `heartbeat.interval`. It must stay above
   (3 times `consumer_group.heartbeat_interval` + 6.2 s) / 1.2. With
   `consumer_group.heartbeat_interval = "1s"`, that is about 7.7 s. An 8 s `heartbeat.interval`
@@ -1142,7 +1153,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   The Java admin client does not retry that code by itself: `kafka-topics.sh` and
   `Admin.createPartitions` report a `TimeoutException`, and the caller must retry.
 - OffsetCommit and OffsetFetch cost one Iggy call per partition, spread over the offset slots. In a
-  cluster, an offset commit client can also open one connection per node for stores.
+  cluster, an offset commit client can also open one connection per node for stores. With the
+  coordinator log, the first commit for a topic also reads the topic from Iggy.
 - Order: with `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` on (the default), an idempotent producer keeps its
   order. The partition refuses a batch that does not follow with 45, and the producer sends it
   again. With the switch off, every producer, the idempotent Java default too, needs
@@ -1195,13 +1207,14 @@ end of the partition and its records to the Fetches that it wakes.
 - Anything else → `UNKNOWN_SERVER_ERROR` (-1)
 
 Fetch folds these into the codes a consumer handles: 7 → 6, 17 → 3, and any other code → -1.
-OffsetCommit and OffsetFetch fold 6, 7 and `RequestTooOld` into `COORDINATOR_LOAD_IN_PROGRESS`
-(14), which the Java client retries in both (`to_offset_error_code`). ListOffsets answers
-`HistoryUnavailable`, `LifecycleBusy` and `ClientShutdown` with 6 and `RequestTooOld` with 7
-instead of -1, because the Java `AdminClient` fails a partition on any non-retriable code
-(`to_list_offsets_error_code`). `HistoryUnavailable` refuses a read routed to an older
-incarnation of the partition, as after a delete and recreate; the retry probes again and answers 3
-if the topic is gone. ListOffsets reads do not get `RequestTooOld` today, so that arm is defensive.
+OffsetCommit and OffsetFetch fold 6, 7, `RequestTooOld` and `HistoryUnavailable` into
+`COORDINATOR_LOAD_IN_PROGRESS` (14), which the Java client retries in both
+(`to_offset_error_code`). ListOffsets answers `HistoryUnavailable`, `LifecycleBusy` and
+`ClientShutdown` with 6 and `RequestTooOld` with 7 instead of -1, because the Java `AdminClient`
+fails a partition on any non-retriable code (`to_list_offsets_error_code`). `HistoryUnavailable`
+refuses a read routed to an older incarnation of the partition, as after a delete and recreate; the
+retry probes again and answers 3 if the topic is gone. ListOffsets reads do not get
+`RequestTooOld` today, so that arm is defensive.
 
 Produce also answers `HistoryUnavailable`, `LifecycleBusy` and `ClientShutdown` with 6 instead of
 -1 (`to_produce_error_code`). The SDK returns them only for a send that wrote nothing. A send that

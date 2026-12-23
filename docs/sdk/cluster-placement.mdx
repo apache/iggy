@@ -81,7 +81,9 @@ Redistribution onto bound learners first promotes them to metadata voters, then 
 
 ### Wait for a move to settle
 
-During `staging`, a bound learner can copy the source history. The source keeps serving writes until the target voters and their disks are eligible for the cut. The cut is the last operation the source accepts. The target starts from that history and commits a confirmation.
+During `staging`, a bound learner can copy the source history. The source keeps serving writes until the target voters and their disks are eligible for the cut. The cut is the last operation the source accepts. When some of the source voters stay, the move leaves `staging` only after a target node holds the cut on disk. The target starts from that history and commits a confirmation.
+
+From the cut until the target takes over, the partition refuses writes, polls and offset reads with `TransientNotAccepted`. Clients can retry them. A move that waits for a target node to hold the cut still shows `staging` and no cut, although the partition is already unavailable. If the wait passes 10 seconds, the source primary logs a warning that names the target nodes. Restore one of them to let the move continue. The partition serves again once a quorum of the target voters is up.
 
 A partition of a `geo` or `geo_tiered` topic, or of a topic with `tiered_storage`, also needs the object store before the cut. The source primary and every target member each check that their node verified the store root and that it can read the segments the copy keeps only in the store. The move stays in `staging` until all of them pass, however long that takes, and the source keeps serving writes. The nodes repeat the check on their own, so the move goes on once the store answers. You can still cancel it while it waits. After the cut the handover no longer waits for the store.
 

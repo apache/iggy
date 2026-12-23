@@ -422,9 +422,10 @@ where
 
     /// Whether the window of `replica` takes a copy of `op` of `size` bytes
     /// now. False when this replica may not replicate (not the acting primary,
-    /// a newer view seen, or a state transfer), or when the window, the replay
-    /// order or a busy backup refuses the copy. A refused live copy starts a
-    /// replay from `op`.
+    /// a newer view seen, a state transfer, or a view not yet in the
+    /// superblock), or when the window, the replay order or a busy backup
+    /// refuses the copy. A live copy that the flow refuses starts a replay
+    /// from `op`.
     pub fn admit_replication(
         &self,
         replica: u8,
@@ -432,7 +433,11 @@ where
         size: u64,
         send: ReplicationSend,
     ) -> bool {
-        if !self.is_acting_primary() || self.has_observed_newer_view() || self.is_transferring() {
+        if !self.is_acting_primary()
+            || self.has_observed_newer_view()
+            || self.is_transferring()
+            || self.needs_superblock_persist()
+        {
             return false;
         }
         let mut flow = self.replication.borrow_mut();

@@ -729,11 +729,7 @@ where
         self.record_pump_tick(lateness);
         self.tick_metadata().await;
         self.tick_primary_shedding();
-        for request in self.handover_submissions() {
-            let (reply, _unread) = crate::channel(1);
-            self.dispatch_partition_submit(request, reply, None, None)
-                .await;
-        }
+        self.drive_handovers().await;
         if let Some(fault) = self.tick_partitions(namespace_scratch).await {
             return Some(fault);
         }
@@ -2545,15 +2541,14 @@ mod tests {
                 streams_root: root.to_string_lossy().into_owned(),
             },
         };
+        let users = Users::default();
+        users.ensure_root_user("iggy", "password-hash");
         let metadata = IggyMetadata::new(
             None,
             None,
             None,
             None,
-            MuxStateMachine::<variadic!(Users, Streams)>::new((
-                Users::default(),
-                (streams.into(), ()),
-            )),
+            MuxStateMachine::<variadic!(Users, Streams)>::new((users, (streams.into(), ()))),
             None,
         );
         let (sender, inbox, replies) = shard_channel(0, SHARD_INBOX_CAPACITY, SHARD_INBOX_CAPACITY);

@@ -24,13 +24,14 @@ use super::placed_batches::{
 use super::remote_poll::layout;
 use super::*;
 use crate::long_term::{
-    LONG_TERM_SEGMENTS_MAX, PUBLISH_SEGMENT, PublishSegment, REGISTER_OBJECT, REPLACE_SEGMENTS,
+    EXPIRE_REGISTRATIONS, ExpireRegistrations, LONG_TERM_SEGMENTS_MAX, ObjectRegistration,
+    PUBLISH_SEGMENT, PublishSegment, REGISTER_OBJECT, REPLACE_SEGMENTS, REPLACE_SOURCES_MAX,
     RegisterObject, ReplaceSegments, concatenated,
 };
 use crate::state_machine::{Applied, MachineCommand};
 use crate::{
     ExecutorLongTermMerger, LONG_TERM_MERGE_MIN_BYTES, LONG_TERM_SEGMENTS_PRESSURE, LongTermMerger,
-    LongTermWriter, MergeError, MergePass, MergeSettled, MergeStart, SegmentMerge,
+    LongTermWriter, MergeError, MergePass, MergeSettled, MergeStart, SegmentMerge, UploadError,
 };
 use iggy_object_store::{
     InlineTierExecutor, ManifestSegment, MemoryStore, ObjectStore, PutBody, PutOptions,
@@ -477,6 +478,48 @@ async fn given_a_trim_under_a_running_merge_when_it_ends_should_retire_its_outpu
     assert_eq!(next.sources, &segments[1..]);
 }
 
+/// The store already holds a different object under the key a merge would
+/// write, as a rewrite that split around a diverged key left behind. The
+/// merge that meets it drops the registration of that key and merges the run
+/// under another one, so the log does not wedge on a divergence it would
+/// retry under the same key forever.
+#[compio::test]
+async fn given_the_merge_output_key_taken_when_merging_should_drop_the_registration_and_merge_under_another_key()
+ {
+    let (_directory, mut partition) = Box::pin(leader_with_log_of(&[1, 1, 1], 3)).await;
+    assert_eq!(partition.segment_merge_reclaim(), Some((2, 0)));
+    let (id, merge, _scope) =
+        begin_applied_merge(&mut partition, MergePass::Scan, AFTER_THE_LOG).unwrap();
+    let taken = (
+        merge.sources.first().unwrap().start_offset,
+        merge.sources.last().unwrap().end_offset,
+    );
+    assert_eq!(taken, (0, 2));
+    assert!(
+        partition
+            .long_term_log()
+            .unwrap()
+            .registration(taken.0, taken.1)
+            .is_some()
+    );
+
+    let outcome = Ok(Err(MergeError::Upload(UploadError::Diverged {
+        key: long_term_key(taken.0, taken.1, SegmentObject::Log),
+    })));
+    assert_eq!(partition.finish_segment_merge(id, outcome), None);
+
+    let (_, next, _scope) = begin_applied_merge(&mut partition, MergePass::Scan, AFTER_THE_LOG + 1)
+        .expect("the run merges under a key the store has not taken");
+    assert_eq!(
+        (
+            next.sources.first().unwrap().start_offset,
+            next.sources.last().unwrap().end_offset,
+        ),
+        (0, 1),
+        "the merge avoids the key the store holds a different object under"
+    );
+}
+
 fn apply(
     partition: &mut IggyPartition<IggyMessageBus>,
     op: u64,
@@ -792,6 +835,58 @@ async fn given_a_log_one_segment_below_the_pressure_threshold_when_merge_passes_
         partition
             .begin_segment_merge(MergePass::Scan, now())
             .is_none()
+    );
+}
+
+/// The registration of the longest merge of a run expired, so the log takes
+/// no replace under its offsets again. The run merges all the same.
+#[compio::test]
+async fn given_an_expired_registration_of_the_longest_merge_when_scanning_should_merge_the_run_under_another_key()
+ {
+    let small = REPLACE_SOURCES_MAX + 76;
+    let (_directory, mut partition) = Box::pin(leader_with_log_of(&vec![1; small], small)).await;
+    let last = REPLACE_SOURCES_MAX as u64 - 1;
+    let longest = ObjectRegistration {
+        start_offset: 0,
+        end_offset: last,
+        registered_at: 1,
+    };
+    assert_eq!(
+        partition.segment_merge_reclaim(),
+        Some((REPLACE_SOURCES_MAX - 1, 0))
+    );
+    let register = RegisterObject(longest).encode();
+    assert_eq!(
+        apply(&mut partition, AFTER_THE_LOG, REGISTER_OBJECT, &register),
+        Applied::Changed
+    );
+    let expire = ExpireRegistrations { before: 2 }.encode();
+    assert_eq!(
+        apply(
+            &mut partition,
+            AFTER_THE_LOG + 1,
+            EXPIRE_REGISTRATIONS,
+            &expire
+        ),
+        Applied::Changed
+    );
+    assert_eq!(
+        partition.long_term_log().unwrap().expired(),
+        [longest.key()]
+    );
+
+    let (id, merge, _scope) =
+        begin_applied_merge(&mut partition, MergePass::Scan, AFTER_THE_LOG + 2)
+            .expect("the run offers a merge that did not expire");
+
+    assert_eq!(
+        merge.sources,
+        &partition.long_term_segments()[..REPLACE_SOURCES_MAX - 1]
+    );
+    store_and_commit(&mut partition, id, &merge.sources, AFTER_THE_LOG + 3);
+    assert_eq!(
+        partition.long_term_segments().len(),
+        small - (REPLACE_SOURCES_MAX - 2)
     );
 }
 

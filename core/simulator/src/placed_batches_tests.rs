@@ -61,7 +61,9 @@ use crate::Simulator;
 use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::deps::SimSuperblock;
+use crate::metadata_read_frontier_tests::partition_fresh;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
+use crate::partition_repair_driver_tests::step_until_true;
 
 const REPLICAS: u8 = 3;
 /// Leads view 0.
@@ -71,6 +73,8 @@ const CLIENT_ID: u128 = 1;
 const SEND_TICKS: usize = 2000;
 /// Ticks the replicas get to elect a primary, or to all commit what one did.
 const SETTLE_TICKS: usize = 5000;
+/// Ticks the replicas get to prove that their metadata is fresh.
+const FRESHNESS_TICKS: u32 = 2000;
 
 /// One executor for every shard of every replica, so all reach one store.
 #[derive(Clone)]
@@ -139,6 +143,13 @@ fn placing_cluster_of(
     for replica in 0..REPLICAS {
         wire_store(&sim, replica, &store);
     }
+    // A send goes straight to the shard here, past the dispatch that turns it away until the metadata is fresh.
+    assert!(
+        step_until_true(&mut sim, FRESHNESS_TICKS, |sim| {
+            (0..REPLICAS).all(|replica| partition_fresh(sim, replica))
+        }),
+        "every replica proves that its metadata is fresh"
+    );
     (sim, client, store)
 }
 
