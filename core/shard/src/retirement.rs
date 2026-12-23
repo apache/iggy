@@ -152,28 +152,28 @@ where
         let pending = self.retirement_changes.get();
         match header.kind {
             PrepareProgressHeader::RECOVERY_PROBE => {
-                let empty = header.recovery_flags & PrepareProgressHeader::STORAGE_EMPTY != 0;
-                if empty {
+                if header.recovery_flags & PrepareProgressHeader::STORAGE_EMPTY != 0 {
                     // Noted even when this node has not retired it: a reply in
                     // flight from a voter that did can still name it.
                     let mut notes = self.retirement_notes.get();
                     notes.empty_probers |= node_bit(sender);
                     self.retirement_notes.set(notes);
-                }
-                if empty
-                    && retired & node_bit(sender) != 0
-                    && pending.restore & node_bit(sender) == 0
-                {
+                    // Queued even when `retired` does not name it: the
+                    // reconciler can be writing its retirement right now, and
+                    // publishes it only after that write. Lifting nothing
+                    // writes nothing.
                     self.queue_retirement_changes(RetirementChanges {
                         retire: 0,
                         restore: node_bit(sender),
                     });
-                    tracing::warn!(
-                        shard = self.id,
-                        replica = sender,
-                        "Node {own} lifts the retirement of node {sender}, which restarted with \
-                         an empty metadata store."
-                    );
+                    if (retired | pending.retire) & !pending.restore & node_bit(sender) != 0 {
+                        tracing::warn!(
+                            shard = self.id,
+                            replica = sender,
+                            "Node {own} lifts the retirement of node {sender}, which restarted \
+                             with an empty metadata store."
+                        );
+                    }
                 }
                 let mut retiring = retired | pending.retire;
                 for node in nodes_in(header.retired_nodes & !retiring) {
@@ -433,7 +433,7 @@ mod tests {
             0,
         );
         shard.note_retirement_frame(&consensus, empty.header());
-        assert!(shard.take_retirement_changes().is_empty());
+        assert_eq!(shard.take_retirement_changes().apply(0), 0);
 
         let late = recovery_frame(
             PrepareProgressHeader::RECOVERY_REPLY,
@@ -446,6 +446,57 @@ mod tests {
             shard.take_retirement_changes(),
             RetirementChanges::default(),
             "a reply sent before node {EMPTY} came back empty retired it"
+        );
+    }
+
+    /// The reconciler took the retirement of node 2 and still writes it when
+    /// node 2 probes with an empty store, so the published set does not name
+    /// node 2 yet. The probe must lift the retirement that lands after it.
+    #[compio::test]
+    async fn given_a_retirement_being_written_when_its_node_probes_empty_should_lift_it_afterwards()
+    {
+        const ANSWERING: u8 = 0;
+        const WAITING: u8 = 1;
+        const LOST: u8 = 2;
+        let (shard, _inbox) = owner(0);
+        let consensus = VsrConsensus::new(
+            1,
+            WAITING,
+            3,
+            METADATA_GROUP,
+            Rc::clone(&shard.bus),
+            LocalPipeline::new(),
+        );
+        consensus.require_recovery_view();
+        consensus.set_incarnation(CHALLENGE);
+
+        let reply = recovery_frame(
+            PrepareProgressHeader::RECOVERY_REPLY,
+            ANSWERING,
+            0,
+            1 << LOST,
+        );
+        shard.note_retirement_frame(&consensus, reply.header());
+        let writing = shard.take_retirement_changes();
+        assert_eq!(writing.apply(0), 1 << LOST);
+
+        let empty = recovery_frame(
+            PrepareProgressHeader::RECOVERY_PROBE,
+            LOST,
+            PrepareProgressHeader::STORAGE_EMPTY,
+            0,
+        );
+        shard.note_retirement_frame(&consensus, empty.header());
+        shard
+            .bus
+            .set_retired_nodes(writing.apply(shard.bus.retired_nodes()));
+
+        assert_eq!(
+            shard
+                .take_retirement_changes()
+                .apply(shard.bus.retired_nodes()),
+            0,
+            "node {LOST} came back empty and stays retired"
         );
     }
 
