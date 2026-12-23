@@ -125,13 +125,63 @@ struct Follow {
     committed: Option<String>,
     /// A manifest whose commands this shard proposed, by its etag.
     proposed: Option<(String, PartitionManifest)>,
-    /// The etag of a manifest that the peer log refused. The shard reads it
-    /// again only once the etag changes.
-    refused: Option<String>,
+    /// A manifest the shard refused, which it reads again only once the
+    /// refusal stops applying, see [`RefusedManifest::still_applies`].
+    refused: Option<RefusedManifest>,
     /// When a listing first found an etag the partition has not committed,
     /// in microseconds since the Unix epoch.
     behind_since: Option<u64>,
     reading: bool,
+}
+
+/// A peer manifest a shard refused and the condition under which it reads it
+/// again.
+struct RefusedManifest {
+    /// The etag of the refused manifest. A manifest of another etag holds
+    /// other bytes, so it is read again.
+    etag: String,
+    /// The cluster the node followed when it refused the manifest's writer,
+    /// `None` for a refusal of the manifest's commands, which only its etag
+    /// invalidates. A writer the node does not follow is read again once the
+    /// node follows another cluster, under which the writer may match.
+    followed_cluster: Option<u128>,
+}
+
+impl RefusedManifest {
+    /// A refusal of the manifest `etag` whose writer the node does not follow
+    /// under `bracket`, so a later listing reads it again only once the etag
+    /// or the followed cluster changes.
+    const fn writer(bracket: IdentityBracket, etag: String) -> Self {
+        Self {
+            etag,
+            followed_cluster: match bracket {
+                IdentityBracket::Held(cluster_uid) => Some(cluster_uid),
+                IdentityBracket::Moved | IdentityBracket::Unread => None,
+            },
+        }
+    }
+
+    /// A refusal of the manifest `etag` that the shadow partition could not
+    /// turn into commands, which depends on the manifest's bytes alone, so a
+    /// later listing reads it again once the etag changes.
+    const fn command(etag: String) -> Self {
+        Self {
+            etag,
+            followed_cluster: None,
+        }
+    }
+
+    /// Whether the refusal of the manifest `etag` still stands while the node
+    /// follows `followed`, so the shard reads it no again. A writer refusal
+    /// holds while the node follows the cluster it named, and through an outage
+    /// that reads no identity; a command refusal depends on the etag alone.
+    fn still_applies(&self, etag: &str, followed: Option<u128>) -> bool {
+        self.etag == etag
+            && self
+                .followed_cluster
+                .zip(followed)
+                .is_none_or(|(refused, current)| refused == current)
+    }
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -198,6 +248,12 @@ where
             .map(|manifest| (manifest.namespace, manifest))
             .collect();
         let partitions = self.plane.partitions();
+        // The cluster the node follows on this peer now. A writer refusal that
+        // named a different cluster is read again once this changes.
+        let followed = {
+            let status = source.status.get();
+            status.identity.readable().filter(|_| status.serves_jobs())
+        };
         let mut follows = self.peer_manifest_follows.follows.borrow_mut();
         let mut reads = Vec::new();
         // A partition that left the listing, or whose primary moved away,
@@ -254,7 +310,12 @@ where
                 continue;
             }
             let _: &mut u64 = follow.behind_since.get_or_insert(now.as_micros());
-            if follow.reading || follow.refused.as_ref() == Some(&manifest.etag) {
+            if follow.reading
+                || follow
+                    .refused
+                    .as_ref()
+                    .is_some_and(|refused| refused.still_applies(&manifest.etag, followed))
+            {
                 continue;
             }
             follow.reading = true;
@@ -410,6 +471,7 @@ where
                 &finished.origin,
                 &manifest,
             ) {
+                follow.refused = Some(RefusedManifest::writer(finished.identity, finished.etag));
                 return;
             }
             let Some(partition) = self
@@ -446,7 +508,7 @@ where
                         %error,
                         "refused a peer manifest; the shadow partition keeps the log it has"
                     );
-                    follow.refused = Some(finished.etag);
+                    follow.refused = Some(RefusedManifest::command(finished.etag));
                     return;
                 }
             }
@@ -666,5 +728,32 @@ mod tests {
     fn given_a_manifest_without_a_writer_when_checking_the_writer_should_accept_it() {
         // An older-format manifest records no writer, which reads as 0.
         assert!(manifest_writer_followed(IdentityBracket::Held(FOLLOWED), 0));
+    }
+
+    #[test]
+    fn given_a_writer_refusal_when_the_etag_or_followed_cluster_changes_should_read_it_again() {
+        let refused = RefusedManifest {
+            etag: "e1".to_owned(),
+            followed_cluster: Some(FOLLOWED),
+        };
+        // The same manifest under the same followed cluster stays refused.
+        assert!(refused.still_applies("e1", Some(FOLLOWED)));
+        // An outage that reads no identity does not read it again.
+        assert!(refused.still_applies("e1", None));
+        // A new etag, or a new followed cluster, reads it again.
+        assert!(!refused.still_applies("e2", Some(FOLLOWED)));
+        assert!(!refused.still_applies("e1", Some(RETIRED)));
+    }
+
+    #[test]
+    fn given_a_command_refusal_when_only_the_etag_changes_should_read_it_again() {
+        let refused = RefusedManifest {
+            etag: "e1".to_owned(),
+            followed_cluster: None,
+        };
+        // A command refusal depends on the manifest's bytes alone.
+        assert!(refused.still_applies("e1", Some(FOLLOWED)));
+        assert!(refused.still_applies("e1", Some(RETIRED)));
+        assert!(!refused.still_applies("e2", Some(FOLLOWED)));
     }
 }
