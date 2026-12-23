@@ -55,11 +55,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// The primary index this replica names to clients and peers: that of the
-    /// current view, or `None` while this replica is that primary but ceded the
-    /// role at boot.
+    /// current view, or `None` while this replica is primary-by-index but is
+    /// not acting (ceded at boot, not in `Normal`, or behind a newer view).
     #[must_use]
     pub fn advertised_primary_node(&self) -> Option<u8> {
-        if self.has_ceded_primaryship() && self.is_primary() {
+        if self.is_primary() && (!self.is_acting_primary() || self.has_observed_newer_view()) {
             None
         } else {
             Some(self.primary_node(self.view()))

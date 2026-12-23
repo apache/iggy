@@ -212,6 +212,9 @@ impl MessageBus for NoopBus {
     ) -> Result<(), SendError> {
         Ok(())
     }
+    fn monotonic_micros(&self) -> u64 {
+        0
+    }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
 }
@@ -570,6 +573,40 @@ fn create_topic_request_with_options(
     message
 }
 
+/// Grant a fresh heartbeat quorum lease to a multi-voter metadata primary fixture.
+fn grant_metadata_quorum_lease<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    if consensus.replica_count() <= 1 || !consensus.is_primary() {
+        return;
+    }
+    for _ in 0..16 {
+        consensus.tick_clock().advance();
+        for action in consensus.tick(consensus::PlaneKind::Metadata) {
+            if let consensus::VsrAction::SendCommit {
+                view,
+                group,
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                for peer in (0..consensus.replica_count()).filter(|&r| r != consensus.replica()) {
+                    consensus.handle_commit_reply(&iggy_binary_protocol::CommitReplyEntry::new(
+                        group,
+                        consensus.partition_incarnation(),
+                        view,
+                        timestamp_monotonic,
+                        peer,
+                        consensus.configuration_epoch(),
+                    ));
+                }
+            }
+        }
+        if consensus.has_quorum_lease() {
+            return;
+        }
+    }
+    panic!("backup heartbeat replies must establish a fresh quorum lease");
+}
+
 fn placement_metadata() -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
     placement_metadata_with_bus(NoopBus)
 }
@@ -586,6 +623,7 @@ fn placement_metadata_with_bus<B: MessageBus>(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_metadata_quorum_lease(&consensus);
     let metadata = IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None);
     for client in 1..=3 {
         metadata
@@ -625,6 +663,9 @@ impl MessageBus for ClientSendSpyBus {
         _data: Frozen<MESSAGE_ALIGN>,
     ) -> Result<(), SendError> {
         Ok(())
+    }
+    fn monotonic_micros(&self) -> u64 {
+        0
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
@@ -881,6 +922,7 @@ async fn job_metadata(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_metadata_quorum_lease(&consensus);
     let md = Rc::new(IggyMetadata::new(
         Some(consensus),
         Some(journal),

@@ -143,6 +143,24 @@ fn given_a_geo_topic_partition_that_places_batches_when_its_primary_has_not_read
     assert!(partition.takes_placed_sends());
 }
 
+#[test]
+fn given_a_placing_partition_that_drains_for_a_handover_should_take_no_placed_send_until_it_ends() {
+    let mut partition = geo_partition();
+    partition.set_places_batches(true);
+    let (id, key, _scope) = partition.begin_topic_object_check(at(START)).unwrap();
+    partition.finish_topic_object_check(id, &Ok(Ok(TopicRead::Found(object(key)))), at(START));
+    assert!(partition.takes_placed_sends());
+
+    partition.begin_handover_drain(std::time::Instant::now() + std::time::Duration::from_secs(60));
+
+    assert!(
+        !partition.takes_placed_sends(),
+        "a send staged while draining would claim offsets under a view the cut moved past"
+    );
+    partition.end_handover_drain();
+    assert!(partition.takes_placed_sends());
+}
+
 #[compio::test]
 async fn given_a_read_that_did_not_find_a_live_topic_when_the_next_pass_runs_should_wait_and_keep_refusing()
  {

@@ -703,6 +703,7 @@ fn status_plan(
         && entry.operation_id == record.operation_id
         && entry.revisions == revisions
         && entry.context.available == context.available
+        && entry.context.sustained_unreachable == context.sustained_unreachable
         && entry.context.racks == context.racks
         && entry.context.primaries == context.primaries
         && entry.context.metadata_primary == context.metadata_primary
@@ -921,9 +922,7 @@ fn plan_replacement_recovery(
         inner.cluster.moves.values().find(|movement| {
             movement.waived_target(from) || movement.abandoned_replacement(from)
         })?;
-    if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
-        && !record.inflight.contains(&movement.operation_id)
-    {
+    if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT {
         return Some(PlacementPlan::Blocked(blocked(
             WireClusterBlocker::AwaitingMoves,
             None,

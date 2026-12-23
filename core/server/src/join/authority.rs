@@ -18,7 +18,9 @@
 use crate::shell::ServerShard;
 use ahash::AHashSet;
 use configs::server::ServerConfig;
-use consensus::{BootstrapEndpoint, GroupConfiguration, MetadataBootstrap, MetadataHandle};
+use consensus::{
+    BootstrapEndpoint, GroupConfiguration, MetadataBootstrap, MetadataHandle, is_caught_up_primary,
+};
 use iggy_common::ReplicaEndpoint;
 use iggy_common::{ClusterOperationState, StorageIncarnation};
 use message_bus::replica::auth;
@@ -58,11 +60,9 @@ enum Assessment {
 }
 
 impl Assessment {
-    fn at_seed(self, caught_up_primary: bool) -> Self {
+    fn at_seed(self, decides: bool) -> Self {
         match self {
-            Self::Bind | Self::Refuse(_) if !caught_up_primary => {
-                Self::Refuse(JoinRefusal::Unavailable)
-            }
+            Self::Bind | Self::Refuse(_) if !decides => Self::Refuse(JoinRefusal::Unavailable),
             assessment @ (Self::Accept { .. } | Self::Bind | Self::Refuse(_)) => assessment,
         }
     }
@@ -136,23 +136,29 @@ impl JoinAuthority for ServerJoinAuthority {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         }
         let streams = metadata.mux_stm.streams();
+        // A refusal ends the join, so it needs a primary that no newer view replaced.
+        let decides = metadata.consensus.as_ref().is_some_and(|consensus| {
+            is_caught_up_primary(consensus)
+                && consensus.has_quorum_lease()
+                && consensus.applied_view_start()
+        });
+        let certificate = |slot: u8| {
+            shard
+                .bus
+                .replica_handshake_ctx()
+                .and_then(|ctx| ctx.tls.as_deref())
+                .and_then(|tls| {
+                    tls.voter_certificates
+                        .get(usize::from(slot))
+                        .copied()
+                        .flatten()
+                })
+        };
         if request.operation_id == 0 {
-            if !metadata.is_caught_up_primary() {
+            if !decides {
                 return JoinDecision::Refused(JoinRefusal::Unavailable);
             }
             return streams.read(|inner| {
-                let certificate = |slot: u8| {
-                    shard
-                        .bus
-                        .replica_handshake_ctx()
-                        .and_then(|ctx| ctx.tls.as_deref())
-                        .and_then(|tls| {
-                            tls.voter_certificates
-                                .get(usize::from(slot))
-                                .copied()
-                                .flatten()
-                        })
-                };
                 let expected = inner
                     .cluster
                     .admissions
@@ -187,25 +193,11 @@ impl JoinAuthority for ServerJoinAuthority {
         }) {
             return JoinDecision::Refused(JoinRefusal::Consumed);
         }
-        match assess(record.as_ref(), request, self.cluster_id, now_us)
-            .at_seed(metadata.is_caught_up_primary())
-        {
+        match assess(record.as_ref(), request, self.cluster_id, now_us).at_seed(decides) {
             Assessment::Accept {
                 slot: accepted_slot,
                 endpoint,
             } => streams.read(|inner| {
-                let certificate = |slot: u8| {
-                    shard
-                        .bus
-                        .replica_handshake_ctx()
-                        .and_then(|ctx| ctx.tls.as_deref())
-                        .and_then(|tls| {
-                            tls.voter_certificates
-                                .get(usize::from(slot))
-                                .copied()
-                                .flatten()
-                        })
-                };
                 acceptance(
                     &inner.cluster,
                     &self.static_members,
@@ -413,16 +405,25 @@ fn acceptance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use consensus::BootstrapPhase;
-    use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
+    use crate::shell::{ServerMetadata, ServerMuxStateMachine};
+    use consensus::{BootstrapPhase, ConfigurationEpoch, LocalPipeline, ReplicaSet, VsrConsensus};
+    use iggy_common::{
+        ClusterNodeEndpoint, ClusterNodeId, IggyByteSize, JoinGrantSecret, JoinGrantVerifier,
+    };
+    use message_bus::IggyMessageBus;
     use message_bus::replica::auth::{
         ChannelBinding, JoinFrameSender, LinkExtension, LinkPlacement, ReplicaAuth, Transcript,
     };
     use message_bus::replica::join::{JOIN_DIALER_ID, JoinHello};
     use metadata::stm::cluster::{AdmissionState, MetadataTransitionRecord, StoredConfiguration};
+    use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
+    use server_common::sharding::{METADATA_GROUP, ShardId};
+    use shard::shards_table::PapayaShardsTable;
+    use shard::{PartitionConsensusConfig, ReplicaTopology, ShardIdentity};
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     const CLUSTER: u128 = 0x00C0_FFEE;
     const SECRET_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -486,6 +487,46 @@ mod tests {
             );
             assert_eq!(assessment.at_seed(true), Assessment::Refuse(refusal));
         }
+    }
+
+    /// Until a quorum answers it, a primary can miss an admission that a newer
+    /// view committed, so its refusal must not end the join.
+    #[compio::test]
+    async fn given_a_primary_without_a_quorum_lease_when_deciding_should_defer_to_another_seed() {
+        let shard = primary_shard();
+        let authority = ServerJoinAuthority::new(Rc::downgrade(&shard), &ServerConfig::default());
+        let removed_disk = JoinRequest {
+            operation_id: 0,
+            ..request(DISK)
+        };
+        let decisions = || {
+            [request(DISK), removed_disk.clone()].map(|request| {
+                match authority.decide(&request, None) {
+                    JoinDecision::Refused(refusal) => Some(refusal),
+                    JoinDecision::Pending
+                    | JoinDecision::Accepted(_)
+                    | JoinDecision::Removed(_) => None,
+                }
+            })
+        };
+        let consensus = shard.plane.metadata().consensus.as_ref().expect("metadata");
+        assert_eq!(
+            decisions(),
+            [const { Some(JoinRefusal::UnknownOperation) }; 2]
+        );
+
+        let configuration = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, 2]).expect("members"),
+            &[1, 2, 3].map(StorageIncarnation::from),
+        )
+        .expect("configuration");
+        consensus
+            .enter_configuration_in_place(configuration, 0)
+            .expect("a wider group");
+        consensus.mark_superblock_durable(0, 0);
+        assert!(is_caught_up_primary(consensus) && !consensus.has_quorum_lease());
+        assert_eq!(decisions(), [const { Some(JoinRefusal::Unavailable) }; 2]);
     }
 
     #[test]
@@ -764,5 +805,51 @@ mod tests {
 
     fn disk(incarnation: u128) -> StorageIncarnation {
         StorageIncarnation::from(incarnation)
+    }
+
+    /// Shard 0 of a one-node cluster, whose metadata holds no admission.
+    fn primary_shard() -> Rc<ServerShard> {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let consensus = VsrConsensus::new(
+            1,
+            0,
+            1,
+            METADATA_GROUP,
+            Rc::clone(&bus),
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let metadata = ServerMetadata::new(
+            Some(consensus),
+            None,
+            None,
+            None,
+            ServerMuxStateMachine::default(),
+            None,
+        );
+        let config = ServerConfig::default();
+        let partitions = IggyPartitions::new(
+            ShardId::new(0),
+            PartitionsConfig {
+                messages_required_to_save: iggy_common::DEFAULT_MESSAGES_REQUIRED_TO_SAVE,
+                size_of_messages_required_to_save: IggyByteSize::from(
+                    iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
+                ),
+                disk_io: config.partition.disk_io,
+                validate_checksum: config.partition.validate_checksum,
+                segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
+                preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
+                key_context: Arc::default(),
+                path_layout: PartitionPathLayout::default(),
+            },
+        );
+        Rc::new(ServerShard::without_inbox(
+            ShardIdentity::new(0, "join-authority-test".to_owned()),
+            Rc::clone(&bus),
+            metadata,
+            partitions,
+            PapayaShardsTable::new(),
+            PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 1), bus),
+        ))
     }
 }
