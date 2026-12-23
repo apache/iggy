@@ -375,7 +375,13 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         if self.fail_next_truncate.replace(false) {
             return Err(std::io::Error::other("injected journal truncation failure"));
         }
-        if ops.contains(&0) {
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted = ops.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted[0] == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "journal removal requires 1-based operations",
@@ -388,7 +394,7 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         let doomed: Vec<u64> = headers
             .keys()
             .copied()
-            .filter(|op| ops.contains(op))
+            .filter(|op| sorted.binary_search(op).is_ok())
             .collect();
         if doomed.is_empty() {
             return Ok(0);

@@ -219,6 +219,159 @@ fn given_an_unreadable_committed_body_when_a_later_committed_op_stays_above_it_s
     );
 }
 
+/// When a multi-op fault drops an unreadable committed op AND an unreadable op
+/// above `commit_max` while keeping a readable op above them, the hole above
+/// `commit_max` sits outside metadata repair. With the other backup down, the
+/// primary can commit that op only if the damaged backup admits the live
+/// retransmit linked by its resident upper neighbor.
+#[test]
+fn given_an_unreadable_op_above_commit_under_a_readable_op_when_retransmitted_should_refill_and_commit()
+ {
+    const GROUP_SIZE: u8 = 3;
+    const DAMAGED_BACKUP: u8 = 1;
+    const OTHER_BACKUP: u8 = 2;
+    static HIDE_PREPARES_FROM_OTHER: AtomicU64 = AtomicU64::new(u64::MAX);
+    static HIDE_ACKS_FROM_DAMAGED: AtomicU64 = AtomicU64::new(u64::MAX);
+    fn hide_prepares_from_other(packet: &Packet) -> bool {
+        prepare_for(packet, METADATA_GROUP)
+            .is_some_and(|prepare| prepare.op >= HIDE_PREPARES_FROM_OTHER.load(Ordering::Relaxed))
+    }
+    fn hide_acks_from_damaged(packet: &Packet) -> bool {
+        packet.message.header().command == Command::PrepareOk
+            && packet
+                .message
+                .try_as_typed::<iggy_binary_protocol::PrepareOkHeader>()
+                .is_ok_and(|ok| {
+                    ok.header().group == METADATA_GROUP
+                        && ok.header().op >= HIDE_ACKS_FROM_DAMAGED.load(Ordering::Relaxed)
+                })
+    }
+
+    let (mut sim, [client_a, client_b, client_c]) = three_client_cluster(0x5EED_1007, GROUP_SIZE);
+    let warm_op = create_stream(&mut sim, &client_a, "warm");
+    assert!(step_until_true(&mut sim, SETTLE_STEPS, |sim| {
+        (0..GROUP_SIZE).all(|node| applied(sim, node) == warm_op)
+    }));
+
+    let unreadable_committed = warm_op + 1;
+    let unreadable_above_commit = warm_op + 2;
+    let readable_above = warm_op + 3;
+
+    // Hold commits at `warm_op` while `DAMAGED_BACKUP` journals all three ops.
+    HIDE_PREPARES_FROM_OTHER.store(unreadable_committed, Ordering::Relaxed);
+    HIDE_ACKS_FROM_DAMAGED.store(unreadable_committed, Ordering::Relaxed);
+    hook_link(&mut sim, PRIMARY, OTHER_BACKUP, hide_prepares_from_other);
+    hook_link(
+        &mut sim,
+        DAMAGED_BACKUP,
+        OTHER_BACKUP,
+        hide_prepares_from_other,
+    );
+    hook_link(&mut sim, DAMAGED_BACKUP, PRIMARY, hide_acks_from_damaged);
+
+    for (client, name) in [
+        (&client_a, "unreadable-committed"),
+        (&client_b, "unreadable-above"),
+        (&client_c, "readable-tail"),
+    ] {
+        sim.submit_request(
+            client.client_id(),
+            PRIMARY,
+            client.create_stream(name).into_generic(),
+        );
+    }
+    assert!(step_until_true(&mut sim, SETTLE_STEPS, |sim| {
+        journaled_checksum(sim, DAMAGED_BACKUP, unreadable_committed).is_some()
+            && journaled_checksum(sim, DAMAGED_BACKUP, unreadable_above_commit).is_some()
+            && journaled_checksum(sim, DAMAGED_BACKUP, readable_above).is_some()
+    }));
+    assert_eq!(applied(&sim, DAMAGED_BACKUP), warm_op);
+    assert_eq!(
+        sim.metadata_consensus(usize::from(PRIMARY))
+            .unwrap()
+            .commit_max(),
+        warm_op
+    );
+
+    // Damage both `unreadable_committed` and `unreadable_above_commit` while
+    // keeping `readable_above` intact, and fail the single-op rewrite so
+    // `fallback_drop_unwalkable_ops` removes both in one `remove_ops` call.
+    let damaged_journal = &sim.replicas[usize::from(DAMAGED_BACKUP)].metadata_journal;
+    assert!(damaged_journal.forget_body(unreadable_committed));
+    assert!(damaged_journal.forget_body(unreadable_above_commit));
+    damaged_journal.fail_next_truncate();
+
+    // Let `OTHER_BACKUP` commit `unreadable_committed` only, then crash it so
+    // `DAMAGED_BACKUP` is the only backup that can commit `unreadable_above_commit`.
+    HIDE_PREPARES_FROM_OTHER.store(unreadable_above_commit, Ordering::Relaxed);
+    assert!(step_until_true(&mut sim, SETTLE_STEPS, |sim| {
+        sim.metadata_consensus(usize::from(PRIMARY))
+            .unwrap()
+            .commit_max()
+            == unreadable_committed
+    }));
+    sim.replica_crash(OTHER_BACKUP);
+
+    // Wait until `fallback_drop_unwalkable_ops` drops both `u1` (`<= commit_max`)
+    // and `u2` (`> commit_max`) while keeping `readable_above` resident.
+    assert!(step_until_true(&mut sim, SETTLE_STEPS, |sim| {
+        journaled_checksum(sim, DAMAGED_BACKUP, unreadable_above_commit).is_none()
+            && journaled_checksum(sim, DAMAGED_BACKUP, readable_above).is_some()
+            && sim
+                .metadata_consensus(usize::from(DAMAGED_BACKUP))
+                .unwrap()
+                .is_storage_recovering()
+    }));
+    assert_eq!(
+        sim.metadata_consensus(usize::from(PRIMARY))
+            .unwrap()
+            .commit_max(),
+        unreadable_committed,
+        "u2 must still be above commit_max when the hole is created"
+    );
+
+    // Release acks: `u2` sits above `commit_max` under resident `r3`, so
+    // metadata repair never requests it; `DAMAGED_BACKUP` must admit the
+    // primary's retransmitted `Prepare(u2)` via its linked neighbor `r3`, ack
+    // it, and let the group commit and apply through `readable_above`.
+    HIDE_ACKS_FROM_DAMAGED.store(u64::MAX, Ordering::Relaxed);
+    assert!(step_until_true(&mut sim, SETTLE_STEPS * 4, |sim| {
+        applied(sim, PRIMARY) >= readable_above && applied(sim, DAMAGED_BACKUP) >= readable_above
+    }));
+    assert_eq!(
+        journaled_checksum(&sim, DAMAGED_BACKUP, unreadable_above_commit),
+        journaled_checksum(&sim, PRIMARY, unreadable_above_commit)
+    );
+    assert_eq!(
+        journaled_checksum(&sim, DAMAGED_BACKUP, readable_above),
+        journaled_checksum(&sim, PRIMARY, readable_above)
+    );
+}
+
+fn three_client_cluster(seed: u64, group_size: u8) -> (Simulator, [SimClient; 3]) {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let clients = [SimClient::new(1), SimClient::new(2), SimClient::new(3)];
+    let network_opts = packet::PacketSimulatorOptions {
+        node_count: group_size,
+        client_count: 3,
+        seed,
+        ..packet::PacketSimulatorOptions::default()
+    };
+    let mut sim = Simulator::new(
+        usize::from(group_size),
+        clients.iter().map(SimClient::client_id),
+        network_opts,
+    );
+    for client in &clients {
+        sim.register_client_with_primary(client);
+    }
+    (sim, clients)
+}
+
 /// Create the stream `name` through [`PRIMARY`] and return its committed op.
 fn create_stream(sim: &mut Simulator, client: &SimClient, name: &str) -> u64 {
     let reply = tests::submit_and_wait_for_reply(

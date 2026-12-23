@@ -782,3 +782,40 @@ async fn given_a_checkpointed_entry_after_a_live_entry_in_same_slot_when_reopeni
     assert_eq!(reopened.header(3).map(|h| h.op), Some(3));
     assert_live_entries(&reopened, &[op_4_copy]).await;
 }
+
+/// `remove_ops` sorts and deduplicates its target list before rewriting, rejects
+/// op 0, and treats an empty list as a no-op.
+#[compio::test]
+async fn given_unsorted_and_duplicate_ops_when_removing_ops_should_remove_matching_entries() {
+    const BODY: usize = 64;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    let mut entries = Vec::new();
+    let mut parent = 0;
+    for op in 1..=5 {
+        let entry = make_identity_sealed_prepare(op, BODY, parent);
+        parent = entry.header().checksum;
+        entries.push(entry.deep_copy());
+        journal.append(entry).await.unwrap();
+    }
+
+    assert_eq!(journal.remove_ops(&[]).await.unwrap(), 0);
+    assert_eq!(
+        journal.remove_ops(&[3, 0, 1]).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(journal.remove_ops(&[4, 2, 4, 99]).await.unwrap(), 2);
+    drop(journal);
+
+    let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+    assert_live_entries(
+        &reopened,
+        &[
+            entries[0].deep_copy(),
+            entries[2].deep_copy(),
+            entries[4].deep_copy(),
+        ],
+    )
+    .await;
+}

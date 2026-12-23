@@ -30,7 +30,8 @@ use consensus::{
     verify_prepare_integrity,
 };
 use iggy_binary_protocol::{
-    Command, ConsensusHeader, PrepareHeader, PrepareOkHeader, RoutedRequestHeader,
+    CHECKSUM_UNSEALED, Command, ConsensusHeader, PrepareHeader, PrepareOkHeader,
+    RoutedRequestHeader,
 };
 
 use journal::superblock::SuperblockStore;
@@ -583,9 +584,10 @@ where
     /// next", which is what this check is for, and the hash-chain verification
     /// is stated against it too. A prepare at or below the head that this
     /// replica already holds was re-acked and returned above. What reaches here
-    /// is the next op or a gap, and not every gap is fillable: metadata repair
-    /// covers only `commit_min + 1 ..= commit_max`, so an interior hole below
-    /// the head and a forward gap above `commit_max` both sit outside it.
+    /// is the next op, a linked interior hole, or a gap: metadata repair covers
+    /// only `commit_min + 1 ..= commit_max`, so an unreadable op dropped above
+    /// `commit_max` under a readable op can only be refilled by a live
+    /// retransmit whose hash chain links to a resident neighbor.
     fn drops_backup_gap(
         &self,
         consensus: &VsrConsensus<B>,
@@ -603,6 +605,9 @@ where
         if header.op == journal_head + 1 {
             return false;
         }
+        if !superseded && fills_linked_interior_hole(handle, header, journal_head) {
+            return false;
+        }
         warn!(
             target: "iggy.metadata.diag",
             plane = "metadata",
@@ -616,6 +621,35 @@ where
             .set(self.prepare_gap_drops.get().saturating_add(1));
         true
     }
+}
+
+/// Whether `header` fills an interior hole (`snapshot_op < header.op < journal_head`)
+/// whose hash chain links to a resident neighbor (`op - 1` or `op + 1`) without
+/// contradicting either resident neighbor.
+fn fills_linked_interior_hole<J>(handle: &J, header: &PrepareHeader, journal_head: u64) -> bool
+where
+    J: Journal<Header = PrepareHeader>,
+{
+    if header.op <= handle.snapshot_op() || header.op >= journal_head {
+        return false;
+    }
+    let links = |child: &PrepareHeader, parent: &PrepareHeader| {
+        (child.checksum != CHECKSUM_UNSEALED && parent.checksum != CHECKSUM_UNSEALED)
+            .then_some(child.parent == parent.checksum)
+    };
+    let below = handle
+        .previous_header(header)
+        .and_then(|below| links(header, &below));
+    let above = header
+        .op
+        .checked_add(1)
+        .and_then(|op| usize::try_from(op).ok())
+        .and_then(|slot| handle.header(slot))
+        .and_then(|above| links(&above, header));
+    if below == Some(false) || above == Some(false) {
+        return false;
+    }
+    below == Some(true) || above == Some(true)
 }
 
 enum SlotPrep {

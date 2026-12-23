@@ -46,6 +46,11 @@ const HEADER_SIZE: usize = size_of::<PrepareHeader>();
 /// multi-GiB allocation during the WAL scan.
 const MAX_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
 
+/// Maximum bytes copied per contiguous read/write extent during a WAL rewrite.
+/// Mirrors `partition_journal::REWRITE_EXTENT_BYTES`. A single entry larger
+/// than this ceiling is copied in its own extent.
+const REWRITE_EXTENT_BYTES: usize = 256 * 1024;
+
 /// `checksum_body` of an entry no producer sealed: written by a build predating
 /// body sealing, or replicated from a primary predating it (backups journal the
 /// header verbatim, so the zero travels along). Indistinguishable from
@@ -586,6 +591,16 @@ struct RewriteStages {
     rename: &'static str,
     sync_parent: &'static str,
     reopen: &'static str,
+}
+
+/// Whether [`PrepareJournal::rewrite_wal`] re-verifies each copied entry's
+/// header and body checksum before writing the replacement file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RewriteVerification {
+    /// Re-verify every retained entry against the index and checksums.
+    VerifyEntries,
+    /// Skip re-hashing entries the opening scan just verified.
+    AlreadyScanned,
 }
 
 impl RewriteStages {
@@ -1145,6 +1160,7 @@ where
         &self,
         live: &[(PrepareHeader, u64)],
         stages: &RewriteStages,
+        verification: RewriteVerification,
     ) -> io::Result<()> {
         let wal_path = self.storage.path();
         let storage = self.storage.storage();
@@ -1157,15 +1173,48 @@ where
         let prepared = async {
             let mut write_pos: u64 = 0;
             let mut aligned = Owned::<16>::zeroed(HEADER_SIZE);
-            for (header, old_offset) in live {
-                let bytes = self
-                    .storage
-                    .read_at(*old_offset, header.size as usize)
-                    .await?;
-                verify_retained_entry_bytes(header, &bytes, *old_offset, &mut aligned)?;
-                let _charge = DISK_USAGE.charge(u64::from(header.size));
+            let mut remaining = live;
+            while let Some((first_header, first_offset)) = remaining.first() {
+                let mut size = first_header.size as usize;
+                let mut count = 1;
+                for (header, offset) in &remaining[1..] {
+                    let entry_size = header.size as usize;
+                    if size.saturating_add(entry_size) > REWRITE_EXTENT_BYTES
+                        || first_offset.checked_add(size as u64) != Some(*offset)
+                    {
+                        break;
+                    }
+                    size += entry_size;
+                    count += 1;
+                }
+                let (extent, rest) = remaining.split_at(count);
+                let bytes = self.storage.read_at(*first_offset, size).await?;
+                if bytes.len() != size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "journal extent at offset {first_offset} has {} bytes, expected {size}",
+                            bytes.len(),
+                        ),
+                    ));
+                }
+                if verification == RewriteVerification::VerifyEntries {
+                    let mut slice_pos = 0;
+                    for (header, old_offset) in extent {
+                        let entry_len = header.size as usize;
+                        verify_retained_entry_bytes(
+                            header,
+                            &bytes[slice_pos..slice_pos + entry_len],
+                            *old_offset,
+                            &mut aligned,
+                        )?;
+                        slice_pos += entry_len;
+                    }
+                }
+                let _charge = DISK_USAGE.charge(size as u64);
                 tmp.write(write_pos, bytes).await?;
-                write_pos += u64::from(header.size);
+                write_pos += size as u64;
+                remaining = rest;
             }
             tmp.sync().await
         }
@@ -1268,7 +1317,12 @@ where
         if live.is_empty() {
             return Ok(());
         }
-        self.rewrite_wal(&live, &RewriteStages::RECOVERY).await?;
+        self.rewrite_wal(
+            &live,
+            &RewriteStages::RECOVERY,
+            RewriteVerification::AlreadyScanned,
+        )
+        .await?;
         self.apply_rewritten_index(&live, |_| false);
         Ok(())
     }
@@ -1294,8 +1348,12 @@ where
             return Ok(0);
         }
 
-        self.rewrite_wal(&live, &RewriteStages::TRUNCATE_FROM)
-            .await?;
+        self.rewrite_wal(
+            &live,
+            &RewriteStages::TRUNCATE_FROM,
+            RewriteVerification::VerifyEntries,
+        )
+        .await?;
 
         // `snapshot_op` is deliberately untouched.
         self.apply_rewritten_index(&live, &mut remove);
@@ -1357,16 +1415,20 @@ where
     }
 
     async fn remove_ops(&self, ops: &[u64]) -> io::Result<usize> {
-        if ops.contains(&0) {
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted = ops.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted[0] == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "journal removal requires 1-based operations",
             ));
         }
-        if ops.is_empty() {
-            return Ok(0);
-        }
-        self.remove_matching(|op| ops.contains(&op)).await
+        self.remove_matching(|op| sorted.binary_search(&op).is_ok())
+            .await
     }
 
     type Header = PrepareHeader;
@@ -1458,7 +1520,12 @@ where
 
         let (live, drained) = self.partition_entries(|op| ops.contains(&op));
 
-        self.rewrite_wal(&live, &RewriteStages::DRAIN).await?;
+        self.rewrite_wal(
+            &live,
+            &RewriteStages::DRAIN,
+            RewriteVerification::VerifyEntries,
+        )
+        .await?;
 
         // Advance the snapshot watermark only AFTER `rewrite_wal` made the
         // new WAL durable. Advancing earlier would leave `snapshot_op` past

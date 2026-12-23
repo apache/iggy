@@ -365,3 +365,68 @@ fn given_both_fsync_and_truncate_failing_when_process_restarts_then_power_fails_
         assert_ops(&open(&storage).await.unwrap(), &[1, 2]).await;
     });
 }
+
+/// The recovery rewrite copies contiguous entries in large extents rather than
+/// issuing one read and write per entry, and still splits extents cleanly across
+/// the extent ceiling, oversized entries, and non-contiguous physical layouts.
+#[test]
+fn given_contiguous_and_disjoint_entries_when_reopening_should_copy_wal_in_extents() {
+    run(async {
+        let storage = metadata_directory().await;
+        let journal = open(&storage).await.unwrap();
+        let mut parent = 0;
+        for op in 1..=20_u8 {
+            let entry = prepare_with_payload(u64::from(op), parent, &[op; 64]);
+            parent = entry.header().checksum;
+            journal.append(entry).await.unwrap();
+        }
+        drop(journal);
+
+        storage.clear_trace();
+        let reopened = open(&storage).await.unwrap();
+        let writes = storage
+            .trace()
+            .iter()
+            .filter(|op| **op == StorageOperation::Write)
+            .count();
+        assert_eq!(
+            writes, 1,
+            "20 small contiguous entries must copy in one recovery extent"
+        );
+        let expected: Vec<u64> = (1..=20).collect();
+        assert_ops(&reopened, &expected).await;
+
+        // Also cover extent-size splits, an oversized entry (> 256 KiB), and a
+        // physical discontinuity (op 26 appended before op 25).
+        let mut parent = reopened.header(20).unwrap().checksum;
+        for op in 21..=23_u8 {
+            let payload = vec![op; 100 * 1024];
+            let entry = prepare_with_payload(u64::from(op), parent, &payload);
+            parent = entry.header().checksum;
+            reopened.append(entry).await.unwrap();
+        }
+        let oversized_payload = vec![24; 300 * 1024];
+        let oversized = prepare_with_payload(24, parent, &oversized_payload);
+        let op25 = prepare_with_payload(25, oversized.header().checksum, &[25; 64]);
+        let op26 = prepare_with_payload(26, op25.header().checksum, &[26; 64]);
+        reopened.append(oversized).await.unwrap();
+        reopened.append(op26).await.unwrap();
+        reopened.append(op25).await.unwrap();
+        drop(reopened);
+
+        storage.clear_trace();
+        let reopened = open(&storage).await.unwrap();
+        let writes = storage
+            .trace()
+            .iter()
+            .filter(|op| **op == StorageOperation::Write)
+            .count();
+        // Extents: [1..=22 (~206 KiB)], [23 (~100 KiB)], [24 (~300 KiB)], [25], [26].
+        assert_eq!(
+            writes, 5,
+            "recovery rewrite must split on extent ceiling, oversized entry, and offset jumps"
+        );
+        let expected: Vec<u64> = (1..=26).collect();
+        assert_ops(&reopened, &expected).await;
+    });
+}

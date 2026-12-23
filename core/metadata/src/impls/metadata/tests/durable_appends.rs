@@ -232,6 +232,169 @@ async fn given_pipelined_primary_prepares_when_view_persist_fails_should_unwind_
     assert!(!consensus.pipeline_holds_entry(second_op, second_checksum));
 }
 
+/// An unreadable op dropped above `commit_max` under a readable op leaves an
+/// interior hole that repair never requests. A retransmitted prepare of the
+/// current view must be admitted when a resident neighbor's hash chain links to
+/// it (both neighbors, only the upper neighbor, or only the lower neighbor).
+#[compio::test]
+async fn given_an_interior_hole_above_commit_when_a_linked_prepare_arrives_should_admit_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), false).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    assert!(consensus.is_follower());
+
+    // Build a 4-op suffix in `ADOPTED_VIEW` on top of the transferred WAL.
+    let base_op = TRANSFER_RECEIVER_HEAD;
+    let mut parent = metadata
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(HEAD)
+        .unwrap()
+        .checksum;
+    let mut suffix = Vec::new();
+    for offset in 1..=4_u64 {
+        let op = base_op + offset;
+        let prepare = metadata
+            .prepare_request(create_stream_request(1, op, &format!("linked-{op}")))
+            .expect("CreateStream is client-allowed")
+            .transmute_header(|header: PrepareHeader, slot: &mut PrepareHeader| {
+                *slot = PrepareHeader {
+                    op,
+                    view: ADOPTED_VIEW,
+                    commit: 0,
+                    parent,
+                    ..header
+                };
+                slot.checksum = slot.identity_checksum();
+            });
+        parent = prepare.header().checksum;
+        suffix.push(prepare.clone());
+        metadata.on_replicate(prepare).await;
+    }
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let tail_op = base_op + 4;
+    assert_eq!(journal.last_op(), Some(tail_op));
+    assert_eq!(consensus.sequencer().current_sequence(), tail_op);
+
+    // Case 1: single hole with both neighbors resident (drop op + 2).
+    let hole_op = base_op + 2;
+    let hole_slot = HEAD + 2;
+    journal.remove_ops(&[hole_op]).await.unwrap();
+    assert!(journal.header(hole_slot).is_none());
+    metadata.on_replicate(suffix[1].clone()).await;
+    assert_eq!(
+        journal.header(hole_slot).map(|h| h.checksum),
+        Some(suffix[1].header().checksum),
+        "hole with both linked neighbors must be admitted"
+    );
+
+    // Case 2: two consecutive holes (op + 1 and op + 2); refill op + 2 first
+    // (only upper neighbor op + 3 links to it), then refill op + 1 (both link).
+    journal
+        .remove_ops(&[base_op + 1, base_op + 2])
+        .await
+        .unwrap();
+    metadata.on_replicate(suffix[1].clone()).await;
+    assert_eq!(
+        journal.header(hole_slot).map(|h| h.checksum),
+        Some(suffix[1].header().checksum),
+        "hole linked only by its resident upper neighbor must be admitted"
+    );
+
+    // Case 3: refill op + 2 again with only lower neighbor resident (drop op + 2 and op + 3).
+    metadata.on_replicate(suffix[0].clone()).await;
+    journal
+        .remove_ops(&[base_op + 2, base_op + 3])
+        .await
+        .unwrap();
+    metadata.on_replicate(suffix[1].clone()).await;
+    assert_eq!(
+        journal.header(hole_slot).map(|h| h.checksum),
+        Some(suffix[1].header().checksum),
+        "hole linked only by its resident lower neighbor must be admitted"
+    );
+
+    assert_eq!(metadata.take_prepare_gap_drops(), 0);
+    assert_eq!(journal.last_op(), Some(tail_op));
+    assert_eq!(consensus.sequencer().current_sequence(), tail_op);
+}
+
+/// An interior hole must still refuse a prepare whose hash chain contradicts a
+/// resident neighbor or has no resident neighbor linking to it.
+#[compio::test]
+async fn given_an_interior_hole_above_commit_when_an_unlinked_prepare_arrives_should_drop_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), false).await;
+    let base_op = TRANSFER_RECEIVER_HEAD;
+    let mut parent = metadata
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(HEAD)
+        .unwrap()
+        .checksum;
+    let mut suffix = Vec::new();
+    for offset in 1..=4_u64 {
+        let op = base_op + offset;
+        let prepare = metadata
+            .prepare_request(create_stream_request(1, op, &format!("unlinked-{op}")))
+            .expect("CreateStream is client-allowed")
+            .transmute_header(|header: PrepareHeader, slot: &mut PrepareHeader| {
+                *slot = PrepareHeader {
+                    op,
+                    view: ADOPTED_VIEW,
+                    commit: 0,
+                    parent,
+                    ..header
+                };
+                slot.checksum = slot.identity_checksum();
+            });
+        parent = prepare.header().checksum;
+        suffix.push(prepare.clone());
+        metadata.on_replicate(prepare).await;
+    }
+    let journal = metadata.journal.as_ref().unwrap().handle();
+
+    // Conflicting prepare at op + 2: chains to op + 1, but contradicts resident op + 3.
+    let conflicting = metadata
+        .prepare_request(create_stream_request(1, base_op + 2, "fork-stream"))
+        .expect("CreateStream is client-allowed")
+        .transmute_header(|header: PrepareHeader, slot: &mut PrepareHeader| {
+            *slot = PrepareHeader {
+                op: base_op + 2,
+                view: ADOPTED_VIEW,
+                commit: 0,
+                parent: suffix[0].header().checksum,
+                ..header
+            };
+            slot.checksum = slot.identity_checksum();
+        });
+    let hole_slot = HEAD + 2;
+    journal.remove_ops(&[base_op + 2]).await.unwrap();
+    metadata.on_replicate(conflicting).await;
+    assert!(
+        journal.header(hole_slot).is_none(),
+        "prepare contradicting its resident upper neighbor must be dropped"
+    );
+    assert_eq!(metadata.take_prepare_gap_drops(), 1);
+
+    // Isolated hole (op + 1, op + 2, op + 3 all missing under resident op + 4):
+    // op + 2 has no resident neighbor to link to.
+    journal
+        .remove_ops(&[base_op + 1, base_op + 2, base_op + 3])
+        .await
+        .unwrap();
+    metadata.on_replicate(suffix[1].clone()).await;
+    assert!(
+        journal.header(hole_slot).is_none(),
+        "hole with no resident neighbor must be dropped"
+    );
+    assert_eq!(metadata.take_prepare_gap_drops(), 1);
+}
+
 /// The write of [`transfer_receiver`] used slot A. Refuse the atomic rename
 /// into slot B.
 fn refuse_the_next_superblock_write(data_dir: &Path) {
