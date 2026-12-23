@@ -34,35 +34,38 @@ pub enum SourceCopyDuty {
     Release(Box<MoveRecord>),
 }
 
+/// Whether node `self_node` still owes a copy for the move `record`: it is a
+/// source-only node that has not released, and the phase keeps the copy on it.
+/// Borrows the record so a reconciler pass can filter the active moves without
+/// cloning each one.
+#[must_use]
+pub fn owes_source_copy(record: &MoveRecord, self_node: u8) -> bool {
+    let node = node_mask(&[self_node]);
+    if record.source_only_nodes() & node == 0 || record.released_nodes & node != 0 {
+        return false;
+    }
+    match record.phase {
+        MovePhase::Confirmed { .. } => true,
+        MovePhase::Staging
+        | MovePhase::Cancelling
+        | MovePhase::CutCommitted { .. }
+        | MovePhase::Abandoned => {
+            record.holds_retained_donors() && record.retained_donors.contains_key(&self_node)
+        }
+        MovePhase::Completed => false,
+    }
+}
+
 /// The duty of node `self_node` for its copy of the partition `record` moves.
 #[must_use]
 pub fn copy_duty(record: MoveRecord, self_node: u8) -> SourceCopyDuty {
-    let node = node_mask(&[self_node]);
-    if record.source_only_nodes() & node == 0 || record.released_nodes & node != 0 {
+    if !owes_source_copy(&record, self_node) {
         return SourceCopyDuty::None;
     }
-    match record.phase {
-        MovePhase::Confirmed { .. } => {
-            if record.targets_settled() {
-                SourceCopyDuty::Release(Box::new(record))
-            } else {
-                SourceCopyDuty::Hold
-            }
-        }
-        MovePhase::Staging
-        | MovePhase::Cancelling
-        | MovePhase::CutCommitted { .. }
-        | MovePhase::Abandoned
-            if record.holds_retained_donors()
-                && record.retained_donors.contains_key(&self_node) =>
-        {
-            SourceCopyDuty::Hold
-        }
-        MovePhase::Staging
-        | MovePhase::Cancelling
-        | MovePhase::CutCommitted { .. }
-        | MovePhase::Completed
-        | MovePhase::Abandoned => SourceCopyDuty::None,
+    if matches!(record.phase, MovePhase::Confirmed { .. }) && record.targets_settled() {
+        SourceCopyDuty::Release(Box::new(record))
+    } else {
+        SourceCopyDuty::Hold
     }
 }
 

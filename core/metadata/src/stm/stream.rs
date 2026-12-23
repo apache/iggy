@@ -330,15 +330,17 @@ pub struct PartitionReplication {
     pub below_write_quorum: usize,
 }
 
-/// When each committed partition, by namespace and incarnation, was first
-/// found without a report, kept by the metadata primary from one
-/// [`Streams::partition_replication`] pass to the next.
+/// When each committed partition, by namespace, incarnation and configuration
+/// epoch, was first found without a report, kept by the metadata primary from
+/// one [`Streams::partition_replication`] pass to the next. The epoch keeps a
+/// partition that moved from inheriting the timestamp of its prior epoch, which
+/// would raise a false alarm before its new primary reports.
 #[derive(Debug, Default)]
 struct UnreportedPartitions {
-    since: AHashMap<(u64, u64), Instant>,
+    since: AHashMap<(u64, u64, u64), Instant>,
     /// The last pass's entries this pass has not found without a report yet.
     /// The end of the pass drops the rest, of partitions deleted or reported.
-    previous: AHashMap<(u64, u64), Instant>,
+    previous: AHashMap<(u64, u64, u64), Instant>,
 }
 
 /// A [`Streams::partition_replication`] pass, kept by the metadata primary

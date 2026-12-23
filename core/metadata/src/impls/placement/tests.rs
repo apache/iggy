@@ -1047,6 +1047,63 @@ fn given_a_full_receiver_and_an_offline_node_when_placing_two_copies_should_use_
 }
 
 #[test]
+fn given_a_topic_without_a_factor_when_too_few_nodes_are_ready_should_refuse() {
+    let mut placement = PlacementState::default();
+    // Node 2 is down and node 0 is draining, so node 1 is the only node that
+    // can both lead and acknowledge a write.
+    placement.observe_replicas(0, &[true, true, false], 0, 0, None);
+    let mut counts = PlacementCounts::new(3);
+    counts.draining = node_mask(&[0]);
+    assert_eq!(
+        placement.select(&mut counts, 0, None),
+        Err(IggyError::TransientNotAccepted),
+        "an all-nodes topic needs a write quorum of ready or confirmed nodes"
+    );
+}
+
+#[test]
+fn given_a_topic_without_a_factor_when_a_write_quorum_is_ready_should_place_it() {
+    let mut placement = PlacementState::default();
+    placement.observe_replicas(0, &[true, true, false], 0, 0, None);
+    let mut counts = PlacementCounts::new(3);
+    assert_eq!(
+        placement.select(&mut counts, 0, None),
+        Ok((Vec::new(), 0)),
+        "two ready nodes of three meet the write quorum"
+    );
+}
+
+#[test]
+fn given_sparse_voters_after_removal_when_placing_an_all_nodes_topic_should_count_only_the_active_voters()
+ {
+    let mut inner = StreamsInner::default();
+    inner.cluster.metadata_configuration = Some(StoredConfiguration {
+        epoch: 1,
+        members: vec![1, 2, 7],
+        incarnations: vec![11.into(), 12.into(), 17.into()],
+    });
+    let streams = Streams::from(inner);
+    let mut placement = PlacementState::default();
+    // Voters 1 and 2 are ready, voter 7 is not, so two of the three active
+    // voters can acknowledge a write. The write quorum of three voters is two;
+    // counting the five retired slots would raise it above the two ready ones.
+    placement.observe_replicas(
+        3,
+        &[false, true, true, false, false, false, false, false],
+        0,
+        0,
+        None,
+    );
+    let mut counts = placement.committed_counts(&streams, 3);
+    assert_eq!(counts.active_voters, 3, "slots 0, 3, 4, 5 and 6 retired");
+    assert_eq!(
+        placement.select(&mut counts, 3, None),
+        Ok((Vec::new(), 1)),
+        "two ready voters of three meet an all-nodes write quorum over the active voters"
+    );
+}
+
+#[test]
 fn given_imbalance_outside_a_group_when_rebalancing_should_move_only_to_a_member() {
     const NODES: u8 = 5;
     let streams = Streams::default();
@@ -1076,6 +1133,7 @@ fn given_imbalance_outside_a_group_when_rebalancing_should_move_only_to_a_member
             primaries: vec![4, 0, 0, 0, 0],
             replicas: vec![4, 4, 4, 0, 0],
             draining: 0,
+            active_voters: 5,
         }
     );
 
@@ -1233,6 +1291,7 @@ fn given_a_draining_node_when_placing_should_give_it_no_new_partition() {
         primaries: vec![0, 5, 5],
         replicas: vec![0, 5, 5],
         draining,
+        active_voters: 3,
     };
     let placement = PlacementState::default();
     assert_eq!(
@@ -1260,6 +1319,7 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
         primaries: vec![0, 5, 5],
         replicas: vec![0; 3],
         draining: 0,
+        active_voters: 3,
     };
     let mut placement = PlacementState::default();
     assert_eq!(
@@ -1452,6 +1512,7 @@ fn given_a_partition_create_in_the_pipeline_when_remembering_should_reserve_unti
         primaries: vec![5, 0, 1],
         replicas: vec![1, 2, 3],
         draining: 0,
+        active_voters: 3,
     };
     placement
         .add_reservation(create_partitions.header(), &mut counts)
@@ -1462,6 +1523,7 @@ fn given_a_partition_create_in_the_pipeline_when_remembering_should_reserve_unti
             primaries: vec![6, 2, 1],
             replicas: vec![3, 4, 5],
             draining: 0,
+            active_voters: 3,
         }
     );
     let mut replaced = *create_partitions.header();
@@ -1559,6 +1621,7 @@ fn given_each_operation_when_remembering_should_reserve_only_the_partitions_it_a
             primaries: vec![1, 1, 0],
             replicas: vec![2, 2, 2],
             draining: 0,
+            active_voters: 3,
         }
     );
 }

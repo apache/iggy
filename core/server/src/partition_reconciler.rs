@@ -259,6 +259,7 @@ use consumer_groups::{partition_maintenance_request, reconcile_group_offsets};
 pub use consumer_groups::{reconcile_consumer_group_offsets, reconcile_pending_revocations};
 pub use copy_duties::{
     MountedCopy, MountedRole, SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy,
+    owes_source_copy,
 };
 use prior_life::{ChainWait, PriorLife, load_prior_life, recovery_plan_of, tail_page_reader};
 use storage_revision::finish_storage_revision;
@@ -982,7 +983,7 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
 
     report_static_disk(ctx, dates);
     forget_finished_reports(ctx);
-    announce_incoming_copies(ctx);
+    announce_move_copies(ctx);
     let partition_may_be_gone = fold_changes(ctx).await;
     metrics.set_partitions_awaiting_load(partitions_awaiting_load(ctx));
     let mut counters = PassCounters::default();
@@ -1625,13 +1626,22 @@ async fn reconcile_namespace(
         Some(target) => Box::pin(reconcile_target(ctx, dates, ns, target, counters, loads)).await,
         None => match source_copy_duty(ctx, ns) {
             SourceCopyDuty::Hold => Convergence::Pending,
+            SourceCopyDuty::Release(_) if ctx.partition_shards.shard_for(&ns) != ctx.shard.id => {
+                // A node's shards share one on-disk root for a partition, so
+                // only the shard that owns the namespace tears the released copy
+                // down and reports the release: a peer shard reporting first
+                // would complete the move while the files are still on disk. The
+                // peer still clears any routing row it kept for the copy, so a
+                // released source does not wait on the repair sweep for that row.
+                reconcile_ghost(ctx, ns, counters, false).await
+            }
             SourceCopyDuty::Release(record) => {
-                if reconcile_ghost(ctx, ns, counters).await == Convergence::Converged {
+                if reconcile_ghost(ctx, ns, counters, true).await == Convergence::Converged {
                     report_release(ctx, dates, &record);
                 }
                 Convergence::Pending
             }
-            SourceCopyDuty::None => reconcile_ghost(ctx, ns, counters).await,
+            SourceCopyDuty::None => reconcile_ghost(ctx, ns, counters, false).await,
         },
     }
 }
@@ -1715,17 +1725,33 @@ fn report_static_disk(ctx: &ReconcilerCtx, dates: StorageDates) {
         ));
 }
 
-/// Puts the partitions that a move brings to this node in the work set. A
-/// move stages its incoming copies before it changes any committed
-/// assignment, so no partition change announces them.
-fn announce_incoming_copies(ctx: &ReconcilerCtx) {
-    let moves = ctx.shard.plane.metadata().mux_stm.streams().active_moves();
-    ctx.add_announced(
-        moves
-            .iter()
-            .filter(|record| incoming_copy(record, ctx.self_replica_id))
-            .map(|record| IggyNamespace::from_raw(record.namespace)),
-    );
+/// Puts the move copies this node is responsible for in the work set, in one
+/// borrowing pass over the active moves. A move stages its incoming copies
+/// before it changes any committed assignment, and a confirmed move drops the
+/// donor from the committed assignment before the donor releases its copy, so
+/// neither a committed target nor a partition change names these copies; only
+/// this pass returns them to the work set so their build, or the release
+/// teardown and report, can run. A source copy announces on the shard that owns
+/// the namespace, the one that tears the copy down and reports its release; a
+/// peer shard would only find it had nothing to tear down.
+fn announce_move_copies(ctx: &ReconcilerCtx) {
+    let self_node = ctx.self_replica_id;
+    let mut namespaces = Vec::new();
+    ctx.shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .for_each_active_move(|record| {
+            let ns = IggyNamespace::from_raw(record.namespace);
+            if incoming_copy(record, self_node)
+                || (owes_source_copy(record, self_node)
+                    && ctx.partition_shards.shard_for(&ns) == ctx.shard.id)
+            {
+                namespaces.push(ns);
+            }
+        });
+    ctx.add_announced(namespaces);
 }
 
 /// Drops the report times of operations no longer in progress.
@@ -2556,6 +2582,7 @@ async fn reconcile_ghost(
     ctx: &ReconcilerCtx,
     ns: IggyNamespace,
     counters: &mut PassCounters,
+    source_release: bool,
 ) -> Convergence {
     let partitions = ctx.shard.plane.partitions();
 
@@ -2577,15 +2604,19 @@ async fn reconcile_ghost(
     //   * Files without a partition or a tombstone: a namespace boot left
     //     unbuilt, or one a failed build left.
     let unbuilt = ctx.unbuilt_owned.borrow().contains_key(&ns);
-    if unbuilt && ctx.shard.has_staged_insert_owned(ns) {
-        // The pump must install the staged copy before teardown can drain its writers.
+    if (unbuilt || source_release) && ctx.shard.has_staged_insert_owned(ns) {
+        // The pump must install the staged copy before teardown can drain its
+        // writers. A confirmed move can stage a fresh donor rebuild after its
+        // `ConfirmRemove`, so a released source waits on that staged copy too
+        // rather than unlink the files the rebuild is about to own.
         return Convergence::Pending;
     }
     let mut needs_teardown = partitions.contains(&ns)
         || partitions.is_tombstoned(&ns)
         || ctx.has_failure(ns, FailureCause::Add);
-    if unbuilt && !needs_teardown {
-        // Removals reach nodes that never stored the partition. Only a
+    if (unbuilt || source_release) && !needs_teardown {
+        // Removals reach nodes that never stored the partition, and a confirmed
+        // move leaves a released donor's files with no mounted partition. Only a
         // confirmed absence can skip the fence and the parent directory sync.
         let directory =
             ctx.config
