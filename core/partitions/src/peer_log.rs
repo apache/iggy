@@ -107,7 +107,7 @@ pub struct PeerManifestApplied {
     /// The listed one may hold offsets past theirs too.
     pub replaced: usize,
     /// Segments dropped from the end of the log, see
-    /// [`IggyPartition::rebase_peer_log`].
+    /// `IggyPartition::rebase_peer_log`.
     pub dropped: usize,
     retired_indexes: Vec<String>,
 }
