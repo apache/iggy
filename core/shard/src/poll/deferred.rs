@@ -1909,13 +1909,13 @@ where
             return;
         }
         waiter.store_deadline = None;
-        let missing_remote_object = result.missing_remote_object();
+        let missing_remote_segment = result.missing_remote_segment();
         let result = match result.checked() {
             Ok(result) => result,
             Err(error) => {
                 let error = self.remap_missing_shadow_object(
                     waiter.namespace,
-                    missing_remote_object,
+                    missing_remote_segment,
                     error,
                 );
                 self.reject_deferred_poll(id, &waiter, error);

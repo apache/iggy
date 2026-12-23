@@ -211,7 +211,12 @@ async fn given_missing_copy_and_exposed_segments_when_polled_should_request_refr
             .execute()
             .await;
         assert_eq!(read.read_error, Some(IggyError::TieredReadFailed));
-        assert_eq!(read.missing_remote_object(), origin, "offset {offset}");
+        assert_eq!(
+            read.missing_remote_segment()
+                .map(|segment| segment.start_offset),
+            origin.then_some(offset),
+            "offset {offset}"
+        );
     }
 }
 
@@ -235,7 +240,7 @@ async fn given_a_missing_local_copy_when_switching_to_the_origin_should_not_reus
         .execute()
         .await;
     assert_eq!(copy_miss.read_error, Some(IggyError::TieredReadFailed));
-    assert!(!copy_miss.missing_remote_object());
+    assert!(copy_miss.missing_remote_segment().is_none());
 
     // Immediately after switching off the broken local copy, the origin store
     // serves the segment without inheriting the cached local-copy failure.

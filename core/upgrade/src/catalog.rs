@@ -66,6 +66,7 @@ const EDGE_11_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_e
 const EDGE_12_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_12_wire_18_when_restarting_on_edge_15_wire_22_should_reopen_all_three_disks";
 const EDGE_13_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_13_wire_19_when_restarting_on_edge_15_wire_22_should_reopen_all_three_disks";
 const EDGE_14_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_14_wire_20_when_restarting_on_edge_15_wire_22_should_reopen_all_three_disks";
+const EDGE_15_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_15_wire_21_when_restarting_on_edge_15_wire_22_should_reopen_all_three_disks";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -184,6 +185,14 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
             30,
             12,
         ),
+        migrating(
+            "0.10.1-edge.15",
+            21,
+            pack_protocol_version(0, 12, 7),
+            29,
+            30,
+            12,
+        ),
     ]
     .into_iter()
     .collect()
@@ -295,6 +304,7 @@ fn migration_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, 
             ("0.10.1-edge.12", 18, &[EDGE_12_RESTART_EVIDENCE][..]),
             ("0.10.1-edge.13", 19, &[EDGE_13_RESTART_EVIDENCE][..]),
             ("0.10.1-edge.14", 20, &[EDGE_14_RESTART_EVIDENCE][..]),
+            ("0.10.1-edge.15", 21, &[EDGE_15_RESTART_EVIDENCE][..]),
         ] {
             steps.push(coordinated_restart(
                 ReleaseKey::parse(server, wire)?,

@@ -432,6 +432,7 @@ async fn retention<S: ObjectStore>(
     let index = loop {
         let prefix = match store.get_range(&key, 0..read).await {
             Ok(range) => range.bytes,
+            Err(error) if error.class() == ErrorClass::NotFound => return Ok(Retention::Delete),
             Err(error) if error.class() == ErrorClass::Transient => {
                 return Err(error);
             }
@@ -1815,14 +1816,20 @@ mod tests {
         let sweeper = sweeper();
         let store = sweeper.executor().store();
         let corrupt = id(REPLICA, 9);
+        let gone = id(REPLICA, 10);
         store_object(store, &layout().fresh_key(corrupt), b"not-a-fresh-index").await;
         let mut floors = ProofFloors::default();
         floors.retain_remote(proving(), REVISION, 3);
 
         let result = sweeper
-            .delete(vec![corrupt], Rc::new(floors), TierScope::new().token())
+            .delete(
+                vec![corrupt, gone],
+                Rc::new(floors),
+                TierScope::new().token(),
+            )
             .await
             .unwrap();
+        assert_eq!(result.failed, Vec::<u128>::new());
         assert_eq!(result.kept, vec![corrupt]);
         assert_eq!(result.unreadable, vec![corrupt]);
 

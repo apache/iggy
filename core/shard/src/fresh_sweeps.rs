@@ -178,6 +178,7 @@ pub struct FreshSweeps {
     sweep: RefCell<Option<Sweep>>,
     /// Boxed, as the shard is held by value in the futures of its tests.
     deleting: RefCell<Option<Box<Deleting>>>,
+    pub(crate) grace: Duration,
     interval_micros: Cell<u64>,
     keys_per_sweep: Cell<usize>,
     /// When the tick starts the next sweep, on the bus's monotonic clock.
@@ -203,6 +204,7 @@ impl Default for FreshSweeps {
             state: RefCell::default(),
             sweep: RefCell::new(None),
             deleting: RefCell::new(None),
+            grace: FRESH_OBJECT_GRACE,
             interval_micros: Cell::new(micros(FRESH_SWEEP_INTERVAL)),
             keys_per_sweep: Cell::new(FRESH_OBJECTS_PER_SWEEP),
             next_sweep_at: Cell::new(None),
@@ -255,7 +257,7 @@ where
     /// any other stages nothing, and a sweep staged while one runs is
     /// dropped.
     pub fn request_sweep_fresh_objects(&self, now: IggyTimestamp) {
-        self.request_sweep_fresh_objects_at(now, now.as_micros());
+        self.request_sweep_fresh_objects_at(now, self.bus.monotonic_micros());
     }
 
     /// Like [`Self::request_sweep_fresh_objects`], supplying separate
@@ -635,7 +637,7 @@ where
         let (settled, unnamed) = {
             let mut states = sweeps.state.borrow_mut();
             let state = states.entry(replica).or_default();
-            let settled = state.settle(listing, in_use, monotonic_now, FRESH_OBJECT_GRACE);
+            let settled = state.settle(listing, in_use, monotonic_now, sweeps.grace);
             state.remember_coverage(&settled.due, &mut floors);
             (settled, states.values().map(FreshSweep::len).sum())
         };

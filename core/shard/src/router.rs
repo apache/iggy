@@ -735,6 +735,7 @@ where
         }
         self.tick_fresh_writes().await;
         self.tick_fresh_sweeps();
+        self.prune_missing_shadow_objects(started);
         self.tick_geo_positions();
         self.tick_long_term_rewrites().await;
         self.tick_long_term_merges().await;

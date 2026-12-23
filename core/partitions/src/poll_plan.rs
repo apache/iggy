@@ -379,6 +379,15 @@ pub struct PeerSegmentRun {
     pub(crate) from_copy: bool,
 }
 
+/// The offsets in the object key of a segment the origin could not serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MissingSegment {
+    /// The first offset of the segment.
+    pub start_offset: u64,
+    /// The last offset when the origin keys segments by both offsets.
+    pub keyed_end_offset: Option<u64>,
+}
+
 /// An owned read result awaiting validation by the partition owner.
 /// Finishing I/O does not authorize a successful reply or a progress update.
 #[derive(Debug)]
@@ -399,8 +408,7 @@ pub struct PollReadResult {
     pub(crate) read_error: Option<IggyError>,
     /// See [`Self::first_batch_over_limit`].
     pub(crate) first_batch_over_limit: bool,
-    /// Whether the selected store lacked the requested segment object.
-    pub(crate) missing_remote_object: bool,
+    pub(crate) missing_remote_segment: Option<MissingSegment>,
 }
 
 impl PollReadResult {
@@ -537,12 +545,13 @@ impl PollReadResult {
         self.first_batch_over_limit
     }
 
-    /// Whether the first match required an object that the peer's store
-    /// lacked. A missing local copy cannot trigger a manifest refresh.
+    /// The first missing segment at the origin. A local copy cannot trigger a refresh.
     #[must_use]
-    pub const fn missing_remote_object(&self) -> bool {
-        self.missing_remote_object
-            && matches!(self.context.peer_segments, Some(run) if !run.from_copy)
+    pub const fn missing_remote_segment(&self) -> Option<MissingSegment> {
+        match self.context.peer_segments {
+            Some(run) if !run.from_copy => self.missing_remote_segment,
+            _ => None,
+        }
     }
 
     /// Reject a read that failed before it matched anything. A valid prefix
@@ -793,18 +802,10 @@ impl PollPlan {
         permit: Option<&mut BytePermit>,
     ) -> PollReadResult {
         let mut read_fault = None;
+        let mut missing_remote_segment = None;
         let mut truncated = false;
         let (fragments, last_matching_offset, message_count) = match self.tier {
-            PollTier::Empty => (PollFragments::new(), None, 0),
-            PollTier::Resident {
-                fragments,
-                last_matching_offset,
-                message_count,
-                truncated: limited,
-            } => {
-                truncated = limited;
-                (fragments, last_matching_offset, message_count)
-            }
+            PollTier::Empty | PollTier::Resident { .. } => return self.execute_resident(),
             PollTier::Placed { placed, query } => {
                 match placed
                     .read(query, max_bytes, max_selected_bytes, permit)
@@ -845,6 +846,11 @@ impl PollPlan {
                 // Disk read stopped on a fault before any match. Fail-closed:
                 // falling forward to the journal here would splice the next
                 // resident op over the unreadable run and silently skip live data.
+                DiskReadOutcome::MissingSegment(segment) => {
+                    missing_remote_segment = Some(segment);
+                    read_fault = Some(DiskFault::TieredMissing);
+                    (PollFragments::new(), None, 0)
+                }
                 DiskReadOutcome::Faulted(fault) => {
                     read_fault = Some(fault);
                     (PollFragments::new(), None, 0)
@@ -900,7 +906,7 @@ impl PollPlan {
             truncated,
             read_error: read_fault.map(DiskFault::error),
             first_batch_over_limit: read_fault == Some(DiskFault::FirstBatchOverLimit),
-            missing_remote_object: read_fault == Some(DiskFault::TieredMissing),
+            missing_remote_segment,
         }
     }
 
@@ -933,7 +939,7 @@ impl PollPlan {
             truncated,
             read_error: None,
             first_batch_over_limit: false,
-            missing_remote_object: false,
+            missing_remote_segment: None,
         }
     }
 }
@@ -989,6 +995,21 @@ pub enum DiskReadOutcome {
     /// caller returns an empty poll or an error, so the consumer cursor does
     /// not advance past data that may still be present-but-unreadable.
     Faulted(DiskFault),
+    MissingSegment(MissingSegment),
+}
+
+impl DiskReadOutcome {
+    fn faulted(fault: DiskFault, segment: &DiskSegment) -> Self {
+        if fault == DiskFault::TieredMissing
+            && let SegmentSource::Remote(range) = &segment.source
+        {
+            return Self::MissingSegment(MissingSegment {
+                start_offset: segment.start_offset,
+                keyed_end_offset: range.keyed_end_offset,
+            });
+        }
+        Self::Faulted(fault)
+    }
 }
 
 /// Why a disk walk stopped on a fault.
@@ -1273,7 +1294,7 @@ impl DiskReadPlan {
             .await
         {
             Ok(walk) => walk,
-            Err(fault) => return DiskReadOutcome::Faulted(fault),
+            Err(fault) => return DiskReadOutcome::faulted(fault, first),
         };
         walk.max_selected_bytes = max_selected_bytes;
         // Set when an open/read retry exhausts. The walk breaks immediately so
@@ -1318,7 +1339,7 @@ impl DiskReadPlan {
                 Err(kind) => {
                     // The segment may hold present-but-unreadable data. Stop
                     // here rather than walking past it.
-                    fault = Some(kind);
+                    fault = Some((kind, segment));
                     break;
                 }
             };
@@ -1345,7 +1366,7 @@ impl DiskReadPlan {
                 }
                 SegmentWalk::Limited => break,
                 SegmentWalk::Faulted(kind) => {
-                    fault = Some(kind);
+                    fault = Some((kind, segment));
                     break;
                 }
             }
@@ -1421,7 +1442,12 @@ impl DiskReadPlan {
     }
 
     /// What a finished walk amounts to.
-    fn outcome(&self, walk: DiskWalk, fault: Option<DiskFault>, count: u32) -> DiskReadOutcome {
+    fn outcome(
+        &self,
+        walk: DiskWalk,
+        fault: Option<(DiskFault, &DiskSegment)>,
+        count: u32,
+    ) -> DiskReadOutcome {
         #[cfg(feature = "poll-diagnostics")]
         tracing::debug!(
             target: "iggy.partitions.poll_diagnostics",
@@ -1446,8 +1472,8 @@ impl DiskReadPlan {
                 limited: walk.limited || unfinished,
                 faulted: fault.is_some(),
             }
-        } else if let Some(fault) = fault {
-            DiskReadOutcome::Faulted(fault)
+        } else if let Some((kind, segment)) = fault {
+            DiskReadOutcome::faulted(kind, segment)
         } else if unfinished {
             DiskReadOutcome::Faulted(DiskFault::Retryable)
         } else {

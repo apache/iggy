@@ -38,7 +38,12 @@ use iggy_object_store::{
     StoreIdentity,
 };
 use metadata::stm::shadow::{RetiredOrigin, ShadowStream, ShadowTopic};
-use partitions::RemoteObjects;
+use partitions::{MissingSegment, RemoteObjects};
+
+const FIRST: MissingSegment = MissingSegment {
+    start_offset: 0,
+    keyed_end_offset: None,
+};
 
 const ORIGIN: &str = "dc-a";
 /// The cluster that the node reads the peer as.
@@ -96,7 +101,21 @@ fn follower_through(
     objects: impl FnOnce(Rc<MemoryStore>) -> Rc<dyn RemoteObjects>,
 ) -> (IoTestShard, Rc<MemoryStore>, SharedPeerStatus) {
     let bus = Rc::new(IggyMessageBus::new(0));
-    let (owner, _sender) = test_owner(&bus, None);
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        let stream = inner
+            .items
+            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+            .unwrap();
+        stream.shadow = Some(ShadowStream {
+            origin: ORIGIN.to_owned(),
+            cluster_uid: PEER_CLUSTER,
+            stream_id: PEER_PREFIX.stream_id,
+        });
+        stream.topics[0].shadow = Some(ShadowTopic {
+            created_revision: PEER_PREFIX.created_revision,
+            ..ShadowTopic::default()
+        });
+    });
     let partitions = owner.plane.partitions();
     let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
     partition.register_builtin_state_machines().unwrap();
@@ -118,6 +137,14 @@ fn follower_through(
         },
         ..PeerStatus::default()
     });
+    owner.set_peer_stores(PeerStores::new(vec![PeerStore::new(
+        ORIGIN.to_owned(),
+        peer_layout(),
+        ReadOnlyStore::new(MemoryStore::new()),
+        Rc::clone(&bus),
+        &TierServiceConfig::default(),
+        status.clone(),
+    )]));
     owner.set_peer_manifest_objects(vec![(
         ORIGIN.to_owned(),
         PeerManifestSource {
@@ -366,7 +393,7 @@ async fn given_a_manifest_read_that_never_answers_when_reading_more_than_one_pas
         status: SharedPeerStatus::default(),
     };
 
-    let mut passes = peer_manifest_passes(&source, ORIGIN, listed);
+    let mut passes = peer_manifest_passes(&source, ORIGIN, 0, listed);
 
     assert_eq!(passes.len(), 2);
     let last = passes
@@ -411,7 +438,7 @@ async fn given_a_first_identity_read_that_fails_when_reading_a_pass_should_read_
         })
         .collect();
 
-    let mut passes = peer_manifest_passes(&source, ORIGIN, listed);
+    let mut passes = peer_manifest_passes(&source, ORIGIN, 0, listed);
     let finished = passes.pop().unwrap().await;
 
     assert!(passes.is_empty());
@@ -580,20 +607,20 @@ async fn given_a_missing_origin_object_when_polled_should_refresh_only_live_stor
         let read = |missing| {
             owner.remap_missing_shadow_object(namespace(), missing, IggyError::TieredReadFailed)
         };
-        assert_eq!(read(false), IggyError::TieredReadFailed);
+        assert_eq!(read(None), IggyError::TieredReadFailed);
         assert!(status.take_manifest_refresh_streams().is_empty());
         let expected = if refresh {
             IggyError::TransientNotAccepted
         } else {
             IggyError::TieredReadFailed
         };
-        assert_eq!(read(true), expected);
+        assert_eq!(read(Some(FIRST)), expected);
         let requested = status.take_manifest_refresh_streams();
         if refresh {
             assert_eq!(requested, std::iter::once(PEER_PREFIX.stream_id).collect());
             // A retry while the refresh is still pending must not request a
             // second listing.
-            assert_eq!(read(true), IggyError::TransientNotAccepted);
+            assert_eq!(read(Some(FIRST)), IggyError::TransientNotAccepted);
             assert_eq!(
                 status.take_manifest_refresh_streams(),
                 std::collections::BTreeSet::new()
@@ -604,68 +631,94 @@ async fn given_a_missing_origin_object_when_polled_should_refresh_only_live_stor
     }
 }
 
+fn miss(owner: &IoTestShard, segment: MissingSegment) -> IggyError {
+    owner.remap_missing_shadow_object(namespace(), Some(segment), IggyError::TieredReadFailed)
+}
+
 #[compio::test]
-async fn given_a_missing_origin_object_when_a_post_miss_listing_keeps_the_same_manifest_should_return_tiered_read_failed()
- {
-    let bus = Rc::new(IggyMessageBus::new(0));
-    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
-        let stream = inner
-            .items
-            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
-            .unwrap();
-        stream.shadow = Some(ShadowStream {
-            origin: ORIGIN.to_owned(),
-            cluster_uid: PEER_CLUSTER,
-            stream_id: PEER_PREFIX.stream_id,
-        });
-        stream.topics[0].shadow = Some(ShadowTopic {
-            created_revision: PEER_PREFIX.created_revision,
-            ..ShadowTopic::default()
-        });
-    });
-    let status = SharedPeerStatus::default();
-    let store = Rc::new(MemoryStore::new());
-    owner.set_peer_stores(PeerStores::new(vec![PeerStore::new(
-        ORIGIN.to_owned(),
-        peer_layout(),
-        ReadOnlyStore::new(MemoryStore::new()),
-        Rc::clone(&bus),
-        &TierServiceConfig::default(),
-        status.clone(),
-    )]));
-    owner.set_peer_manifest_objects(vec![(
-        ORIGIN.to_owned(),
-        PeerManifestSource {
-            objects: store as Rc<dyn RemoteObjects>,
-            identity_key: peer_layout().identity_key(),
-            status: status.clone(),
-        },
-    )]);
-
-    assert_eq!(
-        owner.remap_missing_shadow_object(namespace(), true, IggyError::TieredReadFailed),
-        IggyError::TransientNotAccepted
-    );
-    assert_eq!(
-        status.take_manifest_refresh_streams(),
-        std::iter::once(PEER_PREFIX.stream_id).collect()
-    );
-
-    // A listing started after the miss finds no newer manifest for the stream.
-    let listed_at = bus.monotonic_micros().saturating_add(1);
-    owner
-        .on_peer_manifests_listed(
-            ORIGIN,
+async fn given_a_missing_origin_object_when_the_listing_omits_the_partition_should_retry() {
+    let (owner, store, status) = follower_through(|store| store);
+    publish(&store, &manifest(2)).await;
+    pumped(&owner, async {
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
             IggyTimestamp::now(),
-            listed_at,
-            Some(&[PEER_PREFIX.stream_id]),
-            Vec::new(),
-        )
+            listed(&owner, "e1"),
+        );
+        until(&owner, |owner| committed(owner).is_some()).await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        assert_eq!(
+            status.take_manifest_refresh_streams(),
+            std::iter::once(PEER_PREFIX.stream_id).collect()
+        );
+        let now = IggyTimestamp::now();
+        let listed_at = owner.bus.monotonic_micros();
+        owner
+            .on_peer_manifests_listed(ORIGIN, now, listed_at, Some(&[8]), Vec::new())
+            .await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        owner
+            .on_peer_manifests_listed(ORIGIN, now, listed_at, None, Vec::new())
+            .await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        owner
+            .on_peer_manifests_listed(ORIGIN, now, 0, None, listed(&owner, "e1"))
+            .await;
+        until(&owner, |owner| {
+            owner.inbox_len() == 0 && counts(owner).1 == 2
+        })
         .await;
+        compio::time::sleep(TASK_POLL_INTERVAL * 10).await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        owner
+            .on_peer_manifests_listed(ORIGIN, now, listed_at, None, listed(&owner, "e1"))
+            .await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TieredReadFailed);
+        assert!(status.take_manifest_refresh_streams().is_empty());
+    })
+    .await;
+}
 
-    assert_eq!(
-        owner.remap_missing_shadow_object(namespace(), true, IggyError::TieredReadFailed),
-        IggyError::TieredReadFailed
-    );
-    assert!(status.take_manifest_refresh_streams().is_empty());
+#[compio::test]
+async fn given_a_busy_origin_when_a_new_manifest_keeps_a_missing_segment_should_exhaust_only_that_segment()
+ {
+    let (owner, store, status) = follower_through(|store| store);
+    publish(&store, &manifest(2)).await;
+    pumped(&owner, async {
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e1"),
+        );
+        until(&owner, |owner| committed(owner).is_some()).await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        let mut next = manifest(3);
+        next.published_at += 1;
+        publish(&store, &next).await;
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e2"),
+        );
+        until(&owner, |owner| committed(owner).as_ref() == Some(&next)).await;
+        assert_eq!(miss(&owner, FIRST), IggyError::TieredReadFailed);
+        assert_eq!(status.take_manifest_refresh_streams().len(), 1);
+        let second = MissingSegment {
+            start_offset: 10,
+            ..FIRST
+        };
+        assert_eq!(miss(&owner, second), IggyError::TransientNotAccepted);
+        assert_eq!(status.take_manifest_refresh_streams().len(), 1);
+        assert_eq!(miss(&owner, FIRST), IggyError::TieredReadFailed);
+        let partitions = owner.plane.partitions();
+        partitions.tombstone(namespace());
+        owner.prune_missing_shadow_objects(u64::MAX);
+        partitions.untombstone(&namespace());
+        assert_eq!(miss(&owner, FIRST), IggyError::TransientNotAccepted);
+        assert_eq!(status.take_manifest_refresh_streams().len(), 1);
+    })
+    .await;
 }

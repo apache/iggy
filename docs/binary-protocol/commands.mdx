@@ -270,7 +270,7 @@ The 40-byte prefix is followed by a stream of [batch records](/docs/binary-proto
 
 A record may be a server-sliced view of a larger stored batch, so the first polled offset is `base_offset + offset_delta` of the first frame, not necessarily `base_offset` itself. `current_offset` is the partition's newest offset at poll time. The server rebuilds records when decrypting encrypted payloads.
 
-A live, store-backed shadow can lag behind the origin's segment deletion. For both immediate polls and deferred `FetchMessages` reads, the server returns any messages it found before the missing segment. If the origin's store lacks the first required object, the server returns `TransientNotAccepted` (58) and requests one early manifest refresh for that peer stream. Once a listing started after the miss leaves the committed manifest unchanged, further misses return `TieredReadFailed` (96). A missing local copy and detached, linked or retired shadows always return `TieredReadFailed` (96).
+A live, store-backed shadow can lag behind the origin's segment deletion. For both immediate polls and deferred `FetchMessages` reads, the server returns any messages it found before the missing segment. If the origin's store lacks the first required object, the server returns `TransientNotAccepted` (58) and requests one early manifest refresh for that peer stream. A failed listing or a listing that omits the partition leaves the miss retryable. Once a listing started after the miss confirms that the committed manifest still names the segment, another miss for that segment returns `TieredReadFailed` (96). A missing local copy and detached, linked or retired shadows always return `TieredReadFailed` (96).
 
 Retry at the first unread offset.
 

@@ -121,7 +121,7 @@ Revision 20 adds move abandonment, deadline aborts, producer state in import fen
 
 Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
 
-Revision 22 flags newly written `ShadowTopic` follow operations so they are refused once their origin is retired while preserving original replay rules for earlier journal entries. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
+Revision 22 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 21 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-21-to-22).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1567,9 +1567,10 @@ Most keys are fixed at create. A topic's `compression_algorithm`, `segment_size`
 
 A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `normal`. A geo topic's partitions share messages with other datacenters, see [geo topics](docs/GEO_TOPICS.md). Outside `geo_link`, the cluster accepts a geo topic only while every node passes the store identity check of [tiered storage](#tiered-storage). Until then, the server refuses it with `FeatureUnavailable` (5).
 
-Only a geo topic has a `geo_mode`: `geo`, `geo_tiered` or `geo_link`. A geo topic without one is stored with `geo`. An update can switch a geo topic between `geo` and `geo_tiered` (moving from `geo_tiered` back to `geo` holds new placed sends until the manifest covers the whole-batch tail); switching to or from `geo_link` is refused with `OptionNotUpdatable` (4103). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
+Only a geo topic has a `geo_mode`. It defaults to `geo`. An update can switch between `geo` and `geo_tiered`. Switching back to `geo` holds new placed sends until the manifest covers the whole batches written in `geo_tiered` mode. Switching to or from `geo_link` or setting a mode on a normal topic returns `InvalidOptionValue` (4042).
 
-A geo topic keeps its name and its options, all but its durations, its `read_cache_size` and `read_ahead`, its local retention and switching `geo_mode` between `geo` and `geo_tiered`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023).
+A geo topic also allows updates to its durations, `read_cache_size`, `read_ahead` and local retention. On a `geo_link` topic, an update can enable `tiered_storage` once. It cannot turn it off. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023).
+
 A new partition of a topic in the `geo` mode takes sends once the topic's object in the store counts it, one of a `geo_link` topic as soon as it commits, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
 
 A geo topic can set six durations, each of which overrides the server setting of the same name for this topic: `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`.

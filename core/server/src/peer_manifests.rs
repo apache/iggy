@@ -168,6 +168,7 @@ impl PeerManifestLister {
                 (!streams.is_empty()).then(|| (peer.origin().to_owned(), streams))
             })
             .collect();
+        let listed_at = shell.bus.monotonic_micros();
         let regular = monotonic_now >= lister_state.next_pass_at;
         if regular {
             lister_state.next_pass_at = monotonic_now.saturating_add(interval);
@@ -214,7 +215,7 @@ impl PeerManifestLister {
                 full_origins,
                 PassSchedule {
                     now,
-                    monotonic_now,
+                    monotonic_now: listed_at,
                     interval,
                     partition_shards: place.partition_shards,
                 },
@@ -539,11 +540,8 @@ async fn run_listings<B, MJ, S, SB>(
             }
         }
     }
-    state
-        .borrow_mut()
-        .settle(failed, schedule.monotonic_now, schedule.interval);
     for (origin, manifests) in found {
-        let subset = if full_origins.contains(&origin) {
+        let subset = if full_origins.contains(&origin) && failed.get(&origin) == Some(&false) {
             None
         } else {
             listed_streams.remove(&origin)
@@ -558,6 +556,9 @@ async fn run_listings<B, MJ, S, SB>(
             schedule.partition_shards,
         );
     }
+    state
+        .borrow_mut()
+        .settle(failed, schedule.monotonic_now, schedule.interval);
 }
 
 /// The shadow partitions whose primary this node is, as their last reported

@@ -546,6 +546,10 @@ Check reachability on the metadata primary and verify that a test write and read
 
 [Revision 21](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21) refuses replica links from revisions 17, 18, 19 and 20. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 21 image.
 
+## Upgrade a cluster to replica wire revision 22
+
+[Revision 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuses replica links from revisions 17 through 21. Verify the image reports wire revision 22 because the published 0.10.1-edge.15 image uses revision 21. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 22 image. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+
 ## Kafka gateway
 
 Use the gateway chart in your Iggy checkout. For a published release, unpack the gateway chart in the same directory as the server chart.
