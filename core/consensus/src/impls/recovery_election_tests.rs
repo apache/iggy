@@ -290,6 +290,7 @@ impl Cluster {
                 group,
                 timestamp_monotonic,
                 target,
+                ..
             } if *target == to => {
                 let reply = CommitReplyEntry::new(*group, 0, *view, *timestamp_monotonic, from, 0);
                 receiver.handle_commit_reply(&reply);

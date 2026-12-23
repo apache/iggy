@@ -16,7 +16,8 @@
 // under the License.
 
 use super::{
-    PipelineEntry, REPLICAS_MAX, Sequencer, StateTransferStage, Status, VsrAction, VsrConsensus,
+    PipelineEntry, REPLICAS_MAX, SentHeartbeat, Sequencer, StateTransferStage, Status, VsrAction,
+    VsrConsensus,
 };
 
 use crate::vsr_timeout::{TimeoutKind, jitter_salt};
@@ -158,7 +159,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let mut actions = Vec::new();
         let mut timeouts = self.timeouts.borrow_mut();
 
-        if timeouts.fired(TimeoutKind::CheckQuorum) {
+        if timeouts.fired(TimeoutKind::CheckQuorum)
+            || (self.is_acting_primary() && !self.has_check_quorum_monotonic_lease())
+        {
             drop(timeouts);
             self.handle_check_quorum_timeout();
             timeouts = self.timeouts.borrow_mut();
@@ -802,6 +805,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // member can answer yet.
             Status::Normal if self.is_acting_primary() => {
                 self.timeouts.borrow_mut().reset(TimeoutKind::CheckQuorum);
+                self.quorum_window_started_micros
+                    .set(self.message_bus.monotonic_micros());
             }
             Status::Normal | Status::ViewChange | Status::Recovering => {}
         }
@@ -1114,18 +1119,23 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let ts = self.heartbeat_watermark.get().1 + 1;
         self.heartbeat_watermark.set((self.view.get(), ts));
         let now = self.now_ticks();
-        let window = self
-            .heartbeat_schedule
-            .get()
-            .quorum_window_ticks(self.group_idle.get());
+        let now_micros = self.message_bus.monotonic_micros();
+        let schedule = self.heartbeat_schedule.get();
+        let idle = self.group_idle.get();
+        let window = schedule.quorum_window_ticks(idle);
+        let window_micros = schedule.quorum_window_micros(idle);
         let mut sent = self.heartbeats_sent.borrow_mut();
-        while sent
-            .front()
-            .is_some_and(|&(_, tick)| tick.saturating_add(window) <= now)
-        {
-            let _: Option<(u64, u64)> = sent.pop_front();
+        while sent.front().is_some_and(|hb| {
+            hb.sent_tick.saturating_add(window) <= now
+                || hb.sent_micros.saturating_add(window_micros) <= now_micros
+        }) {
+            let _: Option<SentHeartbeat> = sent.pop_front();
         }
-        sent.push_back((ts, now));
+        sent.push_back(SentHeartbeat {
+            seq: ts,
+            sent_tick: now,
+            sent_micros: now_micros,
+        });
 
         VsrAction::SendCommit {
             view: self.view.get(),
