@@ -90,6 +90,9 @@ struct Shadow {
     /// The batches handed over, as `(first offset, end offset, the
     /// partition id in the batch header)`.
     handed: RefCell<Vec<(u64, u64, u64)>>,
+    /// The ends of the handovers that the test ends itself, in order. While
+    /// it is `None` every handover ends at once.
+    held_outcomes: RefCell<Option<Vec<oneshot::Sender<HandoverOutcome>>>>,
 }
 
 impl LinkedLogs for Shadow {
@@ -140,6 +143,10 @@ impl LinkedLogs for Shadow {
                 )
             }));
         let (done, outcome) = oneshot::channel();
+        if let Some(held) = self.held_outcomes.borrow_mut().as_mut() {
+            held.push(done);
+            return Ok(outcome);
+        }
         let _: Option<()> = done
             .send(HandoverOutcome {
                 proposed: Vec::new(),
@@ -314,6 +321,7 @@ fn shadow_at(addresses: SharedLinkAddresses) -> Shadow {
         committed: Cell::new(0),
         generation: Cell::new(1),
         handed: RefCell::new(Vec::new()),
+        held_outcomes: RefCell::new(None),
     }
 }
 
@@ -641,3 +649,80 @@ async fn refused_stores(refusal: IggyError) -> RefusedStores {
         store_times,
     }
 }
+
+#[compio::test]
+async fn given_a_partition_added_again_while_its_handover_is_out_when_the_old_handover_ends_should_leave_the_new_one_handing_over()
+ {
+    let (peer, _) = origin(|from| section(STATUS_OK, 99, from + 2, &record(0, from, 0, 2))).await;
+    let shadow = Rc::new(shadow_of(&peer));
+    *shadow.held_outcomes.borrow_mut() = Some(Vec::new());
+    let members = Rc::new(TopicMembers::new(vec![shadow.partition.clone()]));
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    settings.reads_in_flight = 1;
+    let pull = TopicPull::new(
+        Rc::clone(&shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::clone(&members),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    let handed_at_least = |count: usize| {
+        let shadow = Rc::clone(&shadow);
+        async move {
+            while shadow.handed.borrow().len() < count {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    let steps = async {
+        handed_at_least(1).await;
+        // A scan that takes the partition as recreated drops its entry and
+        // adds a new one, while the first handover is still out.
+        let recreated = LinkedShadowPartition {
+            created_revision: shadow.partition.created_revision + 1,
+            ..shadow.partition.clone()
+        };
+        members.set(vec![recreated]);
+        handed_at_least(2).await;
+        let first = shadow
+            .held_outcomes
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .remove(0);
+        let _: Option<()> = first
+            .send(HandoverOutcome {
+                proposed: Vec::new(),
+                stop: None,
+            })
+            .ok();
+        compio::time::sleep(HANDOVER_SETTLES).await;
+    };
+    futures::pin_mut!(running);
+    let stepped = compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(steps)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
+    assert!(stepped, "the pull handed over twice");
+
+    let handed: Vec<(u64, u64)> = shadow
+        .handed
+        .borrow()
+        .iter()
+        .map(|&(first, end, _)| (first, end))
+        .collect();
+    assert_eq!(
+        handed,
+        [(0, 2), (2, 4)],
+        "the new entry handed over again while its own handover was out"
+    );
+}
+
+/// Long enough for a pull to read and hand over again after a handover
+/// ended.
+const HANDOVER_SETTLES: Duration = Duration::from_millis(200);

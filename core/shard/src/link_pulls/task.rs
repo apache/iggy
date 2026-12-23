@@ -175,6 +175,9 @@ enum Source {
 
 struct Pulled {
     member: LinkedShadowPartition,
+    /// Which entry of the partition this is, so the handovers and commits
+    /// of an entry that a refresh or a stop removed change no later one.
+    entry: u64,
     label: LinkedPartitionLabel,
     follow: PartitionFollow,
     catch_up: CatchUp,
@@ -358,10 +361,12 @@ enum Event {
     },
     HandedOver {
         partition_id: u32,
+        entry: u64,
         outcome: Result<HandoverOutcome, oneshot::Canceled>,
     },
     Committed {
         partition_id: u32,
+        entry: u64,
         source: Source,
         bytes: u64,
         origin_timestamp: u64,
@@ -394,6 +399,7 @@ pub struct TopicPull<L: LinkedLogs> {
     routing: bool,
     creating_group: bool,
     next_seq: u64,
+    next_entry: u64,
     /// The origin refused chained reads: until then each partition has one
     /// plain read out at a time.
     plain_reads_until: Option<Instant>,
@@ -426,6 +432,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             routing: false,
             creating_group: false,
             next_seq: 0,
+            next_entry: 0,
             plain_reads_until: None,
             chain_refusals: 0,
         }
@@ -496,15 +503,23 @@ impl<L: LinkedLogs> TopicPull<L> {
             } => self.on_probed(partition_id, offset, read),
             Event::HandedOver {
                 partition_id,
+                entry,
                 outcome,
-            } => self.on_handed_over(partition_id, outcome),
+            } => self.on_handed_over((partition_id, entry), outcome),
             Event::Committed {
                 partition_id,
+                entry,
                 source,
                 bytes,
                 origin_timestamp,
                 status,
-            } => self.on_committed(partition_id, source, bytes, origin_timestamp, status),
+            } => self.on_committed(
+                (partition_id, entry),
+                source,
+                bytes,
+                origin_timestamp,
+                status,
+            ),
             Event::PositionStored {
                 partition_id,
                 offset,
@@ -542,6 +557,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             .collect();
         drop(fenced);
         let depth = self.reads_in_flight();
+        let next_entry = &mut self.next_entry;
         let metrics = &self.metrics;
         self.partitions.retain(|partition_id, pulled| {
             // The origin can start to tier at any time, which changes what
@@ -562,6 +578,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                 .partitions
                 .entry(partition_id)
                 .or_insert_with(|| Pulled {
+                    entry: {
+                        *next_entry += 1;
+                        *next_entry
+                    },
                     label: LinkedPartitionLabel {
                         origin: member.source.origin.clone(),
                         stream_id: u32::try_from(member.namespace.stream_id()).unwrap_or(u32::MAX),
@@ -1219,9 +1239,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         ) {
             Ok(outcome) => {
                 pulled.phase = Phase::HandingOver;
+                let entry = pulled.entry;
                 self.events.push(Box::pin(async move {
                     Event::HandedOver {
                         partition_id,
+                        entry,
                         outcome: outcome.await,
                     }
                 }));
@@ -1237,10 +1259,14 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_handed_over(
         &mut self,
-        partition_id: u32,
+        (partition_id, entry): (u32, u64),
         outcome: Result<HandoverOutcome, oneshot::Canceled>,
     ) {
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+        let Some(pulled) = self
+            .partitions
+            .get_mut(&partition_id)
+            .filter(|pulled| pulled.entry == entry)
+        else {
             return;
         };
         let Ok(outcome) = outcome else {
@@ -1254,6 +1280,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 let status = proposed.reply.await.ok().map(|reply| reply.header().status);
                 Event::Committed {
                     partition_id,
+                    entry,
                     source,
                     bytes: proposed.bytes,
                     origin_timestamp: proposed.origin_timestamp,
@@ -1295,13 +1322,17 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_committed(
         &mut self,
-        partition_id: u32,
+        (partition_id, entry): (u32, u64),
         source: Source,
         bytes: u64,
         origin_timestamp: u64,
         status: Option<u32>,
     ) {
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+        let Some(pulled) = self
+            .partitions
+            .get_mut(&partition_id)
+            .filter(|pulled| pulled.entry == entry)
+        else {
             return;
         };
         pulled.commits = pulled.commits.saturating_sub(1);
