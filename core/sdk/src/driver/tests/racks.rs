@@ -268,7 +268,11 @@ async fn given_a_replica_that_refuses_a_topic_when_fetching_should_pause_only_it
     );
 
     f.driver
-        .fetch_messages(&fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0)))
+        .fetch_messages(&fetch(
+            [PARTITION_ID],
+            false,
+            &WirePollingStrategy::offset(0),
+        ))
         .await
         .unwrap();
 
