@@ -1014,11 +1014,6 @@ impl PendingPartitionMaintenance {
             && eviction.is_none()
             && tiering.is_none()
     }
-
-    fn clear_retention(&mut self) {
-        self.retention = None;
-        self.retention_hold = None;
-    }
 }
 
 /// Maintenance state, boxed only while an operation in it is pending. A read of
@@ -1028,6 +1023,14 @@ impl PendingPartitionMaintenance {
 struct LazyMaintenance(Option<Box<PendingPartitionMaintenance>>);
 
 impl LazyMaintenance {
+    /// Drop the queued removal and its hold. An idle state stays unboxed.
+    fn clear_retention(&mut self) {
+        if let Some(maintenance) = self.0.as_deref_mut() {
+            maintenance.retention = None;
+            maintenance.retention_hold = None;
+        }
+    }
+
     fn release_if_idle(&mut self) {
         if self
             .0

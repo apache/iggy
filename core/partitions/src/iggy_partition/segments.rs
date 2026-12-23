@@ -936,11 +936,14 @@ where
             return SegmentRemoval::default();
         }
         let mut removal = SegmentRemoval::default();
+        let mut stopped = false;
         for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
-            if !self.retention_is_ready(up_to_offset) {
+            if !self.retention_is_ready(through) {
+                stopped = true;
                 break;
             }
             let Some(job) = self.capture_segment_removal() else {
+                stopped = true;
                 break;
             };
             let result = job.execute().await;
@@ -949,7 +952,9 @@ where
                 removal.messages += messages;
             }
         }
-        removal.budget_spent = self.retention_is_ready(up_to_offset);
+        // A stop clears the hold that stopped it, so asking again would
+        // pass the segment that it keeps.
+        removal.budget_spent = !stopped && self.retention_is_ready(through);
         self.maintenance.clear_retention();
         self.maintenance.release_if_idle();
         removal

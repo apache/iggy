@@ -25,6 +25,7 @@ use super::{
     settle_partition_io,
 };
 use crate::Segment;
+use crate::iggy_partition::LazyMaintenance;
 use crate::iggy_partition::link_hold::{
     HeldRetention, HoldEffect, LinkHold, LinkHoldCap, held_retention, link_hold_limit,
 };
@@ -547,4 +548,13 @@ fn given_a_staged_store_of_an_external_group_should_count_it_as_stored() {
         "a store that commits later still names the group"
     );
     assert!(!partition.stores_external_group_from(first_unknown + 1));
+}
+
+#[test]
+fn given_idle_maintenance_when_clearing_retention_should_not_box_it() {
+    let mut maintenance = LazyMaintenance::default();
+
+    maintenance.clear_retention();
+
+    assert!(maintenance.0.is_none());
 }
