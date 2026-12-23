@@ -107,7 +107,7 @@ use journal::superblock::SuperblockContents;
 use message_bus::{BusMessage, ConnectionLostFn, JoinHandle, ReplicaForwardFn, SendError};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Frozen;
-use server_common::sharding::MAX_STREAMS;
+use server_common::sharding::{IggyNamespace, MAX_STREAMS};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
