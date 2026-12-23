@@ -399,7 +399,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `restore_failed` | For `fix_then_resume`, keep the backup, staged and superseded directories intact. Correct the reported problem and run `restore --resume`. |
 | `cluster_unreachable` | `restore_connectivity_then_resume` means restore access to the primary and local HTTP endpoints. |
 
-A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4.
+A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4, and so does a `migrate` run that ends with an abort.
 
 | Command | What it does |
 | --- | --- |
@@ -506,7 +506,7 @@ Use `iggy-upgrade` on the host that supervises both deployments. Both clusters m
 
 Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).
 
-The source can have local partitions with three replicas and persisted durability for both messages and consumer offsets. Set `enabled = false` under `[encryption]` on both deployments. The supervisor rejects server-side encryption, tiered storage, geo replication and topics with a finite size or message expiry. Keep retention disabled throughout the transfer so neither cluster can trim the copied prefix.
+The source can have local partitions with three replicas and persisted durability for both messages and consumer offsets. Set `enabled = false` under `[encryption]` on both deployments. The supervisor rejects server-side encryption, tiered storage, geo replication and topics with a finite size or message expiry. The source checks the same topics again when it freezes its catalog, so a topic created or changed after the supervisor's check refuses the capture. Keep retention disabled throughout the transfer so neither cluster can trim the copied prefix.
 
 Enable `partition.validate_checksum` on every source voter. Keep the saved launch settings consistent with the running configuration. The supervisor cannot transfer stored user options. If any account has them, the source refuses capture.
 
@@ -520,7 +520,7 @@ Create a migration file with the destination deployment, the recovery window in 
 
 Give each user a distinct nonzero ID and a unique target username of 3 to 50 bytes. Map the source root to a separate account and leave the destination bootstrap username free. Follow the [user ID and offset limits](/docs/sdk/cluster-membership#import-a-cluster). Tokens and sessions do not move.
 
-Give each target user a new password of 3 to 100 bytes in an owner-only file. Use one line with an optional trailing newline. The supervisor checks the user mappings and files before it accepts the plan.
+Give each target user a new password of 3 to 100 bytes in an owner-only file. Use one line with an optional trailing newline. The supervisor checks the user mappings and files before it accepts the plan. Do not create or rename source users after that. A user without a mapping makes the supervisor abort the transfer.
 
 ```toml
 destination = "/etc/iggy-upgrade/destination.toml"
@@ -570,6 +570,7 @@ Use the source deployment and its journal for recovery. Keep the destination iso
 | Capture request pending | Use `migrate --abort` to settle the original request. If the source has no record, the supervisor resends the same request and aborts any resulting capture. Restore access to the source if the outcome stays uncertain. |
 | Capture refused | The supervisor records the refusal, releases both reservations and exits with code 4. Correct the reported condition before starting another transfer. |
 | Capture refused for a reclaimable cause | A catalog cause a client can clear without moving the source revision keeps the plan open and both reservations held, so an earlier copy that still commits is not stranded. `migrate --abort` cannot release them while the capture is dispatched. Clear the reported cause on the source, then `resume`. |
+| Export refused | The frozen catalog holds a topic outside the supported profile, or a source user created or renamed after the plan was accepted has no mapping. The supervisor aborts the capture, releases both reservations and exits with code 4. Correct the topic or the migration file before starting another transfer. |
 | Capture, copy or seal in progress | Use `resume` to continue. To stop before a grant commits, use `migrate --abort`. The destination can be offline. |
 | Abort committed | Run `resume` or `migrate --abort` to verify the decision with two voters and release both reservations. Wait for the source to unseal before resuming writes. Keep the abandoned destination isolated and provision an empty destination before another attempt. |
 | Grant request recorded | Use `resume` to query the source. If the decision is pending, the supervisor checks the destination again. An abort can still win. |

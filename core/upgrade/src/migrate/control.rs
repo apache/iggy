@@ -1804,16 +1804,22 @@ impl MigrationError {
     }
 
     fn should_abort(&self, effect: MigrationEffect) -> bool {
+        // Each of these repeats on every resume. Capture froze the catalog, so
+        // no client can remove a topic or user that does not fit.
         if effect == MigrationEffect::Export {
             return matches!(
                 self,
-                Self::Transfer(
-                    TransferError::RangeConflict { .. }
-                        | TransferError::Client(
-                            IggyError::HistoryUnavailable
-                                | IggyError::ClusterMigrationUnsupportedProfile
-                        )
-                )
+                Self::Retention { .. }
+                    | Self::Tiered { .. }
+                    | Self::UnsupportedTopic { .. }
+                    | Self::Transfer(
+                        TransferError::RangeConflict { .. }
+                            | TransferError::UnmappedUser { .. }
+                            | TransferError::Client(
+                                IggyError::HistoryUnavailable
+                                    | IggyError::ClusterMigrationUnsupportedProfile
+                            )
+                    )
             );
         }
         matches!(
