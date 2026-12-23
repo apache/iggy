@@ -61,6 +61,7 @@ fn object(key: TopicKey) -> TopicObject {
         tombstone_grace: 0,
         read_cache_size: None,
         read_ahead: None,
+        metadata_revision: 0,
     }
 }
 

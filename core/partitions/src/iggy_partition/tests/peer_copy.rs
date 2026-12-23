@@ -185,3 +185,32 @@ async fn given_a_copy_of_the_first_segment_when_the_origin_answers_should_serve_
         "the exposed segment came from the origin"
     );
 }
+
+#[compio::test]
+async fn given_missing_copy_and_exposed_segments_when_polled_should_request_refresh_only_for_the_origin()
+ {
+    let bucket = tempfile::tempdir().unwrap();
+    let (_origin_directory, _origin, manifest) =
+        Box::pin(origin_in(&FsStore::new(bucket.path()))).await;
+    let empty = tempfile::tempdir().unwrap();
+    let (_directory, mut follower) = follower(Rc::new(FsStore::new(empty.path())));
+    let _ = follower.apply_peer_manifest(&manifest).unwrap();
+    let second = manifest.segments[1];
+    let copied = PartitionManifest {
+        floor: Some(manifest.segments[0].end_offset),
+        segments: vec![manifest.segments[0]],
+        ..manifest
+    };
+    follower.set_peer_copy(Some(copy_reads(
+        &empty,
+        &copied,
+        &[(second.start_offset, second.end_offset)],
+    )));
+    for (offset, origin) in [(0, false), (second.start_offset, true)] {
+        let read = plan(&mut follower, PollingStrategy::offset(offset), 1)
+            .execute()
+            .await;
+        assert_eq!(read.read_error, Some(IggyError::TieredReadFailed));
+        assert_eq!(read.missing_remote_object(), origin, "offset {offset}");
+    }
+}

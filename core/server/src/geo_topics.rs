@@ -110,11 +110,11 @@ struct State {
     running: Option<(u64, TierScope)>,
     /// Number of the last task this node started.
     tasks: u64,
-    /// When the next pass may read committed metadata, in microseconds since
-    /// the Unix epoch.
+    /// When the next pass may read committed metadata, on the bus's monotonic
+    /// clock.
     next_pass_at: u64,
-    /// When the next sweep is due, in microseconds since the Unix epoch. The
-    /// first pass of a primary sweeps.
+    /// When the next sweep is due, on the bus's monotonic clock. The first
+    /// pass of a primary sweeps.
     next_sweep_at: u64,
 }
 
@@ -135,8 +135,12 @@ impl GeoTopics {
     /// detached task. A pass while that task runs starts nothing. A node
     /// that is not the caught-up metadata primary forgets what it stored and
     /// stops its task: the primary that took over stores every object again.
-    pub fn pass<B, MJ, S, SB>(&self, shard: &Rc<ShellShard<B, MJ, S, SB>>, now: IggyTimestamp)
-    where
+    pub fn pass<B, MJ, S, SB>(
+        &self,
+        shard: &Rc<ShellShard<B, MJ, S, SB>>,
+        now: IggyTimestamp,
+        monotonic_now: u64,
+    ) where
         B: ShellBus + Unpin,
         MJ: JournalHandle + 'static,
         MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
@@ -146,7 +150,13 @@ impl GeoTopics {
         let Some(settings) = &self.settings else {
             return;
         };
-        if !shard.plane.metadata().is_caught_up_primary() {
+        let metadata = shard.plane.metadata();
+        if !metadata.is_caught_up_primary()
+            || metadata
+                .consensus
+                .as_ref()
+                .is_some_and(|consensus| !consensus.applied_view_start())
+        {
             self.stop();
             return;
         }
@@ -155,29 +165,35 @@ impl GeoTopics {
             return;
         };
         let mut state = self.state.borrow_mut();
-        if state.running.is_some() || now.as_micros() < state.next_pass_at {
+        if state.running.is_some() || monotonic_now < state.next_pass_at {
             return;
         }
-        state.next_pass_at = now.as_micros().saturating_add(micros(PASS_INTERVAL));
+        state.next_pass_at = monotonic_now.saturating_add(micros(PASS_INTERVAL));
         let max_message_size = u64::try_from(shard.bus_max_message_size()).unwrap_or(u64::MAX);
-        let committed = shard
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .read(|inner| Committed::of(inner, settings, cluster_uid, max_message_size, now));
+        let applied_op = metadata.applied_frontier().get();
+        let committed = metadata.mux_stm.streams().read(|inner| {
+            let metadata_revision = applied_op.max(inner.last_applied_op());
+            Committed::of(
+                inner,
+                settings,
+                cluster_uid,
+                max_message_size,
+                now,
+                metadata_revision,
+            )
+        });
         let puts: Vec<TopicObject> = committed
             .objects
             .values()
             .filter(|object| state.stored.get(&object.key) != Some(&unstamped(object)))
             .cloned()
             .collect();
-        let sweep = now.as_micros() >= state.next_sweep_at;
+        let sweep = monotonic_now >= state.next_sweep_at;
         if puts.is_empty() && !sweep {
             return;
         }
         if sweep {
-            state.next_sweep_at = now.as_micros().saturating_add(micros(SWEEP_INTERVAL));
+            state.next_sweep_at = monotonic_now.saturating_add(micros(SWEEP_INTERVAL));
         }
         let scope = TierScope::new();
         let token = scope.token();
@@ -295,6 +311,9 @@ impl Task {
             };
             match (committed.objects.get(&key), read) {
                 (Some(object), TopicRead::Found(found))
+                    if found.cluster_uid == object.cluster_uid
+                        && found.metadata_revision > object.metadata_revision => {}
+                (Some(object), TopicRead::Found(found))
                     if unstamped(&found) == unstamped(object) =>
                 {
                     self.record(unstamped(&found));
@@ -303,7 +322,12 @@ impl Task {
                 // A topic that metadata holds and the node cannot describe
                 // keeps what the store holds of it.
                 (None, _) if committed.incarnations.contains(&key) => {}
-                (None, TopicRead::Found(found)) => self.retire(found, tombstone_grace).await?,
+                (None, TopicRead::Found(found))
+                    if found.cluster_uid == committed.cluster_uid
+                        && found.metadata_revision > committed.metadata_revision => {}
+                (None, TopicRead::Found(found)) => {
+                    self.retire(found, committed, tombstone_grace).await?;
+                }
                 (None, TopicRead::Missing) => {}
                 (None, TopicRead::Invalid(error)) => warn!(
                     ?key,
@@ -328,14 +352,18 @@ impl Task {
     async fn retire(
         &self,
         found: TopicObject,
+        committed: &Committed,
         tombstone_grace: u64,
     ) -> Result<(), TierJobCancelled> {
         let key = found.key;
         let deleted_at = match found.state {
             TopicState::Live => {
-                return self
-                    .put(found.into_tombstone(self.now.as_micros().max(1)))
-                    .await;
+                let tombstone = TopicObject {
+                    cluster_uid: committed.cluster_uid,
+                    metadata_revision: committed.metadata_revision,
+                    ..found.into_tombstone(self.now.as_micros().max(1))
+                };
+                return self.put(tombstone).await;
             }
             TopicState::Tombstone { deleted_at } => deleted_at,
         };
@@ -381,6 +409,8 @@ impl Task {
 
 /// What committed metadata holds of the geo topics.
 struct Committed {
+    cluster_uid: u128,
+    metadata_revision: u64,
     /// The live object of each geo topic that the node can describe, by its
     /// key.
     objects: BTreeMap<TopicKey, TopicObject>,
@@ -396,6 +426,7 @@ impl Committed {
         cluster_uid: u128,
         max_message_size: u64,
         now: IggyTimestamp,
+        metadata_revision: u64,
     ) -> Self {
         let mut objects = BTreeMap::new();
         let mut incarnations = BTreeSet::new();
@@ -422,12 +453,15 @@ impl Committed {
                     cluster_uid,
                     max_message_size,
                     now,
+                    metadata_revision,
                 ) {
                     let _: Option<TopicObject> = objects.insert(object.key, object);
                 }
             }
         }
         Self {
+            cluster_uid,
+            metadata_revision,
             objects,
             incarnations,
         }
@@ -444,6 +478,7 @@ fn topic_object(
     cluster_uid: u128,
     max_message_size: u64,
     now: IggyTimestamp,
+    metadata_revision: u64,
 ) -> Option<TopicObject> {
     let created_revision = topic.partitions.first()?.created_revision;
     if topic
@@ -500,14 +535,16 @@ fn topic_object(
             .read_cache
             .read_ahead
             .map(|bytes| bytes.as_bytes_u64()),
+        metadata_revision,
     })
 }
 
-/// `object` without the moment it was built, which two objects of the same
-/// content can differ in.
+/// `object` without the moment or metadata op it was built at, which two
+/// objects of the same content can differ in.
 fn unstamped(object: &TopicObject) -> TopicObject {
     TopicObject {
         published_at: 0,
+        metadata_revision: 0,
         ..object.clone()
     }
 }

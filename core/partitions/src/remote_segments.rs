@@ -1182,9 +1182,8 @@ pub fn fault(key: &str, error: &ObjectStoreError) -> DiskFault {
     );
     match error.class() {
         ErrorClass::Transient => DiskFault::Retryable,
-        ErrorClass::NotFound | ErrorClass::PreconditionFailed | ErrorClass::Permanent => {
-            DiskFault::Tiered
-        }
+        ErrorClass::NotFound => DiskFault::TieredMissing,
+        ErrorClass::PreconditionFailed | ErrorClass::Permanent => DiskFault::Tiered,
     }
 }
 

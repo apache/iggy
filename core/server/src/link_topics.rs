@@ -944,6 +944,7 @@ fn topic_object(
             .read_cache
             .read_ahead
             .map(|bytes| bytes.as_bytes_u64()),
+        metadata_revision: 0,
     }
 }
 

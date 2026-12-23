@@ -1330,11 +1330,8 @@ cluster, one operation at a time, so every node holds the same shadow streams:
 - A live object of a new peer stream creates its shadow stream.
 - A live object adds its topic to the shadow stream.
 - A renamed peer stream renames its shadow stream.
-- A tombstone detaches the shadow topic. The topic stays readable until
-  `tombstone_grace` passed since the peer wrote the tombstone. Then the primary
-  removes it.
-- An object that the peer's store no longer lists for 2 minutes removes its
-  shadow topic.
+- The primary detaches a shadow after a second read confirms the tombstone. That read must start at least one minute after the first read completes. The local `tombstone_grace` starts at the tombstone's timestamp.
+- If complete listings confirm two minutes of absence from the store, the primary removes the shadow even before detachment or the end of local grace.
 - A shadow stream without topics and without live objects is removed.
 - A shadow topic takes the `read_cache_size` and `read_ahead` that its live
   object sets, at its adoption and after each change, and a key that the
@@ -1438,8 +1435,8 @@ the peer's service while it reads, and a slot of `jobs.uploads` in the service
 of this cluster's store while it puts what it reads. While a peer answers
 slowly, such copies can hold every upload slot of a shard, and the shard's own
 segment uploads wait for them.
-After a listing that fails, the node waits twice as long before the next
-one, up to a minute.
+
+After a failed listing, the node doubles the wait before the next attempt, up to a minute. If a live shadow poll cannot find a segment in the origin's store, the node can list that origin sooner. A missing local copy does not trigger a refresh.
 
 The server refuses a manifest that goes back, names another partition
 incarnation or does not check. The shadow partition keeps what it holds. Once

@@ -364,6 +364,7 @@ pub struct PeerSegmentRun {
     /// The last offset of the last segment.
     pub(crate) end_offset: u64,
     pub(crate) segments: usize,
+    pub(crate) from_copy: bool,
 }
 
 /// An owned read result awaiting validation by the partition owner.
@@ -386,6 +387,8 @@ pub struct PollReadResult {
     pub(crate) read_error: Option<IggyError>,
     /// See [`Self::first_batch_over_limit`].
     pub(crate) first_batch_over_limit: bool,
+    /// Whether the selected store lacked the requested segment object.
+    pub(crate) missing_remote_object: bool,
 }
 
 impl PollReadResult {
@@ -520,6 +523,14 @@ impl PollReadResult {
     #[must_use]
     pub const fn first_batch_over_limit(&self) -> bool {
         self.first_batch_over_limit
+    }
+
+    /// Whether the first match required an object that the peer's store
+    /// lacked. A missing local copy cannot trigger a manifest refresh.
+    #[must_use]
+    pub const fn missing_remote_object(&self) -> bool {
+        self.missing_remote_object
+            && matches!(self.context.peer_segments, Some(run) if !run.from_copy)
     }
 
     /// Reject a read that failed before it matched anything. A valid prefix
@@ -877,6 +888,7 @@ impl PollPlan {
             truncated,
             read_error: read_fault.map(DiskFault::error),
             first_batch_over_limit: read_fault == Some(DiskFault::FirstBatchOverLimit),
+            missing_remote_object: read_fault == Some(DiskFault::TieredMissing),
         }
     }
 
@@ -909,6 +921,7 @@ impl PollPlan {
             truncated,
             read_error: None,
             first_batch_over_limit: false,
+            missing_remote_object: false,
         }
     }
 }
@@ -978,6 +991,10 @@ pub enum DiskFault {
     /// The object store refused a read for a reason no retry changes, or
     /// answered with bytes that are not the segment's.
     Tiered,
+    /// The object store reported a listed segment object missing (`NotFound`).
+    /// Only a live store-backed shadow that reads the origin can request
+    /// a manifest refresh. A missing local copy stays [`IggyError::TieredReadFailed`].
+    TieredMissing,
     /// See [`PollPlan::with_first_batch_limit`].
     FirstBatchOverLimit,
 }
@@ -989,7 +1006,7 @@ impl DiskFault {
         match self {
             Self::Retryable | Self::FirstBatchOverLimit => IggyError::TransientNotAccepted,
             Self::Unreadable => IggyError::CannotReadMessage,
-            Self::Tiered => IggyError::TieredReadFailed,
+            Self::Tiered | Self::TieredMissing => IggyError::TieredReadFailed,
         }
     }
 }

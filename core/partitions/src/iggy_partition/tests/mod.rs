@@ -541,6 +541,7 @@ pub fn poll_read_result<B: MessageBus>(
         truncated: false,
         read_error: None,
         first_batch_over_limit: false,
+        missing_remote_object: false,
     }
 }
 

@@ -149,7 +149,7 @@ where
             partition.finish_topic_object_check(
                 finished.id,
                 &finished.outcome,
-                IggyTimestamp::from(self.bus.realtime_micros()),
+                IggyTimestamp::from(self.bus.monotonic_micros()),
             );
         }
     }

@@ -375,6 +375,7 @@ fn given_topics_of_each_kind_when_listed_should_keep_only_the_geo_link_ones_as_o
             tombstone_grace: 0,
             read_cache_size: Some(READ_CACHE),
             read_ahead: None,
+            metadata_revision: 0,
         }]
     );
     assert!(listing.gone.is_empty() && listing.unlisted.is_empty());

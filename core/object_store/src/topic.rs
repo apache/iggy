@@ -37,6 +37,7 @@
 //! message_expiry u64 | max_topic_size u64 | geo_mode u8
 //! created_at u64 | published_at u64 | deleted_at u64 | tombstone_grace u64
 //! read_cache_keys u8 | read_cache_size u64 | read_ahead u64
+//! metadata_revision u64
 //! crc32c of every byte before it u32
 //! ```
 //!
@@ -44,17 +45,20 @@
 //! `read_cache_size` and 2 for `read_ahead`. Zero is a value of a size that the
 //! topic sets, so a size that it does not set is zero with its bit clear.
 //!
-//! The magic names the version. A reader refuses a magic it does not know.
+//! The magic names the version. `IGGYTOP4` is the layout above. `IGGYTOP3`
+//! omits `metadata_revision` and decodes with `metadata_revision = 0`. A
+//! reader refuses any other magic.
 
 use crate::error::ObjectStoreError;
 use crate::layout::{KeyLayout, TopicKey};
 use crate::store::{ObjectStore, PutBody, PutMode, PutOptions};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"IGGYTOP3");
+const MAGIC: u64 = u64::from_le_bytes(*b"IGGYTOP4");
+const MAGIC_V3: u64 = u64::from_le_bytes(*b"IGGYTOP3");
 /// The longest name, in bytes: the most that its one-byte length says.
 pub const MAX_TOPIC_NAME_LEN: usize = u8::MAX as usize;
 /// The bytes of every field but the bytes of the three names.
-const FIXED_LEN: usize = 135;
+const FIXED_LEN: usize = 143;
 const CHECKSUM_LEN: usize = size_of::<u32>();
 /// The most bytes that a topic object takes: three names of the longest
 /// length.
@@ -193,6 +197,10 @@ pub struct TopicObject {
     /// The topic's `read_ahead` in bytes, `None` when it sets none. The
     /// shadow topics take it too.
     pub read_ahead: Option<u64>,
+    /// The applied metadata op when the writer built this object.
+    /// [`Self::put_keeping_count`] compares revisions within one cluster.
+    /// [`Self::put`] overwrites the object unconditionally.
+    pub metadata_revision: u64,
 }
 
 /// Why the bytes of a topic object are not a [`TopicObject`] that this build
@@ -315,6 +323,7 @@ impl TopicObject {
         for size in [self.read_cache_size, self.read_ahead] {
             bytes.extend_from_slice(&size.unwrap_or(0).to_le_bytes());
         }
+        bytes.extend_from_slice(&self.metadata_revision.to_le_bytes());
         let checksum = crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
         Ok(bytes)
@@ -326,9 +335,11 @@ impl TopicObject {
     pub fn decode(bytes: &[u8]) -> Result<Self, TopicObjectError> {
         let mut reader = Reader::new(bytes);
         let magic = reader.u64()?;
-        if magic != MAGIC {
-            return Err(TopicObjectError::UnsupportedVersion(magic));
-        }
+        let has_metadata_revision = match magic {
+            MAGIC => true,
+            MAGIC_V3 => false,
+            _ => return Err(TopicObjectError::UnsupportedVersion(magic)),
+        };
         let state = reader.u8()?;
         let cluster_uid = reader.u128()?;
         let origin = reader.name()?;
@@ -350,6 +361,11 @@ impl TopicObject {
         let read_cache_keys = reader.u8()?;
         let read_cache_size = reader.u64()?;
         let read_ahead = reader.u64()?;
+        let metadata_revision = if has_metadata_revision {
+            reader.u64()?
+        } else {
+            0
+        };
         let body_len = bytes.len() - reader.left();
         if reader.left() != CHECKSUM_LEN {
             return Err(TopicObjectError::WrongLength {
@@ -402,6 +418,7 @@ impl TopicObject {
                 read_cache_keys & READ_AHEAD_KEY != 0,
                 read_ahead,
             )?,
+            metadata_revision,
         })
     }
 
@@ -468,8 +485,9 @@ impl TopicObject {
     /// overwrite could take back a count that another writer stored.
     ///
     /// # Errors
-    /// [`ObjectStoreError::PreconditionFailed`] when another put replaced the
-    /// object after the read, [`ObjectStoreError::InvalidRequest`] for an
+    /// [`ObjectStoreError::PreconditionFailed`] when the same cluster stored a
+    /// newer revision or another put replaced the object after the read.
+    /// [`ObjectStoreError::InvalidRequest`] for an
     /// object that [`Self::encode`] refuses, and any error of the read or the
     /// put.
     pub async fn put_keeping_count<S: ObjectStore>(
@@ -479,14 +497,13 @@ impl TopicObject {
     ) -> Result<u32, ObjectStoreError> {
         let key = layout.topic_key(&self.key);
         let mut filled_after_read = false;
-        let (mode, stored_count) = loop {
+        let (mode, stored) = loop {
             match store.get_range(&key, 0..MAX_TOPIC_OBJECT_LEN as u64).await {
                 Ok(range) => {
-                    let stored_count = Self::decode(&range.bytes)
+                    let stored = Self::decode(&range.bytes)
                         .ok()
-                        .filter(|stored| stored.key == self.key)
-                        .map(|stored| stored.partition_count);
-                    break (PutMode::IfMatch(range.etag), stored_count);
+                        .filter(|stored| stored.key == self.key);
+                    break (PutMode::IfMatch(range.etag), stored);
                 }
                 Err(ObjectStoreError::NotFound { .. }) => break (PutMode::IfAbsent, None),
                 // An empty object has no readable range.
@@ -507,6 +524,13 @@ impl TopicObject {
                 Err(error) => return Err(error),
             }
         };
+        if let Some(stored) = &stored
+            && stored.cluster_uid == self.cluster_uid
+            && stored.metadata_revision > self.metadata_revision
+        {
+            return Err(ObjectStoreError::PreconditionFailed { key });
+        }
+        let stored_count = stored.map(|stored| stored.partition_count);
         let object = Self {
             partition_count: self.partition_count.max(stored_count.unwrap_or(0)),
             ..self.clone()
@@ -671,6 +695,7 @@ mod tests {
             tombstone_grace: 3_600_000_000,
             read_cache_size: Some(64 * 1024 * 1024),
             read_ahead: Some(0),
+            metadata_revision: 0,
         }
     }
 
@@ -679,12 +704,12 @@ mod tests {
         // magic, state, cluster_uid, three name lengths, three ids, the
         // partition count, compression, three limits, geo_mode, three
         // timestamps, the tombstone grace, the read cache keys and their two
-        // sizes, and the checksum.
+        // sizes, the metadata revision, and the checksum.
         let fields = [
-            8, 1, 16, 1, 1, 1, 8, 8, 8, 4, 1, 8, 8, 8, 1, 8, 8, 8, 8, 1, 8, 8, 4,
+            8, 1, 16, 1, 1, 1, 8, 8, 8, 4, 1, 8, 8, 8, 1, 8, 8, 8, 8, 1, 8, 8, 8, 4,
         ];
         assert_eq!(fields.iter().sum::<usize>(), FIXED_LEN);
-        assert_eq!(MAX_TOPIC_OBJECT_LEN, 900);
+        assert_eq!(MAX_TOPIC_OBJECT_LEN, 908);
     }
 
     #[test]
@@ -874,7 +899,7 @@ mod tests {
             read_ahead: None,
             ..object()
         };
-        let keys = unset.encode().unwrap().len() - CHECKSUM_LEN - 2 * 8 - 1;
+        let keys = unset.encode().unwrap().len() - CHECKSUM_LEN - 3 * 8 - 1;
         let read_cache_size = keys + 1;
         let read_ahead = read_cache_size + 8;
 
@@ -1069,6 +1094,54 @@ mod tests {
             4
         );
         assert_eq!(read(), TopicRead::Found(counting(4)));
+    }
+
+    #[test]
+    fn given_a_stored_object_with_a_newer_metadata_revision_when_putting_stale_should_refuse() {
+        let store = MemoryStore::new();
+        let layout = layout();
+        let newer = TopicObject {
+            geo_mode: TopicGeoMode::GeoTiered,
+            read_cache_size: Some(16 * 1024 * 1024),
+            metadata_revision: 10,
+            ..object()
+        };
+        let stale = TopicObject {
+            geo_mode: TopicGeoMode::Geo,
+            read_cache_size: None,
+            metadata_revision: 5,
+            ..object()
+        };
+
+        assert_eq!(
+            block_on(newer.put_keeping_count(&store, &layout)).unwrap(),
+            newer.partition_count
+        );
+        assert!(matches!(
+            block_on(stale.put_keeping_count(&store, &layout)),
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        assert_eq!(
+            block_on(TopicObject::read(&store, &layout, &KEY)).unwrap(),
+            TopicRead::Found(newer.clone())
+        );
+
+        let tombstone_stale = TopicObject {
+            metadata_revision: 5,
+            ..newer.into_tombstone(99)
+        };
+        assert!(matches!(
+            block_on(tombstone_stale.put_keeping_count(&store, &layout)),
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+
+        let legacy_v4 = object().encode().unwrap();
+        let mut legacy_v3 = Vec::with_capacity(legacy_v4.len() - 8);
+        legacy_v3.extend_from_slice(&MAGIC_V3.to_le_bytes());
+        legacy_v3.extend_from_slice(&legacy_v4[8..legacy_v4.len() - 12]);
+        let crc = crc32c::crc32c(&legacy_v3);
+        legacy_v3.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(TopicObject::decode(&legacy_v3), Ok(object()));
     }
 
     #[test]

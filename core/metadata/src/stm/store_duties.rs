@@ -585,7 +585,7 @@ impl StreamsInner {
         let mut lacking = Vec::new();
         for (_, stream) in &self.items {
             for (topic_id, topic) in &stream.topics {
-                if !topic.resolved.runtime.places_batches {
+                if !topic.resolved.runtime.keeps_long_term_log() {
                     continue;
                 }
                 for partition in &topic.partitions {
@@ -1068,6 +1068,16 @@ mod tests {
         assert_eq!(lacks(&inner, 0), []);
         assert_eq!(lacks(&inner, 2), [first]);
         assert_eq!(lacks(&inner, 3), [second]);
+        let runtime = &mut inner
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
+            .resolved
+            .runtime;
+        runtime.places_batches = false;
+        runtime.long_term_log = true;
+        assert_eq!(lacks(&inner, 2), [first]);
     }
 
     #[test]

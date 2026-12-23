@@ -64,6 +64,7 @@ use metadata::stm::shadow::peer_stream_name;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use shard::peers::PeerStore;
 use shard::shards_table::PartitionShards;
 use shard::{ListedPeerManifest, PeerCopyTarget};
 use tracing::{debug, warn};
@@ -92,7 +93,7 @@ pub struct CopySelection {
 struct State {
     /// The task in flight. Dropping the scope cancels it.
     running: Option<TierScope>,
-    /// When the next pass may start, in microseconds since the Unix epoch.
+    /// When the next pass may start, on the bus's monotonic clock.
     next_pass_at: u64,
     /// When the copy passes may be handed out next, the same way.
     next_copy_pass_at: u64,
@@ -134,12 +135,13 @@ impl PeerManifestLister {
         }
     }
 
-    /// Start a pass of listings in a detached task, on shard 0, at most once
-    /// an interval. A pass while that task runs starts nothing.
+    /// List all due origins at the regular interval. Between passes, only
+    /// origins with a pending refresh can bypass the interval and backoff.
     pub fn pass<B, MJ, S, SB>(
         &self,
         shell: &Rc<ShellShard<B, MJ, S, SB>>,
         now: IggyTimestamp,
+        monotonic_now: u64,
         place: NodePlace,
     ) where
         B: ShellBus + Unpin,
@@ -154,12 +156,24 @@ impl PeerManifestLister {
         if shell.id != 0 {
             return;
         }
-        self.hand_out_copy_passes(shell, now, place, interval);
+        self.hand_out_copy_passes(shell, now, monotonic_now, place, interval);
         let mut lister_state = self.state.borrow_mut();
-        if lister_state.running.is_some() || now.as_micros() < lister_state.next_pass_at {
+        if lister_state.running.is_some() {
             return;
         }
-        lister_state.next_pass_at = now.as_micros().saturating_add(interval);
+        let peers = shell.peer_stores();
+        let refresh_origins: Vec<&str> = peers
+            .iter()
+            .filter(|peer| peer.shared_status().take_manifest_refresh_request())
+            .map(PeerStore::origin)
+            .collect();
+        let regular = monotonic_now >= lister_state.next_pass_at;
+        if regular {
+            lister_state.next_pass_at = monotonic_now.saturating_add(interval);
+        } else if refresh_origins.is_empty() {
+            return;
+        }
+        lister_state.apply_refresh_requests(&refresh_origins);
         let wanted_streams = shell
             .plane
             .metadata()
@@ -169,13 +183,14 @@ impl PeerManifestLister {
         let due: Vec<Wanted> = wanted_streams
             .into_iter()
             .filter(|wanted| {
-                lister_state
-                    .backoff
-                    .get(&wanted.origin)
-                    .is_none_or(|(_, next_at)| now.as_micros() >= *next_at)
+                refresh_origins.contains(&wanted.origin.as_str())
+                    || (regular
+                        && lister_state
+                            .backoff
+                            .get(&wanted.origin)
+                            .is_none_or(|(_, next_at)| monotonic_now >= *next_at))
             })
             .collect();
-        let peers = shell.peer_stores();
         let mut listings = Vec::new();
         let scope = TierScope::new();
         for wanted in due {
@@ -232,7 +247,7 @@ impl PeerManifestLister {
                     }
                 }
             }
-            state.borrow_mut().settle(failed, now, interval);
+            state.borrow_mut().settle(failed, monotonic_now, interval);
             for (origin, manifests) in found {
                 hand_out(&shard, &origin, now, manifests, place.partition_shards);
             }
@@ -246,6 +261,7 @@ impl PeerManifestLister {
         &self,
         shard: &ShellShard<B, MJ, S, SB>,
         now: IggyTimestamp,
+        monotonic_now: u64,
         place: NodePlace,
         interval: u64,
     ) where
@@ -260,10 +276,10 @@ impl PeerManifestLister {
         }
         {
             let mut state = self.state.borrow_mut();
-            if now.as_micros() < state.next_copy_pass_at {
+            if monotonic_now < state.next_copy_pass_at {
                 return;
             }
-            state.next_copy_pass_at = now.as_micros().saturating_add(interval);
+            state.next_copy_pass_at = monotonic_now.saturating_add(interval);
         }
         let node_targets = shard
             .plane
@@ -329,12 +345,18 @@ impl CopySelection {
 }
 
 impl State {
+    fn apply_refresh_requests(&mut self, refresh_origins: &[&str]) {
+        for origin in refresh_origins {
+            let _: Option<(u32, u64)> = self.backoff.remove(*origin);
+        }
+    }
+
     /// End a pass: start the wait of each peer whose listing failed, and end
     /// it for each one whose listings succeeded.
     fn settle(
         &mut self,
         listings_failed: BTreeMap<String, bool>,
-        now: IggyTimestamp,
+        monotonic_now: u64,
         interval: u64,
     ) {
         for (origin, failed) in listings_failed {
@@ -350,7 +372,7 @@ impl State {
                     "listing the manifests of a geo peer failed; its shadow partitions keep what they hold"
                 );
             }
-            let next_at = now.as_micros().saturating_add(backoff(interval, failures));
+            let next_at = monotonic_now.saturating_add(backoff(interval, failures));
             let _: Option<(u32, u64)> = self.backoff.insert(origin, (failures, next_at));
         }
         self.running = None;
@@ -806,6 +828,18 @@ mod tests {
         assert!(!selection.holds("dc-c", "__shadow_dc-c_orders", "eu"));
         assert!(!selection.holds("dc-d", "__shadow_dc-d_orders", "eu"));
         assert_eq!(selection.origins().collect::<Vec<_>>(), ["dc-b"]);
+    }
+
+    #[test]
+    fn given_one_refresh_when_another_origin_is_healthy_should_keep_the_regular_deadline() {
+        let mut state = State {
+            next_pass_at: 100,
+            ..State::default()
+        };
+        let _: Option<(u32, u64)> = state.backoff.insert("lagging".to_owned(), (2, 200));
+        state.apply_refresh_requests(&["lagging"]);
+        assert!(!state.backoff.contains_key("lagging"));
+        assert_eq!(state.next_pass_at, 100);
     }
 
     #[test]

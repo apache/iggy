@@ -44,14 +44,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use consensus::PartitionsHandle;
+use consensus::{MetadataHandle, PartitionsHandle};
 use futures::future::join_all;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_common::{IggyExpiry, IggyTimestamp};
+use iggy_common::{IggyError, IggyExpiry, IggyTimestamp};
 use iggy_object_store::PartitionManifest;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::impls::metadata::StreamsFrontend;
 use partitions::{DiskIndexFiles, IndexFiles, RemoteObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -132,6 +133,60 @@ struct Follow {
     /// in microseconds since the Unix epoch.
     behind_since: Option<u64>,
     reading: bool,
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// Ask shard 0 to list the manifests of `origin` on its next pass without
+    /// waiting for backoff or the poll interval.
+    pub fn request_peer_manifest_refresh(&self, origin: &str) {
+        if let Some(peer) = self.peer_stores.borrow().get(origin) {
+            peer.shared_status().request_manifest_refresh();
+        }
+    }
+
+    /// The origin of `namespace` when it is a live, store-backed shadow
+    /// partition whose manifests the peer lister still refreshes.
+    fn live_store_shadow_origin(&self, namespace: IggyNamespace) -> Option<String>
+    where
+        M: StreamsFrontend,
+    {
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            let stream = inner.items.get(namespace.stream_id())?;
+            let source = stream.shadow.as_ref()?;
+            if inner.retired_origins.contains_key(&source.origin) {
+                return None;
+            }
+            let topic = stream.topics.get(namespace.topic_id())?;
+            let shadow = topic.shadow?;
+            (!shadow.is_detached() && !shadow.is_linked()).then(|| source.origin.clone())
+        })
+    }
+
+    /// When a poll of a live, store-backed shadow partition hits a missing
+    /// remote object, treat it as a stale manifest rather than a permanent
+    /// tiered read error and ask shard 0 to refresh that peer immediately.
+    pub(crate) fn remap_missing_shadow_object(
+        &self,
+        namespace: IggyNamespace,
+        missing_remote_object: bool,
+        error: IggyError,
+    ) -> IggyError
+    where
+        M: StreamsFrontend,
+    {
+        if missing_remote_object
+            && matches!(error, IggyError::TieredReadFailed)
+            && let Some(origin) = self.live_store_shadow_origin(namespace)
+        {
+            self.request_peer_manifest_refresh(&origin);
+            return IggyError::TransientNotAccepted;
+        }
+        error
+    }
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>

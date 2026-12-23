@@ -313,7 +313,7 @@ impl FreshObjectSweeper for FlakySweeper {
         if self.refuses.get() {
             return Box::pin(std::future::ready(Ok(partitions::FreshDeleted {
                 failed: objects,
-                kept: Vec::new(),
+                ..Default::default()
             })));
         }
         let keeps = std::mem::take(&mut *self.keeps.borrow_mut());

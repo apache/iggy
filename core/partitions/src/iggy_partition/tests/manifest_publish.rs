@@ -727,6 +727,7 @@ async fn given_a_partition_added_to_a_geo_topic_when_its_object_does_not_count_i
             tombstone_grace: 0,
             read_cache_size: None,
             read_ahead: None,
+            metadata_revision: 0,
         })))
     };
 

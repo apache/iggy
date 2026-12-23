@@ -122,6 +122,7 @@ struct Sweep {
 
 /// A sweep after the last shard's answer, while it deletes.
 struct Deleting {
+    now: IggyTimestamp,
     /// The objects that are due and in no delete job yet.
     due: VecDeque<u128>,
     /// What keeps a due object for its proof rows.
@@ -470,15 +471,17 @@ where
             None
         };
         let mut floors = self.plane.partitions().proof_floors();
-        // Only the holders of a moved group know its floor, so keep all of it.
+        // A manifest from before the move cannot establish coverage.
         if shard == 0 {
             let replica = self.partition_consensus.self_replica_id;
             let replicas = self.partition_consensus.replica_count;
-            for (namespace, created_revision) in
-                streams.read(|inner| inner.placing_partitions_without(replica, replicas))
-            {
-                floors.retain_remote(namespace, created_revision);
-            }
+            let () = streams.read(|inner| {
+                for (namespace, revision) in inner.placing_partitions_without(replica, replicas) {
+                    if let Some(partition) = inner.committed_partition(namespace) {
+                        floors.retain_remote(namespace, revision, partition.configuration_epoch);
+                    }
+                }
+            });
         }
         let certain = reads.is_some();
         let reads = reads.unwrap_or_default();
@@ -605,17 +608,15 @@ where
         replica: u8,
         listing: &FreshListing,
         in_use: &BTreeSet<u128>,
-        floors: ProofFloors,
+        mut floors: ProofFloors,
         now: IggyTimestamp,
     ) {
         let sweeps = &self.fresh_sweeps;
         let (settled, unnamed) = {
             let mut states = sweeps.state.borrow_mut();
-            let settled =
-                states
-                    .entry(replica)
-                    .or_default()
-                    .settle(listing, in_use, now, FRESH_OBJECT_GRACE);
+            let state = states.entry(replica).or_default();
+            let settled = state.settle(listing, in_use, now, FRESH_OBJECT_GRACE);
+            state.remember_coverage(&mut floors);
             (settled, states.values().map(FreshSweep::len).sum())
         };
         self.metrics.set_fresh_objects(
@@ -628,6 +629,7 @@ where
         self.metrics.set_fresh_sweeps_held(false);
         sweeps.settled.set(sweeps.settled.get() + 1);
         *sweeps.deleting.borrow_mut() = Some(Box::new(Deleting {
+            now,
             due: settled.due.into(),
             floors: Rc::new(floors),
             failed: 0,
@@ -694,9 +696,13 @@ where
     pub(crate) fn on_fresh_objects_deleted(&self, finished: FinishedFreshDelete) {
         let sweeps = &self.fresh_sweeps;
         let sent = finished.objects.len();
-        let FreshDeleted { failed, kept } = finished.outcome.unwrap_or_else(|_| FreshDeleted {
+        let FreshDeleted {
+            failed,
+            kept,
+            covered,
+        } = finished.outcome.unwrap_or_else(|_| FreshDeleted {
             failed: finished.objects.clone(),
-            kept: Vec::new(),
+            ..FreshDeleted::default()
         });
         let deleted: Vec<u128> = finished
             .objects
@@ -710,7 +716,12 @@ where
                 "some fresh objects were not deleted; the next sweep sends them again"
             );
         }
+        let observed = IggyTimestamp::from(self.bus.realtime_micros());
+        let now = sweeps.deleting.borrow().as_ref().map_or(observed, |job| {
+            IggyTimestamp::from(job.now.as_micros().max(observed.as_micros()))
+        });
         for state in sweeps.state.borrow_mut().values_mut() {
+            state.start_remote_grace(&covered, now);
             state.forget(&deleted);
         }
         self.metrics.record_fresh_objects_deleted(deleted.len());

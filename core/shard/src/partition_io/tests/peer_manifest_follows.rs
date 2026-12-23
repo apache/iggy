@@ -25,13 +25,19 @@ use super::segment_uploads::{namespace, pumped, until};
 use super::*;
 use crate::ListedPeerManifest;
 use crate::peer_manifest_follows::{MANIFESTS_PER_PASS, PeerManifestSource, peer_manifest_passes};
-use crate::peers::{IdentityBracket, PeerIdentity, PeerStatus, SharedPeerStatus};
+use crate::peers::{
+    IdentityBracket, PeerIdentity, PeerStatus, PeerStore, PeerStores, SharedPeerStatus,
+};
+use crate::tier_service::TierServiceConfig;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use iggy_common::{GeoMode, IggyError};
 use iggy_object_store::{
     KeyLayout, ManifestSegment, MemoryStore, ObjectPrefix, ObjectRange, ObjectStore,
-    ObjectStoreError, PartitionManifest, PutBody, PutOptions, SEGMENT_HASH_LEN, StoreIdentity,
+    ObjectStoreError, PartitionManifest, PutBody, PutOptions, ReadOnlyStore, SEGMENT_HASH_LEN,
+    StoreIdentity,
 };
+use metadata::stm::shadow::{RetiredOrigin, ShadowStream, ShadowTopic};
 use partitions::RemoteObjects;
 
 const ORIGIN: &str = "dc-a";
@@ -517,4 +523,72 @@ async fn given_a_partition_that_follows_nothing_when_listed_should_read_nothing(
     assert_eq!(owner.inbox_len(), 0, "no read is on its way");
     assert_eq!(counts(&owner), (0, 0, 0));
     assert_eq!(committed(&owner), None);
+}
+
+#[compio::test]
+async fn given_a_missing_origin_object_when_polled_should_refresh_only_live_store_shadows() {
+    let live = ShadowTopic {
+        created_revision: PEER_PREFIX.created_revision,
+        ..ShadowTopic::default()
+    };
+    let detached = ShadowTopic {
+        deleted_at: Some(1),
+        ..live
+    };
+    let linked = ShadowTopic {
+        geo_mode: GeoMode::GeoLink,
+        ..live
+    };
+    for (topic, retired, refresh) in [
+        (Some(live), false, true),
+        (Some(detached), false, false),
+        (Some(linked), false, false),
+        (Some(live), true, false),
+        (None, false, false),
+    ] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+            let stream = inner
+                .items
+                .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+                .unwrap();
+            stream.shadow = topic.map(|_| ShadowStream {
+                origin: ORIGIN.to_owned(),
+                cluster_uid: PEER_CLUSTER,
+                stream_id: PEER_PREFIX.stream_id,
+            });
+            stream.topics[0].shadow = topic;
+            if retired {
+                let _: Option<RetiredOrigin> = inner.retired_origins.insert(
+                    ORIGIN.to_owned(),
+                    RetiredOrigin {
+                        cluster_uids: vec![PEER_CLUSTER],
+                        retired_at: 1,
+                    },
+                );
+            }
+        });
+        let status = SharedPeerStatus::default();
+        owner.set_peer_stores(PeerStores::new(vec![PeerStore::new(
+            ORIGIN.to_owned(),
+            peer_layout(),
+            ReadOnlyStore::new(MemoryStore::new()),
+            bus,
+            &TierServiceConfig::default(),
+            status.clone(),
+        )]));
+        let read = |missing| {
+            owner.remap_missing_shadow_object(namespace(), missing, IggyError::TieredReadFailed)
+        };
+        assert_eq!(read(false), IggyError::TieredReadFailed);
+        assert!(!status.take_manifest_refresh_request());
+        let expected = if refresh {
+            IggyError::TransientNotAccepted
+        } else {
+            IggyError::TieredReadFailed
+        };
+        assert_eq!(read(true), expected);
+        assert_eq!(status.take_manifest_refresh_request(), refresh);
+        assert!(!status.take_manifest_refresh_request());
+    }
 }

@@ -61,10 +61,28 @@ fn object(key: TopicKey, stream_name: &str, published_at: u64) -> TopicObject {
         tombstone_grace: 0,
         read_cache_size: None,
         read_ahead: None,
+        metadata_revision: 0,
     }
 }
 
 fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, PeerView> {
+    let mut tombstone_since = BTreeMap::new();
+    let objects: BTreeMap<TopicKey, Seen> = objects
+        .into_iter()
+        .map(|object| {
+            if !object.is_live() {
+                let _: Option<u64> = tombstone_since
+                    .insert(object.key, NOW.saturating_sub(micros(TOMBSTONE_CONFIRM)));
+            }
+            (
+                object.key,
+                Seen {
+                    object: Some(object),
+                    read_at: NOW,
+                },
+            )
+        })
+        .collect();
     let view = PeerView {
         predecessors: Vec::new(),
         restored_revision: None,
@@ -76,21 +94,11 @@ fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, Peer
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
+        tombstone_since,
         missing_since: BTreeMap::new(),
         not_recovered: BTreeSet::new(),
         other_mode: BTreeSet::new(),
-        objects: objects
-            .into_iter()
-            .map(|object| {
-                (
-                    object.key,
-                    Seen {
-                        object: Some(object),
-                        read_at: NOW,
-                    },
-                )
-            })
-            .collect(),
+        objects,
     };
     BTreeMap::from([(PEER.to_owned(), view)])
 }
@@ -1067,6 +1075,88 @@ fn given_a_tombstone_when_planning_should_detach_and_remove_after_the_grace() {
 }
 
 #[test]
+fn given_a_slow_tombstone_read_when_the_interval_passes_should_reread_even_after_a_recent_check() {
+    let mut peers = view([tombstone(NOW)]);
+    let peer = peers.get_mut(PEER).unwrap();
+    let completed = NOW + micros(TOMBSTONE_CONFIRM) - 1;
+    let _: Option<u64> = peer.tombstone_since.insert(key(), completed);
+    let deadline = completed + micros(TOMBSTONE_CONFIRM);
+    peer.objects.get_mut(&key()).unwrap().read_at = deadline - 1;
+    assert!(!peer.due(&key(), deadline - 1));
+    assert!(peer.due(&key(), deadline));
+    peer.objects.get_mut(&key()).unwrap().read_at = deadline;
+    assert!(!peer.due(&key(), deadline));
+}
+
+#[test]
+fn given_a_first_tombstone_read_when_planning_before_second_read_should_not_detach_until_confirmed()
+{
+    let (inner, _) = adopted();
+    let deleted_at = NOW - 10;
+    let mut peers = view([tombstone(deleted_at)]);
+    let peer = peers.get_mut(PEER).unwrap();
+    let _: Option<u64> = peer.tombstone_since.insert(key(), NOW);
+    peer.objects.get_mut(&key()).unwrap().read_at = NOW;
+
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        None,
+        "first tombstone read must not detach immediately"
+    );
+
+    let reread_early = NOW + micros(REREAD_INTERVAL);
+    peers
+        .get_mut(PEER)
+        .unwrap()
+        .objects
+        .get_mut(&key())
+        .unwrap()
+        .read_at = reread_early;
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW + micros(TOMBSTONE_CONFIRM),
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        None,
+        "wall time passing without a fresh read past TOMBSTONE_CONFIRM must not detach"
+    );
+
+    let confirmed_read = NOW + micros(TOMBSTONE_CONFIRM);
+    peers
+        .get_mut(PEER)
+        .unwrap()
+        .objects
+        .get_mut(&key())
+        .unwrap()
+        .read_at = confirmed_read;
+    assert!(matches!(
+        plan(
+            &inner,
+            &peers,
+            confirmed_read,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        Some(ShadowTopicRequest::DetachTopic { deleted_at: at, .. }) if at == deleted_at
+    ));
+}
+
+#[test]
 fn given_a_stale_peer_when_planning_should_remove_only_topics_past_their_grace() {
     let (mut inner, stream_id) = adopted();
     let mut peers = view([]);
@@ -1140,6 +1230,49 @@ fn given_listings_without_the_object_when_planning_should_remove_the_topic_once_
     back.get_mut(PEER).unwrap().missing_since = peers[PEER].missing_since.clone();
     note_absences(&inner, &mut back, confirmed);
     assert!(back[PEER].missing_since.is_empty(), "the object came back");
+}
+
+#[test]
+fn given_a_detached_shadow_whose_object_is_gone_when_absence_confirms_should_remove_before_peer_grace()
+ {
+    let peer_grace = micros(Duration::from_hours(1));
+    let (mut inner, stream_id) = adopted();
+    detach(&mut inner, stream_id, NOW - 10);
+    let mut peers = view([]);
+    let confirmed = NOW + micros(ABSENCE_CONFIRM);
+    assert!(confirmed < (NOW - 10) + peer_grace);
+
+    note_absences(&inner, &mut peers, NOW);
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW,
+            peer_grace,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        None,
+        "before absence confirmation"
+    );
+
+    note_absences(&inner, &mut peers, confirmed);
+    assert!(
+        matches!(
+            plan(
+                &inner,
+                &peers,
+                confirmed,
+                peer_grace,
+                Adoptions::Propose,
+                &Growths::default()
+            )
+            .proposal,
+            Some(ShadowTopicRequest::RemoveTopic { .. })
+        ),
+        "detached shadow whose origin purged its objects must be removed once absence confirms"
+    );
 }
 
 #[test]

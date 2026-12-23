@@ -1649,6 +1649,158 @@ fn given_a_retired_origin_when_restored_from_a_snapshot_should_keep_it() {
 }
 
 #[test]
+fn given_a_retired_origin_when_late_shadow_follow_ops_apply_should_refuse_them() {
+    let (mut inner, stream_id) = shadowed();
+    assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
+
+    let mut adopt = adoption(stream_id, 2);
+    if let ShadowTopicRequest::AdoptTopic { target, create, .. } = &mut adopt {
+        target.topic_id += 1;
+        target.created_revision += 1;
+        create.request.name = name("late-topic");
+    }
+    let missing = ShadowTopicResult::TopicNotFound;
+    let refused = [
+        (
+            "CreateStream",
+            ShadowTopicRequest::CreateStream {
+                source: ShadowStream {
+                    stream_id: PEER_STREAM + 1,
+                    ..source()
+                },
+                name: name("__shadow_dc-b_extra"),
+            },
+            ShadowTopicResult::StreamNotFound,
+        ),
+        (
+            "RenameStream",
+            ShadowTopicRequest::RenameStream {
+                stream_id,
+                source: source(),
+                name: name("__shadow_dc-b_renamed"),
+            },
+            ShadowTopicResult::StreamNotFound,
+        ),
+        ("AdoptTopic", adopt, missing),
+        (
+            "SetReadCache",
+            read_cache_of(stream_id, Some(MIB), None),
+            missing,
+        ),
+        ("AddPartitions", growth(stream_id, 3, 2), missing),
+        (
+            "SetGeoMode",
+            geo_mode_of(stream_id, GeoMode::GeoTiered),
+            missing,
+        ),
+        (
+            "StartTiering",
+            ShadowTopicRequest::StartTiering {
+                target: target(stream_id),
+                here: true,
+                published: true,
+            },
+            missing,
+        ),
+        (
+            "FollowSuccessor",
+            ShadowTopicRequest::FollowSuccessor {
+                source: source(),
+                successor: PEER_CLUSTER + 1,
+                restored_revision: None,
+            },
+            ShadowTopicResult::StreamNotFound,
+        ),
+        (
+            "DetachTopic",
+            ShadowTopicRequest::DetachTopic {
+                target: target(stream_id),
+                deleted_at: 999,
+            },
+            ShadowTopicResult::TopicNotFound,
+        ),
+        (
+            "ProveTopics",
+            ShadowTopicRequest::ProveTopics {
+                source: source(),
+                topics: vec![ProvenTopic {
+                    stream_id,
+                    topic_id: PEER_TOPIC,
+                    created_revision: PEER_REVISION,
+                }],
+            },
+            ShadowTopicResult::TopicNotFound,
+        ),
+    ];
+    for (index, (label, request, expected)) in refused.into_iter().enumerate() {
+        inner.shadow_write = index % 2 == 0;
+        let reply = apply(&mut inner, 5 + index as u64, &request);
+        assert_eq!(reply.code, u32::from(expected), "late {label}");
+        assert_eq!(reply.changes, Vec::new(), "late {label}");
+        assert_eq!(inner.shadow_write, index % 2 == 0, "late {label}");
+    }
+    assert!(
+        inner.items[stream_id as usize]
+            .topics
+            .get((PEER_TOPIC + 1) as usize)
+            .is_none()
+    );
+    assert!(
+        !inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
+            .shadow
+            .unwrap()
+            .is_detached()
+    );
+}
+
+#[test]
+fn given_a_retired_origin_when_cleanup_remove_ops_apply_should_allow_them() {
+    let (mut inner, stream_id) = shadowed();
+    let empty_source = ShadowStream {
+        stream_id: PEER_STREAM + 2,
+        ..source()
+    };
+    let empty_stream = ShadowTopicRequest::CreateStream {
+        source: empty_source.clone(),
+        name: name("__shadow_dc-b_empty"),
+    };
+    assert_eq!(apply(&mut inner, 3, &empty_stream).code, 0);
+    let empty_stream_id = inner
+        .items
+        .iter()
+        .find(|(_, stream)| stream.shadow.as_ref() == Some(&empty_source))
+        .map(|(id, _)| u32::try_from(id).unwrap())
+        .unwrap();
+    assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
+
+    assert_eq!(
+        apply(
+            &mut inner,
+            5,
+            &ShadowTopicRequest::RemoveTopic {
+                target: target(stream_id),
+            },
+        )
+        .code,
+        0,
+        "cleanup RemoveTopic must remain allowed after retirement"
+    );
+    assert_eq!(
+        apply(
+            &mut inner,
+            6,
+            &ShadowTopicRequest::RemoveStream {
+                stream_id: empty_stream_id,
+                source: empty_source,
+            },
+        )
+        .code,
+        0,
+        "cleanup RemoveStream must remain allowed after retirement"
+    );
+}
+
+#[test]
 fn given_a_shadow_topic_when_a_client_creates_a_group_should_accept_it() {
     let (mut inner, stream_id) = shadowed();
     let create = CreateConsumerGroupRequest {

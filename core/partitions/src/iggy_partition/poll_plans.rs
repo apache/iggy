@@ -379,8 +379,10 @@ where
                 .segments()
                 .get(start_segment)
                 .map(|segment| segment.start_offset);
-            context.peer_segments =
-                PeerSegmentRun::of(&self.log.segments()[start_segment..start_segment + walked]);
+            context.peer_segments = PeerSegmentRun::of(
+                &self.log.segments()[start_segment..start_segment + walked],
+                remote.is_some(),
+            );
         }
         let keyed_by_both_offsets = self.reads_segments_keyed_by_both_offsets();
         let cut = start_segment + walked < self.log.segments().len();

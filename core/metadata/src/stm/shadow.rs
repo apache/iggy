@@ -1248,6 +1248,9 @@ impl StateHandler for ShadowTopicRequest {
     type State = StreamsInner;
 
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
+        if let Some(refusal) = retired_origin_refusal(self, state) {
+            return refusal;
+        }
         state.shadow_write = true;
         let reply = match self {
             Self::CreateStream { source, name } => create_stream(state, source, name, timestamp),
@@ -1313,6 +1316,43 @@ impl StateHandler for ShadowTopicRequest {
         state.shadow_write = false;
         reply
     }
+}
+
+/// Refuse any shadow follow operation for an origin that already retired,
+/// while leaving cleanup and recovery operations allowed.
+fn retired_origin_refusal(
+    request: &ShadowTopicRequest,
+    state: &StreamsInner,
+) -> Option<ApplyReply> {
+    let (origin, refusal) = match request {
+        ShadowTopicRequest::CreateStream { source, .. }
+        | ShadowTopicRequest::RenameStream { source, .. }
+        | ShadowTopicRequest::FollowSuccessor { source, .. } => {
+            (source.origin.as_str(), ShadowTopicResult::StreamNotFound)
+        }
+        ShadowTopicRequest::ProveTopics { source, .. } => {
+            (source.origin.as_str(), ShadowTopicResult::TopicNotFound)
+        }
+        ShadowTopicRequest::AdoptTopic { target, .. }
+        | ShadowTopicRequest::DetachTopic { target, .. }
+        | ShadowTopicRequest::SetReadCache { target, .. }
+        | ShadowTopicRequest::AddPartitions { target, .. }
+        | ShadowTopicRequest::SetGeoMode { target, .. }
+        | ShadowTopicRequest::StartTiering { target, .. } => (
+            target.source.origin.as_str(),
+            ShadowTopicResult::TopicNotFound,
+        ),
+        ShadowTopicRequest::RemoveStream { .. }
+        | ShadowTopicRequest::RemoveTopic { .. }
+        | ShadowTopicRequest::RestoreStream { .. }
+        | ShadowTopicRequest::RestoreTopic { .. }
+        | ShadowTopicRequest::RestorePartitions { .. }
+        | ShadowTopicRequest::FinishRecovery { .. } => return None,
+    };
+    state
+        .retired_origins
+        .contains_key(origin)
+        .then(|| ApplyReply::err(refusal))
 }
 
 /// Move every shadow stream of `source.origin` that came from
@@ -1649,9 +1689,6 @@ fn set_read_cache(
     target: &ShadowTopicTarget,
     read_cache: ShadowReadCache,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
@@ -1690,9 +1727,6 @@ fn start_tiering(
     here: bool,
     published: bool,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
@@ -1820,9 +1854,6 @@ fn set_geo_mode(
     target: &ShadowTopicTarget,
     geo_mode: GeoMode,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
@@ -1863,9 +1894,6 @@ fn add_shadow_partitions(
     create: &CreatePartitionsWithAssignmentsRequest,
     timestamp: IggyTimestamp,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };

@@ -199,6 +199,9 @@ pub struct SharedPeerStatus {
     /// reads, and asks shard 0 to check the peer at once. Shard 0 alone
     /// moves the status, so a pass on any shard sees one writer's view.
     check_requested: Arc<AtomicBool>,
+    /// A shard's poll of a live shadow hit a missing remote object, and asks
+    /// shard 0 to list the peer's manifests at once without backoff.
+    manifest_refresh_requested: Arc<AtomicBool>,
 }
 
 /// What the two reads of a peer's identity object around one pass found.
@@ -612,6 +615,20 @@ impl SharedPeerStatus {
     #[must_use]
     pub fn take_check_request(&self) -> bool {
         self.check_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Ask shard 0 to list the peer's manifests at once without backoff.
+    pub fn request_manifest_refresh(&self) {
+        self.manifest_refresh_requested
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether a shard asked for an immediate manifest listing since the last
+    /// call.
+    #[must_use]
+    pub fn take_manifest_refresh_request(&self) -> bool {
+        self.manifest_refresh_requested
+            .swap(false, Ordering::AcqRel)
     }
 
     /// Whether a pass may commit what it read between the two reads of

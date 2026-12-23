@@ -31,6 +31,11 @@
 //! holds each of them, and the floor it reads is committed. A replica that
 //! is behind reads a lower floor and keeps the object for longer.
 //!
+//! After a move the former holder checks the current configuration's manifest.
+//! The first committed frontier in that view bounds every placement before the move.
+//! Once the manifest covers that frontier and every proof, a new grace period starts.
+//! A missing bound or an unreadable manifest keeps the affected batches.
+//!
 //! A replica stops holding a partition it led without a delete of it: its
 //! copy is fenced and rebuilt after it diverged or its files were damaged,
 //! and a state transfer replaces what the copy holds. The group still holds
@@ -50,6 +55,7 @@
 //! is of a batch above the long-term floor of its partition on this replica.
 //! A kept object is due again at the next sweep, which reads it again.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -67,6 +73,8 @@ use message_bus::MessageBus;
 use server_common::sharding::IggyNamespace;
 use tracing::warn;
 
+use crate::chain_rebuild::{ManifestRead, read_manifest_with_etag};
+use crate::manifest_publish::PRIOR_CONFIGURATION_END;
 use crate::object_delete::delete_objects;
 use crate::placed_read::PlacedReadPlan;
 use crate::{IggyPartition, IggyPartitions};
@@ -218,6 +226,8 @@ pub struct FreshDeleted {
     pub failed: Vec<u128>,
     /// Those kept for their proof rows, or whose index could not be read.
     pub kept: Vec<u128>,
+    /// Remote rows first confirmed below their published floor in this job.
+    pub covered: Vec<u128>,
 }
 
 /// What a delete ended as, or a cancellation before it finished.
@@ -226,13 +236,13 @@ pub type FreshDeleteOutcome = Result<FreshDeleted, TierJobCancelled>;
 /// The long-term floor of each placing partition of a replica, by its
 /// namespace and its incarnation, as a sweep found them.
 ///
-/// It also holds the placing partitions that the replica does not hold. A
-/// proof row keeps its object when its batch is above the floor of its
-/// partition, or when its partition is one of those.
+/// A former holder uses the current configuration's published manifest.
+/// A batch's predicted offset cannot prove where the batch committed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProofFloors {
     local: BTreeMap<(u64, u64), Option<u64>>,
-    remote: BTreeSet<(u64, u64)>,
+    remote: BTreeMap<(u64, u64), u64>,
+    covered: BTreeSet<u128>,
 }
 
 impl ProofFloors {
@@ -244,12 +254,11 @@ impl ProofFloors {
             .insert((namespace.inner(), created_revision), floor);
     }
 
-    /// Makes every proof row of the partition of `namespace` and
-    /// `created_revision` keep its object. This is for a placing partition
-    /// that this replica does not hold, because only its holders know its
-    /// floor.
-    pub fn retain_remote(&mut self, namespace: IggyNamespace, created_revision: u64) {
-        let _: bool = self.remote.insert((namespace.inner(), created_revision));
+    /// Keep a remote partition until its holders publish evidence for its current epoch.
+    pub fn retain_remote(&mut self, namespace: IggyNamespace, created_revision: u64, epoch: u64) {
+        let _: Option<u64> = self
+            .remote
+            .insert((namespace.inner(), created_revision), epoch);
     }
 
     /// Take the floors `other` found as well.
@@ -265,24 +274,43 @@ impl ProofFloors {
         self.local.is_empty() && self.remote.is_empty()
     }
 
-    /// Whether `index` holds a proof row that keeps its object: a row of a
-    /// partition that [`Self::retain_remote`] kept, or of a batch that no
-    /// long-term segment of its partition holds yet. A row of any other
-    /// partition, or of another incarnation of one, keeps nothing.
+    /// Without a store read, every remote row keeps its object.
     #[must_use]
     pub fn needs(&self, index: &FreshIndex) -> bool {
+        self.needs_local(index)
+            || index.directory().iter().any(|row| {
+                self.remote
+                    .contains_key(&(row.namespace, row.created_revision))
+            })
+    }
+
+    /// Whether any local partition row in `index` still needs the object.
+    #[must_use]
+    fn needs_local(&self, index: &FreshIndex) -> bool {
         index.directory().iter().any(|row| {
             let partition = (row.namespace, row.created_revision);
-            self.remote.contains(&partition)
-                || self.local.get(&partition).is_some_and(|floor| {
-                    let held_below = floor.map_or(0, |floor| floor.saturating_add(1));
-                    index
-                        .proofs_of(row)
-                        .iter()
-                        .any(|proof| proof.end_offset().is_none_or(|end| end > held_below))
-                })
+            self.local.get(&partition).is_some_and(|floor| {
+                let held_below = floor.map_or(0, |floor| floor.saturating_add(1));
+                index
+                    .proofs_of(row)
+                    .iter()
+                    .any(|proof| proof.end_offset().is_none_or(|end| end > held_below))
+            })
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct RemoteFloor {
+    cluster_uid: u128,
+    end: u64,
+    prior_end: Option<u64>,
+}
+
+enum Retention {
+    Keep,
+    StartGrace,
+    Delete,
 }
 
 /// Lists and deletes the fresh objects of a replica, behind a pointer, so
@@ -360,11 +388,17 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                 TierJobRequest::new(TierJobClass::Delete, scope),
                 move |store| async move {
                     let mut kept = Vec::new();
+                    let mut covered = Vec::new();
                     let mut keys = Vec::with_capacity(objects.len());
+                    let mut remote_floors = BTreeMap::new();
                     for id in objects {
-                        match needs_proofs(&*store, &layout, id, &floors).await {
-                            Ok(false) => keys.push(layout.fresh_key(id)),
-                            Ok(true) | Err(_) => kept.push(id),
+                        match retention(&*store, &layout, id, &floors, &mut remote_floors).await {
+                            Ok(Retention::Delete) => keys.push(layout.fresh_key(id)),
+                            Ok(Retention::StartGrace) => {
+                                kept.push(id);
+                                covered.push(id);
+                            }
+                            Ok(Retention::Keep) | Err(_) => kept.push(id),
                         }
                     }
                     let failed = delete_objects(&*store, &keys)
@@ -372,47 +406,114 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                         .iter()
                         .filter_map(|key| layout.parse_fresh_key(key))
                         .collect();
-                    FreshDeleted { failed, kept }
+                    FreshDeleted {
+                        failed,
+                        kept,
+                        covered,
+                    }
                 },
             )
             .boxed_local()
     }
 }
 
-/// Whether the fresh object `id` holds a proof row that `floors` needs, from
-/// a read of its index. An object that is gone, or that holds no index this
-/// build reads, needs nothing.
-///
-/// # Errors
-/// A transient error of the store, after which the object is kept until a
-/// later sweep reads it.
-async fn needs_proofs<S: ObjectStore>(
+async fn retention<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     id: u128,
     floors: &ProofFloors,
-) -> Result<bool, ObjectStoreError> {
+    remote_floors: &mut BTreeMap<(u64, u64), Option<RemoteFloor>>,
+) -> Result<Retention, ObjectStoreError> {
     if floors.is_empty() {
-        return Ok(false);
+        return Ok(Retention::Delete);
     }
     let key = layout.fresh_key(id);
     let mut read = INDEX_READ_BYTES;
-    loop {
+    let index = loop {
         let prefix = match store.get_range(&key, 0..read).await {
             Ok(range) => range.bytes,
-            Err(error) if error.class() == ErrorClass::Transient => return Err(error),
-            Err(_) => return Ok(false),
+            Err(error) if error.class() == ErrorClass::Transient || !floors.remote.is_empty() => {
+                return Err(error);
+            }
+            Err(_) => return Ok(Retention::Delete),
         };
         match FreshIndex::decode(&prefix, FreshObjectId::from_raw(id)) {
-            Ok(index) => return Ok(floors.needs(&index)),
-            // Read again once, for the length the header names, unless the
-            // object ends before it.
+            Ok(index) => break index,
             Err(FreshObjectError::Incomplete { have, need }) if have == read && need > read => {
                 read = need;
             }
-            Err(_) => return Ok(false),
+            Err(_) if !floors.remote.is_empty() => return Ok(Retention::Keep),
+            Err(_) => return Ok(Retention::Delete),
+        }
+    };
+    if floors.needs_local(&index) {
+        return Ok(Retention::Keep);
+    }
+    let mut remote = false;
+    for row in index.directory() {
+        let partition = (row.namespace, row.created_revision);
+        let Some(&epoch) = floors.remote.get(&partition) else {
+            continue;
+        };
+        remote = true;
+        let floor = match remote_floors.entry(partition) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let found = read_remote_manifest_floor(store, layout, partition, epoch).await;
+                *entry.insert(found)
+            }
+        };
+        let Some(floor) = floor else {
+            return Ok(Retention::Keep);
+        };
+        if floor.cluster_uid != index.header().cluster_uid
+            || (row.batch_count != 0 && floor.prior_end.is_none_or(|end| end > floor.end))
+            || index
+                .proofs_of(row)
+                .iter()
+                .any(|proof| proof.end_offset().is_none_or(|end| end > floor.end))
+        {
+            return Ok(Retention::Keep);
         }
     }
+    if remote && !floors.covered.contains(&id) {
+        return Ok(Retention::StartGrace);
+    }
+    Ok(Retention::Delete)
+}
+
+async fn read_remote_manifest_floor<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    (namespace, revision): (u64, u64),
+    epoch: u64,
+) -> Option<RemoteFloor> {
+    let prefix = crate::object_prefix(IggyNamespace::from_raw(namespace), revision);
+    let (ManifestRead::Read(manifest), etag) =
+        read_manifest_with_etag(store, layout, &prefix).await.ok()?
+    else {
+        return None;
+    };
+    if manifest.prefix != prefix
+        || manifest.writer.configuration_epoch != epoch
+        || (!manifest.segments.is_empty() && !manifest.segments_keyed_by_both_offsets)
+    {
+        return None;
+    }
+    let end = manifest.floor?.checked_add(1)?;
+    // The metadata and the decoded bytes must belong to the same conditional put.
+    let head = store.head(&layout.manifest_key(&prefix)).await.ok()?;
+    if head.etag != etag {
+        return None;
+    }
+    Some(RemoteFloor {
+        cluster_uid: manifest.writer.cluster_uid,
+        end,
+        prior_end: head
+            .metadata
+            .get(PRIOR_CONFIGURATION_END)
+            .and_then(|value| value.parse().ok()),
+    })
 }
 
 /// List the fresh objects under `layout` that `replica` wrote, scope by
@@ -504,6 +605,7 @@ pub struct FreshSettled {
 #[derive(Debug, Default)]
 pub struct FreshSweep {
     unnamed: BTreeMap<u128, IggyTimestamp>,
+    covered: BTreeSet<u128>,
     cursors: BTreeMap<FreshListScope, FreshListCursor>,
 }
 
@@ -578,6 +680,7 @@ impl FreshSweep {
                     .filter_map(|scope| scopes.get(scope))
                     .any(|listed| listed.covers(*id))
         });
+        self.covered.retain(|id| self.unnamed.contains_key(id));
         let mut found_unnamed = 0;
         for id in objects.difference(in_use) {
             let _: &mut IggyTimestamp = self.unnamed.entry(*id).or_insert_with(|| {
@@ -595,10 +698,27 @@ impl FreshSweep {
         FreshSettled { due, found_unnamed }
     }
 
+    /// Require a full grace period after all remote rows first pass the manifest check.
+    pub fn start_remote_grace(&mut self, objects: &[u128], now: IggyTimestamp) {
+        for id in objects {
+            if let Some(since) = self.unnamed.get_mut(id)
+                && self.covered.insert(*id)
+            {
+                *since = now;
+            }
+        }
+    }
+
+    /// The objects whose remote coverage started a grace period in an earlier job.
+    pub fn remember_coverage(&self, floors: &mut ProofFloors) {
+        floors.covered.clone_from(&self.covered);
+    }
+
     /// Forget the objects a delete removed.
     pub fn forget(&mut self, deleted: &[u128]) {
         for id in deleted {
             let _: Option<IggyTimestamp> = self.unnamed.remove(id);
+            let _: bool = self.covered.remove(id);
         }
     }
 
@@ -752,7 +872,10 @@ mod tests {
     use bytes::Bytes;
     use consensus::{LocalPipeline, VsrConsensus};
     use iggy_common::{IggyByteSize, PartitionStats};
-    use iggy_object_store::{InlineTierExecutor, MemoryStore, PutBody, PutOptions, TierScope};
+    use iggy_object_store::{
+        InlineTierExecutor, ManifestWriter, MemoryStore, PartitionManifest, PutBody, PutOptions,
+        RecordingStore, StoreCall, TierScope,
+    };
     use message_bus::IggyMessageBus;
     use server_common::sharding::ShardId;
     use std::sync::Arc;
@@ -1450,6 +1573,81 @@ mod tests {
         let deleted = delete(Some(1_099)).await.unwrap();
         assert_eq!(deleted, FreshDeleted::default());
         assert_eq!(store.keys(), Vec::<String>::new());
+    }
+
+    #[compio::test]
+    async fn given_a_moved_partition_when_the_manifest_is_missing_or_misplaced_should_keep_all_proofs_and_read_once_per_job()
+     {
+        let store = RecordingStore::new(MemoryStore::new());
+        let calls = store.calls();
+        let sweeper = ExecutorFreshSweeper::new(InlineTierExecutor::new(store), layout());
+        let store = sweeper.executor().store();
+        let mut floors = ProofFloors::default();
+        floors.retain_remote(proving(), REVISION, 3);
+        let mut objects = Vec::new();
+        for sequence in [5, 6] {
+            let (id, bytes) = proving_object(sequence, 1, 0, 1);
+            store
+                .put(
+                    &layout().fresh_key(id),
+                    PutBody::from_bytes(bytes),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            objects.push(id);
+        }
+        let prefix = crate::object_prefix(proving(), REVISION);
+        let key = layout().manifest_key(&prefix);
+        let mut manifest = PartitionManifest {
+            prefix,
+            published_at: 1,
+            writer: ManifestWriter {
+                cluster_uid: 1,
+                configuration_epoch: 2,
+                view: 0,
+            },
+            floor: Some(0),
+            trim_point: Some(0),
+            segments_keyed_by_both_offsets: true,
+            may_hold_unpublished_whole_batches: false,
+            segments: Vec::new(),
+        };
+        let delete = || {
+            sweeper.delete(
+                objects.clone(),
+                Rc::new(floors.clone()),
+                TierScope::new().token(),
+            )
+        };
+        for attempt in 1..=4 {
+            if attempt != 1 {
+                manifest.writer.configuration_epoch = if attempt == 2 { 2 } else { 3 };
+                manifest.prefix.created_revision =
+                    if attempt == 3 { REVISION + 1 } else { REVISION };
+                store
+                    .put(
+                        &key,
+                        PutBody::from_bytes(manifest.encode()),
+                        &PutOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let result = delete().await.unwrap();
+            assert_eq!(result.kept, objects);
+            assert_eq!(result.covered == objects, attempt == 4);
+            assert_eq!(
+                calls
+                    .all()
+                    .iter()
+                    .filter(
+                        |call| matches!(call, StoreCall::GetRange {key: read, ..} if read == &key)
+                    )
+                    .count(),
+                attempt
+            );
+        }
     }
 
     /// Proof rows keep an object only for a partition this replica holds, in
