@@ -211,6 +211,24 @@ impl RouteCache {
             .map(|entry| entry.cached.route)
     }
 
+    /// [`Self::usable`] without the idle check, for a read that goes to a
+    /// replica. Such a read never routes to the primary, so the primary of its
+    /// route never answers and the route would otherwise go idle after
+    /// [`ROUTE_IDLE_MAX`] and force one lookup per partition on the metadata
+    /// primary every few seconds. The replica validates the route, and a moved
+    /// primary marks it stale through [`Self::may_have_moved`], so an idle one
+    /// still serves the read.
+    pub(crate) fn usable_for_replica(
+        &self,
+        key: &PartitionKey,
+        fence: u64,
+        watermark: u64,
+    ) -> Option<PartitionEpochRouteResponse> {
+        self.entry(key)
+            .filter(|entry| entry.is_usable(fence, watermark))
+            .map(|entry| entry.cached.route)
+    }
+
     /// Keeps every route whose primary is `replica` usable after it answered a
     /// request routed to it.
     pub(crate) fn confirm(&mut self, replica: u8) {
@@ -947,6 +965,28 @@ mod tests {
 
         assert_eq!(cache.merge(&partition, route, FENCE), Some(route));
         assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), Some(route));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_idle_route_when_reading_it_for_a_replica_should_serve_without_a_lookup() {
+        let (mut cache, route) = cached(5, 2);
+        let partition = key(PARTITION_ID);
+        tokio::time::advance(ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
+        // A read that goes to the primary needs a fresh lookup once the route
+        // is idle, because its primary never answered to confirm it.
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), None);
+        // A read that goes to a replica takes the idle route without a lookup.
+        assert_eq!(
+            cache.usable_for_replica(&partition, FENCE, METADATA_OP),
+            Some(route)
+        );
+        // A moved primary marks the route stale, and then even a replica read
+        // needs a fresh lookup.
+        cache.may_have_moved(&partition.stream_id, &partition.topic_id, &[PARTITION_ID]);
+        assert_eq!(
+            cache.usable_for_replica(&partition, FENCE, METADATA_OP),
+            None
+        );
     }
 
     #[tokio::test(start_paused = true)]

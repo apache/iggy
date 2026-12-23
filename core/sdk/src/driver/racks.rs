@@ -46,6 +46,13 @@ pub const RACKS_TTL: Duration = Duration::from_secs(30);
 /// primaries for the whole cache interval.
 const RACKS_RETRY: Duration = Duration::from_secs(1);
 
+/// How long a fetch waits for the rack refresh it owns before it reads with
+/// the last known racks instead. It bounds the one fetch per [`RACKS_TTL`]
+/// that looks the racks up, so a silent metadata primary delays that fetch by
+/// at most this, and never fails it. A failed lookup then backs off for
+/// [`RACKS_RETRY`], so the other fetches meanwhile skip the refresh.
+pub const RACKS_REFRESH_BUDGET: Duration = Duration::from_millis(500);
+
 /// The most topics a rack cache holds. A client that reads more drops a
 /// cached topic to make room, so the cache cannot grow without bound. The
 /// other SDKs cap their caches at the same size.

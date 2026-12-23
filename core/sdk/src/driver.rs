@@ -242,7 +242,7 @@ impl OperationDriver {
             partition_id,
         };
         let lineage = self.session.operation_lineage().lineage();
-        let route = self.route(&key, lineage, deadline).await?;
+        let route = self.route(&key, lineage, deadline, false).await?;
         let newest = self.routes().partition_count(
             stream_id,
             topic_id,
@@ -266,7 +266,7 @@ impl OperationDriver {
             partition_id: 0,
         };
         let lineage = self.session.operation_lineage().lineage();
-        match self.route(&key, lineage, deadline).await {
+        match self.route(&key, lineage, deadline, false).await {
             Ok(route) => Ok(Some(route.incarnation)),
             Err(error) if is_namespace_miss(&error) => Ok(None),
             Err(error) => Err(error),
@@ -402,13 +402,15 @@ impl OperationDriver {
         partitions: &[u32],
     ) -> Result<Vec<Vec<u32>>, IggyError> {
         let lineage = self.session.operation_lineage().lineage();
+        // The reader groups by primary only to size and place requests, and
+        // reads each partition in its rack, so an idle cached route serves.
         let routes = self
             .routes_of(
                 stream_id,
                 topic_id,
                 partitions,
                 lineage,
-                operation_deadline(),
+                (operation_deadline(), self.client_rack.is_some()),
             )
             .await?;
         self.refresh_racks(stream_id, topic_id).await;
@@ -491,7 +493,14 @@ impl OperationDriver {
         let progress_poll = request.needs_primary();
         with_deadline(deadline, async {
             if !request.needs_primary() {
-                self.refresh_racks(&stream_id, &topic_id).await;
+                // Bound the refresh so a silent metadata primary cannot consume
+                // the fetch's budget: the fetch reads with the last known racks,
+                // which a later refresh updates, rather than failing on the
+                // slow lookup.
+                let refresh_by = Instant::now()
+                    .checked_add(racks::RACKS_REFRESH_BUDGET)
+                    .map_or(deadline, |by| by.min(deadline));
+                with_deadline(refresh_by, self.refresh_racks(&stream_id, &topic_id)).await;
             }
             // The choice of the replica follows the wait for the slot, so it
             // sees the pauses that other reads set meanwhile.
@@ -521,7 +530,10 @@ impl OperationDriver {
                         fetch: Some(request.clone()),
                         ..call(FETCH_MESSAGES_FROM_REPLICA_CODE)
                     };
-                    if let Some(reply) = self.read_on_replica(call, replica).await? {
+                    if let Some(reply) = self
+                        .read_on_replica(call, replica, (&stream_id, &topic_id))
+                        .await?
+                    {
                         return Ok(reply);
                     }
                 }
@@ -546,13 +558,25 @@ impl OperationDriver {
     /// less than the reply margin left was never sent. A read that was sent
     /// and got no reply by its deadline does pause the replica, so a silent
     /// replica stops taking rack reads.
+    ///
+    /// A failure of the topic or the user, which the primary answers the same
+    /// way, pauses only the partitions of the request instead of the whole
+    /// node, so the node still serves other topics in the rack.
     async fn read_on_replica(
         &self,
         call: Call,
         replica: u8,
+        (stream_id, topic_id): (&Identifier, &Identifier),
     ) -> Result<Option<CallReply>, IggyError> {
         let session = self.session.epoch();
         let last_attempt = call.attempt_deadline();
+        let partitions: Vec<u32> = call.fetch.as_ref().map_or_else(Vec::new, |fetch| {
+            fetch
+                .targets
+                .iter()
+                .map(|target| target.partition_id)
+                .collect()
+        });
         let started = Instant::now();
         let error = match self.drive_with_retries(call, Attempts::Once).await {
             Ok(reply) => return Ok(Some(reply)),
@@ -574,10 +598,19 @@ impl OperationDriver {
             );
             return Ok(None);
         }
-        debug!(
-            "Replica {replica} failed a read in the rack of the client: {error}. It reads from the primaries for a while."
-        );
-        self.racks().pause_node(replica, Instant::now());
+        let now = Instant::now();
+        if refuses_topic(&error) {
+            debug!(
+                "Replica {replica} refused a read of topic: {topic_id}, stream: {stream_id} in the rack of the client: {error}. Its partitions read from their primaries for a while."
+            );
+            self.racks()
+                .pause_partitions(stream_id, topic_id, &partitions, now);
+        } else {
+            debug!(
+                "Replica {replica} failed a read in the rack of the client: {error}. It reads from the primaries for a while."
+            );
+            self.racks().pause_node(replica, now);
+        }
         Ok(None)
     }
 
@@ -1268,7 +1301,11 @@ impl OperationDriver {
         let Some(partition) = &call.partition else {
             return Ok(None);
         };
-        match self.route(&partition.key, lineage, call.deadline).await {
+        let accept_idle = call.replica.is_some();
+        match self
+            .route(&partition.key, lineage, call.deadline, accept_idle)
+            .await
+        {
             Ok(route) => Ok(Some(route)),
             Err(error) => Err(call.lookup_failed(error)),
         }
@@ -1298,7 +1335,7 @@ impl OperationDriver {
                 &partition.key.topic_id,
                 &unfenced,
                 lineage,
-                call.deadline,
+                (call.deadline, call.replica.is_some()),
             )
             .await;
         let routes = match routes {
@@ -1772,7 +1809,7 @@ impl OperationDriver {
         topic_id: &Identifier,
         partitions: &[u32],
         lineage: u64,
-        deadline: Instant,
+        (deadline, accept_idle): (Instant, bool),
     ) -> Result<Vec<PartitionEpochRouteResponse>, IggyError> {
         stream::iter(partitions.iter().copied())
             .map(|partition_id| {
@@ -1781,24 +1818,31 @@ impl OperationDriver {
                     topic_id: topic_id.clone(),
                     partition_id,
                 };
-                async move { self.route(&key, lineage, deadline).await }
+                async move { self.route(&key, lineage, deadline, accept_idle).await }
             })
             .buffered(MAX_ROUTE_LOOKUPS_IN_FLIGHT)
             .try_collect()
             .await
     }
 
-    /// The route of `key`: the cached one if it is usable, else a lookup.
+    /// The route of `key`: the cached one if it is usable, else a lookup. A
+    /// read that goes to a replica also takes an idle cached route, so it does
+    /// not look the route up on the metadata primary while the primary of the
+    /// route, which it never reads from, stays silent.
     async fn route(
         &self,
         key: &PartitionKey,
         lineage: u64,
         deadline: Instant,
+        accept_idle: bool,
     ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let fence = self.session.fence();
-        let cached = self
-            .routes()
-            .usable(key, fence, self.session.metadata_watermark());
+        let watermark = self.session.metadata_watermark();
+        let cached = if accept_idle {
+            self.routes().usable_for_replica(key, fence, watermark)
+        } else {
+            self.routes().usable(key, fence, watermark)
+        };
         match cached {
             Some(route) => Ok(route),
             None => self.lookup(key, fence, lineage, deadline).await,
@@ -2640,6 +2684,20 @@ const fn refuses_session(error: &IggyError) -> bool {
             | IggyError::AlreadyAuthenticated
             | IggyError::InvalidSession(_)
             | IggyError::SessionMismatch(..)
+    )
+}
+
+/// Whether `error` refuses a read for its topic or its user, not for the
+/// health of the replica. The primary answers it the same way, so only the
+/// partitions of the request pause, not the whole node.
+const fn refuses_topic(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::Unauthorized
+            | IggyError::StreamIdNotFound(..)
+            | IggyError::StreamNameNotFound(..)
+            | IggyError::TopicIdNotFound(..)
+            | IggyError::TopicNameNotFound(..)
     )
 }
 

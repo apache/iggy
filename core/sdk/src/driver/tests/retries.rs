@@ -700,14 +700,17 @@ async fn given_the_only_voter_retires_when_lookup_is_refused_should_discover_its
     let deadline = Instant::now() + TEST_BUDGET;
     let lineage = driver.session.epoch().lineage;
     assert_eq!(
-        driver.route(&key, lineage, deadline).await,
+        driver.route(&key, lineage, deadline, false).await,
         Err(IggyError::TransientNotAccepted)
     );
     eventually("successor connects", || {
         driver.links.ready_replicas() == [PRIMARY]
     })
     .await;
-    assert_eq!(driver.route(&key, lineage, deadline).await.unwrap(), ROUTE);
+    assert_eq!(
+        driver.route(&key, lineage, deadline, false).await.unwrap(),
+        ROUTE
+    );
     assert_eq!(cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
 }
 

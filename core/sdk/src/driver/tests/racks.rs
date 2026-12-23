@@ -173,6 +173,23 @@ async fn given_a_client_rack_when_a_fetch_stores_or_reads_offsets_should_read_fr
 }
 
 #[tokio::test]
+async fn given_a_client_rack_when_a_group_fetches_should_read_from_the_primary() {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+
+    // A group read never leaves the primary, which holds its ownership: a
+    // backup could serve a member after a rebalance handed its partition on.
+    let request = FetchMessagesRequest {
+        consumer: WireConsumer::consumer_group(WireIdentifier::numeric(1)),
+        ..fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0))
+    };
+    f.driver.fetch_messages(&request).await.unwrap();
+
+    assert!(f.replica_reads().is_empty());
+    assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+}
+
+#[tokio::test]
 async fn given_no_client_rack_when_grouping_and_fetching_should_read_from_the_primary() {
     let f = Fixture::new().await;
     assert_eq!(
@@ -238,6 +255,29 @@ async fn given_a_replica_that_fails_a_read_when_fetching_should_read_from_the_pr
         endpoints(&f.primary_reads()),
         [endpoint(PRIMARY), endpoint(PRIMARY)]
     );
+}
+
+#[tokio::test]
+async fn given_a_replica_that_refuses_a_topic_when_fetching_should_pause_only_its_partitions() {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID, 2]).await;
+    f.cluster.script(
+        &endpoint(LOCAL),
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
+        [Answer::Refuse(IggyError::Unauthorized)],
+    );
+
+    f.driver
+        .fetch_messages(&fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0)))
+        .await
+        .unwrap();
+
+    assert_eq!(endpoints(&f.replica_reads()), [endpoint(LOCAL)]);
+    assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+    // The topic refusal, which the primary answers the same way, pauses only
+    // the partition of the request. The node still serves its other partitions.
+    assert_eq!(f.read_node(PARTITION_ID), PRIMARY);
+    assert_eq!(f.read_node(2), LOCAL);
 }
 
 #[tokio::test(start_paused = true)]
