@@ -284,6 +284,14 @@ fn range_reply(
             start_offset,
             next_offset,
         } => {
+            // A destination holds no message until the first one copies, and
+            // a source whose every message was deleted copies none. Its empty
+            // log then sits at the floor, where the fence resumes it.
+            let next_offset = if start_offset == next_offset {
+                next_offset.max(floor)
+            } else {
+                next_offset
+            };
             let start_offset = start_offset.max(floor);
             if start_offset > next_offset {
                 return Err(IggyError::ClusterRequestMismatch);
@@ -591,6 +599,29 @@ mod tests {
             assert!(!ReadEffect::poll(true).refused_by(MigrationGate::CatalogFrozen, id));
             assert!(!ReadEffect::poll(true).refused_by(MigrationGate::Open, id));
         }
+    }
+
+    #[test]
+    fn given_an_empty_log_below_the_floor_when_reading_its_range_should_answer_the_emptied_range_at_the_floor()
+     {
+        let end = |start_offset, next_offset| MigrationImportReply::End {
+            start_offset,
+            next_offset,
+        };
+        let range = |start_offset, next_offset| ImportPartitionResponse::End {
+            start_offset,
+            next_offset,
+            deleted_up_to_offset: 20,
+        };
+
+        assert_eq!(range_reply(end(0, 0), 21, 20), Ok(range(21, 21)));
+        assert_eq!(range_reply(end(21, 21), 21, 20), Ok(range(21, 21)));
+        assert_eq!(range_reply(end(0, 30), 21, 20), Ok(range(21, 30)));
+        assert_eq!(
+            range_reply(end(0, 15), 21, 20),
+            Err(IggyError::ClusterRequestMismatch),
+            "a log that ends below the floor misses committed offsets"
+        );
     }
 
     #[test]
