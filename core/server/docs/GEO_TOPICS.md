@@ -1139,6 +1139,18 @@ kept apart from the external offsets and hold nothing.
 Only the group of a peer that the origin names in its `[[geo.peers]]`, with a link or not,
 holds anything. The group of any other origin is kept and holds nothing.
 
+A peer pulls on its own link settings, so the origin may have none for it. For a recovery of the
+origin from its bucket to ask every peer whose shadow can hold its tail, see
+[Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks), the origin's
+metadata primary records each peer whose group a `geo_link` topic that tiers holds, within about
+a second of the group's creation, as an empty object
+`<prefix>/meta/pullers/<stream_id>-<topic_id>-<created_revision>/<origin of the peer>`. A group
+named for this cluster's own origin, or for a name that no origin can have, records nothing. The
+key is the whole record. It stays when the group is deleted, and goes with the topic's other
+objects once its tombstone grace ends. A peer creates its group with its first store of a
+position, about `link_position_interval` after its first read, so a loss of every disk of the
+origin within that time and the next pass leaves the peer unrecorded.
+
 On a `geo_link` topic the prefix is reserved: creating or deleting a group whose name starts with
 `__link_`, and storing or deleting its offsets, takes the permission that deletes the topic's
 segments, `manage_topic` on the topic or a manage grant that covers it. A user that may only read
@@ -2081,13 +2093,17 @@ For each partition of each `geo_link` topic that the lost cluster held:
   the one before it, that lacks its index, its metadata or its checksum, or that does not start
   where a marked gap ends. The report lists where it stopped and how many segments it left out.
 - **The tail** past the last segment it took, or past the trim point when retention removed
-  every segment, from the linked shadow topic of a peer. The
-  recovery asks every peer that it has a link to for its shadow of the partition, over the link,
-  and takes the tail from the one whose shadow ends highest. It names the partition by the lost
-  cluster, its stream and topic ids and the revision that created the topic, not by its names,
-  so the shadow of an earlier topic of the same name never gives a tail. Of two that end at the same offset
-  it takes the first in `[[geo.peers]]`. A shadow serves the origin's own batches, so the tail
-  comes back byte for byte, at the origin's offsets and with its timestamps and producers. A
+  every segment, from the linked shadow topic of a peer. The recovery asks every peer that it
+  has a link to, and every peer that the bucket records as one that pulled the topic, see
+  [The position of the link and the retention of the origin](#the-position-of-the-link-and-the-retention-of-the-origin),
+  for its shadow of the partition, over the link, and takes the tail from the one whose shadow
+  ends highest. A recorded peer that the rebuilt cluster has no link settings for gives no
+  answer. It names the partition by the lost cluster, its stream and topic ids and the revision
+  that created the topic, not by its names, so the shadow of an earlier topic of the same name
+  never gives a tail. Of two that end at the same offset it takes the first in `[[geo.peers]]`,
+  then the first recorded peer in the order of its origin. A shadow serves the origin's own
+  batches, so the tail comes back byte for byte, at the origin's offsets and with its
+  timestamps and producers. A
   peer that answers without a shadow, or with one that ends at the segments' end, holds
   nothing more. The recovery takes the whole tail, whatever its size: it stores it in the
   bucket next to the plan in pages of 16 MiB, one partition after the other, so it holds one
@@ -2151,8 +2167,11 @@ one starts from the position its peers hold.
    Or `IGGY_GEO_RECOVER_CLUSTER_UID`, `IGGY_GEO_RECOVER_UNPROVEN` and
    `IGGY_GEO_RECOVER_ACCEPT_LINK_LOSS`. The other nodes need none of them. A cluster that
    recovers `geo_link` topics needs the link settings of the peers that pulled them, see
-   [How the link pulls](#how-the-link-pulls). Create no stream before the recovery ends: it restores the streams and topics
-   under the ids they had, and refuses a cluster that holds other streams.
+   [How the link pulls](#how-the-link-pulls), also of those that the lost cluster had no settings
+   for. The bucket records each such peer, and the recovery waits for a recorded peer that it has
+   no link settings for, and names it in the log. Create no stream before the recovery ends: it
+   restores the streams and topics under the ids they had, and refuses a cluster that holds other
+   streams.
 4. Replica 0 recovers once it is the caught-up metadata primary, as it would claim an empty
    bucket. If another replica leads metadata, restart that replica until replica 0 leads.
    Replica 0 checks the bucket every 5 seconds until the recovery ends, and so does every

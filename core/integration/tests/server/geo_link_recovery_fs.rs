@@ -22,21 +22,28 @@
 //! its `link.accept_successor_uid` names it, and then goes on pulling into
 //! the same shadow.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::time::Duration;
 
 use iggy::prelude::*;
 use iggy_common::link_group_name;
 use iggy_object_store::SegmentObject;
-use integration::harness::{Bucket, GeoCluster, GeoClusterPair, GeoSide};
+use integration::harness::{
+    Bucket, GeoCluster, GeoClusterPair, GeoSide, TestHarness, TestServerConfig,
+};
 use tokio::time::{Instant, sleep};
 
 use super::geo_link_flow_fs::{
-    DEADLINE, Linked, QUIET_WAIT, RETRY, assert_offsets, assert_same_messages, create_and_follow,
-    geo_link_options, link_pair, pull_labels, read_range, send, serves, sized_message, started,
-    wait_for, wait_for_link_offset, wait_for_series, wait_until_served, with_state,
+    DEADLINE, Linked, QUIET_WAIT, RETRY, STREAM, assert_offsets, assert_same_messages,
+    create_and_follow, create_topic, geo_link_options, link_pair, pull_labels, read_range, send,
+    serves, sized_message, started, wait_for, wait_for_link_offset, wait_for_series,
+    wait_until_served, with_state,
 };
+
+/// The origin of the third cluster, which pulls `dc-a` over a link of its
+/// own that `dc-a`'s settings do not name.
+const PULLER_ORIGIN: &str = "dc-c";
 
 /// A segment seals after about ten messages of [`MESSAGE_BYTES`].
 const SEGMENT_BYTES: u64 = 1024 * 1024;
@@ -89,6 +96,95 @@ async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it
         SENT + SENT_AFTER - 1,
     )
     .await;
+}
+
+#[tokio::test]
+async fn given_a_peer_that_pulls_a_geo_link_topic_the_origin_has_no_link_settings_for_when_a_cluster_recovers_the_origin_should_wait_for_it_and_restart_past_its_shadow()
+ {
+    let mut pair = started(link_pair()).await;
+    // dc-b never reaches dc-a, so it adopts nothing, while the link of dc-a
+    // to dc-b stays up and the recovery gets dc-b's answer.
+    pair.b().link_relay().expect("a link of dc-b").cut();
+    let puller = started_puller(pair.a()).await;
+    let client_c = puller.tcp_root_client().await.expect("a client of dc-c");
+    let topic_id = create_topic(pair.a(), &small_segments()).await;
+    let linked = Linked {
+        shadow_stream_id: puller_shadow_stream(&client_c, topic_id).await,
+        topic_id,
+    };
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    send_sized(&client_a, linked.own(), 0..SENT).await;
+    wait_for(
+        || async { uploaded_segments(pair.a().bucket()) },
+        |uploaded| *uploaded >= UPLOADED_SEGMENTS,
+        "the sealed segments in the bucket of dc-a",
+    )
+    .await;
+    wait_until_served(&client_c, linked.shadow(), 0, SENT - 1).await;
+    let written = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    let shadow = read_range(&client_c, linked.shadow(), 0, 0..SENT).await;
+    assert_same_messages(&written, &shadow, "the shadow of dc-c before the loss");
+    wait_for_link_offset(
+        &client_a,
+        linked.own(),
+        0,
+        &link_group_name(PULLER_ORIGIN),
+        SENT - 1,
+    )
+    .await;
+    // Once dc-c's link group holds a position, the metadata primary of dc-a
+    // records dc-c in the bucket, the one place a recovery can learn of it.
+    wait_for(
+        || async { recorded_pullers(pair.a().bucket()) },
+        |pullers| pullers.contains(PULLER_ORIGIN),
+        "the record of dc-c in the bucket of dc-a",
+    )
+    .await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    assert!(
+        shadow_stream_ids(&client_b).await.is_empty(),
+        "dc-b adopted nothing over its cut link"
+    );
+    let retired = pair
+        .a()
+        .bucket()
+        .cluster_uid()
+        .await
+        .expect("read the claim")
+        .expect("dc-a claimed its bucket");
+
+    lose_disks(&mut pair);
+    recover_on_empty_disk(&mut pair, retired, &[]);
+    let client_a = booted_client(pair.a()).await;
+    // dc-c's shadow holds offsets past the bucket's end, and the recovering
+    // cluster has no link settings for dc-c, so it must not restart there.
+    assert_refuses_sends(&client_a, linked, pair.a().bucket(), retired).await;
+    drop(client_a);
+
+    let reach_puller = puller_link_envs(&puller);
+    let reach_puller: Vec<(&str, &str)> = reach_puller
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    recover_on_empty_disk(&mut pair, retired, &reach_puller);
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    assert_ne!(successor, retired);
+    let client_a = booted_client(pair.a()).await;
+    wait_until_served(&client_a, linked.own(), 0, SENT - 1).await;
+    let recovered = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    assert_offsets(&recovered, 0..SENT, "the recovered dc-a");
+    assert_same_messages(
+        &written,
+        &recovered,
+        "the tail that dc-c's shadow gave back",
+    );
+    send_sized(&client_a, linked.own(), SENT..SENT + SENT_AFTER).await;
+    let after = read_range(&client_a, linked.own(), 0, SENT..SENT + SENT_AFTER).await;
+    assert_offsets(
+        &after,
+        SENT..SENT + SENT_AFTER,
+        "the sends after the recovery go on past dc-c's shadow",
+    );
 }
 
 #[tokio::test]
@@ -236,6 +332,22 @@ fn uploaded_segments(bucket: &Bucket) -> usize {
     logs.intersection(&indexes).count()
 }
 
+/// The origins of the peers that the bucket records as pullers of any
+/// topic.
+fn recorded_pullers(bucket: &Bucket) -> BTreeSet<String> {
+    let files = bucket.files().expect("list the bucket");
+    files
+        .iter()
+        .filter_map(|(path, _)| {
+            let relative = path.strip_prefix(bucket.path()).ok()?;
+            bucket
+                .layout()
+                .parse_puller_key(&relative.to_string_lossy())
+                .map(|(_, origin)| origin)
+        })
+        .collect()
+}
+
 /// Kill every node of `dc-a`.
 fn lose_disks(pair: &mut GeoClusterPair) {
     pair.cluster_mut(GeoSide::A)
@@ -367,6 +479,93 @@ async fn shadow_stream_ids(client: &IggyClient) -> Vec<u32> {
         .filter(|stream| stream.name.starts_with("__shadow_"))
         .map(|stream| stream.id)
         .collect()
+}
+
+/// Start `dc-c`, a cluster of its own that names `origin` as its one peer
+/// and pulls the `geo_link` topics of `origin` over a link to its node,
+/// while `origin` names no settings for `dc-c`.
+async fn started_puller(origin: &GeoCluster) -> TestHarness {
+    let address = origin.harness().node(0).tcp_addr().expect("dc-a listens");
+    let envs = HashMap::from([
+        ("IGGY_GEO_ORIGIN", PULLER_ORIGIN.to_owned()),
+        ("IGGY_TIERED_STORAGE_BACKEND", "none".to_owned()),
+        ("IGGY_GEO_PEERS_0_ORIGIN", origin.origin().to_owned()),
+        ("IGGY_GEO_PEERS_0_BACKEND", "none".to_owned()),
+        (
+            "IGGY_GEO_PEERS_0_LINK_ADDRESSES",
+            format!("[\"{address}\"]"),
+        ),
+        (
+            "IGGY_GEO_PEERS_0_LINK_USERNAME",
+            DEFAULT_ROOT_USERNAME.to_owned(),
+        ),
+        (
+            "IGGY_GEO_PEERS_0_LINK_PASSWORD",
+            DEFAULT_ROOT_PASSWORD.to_owned(),
+        ),
+        ("IGGY_GEO_LINK_POSITION_INTERVAL", "250ms".to_owned()),
+    ]);
+    let test_name = std::thread::current()
+        .name()
+        .unwrap_or("geo_link_recovery")
+        .replace("::", "_");
+    let mut harness = TestHarness::builder()
+        .test_name(format!("{test_name}_{PULLER_ORIGIN}"))
+        .cluster_nodes(1)
+        .server(
+            TestServerConfig::builder()
+                .extra_envs(
+                    envs.into_iter()
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect(),
+                )
+                .build(),
+        )
+        .build()
+        .expect("the harness of dc-c");
+    harness.start().await.expect("dc-c boots");
+    harness
+}
+
+/// The settings of a second `[[geo.peers]]` entry that give the recovering
+/// cluster a link to `puller`.
+fn puller_link_envs(puller: &TestHarness) -> Vec<(&'static str, String)> {
+    let address = puller.node(0).tcp_addr().expect("dc-c listens");
+    vec![
+        ("IGGY_GEO_PEERS_1_ORIGIN", PULLER_ORIGIN.to_owned()),
+        ("IGGY_GEO_PEERS_1_BACKEND", "none".to_owned()),
+        (
+            "IGGY_GEO_PEERS_1_LINK_ADDRESSES",
+            format!("[\"{address}\"]"),
+        ),
+        (
+            "IGGY_GEO_PEERS_1_LINK_USERNAME",
+            DEFAULT_ROOT_USERNAME.to_owned(),
+        ),
+        (
+            "IGGY_GEO_PEERS_1_LINK_PASSWORD",
+            DEFAULT_ROOT_PASSWORD.to_owned(),
+        ),
+    ]
+}
+
+/// Wait until `dc-c` serves the topic `topic_id` of `dc-a`'s stream as a
+/// shadow topic, and return the id of its shadow stream.
+async fn puller_shadow_stream(client: &IggyClient, topic_id: u32) -> u32 {
+    let name = Identifier::named(&format!("__shadow_dc-a_{STREAM}")).expect("a stream name");
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        if let Ok(Some(stream)) = client.get_stream(&name).await
+            && stream.topics.iter().any(|topic| topic.id == topic_id)
+        {
+            return stream.id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dc-c never adopted the topic {topic_id} of dc-a"
+        );
+        sleep(RETRY).await;
+    }
 }
 
 /// A root client of `cluster`, retried while it boots.

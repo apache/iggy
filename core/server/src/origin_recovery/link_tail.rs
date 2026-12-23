@@ -21,7 +21,8 @@
 //! linked batch, so the bytes are the ones the retired cluster stored, at its
 //! offsets and with its timestamps.
 //!
-//! The recovery asks every linked peer where it holds the shadow of the
+//! The recovery asks every linked peer, and every peer that the store
+//! records as a puller of the topic, where it holds the shadow of the
 //! partition, named by the retired cluster, its stream and topic ids and
 //! the topic's creation revision, so a shadow of an earlier topic of the
 //! same name never answers. It then asks where that shadow ends, pinned to

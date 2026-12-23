@@ -62,6 +62,7 @@ mod manifest;
 mod memory;
 mod mock_s3;
 mod positions;
+mod pullers;
 mod read_only;
 mod recording;
 mod recovery;
@@ -97,6 +98,7 @@ pub use positions::{
     POSITIONS_PER_PARTITION_MAX, PositionHolder, PositionValue, PositionsKey, PositionsObject,
     PositionsObjectError,
 };
+pub use pullers::{list_pullers, record_puller};
 pub use read_only::ReadOnlyStore;
 pub use recording::{RecordingStore, StoreCall, StoreCalls};
 pub use recovery::{

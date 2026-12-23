@@ -28,10 +28,11 @@
 //!    long-term segments it stored after them and the indexes of its
 //!    self-describing fresh objects, and plans each partition, see
 //!    [`partitions::plan_partition`]. For a `geo_link` partition it walks
-//!    the store's segments and asks every linked peer where its shadow
-//!    ends. Nothing is written before every partition is planned and every
-//!    linked peer answered, and a topic object under the root that does not
-//!    decode stops the recovery.
+//!    the store's segments and asks every linked peer, and every peer that
+//!    the store records as a puller of the topic, where its shadow ends.
+//!    Nothing is written before every partition is planned and every such
+//!    peer answered, and a topic object under the root that does not decode
+//!    stops the recovery.
 //! 2. Pulls the tail of each `geo_link` partition and stores it in pages
 //!    with its plan, one partition after the other, so it holds one page of
 //!    one tail at a time. A plan that an earlier attempt stored for the same
@@ -76,7 +77,7 @@ use iggy_object_store::{
     KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
     PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome, RecoveredCutover, RecoveryRead,
     RecoveryRecord, StoreIdentity, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
-    TopicObjectError, TopicRead, TopicState, UserMetadata,
+    TopicObjectError, TopicRead, TopicState, UserMetadata, list_pullers,
 };
 use metadata::impls::metadata::{MetadataSubmitError, StreamsFrontend};
 use metadata::stm::shadow::{
@@ -211,7 +212,7 @@ pub struct LinkedPartitionReport {
     pub tail_from: Option<String>,
     /// The last offset the rebuilt partition holds: where it goes on.
     pub cutover_through: Option<u64>,
-    /// Every linked peer, the end each one held, and why one was not used.
+    /// Every peer asked, the end each one held, and why one was not used.
     pub peers: Vec<PeerReport>,
     /// A peer gave no answer, or holds offsets past the cutover that its
     /// shadow cannot continue the log with, and the operator accepted the
@@ -362,13 +363,18 @@ impl OriginRecovery {
         let mut recoveries = Vec::new();
         let mut probed = Vec::new();
         for topic in &topics {
+            let pullers = if topic.geo_mode == TopicGeoMode::GeoLink {
+                self.pullers_of((store, layout), &links, &topic.key).await?
+            } else {
+                Vec::new()
+            };
             for partition_id in 0..u64::from(topic.partition_count) {
                 let prefix = topic.key.partition_prefix(partition_id);
                 if topic.geo_mode == TopicGeoMode::GeoLink {
                     probed.push(
                         self.probe_linked(
                             (store, layout),
-                            &links,
+                            (&links, &pullers),
                             successor_cluster_uid,
                             topic,
                             prefix,
@@ -650,10 +656,31 @@ impl OriginRecovery {
         }
     }
 
+    /// The peers to ask for their shadows of the `geo_link` topic `key`:
+    /// every peer with link settings, in the order of the configuration,
+    /// then every other peer that the store records as one that pulled the
+    /// topic. A peer pulls on its own link settings, so the retired cluster
+    /// could have had none for it.
+    async fn pullers_of<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        links: &PeerLinks,
+        key: &TopicKey,
+    ) -> Result<Vec<String>, OriginRecoveryError> {
+        let mut peers: Vec<String> = links.origins().map(str::to_owned).collect();
+        for puller in list_pullers(store, layout, key).await? {
+            if puller != self.origin && !peers.contains(&puller) {
+                peers.push(puller);
+            }
+        }
+        Ok(peers)
+    }
+
     /// Walk the store's segments of the `geo_link` partition `prefix` of
-    /// `topic` above the trim point of its manifest, and ask every linked
-    /// peer what its shadow holds past them, or past the trim point when
-    /// retention removed every segment.
+    /// `topic` above the trim point of its manifest, and ask each of
+    /// `origins` what its shadow holds past them, or past the trim point when
+    /// retention removed every segment. A peer without link settings gives
+    /// no answer.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
@@ -661,7 +688,7 @@ impl OriginRecovery {
     async fn probe_linked<S: ObjectStore>(
         &self,
         (store, layout): (&S, &KeyLayout),
-        links: &PeerLinks,
+        (links, origins): (&PeerLinks, &[String]),
         successor_cluster_uid: u128,
         topic: &RetiredTopic,
         prefix: ObjectPrefix,
@@ -691,10 +718,18 @@ impl OriginRecovery {
             },
             store_end,
         };
-        let mut peers = Vec::new();
-        for origin in links.origins() {
-            let answer = link_tail::probe(links, origin, &target).await;
-            peers.push((origin.to_owned(), answer));
+        let mut peers = Vec::with_capacity(origins.len());
+        for origin in origins {
+            let answer = if links.is_configured(origin) {
+                link_tail::probe(links, origin, &target).await
+            } else {
+                PeerAnswer::NoAnswer(
+                    "the store records that it pulled the topic, and this cluster has no link \
+                     settings for it"
+                        .to_owned(),
+                )
+            };
+            peers.push((origin.clone(), answer));
         }
         let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
         let choice = link_tail::choose(&answers, store_end, self.accept_link_loss);
