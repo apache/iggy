@@ -1012,33 +1012,49 @@ async fn given_wire_18_voters_on_edge_11_when_restarting_on_edge_12_should_reope
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 17 edge.4 and wire 20 edge.14 server builds"]
-async fn given_edge_4_wire_17_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((4, 20))).await;
+#[ignore = "requires wire 17 edge.4 and wire 22 edge.16 server builds"]
+async fn given_edge_4_wire_17_when_restarting_on_edge_16_wire_22_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((4, 22))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 18 edge.11 and wire 20 edge.14 server builds"]
-async fn given_edge_11_wire_18_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((11, 20))).await;
+#[ignore = "requires wire 18 edge.11 and wire 22 edge.16 server builds"]
+async fn given_edge_11_wire_18_when_restarting_on_edge_16_wire_22_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((11, 22))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 18 edge.12 and wire 20 edge.14 server builds"]
-async fn given_edge_12_wire_18_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((12, 20))).await;
+#[ignore = "requires wire 18 edge.12 and wire 22 edge.16 server builds"]
+async fn given_edge_12_wire_18_when_restarting_on_edge_16_wire_22_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((12, 22))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 19 edge.13 and wire 20 edge.14 server builds"]
-async fn given_edge_13_wire_19_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((13, 20))).await;
+#[ignore = "requires wire 19 edge.13 and wire 22 edge.16 server builds"]
+async fn given_edge_13_wire_19_when_restarting_on_edge_16_wire_22_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((13, 22))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 20 edge.14 and wire 22 edge.16 server builds"]
+async fn given_edge_14_wire_20_when_restarting_on_edge_16_wire_22_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((14, 22))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 21 edge.15 and wire 22 edge.16 server builds"]
+async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_22_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((15, 22))).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1080,7 +1096,7 @@ impl RestartBuild {
                 match edge {
                     11 => 0x3005,
                     12 | 13 => 0x3006,
-                    14 => 0x3007,
+                    14..=16 => 0x3007,
                     _ => panic!("unexpected server release {release}"),
                 }
             );
@@ -1133,11 +1149,13 @@ fn pin_restart_builds(
         4 => 17,
         11 | 12 => 18,
         13 => 19,
+        14 => 20,
+        15 => 21,
         _ => panic!("unexpected source edge {edge}"),
     };
     (
         RestartBuild::pin("OLD", old_build, edge, source_wire),
-        RestartBuild::pin("NEW", new_build, if wire == 20 { 14 } else { 12 }, wire),
+        RestartBuild::pin("NEW", new_build, if wire == 22 { 16 } else { 12 }, wire),
     )
 }
 

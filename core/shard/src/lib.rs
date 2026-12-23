@@ -33,7 +33,6 @@ pub mod coordinator;
 pub mod host;
 pub mod metrics;
 mod partition_io;
-use iggy_binary_protocol::DoViewChangeHeader;
 pub use partition_io::{DEFAULT_PARTITION_IO_CAPACITY, PartitionIoLimits, PartitionIoLimitsError};
 use partitions::state_transfer::TransferPeer;
 mod fresh_writes;
@@ -114,7 +113,7 @@ pub use poll::deferred::{
     OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
     ServedState, WatchedState,
 };
-pub use poll::{ConsumerAttachment, PollCompleted};
+pub use poll::{ConsumerAttachment, PollCompleted, authorize_partition_operation};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
 pub use primary_rebalance::{
@@ -129,10 +128,10 @@ pub use sender_binding::FrameOrigin;
 use iggy_binary_protocol::Command;
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
-    CHECKSUM_UNSEALED, ConsumerSession, ConsumerSessionHeartbeatHeader, ForwardCompletionHeader,
-    ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader, PrepareHeader,
-    RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader, SegmentDeleteHeader,
-    StateChunkHeader,
+    CHECKSUM_UNSEALED, ConsumerSession, ConsumerSessionHeartbeatHeader, DoViewChangeHeader,
+    ForwardCompletionHeader, ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader,
+    PrepareHeader, RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader,
+    SegmentDeleteHeader, StateChunkHeader,
 };
 use iggy_common::variadic;
 use iggy_common::{EncryptorKind, IggyError, IggyExpiry, IggyTimestamp, MetadataChangesQuery};
@@ -2360,8 +2359,10 @@ const LOCAL_WORK_WAIT_DIVISOR: u32 = 2;
 #[derive(Debug)]
 struct MetadataTransferSession {
     nonce: u128,
-    /// Serving primary; also the stall re-request target.
-    peer: u8,
+    /// The serving node, also the stall re-request target. Not a member index:
+    /// a node behind a voter change may pull from a voter that its own
+    /// configuration does not name.
+    node: u8,
     /// Serving peer's applied frontier from the accepted descriptor.
     commit_op: u64,
     /// Snapshot generation of the ACCEPTED descriptor, the key the decode
@@ -2726,7 +2727,7 @@ where
     /// at `RepairDone`. Metadata never needs a commit floor -- its WAL keeps
     /// the full prefix -- so only the stream identity is tracked.
     metadata_repair: RefCell<Option<MetadataRepairSession>>,
-    metadata_cut_pull: Cell<Option<metadata_cut_repair::CutPull>>,
+    metadata_cut: metadata_cut_repair::CutProgress,
 
     /// In-flight metadata state transfer (cluster-restart rejoin); tail
     /// repair takes over at install. See [`MetadataTransferSession`].
@@ -3211,6 +3212,7 @@ where
     /// Replies owed to each peer node, sent at the end of the partition tick
     /// and at the start of the metadata tick.
     reply_outbox: commit_batch::ReplyOutbox,
+    pending_metadata_reply: RefCell<Option<VsrAction>>,
 
     /// Decode failures charged against one snapshot generation, as
     /// `(snapshot_seq, failures)`. `None` until a pulled artifact set first

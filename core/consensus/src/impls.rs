@@ -1280,6 +1280,8 @@ impl CommitOutcome {
                 group: entry.group,
                 timestamp_monotonic: entry.timestamp_monotonic,
                 target: entry.replica,
+                configuration_epoch: entry.configuration_epoch,
+                partition_incarnation: entry.partition_incarnation,
             }),
             Self::Ignored | Self::RespondStartView => None,
         }
@@ -1437,6 +1439,10 @@ pub enum VsrAction {
         timestamp_monotonic: u64,
         /// Member index of the primary.
         target: u8,
+        /// Configuration that accepted the heartbeat.
+        configuration_epoch: u64,
+        /// Partition history that accepted the heartbeat.
+        partition_incarnation: u64,
     },
     /// Ask `member` which boot it runs: a recovery probe carrying `challenge`,
     /// whose answer registers the incarnation it echoes back.
@@ -1449,6 +1455,31 @@ pub enum VsrAction {
 }
 
 impl VsrAction {
+    /// Keep the latest accepted heartbeat while this group waits for its view write.
+    #[must_use]
+    pub fn supersedes_commit_reply(&self, held: &Self) -> bool {
+        let key = |action: &Self| {
+            if let Self::SendCommitReply {
+                partition_incarnation,
+                configuration_epoch,
+                view,
+                timestamp_monotonic,
+                ..
+            } = *action
+            {
+                Some((
+                    partition_incarnation,
+                    configuration_epoch,
+                    view,
+                    timestamp_monotonic,
+                ))
+            } else {
+                None
+            }
+        };
+        key(self) > key(held)
+    }
+
     /// Whether this is the log-less `DoViewChange` of [`is_empty_vote`].
     #[must_use]
     pub fn is_empty_vote(&self) -> bool {
@@ -1489,6 +1520,56 @@ pub enum PrepareOkOutcome {
         /// Why it was dropped.
         reason: IgnoreReason,
     },
+}
+
+/// One heartbeat emitted by the primary in the current quorum window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentHeartbeat {
+    /// Per-view heartbeat counter (`timestamp_monotonic`).
+    seq: u64,
+    /// Consensus tick when this heartbeat was emitted.
+    sent_tick: u64,
+    /// Bus monotonic microseconds when this heartbeat was emitted.
+    sent_micros: u64,
+}
+
+/// Monotonic heartbeat evidence recorded for one member in the current term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuorumEvidence {
+    /// Heartbeat that this member answered.
+    heartbeat: SentHeartbeat,
+    /// Whether that reply confirmed the member can acknowledge in this view.
+    acknowledging: bool,
+}
+
+impl QuorumEvidence {
+    fn record(slot: &mut Option<Self>, heartbeat: SentHeartbeat, acknowledging: bool) {
+        if slot.is_none_or(|last| {
+            heartbeat.seq > last.heartbeat.seq
+                || (heartbeat.seq == last.heartbeat.seq && !acknowledging)
+        }) {
+            *slot = Some(Self {
+                heartbeat,
+                acknowledging,
+            });
+        }
+    }
+
+    const fn acknowledging_tick(self) -> Option<u64> {
+        if self.acknowledging {
+            Some(self.heartbeat.sent_tick)
+        } else {
+            None
+        }
+    }
+
+    const fn acknowledging_micros(self) -> Option<u64> {
+        if self.acknowledging {
+            Some(self.heartbeat.sent_micros)
+        } else {
+            None
+        }
+    }
 }
 
 /// Eager commits wait for each backup's confirmed durable progress. A peer
@@ -1813,6 +1894,9 @@ where
     storage_recovering: Cell<bool>,
     storage_recovering_durable: Cell<bool>,
     recovery_view: Cell<Option<RecoveryView>>,
+    /// This learner's disk may be an old copy of one that already voted, so it
+    /// enters a configuration as a recovering voter.
+    entry_fenced: Cell<bool>,
     storage_recovery_head: Cell<Option<u64>>,
     peer_incarnations: RefCell<PeerIncarnations>,
     history: Cell<CopyHistory>,
@@ -1928,14 +2012,21 @@ where
     /// View and counter of the last emitted or accepted heartbeat. A new
     /// primary's counter can be lower, so freshness is scoped to its view.
     heartbeat_watermark: Cell<(u32, u64)>,
-    /// The counter and the consensus tick of each heartbeat sent in the
-    /// current quorum window, oldest first. A reply counts only if it echoes
-    /// one of them.
-    heartbeats_sent: RefCell<VecDeque<(u64, u64)>>,
-    /// For each member, the send tick of the newest heartbeat that it
-    /// answered in this term as primary. The quorum holds while a quorum of
-    /// members has a tick within the window.
-    quorum_evidence: RefCell<Vec<Option<u64>>>,
+    /// The counter, consensus tick, and monotonic microseconds of each
+    /// heartbeat sent in the current quorum window, oldest first. A reply
+    /// counts only if it echoes one of them.
+    heartbeats_sent: RefCell<VecDeque<SentHeartbeat>>,
+    /// For each member, the newest heartbeat reply seen in this term as
+    /// primary and whether it confirmed an acknowledging member. The quorum
+    /// holds while a quorum of acknowledging members has evidence within the
+    /// window on both the tick clock and the bus's monotonic clock.
+    quorum_evidence: RefCell<Box<[Option<QuorumEvidence>]>>,
+    /// Bus monotonic microseconds when the current primary quorum window
+    /// started (or was held behind a pending superblock write).
+    quorum_window_started_micros: Cell<u64>,
+    /// Whether this acting primary has earned a quorum heartbeat lease at
+    /// least once in its current term.
+    quorum_lease_established: Cell<bool>,
     heartbeat_schedule: Cell<HeartbeatSchedule>,
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.
@@ -2015,6 +2106,8 @@ pub enum EntryError {
         /// Head op of the source log.
         op: u64,
     },
+    /// A state transfer still installs the history of this replica.
+    Installing,
     /// The target's first view does not follow the current view.
     View {
         /// Current view of the group.

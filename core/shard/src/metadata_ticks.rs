@@ -22,6 +22,7 @@ use super::{
     superblock_wedged,
 };
 
+use crate::metadata_transfer::state_transfer_request;
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::dispatch_vsr_actions;
 use consensus::{
@@ -435,6 +436,7 @@ where
         let (local_actions, mut wire_actions) = split_local_actions(actions);
         dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &local_actions).await;
         if metadata.persist_superblock_if_needed(consensus).await {
+            self.queue_metadata_commit_reply(consensus);
             commit_batch::queue_commits(&self.commit_outbox, consensus, &mut wire_actions);
             dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &wire_actions).await;
         }
@@ -643,10 +645,10 @@ where
                     return None;
                 }
                 session.idle_ticks = 0;
-                Some((session.peer, session.nonce, session.target_accepted))
+                Some((session.node, session.nonce, session.target_accepted))
             })
         };
-        if let Some((peer, nonce, target_accepted)) = transfer_stalled {
+        if let Some((node, nonce, target_accepted)) = transfer_stalled {
             let exhausted = self.burn_metadata_transfer_attempt();
             let attempts = self.metadata_transfer_attempts.get();
             // Retrying the same peer forever is a wedge when that peer is the
@@ -659,7 +661,7 @@ where
                 tracing::warn!(
                     target: "shard",
                     shard = self.id,
-                    peer,
+                    node,
                     attempts,
                     "metadata state transfer stalled past its retry budget; abandoning and falling back to journal repair"
                 );
@@ -684,7 +686,7 @@ where
             tracing::info!(
                 target: "shard",
                 shard = self.id,
-                peer,
+                node,
                 target_accepted,
                 attempts,
                 "metadata state transfer stalled; re-requesting"
@@ -692,8 +694,11 @@ where
             if target_accepted {
                 self.request_pending_state_chunk().await;
             } else {
-                self.send_request_state_transfer(consensus, peer, nonce)
-                    .await;
+                // A lost request is sent again by the next stall retry.
+                let _: Option<()> = consensus
+                    .send_to_node(node, state_transfer_request(consensus, nonce))
+                    .await
+                    .ok();
             }
         }
         false
