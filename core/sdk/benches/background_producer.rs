@@ -20,16 +20,20 @@
 //! all of them and the producer shut down (total). Prints CSV. Each round gives the mean time per
 //! send, and the columns show the quartiles of the rounds, not of single sends.
 //!
-//! The first argument sets the number of sends, a positive multiple of 4000. One that is not a
-//! plain number, such as `8_000`, selects the default. Two limits apply to that number: each sample
-//! has to end within 30 seconds, and the messages of a round have to be ready within 5 seconds,
-//! after which the client looks up its idle routes again and the run fails.
+//! `cargo bench` passes `--bench`, which enables the full benchmark. Without it, as in
+//! `cargo test --all-targets`, each case runs one warmup and one measured round with the
+//! default send count. Ignore the timings from these smoke tests.
+//!
+//! When running the binary directly, pass `--bench` after the optional send count, for example
+//! `background_producer 4000 --bench`.
+//!
+//! In a full benchmark, the first argument sets the number of sends, a positive multiple of 4000.
+//! An argument that fails to parse, such as `8_000`, selects the default. A count that is too large
+//! fails the run: each sample has to end within 30 seconds, and the messages of a round have to be
+//! ready within 5 seconds, after which the client looks up its idle routes again.
 //!
 //! Each message has a payload of 256 bytes. The client sets `TCP_NODELAY`, which the SDK leaves
 //! off by default.
-//!
-//! An unoptimized build, such as that of `cargo test --all-targets`, only checks that every case
-//! works: it measures a single round, so do not compare its times.
 //!
 //! Admission includes the time that a send waits for a place in the queue of the worker or in the
 //! 32 MiB buffer. How many sends wait depends on the case and on the number of sends, so compare
@@ -57,7 +61,7 @@ use iggy_common::calculate_32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::stub_server::{STREAM, StubServer, TOPIC};
-use support::{Failures, connect, message, nanos_per_send, quartiles, sends_argument};
+use support::{Failures, benchmark_sends, connect, message, nanos_per_send, quartiles};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::timeout;
 
@@ -66,10 +70,21 @@ const DELAYED_SENDS_DIVISOR: usize = 4;
 /// Fills every batch of 1000 sends, the default, also in the delayed cases.
 const SENDS_MULTIPLE: usize = 1_000 * DELAYED_SENDS_DIVISOR;
 const REPLY_DELAY: Duration = Duration::from_millis(1);
-/// The rounds before the measured ones, and the measured ones.
-const WARMUP_ROUNDS: usize = if cfg!(debug_assertions) { 1 } else { 3 };
-const ROUNDS: usize = if cfg!(debug_assertions) { 1 } else { 20 };
+const BENCHMARK_ROUNDS: Rounds = Rounds {
+    warmup: 3,
+    measured: 20,
+};
+const SMOKE_TEST_ROUNDS: Rounds = Rounds {
+    warmup: 1,
+    measured: 1,
+};
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct Rounds {
+    warmup: usize,
+    measured: usize,
+}
 
 #[derive(Clone, Copy)]
 enum Workload {
@@ -105,7 +120,10 @@ struct Sample {
 
 #[expect(clippy::expect_used, reason = "a benchmark needs its runtime")]
 fn main() {
-    let sends = sends_argument(DEFAULT_SENDS, SENDS_MULTIPLE);
+    let (sends, rounds) = benchmark_sends(DEFAULT_SENDS, SENDS_MULTIPLE)
+        .map_or((DEFAULT_SENDS, SMOKE_TEST_ROUNDS), |sends| {
+            (sends, BENCHMARK_ROUNDS)
+        });
     println!(
         "runtime, workload, partitions, messages_per_send, reply_delay_us, sends, \
          admission_ns_p25, admission_ns_p50, admission_ns_p75, \
@@ -121,7 +139,7 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("a runtime");
-            measure(name, &runtime, case);
+            measure(name, &runtime, case, rounds);
         }
     }
 }
@@ -160,13 +178,13 @@ fn cases(sends: usize) -> Vec<Case> {
 }
 
 #[expect(clippy::expect_used, reason = "a sample that hangs fails the run")]
-fn measure(runtime_name: &str, runtime: &Runtime, case: Case) {
+fn measure(runtime_name: &str, runtime: &Runtime, case: Case, rounds: Rounds) {
     let server = StubServer::start(case.partitions, case.reply_delay);
     let samples: Vec<Sample> = runtime.block_on(async {
         let client = connect(&server).await;
-        let mut samples = Vec::with_capacity(ROUNDS);
-        for round in 0..WARMUP_ROUNDS + ROUNDS {
-            let warms_up = round < WARMUP_ROUNDS;
+        let mut samples = Vec::with_capacity(rounds.measured);
+        for round in 0..rounds.warmup + rounds.measured {
+            let warms_up = round < rounds.warmup;
             // Only a warmup checks the ids, because the server would add the time to read them.
             let sample = timeout(SAMPLE_TIMEOUT, case.run(&server, &client, warms_up))
                 .await

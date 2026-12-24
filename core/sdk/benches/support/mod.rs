@@ -54,9 +54,13 @@ impl ErrorCallback for Failures {
     }
 }
 
-/// The number of sends from the first argument, or `default` if that is not a number: Cargo also
-/// passes `--bench`, and name filters that are for other targets.
-pub fn sends_argument(default: usize, multiple: usize) -> usize {
+/// Returns the benchmark send count or `None` for a smoke test.
+/// Without `--bench`, even a numeric argument can be a Cargo test filter.
+pub fn benchmark_sends(default: usize, multiple: usize) -> Option<usize> {
+    if !env::args().skip(1).any(|argument| argument == "--bench") {
+        return None;
+    }
+
     let sends = env::args()
         .nth(1)
         .and_then(|value| value.parse().ok())
@@ -65,7 +69,7 @@ pub fn sends_argument(default: usize, multiple: usize) -> usize {
         sends > 0 && sends.is_multiple_of(multiple),
         "the number of sends must be a positive multiple of {multiple}, got {sends}"
     );
-    sends
+    Some(sends)
 }
 
 /// A client that signed in and knows the route of each partition.
