@@ -20,7 +20,11 @@ package tcp
 import (
 	"context"
 	"encoding/binary"
+	"log/slog"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -203,14 +207,27 @@ func TestBalancedSend_PrefersThePartitionsWhosePrimaryIsInTheRack(t *testing.T) 
 type rackFixture struct {
 	*primaryPollFixture
 	streamId, topicId iggcon.Identifier
-	consumer          iggcon.Consumer
+	// consumer reads without a group, group is the consumer group that the
+	// client joined.
+	consumer, group iggcon.Consumer
+	// nodeRacksStatus and partitionsStatus, when not zero, are the status that
+	// the metadata primary refuses the rack lookups with.
+	nodeRacksStatus, partitionsStatus atomic.Uint32
+	// silentMetadata makes the metadata primary hold the answer to each rack
+	// lookup until the test ends.
+	silentMetadata atomic.Bool
+	released       chan struct{}
 }
 
 func newRackFixture(t *testing.T, replica func(read request) []byte) *rackFixture {
 	t.Helper()
-	fixture := &rackFixture{}
-	fixture.streamId, fixture.topicId, fixture.consumer = groupConsumer(t)
+	fixture := &rackFixture{released: make(chan struct{})}
+	fixture.streamId, fixture.topicId, fixture.group = groupConsumer(t)
+	fixture.consumer = iggcon.NewSingleConsumer(numericIdentifier(t, 3))
 	fixture.primaryPollFixture = newPrimaryPollFixture(t, func(primary, _ int, read request) ([]byte, bool) {
+		if read.operation() == vsr.OperationSendMessages {
+			return replyFrame(vsr.OperationSendMessages, zeroConfirmations()), true
+		}
 		switch command.Code(read.code()) {
 		case command.FetchMessagesFromReplicaCode:
 			if primary != 0 {
@@ -230,9 +247,21 @@ func newRackFixture(t *testing.T, replica func(read request) []byte) *rackFixtur
 		case command.GetPartitionRouteCode:
 			return routeReply(t, read, 2), true
 		case command.GetNodeRacksCode:
+			if fixture.silentMetadata.Load() {
+				fixture.hold()
+			}
+			if status := fixture.nodeRacksStatus.Load(); status != 0 {
+				return statusReplyFrame(vsr.OperationNonReplicated, status, nil), true
+			}
 			return replyFrame(vsr.OperationNonReplicated,
 				nodeRacksBody(map[uint8]string{0: "zone-b", 1: testRack, 2: "zone-b"})), true
 		case command.GetPartitionsCode:
+			if fixture.silentMetadata.Load() {
+				fixture.hold()
+			}
+			if status := fixture.partitionsStatus.Load(); status != 0 {
+				return statusReplyFrame(vsr.OperationNonReplicated, status, nil), true
+			}
 			body := binary.LittleEndian.AppendUint32([]byte{0}, 4)
 			for partition := range uint32(4) {
 				inSync := []uint8{2, 1, 0}
@@ -246,19 +275,35 @@ func newRackFixture(t *testing.T, replica func(read request) []byte) *rackFixtur
 			return nil, false
 		}
 	})
+	// Before the cleanups of the listeners, which would wait for a held lookup.
+	t.Cleanup(func() { close(fixture.released) })
 	fixture.client.config.clientRack = testRack
 	awaitReplicaLinks(t, fixture.primaryPollFixture)
-	require.NoError(t, fixture.client.JoinConsumerGroup(context.Background(), fixture.streamId, fixture.topicId, fixture.consumer.Id))
+	require.NoError(t, fixture.client.JoinConsumerGroup(context.Background(), fixture.streamId, fixture.topicId, fixture.group.Id))
 	return fixture
 }
 
+// hold waits until the test ends, bounded so that a client which waits for
+// the answer fails the test instead of hanging it.
+func (f *rackFixture) hold() {
+	select {
+	case <-f.released:
+	case <-time.After(5 * time.Second):
+	}
+}
+
 func (f *rackFixture) fetch(t *testing.T, strategy iggcon.PollingStrategy, autoCommit bool, partitions ...uint32) []iggcon.FetchMessagesSection {
+	t.Helper()
+	return f.fetchAs(t, f.consumer, strategy, autoCommit, partitions...)
+}
+
+func (f *rackFixture) fetchAs(t *testing.T, consumer iggcon.Consumer, strategy iggcon.PollingStrategy, autoCommit bool, partitions ...uint32) []iggcon.FetchMessagesSection {
 	t.Helper()
 	targets := make([]iggcon.FetchMessagesTarget, 0, len(partitions))
 	for _, partition := range partitions {
 		targets = append(targets, iggcon.FetchMessagesTarget{PartitionId: partition, Strategy: strategy})
 	}
-	sections, err := f.client.FetchMessages(context.Background(), f.streamId, f.topicId, f.consumer, targets, 10,
+	sections, err := f.client.FetchMessages(context.Background(), f.streamId, f.topicId, consumer, targets, 10,
 		autoCommit, deferredOptions(0, 2*time.Second))
 	require.NoError(t, err)
 	return sections
@@ -339,19 +384,24 @@ func TestFetchMessages_ReadsFromTheReplicaInTheRack(t *testing.T) {
 }
 
 // A fetch that commits, or that reads from the stored offset, needs the
-// primary, and so does one whose targets read on different nodes.
-func TestFetchMessages_KeepsProgressAndMixedFetchesOnThePrimary(t *testing.T) {
+// primary, and so does one whose targets read on different nodes. So does a
+// fetch of a consumer group, also from an offset without a commit, because
+// only the primary holds the ownership of the group. A replica refuses it,
+// and that refusal must not pause the replica.
+func TestFetchMessages_KeepsProgressGroupAndMixedFetchesOnThePrimary(t *testing.T) {
 	fixture := newRackFixture(t, func(read request) []byte {
 		t.Error("the fetch must not reach the replica")
-		return replyFrame(vsr.OperationNonReplicated, fetchSectionsOf(t, read))
+		return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.InvalidCommandCode), nil)
 	})
 
 	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), true, 0)
 	fixture.fetch(t, iggcon.NextPollingStrategy(), false, 0)
 	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 3)
+	fixture.fetchAs(t, fixture.group, iggcon.OffsetPollingStrategy(5), false, 0, 1)
 
-	assert.Equal(t, 3, fixture.requests(2, command.FetchMessagesCode))
+	assert.Equal(t, 4, fixture.requests(2, command.FetchMessagesCode))
 	assert.Zero(t, fixture.requests(1, command.FetchMessagesFromReplicaCode))
+	assert.False(t, fixture.paused(1))
 }
 
 // A replica that fails the whole read, or answers what does not decode, is
@@ -424,6 +474,244 @@ func TestFetchMessages_PausesAReplicaWhoseLinkIsDownWithoutWaiting(t *testing.T)
 	assert.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode))
 	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
 	assert.True(t, fixture.paused(1))
+}
+
+// A replica that takes a read and never answers is paused, because the read
+// started with the reply margin left and so reached it. The next fetches read
+// from the primary instead of waiting out their deadline on the replica.
+func TestFetchMessages_PausesAReplicaThatTakesAReadAndNeverAnswers(t *testing.T) {
+	var fixture *rackFixture
+	fixture = newRackFixture(t, func(request) []byte {
+		fixture.hold()
+		return nil
+	})
+
+	_, err := fixture.client.FetchMessages(context.Background(), fixture.streamId, fixture.topicId, fixture.consumer,
+		[]iggcon.FetchMessagesTarget{{PartitionId: 0, Strategy: iggcon.OffsetPollingStrategy(5)}}, 10, false,
+		deferredOptions(0, 1500*time.Millisecond))
+	require.Error(t, err, "the replica held the read until its deadline")
+	assert.True(t, fixture.paused(1))
+
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+	assert.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode))
+	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
+}
+
+// A replica that refuses the user or the topic of a read pauses only the
+// partitions of that read, because their primary answers the same way. The
+// replica still serves its other partitions in the rack.
+func TestFetchMessages_ATopicRefusalPausesOnlyThePartitionsOfTheRead(t *testing.T) {
+	for name, status := range map[string]ierror.Code{
+		"unauthorized":   ierror.UnauthorizedCode,
+		"missing stream": ierror.StreamIdNotFoundCode,
+		"missing topic":  ierror.TopicNameNotFoundCode,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newRackFixture(t, func(read request) []byte {
+				if binary.LittleEndian.Uint32(read.payload[fetchTargetsAt:]) == 0 {
+					return statusReplyFrame(vsr.OperationNonReplicated, uint32(status), nil)
+				}
+				return replyFrame(vsr.OperationNonReplicated, fetchSectionsOf(t, read))
+			})
+
+			fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+			fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+			fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 1)
+
+			assert.False(t, fixture.paused(1))
+			assert.Equal(t, 2, fixture.requests(1, command.FetchMessagesFromReplicaCode), "partition 1 still reads from the replica")
+			assert.Equal(t, 2, fixture.requests(2, command.FetchMessagesCode), "partition 0 reads from its primary")
+		})
+	}
+}
+
+// A failed lookup keeps the racks and the in-sync replicas that the client
+// knew, so the reads stay in the rack, and the next lookup comes after
+// racksRetry instead of a whole racksTTL.
+func TestFetchMessages_AFailedRackLookupKeepsTheLastRacks(t *testing.T) {
+	fixture := newRackFixture(t, func(read request) []byte {
+		return replyFrame(vsr.OperationNonReplicated, fetchSectionsOf(t, read))
+	})
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+	fixture.nodeRacksStatus.Store(uint32(ierror.InvalidCommandCode))
+	fixture.partitionsStatus.Store(uint32(ierror.InvalidCommandCode))
+	fixture.expireRacks(t)
+
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+
+	assert.Equal(t, 2, fixture.requests(0, command.GetNodeRacksCode))
+	assert.Equal(t, 2, fixture.requests(0, command.GetPartitionsCode))
+	assert.Equal(t, 2, fixture.requests(1, command.FetchMessagesFromReplicaCode), "the reads stay on the replica")
+	assert.Zero(t, fixture.requests(2, command.FetchMessagesCode))
+	later := time.Now().Add(racksRetry)
+	assert.True(t, fixture.client.racks.claimNodes(later), "the racks of the nodes are looked up again soon")
+	assert.True(t, fixture.client.racks.claimTopic(testTopicKey(t), later), "the in-sync replicas are looked up again soon")
+}
+
+// A topic whose partitions the user may not list keeps the reads on the
+// primaries, so the client says why at warn level, and it does not ask again
+// before racksTTL.
+func TestFetchMessages_WarnsWhenTheUserMayNotListTheInSyncReplicas(t *testing.T) {
+	fixture := newRackFixture(t, func(read request) []byte {
+		return replyFrame(vsr.OperationNonReplicated, fetchSectionsOf(t, read))
+	})
+	logs := &recordedLogs{}
+	fixture.client.logger = slog.New(logs)
+	fixture.partitionsStatus.Store(uint32(ierror.UnauthorizedCode))
+
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+
+	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
+	require.Eventually(t, func() bool { return logs.has(slog.LevelWarn, "client_rack") }, managedLinkTestBudget, managedLinkPoll)
+	assert.False(t, fixture.client.racks.claimTopic(testTopicKey(t), time.Now().Add(racksTTL/2)))
+}
+
+// A client whose rack no node has reads every partition from its primary, so
+// it never lists the in-sync replicas of a topic.
+func TestFetchMessages_SkipsTheInSyncReplicasForARackThatNoNodeHas(t *testing.T) {
+	fixture := newRackFixture(t, nil)
+	fixture.client.config.clientRack = "zone-x"
+
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+
+	assert.Equal(t, 1, fixture.requests(0, command.GetNodeRacksCode))
+	assert.Zero(t, fixture.requests(0, command.GetPartitionsCode))
+	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
+}
+
+// A silent metadata primary delays a fetch or a balanced send by at most
+// racksRefreshBudget, after which it goes on with the last known racks, here
+// none, and never past its own context.
+func TestRackLookups_WaitAtMostTheirBudgetForASilentMetadataPrimary(t *testing.T) {
+	silent := func(t *testing.T) *rackFixture {
+		t.Helper()
+		fixture := newRackFixture(t, func(request) []byte {
+			t.Error("without the racks the fetch must not reach the replica")
+			return nil
+		})
+		key := testTopicKey(t)
+		_, err := fixture.client.partitionRoutes(context.Background(), []byte(key.stream+key.topic), []uint32{0, 1})
+		require.NoError(t, err)
+		fixture.silentMetadata.Store(true)
+		return fixture
+	}
+	t.Run("fetch", func(t *testing.T) {
+		fixture := silent(t)
+		started := time.Now()
+
+		fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+
+		assert.Less(t, time.Since(started), racksRefreshBudget+time.Second/2)
+		assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
+	})
+	t.Run("balanced send", func(t *testing.T) {
+		fixture := silent(t)
+		started := time.Now()
+
+		_, err := fixture.client.resolvePartitioning(context.Background(), fixture.streamId, fixture.topicId, iggcon.None())
+
+		require.NoError(t, err)
+		assert.Less(t, time.Since(started), racksRefreshBudget+time.Second/2)
+	})
+	t.Run("caller context", func(t *testing.T) {
+		fixture := silent(t)
+		ctx, cancel := context.WithTimeout(context.Background(), racksRefreshBudget/10)
+		defer cancel()
+		started := time.Now()
+
+		fixture.client.refreshRacks(ctx, testTopicKey(t))
+
+		assert.Less(t, time.Since(started), racksRefreshBudget/2)
+	})
+}
+
+// A balanced send counts a primary that it has not seen serve its partition
+// for racksTTL as unknown, so the sends go there again and learn whether the
+// partition moved into the rack. A reply of the primary to a request of that
+// partition confirms the route again.
+func TestBalancedSend_RelearnsAPrimaryUnconfirmedForTheRacksTTL(t *testing.T) {
+	fixture := newRackFixture(t, nil)
+	stream := fixture.streamId
+	topic := fixture.topicId
+	key := testTopicKey(t)
+	query := routeQuery([]byte(key.stream+key.topic), 1)
+	_, err := fixture.client.SendBinaryRequest(context.Background(), uint32(command.SendMessagesCode),
+		rawSendPayload(t, stream, topic, iggcon.PartitionId(1)))
+	require.NoError(t, err)
+	primaryOf := func() (uint8, bool) {
+		return fixture.client.polls.confirmedPrimary(query, time.Now())
+	}
+	primary, known := primaryOf()
+	require.True(t, known)
+	assert.Equal(t, uint8(2), primary)
+
+	fixture.ageRoute(t, query, racksTTL+time.Second)
+	_, known = primaryOf()
+	assert.False(t, known, "a primary unconfirmed for racksTTL is unknown")
+
+	_, err = fixture.client.SendBinaryRequest(context.Background(), uint32(command.SendMessagesCode),
+		rawSendPayload(t, stream, topic, iggcon.PartitionId(1)))
+	require.NoError(t, err)
+	_, known = primaryOf()
+	assert.True(t, known, "the reply of the primary confirms the route")
+}
+
+func TestTopicKey_LogsItsIdentifiersAsTheCallerSpelledThem(t *testing.T) {
+	named, err := iggcon.NewIdentifier("orders")
+	require.NoError(t, err)
+
+	value := newTopicKey(numericIdentifier(t, 7), named).LogValue()
+
+	assert.Equal(t, "[stream=7 topic=orders]", value.String())
+}
+
+// expireRacks makes the cached racks and in-sync replicas due for a lookup.
+func (f *rackFixture) expireRacks(t *testing.T) {
+	t.Helper()
+	racks := &f.client.racks
+	racks.mtx.Lock()
+	defer racks.mtx.Unlock()
+	past := time.Now().Add(-time.Second)
+	racks.nodesDue = past
+	racks.topicLocked(testTopicKey(t)).inSyncDue = past
+}
+
+// ageRoute makes the cached route of query look confirmed age ago.
+func (f *rackFixture) ageRoute(t *testing.T, query []byte, age time.Duration) {
+	t.Helper()
+	polls := &f.client.polls
+	polls.mu.Lock()
+	defer polls.mu.Unlock()
+	route, cached := polls.routes[string(query)]
+	require.True(t, cached)
+	route.confirmed = time.Now().Add(-age)
+	polls.routes[string(query)] = route
+}
+
+// recordedLogs keeps the level and the message of each record that a client
+// logs.
+type recordedLogs struct {
+	mtx     sync.Mutex
+	records []slog.Record
+}
+
+func (r *recordedLogs) Enabled(context.Context, slog.Level) bool { return true }
+func (r *recordedLogs) Handle(_ context.Context, record slog.Record) error {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.records = append(r.records, record)
+	return nil
+}
+func (r *recordedLogs) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *recordedLogs) WithGroup(string) slog.Handler      { return r }
+
+// has reports whether a record at level names text in its message.
+func (r *recordedLogs) has(level slog.Level, text string) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return slices.ContainsFunc(r.records, func(record slog.Record) bool {
+		return record.Level == level && strings.Contains(record.Message, text)
+	})
 }
 
 // The read from a replica and its fallback to the primary hold one deferred

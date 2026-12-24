@@ -17,8 +17,23 @@
 
 import { DeserializeError } from '../wire/error.utils.js';
 
-/** How long the racks and the in-sync replicas stay cached. A failed lookup also waits this long. */
+/**
+ * How long the racks and the in-sync replicas stay cached. A balanced send
+ * also counts a cached primary older than this as unknown.
+ */
 export const RACKS_TTL_MS = 30_000;
+/**
+ * How long a failed lookup waits before the next one, shorter than
+ * RACKS_TTL_MS so a transient failure does not keep the reads on the
+ * primaries for the whole cache interval.
+ */
+export const RACKS_RETRY_MS = 1_000;
+/**
+ * How long a fetch or a send waits for the rack lookups that it owns before
+ * it goes on with the last known racks, so a silent metadata primary delays
+ * it by at most this.
+ */
+export const RACKS_REFRESH_BUDGET_MS = 500;
 /** How long a node that failed a read, or a partition that its replica refused, reads from the primary. */
 export const REPLICA_READ_PAUSE_MS = 30_000;
 /** A send learns the primary of its partition, so the preferred set follows the routes soon. */
@@ -62,6 +77,22 @@ export class RackCache {
     for (const topic of this.topics.values()) topic.balanced = undefined;
   }
 
+  /** Keeps the racks of the nodes after a failed lookup, and asks again after RACKS_RETRY_MS. */
+  retryNodes(now: number): void {
+    this.nodesDue = now + RACKS_RETRY_MS;
+  }
+
+  /** Hands the lookup of the racks of the nodes to the next caller, for a caller that cancelled it. */
+  releaseNodes(): void {
+    this.nodesDue = undefined;
+  }
+
+  hasRack(rack: string): boolean {
+    for (const nodeRack of this.nodes.values())
+      if (nodeRack === rack) return true;
+    return false;
+  }
+
   /** Whether the in-sync replicas of `topic` need a lookup, as `claimNodes`. */
   claimTopic(topic: string, now: number): boolean {
     const racks = this.topic(topic);
@@ -72,6 +103,17 @@ export class RackCache {
 
   setTopic(topic: string, inSync: Map<number, number[]>): void {
     this.topic(topic).inSync = inSync;
+  }
+
+  /** Keeps the in-sync replicas of `topic` after a failed lookup, as `retryNodes`. */
+  retryTopic(topic: string, now: number): void {
+    this.topic(topic).inSyncDue = now + RACKS_RETRY_MS;
+  }
+
+  /** Hands the in-sync lookup of `topic` to the next caller, as `releaseNodes`. */
+  releaseTopic(topic: string): void {
+    const racks = this.topics.get(topic);
+    if (racks) racks.inSyncDue = undefined;
   }
 
   /**

@@ -21,12 +21,27 @@ namespace Apache.Iggy.Vsr;
 ///     What a client with a rack knows about the racks of a cluster: the rack of each node, the in-sync replicas of
 ///     each partition it reads, and the nodes and partitions that read from their primary for a while. Mirrors
 ///     <c>core/sdk/src/driver/racks.rs</c>. This cache takes its lock before the route cache, never the reverse:
-///     <see cref="BalancedPartitions" /> holds it while its <c>primaryOf</c> callback reads the routes.
+///     <see cref="BalancedPartitions" /> holds it while its <c>routeOf</c> callback reads the routes.
 /// </summary>
 internal sealed class RackCache
 {
-    /// <summary>How long the racks and the in-sync replicas stay cached. A failed lookup also waits this long.</summary>
+    /// <summary>
+    ///     How long the racks and the in-sync replicas stay cached, and how long a cached primary of a partition
+    ///     counts as known to a balanced send.
+    /// </summary>
     internal const long RACKS_TTL_MS = 30_000;
+
+    /// <summary>
+    ///     How long a failed lookup waits before the next one, so a transient failure does not keep the reads on the
+    ///     primaries for the whole <see cref="RACKS_TTL_MS" />.
+    /// </summary>
+    internal const long RACKS_RETRY_MS = 1_000;
+
+    /// <summary>
+    ///     How long a fetch or a send waits for the rack lookups it owns before it goes on with the last known racks,
+    ///     so a silent metadata primary delays it by at most this.
+    /// </summary>
+    internal const long RACKS_REFRESH_BUDGET_MS = 500;
 
     /// <summary>How long a node that failed a read, or a partition that its replica refused, reads from the primary.</summary>
     internal const long REPLICA_READ_PAUSE_MS = 30_000;
@@ -70,6 +85,38 @@ internal sealed class RackCache
         }
     }
 
+    /// <summary>
+    ///     Keeps the racks of the nodes after a failed lookup, and hands the next one out after
+    ///     <see cref="RACKS_RETRY_MS" />.
+    /// </summary>
+    internal void RetryNodes(long now)
+    {
+        lock (_gate)
+        {
+            _nodesDue = now + RACKS_RETRY_MS;
+        }
+    }
+
+    /// <summary>
+    ///     Drops the claim of a lookup of the node racks that its caller abandoned, so the next caller takes it.
+    /// </summary>
+    internal void ReleaseNodes()
+    {
+        lock (_gate)
+        {
+            _nodesDue = null;
+        }
+    }
+
+    /// <summary>Whether any node sits in <paramref name="rack" />.</summary>
+    internal bool HasRack(string rack)
+    {
+        lock (_gate)
+        {
+            return _nodes.ContainsValue(rack);
+        }
+    }
+
     /// <summary>Whether the in-sync replicas of the topic need a lookup, as <see cref="ClaimNodes" />.</summary>
     internal bool ClaimTopic(TopicKey key, long now)
     {
@@ -85,6 +132,26 @@ internal sealed class RackCache
         lock (_gate)
         {
             Topic(key).InSync = inSync;
+        }
+    }
+
+    /// <summary>Keeps the in-sync replicas of the topic after a failed lookup, as <see cref="RetryNodes" />.</summary>
+    internal void RetryTopic(TopicKey key, long now)
+    {
+        lock (_gate)
+        {
+            Topic(key).InSyncDue = now + RACKS_RETRY_MS;
+        }
+    }
+
+    /// <summary>
+    ///     Drops the claim of an abandoned lookup of the in-sync replicas, as <see cref="ReleaseNodes" />.
+    /// </summary>
+    internal void ReleaseTopic(TopicKey key)
+    {
+        lock (_gate)
+        {
+            Topic(key).InSyncDue = null;
         }
     }
 
@@ -141,10 +208,13 @@ internal sealed class RackCache
 
     /// <summary>
     ///     The partitions of a topic of <paramref name="count" /> that a balanced send prefers, as
-    ///     <see cref="PreferredPartitions" /> picks them from the primaries that <paramref name="primaryOf" /> names.
-    ///     Recomputed at most every second once every primary is known.
+    ///     <see cref="PreferredPartitions" /> picks them from the cached primaries that <paramref name="routeOf" />
+    ///     names, with the time its primary was last confirmed. A primary confirmed longer than
+    ///     <see cref="RACKS_TTL_MS" /> ago counts as unknown, so a send learns it again, also when its partition moved
+    ///     into the rack. Recomputed at most every second once every primary is known.
     /// </summary>
-    internal uint[] BalancedPartitions(string rack, TopicKey key, uint count, long now, Func<uint, byte?> primaryOf)
+    internal uint[] BalancedPartitions(string rack, TopicKey key, uint count, long now,
+        Func<uint, (byte Primary, long ConfirmedAt)?> routeOf)
     {
         lock (_gate)
         {
@@ -154,7 +224,9 @@ internal sealed class RackCache
                 return balanced.Partitions;
             }
             var (partitions, everyPrimaryKnown) = PreferredPartitions(count,
-                partition => primaryOf(partition) is { } primary ? InRack(primary, rack) : null);
+                partition => routeOf(partition) is { } route && now - route.ConfirmedAt <= RACKS_TTL_MS
+                    ? InRack(route.Primary, rack)
+                    : null);
             // While the sends still learn primaries, each one changes the choice.
             if (everyPrimaryKnown)
             {

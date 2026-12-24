@@ -59,7 +59,7 @@ import {
 import { IGGY_PROTOCOL_VERSION_MIN, negotiatedProtocolVersion, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
 import { validateReplyForRequest } from '../wire/vsr/reply.js';
 import { debug } from './client.debug.js';
-import { RackCache, deserializeNodeRacks } from './client.racks.js';
+import { RACKS_REFRESH_BUDGET_MS, RACKS_TTL_MS, RackCache, deserializeNodeRacks } from './client.racks.js';
 import { GET_PARTITIONS } from '../wire/partition/get-partitions.command.js';
 import { MAX_PAGE_LIMIT, serializePageQuery, type PageCursor } from '../wire/page.utils.js';
 
@@ -78,6 +78,7 @@ const MAX_PARTITION_ROUTES = 4096;
 const TRANSIENT_NOT_COMMITTED = 57;
 const TRANSIENT_NOT_ACCEPTED = 58;
 const UNAUTHENTICATED = 40;
+const UNAUTHORIZED = 41;
 const STALE_CLIENT = 30;
 const OPERATION_NOT_RETAINED = 85;
 const HISTORY_UNAVAILABLE = 87;
@@ -108,6 +109,11 @@ const EPOCH_ROUTES_REQUIRED = 98;
 const INCOMPATIBLE_PROTOCOL_VERSION = 14003;
 const INVALID_SESSION_BINDING = 14004;
 const ROUTE_NAMESPACE_MISSING = new Set([1009, 1010, 2010, 2011, 3007]);
+/**
+ * The refusals of a read for its user or a missing stream or topic. The
+ * primary answers them alike, so they tell nothing about a replica.
+ */
+const TOPIC_REFUSALS = new Set([UNAUTHORIZED, 1009, 1010, 2010, 2011]);
 const POLL_OPTIONS_SIZE = 9 + 4 + 1;
 const POLL_COUNT_SIZE = 4;
 const POLL_AUTOCOMMIT_SIZE = 1;
@@ -115,11 +121,12 @@ const POLL_AUTOCOMMIT_SIZE = 1;
 // in core/sdk/src/driver.rs. The server parks as many per session and shard.
 const MAX_DEFERRED_REQUESTS = 64;
 // A fetch leaves this long before its deadline for the reply, as
-// MIN_DEFERRED_POLL_REPLY_MARGIN_US. A replica read that fails within it of the
-// deadline may have carried no request, so the replica is not paused for it.
+// MIN_DEFERRED_POLL_REPLY_MARGIN_US. A replica read that starts within it of
+// the deadline may carry no request, so the replica is not paused for it.
 const REPLY_MARGIN_MS = Number(MIN_DEFERRED_POLL_REPLY_MARGIN_US / US_PER_MS);
 const MAX_ROUTE_LOOKUPS_IN_FLIGHT = 16;
 const IDENTIFIER_PREFIX_SIZE = 2;
+const NUMERIC_IDENTIFIER = 1;
 const SEND_METADATA_LENGTH_SIZE = 4;
 const PARTITION_ID_SIZE = 4;
 const STORE_OFFSET_SUFFIX_SIZE = 8 + 1;
@@ -166,7 +173,12 @@ type CachedRoute = {
   minimum: PartitionRoute,
   refusedAt?: number,
   generation: number,
-  stale: boolean
+  stale: boolean,
+  /**
+   * When the route was looked up, or its primary last answered a request of
+   * its partition. A balanced send counts an older primary as unknown.
+   */
+  confirmedAt: number
 };
 type Attempt = {
   response?: CommandResponse,
@@ -661,6 +673,7 @@ export class CommandResponseStream extends EventEmitter {
             this.emit('topicDiscoveryReset');
           }
           if (operation) this.lanes.prove(operation);
+          if (selected) selected.confirmedAt = Date.now();
           return options.handleResponse === false ? attempt.raw as unknown as CommandResponse : attempt.response!;
         }
         const error = attempt.error;
@@ -791,7 +804,7 @@ export class CommandResponseStream extends EventEmitter {
   private async fetchMessages(body: Buffer, options: DriveOptions, deadline: number,
     signal: AbortSignal, lineage: number): Promise<CommandResponse> {
     const command = COMMAND_CODE.FetchMessages;
-    const { topic, targets, progress } = readFetch(body);
+    const { topic, targets, needsPrimary } = readFetch(body);
     const unfenced = targets.filter((target) => target.readBigUInt64LE(FETCH_TARGET_FIELD.incarnation) === 0n);
     let retryDelay = RETRY_INTERVAL_MS;
     for (;;) {
@@ -810,7 +823,7 @@ export class CommandResponseStream extends EventEmitter {
         throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
       }
     }
-    const replica = await this.replicaFor(topic, targets, progress, { deadline, signal, lineage });
+    const replica = await this.replicaFor(topic, targets, needsPrimary, { deadline, signal, lineage });
     if (replica !== undefined) {
       const served = await this.fetchFromReplica(replica, topic, targets, body, options, deadline, signal, lineage);
       if (served) return served;
@@ -903,19 +916,23 @@ export class CommandResponseStream extends EventEmitter {
 
   /**
    * The partitions of a topic of `count` that a balanced send prefers: those
-   * whose primary, as the client last saw it, is in the rack of the client,
-   * and those whose primary it has not seen yet. Empty without a rack, or
-   * when no primary it saw is in the rack, so the sends spread over every
-   * partition.
+   * whose primary, as the client saw it within RACKS_TTL_MS, is in the rack of
+   * the client, and those whose primary it has not seen in that time. Empty
+   * without a rack, or when no primary it saw is in the rack, so the sends
+   * spread over every partition. A send to a primary that it has not seen
+   * learns it, also one that moved into the rack meanwhile.
    */
   async balancedPartitions(streamId: Id, topicId: Id, count: number,
     options: SendCommandOptions = {}): Promise<number[]> {
     const rack = this.options.clientRack;
     if (rack === undefined) return [];
     const topic = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]);
-    await this.refreshNodeRacks(options);
-    return this.racks.balancedPartitions(rack, topic.toString('hex'), count, Date.now(), (partition) =>
-      this.partitionRoutes.get(readinessTarget(topic, uint32ToBuf(partition)).key)?.route.primaryReplica);
+    await this.refreshNodeRacks(rackLookupOptions(options));
+    const now = Date.now();
+    return this.racks.balancedPartitions(rack, topic.toString('hex'), count, now, (partition) => {
+      const cached = this.partitionRoutes.get(readinessTarget(topic, uint32ToBuf(partition)).key);
+      return cached && now - cached.confirmedAt <= RACKS_TTL_MS ? cached.route.primaryReplica : undefined;
+    });
   }
 
   /** The node that reads each of `targets`, whose primaries are `primaries`. */
@@ -923,20 +940,20 @@ export class CommandResponseStream extends EventEmitter {
     options: SendCommandOptions): Promise<number[]> {
     const rack = this.options.clientRack;
     if (rack === undefined) return primaries;
-    await this.refreshRacks(topic, options);
+    await this.refreshRacks(rack, topic, options);
     return this.racks.readNodes(rack, topic.toString('hex'),
       targets.map((target) => target.readUInt32LE(0)), primaries, Date.now());
   }
 
   /**
    * The replica in the rack of the client that reads every target, unless a
-   * target reads from its primary or has no cached route. A fetch that
-   * commits or starts at the stored offset needs the primaries, which alone
-   * hold the stored offsets.
+   * target reads from its primary or has no cached route, or the fetch needs
+   * the primaries: they alone hold the stored offsets and the owners of a
+   * consumer group.
    */
-  private async replicaFor(topic: Buffer, targets: Buffer[], progress: boolean,
+  private async replicaFor(topic: Buffer, targets: Buffer[], needsPrimary: boolean,
     options: SendCommandOptions): Promise<number | undefined> {
-    if (this.options.clientRack === undefined || progress) return undefined;
+    if (this.options.clientRack === undefined || needsPrimary) return undefined;
     const primaries: number[] = [];
     for (const target of targets) {
       const route = this.partitionRoutes.get(readinessTarget(topic, target).key);
@@ -952,14 +969,17 @@ export class CommandResponseStream extends EventEmitter {
    * Sends a fetch once to `replica` as a FetchMessagesFromReplica. A section
    * that the replica refuses pauses only its partition, and its route stays,
    * because the primary did not move. Undefined when the whole read failed,
-   * so the caller reads from the primary: the replica is paused then, unless
-   * the session was refused or changed, which the primary path recovers, or
-   * the call ran out of time.
+   * so the caller reads from the primary. A refusal for the topic or the user
+   * then pauses the partitions of the fetch, and any other failure the
+   * replica, also a read that it took and never answered. A refused or
+   * changed session pauses nothing, as the primary path recovers it, and
+   * neither does a read that began within the reply margin of its deadline.
    */
   private async fetchFromReplica(replica: number, topic: Buffer, targets: Buffer[], body: Buffer,
     options: DriveOptions, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse | undefined> {
     const command = COMMAND_CODE.FetchMessagesFromReplica;
     const generation = this.routingGeneration;
+    const started = Date.now();
     let attempt: Attempt;
     let sections: FetchMessagesSection[] = [];
     try {
@@ -978,61 +998,93 @@ export class CommandResponseStream extends EventEmitter {
       attempt = { error, committed: false, started: false };
     }
     signal.throwIfAborted();
+    const key = topic.toString('hex');
     if (!attempt.error) {
       const refused = sections.filter(({ status }) => status !== 0).map(({ partitionId }) => partitionId);
-      if (refused.length > 0) this.racks.pausePartitions(topic.toString('hex'), refused, Date.now());
+      if (refused.length > 0) this.racks.pausePartitions(key, refused, Date.now());
       return options.handleResponse === false ? attempt.raw as unknown as CommandResponse : attempt.response!;
     }
     if (attempt.error instanceof NotConnectedError) throw attempt.error;
     // A sign-in, sign-out or disconnect of the caller ends the call, as on the primary path.
     this.ensureLineage(lineage, COMMAND_CODE.FetchMessages);
     if (isSessionFailure(attempt.error)) this.recoverSession(generation);
-    if (!isSessionRefusal(attempt.error) && generation === this.routingGeneration &&
-        Date.now() < deadline - REPLY_MARGIN_MS)
+    if (isSessionRefusal(attempt.error) || generation !== this.routingGeneration ||
+        started >= deadline - REPLY_MARGIN_MS)
+      return undefined;
+    if (refusesTopic(attempt.error)) {
+      debug('replica %d refused a read of a topic in the rack of the client, so its partitions read from the primary ' +
+        'for a while', replica, attempt.error);
+      this.racks.pausePartitions(key,
+        targets.map((target) => target.readUInt32LE(FETCH_TARGET_FIELD.partitionId)), Date.now());
+    } else {
       this.pauseReplica(replica, attempt.error);
+    }
     return undefined;
   }
 
   /**
    * Looks the racks of the nodes and the in-sync replicas of the topic up
-   * again once their cache expired. A failed lookup leaves them empty until
-   * the next expiry, so the reads meanwhile go to the primaries.
+   * again once their cache expired, within one RACKS_REFRESH_BUDGET_MS. A
+   * failed lookup keeps the last racks and asks again after RACKS_RETRY_MS,
+   * and the reads go on with what the client knows. A caller that cancels
+   * hands the lookup to the next one.
    */
-  private async refreshRacks(topic: Buffer, options: SendCommandOptions): Promise<void> {
-    await this.refreshNodeRacks(options);
+  private async refreshRacks(rack: string, topic: Buffer, options: SendCommandOptions): Promise<void> {
+    const lookup = rackLookupOptions(options);
+    await this.refreshNodeRacks(lookup);
+    // No node sits in the rack of the client, so every read goes to a primary
+    // and the in-sync replicas never decide one.
+    if (!this.racks.hasRack(rack)) return;
     const key = topic.toString('hex');
     if (!this.racks.claimTopic(key, Date.now())) return;
-    const inSync = new Map<number, number[]>();
     try {
-      let cursor: PageCursor | undefined;
-      for (;;) {
-        const page = GET_PARTITIONS.deserialize(await this.sendCommand(COMMAND_CODE.GetPartitions, Buffer.concat([
-          topic, serializePageQuery(COMMAND_CODE.GetPartitions, { limit: MAX_PAGE_LIMIT, cursor })]), options));
-        for (const partition of page.items) inSync.set(partition.id, partition.inSyncMembers);
-        if (!page.next) break;
-        // A cursor that does not move would ask for the same page forever.
-        if (cursor !== undefined && page.next.toString() === cursor.toString())
-          throw new DeserializeError('in-sync replica page answered the cursor it was sent');
-        cursor = page.next;
-      }
+      this.racks.setTopic(key, await this.inSyncReplicas(topic, lookup));
     } catch (error) {
-      options.signal?.throwIfAborted();
-      debug('in-sync replica lookup failed', error);
-      inSync.clear();
+      if (lookup.signal?.aborted) {
+        this.racks.releaseTopic(key);
+        lookup.signal.throwIfAborted();
+      }
+      // A missing permission is not transient, so it keeps the full interval.
+      if (error instanceof ResponseError && error.fromServer && error.errorCode === UNAUTHORIZED) {
+        process.emitWarning(`A client with a rack cannot list the in-sync replicas of ${topicName(topic)}: ` +
+          'Unauthorized. clientRack needs the read_topic permission, so the reads of the topic go to the primaries.');
+        return;
+      }
+      debug('in-sync replica lookup failed, so the last in-sync replicas stay', error);
+      this.racks.retryTopic(key, Date.now());
     }
-    this.racks.setTopic(key, inSync);
   }
 
-  private async refreshNodeRacks(options: SendCommandOptions): Promise<void> {
-    if (!this.racks.claimNodes(Date.now())) return;
-    let nodes = new Map<number, string>();
-    try {
-      nodes = deserializeNodeRacks((await this.sendCommand(COMMAND_CODE.GetNodeRacks, Buffer.alloc(0), options)).data);
-    } catch (error) {
-      options.signal?.throwIfAborted();
-      debug('node rack lookup failed', error);
+  /** The in-sync replicas of each partition of a topic, page by page. */
+  private async inSyncReplicas(topic: Buffer, options: SendCommandOptions): Promise<Map<number, number[]>> {
+    const inSync = new Map<number, number[]>();
+    let cursor: PageCursor | undefined;
+    for (;;) {
+      const page = GET_PARTITIONS.deserialize(await this.sendCommand(COMMAND_CODE.GetPartitions, Buffer.concat([
+        topic, serializePageQuery(COMMAND_CODE.GetPartitions, { limit: MAX_PAGE_LIMIT, cursor })]), options));
+      for (const partition of page.items) inSync.set(partition.id, partition.inSyncMembers);
+      if (!page.next) return inSync;
+      // A cursor that does not move would ask for the same page forever.
+      if (cursor !== undefined && page.next.toString() === cursor.toString())
+        throw new DeserializeError('in-sync replica page answered the cursor it was sent');
+      cursor = page.next;
     }
-    this.racks.setNodes(nodes);
+  }
+
+  /** Looks the racks of the nodes up again once they expired, as `refreshRacks`. */
+  private async refreshNodeRacks(lookup: SendCommandOptions): Promise<void> {
+    if (!this.racks.claimNodes(Date.now())) return;
+    try {
+      this.racks.setNodes(deserializeNodeRacks(
+        (await this.sendCommand(COMMAND_CODE.GetNodeRacks, Buffer.alloc(0), lookup)).data));
+    } catch (error) {
+      if (lookup.signal?.aborted) {
+        this.racks.releaseNodes();
+        lookup.signal.throwIfAborted();
+      }
+      debug('node rack lookup failed, so the last racks stay', error);
+      this.racks.retryNodes(Date.now());
+    }
   }
 
   private pauseReplica(replica: number, error?: unknown): void {
@@ -1237,7 +1289,7 @@ export class CommandResponseStream extends EventEmitter {
         route.partitionsCount = minimum.partitionsCount;
       }
     }
-    const entry = { route, group, generation, minimum: route, stale: false };
+    const entry = { route, group, generation, minimum: route, stale: false, confirmedAt: Date.now() };
     for (const alias of this.partitionRoutes.values()) {
       if (alias.group !== group || alias.generation !== generation) continue;
       alias.minimum = route;
@@ -1982,6 +2034,24 @@ const isSessionRefusal = (error: unknown): boolean => {
   return refusal instanceof VsrEvictionError || (refusal instanceof ResponseError && refusal.fromServer &&
     (refusal.errorCode === UNAUTHENTICATED || refusal.errorCode === STALE_CLIENT));
 };
+const refusesTopic = (error: unknown): boolean =>
+  error instanceof ResponseError && error.fromServer && TOPIC_REFUSALS.has(error.errorCode);
+/**
+ * The options of the rack lookups of a call with `options`. They share one
+ * RACKS_REFRESH_BUDGET_MS from now, and end with the call.
+ */
+const rackLookupOptions = ({ deadline, signal, lineage }: SendCommandOptions): SendCommandOptions => ({
+  deadline: Math.min(deadline ?? Number.POSITIVE_INFINITY, Date.now() + RACKS_REFRESH_BUDGET_MS), signal, lineage
+});
+/** The stream and the topic that two encoded identifiers name, as `stream: 1, topic: orders`. */
+const topicName = (topic: Buffer): string => {
+  const names: string[] = [];
+  for (let at = 0; at < topic.length; at += IDENTIFIER_PREFIX_SIZE + topic[at + 1]) {
+    const value = topic.subarray(at + IDENTIFIER_PREFIX_SIZE, at + IDENTIFIER_PREFIX_SIZE + topic[at + 1]);
+    names.push(topic[at] === NUMERIC_IDENTIFIER ? String(value.readUInt32LE(0)) : value.toString());
+  }
+  return `stream: ${names[0]}, topic: ${names[1]}`;
+};
 const laneKey = (incarnation: bigint, partitionId: number): string => `${incarnation}:${partitionId}`;
 const groupKey = (context: PartitionContext, target: PartitionTarget): string =>
   laneKey(context.incarnation, target.query.readUInt32LE(target.query.length - PARTITION_ID_SIZE));
@@ -2052,6 +2122,11 @@ type Fetch = {
   targets: Buffer[],
   /** The fetch commits on read, or a target starts at the stored offset. */
   progress: boolean,
+  /**
+   * The fetch is a progress fetch or names a consumer group, so only the
+   * primaries serve it: they alone hold the stored offsets and the owners.
+   */
+  needsPrimary: boolean,
   commits: boolean
 };
 
@@ -2080,10 +2155,11 @@ const readFetch = (payload: Buffer): Fetch => {
       kinds.some((kind) => kind !== PollingStrategyKind.Offset && kind !== PollingStrategyKind.Next) ||
       limits.some((limit) => limit < MIN_DEFERRED_POLL_MAX_BYTES || limit > maxBytes))
     throw responseError(command, INVALID_COMMAND);
+  const commits = payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0;
+  const progress = commits || kinds.includes(PollingStrategyKind.Next);
   return {
-    fieldsAt: topicEnd, topic: payload.subarray(consumerEnd, topicEnd), targets,
-    progress: payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0 || kinds.includes(PollingStrategyKind.Next),
-    commits: payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0
+    fieldsAt: topicEnd, topic: payload.subarray(consumerEnd, topicEnd), targets, progress,
+    needsPrimary: progress || payload[0] !== ConsumerKind.Single, commits
   };
 };
 
