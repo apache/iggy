@@ -801,6 +801,7 @@ actor ClientCore {
         let isLogin = CommandCode.isRegister(code)
         var walk = RosterWalk()
         var refused: IggyError?
+        var reserveBackoff = PollRouter.Backoff()
         while true {
             if let refused, deadline - clock.now < Self.notReadyRetryInterval {
                 // An attempt sent with a sliver of the budget would time out
@@ -811,7 +812,7 @@ actor ClientCore {
             let attempted = try await attempt(
                 code: code, payload: payload, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
                 transientDeadline: transientDeadline,
-                readDeadline: deadline, replaysUncommitted: true)
+                readDeadline: deadline, replaysUncommitted: true, refused: refused)
             switch attempted {
             case .success(let reply):
                 refreshCredentials(afterCommitting: code, payload: payload)
@@ -819,6 +820,20 @@ actor ClientCore {
                 return reply
             case .failure(let failure):
                 let error = outcome.observe(Self.graded(failure))
+                if error.code == .freeSpaceReserveReached, clock.now < deadline {
+                    // The primary has no room on its data disk and stored
+                    // nothing. It is still the primary, so the request goes
+                    // out again without a failover. The pause runs outside the
+                    // exchange lock, so other calls of the client go on. The
+                    // frame takes new ids under the lock before it goes out
+                    // again, as a queued caller may have spent a later id
+                    // meanwhile. The mark stays on the frame, so a reconnect
+                    // that resends it also stamps it afresh.
+                    refused = error
+                    request?.needsRestamp = true
+                    try await reserveBackoff.pause(after: error, before: deadline)
+                    continue
+                }
                 guard error.code == .transientNotAccepted || failure.code == .notPrimary, !isLogin, clock.now < deadline else {
                     dropConnection(after: failure, epoch: epoch)
                     // A lost connection goes back as it is, so the caller
@@ -955,10 +970,14 @@ actor ClientCore {
     /// accepted.
     private func attempt(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
-        outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
+        outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool,
+        refused: IggyError? = nil
     ) async throws -> Result<ExchangeReply, IggyError> {
         guard try await exchangeLock.lock(deadline: readDeadline) else {
-            return .failure(IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the connection before command \(code) was sent"))
+            // Nothing went out, so the last refusal of the request still holds.
+            return .failure(
+                refused
+                    ?? IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the connection before command \(code) was sent"))
         }
         defer { exchangeLock.unlock() }
         return await exchangeLocked(
@@ -972,7 +991,8 @@ actor ClientCore {
     /// `replaysUncommitted` is set. Once the outcome is unknown, any other
     /// answer ends the replay, as in the Rust SDK: the same request id gets
     /// the same answer again. Nothing is written once the caller signed in or
-    /// out after `lineage`.
+    /// out after `lineage`. A request marked with `needsRestamp` gets new ids
+    /// and keeps its encoded body.
     private func exchangeLocked(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
@@ -992,17 +1012,20 @@ actor ClientCore {
             request = nil
         }
         let stamped: VSRFrame.EncodedRequest
-        if let request {
-            stamped = request
-        } else {
-            do {
-                stamped = try stamp(code: code, payload: payload, context: context)
-            } catch let error as IggyError {
-                return .failure(error)
-            } catch {
-                return .failure(IggyError(.invalidConfiguration, context: "\(error)"))
+        do {
+            if request?.needsRestamp == true {
+                try request?.restamp(session: &session)
             }
-            request = stamped
+            if let request {
+                stamped = request
+            } else {
+                stamped = try stamp(code: code, payload: payload, context: context)
+                request = stamped
+            }
+        } catch let error as IggyError {
+            return .failure(error)
+        } catch {
+            return .failure(IggyError(.invalidConfiguration, context: "\(error)"))
         }
         let clock = ContinuousClock()
         // The answer to the last attempt. At the deadline it is the error, as
@@ -1063,7 +1086,9 @@ actor ClientCore {
                 // server attaches this connection to no session, so it refuses
                 // every replay on it.
                 let endsSession = answer.code == .staleClient || (answer.code == .unauthenticated && evicted)
-                let transient = answer.code == .transientNotCommitted || answer.code == .transientNotAccepted || answer.code == .notPrimary
+                let transient =
+                    answer.code == .transientNotCommitted || answer.code == .transientNotAccepted || answer.code == .notPrimary
+                    || answer.code == .freeSpaceReserveReached
                 // Once one attempt left the outcome unknown, a later refusal
                 // of the same request no longer proves it never committed.
                 let error = outcome.observe(answer, committed: VSRFrame.hasCommittedResult(header))
