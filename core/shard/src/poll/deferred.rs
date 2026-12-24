@@ -404,11 +404,12 @@ struct PartitionStatus {
     primary: bool,
     /// A backup that sends readers to the primary: it applied less than all
     /// but [`MAX_REPLICA_READ_LAG`] of the commits it knows, it stopped
-    /// hearing its primary or votes to leave its view, so its committed line
-    /// may already be stale while it still counts as a normal backup, or it
-    /// reads another cluster's geo link log, of which only the primary keeps a
-    /// copy in this cluster's store, so each zone would otherwise fetch it
-    /// across regions on its own.
+    /// hearing its primary, heard a newer view or votes to leave its view, so
+    /// its committed line may already be stale while it still counts as a
+    /// normal backup, or it reads another cluster's geo link log, of which
+    /// only the primary keeps a copy in this cluster's store, so each zone
+    /// would otherwise fetch it across regions on its own. A backup behind a
+    /// newer view never times out its heartbeat, so that view counts here.
     refers_readers: bool,
     /// The configuration epoch installed on the partition.
     epoch: u64,
@@ -441,6 +442,7 @@ impl PartitionStatus {
                 .saturating_sub(consensus.commit_min())
                 > MAX_REPLICA_READ_LAG
                 || consensus.heartbeat_timed_out()
+                || consensus.has_observed_newer_view()
                 || consensus.votes_to_leave_view()
                 || partition.peer_log().is_some(),
             epoch: consensus.configuration_epoch(),

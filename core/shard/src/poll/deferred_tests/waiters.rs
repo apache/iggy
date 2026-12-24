@@ -345,6 +345,30 @@ async fn given_a_backup_when_checking_a_read_that_needs_no_primary_should_serve_
 }
 
 #[compio::test]
+async fn given_a_backup_that_heard_a_newer_view_when_checking_a_read_should_refer_it_to_the_primary()
+ {
+    let owner = owner(&["message"]).await;
+    let request = request(&owner, 1, false, false);
+    let partition = normal_backup(PollTestBus::default(), namespace(), CREATED_REVISION);
+    let check = || {
+        PartitionStatus::of(&partition, Some(CREATED_REVISION)).check(
+            namespace(),
+            false,
+            &request.metadata,
+            request.consumer,
+            |_| None,
+        )
+    };
+    assert_eq!(check(), Ok(true), "a backup that hears its primary serves");
+
+    let consensus = partition.consensus();
+    consensus.observe_newer_view(consensus.view() + 1);
+
+    assert!(consensus.is_normal_backup() && !consensus.heartbeat_timed_out());
+    assert_eq!(check(), Err(IggyError::NotPrimary));
+}
+
+#[compio::test]
 async fn given_a_pending_view_write_when_checking_a_primary_poll_should_refuse_until_it_lands() {
     let owner = owner(&["message"]).await;
     let request = request(&owner, 1, false, false);
