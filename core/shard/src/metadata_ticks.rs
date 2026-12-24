@@ -22,6 +22,7 @@ use super::{
     superblock_wedged,
 };
 
+use crate::metadata_transfer::state_transfer_request;
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::dispatch_vsr_actions;
 use consensus::{
@@ -31,7 +32,7 @@ use consensus::{
 use iggy_binary_protocol::PrepareHeader;
 
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
@@ -203,8 +204,13 @@ where
         }
     }
 
-    /// Drop the WAL entry at `stuck_op` and the suffix above it, so repair can
-    /// refill a header whose body the commit walk cannot read.
+    /// Drop the committed WAL entry at `stuck_op`, so repair can refill a
+    /// header whose body the commit walk cannot read.
+    ///
+    /// Readable entries above `stuck_op` stay, both committed and uncommitted:
+    /// this replica may hold the last surviving copy of one of them, and a
+    /// `DoViewChange` that misses an uncommitted acked op counts toward dropping
+    /// it.
     ///
     /// Nothing else clears it: `on_repair_prepare` returns early for an op
     /// whose header is resident, and the append under it is refused anyway.
@@ -213,23 +219,29 @@ where
     /// holds it and repair can serve it back.
     ///
     /// SERIALIZATION: holds the journal gate, as
-    /// `reconcile_metadata_view_divergence` does, the other shard-side
-    /// `truncate_from` caller. An in-process submit appends on its caller's
+    /// `reconcile_metadata_view_divergence` does, the other shard-side caller
+    /// that removes entries. An in-process submit appends on its caller's
     /// task, so running on the pump does not keep an append off these ops.
-    async fn drop_unwalkable_metadata_entry<P>(
+    async fn drop_unwalkable_metadata_entry(
         &self,
-        consensus: &VsrConsensus<B, P>,
+        consensus: &VsrConsensus<B>,
         journal: &MJ,
         stuck_op: u64,
     ) where
         B: MessageBus,
-        P: Pipeline<Entry = consensus::PipelineEntry>,
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: StateMachine<
+                Input = Message<PrepareHeader>,
+                Output = metadata::stm::result::ApplyReply,
+                Error = iggy_common::IggyError,
+            > + StreamsFrontend,
     {
         if consensus.view_log_unproven()
             || consensus.pipeline_head_header().is_some()
+            || consensus.history_certificate_needs_persist()
+            || consensus.storage_recovering_needs_persist()
             || self.metadata_walk_stuck_op.get() == stuck_op
         {
             return;
@@ -247,30 +259,37 @@ where
         }
         // The gate and the read can yield to a pipeline driver or a view change.
         // Never truncate a suffix another driver owns, even when this body is absent.
-        if consensus.view() != view
-            || consensus.view_log_unproven()
-            || consensus.is_transferring()
-            || consensus.commit_min().checked_add(1) != Some(stuck_op)
-            || consensus.pipeline_head_header().is_some()
-            || journal
-                .handle()
-                .header(slot)
-                .is_none_or(|resident| resident.checksum != header.checksum)
-        {
+        let still_drop_target = || {
+            consensus.view() == view
+                && !consensus.view_log_unproven()
+                && !consensus.is_transferring()
+                && consensus.commit_min().checked_add(1) == Some(stuck_op)
+                && consensus.pipeline_head_header().is_none()
+                && journal
+                    .handle()
+                    .header(slot)
+                    .is_some_and(|resident| resident.checksum == header.checksum)
+        };
+        if !still_drop_target() {
             return;
         }
-        let (op, checksum) = metadata_wal_head(journal.handle(), stuck_op);
-        consensus.lower_history_certificate(stuck_op, op, checksum);
+        // Bound to an entry that stays, the certificate must stay too. A boot
+        // after a view change truncates every entry above it.
+        if consensus
+            .history_certificate()
+            .is_some_and(|certificate| certificate.op == stuck_op)
+        {
+            let (op, checksum) = metadata_wal_head(journal.handle(), stuck_op);
+            consensus.lower_history_certificate(stuck_op, op, checksum);
+        }
         // The tick persists the lowered binding, and a later walk removes the
         // entry the durable certificate named.
         if consensus.history_certificate_needs_persist() {
             return;
         }
-        // A failed truncation keeps the header. Retrying it every tick only
-        // repeats the same storage error.
-        self.metadata_walk_stuck_op.set(stuck_op);
-        match journal.handle().truncate_from(stuck_op).await {
+        match journal.handle().remove_range(stuck_op..=stuck_op).await {
             Ok(removed) => {
+                self.metadata_walk_stuck_op.set(stuck_op);
                 // The snapshot's head and commit point do not move when entries
                 // are removed under them, so without this the next `DoViewChange`
                 // would advertise headers this replica can no longer serve.
@@ -281,18 +300,119 @@ where
                     stuck_op,
                     removed,
                     "metadata commit walk found a resident header with no body at op {stuck_op}; \
-                     dropped {removed} entries from it so repair can refill the range"
+                     dropped {removed} unreadable entry so repair can refill it"
                 );
             }
             Err(error) => {
+                stop_on_poisoned_journal(journal.handle());
+                // `remove_range` reads and verifies every kept entry, so a fault
+                // spanning multiple entries fails the single-op rewrite. Scan
+                // resident entries to distinguish other unreadable/damaged ops
+                // from an unrelated write error (for example `ENOSPC`).
+                let unreadable = unreadable_ops_in_journal(journal.handle(), stuck_op).await;
+                if !still_drop_target() {
+                    return;
+                }
+                if unreadable.len() <= 1 {
+                    // A failed removal keeps the header. Retrying it every tick
+                    // only repeats the same storage error.
+                    self.metadata_walk_stuck_op.set(stuck_op);
+                    tracing::error!(
+                        target: "shard",
+                        shard = self.id,
+                        stuck_op,
+                        %error,
+                        "could not drop the unwalkable entry at op {stuck_op}; journal repair \
+                         skips ops it already holds a header for, so this replica will not walk \
+                         past it until it is restarted"
+                    );
+                    return;
+                }
+                self.fallback_drop_unwalkable_ops(
+                    consensus,
+                    journal,
+                    stuck_op,
+                    &unreadable,
+                    still_drop_target,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Fallback for [`Self::drop_unwalkable_metadata_entry`] when the rewrite
+    /// cannot read or verify additional entries besides `stuck_op`. Omits only
+    /// the unreadable operations in one rewrite so readable committed entries
+    /// between them survive. If any dropped op lies above `commit_max`, records
+    /// storage recovery first.
+    async fn fallback_drop_unwalkable_ops(
+        &self,
+        consensus: &VsrConsensus<B>,
+        journal: &MJ,
+        stuck_op: u64,
+        unreadable: &[u64],
+        still_drop_target: impl Fn() -> bool,
+    ) where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: StateMachine<
+                Input = Message<PrepareHeader>,
+                Output = metadata::stm::result::ApplyReply,
+                Error = iggy_common::IggyError,
+            > + StreamsFrontend,
+    {
+        let drops_uncommitted = unreadable.iter().any(|&op| op > consensus.commit_max());
+        if drops_uncommitted {
+            consensus.begin_storage_recovery();
+        }
+        if let Some(certificate) = consensus.history_certificate()
+            && unreadable.binary_search(&certificate.op).is_ok()
+        {
+            let (op, checksum) =
+                metadata_wal_head_excluding(journal.handle(), certificate.op, unreadable);
+            consensus.lower_history_certificate(certificate.op, op, checksum);
+        }
+        if (consensus.history_certificate_needs_persist()
+            || consensus.storage_recovering_needs_persist())
+            && !self
+                .plane
+                .metadata()
+                .persist_superblock_if_needed(consensus)
+                .await
+        {
+            return;
+        }
+        if !still_drop_target() {
+            return;
+        }
+        self.metadata_walk_stuck_op.set(stuck_op);
+        match journal.handle().remove_ops(unreadable).await {
+            Ok(removed) => {
+                consensus.note_journal_mutation();
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    stuck_op,
+                    unreadable_count = unreadable.len(),
+                    drops_uncommitted,
+                    removed,
+                    "metadata commit walk hit unreadable entries besides op {stuck_op}; omitted \
+                     {removed} unreadable entries in one rewrite so repair can refill them"
+                );
+            }
+            Err(fallback_error) => {
+                stop_on_poisoned_journal(journal.handle());
                 tracing::error!(
                     target: "shard",
                     shard = self.id,
                     stuck_op,
-                    %error,
-                    "could not drop the unwalkable entry at op {stuck_op}; journal repair skips \
-                     ops it already holds a header for, so this replica will not walk past \
-                     it until it is restarted"
+                    unreadable_count = unreadable.len(),
+                    %fallback_error,
+                    "could not omit unreadable entries starting at op {stuck_op}; journal repair \
+                     skips ops it already holds a header for, so this replica will not walk \
+                     past it until it is restarted"
                 );
             }
         }
@@ -391,6 +511,10 @@ where
                 metadata::stm::snapshot::MetadataSnapshot,
             >,
     {
+        let metadata = self.plane.metadata();
+        if let Some(journal) = &metadata.journal {
+            stop_on_poisoned_journal(journal.handle());
+        }
         // The flag is still set when the previous shard tick ran only the
         // metadata plane. Then no partition tick sent its Commit batch, so
         // this tick sends it first, under the number of the previous tick.
@@ -402,7 +526,6 @@ where
         self.shard_ticks.set(self.shard_ticks.get().wrapping_add(1));
         self.metadata_ticked.set(true);
         self.flush_reply_outbox().await;
-        let metadata = self.plane.metadata();
         let Some(ref consensus) = metadata.consensus else {
             return;
         };
@@ -428,7 +551,7 @@ where
             .heartbeat_schedule()
             .is_grid_tick(self.shard_ticks.get());
         let actions = consensus.tick_with_grid(PlaneKind::Metadata, false, grid_tick, false);
-        if !consensus.is_primary() || !primary_rebalance::consensus_ready(consensus) {
+        if !primary_rebalance::coordinator_ready(consensus) {
             self.primary_rebalance.borrow_mut().reset_authority();
         }
 
@@ -644,10 +767,10 @@ where
                     return None;
                 }
                 session.idle_ticks = 0;
-                Some((session.peer, session.nonce, session.target_accepted))
+                Some((session.node, session.nonce, session.target_accepted))
             })
         };
-        if let Some((peer, nonce, target_accepted)) = transfer_stalled {
+        if let Some((node, nonce, target_accepted)) = transfer_stalled {
             let exhausted = self.burn_metadata_transfer_attempt();
             let attempts = self.metadata_transfer_attempts.get();
             // Retrying the same peer forever is a wedge when that peer is the
@@ -660,7 +783,7 @@ where
                 tracing::warn!(
                     target: "shard",
                     shard = self.id,
-                    peer,
+                    node,
                     attempts,
                     "metadata state transfer stalled past its retry budget; abandoning and falling back to journal repair"
                 );
@@ -685,7 +808,7 @@ where
             tracing::info!(
                 target: "shard",
                 shard = self.id,
-                peer,
+                node,
                 target_accepted,
                 attempts,
                 "metadata state transfer stalled; re-requesting"
@@ -693,10 +816,75 @@ where
             if target_accepted {
                 self.request_pending_state_chunk().await;
             } else {
-                self.send_request_state_transfer(consensus, peer, nonce)
-                    .await;
+                // A lost request is sent again by the next stall retry.
+                let _: Option<()> = consensus
+                    .send_to_node(node, state_transfer_request(consensus, nonce))
+                    .await
+                    .ok();
             }
         }
         false
     }
+}
+
+/// All resident ops in `journal` whose body cannot be read or verified,
+/// returned in ascending op order (always including `stuck_op`).
+async fn unreadable_ops_in_journal<J>(journal: &J, stuck_op: u64) -> Vec<u64>
+where
+    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    let Some(last_op) = journal.last_op() else {
+        return Vec::new();
+    };
+    let start = journal
+        .slot_count()
+        .map_or(1, |slots| {
+            last_op
+                .saturating_sub(slots as u64)
+                .saturating_add(1)
+                .max(1)
+        })
+        .min(stuck_op);
+    let mut unreadable = Vec::new();
+    for op in start..=last_op {
+        if op == stuck_op {
+            unreadable.push(op);
+            continue;
+        }
+        let Ok(slot) = usize::try_from(op) else {
+            break;
+        };
+        let Some(header) = journal.header(slot).map(|header| *header) else {
+            continue;
+        };
+        if journal.entry(&header).await.is_none() {
+            unreadable.push(op);
+        }
+    }
+    unreadable
+}
+
+/// Highest resident entry below `bound` that is not in the sorted `excluded`
+/// slice, falling back to `(snapshot_op, 0)`.
+fn metadata_wal_head_excluding<J>(journal: &J, bound: u64, excluded: &[u64]) -> (u64, u128)
+where
+    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    let floor = journal.snapshot_op();
+    let top = journal
+        .last_op()
+        .unwrap_or(floor)
+        .min(bound.saturating_sub(1));
+    (floor..=top)
+        .rev()
+        .find_map(|op| {
+            if excluded.binary_search(&op).is_ok() {
+                return None;
+            }
+            usize::try_from(op)
+                .ok()
+                .and_then(|slot| journal.header(slot))
+                .map(|header| (op, header.checksum))
+        })
+        .unwrap_or((floor, 0))
 }

@@ -276,6 +276,7 @@ where
             self.settle_segment_plan(plan).await;
         }
         let manifest_now = IggyTimestamp::from(self.bus.realtime_micros());
+        self.drain_undelivered_manifest_publishes();
         self.stage_held_manifest_passes(manifest_now);
         let partitions = self.plane.partitions();
         if self.rewrite_pacing.borrow_mut().take_sweep_wanted() {

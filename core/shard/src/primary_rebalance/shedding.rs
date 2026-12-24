@@ -23,14 +23,15 @@ use super::{
     partition_kept_up, partition_log_ready,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
-use consensus::{PartitionsHandle, Status, VsrConsensus};
+use consensus::{MetadataHandle, PartitionsHandle, Status, VsrConsensus};
 use iggy_binary_protocol::{CommitReplyEntry, PrepareHeader};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use partitions::{IggyPartition, PreparedPrimaryTransfer};
+use partitions::{IggyPartition, PreparedPrimaryTransfer, PrimaryTransferOrigin};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::mem;
 use std::time::{Duration, Instant};
 
 /// How long an overloaded shard waits after a pass before it looks for
@@ -42,6 +43,17 @@ pub const SHED_PASS_INTERVAL: Duration = Duration::from_secs(5);
 /// until the view changes, so the drain outlasts the grant of a node that
 /// leaves and the primary never moves.
 pub(super) const SHED_GRANT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a pass does with a handoff it started.
+enum HandoffWait {
+    /// The handoff still needs this node.
+    Waits,
+    /// The handoff ended, or the pass stops waiting for it.
+    Ends,
+    /// The transfer ended without a view change, and this node still leads
+    /// the partition, so the pass hands it off again.
+    Cancelled,
+}
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -66,11 +78,29 @@ where
                 next_pass: now + SHED_PASS_INTERVAL,
             };
         }
-        tracing::info!(
-            shard = self.id,
-            requested,
-            "ended the primary handoff of this shard before shutdown"
-        );
+        // Each group it still leads waits for a heartbeat timeout once the node
+        // stops. A partition with one replica has no member to take it.
+        let partitions = self.plane.partitions();
+        let led = self
+            .local_primaries()
+            .iter()
+            .filter_map(|namespace| partitions.peek_by_ns(namespace))
+            .filter(|partition| partition.consensus().replica_count() > 1)
+            .count();
+        if led > 0 {
+            tracing::warn!(
+                shard = self.id,
+                requested,
+                partitions = led,
+                "ended the primary handoff of this shard before shutdown, still leading partitions"
+            );
+        } else {
+            tracing::info!(
+                shard = self.id,
+                requested,
+                "ended the primary handoff of this shard before shutdown"
+            );
+        }
         PrimaryHandoff::Done
     }
 
@@ -81,7 +111,7 @@ where
         let overloaded = self.node_overloaded();
         let mut handoff = self.primary_handoff.pass.borrow_mut();
         let now = self.bus.monotonic_now();
-        let pass_due = match &*handoff {
+        let pass_due = match &mut *handoff {
             PrimaryHandoff::Off => overloaded,
             PrimaryHandoff::Shed { next_pass } => {
                 if !overloaded {
@@ -90,13 +120,32 @@ where
                 }
                 now >= *next_pass
             }
-            PrimaryHandoff::Walking { shedding: true, .. } => {
+            PrimaryHandoff::Walking {
+                shedding: true,
+                handed_off,
+                ..
+            } => {
                 if !overloaded {
+                    // A drain refuses requests to a partition that this node
+                    // can lead again.
+                    let handed_off = mem::take(handed_off);
+                    *handoff = PrimaryHandoff::Off;
+                    let partitions = self.plane.partitions();
+                    let cancelled = handed_off
+                        .iter()
+                        .filter(|(namespace, request)| {
+                            partitions
+                                .get_mut_by_ns(namespace)
+                                .is_some_and(|partition| {
+                                    partition.cancel_primary_transfer_of(request)
+                                })
+                        })
+                        .count();
                     tracing::info!(
                         shard = self.id,
+                        cancelled,
                         "stopped the primary handoff of this shard: the node recovered"
                     );
-                    *handoff = PrimaryHandoff::Off;
                 }
                 return;
             }
@@ -128,7 +177,38 @@ where
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
             answers: HeartbeatAnswers::default(),
+            moves_wait_until: now + SHED_GRANT_TIMEOUT,
         };
+    }
+
+    /// What asked for the transfer `request` of the primary of `namespace`, as
+    /// logs name it. The pass keeps a cancelled handoff until its next tick, so
+    /// a grant can apply while the pass still lists the partition.
+    pub(super) fn primary_transfer_origin(
+        &self,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+    ) -> &'static str {
+        match &*self.primary_handoff.pass.borrow() {
+            PrimaryHandoff::Walking {
+                shedding,
+                handed_off,
+                ..
+            } if handed_off
+                .iter()
+                .any(|(handed, asked)| *handed == namespace && asked == request) =>
+            {
+                if *shedding {
+                    "overload"
+                } else {
+                    "shutdown"
+                }
+            }
+            PrimaryHandoff::Off
+            | PrimaryHandoff::Walking { .. }
+            | PrimaryHandoff::Done
+            | PrimaryHandoff::Shed { .. } => "coordinator",
+        }
     }
 
     pub(super) fn local_primaries(&self) -> Vec<IggyNamespace> {
@@ -168,13 +248,18 @@ where
     ///
     /// Each partition goes to the in-sync member that takes it, see
     /// [`HeartbeatAnswers`], and took the fewest so far. A tie goes to the
-    /// member that an election would pick. The pass visits a
-    /// partition once: peers that leave at the same time hand partitions to
-    /// this node, and a second pass would send them around.
+    /// member that an election would pick. The pass takes no partition that
+    /// this node gets after it began: peers that leave at the same time hand
+    /// partitions to this node, and the pass would send them around. It visits
+    /// a partition of its own again while heartbeat answers are due, while a
+    /// replica move or the start of a view refuses the handoff of a node that
+    /// leaves, and after a transfer that was cancelled while this node still
+    /// leads the partition.
     ///
     /// Each handoff is a view change through the partition I/O lane, so the
     /// limits on heartbeat votes pace the pass.
     pub(crate) fn tick_primary_handoff(&self) {
+        self.begin_primary_transfer_tick();
         let mut handoff = self.primary_handoff.pass.borrow_mut();
         let PrimaryHandoff::Walking {
             shedding,
@@ -184,38 +269,29 @@ where
             leaving,
             answers,
             answers_due_at,
+            moves_wait_until,
         } = &mut *handoff
         else {
             return;
         };
         let partitions = self.plane.partitions();
         let now = self.bus.monotonic_now();
-        // The node waits for its own handoffs only. A view change that a peer
-        // started ends without it, and one that lost its quorum never ends.
-        // A target that cannot lead after all holds its view change until the
-        // status timeout. So the wait for each handoff has its own deadline.
-        // The transfer starts before it expires, and its view change gets one
-        // more grant to end.
         handed_off.retain(|(namespace, request)| {
-            now < request.expires_at + GRANT_TIMEOUT
-                && partitions.peek_by_ns(namespace).is_some_and(|partition| {
-                    let consensus = partition.consensus();
-                    // A view change whose next primary went away cannot end
-                    // before the status timeout.
-                    partition.primary_transfer_pending()
-                        || (consensus.status() == Status::ViewChange
-                            && self
-                                .bus
-                                .replica_is_up(consensus.primary_node(consensus.view())))
-                })
+            match self.handoff_wait(*namespace, request, now) {
+                HandoffWait::Waits => true,
+                HandoffWait::Ends => false,
+                HandoffWait::Cancelled => {
+                    remaining.push_front(*namespace);
+                    if let Some(requested) = given.get_mut(usize::from(request.target)) {
+                        *requested = requested.saturating_sub(1);
+                    }
+                    false
+                }
+            }
         });
         let waiting_for_answers = partitions.tick_clock().now() < *answers_due_at;
-        let mut started = 0usize;
         for _ in 0..remaining.len().min(STATUS_ENTRIES_PER_FRAME) {
-            if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-                || self.partition_view_moves_inflight.get()
-                    >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
-            {
+            if !self.admits_primary_transfer() {
                 return;
             }
             let Some(namespace) = remaining.pop_back() else {
@@ -224,10 +300,38 @@ where
             let Some(partition) = partitions.peek_by_ns(&namespace) else {
                 continue;
             };
+            // A transfer would end the drain of a move early. A node that
+            // leaves still hands the partition off, or it would lead it until
+            // the move ends, which a stalled move never does. The partition
+            // refuses while it drains or its cut is open, and a new primary
+            // refuses until it commits the start of its view, so the pass
+            // waits for both.
+            if *shedding {
+                if self.replicas_move(namespace, partition.created_revision()) {
+                    continue;
+                }
+            } else if partition.move_refuses_transfer() || partition.view_start_refuses_transfer() {
+                // A source sealed by a cut whose target leaves this node out
+                // never leads the partition again and never clears the cut. The
+                // other refusals clear as the move goes on or a write quorum
+                // acknowledges the commits, but a deadline bounds that wait so a
+                // stalled move or quorum cannot keep the node from shutting down.
+                if !partition.sealed_source_left_out() && now < *moves_wait_until {
+                    remaining.push_front(namespace);
+                }
+                continue;
+            }
             let consensus = partition.consensus();
             let candidates = self.handoff_candidates(consensus, *leaving);
-            let takers = answers.takers(namespace, |node| self.bus.replica_link_epoch(node));
-            if waiting_for_answers && candidates & !takers != 0 {
+            let link = |node| self.bus.replica_link_epoch(node);
+            let takers = answers.takers(namespace, link);
+            // A member that declines answered, but one may still take the
+            // partition while none does.
+            if waiting_for_answers
+                && candidates != 0
+                && (candidates & !answers.answered(namespace, link) != 0
+                    || candidates & takers == 0)
+            {
                 remaining.push_front(namespace);
                 continue;
             }
@@ -239,29 +343,25 @@ where
             let Some(target) = least_given(consensus, confirmed, given) else {
                 continue;
             };
-            let expires_at = now
-                + if *shedding {
-                    SHED_GRANT_TIMEOUT
-                } else {
-                    GRANT_TIMEOUT
-                };
+            let (expires_at, origin) = if *shedding {
+                (now + SHED_GRANT_TIMEOUT, PrimaryTransferOrigin::Overload)
+            } else {
+                (now + GRANT_TIMEOUT, PrimaryTransferOrigin::Shutdown)
+            };
             let request = PreparedPrimaryTransfer {
                 created_revision: partition.created_revision(),
                 configuration_epoch: consensus.configuration_epoch(),
                 expected_view: consensus.view(),
                 target,
                 expires_at,
-                shedding: *shedding,
+                origin,
             };
             if self.rebalance_incarnation_current(namespace, request.created_revision)
-                && partitions
-                    .get_mut_by_ns(&namespace)
-                    .is_some_and(|source| source.defer_primary_transfer(request))
+                && partitions.get_mut_by_ns(&namespace).is_some_and(|source| {
+                    self.start_primary_transfer(|| source.defer_primary_transfer(request))
+                })
             {
                 given[usize::from(target)] += 1;
-                started += 1;
-                self.partition_view_moves_inflight
-                    .set(self.partition_view_moves_inflight.get() + 1);
                 handed_off.push((namespace, request));
             }
         }
@@ -272,6 +372,68 @@ where
         // moves no primary, so this is not the number that moved.
         let requested = given.iter().sum::<u32>();
         *handoff = self.ended_primary_handoff(*shedding, requested, now);
+    }
+
+    /// What the pass does with the handoff of `namespace` that asked for
+    /// `request`. The node waits for its own handoffs only. A view change
+    /// that a peer started ends without it, and one that lost its quorum
+    /// never ends. A target that cannot lead after all holds its view change
+    /// until the status timeout. So the wait for each handoff has its own
+    /// deadline: the transfer starts before it expires, and its view change
+    /// gets one more grant to end.
+    fn handoff_wait(
+        &self,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+        now: Instant,
+    ) -> HandoffWait {
+        let partitions = self.plane.partitions();
+        let Some(partition) = partitions
+            .peek_by_ns(&namespace)
+            .filter(|_| now < request.expires_at + GRANT_TIMEOUT)
+        else {
+            return HandoffWait::Ends;
+        };
+        let consensus = partition.consensus();
+        // A view change whose next primary went away cannot end before the
+        // status timeout.
+        if partition.primary_transfer_pending()
+            || (consensus.status() == Status::ViewChange
+                && self
+                    .bus
+                    .replica_is_up(consensus.primary_node(consensus.view())))
+        {
+            return HandoffWait::Waits;
+        }
+        // A drain that outlasted its grant would outlast the next one too. A
+        // grant whose view or voter set moved since cannot run again, though,
+        // so the pass stops waiting for it rather than handing it off in a view
+        // the grant was never for, which would requeue it without end.
+        if now < request.expires_at
+            && consensus.is_primary()
+            && consensus.status() == Status::Normal
+            && request.expected_view == consensus.view()
+            && request.configuration_epoch == consensus.configuration_epoch()
+        {
+            // The view frame that cancelled the transfer refuses the next one
+            // too, until consensus handled it.
+            return if partition.read_history_is_changing() {
+                HandoffWait::Waits
+            } else {
+                HandoffWait::Cancelled
+            };
+        }
+        HandoffWait::Ends
+    }
+
+    /// Whether metadata moves the replicas of incarnation `created_revision`
+    /// of `namespace`.
+    pub(super) fn replicas_move(&self, namespace: IggyNamespace, created_revision: u64) -> bool {
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            inner
+                .partition_transition(namespace, created_revision)
+                .is_some()
+        })
     }
 
     /// The in-sync members of `consensus` that frames reach, except this node

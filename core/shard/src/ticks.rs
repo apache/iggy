@@ -101,9 +101,9 @@ where
         self.settle_ticked_partitions(namespace_scratch);
         namespace_scratch.clear();
         // After the sweep, so its count of running view changes holds those
-        // that started since the last tick.
+        // that started since the last tick. It starts the coordinator grants
+        // that wait first.
         self.tick_primary_handoff();
-        self.tick_granted_transfers();
         fatal
     }
 
@@ -344,7 +344,7 @@ where
             }
         }
         self.partition_repairs_inflight.set(repairs_live);
-        self.partition_view_moves_inflight.set(view_moves);
+        self.note_swept_view_moves(view_moves);
         self.metrics.set_partition_view_changes(
             view_changes,
             sweep.held_by_sweep,

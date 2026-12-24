@@ -327,8 +327,8 @@ impl HistoryRecovery {
         }
     }
 
-    /// Decide from the durable record and the recovered WAL, whose entry checksums
-    /// `checksum_at` reads.
+    /// Decide from the durable record and `headers`, the recovered WAL in
+    /// ascending op order.
     ///
     /// Without a record nothing was ever made durable, so no view was adopted and
     /// the WAL is view-0 history. A solo replica's WAL is its log by definition.
@@ -336,7 +336,7 @@ impl HistoryRecovery {
     pub fn new(
         state: Option<&VsrState>,
         solo: bool,
-        checksum_at: impl Fn(u64) -> Option<u128>,
+        headers: impl IntoIterator<Item = PrepareHeader>,
     ) -> Self {
         let Some(state) = state else {
             return Self::Certified {
@@ -356,17 +356,51 @@ impl HistoryRecovery {
         else {
             return Self::Unproven;
         };
+        let mut headers = headers.into_iter();
         // A rewrite or refill for a later view runs only once that view is durable,
-        // so while it is not, every entry is still this view's history.
+        // so while it is not, every entry is still this view's history. A primary
+        // of an earlier build could journal its own prepare before that, and only
+        // a view that this member leads matches it. A later view alone does not:
+        // a repair installs committed entries of a view not entered here (including
+        // restamped copies of this replica's own earlier prepares, which keep their
+        // original `header.replica`), and a source entry resent to a target names a
+        // view of its own configuration.
         if state.view == certificate.view {
+            let (recorded_epoch, member, replica_count) = state.configuration.as_deref().map_or(
+                (0, Some(state.replica_id), state.replica_count),
+                |recorded| {
+                    (
+                        u64::from(recorded.configuration.epoch()),
+                        recorded.configuration.members().member(state.replica_id),
+                        recorded.configuration.members().len(),
+                    )
+                },
+            );
+            let recorded_view = state.view;
+            let checkpoint_op = state.checkpoint_op;
             return Self::Certified {
                 view: certificate.view,
-                truncate_from: None,
+                truncate_from: (replica_count > 0)
+                    .then_some(member)
+                    .flatten()
+                    .and_then(|member| {
+                        let replica_count = u32::from(replica_count);
+                        headers
+                            .find(|header| {
+                                header.view > recorded_view
+                                    && header.replica == member
+                                    && header.view % replica_count == u32::from(member)
+                                    && header.configuration_epoch == recorded_epoch
+                                    && header.op > checkpoint_op
+                            })
+                            .map(|header| header.op)
+                    }),
             };
         }
         let anchored = certificate.op <= state.checkpoint_op;
         if anchored
-            || checksum_at(certificate.op).is_some_and(|checksum| certificate.binds(checksum))
+            || headers
+                .any(|header| header.op == certificate.op && certificate.binds(header.checksum))
         {
             return Self::Certified {
                 view: certificate.view,
@@ -1041,13 +1075,25 @@ mod tests {
         const BINDING: u64 = 10;
         const OLD_VIEW: u32 = 5;
         const ADOPTED_VIEW: u32 = 6;
+        const LED_VIEW: u32 = 7;
+        // The replica of every record here.
+        const OWN: u8 = 1;
+        const PEER: u8 = 0;
         // Low bits set, so a binding that kept only the op would not match.
         const CHECKSUM_LOW_BITS: u128 = 0x00C0_FFEE;
         let checksum_of = |op: u64| u128::from(op) << 64 | CHECKSUM_LOW_BITS;
-        let checksum_at = |op: u64| (op <= WAL_HEAD).then(|| checksum_of(op));
+        let journal_with_head = |view: u32, replica: u8| {
+            (1..=WAL_HEAD).map(move |op| PrepareHeader {
+                op,
+                checksum: checksum_of(op),
+                view: if op < WAL_HEAD { OLD_VIEW } else { view },
+                replica,
+                ..PrepareHeader::default()
+            })
+        };
         let bound = |op: u64| HistoryCertificate::new(OLD_VIEW, op, checksum_of(op));
         let decide = |state: Option<VsrState>, solo: bool| {
-            HistoryRecovery::new(state.as_ref(), solo, checksum_at)
+            HistoryRecovery::new(state.as_ref(), solo, journal_with_head(OLD_VIEW, OWN))
         };
         let certified = |view: u32, truncate_from: Option<u64>| HistoryRecovery::Certified {
             view,
@@ -1073,7 +1119,46 @@ mod tests {
         // No later view was recorded, so every entry is the certified view's,
         // above the binding too.
         let same_view = record(OLD_VIEW, OLD_VIEW, 0, bound(BINDING));
-        assert_eq!(decide(Some(same_view), false), certified(OLD_VIEW, None));
+        assert_eq!(
+            decide(Some(same_view.clone()), false),
+            certified(OLD_VIEW, None)
+        );
+        // Unless this replica prepared an entry of a later view that it leads:
+        // it led that view before the record held it. A restamped copy of its
+        // own earlier prepare in a peer's view keeps `header.replica == OWN`,
+        // so a view this replica does not lead must stay.
+        let own_led_head = || journal_with_head(LED_VIEW, OWN);
+        assert_eq!(
+            HistoryRecovery::new(Some(&same_view), false, own_led_head()),
+            certified(OLD_VIEW, Some(WAL_HEAD))
+        );
+        assert_eq!(
+            HistoryRecovery::new(
+                Some(&same_view),
+                false,
+                journal_with_head(ADOPTED_VIEW, OWN)
+            ),
+            certified(OLD_VIEW, None)
+        );
+        // A repair installed the entry of a peer, and a checkpoint covers its op.
+        assert_eq!(
+            HistoryRecovery::new(Some(&same_view), false, journal_with_head(LED_VIEW, PEER)),
+            certified(OLD_VIEW, None)
+        );
+        let covered = record(OLD_VIEW, OLD_VIEW, WAL_HEAD, bound(BINDING));
+        assert_eq!(
+            HistoryRecovery::new(Some(&covered), false, own_led_head()),
+            certified(OLD_VIEW, None)
+        );
+        // The later view of an entry from the configuration before says nothing.
+        let entered = VsrState {
+            configuration: configured_record(&[0, 1, 2]).configuration,
+            ..same_view
+        };
+        assert_eq!(
+            HistoryRecovery::new(Some(&entered), false, own_led_head()),
+            certified(OLD_VIEW, None)
+        );
         // A later view was recorded, during its view change or after adopting
         // it: entries above the binding were journaled for it and are dropped.
         for log_view in [OLD_VIEW, ADOPTED_VIEW] {
@@ -1377,5 +1462,70 @@ mod tests {
             headers: vec![newer, older],
         });
         state
+    }
+
+    #[test]
+    fn given_a_dynamic_configuration_when_recovering_history_should_match_member_index() {
+        const OLD_VIEW: u32 = 5;
+        const ADOPTED_VIEW: u32 = 6;
+        const WAL_HEAD: u64 = 4;
+        let state = VsrState {
+            replica_id: 2,
+            view: OLD_VIEW,
+            log_view: OLD_VIEW,
+            checkpoint_op: 0,
+            ..configured_record(&[2, 5, 7])
+        }
+        .with_history_certificate(Some(HistoryCertificate::new(OLD_VIEW, 3, 3)));
+        let epoch = u64::from(
+            state
+                .configuration
+                .as_ref()
+                .expect("dynamic")
+                .configuration
+                .epoch(),
+        );
+        let headers = |view: u32, replica: u8| {
+            (1..=WAL_HEAD).map(move |op| PrepareHeader {
+                op,
+                checksum: u128::from(op),
+                view: if op < WAL_HEAD { OLD_VIEW } else { view },
+                replica,
+                configuration_epoch: epoch,
+                ..PrepareHeader::default()
+            })
+        };
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 0)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: Some(WAL_HEAD),
+            },
+            "member 0 is node 2 itself and leads view {ADOPTED_VIEW}"
+        );
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW + 1, 0)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: None,
+            },
+            "restamped copy of member 0's prepare in peer-led view must stay"
+        );
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 1)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: None,
+            },
+            "member 1 is peer node 5"
+        );
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 2)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: None,
+            },
+            "member 2 is peer node 7, even though its index equals node 2's id"
+        );
     }
 }

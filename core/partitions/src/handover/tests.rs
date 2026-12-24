@@ -574,6 +574,26 @@ async fn given_a_cut_when_asked_for_placed_sends_should_take_none_until_the_targ
 }
 
 #[compio::test]
+async fn given_a_primary_when_its_move_drains_or_cuts_should_refuse_a_transfer_until_the_move_goes_on()
+ {
+    let mut partition = with_handover(test_partition_with_replicas(1));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    assert!(!partition.move_refuses_transfer(), "no move");
+
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    assert!(partition.move_refuses_transfer(), "the drain runs");
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    partition.end_handover_drain();
+    assert!(partition.move_refuses_transfer(), "the cut is journaled");
+    commit_all(&mut partition).await;
+    assert!(partition.move_refuses_transfer(), "the cut is committed");
+
+    partition.consensus().init_as_backup();
+    assert!(!partition.move_refuses_transfer(), "no primary to transfer");
+}
+
+#[compio::test]
 async fn given_a_draining_source_when_it_enters_the_target_should_end_the_drain_and_stay_sealed() {
     let mut partition = with_handover(test_partition_on_shared_bus(1));
     let first = cut(0, 1, &[0, 1, 3], 0);
@@ -696,6 +716,7 @@ async fn given_a_manifest_publish_in_flight_when_entering_the_target_at_its_view
     let (job, ..) = partition
         .begin_manifest_publish(now)
         .expect("the source primary publishes");
+    assert_eq!(partition.prior_configuration_end(), None);
 
     partition
         .enter_cut_target(target_view)
@@ -713,6 +734,10 @@ async fn given_a_manifest_publish_in_flight_when_entering_the_target_at_its_view
     let (_, manifest, base, _) = partition
         .begin_manifest_publish(now)
         .expect("the target primary stores its first manifest");
+    assert_eq!(
+        partition.prior_configuration_end(),
+        Some(partition.offset_frontier())
+    );
     assert_eq!(
         (manifest.writer.configuration_epoch, manifest.writer.view),
         (first.target.epoch().into(), target_view)

@@ -84,6 +84,9 @@ where
             && !self.installed_after(Some(consensus), group, origin.queued_at, origin.link_node)
             && let Some(epoch) = message.sender_epoch()
         {
+            if epoch > consensus.configuration_epoch() {
+                self.note_node_past_metadata_epoch(origin.link_node);
+            }
             match &message {
                 MessageBag::RepairRangeReply(reply)
                     if epoch > consensus.configuration_epoch()
@@ -271,14 +274,9 @@ where
             // voter learning its removal) repairs up to it from the voters that
             // already entered a newer epoch.
             if metadata && epoch < local && is_learner_pull(message) {
-                let allowed = consensus.role_of(link_node).is_some()
-                    || self.plane.metadata().mux_stm.streams().read(|inner| {
-                        inner
-                            .cluster
-                            .removed_metadata_voter(link_node)
-                            .is_some_and(|record| epoch <= record.source.epoch)
-                    });
-                return allowed.then_some(Delivery::LearnerPull);
+                return self
+                    .follows_metadata_history(consensus, link_node, epoch)
+                    .then_some(Delivery::LearnerPull);
             }
             if metadata
                 && epoch > local
@@ -355,7 +353,8 @@ where
         epoch: u64,
     ) -> bool {
         if self
-            .metadata_cut_pull
+            .metadata_cut
+            .pull
             .get()
             .is_none_or(|pull| pull.node != link_node || pull.transfer_epoch != Some(epoch))
         {
@@ -380,10 +379,7 @@ where
                 .metadata_transfer
                 .borrow()
                 .as_ref()
-                .is_some_and(|session| {
-                    session.nonce == nonce
-                        && consensus.members().node(session.peer) == Some(link_node)
-                })
+                .is_some_and(|session| session.nonce == nonce && session.node == link_node)
     }
 
     #[expect(

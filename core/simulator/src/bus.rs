@@ -644,7 +644,7 @@ mod tests {
     use super::*;
     use futures::FutureExt;
     use message_bus::installer::conn_info::ClientTransportKind;
-    use partitions::PreparedPrimaryTransfer;
+    use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
     use std::cell::Cell;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -675,7 +675,7 @@ mod tests {
             expected_view: 0,
             target: 1,
             expires_at: start + timeout,
-            shedding: false,
+            origin: PrimaryTransferOrigin::Coordinator,
         };
         assert!(grant.is_active_at(MessageBus::monotonic_now(&bus)));
         assert_eq!(MessageBus::monotonic_now(&bus), start);

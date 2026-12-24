@@ -15,10 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{
-    IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
-    resolve_acting_user_id, validate_partitions_limit,
-};
+use super::{IggyMetadata, StreamsFrontend, resolve_acting_user_id, validate_partitions_limit};
 use crate::impls::placement::PlacementCounts;
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
@@ -43,8 +40,68 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::ops::ControlFlow;
 use std::time::Instant;
 use tracing::warn;
+
+/// Last locally observed normal view of one committed partition incarnation.
+/// Absence of a newer report preserves this view; it is not a health signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionPlacementView {
+    /// The stream, topic and partition ids of the partition.
+    pub namespace: IggyNamespace,
+    /// [`Partition::created_revision`](crate::stm::stream::Partition::created_revision)
+    /// of the incarnation that this view belongs to.
+    pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`. Only views of the
+    /// committed epoch count, since a sealed source keeps changing views.
+    pub configuration_epoch: u64,
+    /// The newest normal view that this replica saw in the consensus group of
+    /// the partition.
+    pub view: u32,
+}
+
+/// The moves of a round that did not end yet. A pick counts each as done.
+#[derive(Debug)]
+pub struct MovesInflight {
+    /// Each move, by the partition that it moves.
+    pub moves: BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+    /// How many of the moves one node may take part in. Every member of a
+    /// partition joins the view change of its move.
+    pub per_member_max: usize,
+}
+
+/// One suggested transfer, fenced by the observed view, epoch and committed incarnation.
+/// Execution must separately confirm source and target partition readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionPrimaryTransfer {
+    /// The stream, topic and partition ids of the partition to move.
+    pub namespace: IggyNamespace,
+    /// The committed incarnation that the suggestion is for.
+    pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`, as the placement view of
+    /// the partition reported it.
+    pub configuration_epoch: u64,
+    /// The observed view of the current primary. A group that moved past it
+    /// makes the suggestion stale.
+    pub view: u32,
+    /// The replica id of the member that is to become the primary.
+    pub target: u8,
+}
+
+impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
+    /// Place partitions only on the readiness that a coordinator reports, and
+    /// on no node before its first report. The shard that holds this plane
+    /// runs that coordinator. A plane without one counts every node as ready.
+    #[must_use]
+    pub fn with_readiness_coordinator(mut self) -> Self {
+        // An empty report marks no node ready, so its view does not matter.
+        self.placement
+            .get_mut()
+            .observe_replicas(0, &[], 0, 0, None);
+        self
+    }
+}
 
 impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
 where
@@ -65,23 +122,10 @@ where
             .consensus
             .as_ref()
             .ok_or(IggyError::TransientNotAccepted)?;
-        let changes = pending_headers(consensus, |header| {
-            changes_membership(header)
-                || matches!(
-                    header.operation,
-                    Operation::CreateTopicWithAssignments
-                        | Operation::CreatePartitionsWithAssignments
-                        | Operation::ShadowTopic
-                        | Operation::CompleteLifecycle
-                        | Operation::DeleteStream
-                        | Operation::DeleteTopic
-                        | Operation::DeletePartitions
-                )
-        })?;
-        if changes.is_empty() {
-            Ok(())
-        } else {
+        if has_pending(consensus, changes_placement)? {
             Err(IggyError::TransientNotAccepted)
+        } else {
+            Ok(())
         }
     }
 
@@ -153,12 +197,13 @@ where
     /// Suggest one count-balancing move only after normal failover has settled.
     /// `after` rotates candidates so a recovering target cannot starve other groups.
     /// Each move in `inflight` counts as done, so a caller plans a round of
-    /// moves by adding each suggestion to `inflight` before the next call.
+    /// moves by adding each suggestion to `inflight` before the next call. A
+    /// member at its limit of them holds up only the partitions it stores.
     pub fn primary_rebalance_candidate(
         &self,
         eligible: &[bool],
         after: Option<IggyNamespace>,
-        inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+        inflight: &MovesInflight,
         receivable: Option<&[bool]>,
     ) -> Option<PartitionPrimaryTransfer> {
         self.placement.borrow_mut().primary_rebalance_candidate(
@@ -616,6 +661,22 @@ where
     }
 }
 
+/// Whether `header` can change the members of the cluster, or which nodes store
+/// a copy.
+pub(super) const fn changes_placement(header: &PrepareHeader) -> bool {
+    changes_membership(header)
+        || matches!(
+            header.operation,
+            Operation::CreateTopicWithAssignments
+                | Operation::CreatePartitionsWithAssignments
+                | Operation::ShadowTopic
+                | Operation::CompleteLifecycle
+                | Operation::DeleteStream
+                | Operation::DeleteTopic
+                | Operation::DeletePartitions
+        )
+}
+
 const fn changes_membership(header: &PrepareHeader) -> bool {
     matches!(
         header.operation,
@@ -636,22 +697,58 @@ where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
+    let mut headers = Vec::new();
+    visit_pending(consensus, |header| {
+        if keep(header) {
+            headers.push(*header);
+        }
+        ControlFlow::Continue(())
+    })
+    .map(|_| headers)
+}
+
+/// Whether an op prepared after `commit_min` matches. Refuses while an op that
+/// could match is missing from the pipeline.
+pub(super) fn has_pending<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    matches: impl Fn(&PrepareHeader) -> bool,
+) -> Result<bool, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    visit_pending(consensus, |header| {
+        if matches(header) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .map(|visited| visited.is_break())
+}
+
+fn visit_pending<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    mut visit: impl FnMut(&PrepareHeader) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
     consensus.with_pipeline(|pipeline| {
         let committed = consensus.commit_min();
         let sequence = consensus.sequencer().current_sequence();
         if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
             return Err(IggyError::TransientNotAccepted);
         }
-        let mut headers = Vec::new();
         for op in committed.saturating_add(1)..=sequence {
-            let header = pipeline
+            let entry = pipeline
                 .entry_by_op(op)
-                .ok_or(IggyError::TransientNotAccepted)?
-                .header;
-            if keep(&header) {
-                headers.push(header);
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if visit(&entry.header).is_break() {
+                return Ok(ControlFlow::Break(()));
             }
         }
-        Ok(headers)
+        Ok(ControlFlow::Continue(()))
     })
 }

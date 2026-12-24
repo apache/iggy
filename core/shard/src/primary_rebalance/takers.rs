@@ -31,7 +31,7 @@ use iggy_binary_protocol::{CommitReplyEntry, PrepareHeader};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use partitions::PreparedPrimaryTransfer;
+use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::RefCell;
@@ -184,27 +184,35 @@ where
         request: &PreparedPrimaryTransfer,
     ) -> Option<u32> {
         let link = |node| self.bus.replica_link_epoch(node);
-        if request.shedding {
-            let PrimaryHandoff::Walking {
-                shedding: true,
-                handed_off,
-                leaving,
-                answers,
-                ..
-            } = &*self.primary_handoff.pass.borrow()
-            else {
-                return None;
-            };
-            return (self.node_overloaded() && handed_off.contains(&(namespace, *request))).then(
-                || self.handoff_candidates(consensus, *leaving) & answers.takers(namespace, link),
-            );
-        }
-        let granted = self.primary_handoff.granted.borrow();
-        match granted.grants.get(&namespace) {
-            Some(Grant::Arrived { request: grant, .. }) if grant == request => Some(
-                self.handoff_candidates(consensus, 0) & granted.answers.takers(namespace, link),
-            ),
-            _ => None,
+        match request.origin {
+            PrimaryTransferOrigin::Overload => {
+                let PrimaryHandoff::Walking {
+                    shedding: true,
+                    handed_off,
+                    leaving,
+                    answers,
+                    ..
+                } = &*self.primary_handoff.pass.borrow()
+                else {
+                    return None;
+                };
+                (self.node_overloaded() && handed_off.contains(&(namespace, *request))).then(|| {
+                    self.handoff_candidates(consensus, *leaving) & answers.takers(namespace, link)
+                })
+            }
+            PrimaryTransferOrigin::Coordinator => {
+                let granted = self.primary_handoff.granted.borrow();
+                match granted.grants.get(&namespace) {
+                    Some(Grant::Arrived { request: grant, .. }) if grant == request => Some(
+                        self.handoff_candidates(consensus, 0)
+                            & granted.answers.takers(namespace, link),
+                    ),
+                    _ => None,
+                }
+            }
+            // Only a node that leaves hands a partition off for shutdown, and
+            // it gives the partition away without this check.
+            PrimaryTransferOrigin::Shutdown => None,
         }
     }
 
@@ -228,7 +236,8 @@ where
     /// The grant of the coordinator to hand the partition of `namespace` to
     /// the target of `request` arrived. Its drain starts once the answers to
     /// the heartbeats sent since the capture, or since now without one,
-    /// confirm the target and a view change quorum.
+    /// confirm the target and a view change quorum, and the limits on primary
+    /// transfers admit it.
     pub(super) fn on_granted_transfer(
         &self,
         namespace: IggyNamespace,
@@ -276,8 +285,9 @@ where
     }
 
     /// Start the drain of each grant whose target and a view change quorum
-    /// took the partition, and forget the grants that expired, whose
-    /// partition changed hands or whose transfer ended.
+    /// took the partition, as far as the limits on primary transfers admit,
+    /// and forget the grants that expired, whose partition changed hands or
+    /// whose replicas move, or whose transfer ended.
     pub(crate) fn tick_granted_transfers(&self) {
         let mut granted = self.primary_handoff.granted.borrow_mut();
         if granted.grants.is_empty() {
@@ -294,8 +304,9 @@ where
     }
 
     /// Start the drain of `grant` once `answers` show that the target and a
-    /// view change quorum take the partition of `namespace`. Returns whether
-    /// `grant` still waits for its grant, its answers or its drain.
+    /// view change quorum take the partition of `namespace` and the limits
+    /// admit one more transfer. Returns whether `grant` still waits for its
+    /// grant, its answers, its turn or its drain.
     fn advance_grant(
         &self,
         namespace: IggyNamespace,
@@ -320,14 +331,26 @@ where
                 if !consensus.is_primary() || consensus.view() != request.expected_view {
                     return false;
                 }
+                // A transfer mid-move would send the staging of a replica
+                // move back to the start, so the grant lapses with the move.
+                if self.replicas_move(namespace, request.created_revision) {
+                    return false;
+                }
                 let takers = self.handoff_candidates(consensus, 0)
                     & answers.takers(namespace, |node| self.bus.replica_link_epoch(node));
-                if !takes_transfer(consensus, takers, request.target) {
+                // The coordinator grants the moves of a round at once, and
+                // refusing all but a few would hold each of them until
+                // `TRANSFER_TIMEOUT`, so a grant over the limits waits for a
+                // later tick.
+                if !takes_transfer(consensus, takers, request.target)
+                    || !self.admits_primary_transfer()
+                {
                     return true;
                 }
-                *deferred = partitions
-                    .get_mut_by_ns(&namespace)
-                    .is_some_and(|source| source.defer_primary_transfer(*request));
+                *deferred = self.rebalance_incarnation_current(namespace, request.created_revision)
+                    && partitions.get_mut_by_ns(&namespace).is_some_and(|source| {
+                        self.start_primary_transfer(|| source.defer_primary_transfer(*request))
+                    });
                 *deferred
             }
         }

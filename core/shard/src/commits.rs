@@ -40,7 +40,7 @@ use iggy_binary_protocol::{
     RequestStartViewHeader,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use metadata::CommitWalkStop;
 use metadata::impls::metadata::StreamsFrontend;
@@ -431,6 +431,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
         let planes = self.plane.inner();
@@ -439,6 +440,11 @@ where
         {
             refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
             let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+            self.fence_rebalance_authority_after_consensus(
+                consensus,
+                Command::RequestStartView,
+                header.view,
+            );
             let (local_actions, wire_actions) = split_local_actions(actions);
             dispatch_vsr_actions(consensus, planes.0.journal.as_ref(), &local_actions).await;
             if planes.0.persist_superblock_if_needed(consensus).await {
@@ -518,6 +524,7 @@ where
             let mut received = consensus.commit_min();
             if ready && let Some(journal) = &planes.0.journal {
                 let journal = journal.handle();
+                stop_on_poisoned_journal(journal);
                 while received < consensus.sequencer().current_sequence() {
                     let next = received + 1;
                     let Ok(index) = usize::try_from(next) else {

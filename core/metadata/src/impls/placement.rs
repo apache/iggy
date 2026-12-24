@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::impls::metadata::{PartitionPlacementView, PartitionPrimaryTransfer};
+use crate::impls::metadata::{MovesInflight, PartitionPlacementView, PartitionPrimaryTransfer};
 use crate::stm::cluster::node_mask;
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::stream::{
@@ -153,9 +153,13 @@ struct ObservedView {
 
 /// Everything a rebalance scan reads. `revision` moves with the partition set
 /// and with every lifecycle intent, which hides partitions from the scan.
+/// `cluster_revision` moves when a replica move starts or ends, which the
+/// partition tree marks with a transition the scan skips but `revision` leaves
+/// untouched.
 #[derive(PartialEq, Eq)]
 struct ScanInputs {
     revision: u64,
+    cluster_revision: u64,
     observed_generation: u64,
     replicas: u8,
     eligible: Vec<bool>,
@@ -351,7 +355,7 @@ impl PlacementState {
         replicas: u8,
         eligible: &[bool],
         after: Option<IggyNamespace>,
-        inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+        inflight: &MovesInflight,
         receivable: Option<&[bool]>,
     ) -> Option<PartitionPrimaryTransfer> {
         let required = (usize::from(replicas) / 2 + 1).max(2);
@@ -365,13 +369,18 @@ impl PlacementState {
                 return None;
             }
             self.retire_removed(inner);
+            // A zero budget moves no primary. Returning before the memo keeps a
+            // poisoned `None` out of it and a cached transfer from outliving it.
+            if inflight.per_member_max == 0 {
+                return None;
+            }
             // The memo holds the pick with no move in flight. A round of
             // picks changes `inflight` with each one, so none of them repeats.
             let eligibility = MoveEligibility {
                 ready: eligible,
                 receivable,
             };
-            if !inflight.is_empty() {
+            if !inflight.moves.is_empty() {
                 return self.pick(
                     inner,
                     nodes,
@@ -383,6 +392,7 @@ impl PlacementState {
             }
             let inputs = ScanInputs {
                 revision: inner.revision,
+                cluster_revision: inner.cluster.revision,
                 observed_generation: self.observed_generation,
                 replicas,
                 eligible: eligible.to_vec(),
@@ -632,6 +642,7 @@ impl PlacementState {
             Operation::ShadowTopic => {
                 match ShadowTopicRequest::decode_from(prepare.body())
                     .map_err(|_| IggyError::InvalidCommand)?
+                    .into_operation()
                 {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => create.partitions,
@@ -648,7 +659,8 @@ impl PlacementState {
                     | ShadowTopicRequest::SetGeoMode { .. }
                     | ShadowTopicRequest::StartTiering { .. }
                     | ShadowTopicRequest::ProveTopics { .. }
-                    | ShadowTopicRequest::FinishRecovery { .. } => Vec::new(),
+                    | ShadowTopicRequest::FinishRecovery { .. }
+                    | ShadowTopicRequest::LegacyUnchecked(_) => Vec::new(),
                 }
             }
             _ => return Ok(None),
@@ -687,12 +699,14 @@ impl PlacementState {
     ///
     /// Those rules read only the class of a partition, so each class is judged
     /// once, and only the classes of the best gap and source are walked. A
-    /// topic with a pending lifecycle intent takes no part in the rebalance.
+    /// topic with a pending lifecycle intent takes no part in the rebalance,
+    /// nor does a partition whose replicas move.
     ///
     /// A move in `inflight` counts as done: its source leads one partition
     /// fewer and its target one more, and its partition does not move again.
     /// So the picks of one round are the picks that follow each other when
-    /// each move ends before the next pick.
+    /// each move ends before the next pick. The classes that share a member at
+    /// its limit of those moves wait for a later round.
     fn pick(
         &mut self,
         inner: &StreamsInner,
@@ -700,37 +714,14 @@ impl PlacementState {
         eligibility: MoveEligibility<'_>,
         ready_quorum: bool,
         after: Option<IggyNamespace>,
-        inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+        inflight: &MovesInflight,
     ) -> Option<PartitionPrimaryTransfer> {
         self.count_visible(inner, nodes);
         let VisibleCounts {
             hidden, primaries, ..
         } = self.visible.as_ref()?;
         let mut counts = primaries.clone();
-        for moving in inflight.values() {
-            let namespace = moving.namespace;
-            if hidden.contains(&(namespace.stream_id(), namespace.topic_id())) {
-                continue;
-            }
-            // A plan whose view ended moved already, or never will.
-            let Some((source, _)) = self
-                .observations
-                .get(&namespace)
-                .filter(|observed| {
-                    observed.report.created_revision == moving.created_revision
-                        && observed.report.view == moving.view
-                })
-                .and_then(|observed| observed.class(nodes))
-            else {
-                continue;
-            };
-            if let Some(count) = counts.get_mut(usize::from(source)) {
-                *count = count.saturating_sub(1);
-            }
-            if let Some(count) = counts.get_mut(usize::from(moving.target)) {
-                *count += 1;
-            }
-        }
+        let member_moves = self.count_inflight(hidden, nodes, inflight, &mut counts);
         if self
             .classes
             .as_ref()
@@ -744,12 +735,18 @@ impl PlacementState {
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
         let draining = inner.cluster.draining_nodes();
         let drains = |node: u8| draining & node_mask(&[node]) != 0;
+        let at_limit = |node: u8| {
+            member_moves
+                .get(usize::from(node))
+                .is_some_and(|&moves| moves >= inflight.per_member_max)
+        };
         let mut moves: Vec<_> = classes
             .iter()
             .filter_map(|(&(source, members), namespaces)| {
                 // Only the source probe can confirm the missing vote.
                 if (!ready_quorum && ready(source))
                     || !self.can_hand_off(source, &members, eligibility.ready)
+                    || members.nodes().iter().any(|&node| at_limit(node))
                 {
                     return None;
                 }
@@ -772,11 +769,15 @@ impl PlacementState {
         moves.sort_unstable_by_key(|(rank, ..)| *rank);
         let movable = |namespace: IggyNamespace, target: u8| {
             if hidden.contains(&(namespace.stream_id(), namespace.topic_id()))
-                || inflight.contains_key(&namespace)
+                || inflight.moves.contains_key(&namespace)
             {
                 return None;
             }
-            let report = self.matching_view(namespace, inner.committed_partition(namespace)?)?;
+            // A move drains and cuts the group of its source until it ends.
+            let committed = inner
+                .committed_partition(namespace)
+                .filter(|partition| partition.transition.is_none())?;
+            let report = self.matching_view(namespace, committed)?;
             Some(PartitionPrimaryTransfer {
                 namespace,
                 created_revision: report.created_revision,
@@ -803,6 +804,49 @@ impl PlacementState {
                 };
                 lowest(after_cursor).or_else(|| lowest((Bound::Unbounded, Bound::Unbounded)))
             })
+    }
+
+    /// Counts each move of `inflight` as done in `primaries`, the partitions
+    /// that each node leads. Returns how many of the moves each node takes
+    /// part in.
+    fn count_inflight(
+        &self,
+        hidden: &BTreeSet<(usize, usize)>,
+        nodes: u8,
+        inflight: &MovesInflight,
+        primaries: &mut [u64],
+    ) -> Vec<usize> {
+        let mut member_moves = vec![0_usize; usize::from(nodes)];
+        for moving in inflight.moves.values() {
+            let namespace = moving.namespace;
+            if hidden.contains(&(namespace.stream_id(), namespace.topic_id())) {
+                continue;
+            }
+            // A plan whose view ended moved already, or never will.
+            let Some((source, members)) = self
+                .observations
+                .get(&namespace)
+                .filter(|observed| {
+                    observed.report.created_revision == moving.created_revision
+                        && observed.report.view == moving.view
+                })
+                .and_then(|observed| observed.class(nodes))
+            else {
+                continue;
+            };
+            if let Some(count) = primaries.get_mut(usize::from(source)) {
+                *count = count.saturating_sub(1);
+            }
+            if let Some(count) = primaries.get_mut(usize::from(moving.target)) {
+                *count += 1;
+            }
+            for &node in members.nodes() {
+                if let Some(moves) = member_moves.get_mut(usize::from(node)) {
+                    *moves += 1;
+                }
+            }
+        }
+        member_moves
     }
 
     /// Only the source gets a separate probe proving it can hand off this

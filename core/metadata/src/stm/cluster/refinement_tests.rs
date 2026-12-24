@@ -17,6 +17,7 @@
 
 use super::tests::*;
 use super::*;
+use crate::cluster_evidence::TargetVoters;
 use crate::stm::snapshot::{MetadataSnapshot, Snapshotable};
 use crate::stm::stream::Streams;
 
@@ -145,15 +146,17 @@ fn given_sparse_targets_when_counting_confirmations_should_require_distinct_disk
     for (index, required) in [1, 2, 2, 3, 3, 4, 5, 6].into_iter().enumerate() {
         let target = &order[..=index];
         let live = node_mask(&target[..required]);
-        assert!(metadata_target_quorum_check(target, 31, live).is_ok());
-        let error = metadata_target_quorum_check(target, 31, live & !(1 << 31)).unwrap_err();
+        assert!(metadata_target_quorum_check(target, 31, TargetVoters::ready(live)).is_ok());
+        let error =
+            metadata_target_quorum_check(target, 31, TargetVoters::ready(live & !(1 << 31)))
+                .unwrap_err();
         assert_eq!(error.required_quorum, required);
         assert!(error.missing_members.contains(&31));
         assert!(!error.primary_ready);
     }
-    assert!(metadata_target_quorum_check(&[0, 0, 1], 0, 1).is_err());
-    assert!(metadata_target_quorum_check(&[0, 1, 32], 0, 3).is_err());
-    assert!(metadata_target_quorum_check(&[0, 1, 2], 0, 6).is_err());
+    assert!(metadata_target_quorum_check(&[0, 0, 1], 0, TargetVoters::ready(1)).is_err());
+    assert!(metadata_target_quorum_check(&[0, 1, 32], 0, TargetVoters::ready(3)).is_err());
+    assert!(metadata_target_quorum_check(&[0, 1, 2], 0, TargetVoters::ready(6)).is_err());
 }
 
 #[test]

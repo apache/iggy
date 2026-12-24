@@ -337,7 +337,7 @@ pub struct EvictionContext {
     pub cluster: u128,
     /// View in which the replica evicts.
     pub view: u32,
-    /// Member index of the evicting replica.
+    /// Member index of the evicting replica, zero for a learner, which has none.
     pub replica: u8,
 }
 
@@ -352,7 +352,11 @@ impl EvictionContext {
         Self {
             cluster: consensus.cluster(),
             view: consensus.view(),
-            replica: consensus.replica(),
+            replica: if consensus.is_learner() {
+                0
+            } else {
+                consensus.replica()
+            },
         }
     }
 }
@@ -428,6 +432,11 @@ fn build_eviction_from_header(header: EvictionHeader) -> Message<EvictionHeader>
 
 /// [`is_settled_primary`] with `commit_min == commit_max`.
 ///
+/// Requires every [`is_settled_primary`] check (acting normal primary, not
+/// transferring, no observed newer view, durable view in the superblock,
+/// active monotonic quorum window, and re-committed recovered suffix) plus
+/// equal `commit_min` and `commit_max` counters.
+///
 /// Safe to dispatch new replicated prepares, which still require a VSR
 /// `PrepareOk` quorum to commit. Eviction signals, terminal refusals and
 /// linearizable primary reads must additionally require
@@ -462,12 +471,13 @@ where
 /// [`is_caught_up_primary`] without commit-equality.
 ///
 /// The primary of a Normal view that it has not ceded, not syncing, without an
-/// observed newer view, inside its monotonic quorum window (including the
-/// initial post-election grace window), and with its recovered suffix
-/// re-committed, however far it still is from applying `commit_max`. Enough for
-/// committed state transfers and write admission; linearizable primary reads
-/// must also require [`VsrConsensus::has_quorum_lease`] so a multi-voter
-/// primary never serves reads before backup heartbeat replies arrive.
+/// observed newer view, with its view persisted in the superblock, inside its
+/// monotonic quorum window (including the initial post-election grace window),
+/// and with its recovered suffix re-committed, however far it still is from
+/// applying `commit_max`. Enough for committed state transfers and write
+/// admission; linearizable primary reads must also require
+/// [`VsrConsensus::has_quorum_lease`] so a multi-voter primary never serves
+/// reads before backup heartbeat replies arrive.
 pub fn is_settled_primary<B, P>(consensus: &VsrConsensus<B, P>) -> bool
 where
     B: MessageBus,
@@ -504,6 +514,8 @@ where
 {
     !consensus.is_transferring()
         && !consensus.has_observed_newer_view()
+        // A crash would forget a view that the superblock does not hold yet.
+        && !consensus.needs_superblock_persist()
         && consensus.has_check_quorum_monotonic_lease()
 }
 
@@ -1276,6 +1288,18 @@ mod tests {
         assert!(is_settled_primary(&primary));
         assert!(is_caught_up_primary(&primary));
 
+        // A view that the superblock does not hold -> false until it does.
+        let mut unrecorded =
+            VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        unrecorded.set_view(3);
+        unrecorded.set_log_view(3);
+        unrecorded.init();
+        assert!(unrecorded.is_primary() && unrecorded.is_normal());
+        assert!(!is_caught_up_primary(&unrecorded));
+        assert!(!is_settled_primary(&unrecorded));
+        unrecorded.mark_superblock_durable(3, 3);
+        assert!(is_caught_up_primary(&unrecorded));
+
         // Mid-transfer -> false, even with equal commits.
         primary.begin_state_transfer_await();
         assert!(primary.is_transferring());
@@ -1428,6 +1452,7 @@ mod tests {
             VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
         consensus.set_view(VIEW);
         consensus.init();
+        consensus.mark_superblock_durable(VIEW, 0);
         grant_quorum_lease(&consensus);
         let client_table = fresh_client_table();
         let client_id: u128 = 0xBEEF;

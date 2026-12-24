@@ -615,6 +615,9 @@ fn primary_of_two() -> (tempfile::TempDir, IggyPartition<RecordingBus>) {
     let (mut primary, _) = recording_partition_at(0, 2);
     primary.consensus.set_view(GROUP_OF_TWO_VIEW);
     primary.consensus.set_log_view(GROUP_OF_TWO_VIEW);
+    primary
+        .consensus
+        .mark_superblock_durable(GROUP_OF_TWO_VIEW, GROUP_OF_TWO_VIEW);
     primary.set_partition_dir(directory.path().to_string_lossy().into_owned());
     set_offset_dirs_under(&mut primary, directory.path());
     (directory, primary)

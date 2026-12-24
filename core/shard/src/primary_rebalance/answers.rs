@@ -145,13 +145,31 @@ impl HeartbeatAnswers {
     /// The nodes that take a handoff of `namespace`, one bit per node, by the
     /// epoch of the link of each node now, `None` while it is down.
     pub(super) fn takers(&self, namespace: IggyNamespace, link: impl Fn(u8) -> Option<u32>) -> u32 {
+        self.nodes(namespace, link, |verdict| verdict.takes_handoff)
+    }
+
+    /// The nodes that said whether they take a handoff of `namespace`, one
+    /// bit per node, by the epoch of the link of each node now.
+    pub(super) fn answered(
+        &self,
+        namespace: IggyNamespace,
+        link: impl Fn(u8) -> Option<u32>,
+    ) -> u32 {
+        self.nodes(namespace, link, |_verdict| true)
+    }
+
+    fn nodes(
+        &self,
+        namespace: IggyNamespace,
+        link: impl Fn(u8) -> Option<u32>,
+        counts: impl Fn(Verdict) -> bool,
+    ) -> u32 {
         self.partitions.get(&namespace).map_or(0, |answers| {
             answers
                 .peers
                 .iter()
                 .filter(|(node, peer)| {
-                    peer.verdict.is_some_and(|verdict| verdict.takes_handoff)
-                        && link(**node) == Some(peer.link)
+                    peer.verdict.is_some_and(&counts) && link(**node) == Some(peer.link)
                 })
                 .filter_map(|(node, _)| 1_u32.checked_shl(u32::from(*node)))
                 .fold(0, |nodes, node| nodes | node)
@@ -227,6 +245,17 @@ mod tests {
         answers.note_sent(partition(), VIEW, 9, NODE, LINK);
         answers.note_answer(partition(), NODE, VIEW, 9, LINK, true);
         assert_eq!(answers.takers(partition(), UP), 1 << NODE);
+    }
+
+    #[test]
+    fn given_a_decline_when_noted_should_answer_without_taking_until_another_life() {
+        let mut answers = pass_answers();
+        answers.note_answer(partition(), NODE, VIEW, 7, LINK, false);
+        assert_eq!(answers.answered(partition(), UP), 1 << NODE);
+        assert_eq!(answers.takers(partition(), UP), 0);
+
+        answers.forget(partition(), NODE);
+        assert_eq!(answers.answered(partition(), UP), 0);
     }
 
     /// A new view numbers its heartbeats on its own.
