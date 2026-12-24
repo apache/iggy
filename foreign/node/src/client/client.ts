@@ -16,7 +16,7 @@
 // under the License.
 
 import { EventEmitter } from 'node:events';
-import type { RawClient, ClientConfig, ClientConfigOrString, ClientEventMap } from './client.type.js';
+import type { RawClient, ClientConfig, ClientConfigOrString, ClientEventMap, ClientProvider } from './client.type.js';
 import { CommandResponseStream, getRawClient } from './client.socket.js';
 import { CommandAPI } from '../wire/command-set.js';
 import { normalizeClientConfig } from './client.config.js';
@@ -30,6 +30,20 @@ const destroyRawClient = async (client: RawClient): Promise<void> => {
   }
 };
 
+/** The provider that calls resolve through, and whether `destroy()` has started. */
+type ProviderState = { provider: ClientProvider, destroyed: boolean };
+
+/**
+ * Resolves a client for a request, unless `destroy()` started while the provider call was pending.
+ * Such a late client is disposed of before it can dial, and the request fails.
+ */
+const provideLive = async (state: ProviderState, own: RawClient): Promise<RawClient> => {
+  const client = await state.provider();
+  if (!state.destroyed) return client;
+  if (client !== own) await destroyRawClient(client).catch(() => undefined);
+  throw new Error('client destroyed');
+};
+
 /** Every facade call shares one session and its independently multiplexed replica links. */
 export class Client extends CommandAPI {
   readonly _config: ClientConfig;
@@ -37,14 +51,24 @@ export class Client extends CommandAPI {
   /** Holds the public `end` listeners, which run once every client that `destroy()` closes has closed. */
   private readonly ends = new EventEmitter();
   private readonly eventListeners = new WeakMap<object, object>();
+  private readonly providerState: ProviderState;
   private destroyPromise?: Promise<void>;
 
   constructor(config: ClientConfigOrString) {
     const normalized = normalizeClientConfig(config);
     const client = new CommandResponseStream(normalized);
-    super(async () => client);
+    const state: ProviderState = { provider: async () => client, destroyed: false };
+    const provide = () => provideLive(state, client);
+    super(provide);
     this._config = normalized;
     this.events = client;
+    this.providerState = state;
+    // A provider assigned later is fenced the same way.
+    Object.defineProperty(this, 'clientProvider', {
+      configurable: true,
+      get: () => provide,
+      set: (provider: ClientProvider) => { state.provider = provider; },
+    });
   }
 
   /** Registers a listener for a connection lifecycle event. */
@@ -77,6 +101,7 @@ export class Client extends CommandAPI {
   /** Cancels calls immediately and resolves after the final `end` event. */
   destroy(): Promise<void> {
     if (this.destroyPromise) return this.destroyPromise;
+    this.providerState.destroyed = true;
     let settle!: { resolve: () => void, reject: (error: unknown) => void };
     // Assigned before cleanup starts, so a listener that calls `destroy()` again shares this shutdown.
     this.destroyPromise = new Promise<void>((resolve, reject) => { settle = { resolve, reject }; });
@@ -107,7 +132,7 @@ export class Client extends CommandAPI {
   }
 
   private async destroyProvidedClient(): Promise<void> {
-    const client = await this.clientProvider();
+    const client = await this.providerState.provider();
     if (client !== this.events) await destroyRawClient(client);
   }
 

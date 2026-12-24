@@ -312,6 +312,31 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('disposes a client that a pending provider call returns after destroy', async () => {
+    const server = await startServer();
+    let accepted = 0;
+    server.server.on('connection', () => { accepted += 1; });
+    const client = new Client(clientConfig(server.server));
+    const raw = await client.clientProvider();
+    const late = new CommandResponseStream(clientConfig(server.server));
+    let release!: () => void;
+    const delayed = new Promise<CommandResponseStream>((resolve) => { release = () => resolve(late); });
+    let calls = 0;
+    client.clientProvider = () => (++calls === 1 ? delayed : Promise.resolve(raw));
+    try {
+      const request = assert.rejects(client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0)), /client destroyed/);
+      await client.destroy();
+      release();
+      await request;
+      await late.ended;
+      await client.destroy();
+      assert.equal(accepted, 0);
+    } finally {
+      late.destroy();
+      await server.close();
+    }
+  });
+
   it('shares the first dial with a connect() made from a synchronous lookup', async () => {
     const server = await startServer();
     let accepted = 0;
