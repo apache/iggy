@@ -61,6 +61,7 @@ pub struct AppliedFrontier {
     tiered_storage_ready: AtomicBool,
     store_identity_verified: AtomicBool,
     store_claimed_by_another: AtomicBool,
+    origin_recovery_pending: AtomicBool,
     store_mutations: AtomicU64,
 }
 
@@ -140,6 +141,7 @@ impl AppliedFrontier {
             tiered_storage_ready: AtomicBool::new(false),
             store_identity_verified: AtomicBool::new(false),
             store_claimed_by_another: AtomicBool::new(false),
+            origin_recovery_pending: AtomicBool::new(false),
             store_mutations: AtomicU64::new(0),
         }
     }
@@ -247,6 +249,24 @@ impl AppliedFrontier {
     #[must_use]
     pub fn store_claimed_by_another(&self) -> bool {
         self.store_claimed_by_another.load(Ordering::Acquire)
+    }
+
+    /// Record whether the geo topics of a lost cluster wait for their
+    /// recovery from this node's store: the last check found the store
+    /// naming that cluster, and this node is told to recover it or holds
+    /// topics restored from it. False until the server's identity check sets
+    /// it.
+    pub fn set_origin_recovery_pending(&self, pending: bool) {
+        self.origin_recovery_pending
+            .store(pending, Ordering::Release);
+    }
+
+    /// Whether an origin recovery is under way, as
+    /// [`Self::set_origin_recovery_pending`] last recorded it. The metadata
+    /// primary then admits no placement operation and no voter change.
+    #[must_use]
+    pub fn origin_recovery_pending(&self) -> bool {
+        self.origin_recovery_pending.load(Ordering::Acquire)
     }
 
     /// Arm admission for a multi-node process. `epoch` must use the bus clock;

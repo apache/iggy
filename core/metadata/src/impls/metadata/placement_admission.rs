@@ -153,6 +153,41 @@ where
         Ok(())
     }
 
+    /// Refuse a new placement operation or metadata voter change while this
+    /// node recovers the geo topics of a lost cluster. Only one node may run
+    /// that recovery, and only while it leads the metadata, so such a change
+    /// can stop it for good, or leave a restored topic too few nodes to
+    /// place it on.
+    pub(super) fn refuse_during_origin_recovery(
+        &self,
+        request: &ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        let changes_cluster = matches!(
+            request.action,
+            WireClusterAction::EvacuateNode { .. }
+                | WireClusterAction::RedistributeNodes { .. }
+                | WireClusterAction::ReplaceNode { .. }
+                | WireClusterAction::MaintainNode { .. }
+                | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RemoveMetadataVoter { .. }
+        );
+        if !changes_cluster
+            || !self.applied_frontier.origin_recovery_pending()
+            || self
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.has_request(request.request_id))
+        {
+            return Ok(());
+        }
+        warn!(
+            request_id = request.request_id,
+            "Refusing cluster change {} while geo topics of a lost cluster wait for their recovery from the store",
+            request.request_id
+        );
+        Err(IggyError::ClusterOperationActive)
+    }
+
     /// Merge locally published normal views without treating missing reports as
     /// failures. Incarnation checks keep deleted namespaces from transferring load.
     pub fn observe_partition_views(&self, reports: &[PartitionPlacementView]) {

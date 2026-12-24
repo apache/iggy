@@ -1332,6 +1332,55 @@ fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refu
 }
 
 #[test]
+fn given_a_pending_origin_recovery_when_admitting_a_cluster_change_should_refuse_it() {
+    let actions = [
+        WireClusterAction::RemoveMetadataVoter {
+            node: 3,
+            primary_node: 2,
+        },
+        WireClusterAction::MaintainNode { node: 1 },
+        WireClusterAction::EvacuateNode { node: 3 },
+    ];
+    for action in actions {
+        for (pending, expected) in [
+            (true, Err(IggyError::ClusterOperationActive)),
+            (false, Ok(Operation::ManageClusterResolved)),
+        ] {
+            let streams = movable();
+            let change = ManageClusterRequest {
+                request_id: 40,
+                expected_revision: streams.cluster.revision,
+                action: action.clone(),
+            }
+            .to_bytes();
+            let metadata = primary_with_clients(
+                NoopBus,
+                UsersInner::new().into(),
+                streams,
+                0,
+                [FIRST_CLIENT],
+            );
+            metadata.set_static_roster(3);
+            metadata.mux_stm.users().ensure_root_user("root", "hash");
+            metadata
+                .applied_frontier()
+                .set_origin_recovery_pending(pending);
+
+            let admitted = metadata
+                .prepare_request(pat_request(
+                    FIRST_CLIENT,
+                    1,
+                    Operation::ManageCluster,
+                    &change,
+                ))
+                .map(|prepare| prepare.header().operation);
+
+            assert_eq!(admitted, expected, "{action:?}, pending: {pending}");
+        }
+    }
+}
+
+#[test]
 fn given_a_placement_waiting_for_its_voter_change_when_admitting_its_cancel_should_cancel_the_change()
  {
     let mut streams = learner_fixture();
