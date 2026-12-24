@@ -508,9 +508,9 @@ pub struct PreparedPrimaryTransfer {
     pub target: u8,
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
-    /// Set when an overloaded primary sheds this partition. Such a primary keeps
-    /// committing with fewer voters than a view change needs, so the source
-    /// rechecks the view change quorum before it hands leadership away.
+    /// Set when an overloaded primary sheds this partition. The source rechecks
+    /// such a grant by the heartbeat answers of its shedding pass, and keeps
+    /// the partition once the pass ended because the node recovered.
     pub shedding: bool,
 }
 

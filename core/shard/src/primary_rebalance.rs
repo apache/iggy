@@ -2562,13 +2562,20 @@ where
         }
         refresh_partition_dvc_suffix(partition);
         let consensus = partition.consensus();
-        // An overloaded primary commits with fewer voters than a view change
-        // needs, and the grant can outwait pending work while a backup goes
-        // away. Recheck the voters the handoff counts on before shedding
-        // leadership, so the partition is not left with a view change that
-        // nobody can finish.
-        if request.shedding {
-            let takers = self.shed_takers(consensus, namespace);
+        // A primary commits with fewer voters than a view change needs, and
+        // the grant can outwait pending work while a backup goes away. Recheck
+        // the voters the handoff counts on before giving leadership away, so
+        // the partition is not left with a view change that nobody can
+        // finish. A node that leaves gives it away regardless.
+        if !self.is_leaving() {
+            let Some(takers) = self.transfer_takers(consensus, namespace, request.shedding) else {
+                tracing::info!(
+                    namespace_raw = namespace.inner(),
+                    target = request.target,
+                    "recovered primary keeps a partition it was shedding"
+                );
+                return;
+            };
             let target_takes = 1_u32
                 .checked_shl(u32::from(request.target))
                 .is_some_and(|bit| takers & bit != 0);
@@ -2577,10 +2584,11 @@ where
                 tracing::info!(
                     namespace_raw = namespace.inner(),
                     target = request.target,
+                    shedding = request.shedding,
                     target_takes,
                     voters,
                     quorum = consensus.quorum_view_change(),
-                    "overloaded primary keeps a partition: its target or a view change quorum no longer takes it"
+                    "primary keeps a partition: its target or a view change quorum no longer takes it"
                 );
                 return;
             }
@@ -2609,21 +2617,29 @@ where
     /// `namespace` from it now, one bit per node. While a shedding pass walks,
     /// those are the members it hands partitions to, see
     /// [`Self::handoff_candidates`], whose latest heartbeat answer takes this
-    /// partition. A node that recovered, or that began to leave, holds no
-    /// answers of that pass, so then every in-sync member that frames reach
-    /// counts.
-    fn shed_takers(&self, consensus: &VsrConsensus<B>, namespace: IggyNamespace) -> u32 {
+    /// partition. Outside the pass no answers remain, so every in-sync member
+    /// that frames reach counts for a grant of the coordinator. A `shedding`
+    /// grant outlives its pass only once the node recovered and may lead
+    /// again, so then it is `None`.
+    fn transfer_takers(
+        &self,
+        consensus: &VsrConsensus<B>,
+        namespace: IggyNamespace,
+        shedding: bool,
+    ) -> Option<u32> {
         match &*self.primary_handoff.borrow() {
             PrimaryHandoff::Walking {
                 shedding: true,
                 leaving,
                 answers,
                 ..
-            } => self.handoff_candidates(consensus, *leaving) & answers.takers(namespace),
+            } => Some(self.handoff_candidates(consensus, *leaving) & answers.takers(namespace)),
             PrimaryHandoff::Off
             | PrimaryHandoff::Walking { .. }
             | PrimaryHandoff::Done
-            | PrimaryHandoff::Shed { .. } => self.handoff_candidates(consensus, 0),
+            | PrimaryHandoff::Shed { .. } => {
+                (!shedding).then(|| self.handoff_candidates(consensus, 0))
+            }
         }
     }
 

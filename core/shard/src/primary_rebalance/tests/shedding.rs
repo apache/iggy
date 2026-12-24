@@ -87,21 +87,21 @@ fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
     }
 }
 
-/// The quorum an overloaded handoff needs can fall while the grant waits for
-/// pending work to drain. The source rechecks the view change quorum and its
-/// target before it hands leadership away, so it keeps a partition no
-/// remaining voter could take over, instead of leaving it without a primary.
-/// A grant of the coordinator has no such recheck.
+/// The voters a handoff needs can fall while its grant waits for pending work
+/// to drain. The source rechecks the view change quorum and the target before
+/// it hands leadership away, so it keeps a partition no remaining voter could
+/// take over, instead of leaving it without a primary. A node that leaves
+/// gives its partitions away regardless.
 #[compio::test]
-async fn given_an_overloaded_grant_when_a_voter_falls_before_it_applies_should_keep_the_partition()
-{
+async fn given_a_grant_when_a_voter_falls_before_it_applies_should_keep_the_partition() {
     const VOTERS: u8 = 4;
     const LAST: u8 = VOTERS - 1;
-    for (offline, target, shedding, hands_off, case) in [
+    for (offline, target, shedding, leaving, hands_off, case) in [
         (
             1 << LAST,
             SOURCE,
             true,
+            false,
             true,
             "a view change quorum still answers",
         ),
@@ -110,20 +110,54 @@ async fn given_an_overloaded_grant_when_a_voter_falls_before_it_applies_should_k
             SOURCE,
             true,
             false,
+            false,
             "too few voters remain to finish the view change",
         ),
-        (1 << LAST, LAST, true, false, "the target went away"),
+        (1 << LAST, LAST, true, false, false, "the target went away"),
+        (
+            1 << LAST,
+            SOURCE,
+            false,
+            false,
+            true,
+            "a grant of the coordinator with a view change quorum",
+        ),
+        (
+            (1 << LAST) | (1 << TARGET),
+            SOURCE,
+            false,
+            false,
+            false,
+            "a grant of the coordinator with too few voters",
+        ),
+        (
+            1 << LAST,
+            LAST,
+            false,
+            false,
+            false,
+            "a grant of the coordinator whose target went away",
+        ),
         (
             (1 << LAST) | (1 << TARGET),
             SOURCE,
             false,
             true,
-            "a grant of the coordinator",
+            true,
+            "a grant of a node that leaves",
         ),
     ] {
         let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
         let namespace = IggyNamespace::new(1, 1, 0);
         insert_led_partition(&shard, namespace);
+        if shedding {
+            set_overloaded(&shard, true);
+            shard.tick_primary_shedding();
+            answer_heartbeats(&shard, &[SOURCE, TARGET, LAST], 0);
+        }
+        if leaving {
+            shard.begin_primary_handoff();
+        }
         shard.bus.links_down.set(offline);
 
         let status = apply_grant(&shard, namespace, target, shedding).await;
@@ -166,6 +200,52 @@ async fn given_a_shedding_pass_when_voters_turn_the_handoff_down_before_the_gran
             Status::Normal
         };
         assert_eq!(status, expected, "refusing {refusing:?}");
+    }
+}
+
+/// A node that recovers while a shed grant drains ends its pass, and with it
+/// the answers that grant was chosen by. It can lead the partition again, so
+/// it keeps it, whatever its target answered last. A grant of the coordinator
+/// still moves the partition.
+#[compio::test]
+async fn given_a_shed_grant_when_the_node_recovers_before_it_applies_should_keep_the_partition() {
+    for (refusing, target, shed, hands_off, case) in [
+        (
+            &[SOURCE][..],
+            SOURCE,
+            true,
+            false,
+            "the target turned it down",
+        ),
+        (&[][..], SOURCE, true, false, "every voter still takes it"),
+        (
+            &[SOURCE][..],
+            TARGET,
+            false,
+            true,
+            "a grant of the coordinator",
+        ),
+    ] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        set_overloaded(&shard, true);
+        shard.tick_primary_shedding();
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        answer_heartbeats(&shard, refusing, CommitReplyEntry::LEAVING);
+
+        set_overloaded(&shard, false);
+        shard.tick_primary_shedding();
+        assert!(!shedding(&shard), "{case}");
+
+        let status = apply_grant(&shard, namespace, target, shed).await;
+
+        let expected = if hands_off {
+            Status::ViewChange
+        } else {
+            Status::Normal
+        };
+        assert_eq!(status, expected, "{case}");
     }
 }
 
