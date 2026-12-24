@@ -513,6 +513,40 @@ fn given_a_stopping_voter_when_another_voter_is_removed_should_hold_the_cut_unti
     }
 }
 
+/// A metadata primary in maintenance hands its lead past a voter whose
+/// removal is under way, which would have to hand it on again.
+#[test]
+fn given_a_voter_being_removed_when_a_maintained_primary_hands_off_should_pass_it_over() {
+    let (mut sim, client) = undriven_voters(24608);
+    assert_eq!(sim.metadata_primary_index(), Some(0));
+    let removal = manage(
+        &mut sim,
+        &client,
+        100,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 1,
+            primary_node: 2,
+        },
+    );
+    let _window = manage(
+        &mut sim,
+        &client,
+        101,
+        WireClusterAction::MaintainNode { node: 0 },
+    );
+
+    wait(&mut sim, |sim| {
+        sim.metadata_primary_index()
+            .is_some_and(|primary| primary != 0)
+    });
+
+    assert_eq!(sim.metadata_primary_index(), Some(2));
+    assert!(
+        streams(&sim, 2).cluster_state().metadata_transitions[&removal].is_open(),
+        "the removal waits for its cut"
+    );
+}
+
 fn sampled_request(
     sim: &Simulator,
     shadow: &mut Shadow,
