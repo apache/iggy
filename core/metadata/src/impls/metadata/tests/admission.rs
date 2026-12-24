@@ -1331,6 +1331,75 @@ fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refu
     }
 }
 
+#[test]
+fn given_a_placement_waiting_for_its_voter_change_when_admitting_its_cancel_should_cancel_the_change()
+ {
+    let mut streams = learner_fixture();
+    let redistribution = resolved_request(
+        20,
+        streams.cluster.revision,
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+    );
+    let _started: ManageClusterResponse =
+        reply(&apply_at(&mut streams, &redistribution, client(20)));
+    let cancellation = ManageClusterRequest {
+        request_id: 40,
+        expected_revision: streams.cluster.revision,
+        action: WireClusterAction::CancelOperation { operation_id: 20 },
+    }
+    .to_bytes();
+    let mut promoting = streams.clone();
+    promoting
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the promotion starts");
+    for (streams, pending, expected) in [
+        (streams.clone(), false, Ok(20)),
+        (streams, true, Err(IggyError::TransientNotAccepted)),
+        (promoting, true, Ok(21)),
+    ] {
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+        let consensus = metadata.consensus.as_ref().unwrap();
+        consensus.sequencer().set_sequence(1);
+        consensus.restore_commit_state(1, 1);
+        if pending {
+            leave_pending(consensus, Operation::ReportClusterTransition);
+        }
+
+        let cancelled = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &cancellation,
+            ))
+            .map(|prepare| {
+                let resolved = ManageClusterResolvedRequest::decode_from(prepare.body())
+                    .expect("a resolved request");
+                let WireClusterAction::CancelOperation { operation_id } = resolved.request.action
+                else {
+                    panic!("not a cancel: {:?}", resolved.request.action);
+                };
+                operation_id
+            });
+
+        assert_eq!(cancelled, expected, "pending: {pending}");
+    }
+}
+
 /// Prepare `operation` after the last op and leave it uncommitted.
 fn leave_pending(consensus: &VsrConsensus<NoopBus>, operation: Operation) {
     let pending = build_prepare_message(consensus, &RoutedRequestHeader::default(), operation, &[]);

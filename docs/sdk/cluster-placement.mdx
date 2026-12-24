@@ -23,6 +23,8 @@ A client using the static route (command 105) can still read an untouched partit
 
 Use `cancel_cluster_operation` or `POST /cluster/operations/{operation_id}/cancel` with the ID of the work you want to stop. Cancelling an evacuation, redistribution or replacement stops the coordinator from starting more moves. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
 
+An evacuation, redistribution or replacement changes the metadata voters through a voter change of its own. Cancelling the operation while that change is authorized cancels both in one step, and the answer names the voter change. Once the cut of the change committed, the cancellation fails with `ClusterCutCommitted` (15048) and the operation goes on. Once the change removed the leaving node's vote, the cancellation fails with `ClusterOperationFinished` and the operation completes.
+
 Each move has a separate operation ID. Cancelling the placement leaves its current moves to finish. To stop a move before the cut, cancel the move by ID and follow that ID until the source group decides. If the placement stays active, it can plan another move after the first ends.
 
 A node is the subject of at most one placement operation at a time. A second request naming it fails with `ClusterOperationActive`. A node that is not in the cluster fails with `ClusterNodeUnknown`, a node without a recorded disk with `ClusterNodeStorageUnknown`, and a spare that already stores a copy with `ClusterSpareInUse`.

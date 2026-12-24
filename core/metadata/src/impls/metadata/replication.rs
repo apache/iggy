@@ -242,6 +242,7 @@ where
         }
         let mut request = request;
         self.upgrade_legacy_manage_action(&mut request);
+        self.redirect_placement_cancel(&mut request)?;
         let roster = self
             .static_roster
             .get()

@@ -32,6 +32,7 @@ use iggy_binary_protocol::{Operation, WireEncode, result_code};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::{MetadataTransitionRecord, NodeBinding};
+use metadata::stm::placement_operation::PlacementPhase;
 use metadata::stm::result::ManageClusterResult;
 use metadata::stm::stream::Streams;
 use rand_xoshiro::{Xoshiro256PlusPlus, rand_core::SeedableRng};
@@ -510,6 +511,56 @@ fn given_a_stopping_voter_when_another_voter_is_removed_should_hold_the_cut_unti
                     .is_some_and(|group| group.members().nodes() == [0, 2])
             })
         });
+    }
+}
+
+/// Cancelling an evacuation whose voter change is authorized cancels that
+/// change in the same step, so the node keeps its vote.
+#[test]
+fn given_an_evacuation_waiting_for_its_voter_change_when_cancelled_should_keep_the_node_a_voter() {
+    let (mut sim, client) = undriven_voters(24607);
+    let evacuation = manage(
+        &mut sim,
+        &client,
+        100,
+        WireClusterAction::EvacuateNode { node: 2 },
+    );
+    wait(&mut sim, |sim| {
+        streams(sim, 0)
+            .cluster_state()
+            .metadata_transition()
+            .is_some_and(|record| record.request_id == 100)
+    });
+    let change = streams(&sim, 0)
+        .cluster_state()
+        .metadata_transition()
+        .map(|record| record.operation_id)
+        .expect("the voter change of the evacuation");
+
+    let _cancelled = manage(
+        &mut sim,
+        &client,
+        101,
+        WireClusterAction::CancelOperation {
+            operation_id: evacuation,
+        },
+    );
+    drive_voters(&sim);
+    for _ in 0..3000 {
+        sim.step();
+    }
+
+    let cluster = streams(&sim, 0).cluster_state();
+    assert!(cluster.metadata_transitions[&change].is_cancelled());
+    assert_eq!(
+        cluster.placement(evacuation).map(|record| record.phase),
+        Some(PlacementPhase::Cancelled)
+    );
+    for node in 0..3 {
+        assert_eq!(
+            sim.metadata_consensus(node).unwrap().members().nodes(),
+            [0, 1, 2]
+        );
     }
 }
 
