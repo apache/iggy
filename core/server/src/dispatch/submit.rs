@@ -526,6 +526,7 @@ where
                     request_id = manage.request_id,
                     required_quorum = error.required_quorum,
                     missing_members = ?error.missing_members,
+                    waiting_members = ?error.waiting_members,
                     primary_ready = error.primary_ready,
                     "Refusing metadata voter change {}: {error}",
                     manage.request_id
@@ -1056,6 +1057,10 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
                 )
         }
         ReportClusterTransitionRequest::MigrationExpired { .. }
+        | ReportClusterTransitionRequest::AbandonedDonorsReleased { .. }
+        | ReportClusterTransitionRequest::MetadataTransitionPruned { .. }
+        | ReportClusterTransitionRequest::ReleasedDiskRecorded { .. }
+        | ReportClusterTransitionRequest::StoreReleaseDropped { .. }
         | ReportClusterTransitionRequest::AdvancePlacement { .. }
         | ReportClusterTransitionRequest::AuthorizeActivation { .. }
         | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }

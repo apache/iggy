@@ -2605,7 +2605,7 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
     )?;
     metadata.mux_stm.streams().read(|inner| {
         let record = inner.cluster.placement(operation)?;
-        let (status, blocker) = placement_status(inner, record, Some(&context));
+        let (status, blocker) = placement_status(inner, record, Some(&context), &[]);
         Some((status.stop, blocker))
     })
 }
@@ -2646,6 +2646,7 @@ fn metadata_settled(sim: &Simulator, down: &[u8]) -> bool {
                         && consensus.commit_min() >= lead.commit_min()
                         && !consensus.is_transferring()
                         && !consensus.has_untrusted_log()
+                        && !consensus.needs_superblock_persist()
                 })
     })
 }
@@ -2681,6 +2682,7 @@ fn group_settled(sim: &Simulator, namespace: IggyNamespace, down: &[u8]) -> bool
                         && consensus.view() == lead.view
                         && consensus.commit_min() >= lead.commit_min
                         && !consensus.has_untrusted_log()
+                        && !consensus.needs_superblock_persist()
                 })
     })
 }

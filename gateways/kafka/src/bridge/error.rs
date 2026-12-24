@@ -235,13 +235,17 @@ impl BridgeError {
     /// idempotent, so the unknown outcome behind 7 does no harm on a retry. Nor does
     /// `RequestTooOld`'s: the retry is a new request, which Iggy runs. `LifecycleBusy` ends when
     /// the delete of a group on the topic ends. `LaneBlocked` sent nothing: an earlier write of the
-    /// client is still in doubt, and a retry runs once it settles.
+    /// client is still in doubt, and a retry runs once it settles. `HistoryUnavailable` refuses a
+    /// call that names an older incarnation of the partition, and a retry names the present one.
     #[must_use]
     pub const fn to_offset_error_code(&self) -> i16 {
         if matches!(
             self,
             Self::Iggy(
-                IggyError::RequestTooOld | IggyError::LifecycleBusy | IggyError::LaneBlocked(_)
+                IggyError::RequestTooOld
+                    | IggyError::LifecycleBusy
+                    | IggyError::LaneBlocked(_)
+                    | IggyError::HistoryUnavailable
             )
         ) {
             return ERROR_COORDINATOR_LOAD_IN_PROGRESS;

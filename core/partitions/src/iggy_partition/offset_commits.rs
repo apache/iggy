@@ -766,10 +766,12 @@ where
             self.discard_queued_auto_commits();
             self.mark_consumer_group_offsets_dirty();
         } else if truncated {
-            // A dropped install never publishes, so a latch on it refuses every
-            // later install. A truncation follows a view change, which empties
-            // the request queue, so the retained log alone re-arms the latch.
+            // A dropped install or history transition never publishes, so a
+            // latch on it refuses later admissions. A truncation follows a view
+            // change, which empties the request queue, so the retained log
+            // alone re-arms either latch.
             self.pending_owner_install.set(None);
+            self.pending_history_transition.set(None);
         }
 
         let from_op = self.consensus.commit_min().saturating_add(1);

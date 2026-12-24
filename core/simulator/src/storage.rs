@@ -101,6 +101,8 @@ pub(crate) struct SimStorage {
     disk_io: DiskIo,
 }
 
+/// Clones share one open file description, as duplicated descriptors do.
+#[derive(Clone)]
 pub(crate) struct SimFile {
     storage: SimStorage,
     direct: bool,
@@ -108,7 +110,7 @@ pub(crate) struct SimFile {
     epoch: u64,
     /// errseq sample taken at open. A writeback failure recorded before this
     /// handle existed is invisible to it, exactly as on Linux.
-    error_seen: Cell<u64>,
+    error_seen: Rc<Cell<u64>>,
 }
 
 #[derive(Clone)]
@@ -305,6 +307,16 @@ impl SimStorage {
     }
 
     #[cfg(test)]
+    pub(crate) fn pause_directory_syncs(&self) {
+        self.state.borrow_mut().paused = Some(StorageOperation::DirectorySync);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_truncates(&self) {
+        self.state.borrow_mut().paused = Some(StorageOperation::Truncate);
+    }
+
+    #[cfg(test)]
     pub(crate) fn resume(&self) {
         let waiters = {
             let mut state = self.state.borrow_mut();
@@ -359,8 +371,8 @@ impl SimStorage {
 
 #[expect(
     clippy::unused_async_trait_impl,
-    reason = "the model applies these operations to its in-memory state at once, and only `open` \
-              and `hard_link` wait, in `wait_for`"
+    reason = "the model applies these operations to its in-memory state at once, and only `open`, \
+              `sync_directory` and `hard_link` wait, in `wait_for`"
 )]
 impl DurableStorage for SimStorage {
     type File = SimFile;
@@ -398,7 +410,10 @@ impl DurableStorage for SimStorage {
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<SimFile> {
         let creates = matches!(
             mode,
-            OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateOrOpen
+            OpenMode::Create
+                | OpenMode::CreateWriteOnly
+                | OpenMode::CreateNewWriteOnly
+                | OpenMode::CreateOrOpen
         );
         let operation = if creates {
             StorageOperation::Create
@@ -410,6 +425,12 @@ impl DurableStorage for SimStorage {
             let inode = if creates {
                 let (parent, name) = state.parent(path)?;
                 if let Some(&inode) = state.directory(parent)?.get(&name) {
+                    if mode == OpenMode::CreateNewWriteOnly {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("{} already exists", path.display()),
+                        ));
+                    }
                     match &mut state.inodes[inode] {
                         Inode::File { buffered, .. } => {
                             if matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly) {
@@ -441,7 +462,7 @@ impl DurableStorage for SimStorage {
             direct: false,
             inode,
             epoch,
-            error_seen: Cell::new(errors),
+            error_seen: Rc::new(Cell::new(errors)),
         })
     }
 
@@ -464,6 +485,7 @@ impl DurableStorage for SimStorage {
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        self.wait_for(StorageOperation::DirectorySync).await;
         self.perform(StorageOperation::DirectorySync, |state, _| {
             let inode = state.lookup(path)?;
             match &mut state.inodes[inode] {
@@ -651,17 +673,33 @@ impl DurableFile for SimFile {
     }
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.read_into(offset, length, Vec::with_capacity(length))
+            .await
+    }
+
+    async fn read_into(
+        &self,
+        offset: u64,
+        length: usize,
+        mut buffer: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        if length == 0 {
+            buffer.clear();
+            return Ok(buffer);
+        }
         let (start, skip, extent) = if self.direct {
             covering_extent(offset, length)?
         } else {
             (offset, 0, length)
         };
         let bytes = self.read_aligned(start, extent).await?;
-        bytes
+        let slice = bytes
             .as_slice()
             .get(skip..skip + length)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        buffer.clear();
+        buffer.extend_from_slice(slice);
+        Ok(buffer)
     }
 
     async fn write_aligned(&mut self, offset: u64, bytes: Owned<BLOCK_SIZE>) -> io::Result<()> {
@@ -704,6 +742,7 @@ impl DurableFile for SimFile {
     }
 
     async fn truncate(&self, length: u64) -> io::Result<()> {
+        self.storage.wait_for(StorageOperation::Truncate).await;
         self.storage
             .perform(StorageOperation::Truncate, |state, _| {
                 let length = usize::try_from(length).map_err(|_| invalid("length overflow"))?;

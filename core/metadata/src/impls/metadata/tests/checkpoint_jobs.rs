@@ -856,7 +856,7 @@ async fn given_a_running_job_when_a_snapshot_is_installed_should_wait_for_its_wr
     let install = compio::runtime::spawn({
         let md = Rc::clone(&md);
         async move {
-            md.install_state_transfer(&bytes, Vec::new(), table, INSTALLED, INSTALLED)
+            md.install_state_transfer(&bytes, Vec::new(), table, INSTALLED, INSTALLED, 0)
                 .await
         }
     });
