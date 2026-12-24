@@ -1345,7 +1345,8 @@ where
     }
 
     /// Publish shard 0's current [`Self::is_applied_settled_primary`] answer to
-    /// the shared [`AppliedFrontier`] hint. No-op on peer shards.
+    /// the shared [`AppliedFrontier`](crate::AppliedFrontier) hint. No-op on
+    /// peer shards.
     pub fn refresh_applied_settled_primary_hint(&self) {
         if let Some(consensus) = self.consensus.as_ref() {
             let settled = self.compute_applied_settled_primary(consensus);
