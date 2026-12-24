@@ -120,13 +120,23 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
         self.target_partition(stream, topic, msgs, partitioning)
     }
 
-    /// Sends `batch` to `partition_id`, which [`target_partition`](Self::target_partition) named
-    /// for it. The default sends its messages with [`Partitioning::partition_id`].
+    /// Sends `batch` to `partition_id`, which the worker chose from the [`SendTarget`] of the batch.
+    ///
+    /// A batch can contain sends with different partitioning. The `partitioning` argument describes
+    /// only the first send. Use `partition_id` to route the entire batch.
+    ///
+    /// The backend must send the batch as a single request. If the outcome is uncertain, the error
+    /// callback treats every message in the batch as part of that request.
+    ///
+    /// The default implementation calls [`send_internal`](Self::send_internal) with an explicit
+    /// partition ID. Override this method if your `send_internal` splits sends into multiple requests.
     ///
     /// # Errors
     ///
     /// [`PartitionSendError::Missing`] hands the batch back for another partition.
-    /// [`PartitionSendError::Failed`] ends it.
+    /// [`PartitionSendError::Failed`] ends it. The `failed` messages of its
+    /// [`IggyError::ProducerSendFailed`] must be the unconfirmed end of `batch`, in the order of
+    /// `batch`. The worker matches them by position to the merged sends and their partitioning.
     #[expect(
         unused_variables,
         reason = "the default sends to the named partition, whatever the partitioning"
@@ -184,11 +194,15 @@ pub enum SendTarget {
     /// topic: it waits for the writes of the topic in flight, and later batches of the topic wait
     /// for it.
     Unknown,
-    /// Every batch with this destination goes to this partition, so the worker keeps their order.
+    /// The worker writes batches to this partition in order. Batches with this target can share
+    /// a write regardless of their original partitioning.
     Partition(u32),
-    /// A messages key picked this partition out of `partitions_count`. A key can pick another
-    /// partition once the count changes, so a batch also waits for the keyed batches of its
-    /// stream and topic before it that saw another count.
+    /// A key selects this partition from `partitions_count` partitions. If the count changes, the
+    /// same key may map to another partition. To preserve order, the worker waits for earlier keyed
+    /// batches of the same topic that used a different count.
+    ///
+    /// Batches with the same partition ID and partition count can share a write even when their
+    /// keys differ.
     Keyed {
         /// The partition of the key.
         partition_id: u32,
@@ -1243,13 +1257,24 @@ fn log_reserve_resend(
 /// dispatcher runs [`BackgroundConfig::num_shards`] workers, each buffering the batches routed to it
 /// and flushing them when one of three limits is hit: [`BackgroundConfig::batch_length`] queued
 /// sends, [`BackgroundConfig::batch_size`] bytes, or [`BackgroundConfig::linger_time`] since the
-/// first of them was buffered. Adjacent buffered sends that share a stream, topic, and partitioning
-/// are merged into one request. A worker writes the requests of one partition one at a time and
-/// those of different partitions independently, so a partition that answers late, for example
-/// because its primary runs on an overloaded node, holds up only the batches that go to it. A
-/// batch with [`Partitioning::balanced()`] goes to the next partition without a write in flight.
-/// When the partition of a balanced or keyed batch is removed, the batch moves to another one,
-/// ahead of the later batches that wait there.
+/// first of them was buffered.
+///
+/// Adjacent buffered sends with the same stream, topic and partitioning can share a request.
+/// A worker can also combine sends to the same partition of a topic, up to
+/// [`BackgroundConfig::batch_size`] bytes, even when sends to other partitions are interleaved.
+/// Keyed sends can share a request across different keys, except over HTTP, where the server picks
+/// their partition unless there is a custom partitioner. The worker batches sends with an explicit
+/// partition ID separately from keyed sends. With a custom partitioner and no encryptor, sends
+/// assigned to the same partition can share a request regardless of their original partitioning.
+///
+/// Each worker writes one request at a time per partition. It can write to different partitions
+/// concurrently, subject to the producer's ordering guarantees, the concurrency limit
+/// [`BackgroundConfig::max_in_flight`] and the buffer capacity
+/// [`BackgroundConfig::max_buffer_size`].
+///
+/// A [`Partitioning::balanced()`] send goes to the next partition with no pending writes. If a
+/// partition disappears, the worker reroutes balanced and keyed sends ahead of later sends waiting
+/// for the new partition.
 ///
 /// The sharding strategy decides how background dispatch affects message order:
 /// - [`BackgroundConfig::sharding`] routes a batch to a worker. The default [`OrderedSharding`] picks
@@ -1272,13 +1297,12 @@ fn log_reserve_resend(
 /// [`IggyError::BackgroundSendBufferOverflow`]. A single send larger than the whole budget always
 /// fails with [`IggyError::BackgroundSendBufferOverflow`], whatever the mode.
 ///
-/// In contrast to the direct mode, which awaits the confirmations from the server, a background send
-/// has no caller left to return to. Write failures are reported to
-/// [`BackgroundConfig::error_callback`] instead. It receives the cause, the unconfirmed tail, and
-/// confirmations returned for earlier chunks, see
-/// [Retrying and what a failure means](#retrying-and-what-a-failure-means). The default callback
-/// logs the context and drops it. A custom [`ErrorCallback`] can retain or persist failed sends
-/// according to the application's at-least-once policy.
+/// The producer reports background write failures to [`BackgroundConfig::error_callback`].
+/// One failed request can trigger multiple calls. See
+/// [`ErrorCtx`](crate::clients::producer_error_callback::ErrorCtx) for grouping and ordering
+/// guarantees and [Retrying and what a failure means](#retrying-and-what-a-failure-means) for
+/// recovery options. The default callback logs the failure and drops the messages. Implement
+/// [`ErrorCallback`] to retain them.
 ///
 /// # Where messages land and ordering
 ///
@@ -1811,7 +1835,7 @@ mod tests {
     };
     use crate::tcp::tcp_client::TcpClient;
     use bytes::Bytes;
-    use iggy_binary_protocol::batch::BatchHeader;
+    use iggy_binary_protocol::batch::{BatchHeader, decode_batch_slice};
     use iggy_binary_protocol::codes::{
         CREATE_STREAM_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STREAM_CODE, GET_TOPIC_CODE,
         LOGIN_REGISTER_CODE, SEND_MESSAGES_CODE,
@@ -2255,18 +2279,31 @@ mod tests {
         }
     }
 
-    fn sent_partition(body: &[u8]) -> WirePartitioning {
+    /// The metadata and the batch of a send request.
+    fn sent_parts(body: &[u8]) -> (&[u8], &[u8]) {
         let (metadata_length, body) = body.split_first_chunk().unwrap();
-        SendMessagesHeader::decode_from(&body[..u32::from_le_bytes(*metadata_length) as usize])
+        body.split_at(u32::from_le_bytes(*metadata_length) as usize)
+    }
+
+    fn sent_partition(body: &[u8]) -> WirePartitioning {
+        let (metadata, _) = sent_parts(body);
+        SendMessagesHeader::decode_from(metadata)
             .unwrap()
             .partitioning
     }
 
-    fn sent_producer(body: &[u8]) -> Option<BatchProducer> {
-        let (metadata_length, body) = body.split_first_chunk().unwrap();
-        BatchHeader::decode(&body[u32::from_le_bytes(*metadata_length) as usize..])
+    fn sent_payloads(body: &[u8]) -> Vec<Bytes> {
+        let (_, batch) = sent_parts(body);
+        decode_batch_slice(batch)
             .unwrap()
-            .producer
+            .iter()
+            .map(|message| Bytes::copy_from_slice(message.payload))
+            .collect()
+    }
+
+    fn sent_producer(body: &[u8]) -> Option<BatchProducer> {
+        let (_, batch) = sent_parts(body);
+        BatchHeader::decode(batch).unwrap().producer
     }
 
     fn sent_producers(cluster: &FakeCluster) -> Vec<BatchProducer> {

@@ -59,7 +59,7 @@ pub enum BackpressureMode {
 /// | --- | --- | --- |
 /// | [`num_shards`](Self::num_shards) | 1 | how many worker queues exist |
 /// | [`sharding`](Self::sharding) | [`OrderedSharding`] | which worker a batch is queued on |
-/// | [`batch_size`](Self::batch_size) | 1 MiB | flush once a worker holds this many bytes |
+/// | [`batch_size`](Self::batch_size) | 1 MiB | per-worker flush threshold and size limit for batching by partition |
 /// | [`batch_length`](Self::batch_length) | 1000 | flush once a worker holds this many queued sends |
 /// | [`linger_time`](Self::linger_time) | 1 ms | how long a worker holds a non-empty buffer before flushing it |
 /// | [`max_buffer_size`](Self::max_buffer_size) | 32 MiB | bytes the whole producer may hold |
@@ -84,6 +84,7 @@ pub enum BackpressureMode {
 ///
 /// `0` disables the [`batch_size`](Self::batch_size) and
 /// [`batch_length`](Self::batch_length) flush thresholds. A zero
+/// [`batch_size`](Self::batch_size) also disables batching by destination partition. A zero
 /// [`linger_time`](Self::linger_time) flushes as soon as the worker picks up a send. A zero
 /// [`max_buffer_size`](Self::max_buffer_size) is treated as unbounded. A zero
 /// [`max_in_flight`](Self::max_in_flight) uses `Semaphore::MAX_PERMITS`, and a zero
@@ -144,15 +145,14 @@ pub struct BackgroundConfig {
     /// `1000` is 1 ms.
     #[builder(default = IggyDuration::from(1000))]
     pub linger_time: IggyDuration,
-    /// Where a background write that failed ends up.
+    /// Handles background write failures after automatic retries end.
     ///
-    /// The dispatcher runs one task that owns this callback. A worker invokes it with an [`ErrorCtx`]
-    /// when its backend returns [`IggyError::ProducerSendFailed`]. Other error variants from a custom
-    /// backend are logged by the worker without invoking this callback. The context contains the
-    /// cause, destination, unconfirmed tail, and confirmations returned for earlier chunks.
+    /// A failed request can trigger multiple calls. See [`ErrorCtx`] for grouping and ordering
+    /// guarantees. The default [`LogErrorCallback`] logs the failure and drops the messages.
+    /// Implement [`ErrorCallback`] to retain them.
     ///
-    /// The default [`LogErrorCallback`] logs the failure and drops the messages with the context.
-    /// Implement [`ErrorCallback`] with your own logic to keep them.
+    /// Custom backends must return [`IggyError::ProducerSendFailed`] to trigger the callback.
+    /// The worker only logs other errors.
     ///
     /// [`ErrorCtx`]: crate::clients::producer_error_callback::ErrorCtx
     /// [`IggyError::ProducerSendFailed`]: iggy_common::IggyError::ProducerSendFailed
@@ -170,14 +170,27 @@ pub struct BackgroundConfig {
     pub sharding: Box<dyn Sharding + Send + Sync>,
     /// Flush threshold in bytes buffered on one worker.
     ///
-    /// Sends accumulate until their reported sizes reach or exceed this value. The threshold is
-    /// checked after a send is added, so it is a flush trigger rather than a hard size ceiling.
-    /// `0` disables the threshold
-    /// and leaves [`batch_length`](Self::batch_length) and [`linger_time`](Self::linger_time) to
-    /// trigger the flush.
+    /// The worker checks the threshold after adding each send, so the last send can take the
+    /// buffer over the threshold. Setting this value to `0` leaves [`batch_length`](Self::batch_length)
+    /// and [`linger_time`](Self::linger_time) to trigger a flush.
     ///
-    /// This is a per-worker flush trigger. It is separate from
-    /// [`max_buffer_size`](Self::max_buffer_size), which caps the producer as a whole.
+    /// This value also limits the combined size of sends batched by destination partition.
+    /// Setting it to `0` disables this additional batching. Adjacent sends with identical
+    /// partitioning can still be combined during a flush.
+    ///
+    /// To flush mainly by count or time and still batch by partition, set a large value instead of
+    /// `0`. Keep it well below the server's request size limit. The server does not store a larger
+    /// request, which can then block its partition until the producer shuts down. The setting that
+    /// limits requests depends on the transport:
+    ///
+    /// - TCP and QUIC: `message_bus.max_message_size`, 64 MiB by default
+    /// - WebSocket: `websocket.max_frame_size`, 16 MiB by default
+    /// - HTTP: `http.max_request_size`, 2 MB by default
+    ///
+    /// The producer measures sizes before encryption and before the base64 encoding of HTTP, so
+    /// requests can be larger.
+    /// [`max_buffer_size`](Self::max_buffer_size) independently limits the total buffered and
+    /// in-flight bytes across all workers.
     #[builder(default = MIB)]
     pub batch_size: usize,
     /// Flush threshold in number of queued batches on one worker.

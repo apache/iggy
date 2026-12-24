@@ -20,7 +20,8 @@
     reason = "test code discards the results that it does not assert on"
 )]
 
-use super::MAX_REROUTES;
+use super::topic::Numbered;
+use super::{LOOKUPS_PER_TURN, MAX_REROUTES, hand_back};
 use crate::clients::producer::{
     PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget, error_with_messages,
     no_confirmations,
@@ -33,13 +34,15 @@ use crate::clients::producer_sharding::{
 use bytes::Bytes;
 use iggy_common::{
     Identifier, IggyByteSize, IggyDuration, IggyError, IggyMessage, Partitioning, PartitioningKind,
-    SendMessagesResponse,
+    SendMessagesConfirmationResponse, SendMessagesResponse,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast};
+use tokio::task::coop::consume_budget;
+use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 /// How long a test waits for what must happen, also on a busy host.
@@ -47,7 +50,8 @@ const WAIT_MAX: Duration = Duration::from_secs(30);
 
 /// Partition ids name fixed targets, a balanced partitioning names no partition, and no
 /// partitioning picks round-robin over `partitions`. A messages key maps its first byte over
-/// the keyed count, looks up slowly as `slow` and fails as `refused`. A write to a gated
+/// the keyed count, looks up slowly as `slow` and fails as `refused`. A lookup spends as much of
+/// the Tokio task budget as the two locks of the real one. A write to a gated
 /// partition of topic 1 waits for a permit. A write to a partition from `existing` on finds it
 /// missing, and the next target counts `recount` partitions.
 #[derive(Debug)]
@@ -57,6 +61,8 @@ struct GatedBackend {
     recount: AtomicU32,
     /// The partitions whose writes fail, and the cause.
     failing: HashMap<u32, IggyError>,
+    /// How many messages of a failing write to a partition commit before the failure.
+    committed_before_failure: usize,
     /// The payload of the batch that fails without a partition, and the cause.
     failing_alone: Option<(&'static str, IggyError)>,
     cursor: AtomicU32,
@@ -76,6 +82,7 @@ impl GatedBackend {
             existing: AtomicU32::new(partitions),
             recount: AtomicU32::new(partitions),
             failing: HashMap::new(),
+            committed_before_failure: 0,
             failing_alone: None,
             cursor: AtomicU32::new(0),
             keyed_count: AtomicU32::new(partitions),
@@ -100,10 +107,7 @@ impl GatedBackend {
     }
 
     fn record(&self, event: &str, lane: &str, messages: &[IggyMessage]) {
-        let payloads: String = messages
-            .iter()
-            .map(|message| String::from_utf8_lossy(&message.payload).into_owned())
-            .collect();
+        let payloads = payloads(messages);
         self.events
             .lock()
             .unwrap()
@@ -139,6 +143,9 @@ impl ProducerCoreBackend for GatedBackend {
         partitioning: Option<Arc<Partitioning>>,
     ) -> Result<SendTarget, IggyError> {
         self.asks.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..2 {
+            consume_budget().await;
+        }
         let Some(partitioning) = partitioning.as_deref() else {
             return Ok(SendTarget::Picked {
                 partition_id: self.cursor.fetch_add(1, Ordering::SeqCst) % self.partitions,
@@ -216,7 +223,14 @@ impl ProducerCoreBackend for GatedBackend {
         }
         if let Some(cause) = self.failing.get(&partition_id) {
             self.record("failed", &lane, batch.messages());
-            let error = error_with_messages(send_failed(cause.clone()), batch.into_messages());
+            let mut messages = batch.into_messages();
+            let tail = messages.split_off(self.committed_before_failure.min(messages.len()));
+            let mut error = error_with_messages(send_failed(cause.clone()), tail);
+            if let IggyError::ProducerSendFailed { committed, .. } = &mut error
+                && !messages.is_empty()
+            {
+                *committed = Arc::new(vec![confirmation(partition_id)]);
+            }
             return Err(error.into());
         }
         self.record("end", &lane, batch.messages());
@@ -240,6 +254,22 @@ fn send_failed(cause: IggyError) -> IggyError {
         committed: Arc::new(Vec::new()),
         stream_name: "stream".into(),
         topic_name: "topic".into(),
+    }
+}
+
+fn payloads(messages: &[IggyMessage]) -> String {
+    messages
+        .iter()
+        .map(|message| String::from_utf8_lossy(&message.payload))
+        .collect()
+}
+
+fn confirmation(partition_id: u32) -> SendMessagesConfirmationResponse {
+    SendMessagesConfirmationResponse {
+        stream_id: 1,
+        topic_id: 1,
+        partition_id,
+        base_offset: 100,
     }
 }
 
@@ -271,8 +301,18 @@ fn worker_with_slots(
     merge_bytes: usize,
     slots: usize,
 ) -> (Shard, broadcast::Sender<()>, flume::Receiver<ErrorCtx>) {
+    worker_with_flushes(backend, merge_bytes, slots, 1)
+}
+
+/// A [`worker_with_slots`] that routes its sends `flush_length` at a time.
+fn worker_with_flushes(
+    backend: &Arc<GatedBackend>,
+    merge_bytes: usize,
+    slots: usize,
+    flush_length: usize,
+) -> (Shard, broadcast::Sender<()>, flume::Receiver<ErrorCtx>) {
     let config = BackgroundConfig::builder()
-        .batch_length(1)
+        .batch_length(flush_length)
         .batch_size(merge_bytes)
         .linger_time(IggyDuration::new_from_secs(60))
         .max_buffer_size(IggyByteSize::from(0))
@@ -290,16 +330,11 @@ fn worker_with_slots(
     (shard, stop_tx, failed)
 }
 
-async fn send(shard: &Shard, payload: &'static str, partitioning: Option<Partitioning>) {
+async fn send(shard: &Shard, payload: &str, partitioning: Option<Partitioning>) {
     send_to(shard, 1, payload, partitioning).await;
 }
 
-async fn send_to(
-    shard: &Shard,
-    topic: u32,
-    payload: &'static str,
-    partitioning: Option<Partitioning>,
-) {
+async fn send_to(shard: &Shard, topic: u32, payload: &str, partitioning: Option<Partitioning>) {
     let batch = batch(Identifier::numeric(topic).unwrap(), payload, partitioning);
     shard
         .send(ShardMessageWithPermit::new(batch, None))
@@ -307,19 +342,11 @@ async fn send_to(
         .unwrap();
 }
 
-fn batch(
-    topic: Identifier,
-    payload: &'static str,
-    partitioning: Option<Partitioning>,
-) -> ShardMessage {
-    let message = IggyMessage::builder()
-        .payload(Bytes::from_static(payload.as_bytes()))
-        .build()
-        .unwrap();
+fn batch(topic: Identifier, payload: &str, partitioning: Option<Partitioning>) -> ShardMessage {
     ShardMessage {
         stream: Arc::new(Identifier::numeric(1).unwrap()),
         topic: Arc::new(topic),
-        messages: vec![message],
+        messages: vec![IggyMessage::from(payload)],
         partitioning: partitioning.map(Arc::new),
     }
 }
@@ -428,6 +455,226 @@ async fn given_batches_waiting_for_a_partition_when_its_write_returns_should_mer
         backend.events(),
         ["start p0 a", "end p0 a", "start p0 bc", "end p0 bc"]
     );
+}
+
+// The keys `a` and `c` map to partition 1 of 2, and `b` maps to partition 0.
+#[tokio::test]
+async fn given_interleaved_keys_of_one_partition_when_its_write_returns_should_merge_them_in_order()
+{
+    let backend = Arc::new(GatedBackend::new(2, &[1]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+
+    send(&shard, "0", Some(key("a"))).await;
+    wait_for(&backend, "start p1 0").await;
+    send(&shard, "1", Some(key("a"))).await;
+    send(&shard, "2", Some(key("b"))).await;
+    send(&shard, "3", Some(key("c"))).await;
+    send(&shard, "4", Some(key("a"))).await;
+    wait_for(&backend, "end p0 2").await;
+    wait_for_asks(&backend, 5).await;
+    for _ in 0..4 {
+        backend.release(1);
+    }
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(
+        backend.events(),
+        [
+            "start p1 0",
+            "start p0 2",
+            "end p0 2",
+            "end p1 0",
+            "start p1 134",
+            "end p1 134"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn given_an_explicit_batch_between_keys_of_its_partition_when_it_frees_should_write_each_in_order()
+ {
+    let backend = Arc::new(GatedBackend::new(2, &[1]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+
+    send(&shard, "0", Some(key("a"))).await;
+    wait_for(&backend, "start p1 0").await;
+    send(&shard, "1", Some(key("a"))).await;
+    send(&shard, "2", Some(Partitioning::partition_id(1))).await;
+    send(&shard, "3", Some(key("c"))).await;
+    wait_for_asks(&backend, 4).await;
+    for _ in 0..4 {
+        backend.release(1);
+    }
+    stop(shard, &stop_tx).await;
+
+    let written: Vec<_> = backend
+        .events()
+        .into_iter()
+        .filter(|event| event.starts_with("end"))
+        .collect();
+    assert_eq!(written, ["end p1 0", "end p1 1", "end p1 2", "end p1 3"]);
+}
+
+// The keys `c` and `h` map to partition 4 of 5, and to partitions 1 and 0 of 2.
+#[tokio::test]
+async fn given_merged_keys_whose_partition_is_gone_when_they_map_apart_should_move_each_to_its_own()
+{
+    let backend = Arc::new(GatedBackend::new(5, &[4]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+
+    start_merged(&backend, &shard, 4, &[("1", "c"), ("2", "h"), ("3", "c")]).await;
+    backend.existing.store(2, Ordering::SeqCst);
+    backend.recount.store(2, Ordering::SeqCst);
+    backend.release(4);
+    wait_for(&backend, "end p1 13").await;
+    wait_for(&backend, "end p0 2").await;
+    stop(shard, &stop_tx).await;
+
+    let mut events = backend.events();
+    let mut moved = events.split_off(4);
+    moved.sort_unstable();
+    assert_eq!(
+        events,
+        ["start p4 0", "end p4 0", "start p4 123", "missing p4 123"]
+    );
+    assert_eq!(
+        moved,
+        ["end p0 2", "end p1 13", "start p0 2", "start p1 13"]
+    );
+}
+
+/// The payloads and keys of three sends to partition 1 of 2.
+const MERGED_SENDS: [(&str, &str); 3] = [("1", "a"), ("2", "c"), ("3", "a")];
+
+/// The [`failed_parts`] of [`MERGED_SENDS`] when partition 1 is gone.
+fn merged_sends_missing() -> [(String, Partitioning, IggyError, usize); 3] {
+    MERGED_SENDS.map(|(payload, name)| (payload.to_owned(), key(name), missing_partition(1), 0))
+}
+
+/// Queues `sends`, payloads with their keys, behind a write of `0` to the gated `partition_id`, and
+/// returns once they started as one write.
+async fn start_merged(
+    backend: &GatedBackend,
+    shard: &Shard,
+    partition_id: u32,
+    sends: &[(&str, &str)],
+) {
+    send(shard, "0", Some(key(sends[0].1))).await;
+    wait_for(backend, &format!("start p{partition_id} 0")).await;
+    for (payload, name) in sends {
+        send(shard, payload, Some(key(name))).await;
+    }
+    wait_for_asks(backend, u32::try_from(sends.len()).unwrap() + 1).await;
+    backend.release(partition_id);
+    let merged: String = sends.iter().map(|(payload, _)| *payload).collect();
+    wait_for(backend, &format!("start p{partition_id} {merged}")).await;
+}
+
+/// The payloads, partitioning, cause and confirmation count of each failure.
+fn failed_parts(
+    failed: &flume::Receiver<ErrorCtx>,
+) -> Vec<(String, Partitioning, IggyError, usize)> {
+    failed
+        .drain()
+        .map(|failure| {
+            let partitioning = Arc::unwrap_or_clone(failure.partitioning.unwrap());
+            (
+                payloads(&failure.messages),
+                partitioning,
+                *failure.cause,
+                failure.committed.len(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn given_a_merged_write_of_several_keys_when_it_fails_should_report_each_run_of_one_key() {
+    for cause in [
+        IggyError::TransientNotAccepted,
+        IggyError::OperationUncertain(7),
+    ] {
+        let mut backend = GatedBackend::new(2, &[1]);
+        backend.failing.insert(1, cause.clone());
+        let backend = Arc::new(backend);
+        let (shard, stop_tx, failed) = reporting_worker(&backend, 1024 * 1024);
+
+        let sends = [("1", "a"), ("2", "c"), ("3", "a"), ("4", "a")];
+        start_merged(&backend, &shard, 1, &sends).await;
+        assert_eq!(
+            failures(&failed),
+            [(Bytes::from_static(b"0"), cause.clone())]
+        );
+        backend.release(1);
+        wait_for(&backend, "failed p1 1234").await;
+        stop(shard, &stop_tx).await;
+
+        assert_eq!(
+            failed_parts(&failed),
+            [
+                ("1".to_owned(), key("a"), cause.clone(), 0),
+                ("2".to_owned(), key("c"), cause.clone(), 0),
+                ("34".to_owned(), key("a"), cause, 0),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_a_merged_write_that_commits_in_part_when_it_fails_should_report_the_confirmations_once()
+ {
+    let mut backend = GatedBackend::new(2, &[1]);
+    backend.failing.insert(1, IggyError::InvalidCommand);
+    backend.committed_before_failure = 1;
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 1024 * 1024);
+
+    start_merged(&backend, &shard, 1, &MERGED_SENDS).await;
+    assert_eq!(
+        failed_parts(&failed),
+        [(String::new(), key("a"), IggyError::InvalidCommand, 1)]
+    );
+    backend.release(1);
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(
+        failed_parts(&failed),
+        [
+            ("2".to_owned(), key("c"), IggyError::InvalidCommand, 1),
+            ("3".to_owned(), key("a"), IggyError::InvalidCommand, 0)
+        ]
+    );
+}
+
+#[test]
+fn given_merged_batches_when_only_a_tail_failed_should_hand_it_back_to_the_last_ones() {
+    let handed_back = |failed: &str| -> Vec<String> {
+        let mut batches: Vec<_> = (0..)
+            .zip(["a", "b", "c"])
+            .map(|(seq, name)| {
+                let mut batch = batch(Identifier::numeric(1).unwrap(), name, Some(key(name)));
+                batch.messages.clear();
+                Numbered {
+                    seq,
+                    batch: ShardMessageWithPermit::new(batch, None),
+                }
+            })
+            .collect();
+        let messages = failed
+            .chars()
+            .map(|payload| IggyMessage::from(payload.to_string()))
+            .collect();
+        hand_back(&mut batches, &[3, 1], messages);
+        batches
+            .iter()
+            .map(|numbered| payloads(&numbered.batch.inner.messages))
+            .collect()
+    };
+
+    assert_eq!(handed_back("012345"), ["01", "234", "5"]);
+    assert_eq!(handed_back("2345"), ["", "234", "5"]);
+    assert_eq!(handed_back("45"), ["", "4", "5"]);
+    assert_eq!(handed_back(""), ["", "", ""]);
 }
 
 #[tokio::test]
@@ -786,6 +1033,70 @@ async fn given_a_batch_whose_partition_is_gone_when_the_worker_stops_should_repo
     assert_eq!(backend.events(), ["start p1 k", "missing p1 k"]);
 }
 
+#[tokio::test]
+async fn given_merged_keys_whose_partition_is_gone_when_the_worker_stops_should_report_each_with_its_key()
+ {
+    let backend = Arc::new(GatedBackend::new(2, &[1]));
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 1024 * 1024);
+
+    start_merged(&backend, &shard, 1, &MERGED_SENDS).await;
+    backend.existing.store(1, Ordering::SeqCst);
+    backend.recount.store(1, Ordering::SeqCst);
+    stop_tx.send(()).unwrap();
+    wait_for_stop(&backend).await;
+    backend.release(1);
+    shard.handle.await.unwrap();
+
+    assert_eq!(failed_parts(&failed), merged_sends_missing());
+}
+
+#[tokio::test]
+async fn given_keys_behind_a_refusing_partition_when_the_worker_stops_should_report_each_with_its_key()
+ {
+    let mut backend = GatedBackend::new(2, &[1]);
+    backend.failing.insert(1, IggyError::TransientNotAccepted);
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 1024 * 1024);
+
+    send(&shard, "0", Some(key("a"))).await;
+    wait_for(&backend, "start p1 0").await;
+    for (payload, name) in MERGED_SENDS {
+        send(&shard, payload, Some(key(name))).await;
+    }
+    wait_for_asks(&backend, 4).await;
+    stop_tx.send(()).unwrap();
+    wait_for_stop(&backend).await;
+    backend.release(1);
+    shard.handle.await.unwrap();
+
+    let refused = [("0", "a"), ("1", "a"), ("2", "c"), ("3", "a")].map(|(payload, name)| {
+        let cause = IggyError::TransientNotAccepted;
+        (payload.to_owned(), key(name), cause, 0)
+    });
+    assert_eq!(failed_parts(&failed), refused);
+    assert_eq!(backend.events(), ["start p1 0", "failed p1 0"]);
+}
+
+#[tokio::test]
+async fn given_merged_keys_when_their_reroutes_run_out_should_report_each_with_its_key() {
+    let backend = Arc::new(GatedBackend::new(2, &[]));
+    backend.existing.store(1, Ordering::SeqCst);
+    let (shard, stop_tx, failed) =
+        worker_with_flushes(&backend, 1024 * 1024, Semaphore::MAX_PERMITS, 3);
+
+    for (payload, name) in MERGED_SENDS {
+        send(&shard, payload, Some(key(name))).await;
+    }
+    wait_until(&backend, "failures", || failed.len() == 3).await;
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(failed_parts(&failed), merged_sends_missing());
+    assert_eq!(
+        backend.events(),
+        ["start p1 123", "missing p1 123"].repeat(MAX_REROUTES + 1)
+    );
+}
+
 /// The payloads and causes of the failures that a stopped worker reported.
 fn failures(failed: &flume::Receiver<ErrorCtx>) -> Vec<(Bytes, IggyError)> {
     failed
@@ -1086,6 +1397,60 @@ async fn given_batches_that_wait_for_a_slot_when_it_frees_should_merge_them() {
     );
 }
 
+// The lookups of one flush spend more than the Tokio budget of one task poll.
+#[tokio::test]
+async fn given_many_keys_in_one_flush_when_their_partition_is_idle_should_write_them_in_one_request()
+ {
+    const SENDS: usize = 200;
+    let backend = Arc::new(GatedBackend::new(1, &[]));
+    let (shard, stop_tx, _failed) =
+        worker_with_flushes(&backend, 1024 * 1024, Semaphore::MAX_PERMITS, SENDS);
+
+    let payloads: Vec<String> = (0..SENDS).map(|index| format!("{index:03}")).collect();
+    for payload in &payloads {
+        send(&shard, payload, Some(key(payload))).await;
+    }
+    stop(shard, &stop_tx).await;
+
+    let payloads = payloads.concat();
+    assert_eq!(
+        backend.events(),
+        [format!("start p0 {payloads}"), format!("end p0 {payloads}")]
+    );
+}
+
+#[tokio::test]
+async fn given_many_keys_in_one_flush_when_the_worker_targets_them_should_let_other_tasks_run() {
+    const SENDS: usize = 4 * LOOKUPS_PER_TURN;
+    let backend = Arc::new(GatedBackend::new(1, &[]));
+    let (shard, stop_tx, _failed) =
+        worker_with_flushes(&backend, 1024 * 1024, Semaphore::MAX_PERMITS, SENDS);
+    let longest_turn = Arc::new(AtomicU32::new(0));
+    let other_task = tokio::spawn({
+        let (backend, longest_turn) = (Arc::clone(&backend), Arc::clone(&longest_turn));
+        async move {
+            let mut asked = 0;
+            loop {
+                let asks = backend.asks.load(Ordering::SeqCst);
+                longest_turn.fetch_max(asks - asked, Ordering::SeqCst);
+                asked = asks;
+                yield_now().await;
+            }
+        }
+    });
+
+    for index in 0..SENDS {
+        send(&shard, "x", Some(key(&index.to_string()))).await;
+    }
+    wait_for_asks(&backend, u32::try_from(SENDS).unwrap()).await;
+    stop(shard, &stop_tx).await;
+    other_task.abort();
+
+    let longest_turn = longest_turn.load(Ordering::SeqCst) as usize;
+    // Tokio decides which task runs next, so more than one turn can pass between two runs.
+    assert!((1..SENDS).contains(&longest_turn), "{longest_turn} lookups");
+}
+
 #[tokio::test]
 async fn given_two_names_of_one_topic_when_the_first_batch_is_unanswered_should_hold_the_second_back()
  {
@@ -1143,8 +1508,7 @@ async fn given_many_keys_of_one_unanswered_partition_when_it_answers_should_writ
 
     let sends = async {
         for value in &keys {
-            let payload: &'static str = value.clone().leak();
-            send(&shard, payload, Some(key(value))).await;
+            send(&shard, value, Some(key(value))).await;
         }
     };
     tokio::join!(sends, async {

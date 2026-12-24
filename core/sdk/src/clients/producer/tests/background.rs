@@ -511,6 +511,113 @@ async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_o
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_partitioner_when_sends_of_every_partitioning_wait_should_merge_them_for_its_partition()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let partitioner = Arc::new(CountingPartitioner::default());
+    let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone())
+        .background(flush_after(4))
+        .build();
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation_on(1, 0)]);
+
+    let sends = [
+        (b"1", None),
+        (b"2", Some(by_key("a"))),
+        (b"3", Some(Arc::new(Partitioning::partition_id(0)))),
+        (b"4", Some(Arc::new(Partitioning::balanced()))),
+    ];
+    send_each(&producer, sends).await;
+    producer.shutdown().await;
+
+    let sends = cluster.received(SEND_MESSAGES_CODE);
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        sent_partition(&sends[0].body),
+        WirePartitioning::PartitionId(1)
+    );
+    assert_eq!(sent_payloads(&sends[0].body), ["1", "2", "3", "4"]);
+    assert_eq!(partitioner.0.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_merged_keys_whose_partition_is_gone_when_they_map_apart_should_encrypt_each_once() {
+    const PAYLOADS: [&[u8; 8]; 3] = [b"record 1", b"record 2", b"record 3"];
+    let partition = |key: &str, count: u32| calculate_32(key.as_bytes()) % count;
+    let gone = 2;
+    // Both keys start on the removed partition, and each moves to another one.
+    let [key, other_key] = [0, 1].map(|moved| {
+        ('a'..='z')
+            .map(String::from)
+            .find(|key| partition(key, 3) == gone && partition(key, 2) == moved)
+            .unwrap()
+    });
+    let (cluster, plain) = connected_producer().await;
+    cluster
+        .route
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .partitions_count = 3;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        [3, 2, 2, 2].map(|count| Answer::Body(topic_body(count))),
+    );
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [
+            Answer::Refuse(missing_partition(gone)),
+            confirmation_on(0, 0),
+            confirmation_on(1, 0),
+        ],
+    );
+    let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+        Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+    ));
+    let producer = background_builder(plain.core.client.clone())
+        .encryptor(encryptor.clone())
+        .background(flush_after(3))
+        .build();
+
+    let keys = [&key, &other_key, &key].map(|key| Some(by_key(key)));
+    send_each(&producer, PAYLOADS.into_iter().zip(keys)).await;
+    eventually("each key moves", || cluster.count(SEND_MESSAGES_CODE) == 3).await;
+    producer.shutdown().await;
+
+    let mut written: Vec<_> = cluster
+        .received(SEND_MESSAGES_CODE)
+        .iter()
+        .map(|sent| {
+            let payloads: Vec<_> = sent_payloads(&sent.body)
+                .iter()
+                .map(|payload| encryptor.decrypt(payload).unwrap())
+                .collect();
+            (sent_partition(&sent.body), payloads)
+        })
+        .collect();
+    assert_eq!(
+        written.remove(0),
+        (
+            WirePartitioning::PartitionId(gone),
+            PAYLOADS.map(|payload| payload.to_vec()).to_vec()
+        )
+    );
+    written.sort_unstable_by_key(|(_, payloads)| payloads.len());
+    assert_eq!(
+        written,
+        [
+            (WirePartitioning::PartitionId(1), vec![PAYLOADS[1].to_vec()]),
+            (
+                WirePartitioning::PartitionId(0),
+                vec![PAYLOADS[0].to_vec(), PAYLOADS[2].to_vec()]
+            ),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_partitioner_and_an_encryptor_when_a_worker_asks_for_the_target_should_leave_the_pick_to_the_send()
  {
     let (_cluster, plain) = connected_producer().await;
@@ -649,25 +756,101 @@ async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_sho
         (0..4).map(|_| Answer::Body(topic_body(2))),
     );
     let producer = background_builder(plain.core.client.clone())
-        .background(
-            BackgroundConfig::builder()
-                .batch_length(4)
-                .linger_time(IggyDuration::new_from_secs(60))
-                .build(),
-        )
+        .background(BackgroundConfig {
+            // Disable partition-based batching so each key produces a separate request.
+            batch_size: 0,
+            ..flush_after(4)
+        })
         .build();
 
-    for key in ["a", "b", "c", "d"] {
-        let partitioning = Partitioning::messages_key_str(key).unwrap();
-        producer
-            .send_with_partitioning(vec![message(b"new")], Some(Arc::new(partitioning)))
-            .await
-            .unwrap();
-    }
+    let sends = ["a", "b", "c", "d"].map(|key| (b"new", Some(by_key(key))));
+    send_each(&producer, sends).await;
     producer.shutdown().await;
 
     assert_eq!(cluster.received(GET_TOPIC_CODE).len(), 1);
     assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_several_keys_of_one_partition_when_a_worker_flushes_them_should_send_one_request_in_order()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        (0..4).map(|_| Answer::Body(topic_body(1))),
+    );
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation(0)]);
+    let producer = background_builder(plain.core.client.clone())
+        .background(flush_after(4))
+        .build();
+
+    let keys = ["a", "b", "c", "d"].map(by_key).map(Some);
+    send_each(&producer, [b"1", b"2", b"3", b"4"].into_iter().zip(keys)).await;
+    producer.shutdown().await;
+
+    assert_eq!(cluster.count(GET_TOPIC_CODE), 1);
+    let sends = cluster.received(SEND_MESSAGES_CODE);
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sent_payloads(&sends[0].body), ["1", "2", "3", "4"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_default_key_and_an_override_when_their_merged_write_fails_should_report_each_partitioning()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        (0..4).map(|_| Answer::Body(topic_body(1))),
+    );
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [Answer::Refuse(IggyError::Unauthorized)],
+    );
+    let (failures, failed) = flume::unbounded();
+    let producer = background_builder(plain.core.client.clone())
+        .partitioning(Partitioning::messages_key_str("a").unwrap())
+        .background(BackgroundConfig {
+            error_callback: Arc::new(Box::new(FailedBatches(failures))),
+            ..flush_after(4)
+        })
+        .build();
+
+    let sends = [
+        (b"1", None),
+        (b"2", Some(by_key("b"))),
+        (b"3", None),
+        (b"4", None),
+    ];
+    send_each(&producer, sends).await;
+    producer.shutdown().await;
+
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
+    let reported: Vec<_> = failed
+        .drain()
+        .map(|failure| {
+            assert_eq!(*failure.cause, IggyError::Unauthorized);
+            let payloads: Vec<_> = failure
+                .messages
+                .iter()
+                .map(|message| message.payload.clone())
+                .collect();
+            (failure.partitioning, payloads)
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            (None, vec![Bytes::from_static(b"1")]),
+            (Some(by_key("b")), vec![Bytes::from_static(b"2")]),
+            (
+                None,
+                vec![Bytes::from_static(b"3"), Bytes::from_static(b"4")]
+            ),
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1600,6 +1783,30 @@ async fn given_a_client_that_encrypts_when_a_batch_fails_behind_a_refusal_should
 
 fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
     background_builder(client).build()
+}
+
+/// Flushes after `sends` queued sends, with a linger too long to trigger first.
+fn flush_after(sends: usize) -> BackgroundConfig {
+    BackgroundConfig::builder()
+        .batch_length(sends)
+        .linger_time(IggyDuration::new_from_secs(60))
+        .build()
+}
+
+fn by_key(key: &str) -> Arc<Partitioning> {
+    Arc::new(Partitioning::messages_key_str(key).unwrap())
+}
+
+async fn send_each<const LENGTH: usize>(
+    producer: &IggyProducer,
+    sends: impl IntoIterator<Item = (&'static [u8; LENGTH], Option<Arc<Partitioning>>)>,
+) {
+    for (payload, partitioning) in sends {
+        producer
+            .send_with_partitioning(vec![message(payload)], partitioning)
+            .await
+            .unwrap();
+    }
 }
 
 fn background_builder(client: IggyRwLock<ClientWrapper>) -> IggyProducerBuilder {

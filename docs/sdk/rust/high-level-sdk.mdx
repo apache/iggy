@@ -94,20 +94,58 @@ The `background` mode buffers messages and sends them from shard workers, tradin
 | `num_shards` | `1` | Number of shard workers running in parallel |
 | `sharding` | `OrderedSharding` | Routes each send to a worker. `OrderedSharding` keeps a stream/topic pair on one worker, which writes each partition in order. `BalancedSharding` round-robins across workers for maximum throughput and can reorder sends |
 | `linger_time` | `1ms` | How long a shard may wait before flushing an incomplete batch |
-| `batch_size` | 1 MiB | Per-worker flush threshold in bytes. `0` disables this trigger |
+| `batch_size` | 1 MiB | Per-worker flush threshold in bytes. Also limits the combined size of sends batched by destination partition. `0` disables both behaviors |
 | `batch_length` | `1000` | Per-worker flush threshold in **queued sends**, not individual messages. `0` disables this trigger |
 | `failure_mode` | `Block` | Behavior when the byte budget is exhausted: `Block`, `BlockWithTimeout(duration)`, or `FailImmediately` |
 | `max_buffer_size` | 32 MiB | Budget for message bytes buffered or in flight across all workers. `0` disables this budget |
 | `max_in_flight` | `0` | Maximum concurrent writes across workers. `0` sets no bound. `1` writes one request at a time for the whole producer |
 | `error_callback` | `LogErrorCallback` | Async callback invoked on errors the producer cannot recover from |
 
-A worker writes one request at a time per partition, in order, and different partitions concurrently. A partition that answers late, for example because its primary runs on an overloaded node, holds up only the sends that go to it, and a `balanced` send goes to the next partition that has no send in flight or waiting. A keyed send that saw another partition count of its topic than the keyed sends before it waits for them, so the sends of one key keep their order when partitions are added or removed. When the partition of a `balanced` or keyed send is removed, the send moves to another partition, ahead of the later sends that wait there. The order also holds between `send_to` calls that name one topic by number and by name. Sends that wait for a partition are merged into one request of up to `batch_size` bytes. A worker writes a send alone, with no other write to its topic in flight, when it cannot tell the partition before the write: over HTTP with `balanced` or keyed partitioning, and with a custom partitioner combined with an encryptor.
+#### Batching by partition
 
-A background write that a replica refused without committing it goes out again after a pause until the partition accepts it. A topic in the `geo` mode stores a batch in the object store before the free-space reserve check, so an origin recovery with `[geo] recover_unproven` can take back a batch refused with `FreeSpaceReserveReached` and its resend. A write whose outcome stays unknown at its deadline is replayed under its original request id until a replay proves that it committed, so it is never stored twice. It goes to `error_callback` only when the server refuses the replay for good or the session that holds the request is lost. An idempotent producer then still sends the chunk again with its producer section. The write keeps its partition busy meanwhile, so the sends after it in that partition wait and keep their order. Once `shutdown()` starts, a write that fails reports its error to `error_callback` at once, and so do the sends that wait behind it in its partition, so shutdown ends within one operation deadline of the last write. Over HTTP, a write that still has no answer by then fails with `TransientNotCommitted`, because the server can still store it. The sends that a worker writes alone can go to different partitions, so it still tries the ones behind a failed one, and each partition that refuses one can add a deadline. When the server picks the partition, the worker tries them for one more deadline after the first refusal or missing answer.
+The background producer can combine sends with different keys into one request when the keys map to the same partition. Sends to other partitions in between do not prevent batching.
 
-`batch_size` and `batch_length` are flush triggers checked after adding a send. The final send can take the buffer past the byte threshold. The linger deadline starts when an empty buffer receives a send. The first trigger reached causes a flush. Each worker also has a bounded queue, which can make dispatch wait independently of `failure_mode`. A send larger than the entire byte budget fails under every backpressure mode. Nonzero `max_buffer_size` and `max_in_flight` values must not exceed `tokio::sync::Semaphore::MAX_PERMITS`. Constructing the dispatcher with a larger value panics.
+For example, suppose keys `A` and `C` map to partition 1 and `B` maps to partition 2. Sending `A`, `B`, `C` can produce two requests. Partition 1 receives `A` and `C` in order, and partition 2 receives `B`.
 
-Stop all senders, then call `producer.shutdown().await` to drain background queues and wait for writes and error callbacks. A refused write keeps its buffer space while it retries, so a send that waits for space can wait as long. When tasks share the producer, call `producer.end_write_retries()` before you wait for them to finish. Dropping the producer without shutdown can lose buffered messages. Shutdown does not turn failed writes into successful ones. The default error callback logs and drops failed sends.
+Without a custom partitioner, combining different keys requires TCP, QUIC or WebSocket. Over HTTP the server picks the partition of a keyed send, so the producer cannot tell which keys share one.
+
+The producer batches keyed sends separately from sends with an explicit partition ID. With a custom partitioner, sends assigned to the same partition can share a request on every transport, regardless of their original partitioning. This does not apply when the producer also encrypts messages, because the partitioner sees the encrypted messages.
+
+#### Flush thresholds and backpressure
+
+Each worker flushes when it reaches `batch_size` or `batch_length`, or when `linger_time` elapses after the first buffered send. The worker checks the thresholds after adding each send, so the last send can take the buffer over the byte threshold.
+
+A flush can also combine adjacent sends with the same stream, topic and partitioning. `batch_size` does not limit this step, which also happens with `batch_size = 0`.
+
+The producer measures sizes before encryption, so encrypted requests can be larger.
+
+A full worker queue can delay a send regardless of `failure_mode`. A send larger than the entire byte budget fails in every mode. Values of `max_buffer_size` or `max_in_flight` above `tokio::sync::Semaphore::MAX_PERMITS` cause a panic when the dispatcher is created.
+
+#### Ordering and concurrency
+
+With the default `OrderedSharding` strategy, writes to each partition follow submission order. Different partitions can receive writes concurrently, subject to the producer's ordering guarantees, the concurrency limit `max_in_flight` and the buffer capacity `max_buffer_size`. Keyed sends retain their order per key when partitions are added or removed. The ordering guarantees also apply when `send_to` calls refer to the same topic by name and by number.
+
+A `balanced` send goes to the next partition with no pending writes. If a partition disappears, the producer reroutes balanced and keyed sends ahead of later sends waiting for the new partition.
+
+When the producer cannot determine the destination partition in advance, it writes one request at a time for that topic on each worker. This applies to balanced and keyed sends over HTTP and to custom partitioners combined with encryption.
+
+#### Retries and failures
+
+When a partition refuses a write temporarily, for example with `FreeSpaceReserveReached`, the worker sends it again until the partition accepts it or until `shutdown()` or `end_write_retries()` is called. There is no retry limit. Later sends to that partition wait, and the write keeps its buffer space, so with `failure_mode = Block` new sends can wait as long. Other refusals, such as a missing permission, go to `error_callback` at once.
+
+On binary transports, the worker replays a write with an unknown outcome under its original request ID to avoid duplicates. If the server permanently refuses the replay, `error_callback` receives the write with `OperationUncertain`. The same happens when the session is lost, unless the producer is idempotent. An idempotent producer then sends the write again with the same producer sequence.
+
+For `geo` topics, origin recovery with `[geo] recover_unproven` can restore a batch that was refused with `FreeSpaceReserveReached` as well as its retry, which leaves duplicates.
+
+`error_callback` receives the messages of each write that the producer stops retrying. One failed request can trigger several calls in submission order. Each call groups consecutive messages with the same partitioning override. The default callback logs the failure and drops the messages. Messages reported with `OperationUncertain`, or with `TransientNotCommitted` over HTTP, may already be committed, so resending them can create duplicates.
+
+#### Shutdown
+
+Stop all senders, then call `producer.shutdown().await` to drain buffered sends and wait for writes and callbacks. Dropping the producer without shutdown can lose buffered messages. A refused write retains its buffer space during retries. If tasks share the producer, call `producer.end_write_retries()` before waiting for them to finish so that blocked senders can make progress.
+
+During shutdown, if a partition temporarily refuses a write or the outcome remains uncertain, the producer reports that write and the sends waiting behind it to the error callback. It does not wait for a separate operation deadline for each of them. Shutdown also waits until the error callback has handled every failure.
+
+Shutdown can take longer when the producer cannot determine the partition in advance. An HTTP write without an answer is reported as `TransientNotCommitted`, although it can still commit.
 
 ### Send confirmations
 
