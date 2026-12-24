@@ -1421,18 +1421,26 @@ where
             }
             LifecycleFrame::CleanPartition {
                 namespace,
+                created_revision,
                 now,
                 message_expiry,
                 max_bytes,
             } => {
-                self.on_clean_partition(namespace, now, message_expiry, max_bytes)
-                    .await;
+                if self.mounts_incarnation(namespace, created_revision) {
+                    self.on_clean_partition(namespace, now, message_expiry, max_bytes)
+                        .await;
+                }
             }
             LifecycleFrame::EvictPartition {
                 namespace,
+                created_revision,
                 now,
                 envelope,
-            } => self.on_evict_partition(namespace, now, envelope),
+            } => {
+                if self.mounts_incarnation(namespace, created_revision) {
+                    self.on_evict_partition(namespace, now, envelope);
+                }
+            }
             LifecycleFrame::RetainPartition {
                 namespace,
                 created_revision,
@@ -1621,8 +1629,13 @@ where
             }
             LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
-            } => self.on_truncate_partition(namespace, up_to_offset).await,
+            } => {
+                if self.mounts_incarnation(namespace, created_revision) {
+                    self.on_truncate_partition(namespace, up_to_offset).await;
+                }
+            }
         }
     }
 

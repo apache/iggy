@@ -126,7 +126,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let (trim, expiry) = {
+        let (trim, expiry, budget_spent) = {
             // The policy belongs to `created_revision`. Judged against any
             // other incarnation it would trim a topic that never had it.
             let Some(partition) = self
@@ -157,16 +157,17 @@ where
                     "removed the local segments below the long-term trim point or floor"
                 );
             }
-            if removal.budget_spent {
-                // A clean pass over this partition only follows the trim
-                // point, so the rest goes without a second trim.
-                self.request_clean_partition(namespace, now, message_expiry, max_bytes);
-            }
             (
                 partition.long_term_retention_end(now, message_expiry, max_bytes),
                 partition.long_term_registrations_expiry(now),
+                removal.budget_spent,
             )
         };
+        if budget_spent {
+            // A clean pass over this partition only follows the trim
+            // point, so the rest goes without a second trim.
+            self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+        }
         if let Some(up_to_offset) = trim {
             self.metrics.record_long_term_trim();
             self.trim_segments(namespace, up_to_offset).await;

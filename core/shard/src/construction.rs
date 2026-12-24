@@ -19,10 +19,10 @@ use super::{
     DEFAULT_BUS_MAX_MESSAGE_SIZE, IggyShard, LifecycleFrame, MAX_SEGMENT_DELETE_FORWARDS,
     MetadataSubmit, PARTITION_ARTIFACT_LEN_DEFAULT, PartitionConsensusConfig, PendingSegmentDelete,
     REPAIR_CHUNK_MAX, Receiver, SERVED_SEGMENT_CACHE_BYTES_DEFAULT, Sender, ServedSegmentCache,
-    ShardCtorError, ShardFrame, ShardIdentity, TaggedSender, boot_nonce, channel, commit_batch,
-    fresh_sweeps, fresh_writes, geo_commits, geo_positions, host, link_holds, link_pulls,
-    long_term_merges, partition_io, peer_copies, peer_manifest_follows, poll, primary_rebalance,
-    served_reads, topic_object_checks, upload_pacing, validate_sender_ordering,
+    ShardCtorError, ShardFrame, ShardIdentity, TaggedSender, channel, commit_batch, fresh_sweeps,
+    fresh_writes, geo_commits, geo_positions, host, link_holds, link_pulls, long_term_merges,
+    partition_io, peer_copies, peer_manifest_follows, poll, primary_rebalance, served_reads,
+    topic_object_checks, upload_pacing, validate_sender_ordering,
 };
 
 use crate::host::{NoopHost, ShardHost};
@@ -720,4 +720,28 @@ where
     pub const fn metrics(&self) -> &crate::metrics::ShardMetrics {
         &self.metrics
     }
+}
+
+/// The low half of this boot's consensus incarnation: the starting point for
+/// [`IggyShard::next_forward_nonce`] and the boot field of every client id
+/// shard 0 mints ([`crate::coordinator::ShardZeroCoordinator`]).
+///
+/// Forward nonces are node-local and never persisted, so a counter that starts
+/// at zero every boot re-mints the exact sequence the previous boot used. A
+/// forward answer still in flight across a restart would then match a nonce a
+/// DIFFERENT login now holds and confirm a login that never committed. The
+/// incarnation is fresh per boot, which moves the whole sequence.
+///
+/// Zero on shards owning no metadata consensus (they never forward) and
+/// wherever nothing set an incarnation. Production shard 0 always gets a
+/// nonzero nonce, since boot draws the incarnation at random with the low bit
+/// set. It must: the client ids shard 0 mints stay unique across boots only
+/// through this nonce.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the nonce is the low 64 bits of the incarnation, which boot draws at random with \
+              the low bit set"
+)]
+pub fn boot_nonce<B: MessageBus>(consensus: Option<&VsrConsensus<B>>) -> u64 {
+    consensus.map_or(0, VsrConsensus::incarnation) as u64
 }
