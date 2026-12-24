@@ -1157,8 +1157,7 @@ where
         }
         if self.id != 0
             || !metadata.applied_frontier().storage_verified()
-            || !consensus.is_primary()
-            || !consensus_ready(consensus)
+            || !coordinator_ready(consensus)
         {
             let mut state = self.primary_rebalance.borrow_mut();
             state.reset_authority();
@@ -2202,7 +2201,7 @@ where
         statuses: &[PartitionStatusEntry],
         now: Instant,
     ) {
-        if consensus.is_primary() && consensus_ready(consensus) {
+        if coordinator_ready(consensus) {
             if metadata_target::is_challenge(header.nonce) {
                 self.record_target_reply(consensus, &header, now);
                 return;
@@ -2305,7 +2304,7 @@ where
         header: PrimaryRebalanceHeader,
         now: Instant,
     ) {
-        if !consensus.is_primary() || !consensus_ready(consensus) {
+        if !coordinator_ready(consensus) {
             return;
         }
         let (target, probe, members, eligible) = {
@@ -2362,7 +2361,7 @@ where
         header: PrimaryRebalanceHeader,
         now: Instant,
     ) {
-        if !consensus.is_primary() || !consensus_ready(consensus) {
+        if !coordinator_ready(consensus) {
             return;
         }
         let outgoing = {
@@ -2751,10 +2750,7 @@ where
             let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
                 return false;
             };
-            if header.view != consensus.view()
-                || !consensus.is_primary()
-                || !consensus_ready(consensus)
-            {
+            if header.view != consensus.view() || !coordinator_ready(consensus) {
                 return false;
             }
             header.commit = self.plane.metadata().applied_frontier().get();
@@ -2847,11 +2843,18 @@ pub fn consensus_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
     consensus.is_normal()
         && !consensus.has_ceded_primaryship()
         && !consensus.has_observed_newer_view()
-        && !consensus.votes_to_leave_view()
         && !consensus.is_transferring()
         && !consensus.view_log_unproven()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
+}
+
+/// Whether this metadata replica may hold the rebalance authority. A primary
+/// that joined a vote to leave its view stays in normal status until a quorum
+/// joins, but it may lose the view at any time. Readiness for probes ignores
+/// such a vote, because it checks no quorum.
+pub fn coordinator_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
+    consensus.is_primary() && consensus_ready(consensus) && !consensus.votes_to_leave_view()
 }
 
 /// Whether this replica may take the primary of `partition` that `probe`

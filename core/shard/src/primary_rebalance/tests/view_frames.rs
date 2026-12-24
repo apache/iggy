@@ -368,29 +368,63 @@ fn given_a_primary_that_voted_or_ceded_when_a_backup_votes_should_leave_the_vote
     }
 }
 
-/// A primary that joined a vote to leave its view but still leads it is not
-/// ready to arm the rebalance authority: the next tick would re-arm what the
-/// vote fenced. The fence and the arming path read the same readiness here.
-#[test]
-fn given_a_primary_that_voted_to_leave_its_view_when_checking_readiness_should_not_be_ready() {
-    let states = replica_states();
-    let primary = states
-        .iter()
-        .find(|(state, _)| *state == "primary")
-        .map(|(_, consensus)| consensus)
-        .unwrap();
-    assert!(
-        consensus_ready(primary),
-        "the baseline primary differs from the voted one only in the vote"
+/// A metadata view that node 0 leads.
+const METADATA_VIEW_OF_0: u32 = 0;
+
+/// The vote of node `replica` to leave [`METADATA_VIEW_OF_0`] for the view
+/// after the next, which a replica joins even while it hears its primary.
+fn metadata_vote(replica: u8) -> MessageBag {
+    MessageBag::StartViewChange(
+        Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut StartViewChangeHeader| {
+                header.cluster = CLUSTER;
+                header.group = METADATA_GROUP;
+                header.view = METADATA_VIEW_OF_0 + 2;
+                header.replica = replica;
+                header.command = Command::StartViewChange;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+            },
+        ),
+    )
+}
+
+/// A primary that joined a vote to leave its view still leads it, until a
+/// quorum joins. The next tick must not arm again the authority that the
+/// vote fenced.
+#[compio::test]
+async fn given_a_metadata_primary_that_voted_to_leave_its_view_when_the_coordinator_ticks_should_hold_no_authority()
+ {
+    let (primary, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, METADATA_VIEW_OF_0);
+    primary.tick_primary_rebalance().await;
+    assert_eq!(
+        primary.primary_rebalance.borrow().view,
+        Some(METADATA_VIEW_OF_0)
     );
-    let voted = states
-        .iter()
-        .find(|(state, _)| *state == "primary that voted")
-        .map(|(_, consensus)| consensus)
-        .unwrap();
-    assert!(voted.is_normal() && voted.votes_to_leave_view());
-    assert!(
-        !consensus_ready(voted),
-        "a primary that voted to leave its view must not be ready"
-    );
+
+    // Consensus answers the vote with frames that this bus does not record.
+    primary.bus.disconnected.set(true);
+    primary.deliver_message(metadata_vote(1), None).await;
+    primary.bus.disconnected.set(false);
+    let consensus = primary.plane.metadata().consensus.as_ref().unwrap();
+    assert!(consensus.is_normal() && consensus.votes_to_leave_view());
+    primary.tick_primary_rebalance().await;
+
+    assert_eq!(primary.primary_rebalance.borrow().view, None);
+}
+
+/// A follower that stops hearing the metadata primary votes to leave its view
+/// and stays in normal status until a quorum joins. `GET /ready` checks no
+/// quorum, so the node stays ready.
+#[compio::test]
+async fn given_a_follower_that_voted_to_leave_its_metadata_view_when_probed_should_stay_ready() {
+    let (follower, _inbox) = owner_at::<PingPongSuperblock>(None, 1, VOTERS, METADATA_VIEW_OF_0);
+    assert!(follower.metadata_ready());
+
+    follower.bus.disconnected.set(true);
+    follower.deliver_message(metadata_vote(2), None).await;
+    follower.bus.disconnected.set(false);
+    let consensus = follower.plane.metadata().consensus.as_ref().unwrap();
+    assert!(consensus.is_normal() && consensus.votes_to_leave_view());
+
+    assert!(follower.metadata_ready());
 }
