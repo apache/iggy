@@ -92,9 +92,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// view it leaves has nothing in flight for the next primary to settle.
     pub fn request_primary_transfer(&self, expected_view: u32, target_node: u8) -> Vec<VsrAction> {
         let view = self.view();
-        let Some(target) = self.members.get().member(target_node) else {
-            return Vec::new();
-        };
         let metadata = self.group == METADATA_GROUP;
         if (metadata && !self.pipeline_is_empty())
             || view != expected_view
@@ -108,13 +105,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             return Vec::new();
         }
-        let primary = self.primary_index(view);
-        if target == primary {
-            return Vec::new();
-        }
-        let replicas = u32::from(self.replica_count.get());
-        let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
-        let Some(next_view) = view.checked_add(distance) else {
+        let Some(next_view) = self.primary_transfer_view(target_node) else {
             return Vec::new();
         };
         let plane = if metadata {
@@ -123,6 +114,23 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             PlaneKind::Partitions
         };
         self.enter_view_change(plane, next_view, ViewChangeReason::PrimaryTransfer)
+    }
+
+    /// The view that [`Self::request_primary_transfer`] to `target_node` asks
+    /// the group to elect: the first one after the current view that
+    /// `target_node` leads. `None` when it is no member or leads the current
+    /// view.
+    #[must_use]
+    pub fn primary_transfer_view(&self, target_node: u8) -> Option<u32> {
+        let view = self.view();
+        let target = self.members.get().member(target_node)?;
+        let primary = self.primary_index(view);
+        if target == primary {
+            return None;
+        }
+        let replicas = u32::from(self.replica_count.get());
+        let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
+        view.checked_add(distance)
     }
 
     /// Advance `commit_max` - the highest op known to be committed by the cluster.

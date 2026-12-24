@@ -1389,7 +1389,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// This life voted in a higher view, so it acknowledges nothing in this one.
     #[must_use]
     pub const fn acks_fenced(&self) -> bool {
-        self.view.get() < self.vote_view.get()
+        self.acks_fenced_in(self.view.get())
+    }
+
+    /// This life voted in a view above `view`, so it would acknowledge nothing
+    /// in `view` either.
+    #[must_use]
+    pub const fn acks_fenced_in(&self, view: u32) -> bool {
+        view < self.vote_view.get()
     }
 
     /// Members whose registered incarnation changed since the last call.

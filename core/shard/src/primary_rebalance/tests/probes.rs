@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::handoffs::insert_led_partition;
+use super::handoffs::insert_partition;
 use super::shedding::set_overloaded;
 use super::*;
 
@@ -1198,47 +1198,56 @@ async fn given_a_grant_that_cannot_leave_should_forget_it_and_its_move() {
     }
 }
 
-/// A replica that voted in a later view acknowledges nothing in its own, so
-/// it answers a target probe as not ready to lead.
+/// A move elects its target in the next view that the target leads. A replica
+/// that voted in a later view than that acknowledges nothing there, so it
+/// answers a target probe as not ready. A vote up to that view does not fence
+/// it there, so it may still lead.
 #[compio::test]
-async fn given_a_fenced_replica_when_a_target_probe_arrives_should_not_answer_ready() {
-    let (shard, _inbox) = owner();
-    let namespace = IggyNamespace::new(1, 1, 0);
-    insert_led_partition(&shard, namespace);
-    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
-    let mut probe = probe_header(consensus, NONCE);
-    probe.kind = PrimaryRebalanceKind::PartitionProbe;
-    probe.replica = TARGET;
-    probe.namespace = namespace.inner();
-    probe.created_revision = shard
-        .plane
-        .partitions()
-        .get_by_ns(&namespace)
-        .unwrap()
-        .created_revision();
-    probe.partition_view = 0;
-    shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
-    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 1);
+async fn given_a_fenced_replica_when_a_target_probe_arrives_should_answer_by_the_view_it_would_lead()
+ {
+    const BACKUP_VIEW: u32 = 1;
+    /// The view after `BACKUP_VIEW` that node 0 of three leads.
+    const LED_VIEW: u32 = 3;
+    for (vote_view, ready, case) in [
+        (None, 1, "no vote"),
+        (
+            Some(LED_VIEW - 1),
+            1,
+            "a vote before the view it would lead",
+        ),
+        (Some(LED_VIEW + 1), 0, "a vote after the view it would lead"),
+    ] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_partition(&shard, namespace, BACKUP_VIEW);
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        assert_eq!(partition.consensus().primary_node(LED_VIEW), 0);
+        if let Some(vote_view) = vote_view {
+            fence_by_an_empty_vote(partition.consensus(), vote_view);
+        }
+        let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+        let mut probe = probe_header(consensus, NONCE);
+        probe.kind = PrimaryRebalanceKind::PartitionProbe;
+        probe.replica = SOURCE;
+        probe.namespace = namespace.inner();
+        probe.created_revision = partition.created_revision();
+        probe.partition_view = BACKUP_VIEW;
 
-    fence_by_an_empty_vote(
-        shard
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .unwrap()
-            .consensus(),
-    );
-    shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+        shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
 
-    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 0);
+        assert_eq!(
+            shard.bus.sent.borrow().last().unwrap().1.ready,
+            ready,
+            "{case}"
+        );
+    }
 }
 
 /// Fence `consensus` as a replica whose recovered log is untrusted gets
-/// fenced: while it recovers it casts the empty vote of the next view, which
-/// node 1 leads, and it is back in normal status in its own view.
-fn fence_by_an_empty_vote<B: MessageBus>(consensus: &VsrConsensus<B>) {
-    let next_view = consensus.view() + 1;
-    assert_eq!(consensus.primary_index(next_view), 1);
+/// fenced: while it recovers it casts the empty vote of `vote_view`, and it is
+/// back in normal status in its own view.
+fn fence_by_an_empty_vote<B: MessageBus>(consensus: &VsrConsensus<B>, vote_view: u32) {
+    let view = consensus.view();
     let log_complete = consensus.recovered_log_complete();
     let election_allowed = consensus.recovery_election_allowed();
     consensus.set_recovered_log_complete(false);
@@ -1247,7 +1256,7 @@ fn fence_by_an_empty_vote<B: MessageBus>(consensus: &VsrConsensus<B>) {
     let MessageBag::StartViewChange(vote) = vote_of_node_1(
         consensus.group(),
         consensus.partition_incarnation(),
-        next_view,
+        vote_view,
     ) else {
         unreachable!("vote_of_node_1 builds a StartViewChange");
     };
@@ -1259,5 +1268,6 @@ fn fence_by_an_empty_vote<B: MessageBus>(consensus: &VsrConsensus<B>) {
     consensus.set_recovered_log_complete(log_complete);
     consensus.set_recovery_election_allowed(election_allowed);
     consensus.init();
+    assert_eq!(consensus.view(), view);
     assert!(consensus.acks_fenced());
 }
