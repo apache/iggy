@@ -1502,14 +1502,20 @@ deletes its object of a log the cluster no longer holds.
 A `StoreConsumerOffset` that a consumer sends itself, with a quorum ack, on a
 geo or shadow partition, commits as any other and is answered only once the
 node's object of the log holds the position it stored. The consumer is a
-group, the external offsets of a group, or a plain consumer. Shard 0 then
-runs a round of that topic between the periodic ones: the primary folds the
-commit, and the node stores the object. A store that finds no round running
-and none started in the last `[geo] consumer_offset_upload_interval` (50 ms
-by default) starts one at once, and the stores that arrive meanwhile share the
-next one, so a busy log costs one put an interval and not one a store. The
-puts take the fresh upload slots of shard 0 (`[tiered_storage.jobs]
-fresh_uploads`), so they never wait for an idle shard. A put that fails is tried again in a later round, after a wait that doubles from
+group, the external offsets of a group, or a plain consumer. The node's
+round shard then runs a round of that topic between the periodic ones: the
+primary folds the commit, and the node stores the object. The round shard,
+which runs the periodic rounds too, is the lowest shard that owns
+partitions: shard 0, or shard 1 when
+`[cluster.coordinator] skip_shard_zero_for_partitions` keeps the partitions
+off shard 0. Only it and the shards above it take part in a round, so with
+that setting a stall of the metadata plane on shard 0 holds back no store. A
+store that finds no round running and none started in the last
+`[geo] consumer_offset_upload_interval` (50 ms by default) starts one at
+once, and the stores that arrive meanwhile share the next one, so a busy log
+costs one put an interval and not one a store. The puts take the fresh
+upload slots of the round shard (`[tiered_storage.jobs] fresh_uploads`), so
+they never wait for an idle shard. A put that fails is tried again in a later round, after a wait that doubles from
 twice the interval up to a second. A store whose position is not stored
 within 10 seconds, or whose partition stops being led here, is answered with
 `TransientNotCommitted` (57): its commit stands, and the SDK sends the same

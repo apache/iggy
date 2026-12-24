@@ -78,8 +78,8 @@ pub struct LinkLocalLog {
 pub struct LinkPositionsNotReady;
 
 /// What the node holds of the positions of the logs of `geo_link` topics,
-/// for every shard: shard 0 writes it after each round, and the shard that
-/// takes a `GetGeoPositions` request reads it.
+/// for every shard: the round shard writes it after each round, and the
+/// shard that takes a `GetGeoPositions` request reads it.
 #[derive(Debug, Clone, Default)]
 pub struct LinkPositions {
     board: Arc<Mutex<Board>>,

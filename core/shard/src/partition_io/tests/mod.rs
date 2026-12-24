@@ -471,14 +471,74 @@ fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
 fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
     bus: &B,
     store: Option<&Rc<HeldSuperblock>>,
-    (repair_memory, repair_rings): (
+    budgets: (
         Option<Arc<partitions::RepairMemoryBudget>>,
         Option<Rc<partitions::RepairRingBudget>>,
     ),
     shape: impl FnOnce(&mut StreamsInner),
     slots: Option<(ShardId, partitions::TransferSlots)>,
 ) -> (IoTestShard<B>, TaggedSender) {
-    let shard_id = slots.as_ref().map_or(ShardId::new(0), |(id, _)| *id);
+    let (sender, inbox, replies) = shard_channel(0, 2, 1);
+    let place = TestPlace {
+        id: 0,
+        senders: vec![sender.clone()],
+        inbox,
+        replies,
+        skip_shard_zero: false,
+    };
+    let owner = test_owner_placed(bus, store, budgets, shape, slots, place);
+    (owner, sender)
+}
+
+/// Where a test owner sits in its node.
+struct TestPlace {
+    /// Its shard id.
+    id: u16,
+    /// The senders of every shard of the node, by shard id.
+    senders: Vec<TaggedSender>,
+    inbox: Receiver<ShardFrame>,
+    replies: Receiver<ShardFrame>,
+    /// The node keeps partitions off shard 0.
+    skip_shard_zero: bool,
+}
+
+/// The test owner as shard `id` of a node whose shards `mesh` connects,
+/// which keeps partitions off shard 0 when `skip_shard_zero` holds. Its
+/// committed metadata is shaped by `shape`. The other shards' inboxes stay in
+/// `mesh`, and nothing drains them.
+fn test_owner_in_node<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    (id, skip_shard_zero): (u16, bool),
+    mesh: &mut crate::ShardMesh,
+    shape: impl FnOnce(&mut StreamsInner),
+) -> IoTestShard<B> {
+    let (senders, inboxes, reply_inboxes) = mesh;
+    let place = TestPlace {
+        id,
+        senders: senders.clone(),
+        inbox: inboxes[usize::from(id)].take().expect("the shard's inbox"),
+        replies: reply_inboxes[usize::from(id)]
+            .take()
+            .expect("the shard's reply inbox"),
+        skip_shard_zero,
+    };
+    test_owner_placed(bus, None, (None, None), shape, None, place)
+}
+
+fn test_owner_placed<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    store: Option<&Rc<HeldSuperblock>>,
+    (repair_memory, repair_rings): (
+        Option<Arc<partitions::RepairMemoryBudget>>,
+        Option<Rc<partitions::RepairRingBudget>>,
+    ),
+    shape: impl FnOnce(&mut StreamsInner),
+    slots: Option<(ShardId, partitions::TransferSlots)>,
+    place: TestPlace,
+) -> IoTestShard<B> {
+    let shard_id = slots
+        .as_ref()
+        .map_or_else(|| ShardId::new(place.id), |(id, _)| *id);
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(SEGMENT_BYTES),
@@ -541,26 +601,24 @@ fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
     users.ensure_root_user("iggy", "password-hash");
     let metadata = IoTestMetadata::new((users, (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
-    let (sender, inbox, replies) = shard_channel(0, 2, 1);
-    let owner = IoTestShard::<B>::new(
-        ShardIdentity::new(0, "partition-io-test".to_owned()),
+    IoTestShard::<B>::new(
+        ShardIdentity::new(place.id, "partition-io-test".to_owned()),
         bus.clone(),
         Rc::new(NoopHost),
         metadata,
         partitions,
-        vec![sender.clone()],
-        inbox,
-        replies,
+        place.senders,
+        place.inbox,
+        place.replies,
         2,
         None,
         routes,
         PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 1), bus.clone()),
         None,
-        false,
+        place.skip_shard_zero,
         ShardMetrics::for_shard(),
     )
-    .expect("valid shard wiring");
-    (owner, sender)
+    .expect("valid shard wiring")
 }
 
 /// A backup in [`REPAIR_VIEW`] whose repair session for
@@ -880,6 +938,8 @@ impl SuperblockStore for HeldSuperblock {
 mod fresh_proofs;
 
 mod fresh_writes;
+
+mod geo_commit_rounds;
 
 mod geo_commits;
 

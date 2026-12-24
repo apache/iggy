@@ -33,7 +33,7 @@ use metadata::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopic};
 use partitions::{ExecutorTopicObjects, PollingConsumer, TopicObjects};
 
 const ORIGIN: &str = "dc-a";
-const GROUP: u32 = 5;
+pub(super) const GROUP: u32 = 5;
 const DELETED_AT: u64 = 1_000_000;
 
 /// The peer's partition incarnation that the shadow partition follows.
@@ -125,7 +125,7 @@ fn shadow_metadata(
 
 /// A `StoreConsumerOffset` that the group [`GROUP`] sends itself, with a
 /// quorum ack.
-fn group_store() -> Message<RoutedRequestHeader> {
+pub(super) fn group_store() -> Message<RoutedRequestHeader> {
     store(
         ConsumerKind::ConsumerGroup,
         WireIdentifier::Numeric(GROUP),

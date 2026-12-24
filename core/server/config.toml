@@ -814,8 +814,10 @@ skip_shard_zero_for_clients = false
 # Place no partition on shard 0, so a stall of the metadata plane there cannot
 # stop the heartbeats of partition groups. Keep skip_shard_zero_for_replicas
 # on with it, or a replica link can still sit on shard 0. With two shards
-# every partition lands on shard 1. A server with one shard refuses to start
-# with this on, because no shard would own a partition. Placement is
+# every partition lands on shard 1. The rounds that store the consumer
+# positions of geo topics move to shard 1 too, so an offset store that waits
+# for its position does not wait for shard 0. A server with one shard refuses
+# to start with this on, because no shard would own a partition. Placement is
 # recomputed at every boot and no shard id is stored, so a restart may change
 # this freely. Run the same value on every node: a node that differs still
 # routes correctly, but frames between it and its peers can take an extra hop
