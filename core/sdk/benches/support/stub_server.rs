@@ -43,7 +43,7 @@ use iggy_common::{ClusterNodeRole, ClusterNodeStatus};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Builder;
@@ -60,9 +60,10 @@ const READ_BUFFER: usize = 64 * 1024;
 pub struct Received {
     /// The messages of each partition.
     pub messages: Vec<u64>,
-    pub writes: u32,
-    /// The messages of the largest write.
-    pub largest_write: u32,
+    /// The number of messages in each write, in the order the writes arrived.
+    pub write_sizes: Vec<u32>,
+    /// The time that the replies to all writes were held back, added up although it overlaps.
+    pub reply_delay: Duration,
     /// The requests for the topic or for a partition route.
     pub lookups: u64,
     /// The message ids of each partition in the order they arrived, if the server keeps them.
@@ -103,7 +104,10 @@ impl StubServer {
             partitions,
             reply_delay,
             address: listener.local_addr().expect("a bound listener"),
-            received: Mutex::default(),
+            received: Mutex::new(Received {
+                messages: vec![0; partitions as usize],
+                ..Received::default()
+            }),
             complete: Notify::new(),
             stop: Notify::new(),
         });
@@ -149,11 +153,14 @@ impl StubServer {
     }
 
     /// Forgets what it received, and waits for `messages` from now on.
-    pub fn expect(&self, messages: u64, keeps_ids: bool) {
+    pub fn expect(&self, messages: usize, keeps_ids: bool) {
+        let partitions = self.state.partitions as usize;
         *self.state.received() = Received {
-            messages: vec![0; self.state.partitions as usize],
-            ids: keeps_ids.then(|| vec![Vec::new(); self.state.partitions as usize]),
-            remaining: messages,
+            messages: vec![0; partitions],
+            // Reserved here, because growing it would add to the time of the producer.
+            write_sizes: Vec::with_capacity(messages),
+            ids: keeps_ids.then(|| vec![Vec::new(); partitions]),
+            remaining: messages as u64,
             ..Received::default()
         };
     }
@@ -219,11 +226,15 @@ impl State {
                 (answer(&request, &self.look_up(code)), Duration::ZERO)
             };
             if !delay.is_zero() {
+                let state = Arc::clone(&self);
                 let replies = replies.clone();
                 // Created here, so the delay does not start only when the task first runs.
+                let started = Instant::now();
                 let delayed = tokio::time::sleep(delay);
                 let _: tokio::task::JoinHandle<()> = tokio::spawn(async move {
                     delayed.await;
+                    // Before the reply, after which the round can end.
+                    state.received().reply_delay += started.elapsed();
                     // The client can be gone by now.
                     let _: Option<()> = replies.send(reply).ok();
                 });
@@ -240,10 +251,9 @@ impl State {
         reason = "the client sends valid batches and picks the partition of each"
     )]
     fn write(&self, request: &RequestHeader, body: &[u8]) -> BytesMut {
-        let (length, metadata) = body.split_first_chunk().expect("a metadata length");
-        let length = u32::from_le_bytes(*length) as usize;
-        let metadata =
-            SendMessagesHeader::decode_from(&metadata[..length]).expect("a metadata section");
+        let (length, rest) = body.split_first_chunk().expect("a metadata length");
+        let (metadata, batch) = rest.split_at(u32::from_le_bytes(*length) as usize);
+        let metadata = SendMessagesHeader::decode_from(metadata).expect("a metadata section");
         let WirePartitioning::PartitionId(partition_id) = metadata.partitioning else {
             panic!("the client picks the partition: {metadata:?}");
         };
@@ -254,13 +264,12 @@ impl State {
             .expect("a partition of the topic");
         let base_offset = *count;
         *count += u64::from(metadata.messages_count);
-        received.writes += 1;
-        received.largest_write = received.largest_write.max(metadata.messages_count);
         if let Some(ids) = &mut received.ids {
-            let batch =
-                decode_batch_slice(&body[size_of::<u32>() + length..]).expect("a valid batch");
+            let batch = decode_batch_slice(batch).expect("a valid batch");
             ids[partition_id as usize].extend(batch.iter().map(|message| message.header.id));
         }
+        received.write_sizes.push(metadata.messages_count);
+        // Nothing remains for the writes of the setup, which must not complete the first round.
         // A write that arrives twice can exceed what remains. The counts per partition show it.
         if received.remaining > 0 {
             received.remaining = received

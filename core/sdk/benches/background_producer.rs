@@ -17,10 +17,13 @@
 
 //! Measures background sends of an `IggyProducer` against a stub server on a local TCP port:
 //! the time per send until the last one is queued (admission), and until the server confirmed
-//! all of them and the producer shut down (total). Prints CSV. The first argument sets the number
-//! of sends, a positive multiple of 4000. Two limits apply to that number: each sample has to end
-//! within 30 seconds, and the messages of a round have to be ready within 5 seconds, after which
-//! the client looks up its idle routes again and the run fails.
+//! all of them and the producer shut down (total). Prints CSV. Each round gives the mean time per
+//! send, and the columns show the quartiles of the rounds, not of single sends.
+//!
+//! The first argument sets the number of sends, a positive multiple of 4000. One that is not a
+//! plain number, such as `8_000`, selects the default. Two limits apply to that number: each sample
+//! has to end within 30 seconds, and the messages of a round have to be ready within 5 seconds,
+//! after which the client looks up its idle routes again and the run fails.
 //!
 //! Each message has a payload of 256 bytes. The client sets `TCP_NODELAY`, which the SDK leaves
 //! off by default.
@@ -30,12 +33,15 @@
 //!
 //! Admission includes the time that a send waits for a place in the queue of the worker or in the
 //! 32 MiB buffer. How many sends wait depends on the case and on the number of sends, so compare
-//! admission only within one case and for one number of sends.
+//! admission only within one case and for one number of sends. Compare totals only for one number
+//! of sends too, because all messages of a round are in memory before its time starts.
 //!
 //! The `fixed` cases send to one partition with a fixed number of sends per write. The keyed
 //! cases send one message each with the default configuration, with a new key per send or with
 //! one key per partition. They run again with a quarter of the sends and a server that asks the
-//! runtime for a delay of 1 ms before each reply. The delay can take longer, without a limit.
+//! runtime for a delay of 1 ms before each reply. The delay can take longer, without a limit, so
+//! the last column shows how long it really was. The delays of several writes overlap, so do not
+//! subtract it from the total.
 //!
 //! The sends of a keyed case fill whole batches. If the linger time flushes one early, the last
 //! batch can stay partial, and the total then includes its linger time, less what overlaps other
@@ -56,10 +62,9 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time::timeout;
 
 const DEFAULT_SENDS: usize = 8_000;
-/// Fills every write of the `fixed` cases, and every batch of 1000 sends, the default, of the keyed
-/// cases, also of the delayed ones.
-const SENDS_MULTIPLE: usize = 4_000;
 const DELAYED_SENDS_DIVISOR: usize = 4;
+/// Fills every batch of 1000 sends, the default, also in the delayed cases.
+const SENDS_MULTIPLE: usize = 1_000 * DELAYED_SENDS_DIVISOR;
 const REPLY_DELAY: Duration = Duration::from_millis(1);
 /// The rounds before the measured ones, and the measured ones.
 const WARMUP_ROUNDS: usize = if cfg!(debug_assertions) { 1 } else { 3 };
@@ -94,6 +99,8 @@ struct Sample {
     admission: Duration,
     total: Duration,
     writes: u32,
+    /// The mean over the writes.
+    reply_delay: Duration,
 }
 
 #[expect(clippy::expect_used, reason = "a benchmark needs its runtime")]
@@ -102,7 +109,7 @@ fn main() {
     println!(
         "runtime, workload, partitions, messages_per_send, reply_delay_us, sends, \
          admission_ns_p25, admission_ns_p50, admission_ns_p75, \
-         total_ns_p25, total_ns_p50, total_ns_p75, writes_p50"
+         total_ns_p25, total_ns_p50, total_ns_p75, writes_p50, measured_delay_us_p50"
     );
     for (name, mut builder) in [
         ("current_thread", Builder::new_current_thread()),
@@ -159,10 +166,12 @@ fn measure(runtime_name: &str, runtime: &Runtime, case: Case) {
         let client = connect(&server).await;
         let mut samples = Vec::with_capacity(ROUNDS);
         for round in 0..WARMUP_ROUNDS + ROUNDS {
-            let sample = timeout(SAMPLE_TIMEOUT, case.run(&server, &client, round == 0))
+            let warms_up = round < WARMUP_ROUNDS;
+            // Only a warmup checks the ids, because the server would add the time to read them.
+            let sample = timeout(SAMPLE_TIMEOUT, case.run(&server, &client, warms_up))
                 .await
                 .expect("the producer delivers in time");
-            if round >= WARMUP_ROUNDS {
+            if !warms_up {
                 samples.push(sample);
             }
         }
@@ -178,8 +187,14 @@ fn measure(runtime_name: &str, runtime: &Runtime, case: Case) {
     let admission = per_send(|sample| sample.admission);
     let total = per_send(|sample| sample.total);
     let [_, writes, _] = quartiles(samples.iter().map(|sample| f64::from(sample.writes)));
+    let [_, measured_delay, _] = quartiles(
+        samples
+            .iter()
+            .map(|sample| sample.reply_delay.as_secs_f64() * 1e6),
+    );
     println!(
-        "{runtime_name}, {}, {}, {}, {}, {}, {:.0}, {:.0}, {:.0}, {:.0}, {:.0}, {:.0}, {writes:.0}",
+        "{runtime_name}, {}, {}, {}, {}, {}, {:.0}, {:.0}, {:.0}, {:.0}, {:.0}, {:.0}, {writes:.0}, \
+         {measured_delay:.0}",
         case.workload.name(),
         case.partitions,
         case.workload.messages(),
@@ -234,15 +249,20 @@ impl Case {
         let (sends, expected) = self.sends();
         let messages = self.sends * self.workload.messages();
         let failures = Failures::default();
+        let config = self.workload.config(failures.clone());
+        assert!(
+            self.sends.is_multiple_of(config.batch_length),
+            "the sends fill whole batches"
+        );
         let producer = client
             .producer(STREAM, TOPIC)
             .expect("valid names")
-            .background(self.workload.config(failures.clone()))
+            .background(config)
             .build();
         // Waits for the server, so that the worker of the producer starts before the time does.
         producer.init().await.expect("the topic exists");
         // After the initialization, which looks up the topic.
-        server.expect(messages as u64, checks_ids);
+        server.expect(messages, checks_ids);
 
         let started = Instant::now();
         for send in sends {
@@ -259,18 +279,18 @@ impl Case {
 
         let received = server.take_received();
         assert_eq!(failures.count(), 0, "a write failed");
-        assert_eq!(received.lookups, 0, "every route is cached");
+        assert_eq!(
+            received.lookups, 0,
+            "the client looked up a route again, the sends must be ready within 5 seconds"
+        );
         for (count, ids) in received.messages.iter().zip(&expected) {
             assert_eq!(*count, ids.len() as u64, "each partition gets its messages");
         }
         if let Workload::Fixed { batch_length, .. } = self.workload {
-            // With this number of writes for all messages, no write is smaller if none is larger.
-            assert_eq!(received.writes as usize, self.sends / batch_length);
-            assert_eq!(
-                received.largest_write as usize,
-                batch_length * self.workload.messages(),
-                "each write takes {batch_length} sends"
-            );
+            let write_size = batch_length * self.workload.messages();
+            for (index, size) in received.write_sizes.iter().enumerate() {
+                assert_eq!(*size as usize, write_size, "the messages of write {index}");
+            }
         }
         if checks_ids {
             // Not `assert_eq`, which would print every id.
@@ -279,10 +299,12 @@ impl Case {
                 "each partition gets its own messages in order"
             );
         }
+        let writes = u32::try_from(received.write_sizes.len()).expect("a write per send at most");
         Sample {
             admission,
             total,
-            writes: received.writes,
+            writes,
+            reply_delay: received.reply_delay / writes,
         }
     }
 

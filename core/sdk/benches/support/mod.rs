@@ -63,7 +63,7 @@ pub fn sends_argument(default: usize, multiple: usize) -> usize {
         .unwrap_or(default);
     assert!(
         sends > 0 && sends.is_multiple_of(multiple),
-        "the number of sends must be a positive multiple of {multiple}"
+        "the number of sends must be a positive multiple of {multiple}, got {sends}"
     );
     sends
 }
@@ -83,15 +83,13 @@ pub async fn connect(server: &StubServer) -> IggyClient {
 /// Sends one message to each partition, after which the client knows the route of each.
 #[expect(clippy::expect_used, reason = "the server accepts every write")]
 async fn cache_routes(server: &StubServer, client: &IggyClient) {
-    let partitions = server.partitions();
     let producer = client
         .producer(STREAM, TOPIC)
         .expect("valid names")
         .direct(DirectConfig::builder().build())
         .build();
     producer.init().await.expect("the topic exists");
-    server.expect(u64::from(partitions), false);
-    for partition_id in 0..partitions {
+    for partition_id in 0..server.partitions() {
         let _: SendMessagesResponse = producer
             .send_with_partitioning(
                 vec![message(0)],
@@ -101,7 +99,6 @@ async fn cache_routes(server: &StubServer, client: &IggyClient) {
             .expect("a write");
     }
     drop(producer);
-    server.complete().await;
 }
 
 #[expect(clippy::expect_used, reason = "the payload is small")]
