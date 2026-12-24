@@ -715,7 +715,7 @@ fn membership_state(moving: &Moving, placement: u64, leaving: u8) -> String {
                     .collect::<Vec<_>>(),
                 shard.live_metadata_nodes_mask(),
                 available,
-                record.map(|record| placement_status(inner, record, context.as_ref()).1),
+                record.map(|record| placement_status(inner, record, context.as_ref(), &[]).1),
                 observations,
             )
         });

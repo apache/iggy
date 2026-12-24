@@ -26,9 +26,13 @@ use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, Wi
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::cluster_evidence::TargetVoters;
 use metadata::placement_plan::{PlacementPlan, PlacementWalk, group_movement, plan_slice};
-use metadata::stm::cluster::{ClusterState, metadata_target_quorum_check};
+use metadata::stm::cluster::{
+    ClusterState, MetadataTargetQuorumError, metadata_target_quorum_check,
+};
 use metadata::stm::placement_operation::PlacementRecord;
+use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -54,6 +58,10 @@ pub struct PlacementCoordinator {
     walks: BTreeMap<u64, PlacementWalk>,
     /// The view a handoff of the metadata primaryship left, and when.
     handoff: Option<(u32, Instant)>,
+    /// The last cleanup step proposed and when.
+    cleanup: Option<(ReportClusterTransitionRequest, Instant)>,
+    /// Per operation, the target voters whose absence was last logged.
+    missing_voters: BTreeMap<u64, Vec<u8>>,
 }
 
 impl PlacementCoordinator {
@@ -65,6 +73,30 @@ impl PlacementCoordinator {
             return false;
         }
         self.next_plan = Some((revision, now + PLACEMENT_PLAN_INTERVAL));
+        true
+    }
+
+    /// Whether `step` is new, or was proposed long enough ago to be lost.
+    fn cleanup_due(&mut self, step: ReportClusterTransitionRequest, now: Instant) -> bool {
+        if self.cleanup.is_some_and(|(proposed, at)| {
+            proposed == step && now.saturating_duration_since(at) < PLACEMENT_STEP_RETRY
+        }) {
+            return false;
+        }
+        self.cleanup = Some((step, now));
+        true
+    }
+
+    /// Whether `missing` differs from the voters last logged for the operation.
+    fn should_log_missing_voters(&mut self, operation_id: u64, missing: &[u8]) -> bool {
+        if self
+            .missing_voters
+            .get(&operation_id)
+            .is_some_and(|logged| logged == missing)
+        {
+            return false;
+        }
+        let _: Option<Vec<u8>> = self.missing_voters.insert(operation_id, missing.to_vec());
         true
     }
 
@@ -94,9 +126,9 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
-    /// Propose the next step of every active placement operation, each
-    /// against the revision it was planned from, so a step planned before
-    /// another commits never applies.
+    /// Propose the next cleanup step of the cluster state and the next step of
+    /// every active placement operation, each against the revision it was
+    /// planned from, so a step planned before another commits never applies.
     pub(crate) fn tick_placement_coordinator(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
@@ -133,6 +165,17 @@ where
             self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
             return;
         }
+        if let Some(step) = metadata
+            .mux_stm
+            .streams()
+            .read(StreamsInner::cluster_cleanup)
+            && self
+                .placement_coordinator
+                .borrow_mut()
+                .cleanup_due(step, now)
+        {
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(step));
+        }
         self.propose_placement_steps(consensus.node_id(), now);
     }
 
@@ -152,8 +195,12 @@ where
             return;
         };
         let mut coordinator = self.placement_coordinator.borrow_mut();
+        let mut shortfalls = Vec::new();
         let PlacementCoordinator {
-            proposed, walks, ..
+            proposed,
+            walks,
+            missing_voters,
+            ..
         } = &mut *coordinator;
         let steps: Vec<ReportClusterTransitionRequest> = metadata.mux_stm.streams().read(|inner| {
             let active: Vec<u64> = inner
@@ -163,6 +210,7 @@ where
                 .collect();
             walks.retain(|operation_id, _| active.contains(operation_id));
             proposed.retain(|operation_id, _| active.contains(operation_id));
+            missing_voters.retain(|operation_id, _| active.contains(operation_id));
             inner
                 .cluster
                 .active_placements()
@@ -191,22 +239,16 @@ where
                     let plan = plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK);
                     trace_plan(node_id, inner.cluster.revision, record, plan);
                     match plan {
+                        PlacementPlan::Step(WirePlacementStep::MetadataVoters { .. })
+                            if inner.cluster.metadata_history_full() =>
+                        {
+                            None
+                        }
                         PlacementPlan::Step(step) => {
-                            if let WirePlacementStep::MetadataVoters { primary } = step
-                                && let Some((target_members, target_primary)) = inner
-                                    .cluster
-                                    .next_metadata_target_for_placement(record, primary)
-                                && let Err(error) = metadata_target_quorum_check(
-                                    &target_members,
-                                    target_primary,
-                                    live_metadata,
-                                )
+                            if let Some(shortfall) =
+                                voter_shortfall(&inner.cluster, record, step, live_metadata)
                             {
-                                warn!(
-                                    operation_id,
-                                    %error,
-                                    "holding placement metadata voter step: target quorum unavailable"
-                                );
+                                shortfalls.push((operation_id, shortfall));
                                 return None;
                             }
                             let _: Option<ProposedStep> = proposed.insert(
@@ -234,6 +276,9 @@ where
                 .collect()
         });
         drop(coordinator);
+        for (operation_id, shortfall) in shortfalls {
+            self.log_target_shortfall(operation_id, &shortfall);
+        }
         for report in steps {
             self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
         }
@@ -261,10 +306,19 @@ where
                 return false;
             };
             let live = self.probe_metadata_target_voters(&members).await;
-            if metadata_target_quorum_check(&members, next, live).is_err() {
+            if let Err(shortfall) = metadata_target_quorum_check(&members, next, live) {
+                // The primary confirms itself unless the probe was cut short.
+                if live.confirmed != 0 {
+                    self.log_target_shortfall(*operation_id, &shortfall);
+                }
                 self.discard_placement_step(report);
                 return false;
             }
+            let _: Option<Vec<u8>> = self
+                .placement_coordinator
+                .borrow_mut()
+                .missing_voters
+                .remove(operation_id);
         }
         if let WirePlacementStep::WaiveLeavingNode { node, .. }
         | WirePlacementStep::WaiveMoveWait { node, .. }
@@ -291,6 +345,24 @@ where
             coordinator.discard(*operation_id);
         }
         current
+    }
+
+    /// Warn once per set of target voters that `operation_id` misses.
+    fn log_target_shortfall(&self, operation_id: u64, shortfall: &MetadataTargetQuorumError) {
+        if self
+            .placement_coordinator
+            .borrow_mut()
+            .should_log_missing_voters(operation_id, &shortfall.missing_members)
+        {
+            warn!(
+                operation_id,
+                required_quorum = shortfall.required_quorum,
+                missing_members = ?shortfall.missing_members,
+                waiting_members = ?shortfall.waiting_members,
+                primary_ready = shortfall.primary_ready,
+                "Placement {operation_id} holds its metadata voter change: {shortfall}"
+            );
+        }
     }
 
     /// Revisit a move that the metadata pipeline refused before admission.
@@ -386,6 +458,20 @@ where
     }
 }
 
+/// What a metadata voter `step` of `record` lacks with only the `live` nodes up.
+fn voter_shortfall(
+    cluster: &ClusterState,
+    record: &PlacementRecord,
+    step: WirePlacementStep,
+    live: u32,
+) -> Option<MetadataTargetQuorumError> {
+    let WirePlacementStep::MetadataVoters { primary } = step else {
+        return None;
+    };
+    let (members, next) = cluster.next_metadata_target_for_placement(record, primary)?;
+    metadata_target_quorum_check(&members, next, TargetVoters::ready(live)).err()
+}
+
 fn trace_plan(node: u8, cluster_revision: u64, placement: &PlacementRecord, plan: PlacementPlan) {
     debug!(
         target: "iggy.placement",
@@ -439,9 +525,22 @@ mod tests {
         METADATA_VIEW, REPLICAS, SOURCE, TARGET, TestShard, owner, owner_at,
     };
     use crate::primary_rebalance::{PROBE_INTERVAL, PROBE_TIMEOUT};
+    use crate::{LifecycleFrame, Receiver, ShardFrame};
+    use consensus::BootstrapPhase;
     use iggy_binary_protocol::PrimaryRebalanceKind;
+    use iggy_common::StorageIncarnation;
     use journal::superblock::PingPongSuperblock;
+    use metadata::MuxStateMachine;
     use metadata::impls::metadata::StreamsFrontend;
+    use metadata::stm::cluster::{
+        ClusterHistoryLimit, MetadataTransitionRecord, StoredConfiguration,
+    };
+    use metadata::stm::placement_operation::{PlacementKind, PlacementPhase};
+    use metadata::stm::user::Users;
+    use std::collections::BTreeSet;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::task::Poll;
 
     const OPERATION: u64 = 51;
     const OPERATION_REVISION: u64 = 9;
@@ -581,6 +680,162 @@ mod tests {
         assert_eq!(shard.sustained_unreachable_nodes_mask(), 0);
     }
 
+    #[compio::test]
+    async fn given_a_full_voter_change_history_when_ticking_should_make_room_before_the_voter_step()
+    {
+        let _limit = ClusterHistoryLimit::new(1);
+        let (mut shard, inbox) = owner();
+        install(&mut shard, leaving_voter(true));
+        let prune = ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 20 };
+        shard.tick_primary_rebalance().await;
+        answer_probe(&shard, SOURCE, 1).await;
+
+        shard.tick_placement_coordinator();
+        assert_eq!(submitted(&inbox), [prune]);
+        advance(&shard, PLACEMENT_PLAN_INTERVAL);
+        shard.tick_placement_coordinator();
+        assert_eq!(
+            submitted(&inbox),
+            [],
+            "a proposed cleanup waits for its commit"
+        );
+        advance(&shard, PLACEMENT_STEP_RETRY);
+        shard.tick_placement_coordinator();
+        assert_eq!(submitted(&inbox), [prune], "a lost cleanup goes again");
+
+        install(&mut shard, leaving_voter(false));
+        shard.tick_primary_rebalance().await;
+        answer_probe(&shard, SOURCE, 1).await;
+        advance(&shard, PLACEMENT_PLAN_INTERVAL);
+        shard.tick_placement_coordinator();
+        assert_eq!(submitted(&inbox), [voter_step()]);
+    }
+
+    #[compio::test]
+    async fn given_a_silent_target_voter_when_probing_for_a_placement_should_log_each_shortfall_once()
+     {
+        let (mut shard, _inbox) = owner();
+        install(&mut shard, leaving_voter(false));
+        {
+            let lost = voter_step();
+            let mut probed = pin!(shard.placement_step_current(&lost));
+            assert_eq!(futures::poll!(&mut probed), Poll::Pending);
+            advance(&shard, PROBE_TIMEOUT);
+            assert!(!probed.await);
+        }
+        let logged =
+            |owner: &TestShard| owner.placement_coordinator.borrow().missing_voters.clone();
+        assert_eq!(logged(&shard), BTreeMap::from([(OPERATION, vec![SOURCE])]));
+        {
+            let mut coordinator = shard.placement_coordinator.borrow_mut();
+            assert!(!coordinator.should_log_missing_voters(OPERATION, &[SOURCE]));
+            assert!(coordinator.should_log_missing_voters(OPERATION, &[SOURCE, TARGET]));
+        }
+
+        let step = propose(
+            &shard,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            false,
+        );
+        let mut probed = pin!(shard.placement_step_current(&step));
+        assert_eq!(futures::poll!(&mut probed), Poll::Pending);
+        let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+        answer.replica = SOURCE;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+        assert!(probed.await);
+        assert_eq!(logged(&shard), BTreeMap::new());
+    }
+
+    /// Node 2 leaves the metadata voters 0 to 2, after a cancelled voter
+    /// change when `closed_change`.
+    fn leaving_voter(closed_change: bool) -> StreamsInner {
+        let disks = [0x10_u128, 0x11, 0x12].map(StorageIncarnation::from);
+        let voters = StoredConfiguration {
+            epoch: 1,
+            members: vec![0, SOURCE, TARGET],
+            incarnations: disks.to_vec(),
+        };
+        let mut inner = StreamsInner::default();
+        if closed_change {
+            let _: Option<MetadataTransitionRecord> = inner.cluster.metadata_transitions.insert(
+                20,
+                MetadataTransitionRecord {
+                    operation_id: 20,
+                    request_id: 1,
+                    source: voters.clone(),
+                    target: StoredConfiguration {
+                        epoch: 2,
+                        members: vec![0, SOURCE],
+                        incarnations: disks[..2].to_vec(),
+                    },
+                    primary_node: 0,
+                    staged_nodes: 0,
+                    phase: BootstrapPhase::Cancelled,
+                    created_at_us: 0,
+                    updated_op: 21,
+                },
+            );
+        }
+        inner.cluster.metadata_configuration = Some(voters);
+        let _: Option<PlacementRecord> = inner.cluster.placements.insert(
+            OPERATION,
+            PlacementRecord {
+                operation_id: OPERATION,
+                request_id: 2,
+                static_roster: 0b111,
+                kind: PlacementKind::Evacuate {
+                    node: TARGET,
+                    incarnation: disks[2],
+                },
+                phase: PlacementPhase::AwaitingMetadataMembership {
+                    include: 0,
+                    exclude: 1 << TARGET,
+                },
+                revision: OPERATION_REVISION,
+                inflight: BTreeSet::new(),
+                moves_started: 0,
+                moves_completed: 0,
+                moves_abandoned: 0,
+                created_at_us: 0,
+            },
+        );
+        inner
+    }
+
+    fn voter_step() -> ReportClusterTransitionRequest {
+        ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id: OPERATION,
+            expected_revision: OPERATION_REVISION,
+            step: WirePlacementStep::MetadataVoters { primary: 0 },
+        }
+    }
+
+    fn install(shard: &mut TestShard, inner: StreamsInner) {
+        shard.plane.inner_mut().0.mux_stm =
+            Rc::new(MuxStateMachine::new((Users::default(), (inner.into(), ()))));
+    }
+
+    fn advance(shard: &TestShard, elapsed: Duration) {
+        shard.bus.now.set(Some(shard.bus.monotonic_now() + elapsed));
+    }
+
+    fn submitted(inbox: &Receiver<ShardFrame>) -> Vec<ReportClusterTransitionRequest> {
+        std::iter::from_fn(|| inbox.try_recv().ok())
+            .filter_map(|frame| {
+                if let ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                    MetadataSubmit::ReportClusterTransition(report),
+                )) = frame
+                {
+                    Some(report)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Tick the coordinator through `rounds` probe rounds that no peer answers.
     async fn miss_rounds(shard: &TestShard, rounds: u32) {
         let start = shard.bus.monotonic_now();
@@ -615,6 +870,16 @@ mod tests {
             move_id: MOVE,
             node,
         };
+        propose(shard, step, stale)
+    }
+
+    /// Record `step` as proposed, against another cluster revision when
+    /// `stale`, and return its report.
+    fn propose(
+        shard: &TestShard,
+        step: WirePlacementStep,
+        stale: bool,
+    ) -> ReportClusterTransitionRequest {
         let (cluster_revision, namespace_revision) = shard
             .plane
             .metadata()

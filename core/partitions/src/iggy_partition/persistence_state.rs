@@ -1574,8 +1574,20 @@ where
                 | consensus::VsrAction::RetryLocalWrite { .. }
                 | consensus::VsrAction::RebuildPipeline { .. }
                 | consensus::VsrAction::CommitJournal
-                | consensus::VsrAction::SendCommitReply { .. }
                 | consensus::VsrAction::SendRecoveryChallenge { .. } => None,
+                consensus::VsrAction::SendCommitReply { .. } => {
+                    let held = pending
+                        .actions
+                        .iter_mut()
+                        .find(|held| matches!(held, consensus::VsrAction::SendCommitReply { .. }));
+                    if held
+                        .as_deref()
+                        .is_some_and(|held| !action.supersedes_commit_reply(held))
+                    {
+                        continue;
+                    }
+                    held
+                }
             };
             if let Some(previous) = previous {
                 *previous = action;

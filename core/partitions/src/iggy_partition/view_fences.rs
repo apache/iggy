@@ -133,7 +133,7 @@ where
     /// cannot persist in sync.
     #[must_use]
     pub fn replication_progress(&self) -> Option<consensus::BackupPrefix> {
-        if !self.can_report_progress() {
+        if self.consensus.needs_superblock_persist() || !self.can_report_progress() {
             return None;
         }
         let held_through = self.held_through();

@@ -50,7 +50,8 @@ use iggy_binary_protocol::requests::streams::{
     CreateStreamRequest, DeleteStreamRequest, GetStreamRequest, WRAPPED_STREAM_KEY_LENGTH,
 };
 use iggy_binary_protocol::requests::system::{
-    BindSessionRequest, ResourceTarget, SessionIdentity, UpdateResourceRequest,
+    BindSessionRequest, ResourceTarget, RetireGeoOriginRequest, SessionIdentity,
+    UpdateResourceRequest,
 };
 use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
@@ -558,6 +559,18 @@ impl SimClient {
             },
             patch,
         )
+    }
+
+    /// Retire a geo peer origin so this cluster stops following it.
+    ///
+    /// # Panics
+    /// Panics if `origin` is not a valid `WireName`.
+    #[must_use]
+    pub fn retire_geo_origin(&self, origin: &str) -> Message<RoutedRequestHeader> {
+        let wire = RetireGeoOriginRequest {
+            origin: WireName::new(origin).expect("origin name must be valid"),
+        };
+        self.build_request(Operation::RetireGeoOrigin, &wire.to_bytes())
     }
 
     /// # Panics

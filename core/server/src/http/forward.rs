@@ -450,6 +450,7 @@ impl Rejection for ReadError {
             Self::CommittingGet
             | Self::NotFound
             | Self::NotPrimary
+            | Self::AwaitingQuorum
             | Self::RedirectToPrimary(_)
             | Self::RecoveryIncomplete
             | Self::MetadataFrontierUnreached
@@ -992,10 +993,11 @@ pub(in crate::http) async fn answer_metadata_floor(
 /// its own partition requests stop. That bounds the stale window by the
 /// freshness lease, not by a quorum round, so it is not strictly
 /// linearizable.
-fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
+pub(in crate::http) fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
     let consensus = state.shard.plane.metadata().consensus.as_ref()?;
     let frontier = state.shard.plane.metadata().applied_frontier();
     let settled = is_settled_primary(consensus)
+        && consensus.has_quorum_lease()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
         && frontier.partition_requests_allowed(state.shard.bus.monotonic_now());

@@ -33,9 +33,8 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot,
-    MIGRATION_SNAPSHOT_FORMAT_VERSION, MOVEMENT_SNAPSHOT_FORMAT_VERSION, MetadataCapture,
-    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
+    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
+    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, is_current_segment_format,
     peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
@@ -1359,13 +1358,7 @@ impl<M> SnapshotCoordinator<M> {
         // sound because each replica holds the same streams at one op.
         let floor = (!self.checkpoint_segments.borrow().is_empty()
             && !self.listed_segment_unreadable.get()
-            && matches!(
-                self.checkpoint_format_version.get(),
-                SNAPSHOT_FORMAT_VERSION
-                    | MOVEMENT_SNAPSHOT_FORMAT_VERSION
-                    | ACTIVATED_SNAPSHOT_FORMAT_VERSION
-                    | MIGRATION_SNAPSHOT_FORMAT_VERSION
-            ))
+            && is_current_segment_format(self.checkpoint_format_version.get()))
         .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;
@@ -1572,6 +1565,9 @@ pub enum MetadataSubmitError {
     PipelineFull,
     /// In-flight prepare from this client.
     InProgress,
+    /// A voter that the open metadata transition removes would take a store
+    /// duty or still holds one.
+    DepartingVoterDuty(u8),
     /// The pending prepare was canceled before commit (a view change reset
     /// the pipeline). The caller retries; the SDK read-timeout replay reaches
     /// the new primary.
@@ -1627,6 +1623,9 @@ impl std::fmt::Display for MetadataSubmitError {
             Self::NotCaughtUp => f.write_str("primary not yet caught up on commit_journal"),
             Self::PipelineFull => f.write_str("metadata prepare queue is full"),
             Self::InProgress => f.write_str("another in-flight prepare from this client"),
+            Self::DepartingVoterDuty(node) => {
+                write!(f, "metadata voter {node} leaves or holds a store duty")
+            }
             Self::RequestTooOld => {
                 f.write_str("request is at or below the watermark without a retained receipt")
             }
@@ -2463,18 +2462,6 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     #[must_use]
     pub fn with_stream_key_context(mut self, stream_key_context: Arc<ServerKeyContext>) -> Self {
         self.stream_key_context = stream_key_context;
-        self
-    }
-
-    /// Place partitions only on the readiness that a coordinator reports, and
-    /// on no node before its first report. The shard that holds this plane
-    /// runs that coordinator. A plane without one counts every node as ready.
-    #[must_use]
-    pub fn with_readiness_coordinator(mut self) -> Self {
-        // An empty report marks no node ready, so its view does not matter.
-        self.placement
-            .get_mut()
-            .observe_replicas(0, &[], 0, 0, None);
         self
     }
 
@@ -3603,12 +3590,15 @@ fn resolve_manage_cluster(
     request: ManageClusterRequest,
     replica_count: u8,
 ) -> ManageClusterResolvedRequest {
-    let static_roster =
-        (0..replica_count.min(CLUSTER_NODE_SLOTS)).fold(0u32, |roster, node| roster | (1 << node));
     ManageClusterResolvedRequest {
-        static_roster,
+        static_roster: static_roster_mask(replica_count),
         request,
     }
+}
+
+/// Bit `n` for each node `0..replica_count` of the static roster.
+fn static_roster_mask(replica_count: u8) -> u32 {
+    (0..replica_count.min(CLUSTER_NODE_SLOTS)).fold(0u32, |roster, node| roster | (1 << node))
 }
 
 #[expect(
@@ -3855,6 +3845,8 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
             | IggyError::ClusterNodeStorageUnknown
             | IggyError::ClusterMetadataVoterRemoved
             | IggyError::ClusterSpareInUse
+            | IggyError::ClusterStoreObjectsHeld
+            | IggyError::ClusterHistoryFull
             | IggyError::ClusterVoterCertificateUnpinned
             | IggyError::InvalidReplicationFactor
             | IggyError::FeatureUnavailable
