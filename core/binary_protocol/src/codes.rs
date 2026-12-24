@@ -119,11 +119,12 @@ pub const FETCH_MESSAGES_CODE: u32 = 109;
 pub const GET_PARTITION_EPOCH_ROUTE_CODE: u32 = 110;
 /// `FetchMessages` (109) that a backup may answer up to the commit it applied.
 ///
-/// It refuses `auto_commit` and `next` targets, which need the stored offsets
-/// of the primary. A target that the node cannot serve gets a `NotPrimary`
-/// section when the node is a backup, or a `TransientNotAccepted` one when the
-/// partition is not in a normal state, and the client reads it from the
-/// primary.
+/// It refuses with `InvalidCommand` a fetch of a consumer group, one with
+/// `auto_commit` and one with a `next` target, which need the group ownership
+/// or the stored offsets that only the primary holds. A target that the node
+/// cannot serve gets a `NotPrimary` section when the node is a backup, or a
+/// `TransientNotAccepted` one when the partition is not in a normal state,
+/// and the client reads it from the primary.
 pub const FETCH_MESSAGES_FROM_REPLICA_CODE: u32 = 111;
 
 // -- Consumer Offsets --

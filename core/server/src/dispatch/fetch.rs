@@ -48,8 +48,7 @@ use iggy_binary_protocol::requests::messages::{
 };
 use iggy_binary_protocol::responses::messages::FetchMessagesSectionHeader;
 use iggy_binary_protocol::{
-    KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, PrepareHeader, RoutedRequestHeader,
-    STATUS_OK,
+    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, PrepareHeader, RoutedRequestHeader, STATUS_OK,
 };
 use iggy_common::{DeferredPollOptions, EncryptorKind, IggyError, PollingStrategy};
 use journal::superblock::SuperblockStore;
@@ -239,22 +238,6 @@ where
     fetch.fire_to_reply = Duration::from_micros(shard.bus.monotonic_micros().saturating_sub(fired));
     shard.metrics().record_fetch(&fetch);
     Ok((reply, held_reads))
-}
-
-/// Whether a fetch reads without the stored offsets of its consumer, which
-/// only the primary holds current: it names a plain consumer, stores none and
-/// starts no target at the next offset. A backup serves only such a fetch.
-///
-/// A consumer group read stays on the primary even without a stored offset: a
-/// backup does not hold the group's ownership, so a rebalance could hand a
-/// partition to another member while the backup still served the former one.
-pub(super) fn reads_without_stored_offsets(wire: &FetchMessagesRequest) -> bool {
-    wire.consumer.kind == KIND_CONSUMER
-        && !wire.auto_commit
-        && wire
-            .targets
-            .iter()
-            .all(|target| target.strategy.kind != WirePollingStrategy::next().kind)
 }
 
 fn fetch_caller(

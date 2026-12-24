@@ -36,7 +36,7 @@ use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
     send_non_replicated_deny, send_non_replicated_result,
 };
-use crate::dispatch::fetch::{fetch_messages, reads_without_stored_offsets};
+use crate::dispatch::fetch::fetch_messages;
 use crate::dispatch::import::{ReadEffect, import_partition};
 use crate::dispatch::metadata_changes::metadata_changes_reply;
 use crate::dispatch::migration::attest_migration_on_owner;
@@ -1340,8 +1340,10 @@ async fn handle_deferred_request<B, MJ, S, SB>(
 }
 
 /// The deferred request of `code` in `body`. A replica refuses a fetch that
-/// stores offsets or reads a stored one as it refuses a frame that does not
-/// decode, since only the primary holds them.
+/// [needs the primary](FetchMessagesRequest::needs_primary) as it refuses a
+/// frame that does not decode: one of a consumer group, or one that stores
+/// offsets or reads a stored one. Only the primary holds the stored offsets
+/// and the ownership of a group.
 fn decode_deferred(code: u32, body: &[u8]) -> Result<DeferredRequest, IggyError> {
     let request = match code {
         POLL_MESSAGES_DEFERRED_CODE => {
@@ -1352,7 +1354,7 @@ fn decode_deferred(code: u32, body: &[u8]) -> Result<DeferredRequest, IggyError>
     .map_err(|_| IggyError::InvalidCommand)?;
     match &request {
         DeferredRequest::Fetch(fetch)
-            if code == FETCH_MESSAGES_FROM_REPLICA_CODE && !reads_without_stored_offsets(fetch) =>
+            if code == FETCH_MESSAGES_FROM_REPLICA_CODE && fetch.needs_primary() =>
         {
             Err(IggyError::InvalidCommand)
         }
