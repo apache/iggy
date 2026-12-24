@@ -488,7 +488,9 @@ fn next_failure(error: &IggyError) -> Option<IggyError> {
     };
     let cause = if matches!(
         **cause,
-        IggyError::TransientNotAccepted | IggyError::TransientNotCommitted
+        IggyError::TransientNotAccepted
+            | IggyError::TransientNotCommitted
+            | IggyError::FreeSpaceReserveReached
     ) {
         // The next write was never sent, so its own outcome is known.
         IggyError::TransientNotAccepted

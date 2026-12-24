@@ -453,6 +453,40 @@ async fn given_a_sent_grant_when_the_new_view_is_unseen_should_hold_the_move_unt
     }
 }
 
+/// A transfer from the view of `SOURCE` to node 0 asks for the view after the
+/// next one. An election can end the granted view first, and the view it
+/// brings says nothing about node 0.
+#[compio::test]
+async fn given_a_sent_grant_when_an_election_ends_its_view_first_should_not_back_off_the_target() {
+    const ELECTED_VIEW: u32 = PARTITION_VIEW + 1;
+    let (shard, _inbox) = owner();
+    arm(&shard, MovePhase::Transfer);
+    let granted_at = shard.bus.monotonic_now();
+    let plan = {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let pending = state.pending.values_mut().next().unwrap();
+        pending.plan.target = 0;
+        pending.since = granted_at;
+        pending.plan
+    };
+    assert_ne!(
+        shard.partition_primary_node(plan.namespace.inner(), ELECTED_VIEW),
+        Some(plan.target)
+    );
+
+    report_partition_view(&shard, &plan, ELECTED_VIEW);
+    tick_with_ready_peers(&shard, granted_at + PROBE_INTERVAL).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert_eq!(
+        state.backoffs[usize::from(plan.target)].until,
+        None,
+        "the election says nothing about the target"
+    );
+    assert!(state.pending.is_empty(), "the granted view ended");
+    assert!(state.moves.is_empty(), "no transfer to watch");
+}
+
 #[test]
 fn given_failed_moves_to_a_target_when_backing_off_should_double_each_wait_once_up_to_the_cap() {
     let mut now = Instant::now();
@@ -887,6 +921,7 @@ async fn given_a_failed_move_when_other_moves_to_its_target_wait_should_drop_tho
                     probe: template.1,
                     phase,
                     since: moved_at,
+                    source_unready: false,
                 },
             );
         }
@@ -939,6 +974,7 @@ fn given_moves_to_several_failed_targets_when_they_are_canceled_should_keep_the_
                 probe: template.probe,
                 phase,
                 since: template.since,
+                source_unready: false,
             },
         );
     }
@@ -1012,14 +1048,16 @@ async fn given_a_watched_move_when_the_coordinator_moves_the_partition_again_sho
                 probe: probe_header(metadata.consensus.as_ref().unwrap(), NONCE + 1),
                 phase: MovePhase::Transfer,
                 since: later,
+                source_unready: false,
             },
         );
     }
+    // The first view after `target_view` that `SOURCE` leads.
     metadata.observe_partition_views(&[PartitionPlacementView {
         namespace,
         created_revision,
         configuration_epoch: 0,
-        view: target_view + 1,
+        view: target_view + 2,
     }]);
     tick_with_ready_peers(&shard, later).await;
 
@@ -1080,6 +1118,7 @@ async fn given_a_watched_move_when_a_later_move_of_the_partition_fails_should_st
                 probe: probe_header(metadata.consensus.as_ref().unwrap(), NONCE + 1),
                 phase,
                 since: planned_at,
+                source_unready: false,
             },
         );
         tick_with_ready_peers(&shard, planned_at).await;
