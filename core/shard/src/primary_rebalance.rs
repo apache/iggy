@@ -1004,6 +1004,11 @@ where
 
     /// Note the reply `entry` of `node`, for the pass that walks.
     pub(crate) fn note_heartbeat_answer(&self, node: u8, entry: &CommitReplyEntry) {
+        // A reply read before the link went down may speak for a life that is
+        // gone, see `HeartbeatAnswers::forget_unreachable`.
+        if !self.bus.replica_is_up(node) {
+            return;
+        }
         if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
             answers.note_answer(
                 IggyNamespace::from_raw(entry.group),

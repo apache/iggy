@@ -203,6 +203,40 @@ async fn given_a_shedding_pass_when_voters_turn_the_handoff_down_before_the_gran
     }
 }
 
+/// A voter that restarts reconnects before the partition registers its new
+/// life, and that life cannot vote until then. The pass discards the answers
+/// of a node while its link is down, so the reply of the old life does not
+/// count the new one as a voter, and the next reply of the new life does.
+#[compio::test]
+async fn given_a_shedding_pass_when_a_voter_restarts_before_the_grant_applies_should_count_only_its_new_answers()
+ {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    set_overloaded(&shard, true);
+    shard.tick_primary_shedding();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+    shard.bus.links_down.set(1 << TARGET);
+    shard.tick_primary_handoff();
+    assert!(shedding(&shard), "the pass still waits for the last voter");
+    shard.bus.links_down.set(1 << LAST);
+    assert_eq!(
+        apply_grant(&shard, namespace, SOURCE, true).await,
+        Status::Normal,
+        "the restarted voter answered nothing since"
+    );
+
+    answer_heartbeats(&shard, &[TARGET], 0);
+    assert_eq!(
+        apply_grant(&shard, namespace, SOURCE, true).await,
+        Status::ViewChange,
+        "the new life of the voter takes the partition"
+    );
+}
+
 /// A node that recovers while a shed grant drains ends its pass, and with it
 /// the answers that grant was chosen by. It can lead the partition again, so
 /// it keeps it, whatever its target answered last. A grant of the coordinator

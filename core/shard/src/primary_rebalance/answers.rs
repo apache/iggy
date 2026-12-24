@@ -28,6 +28,10 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct HeartbeatAnswers {
     partitions: BTreeMap<IggyNamespace, PartitionAnswers>,
+    /// The nodes that replied during the pass, one bit per node.
+    heard_from: u32,
+    /// The nodes of `heard_from` whose link was down when last looked at.
+    unreachable: u32,
 }
 
 /// The heartbeats that a partition sent during the pass as primary of `view`,
@@ -68,6 +72,7 @@ impl HeartbeatAnswers {
         heartbeat: u64,
         takes_handoff: bool,
     ) {
+        self.heard_from |= 1_u32.checked_shl(u32::from(node)).unwrap_or(0);
         let Some(answers) = self
             .partitions
             .get_mut(&namespace)
@@ -96,6 +101,31 @@ impl HeartbeatAnswers {
                     takes_handoff: false,
                 },
             );
+        }
+    }
+
+    /// Forget every reply of each node whose link went down since the last
+    /// call, by `is_up`. A node that restarts reconnects before its partitions
+    /// register the new life, and until then the replies of the old one would
+    /// count a voter that cannot vote yet.
+    pub(super) fn forget_unreachable(&mut self, is_up: impl Fn(u8) -> bool) {
+        let down = (0..u8::MAX)
+            .take(u32::BITS as usize)
+            .filter(|&node| self.heard_from & (1 << node) != 0 && !is_up(node))
+            .fold(0_u32, |down, node| down | (1 << node));
+        let lost = down & !self.unreachable;
+        self.unreachable = down;
+        if lost == 0 {
+            return;
+        }
+        let namespaces: Vec<IggyNamespace> = self.partitions.keys().copied().collect();
+        for node in (0..u8::MAX)
+            .take(u32::BITS as usize)
+            .filter(|&node| lost & (1 << node) != 0)
+        {
+            for &namespace in &namespaces {
+                self.forget(namespace, node);
+            }
         }
     }
 
@@ -194,5 +224,26 @@ mod tests {
 
         answers.note_answer(partition(), NODE, VIEW + 1, 1, true);
         assert_eq!(answers.takers(partition()), 1 << NODE);
+    }
+
+    #[test]
+    fn given_a_node_whose_link_went_down_when_it_is_back_should_count_only_replies_to_later_heartbeats()
+     {
+        let mut answers = pass_answers();
+        answers.note_answer(partition(), NODE, VIEW, 8, true);
+        answers.forget_unreachable(|_| true);
+        assert_eq!(answers.takers(partition()), 1 << NODE);
+
+        answers.forget_unreachable(|node| node != NODE);
+        answers.forget_unreachable(|_| true);
+        assert_eq!(answers.takers(partition()), 0);
+        answers.note_answer(partition(), NODE, VIEW, 8, true);
+        assert_eq!(answers.takers(partition()), 0);
+
+        answers.note_sent(partition(), VIEW, 9);
+        answers.note_answer(partition(), NODE, VIEW, 9, true);
+        assert_eq!(answers.takers(partition()), 1 << NODE);
+        answers.forget_unreachable(|node| node != NODE);
+        assert_eq!(answers.takers(partition()), 0, "each loss of the link");
     }
 }

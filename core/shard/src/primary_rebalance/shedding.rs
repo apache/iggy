@@ -188,6 +188,7 @@ where
         else {
             return;
         };
+        answers.forget_unreachable(|node| self.bus.replica_is_up(node));
         let partitions = self.plane.partitions();
         let now = self.bus.monotonic_now();
         // The node waits for its own handoffs only. A view change that a peer
