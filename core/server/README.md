@@ -50,6 +50,8 @@ Command-line arguments include `--replica-id`, `--fresh` (`-f`), `--with-default
 
 Deploy compatible server and SDK releases together. A rolling server upgrade requires a pair of stable releases listed in the [release compatibility table](#upgrade-recovery). For example, builds that require partition incarnation numbers reject control frames from older builds that send incarnation zero. Those builds cannot complete partition view changes together.
 
+Upgrade the Kafka gateway with the server too. A send refused below `[node] free_space_reserve` now answers `FreeSpaceReserveReached` (4109), not `TransientNotAccepted` (58). SDKs and Kafka gateways from before that change read 4109 as a plain error and do not send the batch again, and such a gateway answers its Kafka client with `UNKNOWN_SERVER_ERROR` (-1).
+
 The `IGGY-METADATA-SEGMENTS-1` storage gate takes over data directories marked
 `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` and re-marks them.
 Every older marker requires fresh storage, and the gate rejects those directories
@@ -300,11 +302,24 @@ policy. Rust and Python use their configured retry schedule rather than
 429/503 retry strategy.
 
 A 503 answer to a write means that nothing was admitted, so the write can be sent
-again. A 502 or 504 answer to a write means that its outcome is unknown, and the
-write can still commit. The body `id` 57 (`TransientNotCommitted`) or the body
-`code`, such as `produce_timeout`, names the cause. Read the state before writing
-again, because a resend is a new request that can apply twice. The Rust, C# and
-Java SDKs never resend such a write, and the Rust SDK reports it as 57.
+again. A 507 answer to a send, body `id` 4109 (`FreeSpaceReserveReached`), means
+that the partition committed nothing of the batch: the free space on the data
+disk of the partition primary would fall below `[node] free_space_reserve` once
+the batch is written. It carries `Retry-After: 1`. The Rust, Python, C# and Java
+SDKs send it again until their retry budget ends: 30 seconds in Rust, Python and
+C#, and the request timeout in Java, 30 seconds when none is set. Python resends
+it through the Rust `HttpClient`. A topic in the `geo` mode stores the batch in
+the object store before the reserve check, so an origin recovery with
+`[geo] recover_unproven` can take back the refused batch and its resend. A 507
+without that body is not the server's, because a proxy can answer 507 after the
+server stored the send. The SDKs never resend it. Rust, Python and Java report
+it as 57, and C# throws
+`VsrRequestOutcomeUnknownException`. A 502 or 504 answer to a write means that
+its outcome is unknown, and the write can still commit. The body `id` 57
+(`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names
+the cause. Read the state before writing again, because a resend is a new
+request that can apply twice. The Rust, C# and Java SDKs never resend such a
+write, and the Rust SDK reports it as 57.
 
 Metadata forwards and partition relays share a limit of
 128 concurrent forwards per node. New forwards at capacity return 503 `forward_busy` with

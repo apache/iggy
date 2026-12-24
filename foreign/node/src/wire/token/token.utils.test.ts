@@ -17,7 +17,8 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { deserializeTokens } from "./token.utils.js";
+import { deserializeTokens, deserializeCreateToken, deserializeToken } from "./token.utils.js";
+import { DeserializeError } from "../error.utils.js";
 
 // Real server wire shape: [nameLength: u8][name][expiry: 8-byte LE, always present, 0 = never-expiring].
 // See core/binary_protocol/.../get_personal_access_tokens.rs and core/server/src/responses.rs:1195-1209.
@@ -83,6 +84,86 @@ describe("deserializeTokens", () => {
   it("throws on a buffer truncated before the expiry field", () => {
     const partial = Buffer.concat([Buffer.from([4]), Buffer.from("iggy")]);
 
-    assert.throws(() => deserializeTokens(partial), RangeError);
+    assert.throws(() => deserializeTokens(partial), DeserializeError);
+  });
+
+  it("rejects a record cut at every length short of the whole", () => {
+    const whole = tokenRecord("iggy", 1700000000000000n);
+
+    for (let length = 1; length < whole.length; length++)
+      assert.throws(
+        () => deserializeTokens(whole.subarray(0, length)),
+        DeserializeError,
+        `expected a DeserializeError at length ${length}`
+      );
+
+    assert.deepEqual(deserializeTokens(whole).length, 1);
+  });
+
+  it("reports the bytes the name needs, not the bytes present", () => {
+    const partial = Buffer.concat([Buffer.from([4]), Buffer.from("ig")]);
+
+    try {
+      deserializeTokens(partial);
+      assert.fail("expected a DeserializeError");
+    } catch (error) {
+      assert.ok(error instanceof DeserializeError);
+      const cause = error.cause as Record<string, unknown>;
+      assert.equal(cause.position, 0);
+      assert.equal(cause.buffer_size, partial.length);
+      // 1 prefix + 4 name + 8 expiry, the whole record the prefix declares.
+      assert.equal(cause.lookup, 13);
+    }
+  });
+});
+
+describe("deserializeCreateToken", () => {
+  const createRecord = (token: string): Buffer =>
+    Buffer.concat([Buffer.from([token.length]), Buffer.from(token, "utf-8")]);
+
+  it("reads the token the server issued", () => {
+    const record = createRecord("s3cr3t-value");
+
+    const { bytesRead, data } = deserializeCreateToken(record);
+
+    assert.equal(data.token, "s3cr3t-value");
+    assert.equal(bytesRead, record.length);
+  });
+
+  it("rejects a truncated token instead of returning a short one", () => {
+    const whole = createRecord("s3cr3t-value");
+
+    // Before the guard every one of these returned a clamped token and no error,
+    // so the caller stored a secret the server never issued.
+    for (let length = 1; length < whole.length; length++)
+      assert.throws(
+        () => deserializeCreateToken(whole.subarray(0, length)),
+        DeserializeError,
+        `expected a DeserializeError at length ${length}`
+      );
+  });
+
+  it("rejects an empty buffer", () => {
+    assert.throws(() => deserializeCreateToken(Buffer.alloc(0)), DeserializeError);
+  });
+
+  it("reads a token at a non-zero position", () => {
+    const record = Buffer.concat([Buffer.alloc(5), createRecord("abc")]);
+
+    const { bytesRead, data } = deserializeCreateToken(record, 5);
+
+    assert.equal(data.token, "abc");
+    assert.equal(bytesRead, 4);
+  });
+});
+
+describe("deserializeToken", () => {
+  // `deserializeTokens` only calls this with a byte left to read, so the entry
+  // guard is reachable only by calling the record decoder directly.
+  it("rejects a position at or past the end of the buffer", () => {
+    const record = tokenRecord("iggy");
+
+    assert.throws(() => deserializeToken(Buffer.alloc(0)), DeserializeError);
+    assert.throws(() => deserializeToken(record, record.length), DeserializeError);
   });
 });

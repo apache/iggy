@@ -18,6 +18,7 @@
 import { toDate } from '../serialize.utils.js';
 import { deserializePermissions, type UserPermissions } from './permissions.utils.js';
 import { deserializePrefixedOptions, type ParsedOptions } from '../options.utils.js';
+import { deserializeError } from '../error.utils.js';
 
 /**
  * Basic user information without permissions.
@@ -75,6 +76,13 @@ const statusString = (t: number): string => {
   }
 }
 
+/** id (u32), created_at (u64), status (u8), name length (u8). */
+const USER_FIXED_SIZE = 14;
+/** The flag saying whether a user record carries permissions. */
+const PERMISSIONS_FLAG_SIZE = 1;
+/** The `u32_le` length prefix the permissions block carries. */
+const PERMISSIONS_LENGTH_PREFIX_SIZE = 4;
+
 /**
  * Deserializes a base user from a buffer.
  *
@@ -82,21 +90,32 @@ const statusString = (t: number): string => {
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and deserialized user data
  * @throws Error if the buffer is empty (user does not exist)
+ * @throws DeserializeError if the reply ends inside the fixed part or the name
  */
 export const deserializeBaseUser = (p: Buffer, pos = 0): BaseUserDeserialized => {
   if (p.length === 0)
     throw new Error('User does not exist');
 
+  const remaining = p.length - pos;
+  if (remaining < USER_FIXED_SIZE)
+    deserializeError('user', pos, p.length, USER_FIXED_SIZE);
+
   const id = p.readUInt32LE(pos);
   const createdAt = toDate(p.readBigUInt64LE(pos + 4))
   const status = statusString(p.readUInt8(pos + 12));
   const userNameLength = p.readUInt8(pos + 13);
-  const userName = p.subarray(pos + 14, pos + 14 + userNameLength).toString();
-  const explicit = deserializePrefixedOptions(p, pos + 14 + userNameLength);
-  const derived = deserializePrefixedOptions(p, pos + 14 + userNameLength + explicit.bytesRead);
+  // Without this a reply cut inside the name reports the options block, naming a
+  // field the reply never reached.
+  const named = USER_FIXED_SIZE + userNameLength;
+  if (remaining < named)
+    deserializeError('user', pos, p.length, named, { userNameLength });
+
+  const userName = p.subarray(pos + USER_FIXED_SIZE, pos + named).toString();
+  const explicit = deserializePrefixedOptions(p, pos + named);
+  const derived = deserializePrefixedOptions(p, pos + named + explicit.bytesRead);
 
   return {
-    bytesRead: 14 + userNameLength + explicit.bytesRead + derived.bytesRead,
+    bytesRead: named + explicit.bytesRead + derived.bytesRead,
     data: {
       id,
       createdAt,
@@ -114,17 +133,30 @@ export const deserializeBaseUser = (p: Buffer, pos = 0): BaseUserDeserialized =>
  * @param p - Buffer containing serialized user data
  * @param pos - Starting position in the buffer
  * @returns Deserialized user with permissions
+ * @throws DeserializeError if the reply ends inside the permissions flag or block
  */
 export const deserializeUser = (p: Buffer, pos = 0): User => {
   const { bytesRead, data } = deserializeBaseUser(p, pos);
   pos += bytesRead;
+  if (p.length - pos < PERMISSIONS_FLAG_SIZE)
+    deserializeError('user permissions flag', pos, p.length, PERMISSIONS_FLAG_SIZE);
+
   const hasPerm = 1 === p.readUInt8(pos);
 
   let permissions = null;
   if (hasPerm) {
-    pos += 1;
+    pos += PERMISSIONS_FLAG_SIZE;
+    if (p.length - pos < PERMISSIONS_LENGTH_PREFIX_SIZE)
+      deserializeError('user permissions', pos, p.length, PERMISSIONS_LENGTH_PREFIX_SIZE);
+
     const permLength = p.readUInt32LE(pos);
-    const permBuffer = p.subarray(pos + 4, pos + 4 + permLength);
+    const block = PERMISSIONS_LENGTH_PREFIX_SIZE + permLength;
+    // `subarray` clamps a short block, and `deserializePermissions` reads whatever
+    // it is handed, so a truncated reply would decode as a smaller permission set.
+    if (p.length - pos < block)
+      deserializeError('user permissions', pos, p.length, block, { permLength });
+
+    const permBuffer = p.subarray(pos + PERMISSIONS_LENGTH_PREFIX_SIZE, pos + block);
     permissions = deserializePermissions(permBuffer, 0);
   }
 
