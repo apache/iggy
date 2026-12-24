@@ -93,7 +93,7 @@ struct PreparedSend {
 struct Sample {
     admission: Duration,
     total: Duration,
-    writes: u64,
+    writes: u32,
 }
 
 #[expect(clippy::expect_used, reason = "a benchmark needs its runtime")]
@@ -156,7 +156,7 @@ fn cases(sends: usize) -> Vec<Case> {
 fn measure(runtime_name: &str, runtime: &Runtime, case: Case) {
     let server = StubServer::start(case.partitions, case.reply_delay);
     let samples: Vec<Sample> = runtime.block_on(async {
-        let client = connect(&server, case.partitions).await;
+        let client = connect(&server).await;
         let mut samples = Vec::with_capacity(ROUNDS);
         for round in 0..WARMUP_ROUNDS + ROUNDS {
             let sample = timeout(SAMPLE_TIMEOUT, case.run(&server, &client, round == 0))
@@ -168,19 +168,16 @@ fn measure(runtime_name: &str, runtime: &Runtime, case: Case) {
         }
         samples
     });
-    let admission = quartiles(
-        samples
-            .iter()
-            .map(|sample| nanos_per_send(sample.admission, case.sends)),
-    );
-    let total = quartiles(
-        samples
-            .iter()
-            .map(|sample| nanos_per_send(sample.total, case.sends)),
-    );
-    let [_, writes, _] = quartiles(samples.iter().map(|sample| {
-        f64::from(u32::try_from(sample.writes).expect("no more writes than messages"))
-    }));
+    let per_send = |duration: fn(&Sample) -> Duration| {
+        quartiles(
+            samples
+                .iter()
+                .map(|sample| nanos_per_send(duration(sample), case.sends)),
+        )
+    };
+    let admission = per_send(|sample| sample.admission);
+    let total = per_send(|sample| sample.total);
+    let [_, writes, _] = quartiles(samples.iter().map(|sample| f64::from(sample.writes)));
     println!(
         "{runtime_name}, {}, {}, {}, {}, {}, {:.0}, {:.0}, {:.0}, {:.0}, {:.0}, {:.0}, {writes:.0}",
         case.workload.name(),
@@ -235,7 +232,7 @@ impl Case {
     )]
     async fn run(self, server: &StubServer, client: &IggyClient, checks_ids: bool) -> Sample {
         let (sends, expected) = self.sends();
-        let messages: usize = expected.iter().map(Vec::len).sum();
+        let messages = self.sends * self.workload.messages();
         let failures = Failures::default();
         let producer = client
             .producer(STREAM, TOPIC)
@@ -268,7 +265,7 @@ impl Case {
         }
         if let Workload::Fixed { batch_length, .. } = self.workload {
             // With this number of writes for all messages, no write is smaller if none is larger.
-            assert_eq!(received.writes, (self.sends / batch_length) as u64);
+            assert_eq!(received.writes as usize, self.sends / batch_length);
             assert_eq!(
                 received.largest_write as usize,
                 batch_length * self.workload.messages(),

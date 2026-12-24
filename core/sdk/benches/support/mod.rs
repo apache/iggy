@@ -70,10 +70,10 @@ pub fn sends_argument(default: usize, multiple: usize) -> usize {
 
 /// A client that signed in and knows the route of each partition.
 #[expect(clippy::expect_used, reason = "a setup that hangs fails the run")]
-pub async fn connect(server: &StubServer, partitions: u32) -> IggyClient {
+pub async fn connect(server: &StubServer) -> IggyClient {
     timeout(SETUP_TIMEOUT, async {
         let client = server.connect().await;
-        cache_routes(server, &client, partitions).await;
+        cache_routes(server, &client).await;
         client
     })
     .await
@@ -82,7 +82,8 @@ pub async fn connect(server: &StubServer, partitions: u32) -> IggyClient {
 
 /// Sends one message to each partition, after which the client knows the route of each.
 #[expect(clippy::expect_used, reason = "the server accepts every write")]
-async fn cache_routes(server: &StubServer, client: &IggyClient, partitions: u32) {
+async fn cache_routes(server: &StubServer, client: &IggyClient) {
+    let partitions = server.partitions();
     let producer = client
         .producer(STREAM, TOPIC)
         .expect("valid names")

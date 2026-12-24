@@ -26,7 +26,7 @@ use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STREAM_CODE,
     GET_TOPIC_CODE, LOGIN_REGISTER_CODE, SEND_MESSAGES_CODE,
 };
-use iggy_binary_protocol::consensus::{HEADER_SIZE, NON_REPLICATED_CODE_RANGE};
+use iggy_binary_protocol::consensus::HEADER_SIZE;
 use iggy_binary_protocol::requests::messages::SendMessagesHeader;
 use iggy_binary_protocol::responses::messages::{
     PartitionEpochRouteResponse, SendMessagesResponse,
@@ -60,7 +60,7 @@ const READ_BUFFER: usize = 64 * 1024;
 pub struct Received {
     /// The messages of each partition.
     pub messages: Vec<u64>,
-    pub writes: u64,
+    pub writes: u32,
     /// The messages of the largest write.
     pub largest_write: u32,
     /// The requests for the topic or for a partition route.
@@ -133,9 +133,13 @@ impl StubServer {
         }
     }
 
+    pub(super) fn partitions(&self) -> u32 {
+        self.state.partitions
+    }
+
     /// A client that signed in.
     #[expect(clippy::expect_used, reason = "the server accepts every sign-in")]
-    pub async fn connect(&self) -> IggyClient {
+    pub(super) async fn connect(&self) -> IggyClient {
         let address = self.state.address;
         let client =
             IggyClient::from_connection_string(&format!("iggy://iggy:iggy@{address}?nodelay=true"))
@@ -209,17 +213,17 @@ impl State {
                 return;
             }
             let code = code_of(&request);
-            let reply = if code == SEND_MESSAGES_CODE {
-                self.write(&request, body)
+            let (reply, delay) = if code == SEND_MESSAGES_CODE {
+                (self.write(&request, body), self.reply_delay)
             } else {
-                answer(&request, &self.look_up(code))
+                (answer(&request, &self.look_up(code)), Duration::ZERO)
             };
-            if code == SEND_MESSAGES_CODE && !self.reply_delay.is_zero() {
+            if !delay.is_zero() {
                 let replies = replies.clone();
                 // Created here, so the delay does not start only when the task first runs.
-                let delay = tokio::time::sleep(self.reply_delay);
+                let delayed = tokio::time::sleep(delay);
                 let _: tokio::task::JoinHandle<()> = tokio::spawn(async move {
-                    delay.await;
+                    delayed.await;
                     // The client can be gone by now.
                     let _: Option<()> = replies.send(reply).ok();
                 });
@@ -378,9 +382,7 @@ fn code_of(request: &RequestHeader) -> u32 {
         return LOGIN_REGISTER_CODE;
     }
     if request.operation == Operation::NonReplicated {
-        let mut code = [0; size_of::<u32>()];
-        code.copy_from_slice(&request.reserved[NON_REPLICATED_CODE_RANGE]);
-        return u32::from_le_bytes(code);
+        return u32::from_le_bytes(request.reserved);
     }
     request.operation.to_command_code().unwrap_or_default()
 }
