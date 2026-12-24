@@ -1645,7 +1645,10 @@ public partial class HttpMessageStream : IIggyClient
             return;
         }
 
-        var err = await response.Content.ReadAsStringAsync();
+        // A charset that .NET does not know makes ReadAsStringAsync throw, so the body is read as UTF-8, the
+        // encoding of the server's JSON.
+        var body = await response.Content.ReadAsByteArrayAsync();
+        var err = Encoding.UTF8.GetString(body);
         ErrorResponse? errorModel = null;
         try
         {
@@ -1662,7 +1665,7 @@ public partial class HttpMessageStream : IIggyClient
         // under another status, or that is not the server's refusal, names no error.
         if (id == VsrError.FREE_SPACE_RESERVE_REACHED
             && (response.StatusCode != HttpStatusCode.InsufficientStorage
-                || !TransientHttpRetryHandler.IsFreeSpaceRefusal(Encoding.UTF8.GetBytes(err))))
+                || !TransientHttpRetryHandler.IsFreeSpaceRefusal(body)))
         {
             id = -1;
         }

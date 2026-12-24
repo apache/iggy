@@ -88,6 +88,22 @@ public sealed class HttpPartitionContextTests
         Assert.Single(handler.SendBodies);
     }
 
+    /// <summary>A proxy can name a charset that .NET does not know, and its body proves nothing either.</summary>
+    [Fact]
+    public async Task given_a_507_with_an_unknown_charset_when_sending_should_report_an_unknown_outcome()
+    {
+        var handler = new TopicHandler(Original)
+        {
+            SendRefusal = "<html><body>507 Insufficient Storage</body></html>",
+            SendRefusalCharSet = "x-unknown"
+        };
+        handler.SendStatuses.Enqueue(HttpStatusCode.InsufficientStorage);
+        var client = Client(handler);
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+        Assert.Single(handler.SendBodies);
+    }
+
     /// <summary>The server refuses a replaced incarnation with a 400, so a 5xx with its error proves nothing.</summary>
     [Theory]
     [InlineData(HttpStatusCode.InternalServerError)]
@@ -292,6 +308,9 @@ public sealed class HttpPartitionContextTests
         /// <summary>The body that answers a send together with each status from <see cref="SendStatuses" />.</summary>
         internal string SendRefusal { get; init; } = """{"id":87,"code":"history_unavailable","reason":"replaced"}""";
 
+        /// <summary>The charset that the content type of <see cref="SendRefusal" /> names.</summary>
+        internal string SendRefusalCharSet { get; init; } = "utf-8";
+
         internal List<string> SendBodies { get; } = [];
 
         /// <summary>The retry deadline that each send carries for <see cref="TransientHttpRetryHandler" />.</summary>
@@ -323,9 +342,14 @@ public sealed class HttpPartitionContextTests
                 SendDeadlines.Add(request.Options.TryGetValue(TransientHttpRetryHandler.Deadline, out var deadline)
                     ? deadline
                     : null);
-                return SendStatuses.TryDequeue(out var status)
-                    ? Json(request, status, SendRefusal)
-                    : Json(request, HttpStatusCode.OK, """{"confirmations":[]}""");
+                if (!SendStatuses.TryDequeue(out var status))
+                {
+                    return Json(request, HttpStatusCode.OK, """{"confirmations":[]}""");
+                }
+
+                var refusal = Json(request, status, SendRefusal);
+                refusal.Content.Headers.ContentType!.CharSet = SendRefusalCharSet;
+                return refusal;
             }
 
             if (request.Method == HttpMethod.Get && path == "/streams/1/topics/2/messages")
