@@ -146,10 +146,12 @@ impl TcpClientConfigBuilder {
         self
     }
 
-    /// Sets the rack, or zone, of the client. The reads that need no stored
-    /// offset then go to an in-sync replica in that rack, and the sends
-    /// without a key to the partitions whose primary is in it. A partition
-    /// with no such replica, or one that refuses, reads from its primary.
+    /// Sets the rack, or zone, of the client. The fetches that store no offset
+    /// and read no stored one then go to an in-sync replica in that rack, and
+    /// the sends without a key to the partitions whose primary is in it.
+    /// `poll_messages` and the reads of a consumer group stay on the primary.
+    /// A partition with no such replica, or one that refuses, reads from its
+    /// primary.
     #[must_use]
     pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
         self.config.client_rack = Some(client_rack.into());

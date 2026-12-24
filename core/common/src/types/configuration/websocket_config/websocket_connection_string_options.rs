@@ -305,7 +305,8 @@ mod tests {
             None
         );
         assert!(WebSocketConnectionStringOptions::parse_options("client_rack=").is_err());
-        // The server trims node racks, so a blank rack could match no node.
+        // The server refuses a blank node rack, so a blank rack could match no
+        // node.
         assert!(WebSocketConnectionStringOptions::parse_options("client_rack=   ").is_err());
     }
 

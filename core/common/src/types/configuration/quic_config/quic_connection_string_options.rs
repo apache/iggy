@@ -338,7 +338,8 @@ mod tests {
             parse("client_rack="),
             Err(IggyError::InvalidConnectionString)
         ));
-        // The server trims node racks, so a blank rack could match no node.
+        // The server refuses a blank node rack, so a blank rack could match no
+        // node.
         assert!(matches!(
             parse("client_rack=   "),
             Err(IggyError::InvalidConnectionString)

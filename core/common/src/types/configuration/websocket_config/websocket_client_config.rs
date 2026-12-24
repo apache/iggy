@@ -50,10 +50,11 @@ pub struct WebSocketClientConfig {
     pub tls_ca_file: Option<String>,
     /// Whether to validate the TLS certificate
     pub tls_validate_certificate: bool,
-    /// The rack, or zone, of this client. With a rack, the reads that need no
-    /// stored offset go to an in-sync replica in that rack, and the sends
-    /// without a key go to the partitions whose primary is in it. `None`
-    /// reads and sends through the primaries.
+    /// The rack, or zone, of this client. With a rack, the fetches that store
+    /// no offset and read no stored one go to an in-sync replica in that rack,
+    /// and the sends without a key go to the partitions whose primary is in
+    /// it. `poll_messages` and the reads of a consumer group stay on the
+    /// primary. `None` reads and sends through the primaries.
     pub client_rack: Option<String>,
 }
 
