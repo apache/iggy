@@ -97,7 +97,11 @@ public sealed class IggyClientConfigurator
     /// <summary>
     ///     The rack or zone of the client, null for none. A <see cref="Enums.Protocol.Tcp" /> client with a rack
     ///     reads a fetch from an in-sync replica in its rack when one serves every partition of the fetch, and its
-    ///     balanced sends prefer the partitions whose primary is in its rack. Must not be empty or blank when set.
+    ///     balanced sends prefer the partitions whose primary is in its rack. <c>PollMessagesAsync</c>, consumer
+    ///     group reads, and fetches that commit their offset or start at <see cref="Enums.MessagePolling.Next" />
+    ///     stay on the primary, which alone holds the stored offsets and the group state. Listing the in-sync
+    ///     replicas needs <see cref="Contracts.TopicPermissions.ReadTopic" /> on the topic, without which every read
+    ///     goes to the primary. Must not be empty or blank when set.
     /// </summary>
     public string? ClientRack { get; init; }
 
