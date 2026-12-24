@@ -550,6 +550,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				possiblySent = false
 			}
+			// Only the balanced sends of a client with a rack read the age.
+			if operation.query != nil && c.config.clientRack != "" {
+				c.polls.confirm(operation.query, route, time.Now())
+			}
 			c.refreshMembership(operation.code, operation.frame.data[vsr.HeaderSize:])
 			c.refreshAssignment(operation, &reply.header, outcome.Body)
 			if operation.replyProtocol != nil {
