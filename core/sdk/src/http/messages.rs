@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::http::http_client::{HttpClient, refusal_retry_deadline};
+use crate::http::http_client::{HttpClient, json_body, refusal_retry_deadline};
 use crate::http::path::encode_segment;
 use crate::prelude::{
     Consumer, ConsumerKind, Identifier, IggyError, IggyMessage, PartitionContext, Partitioning,
@@ -171,11 +171,12 @@ impl HttpClient {
             command.context = self.send_context(stream_id, topic_id, partition_id).await?;
         }
         let deadline = refusal_retry_deadline();
+        let mut body = json_body(&command)?;
         // Without a partition there is no context of this client to refresh.
         let mut refresh = partition_id;
         loop {
             match self
-                .execute_with_json_body(Method::POST, &path, &command, deadline)
+                .execute_with_json_body(Method::POST, &path, body, deadline)
                 .await
             {
                 Err(IggyError::HistoryUnavailable) => {
@@ -184,11 +185,16 @@ impl HttpClient {
                         return Err(IggyError::HistoryUnavailable);
                     };
                     let context = self.send_context(stream_id, topic_id, refreshed);
-                    // A context that another send cached is ready at once, even past the deadline.
                     command.context = match timeout_at(deadline, context).await {
-                        Ok(context) if Instant::now() < deadline => context?,
-                        _ => return Err(IggyError::HistoryUnavailable),
+                        Ok(context) => context?,
+                        Err(_) => return Err(IggyError::HistoryUnavailable),
                     };
+                    body = json_body(&command)?;
+                    // A context that another send cached is ready at once, even past the
+                    // deadline, and a large batch can take the rest of the budget to serialize.
+                    if Instant::now() >= deadline {
+                        return Err(IggyError::HistoryUnavailable);
+                    }
                 }
                 result => return result,
             }

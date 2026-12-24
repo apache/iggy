@@ -178,7 +178,8 @@ impl HttpTransport for HttpClient {
         path: &str,
         payload: &T,
     ) -> Result<Response, IggyError> {
-        self.execute_with_json_body(Method::POST, path, payload, refusal_retry_deadline())
+        let body = json_body(payload)?;
+        self.execute_with_json_body(Method::POST, path, body, refusal_retry_deadline())
             .await
     }
 
@@ -188,7 +189,8 @@ impl HttpTransport for HttpClient {
         path: &str,
         payload: &T,
     ) -> Result<Response, IggyError> {
-        self.execute_with_json_body(Method::PUT, path, payload, refusal_retry_deadline())
+        let body = json_body(payload)?;
+        self.execute_with_json_body(Method::PUT, path, body, refusal_retry_deadline())
             .await
     }
 
@@ -652,20 +654,18 @@ impl HttpClient {
         .await
     }
 
-    /// [`Self::execute`] for a write with a JSON body, which is serialized once for all attempts.
-    /// No retry of a refusal starts past `deadline`, so requests of one call can share a budget.
-    pub(super) async fn execute_with_json_body<T: Serialize + Sync + ?Sized>(
+    /// [`Self::execute`] for a write with the JSON `body` from [`json_body`], which all attempts
+    /// share. No retry of a refusal starts past `deadline`, so requests of one call can share a
+    /// budget.
+    pub(super) async fn execute_with_json_body(
         &self,
         method: Method,
         path: &str,
-        payload: &T,
+        body: Bytes,
         deadline: Instant,
     ) -> Result<Response, IggyError> {
         let url = self.get_url(path)?;
         self.fail_if_not_authenticated(path).await?;
-        let body = serde_json::to_vec(payload)
-            .map(Bytes::from)
-            .map_err(|_| IggyError::InvalidHttpRequest)?;
         self.execute_with(
             method,
             url,
@@ -1014,6 +1014,13 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 /// When the [`REFUSAL_RETRY_BUDGET`] of a request that starts now ends.
 pub(super) fn refusal_retry_deadline() -> Instant {
     Instant::now() + REFUSAL_RETRY_BUDGET
+}
+
+/// The JSON body of a write.
+pub(super) fn json_body<T: Serialize + ?Sized>(payload: &T) -> Result<Bytes, IggyError> {
+    serde_json::to_vec(payload)
+        .map(Bytes::from)
+        .map_err(|_| IggyError::InvalidHttpRequest)
 }
 
 /// Decodes the refusals the client acts on: a producer never repeats `RequestTooOld`, a send
