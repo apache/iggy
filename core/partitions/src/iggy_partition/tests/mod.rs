@@ -756,6 +756,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
+        origin: crate::PrimaryTransferOrigin::Coordinator,
     }
 }
 

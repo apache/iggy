@@ -111,6 +111,7 @@ public class AsyncTcpConnection {
     private static final int STALE_CLIENT = 30;
     private static final int UNAUTHENTICATED = 40;
     private static final int LIFECYCLE_BUSY = 88;
+    private static final Set<Integer> IN_PLACE_REFUSALS = Set.of(LIFECYCLE_BUSY, 4109);
     private static final Logger log = LoggerFactory.getLogger(AsyncTcpConnection.class);
     private static final Duration DEFAULT_CONNECTION_TIMEOUT = Duration.ofMillis(3000);
     // A missing reply must not hold the single VSR-pinned channel forever.
@@ -1338,7 +1339,7 @@ public class AsyncTcpConnection {
         exchange.failoverState().everUncertain |= wasUncertain || nextUncertain;
         if (exchange.failoverState().ticket != null
                 && (isRefusal(serverError)
-                        || (serverError != null && serverError.getRawErrorCode() == LIFECYCLE_BUSY)
+                        || (serverError != null && IN_PLACE_REFUSALS.contains(serverError.getRawErrorCode()))
                         || PollRouter.isNamespaceMiss(error))) {
             exchange.failoverState().ticket.settleSent(nextUncertain);
         }
