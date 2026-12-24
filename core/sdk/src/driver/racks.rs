@@ -19,7 +19,7 @@
 //! each node, the in-sync replicas of each partition it reads, and the nodes
 //! and partitions that read from their primary for a while.
 
-use super::{OperationDriver, RequestTarget};
+use super::{OperationDriver, RequestTarget, with_deadline};
 use bytes::Bytes;
 use iggy_binary_protocol::codes::{GET_NODE_RACKS_CODE, GET_PARTITIONS_CODE};
 use iggy_binary_protocol::primitives::page::{MAX_PAGE_LIMIT, WirePageQuery};
@@ -32,7 +32,7 @@ use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{Identifier, IggyError};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -41,16 +41,18 @@ use tracing::{debug, warn};
 /// cached.
 pub const RACKS_TTL: Duration = Duration::from_secs(30);
 
-/// How long a failed lookup waits before the next one, shorter than
-/// [`RACKS_TTL`] so a transient failure does not keep the reads on the
+/// How long one caller holds a rack lookup that it claimed. A lookup that
+/// ends in time renews the cache for [`RACKS_TTL`]. One that fails, or whose
+/// caller leaves, lets the next caller look up again after this, sooner than
+/// [`RACKS_TTL`], so a transient failure does not keep the reads on the
 /// primaries for the whole cache interval.
 const RACKS_RETRY: Duration = Duration::from_secs(1);
 
-/// How long a fetch waits for the rack refresh it owns before it reads with
-/// the last known racks instead. It bounds the one fetch per [`RACKS_TTL`]
-/// that looks the racks up, so a silent metadata primary delays that fetch by
-/// at most this, and never fails it. A failed lookup then backs off for
-/// [`RACKS_RETRY`], so the other fetches meanwhile skip the refresh.
+/// How long a fetch, a balanced send or a reader that groups its partitions
+/// waits for the rack lookups it owns, both together, before it goes on with
+/// the last known racks. A silent metadata primary so delays the one caller
+/// per [`RACKS_TTL`] that looks the racks up by at most this, and never fails
+/// it. It is shorter than [`RACKS_RETRY`], so a claim outlasts its lookup.
 pub const RACKS_REFRESH_BUDGET: Duration = Duration::from_millis(500);
 
 /// The most topics a rack cache holds. A client that reads more drops a
@@ -81,63 +83,66 @@ impl OperationDriver {
         let Some(rack) = self.client_rack.as_deref() else {
             return Arc::from([]);
         };
-        self.refresh_node_racks().await;
+        within_refresh_budget(self.refresh_node_racks()).await;
+        let now = Instant::now();
         let routes = self.routes();
-        self.racks().balanced_partitions(
-            rack,
-            stream_id,
-            topic_id,
-            count,
-            Instant::now(),
-            |partition| routes.cached_primary(stream_id, topic_id, partition, RACKS_TTL),
-        )
+        let primaries = routes.primaries(stream_id, topic_id);
+        let balanced =
+            self.racks()
+                .balanced_partitions(rack, stream_id, topic_id, count, now, |partition| {
+                    primaries.fresh_primary(partition, RACKS_TTL, now)
+                });
+        drop(routes);
+        balanced
     }
 
     /// Looks the racks of the nodes and the in-sync replicas of the topic up
-    /// again once their cache expired. A failed lookup keeps the last map and
-    /// retries sooner, so a transient failure does not send every read to the
-    /// primaries for the whole cache interval.
+    /// again once their cache expired, within [`RACKS_REFRESH_BUDGET`]. A
+    /// failed lookup keeps the last map and is due again after
+    /// [`RACKS_RETRY`].
     pub(super) async fn refresh_racks(&self, stream_id: &Identifier, topic_id: &Identifier) {
         let Some(rack) = self.client_rack.as_deref() else {
             return;
         };
-        self.refresh_node_racks().await;
-        // No node sits in the rack of the client, so every read goes to a
-        // primary and the in-sync replicas never decide one: skip the list.
-        if !self.racks().has_rack(rack) {
-            return;
-        }
-        if !self
-            .racks()
-            .claim_topic(stream_id, topic_id, Instant::now())
-        {
-            return;
-        }
-        // A dropped future would otherwise hold the claim for the whole TTL.
-        let claim = ClaimGuard::topic(&self.racks, stream_id, topic_id);
-        match self.in_sync_replicas(stream_id, topic_id).await {
-            Ok(in_sync) => self.racks().set_topic(stream_id, topic_id, in_sync),
-            // A missing permission is not transient, so it keeps the full
-            // interval rather than retrying every second.
-            Err(IggyError::Unauthorized) => {
-                warn!(
-                    "A client with a rack cannot list the in-sync replicas of topic: {topic_id}, stream: {stream_id}: Unauthorized. `client_rack` needs the `read_topic` permission, so the reads go to the primaries."
-                );
+        within_refresh_budget(async {
+            self.refresh_node_racks().await;
+            // No node sits in the rack of the client, so every read goes to a
+            // primary and the in-sync replicas never decide one: skip the list.
+            if !self.racks().has_rack(rack)
+                || !self
+                    .racks()
+                    .claim_topic(stream_id, topic_id, Instant::now())
+            {
+                return;
             }
-            Err(error) => {
-                debug!(
-                    "Failed to read the in-sync replicas of topic: {topic_id}, stream: {stream_id}: {error}. Keeping the last map."
-                );
-                self.racks()
-                    .retry_topic(stream_id, topic_id, Instant::now());
+            match self.in_sync_replicas(stream_id, topic_id).await {
+                Ok(in_sync) => self
+                    .racks()
+                    .set_topic(stream_id, topic_id, in_sync, Instant::now()),
+                // A missing permission is not transient, so it keeps the full
+                // interval rather than retrying every second.
+                Err(IggyError::Unauthorized) => {
+                    warn!(
+                        "A client with a rack cannot list the in-sync replicas of topic: {topic_id}, stream: {stream_id}: Unauthorized. `client_rack` needs the `read_topic` permission, so the reads go to the primaries."
+                    );
+                    self.racks()
+                        .renew_topic(stream_id, topic_id, Instant::now());
+                }
+                Err(error) => {
+                    debug!(
+                        "Failed to read the in-sync replicas of topic: {topic_id}, stream: {stream_id}: {error}. Keeping the last map."
+                    );
+                }
             }
-        }
-        claim.done();
+        })
+        .await;
     }
 
     /// The replica in the rack of the client that reads every target of
-    /// `request`, unless a target reads from its primary. A fetch that
-    /// stores its offsets or reads a stored one needs the primaries.
+    /// `request`, unless a target reads from its primary. A fetch of a
+    /// consumer group, or one that stores its offsets or reads a stored one,
+    /// needs the primaries. A cached primary of any age serves, because the
+    /// replica checks the route of the read.
     pub(super) fn replica_for(
         &self,
         stream_id: &Identifier,
@@ -150,14 +155,13 @@ impl OperationDriver {
         }
         let routes = self.routes();
         let racks = self.racks();
-        let now = Instant::now();
+        let primaries = routes.primaries(stream_id, topic_id);
+        let reads = racks.reads(rack, stream_id, topic_id, Instant::now());
         let mut reader = None;
         let mut off_primary = false;
         for target in &request.targets {
-            let primary =
-                routes.cached_primary(stream_id, topic_id, target.partition_id, RACKS_TTL)?;
-            let node =
-                racks.read_node(rack, stream_id, topic_id, target.partition_id, primary, now);
+            let primary = primaries.primary(target.partition_id)?;
+            let node = reads.node(target.partition_id, primary);
             if reader.is_some_and(|reader| reader != node) {
                 return None;
             }
@@ -173,16 +177,12 @@ impl OperationDriver {
         if !self.racks().claim_nodes(Instant::now()) {
             return;
         }
-        // A dropped future would otherwise hold the claim for the whole TTL.
-        let claim = ClaimGuard::nodes(&self.racks);
         match self.node_racks().await {
-            Ok(nodes) => self.racks().set_nodes(nodes),
+            Ok(nodes) => self.racks().set_nodes(nodes, Instant::now()),
             Err(error) => {
                 debug!("Failed to read the racks of the nodes: {error}. Keeping the last map.");
-                self.racks().retry_nodes(Instant::now());
             }
         }
-        claim.done();
     }
 
     async fn node_racks(&self) -> Result<BTreeMap<u8, String>, IggyError> {
@@ -240,54 +240,10 @@ impl OperationDriver {
     }
 }
 
-/// Releases a rack lookup's claim when its future is dropped before the
-/// lookup set a result. A completed lookup calls [`ClaimGuard::done`], which
-/// keeps the claim so the cached racks stand until their next due time.
-struct ClaimGuard<'a> {
-    racks: &'a Mutex<RackCache>,
-    release: Option<Claimed<'a>>,
-}
-
-enum Claimed<'a> {
-    Nodes,
-    Topic(&'a Identifier, &'a Identifier),
-}
-
-impl<'a> ClaimGuard<'a> {
-    const fn nodes(racks: &'a Mutex<RackCache>) -> Self {
-        Self {
-            racks,
-            release: Some(Claimed::Nodes),
-        }
-    }
-
-    const fn topic(
-        racks: &'a Mutex<RackCache>,
-        stream_id: &'a Identifier,
-        topic_id: &'a Identifier,
-    ) -> Self {
-        Self {
-            racks,
-            release: Some(Claimed::Topic(stream_id, topic_id)),
-        }
-    }
-
-    fn done(mut self) {
-        self.release = None;
-    }
-}
-
-impl Drop for ClaimGuard<'_> {
-    fn drop(&mut self) {
-        let Some(release) = self.release.take() else {
-            return;
-        };
-        let mut racks = self.racks.lock().unwrap_or_else(PoisonError::into_inner);
-        match release {
-            Claimed::Nodes => racks.release_nodes(),
-            Claimed::Topic(stream_id, topic_id) => racks.release_topic(stream_id, topic_id),
-        }
-    }
+/// Runs the rack lookups of `lookup` by [`RACKS_REFRESH_BUDGET`] from now,
+/// or by the deadline of the caller when that comes first.
+fn within_refresh_budget<F: Future>(lookup: F) -> impl Future<Output = F::Output> {
+    with_deadline(Instant::now() + RACKS_REFRESH_BUDGET, lookup)
 }
 
 #[derive(Debug, Default)]
@@ -319,29 +275,20 @@ struct BalancedPartitions {
 
 impl RackCache {
     /// Whether the racks of the nodes need a lookup, which the caller then
-    /// owes. The claim lasts [`RACKS_TTL`], so concurrent callers do not all
-    /// ask.
+    /// owes. The claim lasts [`RACKS_RETRY`], so concurrent callers do not all
+    /// ask, and a lookup that fails or is dropped is due again after it.
     pub fn claim_nodes(&mut self, now: Instant) -> bool {
         claim(&mut self.nodes_due, now)
     }
 
-    pub fn set_nodes(&mut self, nodes: BTreeMap<u8, String>) {
+    /// Takes the racks of a lookup that ended at `now`, which stand for
+    /// [`RACKS_TTL`].
+    pub fn set_nodes(&mut self, nodes: BTreeMap<u8, String>, now: Instant) {
         self.nodes = nodes;
+        self.nodes_due = Some(now + RACKS_TTL);
         for topic in self.topics.values_mut().flat_map(HashMap::values_mut) {
             topic.balanced = None;
         }
-    }
-
-    /// Keeps the cached racks of the nodes after a failed lookup and schedules
-    /// the next one after [`RACKS_RETRY`], sooner than [`RACKS_TTL`].
-    pub fn retry_nodes(&mut self, now: Instant) {
-        self.nodes_due = Some(now + RACKS_RETRY);
-    }
-
-    /// Drops the claim of the node racks lookup, so the next caller takes it.
-    /// For a lookup abandoned before it set a result.
-    pub const fn release_nodes(&mut self) {
-        self.nodes_due = None;
     }
 
     /// Whether any node sits in `rack`.
@@ -368,81 +315,45 @@ impl RackCache {
         claim(&mut self.topic_mut(stream_id, topic_id).in_sync_due, now)
     }
 
+    /// Takes the in-sync replicas of a lookup that ended at `now`, which
+    /// stand for [`RACKS_TTL`], as [`Self::set_nodes`].
     pub fn set_topic(
         &mut self,
         stream_id: &Identifier,
         topic_id: &Identifier,
         in_sync: HashMap<u32, Vec<u8>>,
+        now: Instant,
     ) {
-        self.topic_mut(stream_id, topic_id).in_sync = in_sync;
+        let topic = self.topic_mut(stream_id, topic_id);
+        topic.in_sync = in_sync;
+        topic.in_sync_due = Some(now + RACKS_TTL);
     }
 
-    /// Keeps the cached in-sync replicas of a topic after a failed lookup and
-    /// schedules the next one after [`RACKS_RETRY`], as [`Self::retry_nodes`].
-    pub fn retry_topic(&mut self, stream_id: &Identifier, topic_id: &Identifier, now: Instant) {
-        self.topic_mut(stream_id, topic_id).in_sync_due = Some(now + RACKS_RETRY);
-    }
-
-    /// Drops the claim of a topic's in-sync lookup, as [`Self::release_nodes`].
-    pub fn release_topic(&mut self, stream_id: &Identifier, topic_id: &Identifier) {
-        self.topic_mut(stream_id, topic_id).in_sync_due = None;
+    /// Keeps the cached in-sync replicas of a topic for [`RACKS_TTL`] after a
+    /// lookup that ended at `now` without them.
+    pub fn renew_topic(&mut self, stream_id: &Identifier, topic_id: &Identifier, now: Instant) {
+        self.topic_mut(stream_id, topic_id).in_sync_due = Some(now + RACKS_TTL);
     }
 
     pub fn rack_of(&self, node: u8) -> Option<&str> {
         self.nodes.get(&node).map(String::as_str)
     }
 
-    /// The node that a read of the partition goes to: its primary when the
-    /// primary is in `rack`, else an in-sync replica in `rack` that is not
-    /// paused, else its primary. The partitions of one primary spread over
-    /// the replicas in the rack by partition id.
-    pub fn read_node(
-        &self,
-        rack: &str,
+    /// The reads of the partitions of one topic by a client in `rack` at
+    /// `now`, which find the topic once for all of them.
+    pub fn reads<'a>(
+        &'a self,
+        rack: &'a str,
         stream_id: &Identifier,
         topic_id: &Identifier,
-        partition_id: u32,
-        primary: u8,
         now: Instant,
-    ) -> u8 {
-        let Some(topic) = self.topic(stream_id, topic_id) else {
-            return primary;
-        };
-        if self.rack_of(primary) == Some(rack)
-            || topic
-                .paused
-                .get(&partition_id)
-                .is_some_and(|until| now < *until)
-        {
-            return primary;
+    ) -> TopicReads<'a> {
+        TopicReads {
+            cache: self,
+            topic: self.topic(stream_id, topic_id),
+            rack,
+            now,
         }
-        let is_local = |node: u8| {
-            node != primary
-                && self.rack_of(node) == Some(rack)
-                && self
-                    .paused_nodes
-                    .get(&node)
-                    .is_none_or(|until| now >= *until)
-        };
-        let members = topic
-            .in_sync
-            .get(&partition_id)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let count = members
-            .iter()
-            .copied()
-            .filter(|&node| is_local(node))
-            .count();
-        if count == 0 {
-            return primary;
-        }
-        members
-            .iter()
-            .copied()
-            .filter(|&node| is_local(node))
-            .nth(partition_id as usize % count)
-            .unwrap_or(primary)
     }
 
     pub fn pause_node(&mut self, node: u8, now: Instant) {
@@ -546,6 +457,63 @@ impl RackCache {
     }
 }
 
+/// Where the reads of one topic by a client in a rack go, from
+/// [`RackCache::reads`].
+pub struct TopicReads<'a> {
+    cache: &'a RackCache,
+    topic: Option<&'a TopicRacks>,
+    rack: &'a str,
+    now: Instant,
+}
+
+impl TopicReads<'_> {
+    /// The node that a read of the partition goes to: its primary when the
+    /// primary is in the rack, else an in-sync replica in the rack that is
+    /// not paused, else its primary. The partitions of one primary spread over
+    /// the replicas in the rack by partition id.
+    pub fn node(&self, partition_id: u32, primary: u8) -> u8 {
+        let Some(topic) = self.topic else {
+            return primary;
+        };
+        let (cache, rack, now) = (self.cache, self.rack, self.now);
+        if cache.rack_of(primary) == Some(rack)
+            || topic
+                .paused
+                .get(&partition_id)
+                .is_some_and(|until| now < *until)
+        {
+            return primary;
+        }
+        let is_local = |node: u8| {
+            node != primary
+                && cache.rack_of(node) == Some(rack)
+                && cache
+                    .paused_nodes
+                    .get(&node)
+                    .is_none_or(|until| now >= *until)
+        };
+        let members = topic
+            .in_sync
+            .get(&partition_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let count = members
+            .iter()
+            .copied()
+            .filter(|&node| is_local(node))
+            .count();
+        if count == 0 {
+            return primary;
+        }
+        members
+            .iter()
+            .copied()
+            .filter(|&node| is_local(node))
+            .nth(partition_id as usize % count)
+            .unwrap_or(primary)
+    }
+}
+
 /// The partitions below `count` that a balanced send prefers, and whether
 /// every primary was known. It prefers those whose primary `in_rack` places
 /// in the rack of the client, and those whose primary is not known yet, so
@@ -570,13 +538,12 @@ pub fn balanced_partitions(count: u32, in_rack: impl Fn(u32) -> Option<bool>) ->
     (if local { preferred } else { Vec::new() }, known)
 }
 
-/// Takes the due lookup of `due`, which is then due again after
-/// [`RACKS_TTL`].
+/// Takes the due lookup of `due` for [`RACKS_RETRY`].
 fn claim(due: &mut Option<Instant>, now: Instant) -> bool {
     if due.is_some_and(|due| now < due) {
         return false;
     }
-    *due = Some(now + RACKS_TTL);
+    *due = Some(now + RACKS_RETRY);
     true
 }
 
@@ -599,18 +566,23 @@ mod tests {
     fn cache() -> RackCache {
         let (stream_id, topic_id) = ids();
         let mut cache = RackCache::default();
-        cache.set_nodes(BTreeMap::from([
-            (0, "zone-b".to_owned()),
-            (1, RACK.to_owned()),
-            (2, RACK.to_owned()),
-            (3, "zone-c".to_owned()),
-        ]));
+        let now = Instant::now();
+        cache.set_nodes(
+            BTreeMap::from([
+                (0, "zone-b".to_owned()),
+                (1, RACK.to_owned()),
+                (2, RACK.to_owned()),
+                (3, "zone-c".to_owned()),
+            ]),
+            now,
+        );
         cache.set_topic(
             &stream_id,
             &topic_id,
             (0..4)
                 .map(|partition| (partition, vec![0, 1, 2, 3]))
                 .collect(),
+            now,
         );
         cache
     }
@@ -621,7 +593,11 @@ mod tests {
         let cache = cache();
         let now = Instant::now();
         let nodes: Vec<u8> = (0..4)
-            .map(|partition| cache.read_node(RACK, &stream_id, &topic_id, partition, PRIMARY, now))
+            .map(|partition| {
+                cache
+                    .reads(RACK, &stream_id, &topic_id, now)
+                    .node(partition, PRIMARY)
+            })
             .collect();
         assert_eq!(nodes, [1, 2, 1, 2]);
     }
@@ -631,13 +607,17 @@ mod tests {
         let (stream_id, topic_id) = ids();
         let cache = cache();
         let now = Instant::now();
-        assert_eq!(cache.read_node(RACK, &stream_id, &topic_id, 1, 2, now), 2);
+        assert_eq!(cache.reads(RACK, &stream_id, &topic_id, now).node(1, 2), 2);
         assert_eq!(
-            cache.read_node("zone-c", &stream_id, &topic_id, 1, PRIMARY, now),
+            cache
+                .reads("zone-c", &stream_id, &topic_id, now)
+                .node(1, PRIMARY),
             3
         );
         assert_eq!(
-            cache.read_node("zone-d", &stream_id, &topic_id, 1, PRIMARY, now),
+            cache
+                .reads("zone-d", &stream_id, &topic_id, now)
+                .node(1, PRIMARY),
             PRIMARY
         );
     }
@@ -646,14 +626,23 @@ mod tests {
     fn given_a_replica_out_of_sync_when_choosing_should_skip_it() {
         let (stream_id, topic_id) = ids();
         let mut cache = cache();
-        cache.set_topic(&stream_id, &topic_id, HashMap::from([(0, vec![0, 2, 3])]));
         let now = Instant::now();
+        cache.set_topic(
+            &stream_id,
+            &topic_id,
+            HashMap::from([(0, vec![0, 2, 3])]),
+            now,
+        );
         assert_eq!(
-            cache.read_node(RACK, &stream_id, &topic_id, 0, PRIMARY, now),
+            cache
+                .reads(RACK, &stream_id, &topic_id, now)
+                .node(0, PRIMARY),
             2
         );
         assert_eq!(
-            cache.read_node(RACK, &stream_id, &topic_id, 1, PRIMARY, now),
+            cache
+                .reads(RACK, &stream_id, &topic_id, now)
+                .node(1, PRIMARY),
             PRIMARY
         );
     }
@@ -665,21 +654,29 @@ mod tests {
         let now = Instant::now();
         cache.pause_node(1, now);
         assert_eq!(
-            cache.read_node(RACK, &stream_id, &topic_id, 0, PRIMARY, now),
+            cache
+                .reads(RACK, &stream_id, &topic_id, now)
+                .node(0, PRIMARY),
             2
         );
         cache.pause_partitions(&stream_id, &topic_id, &[1], now);
         assert_eq!(
-            cache.read_node(RACK, &stream_id, &topic_id, 1, PRIMARY, now),
+            cache
+                .reads(RACK, &stream_id, &topic_id, now)
+                .node(1, PRIMARY),
             PRIMARY
         );
         let later = now + REPLICA_READ_PAUSE;
         assert_eq!(
-            cache.read_node(RACK, &stream_id, &topic_id, 0, PRIMARY, later),
+            cache
+                .reads(RACK, &stream_id, &topic_id, later)
+                .node(0, PRIMARY),
             1
         );
         assert_eq!(
-            cache.read_node(RACK, &stream_id, &topic_id, 1, PRIMARY, later),
+            cache
+                .reads(RACK, &stream_id, &topic_id, later)
+                .node(1, PRIMARY),
             2
         );
     }
@@ -691,7 +688,7 @@ mod tests {
         let (stream_id, _) = ids();
         let now = Instant::now();
         assert_eq!(
-            cache.read_node(RACK, &stream_id, &other, 0, PRIMARY, now),
+            cache.reads(RACK, &stream_id, &other, now).node(0, PRIMARY),
             PRIMARY
         );
     }
@@ -736,14 +733,27 @@ mod tests {
     }
 
     #[test]
-    fn given_due_claims_when_claiming_should_hand_each_lookup_to_one_caller_per_ttl() {
+    fn given_due_claims_when_claiming_should_hand_each_lookup_to_one_caller_until_it_ends_or_lapses()
+     {
         let mut cache = RackCache::default();
+        let (stream_id, topic_id) = ids();
         let now = Instant::now();
         assert!(cache.claim_nodes(now));
         assert!(!cache.claim_nodes(now));
-        assert!(cache.claim_nodes(now + RACKS_TTL));
-        let (stream_id, topic_id) = ids();
         assert!(cache.claim_topic(&stream_id, &topic_id, now));
         assert!(!cache.claim_topic(&stream_id, &topic_id, now));
+
+        // A lookup that failed, or whose caller left, is due again soon.
+        let retry = now + RACKS_RETRY;
+        assert!(cache.claim_nodes(retry));
+        assert!(cache.claim_topic(&stream_id, &topic_id, retry));
+
+        // A lookup that ended in time stands for the whole TTL.
+        cache.set_nodes(BTreeMap::new(), retry);
+        cache.set_topic(&stream_id, &topic_id, HashMap::new(), retry);
+        assert!(!cache.claim_nodes(retry + RACKS_RETRY));
+        assert!(!cache.claim_topic(&stream_id, &topic_id, retry + RACKS_RETRY));
+        assert!(cache.claim_nodes(retry + RACKS_TTL));
+        assert!(cache.claim_topic(&stream_id, &topic_id, retry + RACKS_TTL));
     }
 }

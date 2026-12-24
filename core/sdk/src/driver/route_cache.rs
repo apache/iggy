@@ -92,6 +92,9 @@ struct Entry {
     /// Orders the entries for eviction.
     lookup: u64,
     looked_up_at: Instant,
+    /// When the primary of the route last answered a call routed to this
+    /// partition, `None` before the first reply.
+    answered_at: Option<Instant>,
 }
 
 impl Entry {
@@ -235,6 +238,20 @@ impl RouteCache {
         let _: Option<Instant> = self.answered.insert(replica, Instant::now());
     }
 
+    /// Renews the route of `key` as a hint of [`TopicPrimaries::fresh_primary`]
+    /// after its primary `replica` answered a call routed to that partition.
+    pub(crate) fn confirm_partition(&mut self, key: &PartitionKey, replica: u8) {
+        if let Some(entry) = self
+            .streams
+            .get_mut(&key.stream_id)
+            .and_then(|topics| topics.get_mut(&key.topic_id))
+            .and_then(|routes| routes.get_mut(&key.partition_id))
+            .filter(|entry| entry.cached.route.primary_replica == replica)
+        {
+            entry.answered_at = Some(Instant::now());
+        }
+    }
+
     /// The first replica to ask and the current session’s refusal token. A new refusal supersedes the token, so a lookup already in flight cannot clear it.
     pub(crate) fn lookup_hint(&self, key: &PartitionKey, fence: u64) -> (Option<u8>, Option<u64>) {
         self.entry(key)
@@ -301,6 +318,7 @@ impl RouteCache {
                     ask_first: refused.map(|_| route.primary_replica),
                     lookup: self.lookups,
                     looked_up_at: Instant::now(),
+                    answered_at: None,
                 },
             );
         if let Some(replaced) = replaced {
@@ -491,28 +509,14 @@ impl RouteCache {
         self.streams.get(stream_id)?.get(topic_id)
     }
 
-    /// The primary of the cached route of a partition when its lookup or its
-    /// primary's last reply came within `max_age`, else `None`. A read in the
-    /// rack of the client or a balanced send takes it as a hint only, and
-    /// treating an older route as unknown makes a balanced send learn the
-    /// primary again after a failover instead of staying on the first that
-    /// answered. The call itself still routes by its own lookup.
-    pub(crate) fn cached_primary(
+    /// The cached routes of one topic, found once for all the partitions
+    /// that a read or a send picks among.
+    pub(crate) fn primaries(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
-        partition_id: u32,
-        max_age: Duration,
-    ) -> Option<u8> {
-        let entry = self.topic(stream_id, topic_id)?.get(&partition_id)?;
-        let primary = entry.cached.route.primary_replica;
-        let fresh_since = self
-            .answered
-            .get(&primary)
-            .map_or(entry.looked_up_at, |answered| {
-                (*answered).max(entry.looked_up_at)
-            });
-        (fresh_since.elapsed() <= max_age).then_some(primary)
+    ) -> TopicPrimaries<'_> {
+        TopicPrimaries(self.topic(stream_id, topic_id))
     }
 
     /// The cached route of a partition, also a stale one.
@@ -541,6 +545,41 @@ impl RouteCache {
             .map_or(looked_up_at, |answered| (*answered).max(looked_up_at))
             .elapsed()
             <= ROUTE_IDLE_MAX
+    }
+}
+
+/// The primaries of the cached routes of one topic, as hints only: the call
+/// itself still routes by its own lookup.
+pub struct TopicPrimaries<'a>(Option<&'a TopicRoutes>);
+
+impl TopicPrimaries<'_> {
+    /// The primary of the cached route of a partition, of any age. A read in
+    /// the rack of the client takes it, because the replica validates the
+    /// route of the read and a moved primary marks it stale.
+    pub(crate) fn primary(&self, partition_id: u32) -> Option<u8> {
+        self.0?
+            .get(&partition_id)
+            .map(|entry| entry.cached.route.primary_replica)
+    }
+
+    /// [`Self::primary`] while the lookup of the route, or the last reply of
+    /// its primary to a call routed to this partition, came within `max_age`
+    /// before `now`, else `None`. A balanced send prefers the partitions by
+    /// it, and an older route counts as unknown, so a send goes there again
+    /// and learns of a primary that moved into the rack of the client. A reply
+    /// for another partition of the same primary tells nothing of this one.
+    pub(crate) fn fresh_primary(
+        &self,
+        partition_id: u32,
+        max_age: Duration,
+        now: Instant,
+    ) -> Option<u8> {
+        let entry = self.0?.get(&partition_id)?;
+        let fresh_since = entry.answered_at.map_or(entry.looked_up_at, |answered| {
+            answered.max(entry.looked_up_at)
+        });
+        (now.saturating_duration_since(fresh_since) <= max_age)
+            .then_some(entry.cached.route.primary_replica)
     }
 }
 
@@ -965,6 +1004,48 @@ mod tests {
 
         assert_eq!(cache.merge(&partition, route, FENCE), Some(route));
         assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), Some(route));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_reply_for_another_partition_of_its_primary_when_balancing_should_age_the_route_from_its_own_lookup()
+     {
+        const MAX_AGE: Duration = Duration::from_secs(30);
+        let (mut cache, route) = cached(5, 2);
+        let partition = key(PARTITION_ID);
+        let neighbor = key(PARTITION_ID + 1);
+        tokio::time::advance(MAX_AGE).await;
+        cache.merge(&neighbor, route, FENCE).unwrap();
+        cache.confirm(route.primary_replica);
+        cache.confirm_partition(&neighbor, route.primary_replica);
+        tokio::time::advance(MAX_AGE).await;
+
+        let fresh = |routes: &RouteCache, partition_id| {
+            routes
+                .primaries(&partition.stream_id, &partition.topic_id)
+                .fresh_primary(partition_id, MAX_AGE, Instant::now())
+        };
+        assert_eq!(fresh(&cache, PARTITION_ID + 1), Some(route.primary_replica));
+        assert_eq!(
+            fresh(&cache, PARTITION_ID),
+            None,
+            "a reply for another partition says nothing of where this one moved"
+        );
+        assert_eq!(
+            cache
+                .primaries(&partition.stream_id, &partition.topic_id)
+                .primary(PARTITION_ID),
+            Some(route.primary_replica),
+            "a read in the rack takes a route of any age"
+        );
+
+        cache.confirm_partition(&partition, route.primary_replica + 1);
+        assert_eq!(
+            fresh(&cache, PARTITION_ID),
+            None,
+            "another primary answered"
+        );
+        cache.confirm_partition(&partition, route.primary_replica);
+        assert_eq!(fresh(&cache, PARTITION_ID), Some(route.primary_replica));
     }
 
     #[tokio::test(start_paused = true)]

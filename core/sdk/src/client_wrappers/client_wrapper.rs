@@ -543,23 +543,37 @@ impl ClientWrapper {
         topic: &Identifier,
         partitions: &[u32],
     ) -> Result<Vec<Vec<u32>>, IggyError> {
+        self.readiness_groups_of(stream, topic, partitions, false)
+            .await
+    }
+
+    /// [`Self::readiness_groups`] of a reader whose fetches all need the primary when
+    /// `on_primary`, such as a consumer group's. It groups by primary alone, also with a client
+    /// rack.
+    pub(crate) async fn readiness_groups_of(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions: &[u32],
+        on_primary: bool,
+    ) -> Result<Vec<Vec<u32>>, IggyError> {
         match self {
             Self::Tcp(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Quic(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::WebSocket(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
@@ -569,7 +583,7 @@ impl ClientWrapper {
                         .client
                         .read()
                         .await
-                        .readiness_groups(stream, topic, partitions),
+                        .readiness_groups_of(stream, topic, partitions, on_primary),
                 )
                 .await
             }

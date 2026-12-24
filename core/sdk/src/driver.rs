@@ -392,36 +392,43 @@ impl OperationDriver {
     }
 
     /// The partitions grouped by primary and by the node that reads them,
-    /// and split to fit one wait request each. Without a client rack that
-    /// node is the primary. Each group keeps the order of `partitions`, and
-    /// the first failed lookup in that order is the error.
+    /// and split to fit one wait request each. That node is the primary
+    /// without a client rack, and for a reader whose fetches all need the
+    /// primary (`on_primary`), such as a consumer group's, which so skips the
+    /// rack lookups. Each group keeps the order of `partitions`, and the first
+    /// failed lookup in that order is the error.
     pub(crate) async fn readiness_groups(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
         partitions: &[u32],
+        on_primary: bool,
     ) -> Result<Vec<Vec<u32>>, IggyError> {
         let lineage = self.session.operation_lineage().lineage();
-        // The reader groups by primary only to size and place requests, and
-        // reads each partition in its rack, so an idle cached route serves.
+        let rack = self.client_rack.as_deref().filter(|_| !on_primary);
+        // A reader in a rack groups by primary only to size and place
+        // requests, and reads each partition in its rack, so an idle cached
+        // route serves.
         let routes = self
             .routes_of(
                 stream_id,
                 topic_id,
                 partitions,
                 lineage,
-                (operation_deadline(), self.client_rack.is_some()),
+                (operation_deadline(), rack.is_some()),
             )
             .await?;
-        self.refresh_racks(stream_id, topic_id).await;
+        if rack.is_some() {
+            self.refresh_racks(stream_id, topic_id).await;
+        }
         let mut endpoints = std::collections::BTreeMap::<(u8, u8), Vec<u32>>::new();
         let racks = self.racks();
-        let now = Instant::now();
+        let reads = rack.map(|rack| racks.reads(rack, stream_id, topic_id, Instant::now()));
         for (&partition_id, route) in partitions.iter().zip(routes) {
             let primary = route.primary_replica;
-            let reader = self.client_rack.as_deref().map_or(primary, |rack| {
-                racks.read_node(rack, stream_id, topic_id, partition_id, primary, now)
-            });
+            let reader = reads
+                .as_ref()
+                .map_or(primary, |reads| reads.node(partition_id, primary));
             endpoints
                 .entry((primary, reader))
                 .or_default()
@@ -490,17 +497,16 @@ impl OperationDriver {
         if let Some(limit) = self.links.reply_body_limit() {
             fit_fetch_reply(&mut request, limit)?;
         }
-        let progress_poll = request.needs_primary();
+        // A group fetch needs the primary, but moves and reads no stored
+        // offset, so it goes out again after a lost reply.
+        let progress_poll = request.auto_commit
+            || request
+                .targets
+                .iter()
+                .any(|target| target.strategy.kind == WirePollingStrategy::next().kind);
         with_deadline(deadline, async {
             if !request.needs_primary() {
-                // Bound the refresh so a silent metadata primary cannot consume
-                // the fetch's budget: the fetch reads with the last known racks,
-                // which a later refresh updates, rather than failing on the
-                // slow lookup.
-                let refresh_by = Instant::now()
-                    .checked_add(racks::RACKS_REFRESH_BUDGET)
-                    .map_or(deadline, |by| by.min(deadline));
-                with_deadline(refresh_by, self.refresh_racks(&stream_id, &topic_id)).await;
+                self.refresh_racks(&stream_id, &topic_id).await;
             }
             // The choice of the replica follows the wait for the slot, so it
             // sees the pauses that other reads set meanwhile.
@@ -531,7 +537,7 @@ impl OperationDriver {
                         ..call(FETCH_MESSAGES_FROM_REPLICA_CODE)
                     };
                     if let Some(reply) = self
-                        .read_on_replica(call, replica, (&stream_id, &topic_id))
+                        .read_on_replica(call, replica, (&stream_id, &topic_id), &request)
                         .await?
                     {
                         return Ok(reply);
@@ -551,13 +557,15 @@ impl OperationDriver {
         .await
     }
 
-    /// The one attempt of a read in the rack of the client on `replica`, or
-    /// `None` when the primary reads instead. Only a failure that the
+    /// The one attempt of `request` in the rack of the client on `replica`,
+    /// or `None` when the primary reads instead. Only a failure that the
     /// replica can cause pauses it: a refused session, or a session that
     /// changed meanwhile, tells nothing about it, and a read that began with
-    /// less than the reply margin left was never sent. A read that was sent
-    /// and got no reply by its deadline does pause the replica, so a silent
-    /// replica stops taking rack reads.
+    /// less than the reply margin left was never sent. A replica refuses as
+    /// not accepted only until its metadata catches up, so that refusal does
+    /// not pause it either. A read that was sent and got no reply by its
+    /// deadline does pause the replica, so a silent replica stops taking rack
+    /// reads.
     ///
     /// A failure of the topic or the user, which the primary answers the same
     /// way, pauses only the partitions of the request instead of the whole
@@ -567,29 +575,28 @@ impl OperationDriver {
         call: Call,
         replica: u8,
         (stream_id, topic_id): (&Identifier, &Identifier),
+        request: &FetchMessagesRequest,
     ) -> Result<Option<CallReply>, IggyError> {
         let session = self.session.epoch();
         let last_attempt = call.attempt_deadline();
-        let partitions: Vec<u32> = call.fetch.as_ref().map_or_else(Vec::new, |fetch| {
-            fetch
-                .targets
-                .iter()
-                .map(|target| target.partition_id)
-                .collect()
-        });
         let started = Instant::now();
-        let error = match self.drive_with_retries(call, Attempts::Once).await {
+        let failure = match self.drive_with_retries(call, Attempts::Once).await {
             Ok(reply) => return Ok(Some(reply)),
-            Err(failure) => failure.error,
+            Err(failure) => failure,
         };
         if let Some(stopped) = self.stopped() {
             return Err(stopped);
         }
+        let error = failure.error;
         if ends_every_call(&error) {
             return Err(error);
         }
         let epoch = self.session.epoch();
         if refuses_session(&error)
+            || matches!(
+                failure.cause.as_deref(),
+                Some(IggyError::TransientNotAccepted)
+            )
             || started >= last_attempt
             || (epoch.fence, epoch.lineage) != (session.fence, session.lineage)
         {
@@ -603,6 +610,11 @@ impl OperationDriver {
             debug!(
                 "Replica {replica} refused a read of topic: {topic_id}, stream: {stream_id} in the rack of the client: {error}. Its partitions read from their primaries for a while."
             );
+            let partitions: Vec<u32> = request
+                .targets
+                .iter()
+                .map(|target| target.partition_id)
+                .collect();
             self.racks()
                 .pause_partitions(stream_id, topic_id, &partitions, now);
         } else {
@@ -1589,6 +1601,9 @@ impl OperationDriver {
                 call.uncertain = true;
                 Err(Next::Pause)
             }
+            // The replica answered, so the refusal ends the read there rather
+            // than expiring it, and the primary reads at once.
+            IggyError::TransientNotAccepted if call.reads_in_rack() => Err(Next::Fail(error)),
             IggyError::TransientNotAccepted => {
                 call.refusal = error;
                 call.settle_sent();
@@ -1712,12 +1727,15 @@ impl OperationDriver {
         }
     }
 
-    /// Keeps the routes of the primary that answered `call` on `hop` usable.
+    /// Keeps the routes of the primary that answered `call` on `hop` usable,
+    /// and the route of the partition of the call a fresh hint.
     fn confirm_route(&self, call: &Call, hop: &Hop) {
-        if call.partition.is_some()
+        if let Some(partition) = &call.partition
             && let Some(route) = &hop.route
         {
-            self.routes().confirm(route.primary_replica);
+            let mut routes = self.routes();
+            routes.confirm(route.primary_replica);
+            routes.confirm_partition(&partition.key, route.primary_replica);
         }
     }
 

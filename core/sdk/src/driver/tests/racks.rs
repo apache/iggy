@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::driver::racks::{RACKS_REFRESH_BUDGET, RACKS_TTL};
 use crate::quic::quic_client::QuicClient;
 use crate::websocket::websocket_client::WebSocketClient;
 use iggy_binary_protocol::WireName;
@@ -101,7 +102,7 @@ impl Fixture {
 
     async fn groups(&self, partitions: &[u32]) -> Vec<Vec<u32>> {
         self.driver
-            .readiness_groups(&self.stream_id, &self.topic_id, partitions)
+            .readiness_groups(&self.stream_id, &self.topic_id, partitions, false)
             .await
             .unwrap()
     }
@@ -117,14 +118,10 @@ impl Fixture {
     /// The node that reads `partition_id` now, which is [`PRIMARY`] while
     /// [`LOCAL`] is paused.
     fn read_node(&self, partition_id: u32) -> u8 {
-        self.driver.racks().read_node(
-            CLIENT_RACK,
-            &self.stream_id,
-            &self.topic_id,
-            partition_id,
-            PRIMARY,
-            Instant::now(),
-        )
+        self.driver
+            .racks()
+            .reads(CLIENT_RACK, &self.stream_id, &self.topic_id, Instant::now())
+            .node(partition_id, PRIMARY)
     }
 }
 
@@ -194,7 +191,7 @@ async fn given_no_client_rack_when_grouping_and_fetching_should_read_from_the_pr
     let f = Fixture::new().await;
     assert_eq!(
         f.driver
-            .readiness_groups(&f.stream_id, &f.topic_id, &[LAGGING, PARTITION_ID])
+            .readiness_groups(&f.stream_id, &f.topic_id, &[LAGGING, PARTITION_ID], false)
             .await
             .unwrap(),
         [vec![LAGGING, PARTITION_ID]]
@@ -560,4 +557,89 @@ async fn given_a_client_rack_when_balancing_sends_should_prefer_primaries_in_it_
             .await,
         [0, 1, 2, 3]
     );
+}
+
+#[tokio::test]
+async fn given_a_replica_whose_metadata_lags_when_fetching_should_read_from_the_primary_without_pausing_it()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    f.cluster.script(
+        &endpoint(LOCAL),
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
+        [Answer::Refuse(IggyError::TransientNotAccepted)],
+    );
+    let request = fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0));
+
+    f.driver.fetch_messages(&request).await.unwrap();
+
+    assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+    assert_eq!(f.read_node(PARTITION_ID), LOCAL);
+    f.driver.fetch_messages(&request).await.unwrap();
+    assert_eq!(
+        endpoints(&f.replica_reads()),
+        [endpoint(LOCAL), endpoint(LOCAL)]
+    );
+    assert_eq!(f.primary_reads().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_primary_that_answered_nothing_for_longer_than_the_racks_ttl_when_fetching_should_still_read_in_the_rack()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    sleep(RACKS_TTL + Duration::from_secs(1)).await;
+
+    f.driver
+        .fetch_messages(&fetch(
+            [PARTITION_ID],
+            false,
+            &WirePollingStrategy::offset(0),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(endpoints(&f.replica_reads()), [endpoint(LOCAL)]);
+    assert!(f.primary_reads().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_silent_metadata_primary_when_balancing_sends_or_grouping_reads_should_wait_at_most_the_refresh_budget()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    sleep(RACKS_TTL).await;
+    let metadata_primary = endpoint(f.driver.links.metadata_primary().unwrap());
+    for code in [GET_NODE_RACKS_CODE, GET_PARTITIONS_CODE] {
+        f.cluster.unscript(&metadata_primary, code);
+        f.cluster
+            .script(&metadata_primary, code, repeat_n(Answer::Silence, ENDLESS));
+    }
+
+    let started = Instant::now();
+    f.driver
+        .balanced_partitions(&f.stream_id, &f.topic_id, ROUTE.partitions_count)
+        .await;
+    assert!(started.elapsed() <= RACKS_REFRESH_BUDGET, "a balanced send");
+
+    let started = Instant::now();
+    assert_eq!(f.groups(&[PARTITION_ID]).await, [vec![PARTITION_ID]]);
+    assert!(started.elapsed() <= RACKS_REFRESH_BUDGET, "a rack reader");
+    assert_eq!(f.cluster.count(GET_PARTITIONS_CODE), 2);
+}
+
+#[tokio::test]
+async fn given_a_reader_whose_fetches_need_the_primary_when_grouping_should_group_by_primary_without_a_rack_lookup()
+ {
+    let f = Fixture::in_rack().await;
+
+    let groups = f
+        .driver
+        .readiness_groups(&f.stream_id, &f.topic_id, &[LAGGING, PARTITION_ID], true)
+        .await
+        .unwrap();
+
+    assert_eq!(groups, [vec![LAGGING, PARTITION_ID]]);
+    assert_eq!(f.cluster.count(GET_NODE_RACKS_CODE), 0);
+    assert_eq!(f.cluster.count(GET_PARTITIONS_CODE), 0);
 }
