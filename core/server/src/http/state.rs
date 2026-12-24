@@ -39,7 +39,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
 use configs::cluster::MAX_CLUSTER_REPLICAS;
 use configs::server::ServerConfig;
-use consensus::MetadataHandle;
+use consensus::{Consensus, MetadataHandle};
 use futures::channel::oneshot;
 use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
 use iggy_common::{ClusterIdentity, ClusterMetadata, IggyError, IggyTimestamp};

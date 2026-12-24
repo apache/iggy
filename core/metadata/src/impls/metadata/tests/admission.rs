@@ -1562,12 +1562,19 @@ fn given_retained_source_primary_when_transition_cuts_or_confirms_should_reject_
 
     // Entering the target epoch as the target primary (node 0 at view 4 over 4 members) restores it.
     let target = consensus::GroupConfiguration::try_from(&cut.target).expect("target config");
-    metadata
-        .consensus
-        .as_ref()
-        .expect("consensus")
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    consensus
         .enter_configuration_in_place(target, 4)
         .expect("enters target epoch");
+    assert!(
+        !metadata.is_applied_settled_primary(),
+        "the superblock does not hold the target epoch yet"
+    );
+    let state = consensus.vsr_state(0, 0);
+    consensus.mark_superblock_durable(state.view, state.log_view);
+    consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
+    consensus.mark_storage_recovery_durable(state.storage_recovering);
+    consensus.mark_history_certificate_durable(state.history_certificate());
     assert!(metadata.is_applied_settled_primary());
     assert!(metadata.applied_frontier().applied_settled_primary_hint());
 }

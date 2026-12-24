@@ -1199,6 +1199,11 @@ fn given_a_started_view_when_its_head_is_unapplied_should_report_the_view_start_
         "op 3 can be a write that the old view acknowledged, and \
          commit_min == commit_max does not cover it"
     );
+    assert!(
+        !crate::is_settled_primary(&consensus),
+        "the superblock does not hold the started view yet"
+    );
+    consensus.mark_superblock_durable(consensus.view(), consensus.log_view());
     assert!(crate::is_settled_primary(&consensus));
     assert!(!crate::is_applied_settled_primary(&consensus));
 

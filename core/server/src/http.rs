@@ -24,6 +24,7 @@
 
 mod admission;
 mod error;
+mod external_auth;
 mod extractor;
 mod forward;
 mod handlers;
