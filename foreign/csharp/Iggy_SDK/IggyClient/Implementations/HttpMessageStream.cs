@@ -284,11 +284,6 @@ public partial class HttpMessageStream : IIggyClient
             var context = _groupState.SendContext(key, partitionId)
                           ?? await DiscoverSendContextAsync(streamId, topicId, partitionId, token);
             deadline ??= TransientHttpRetryHandler.NewDeadline();
-            if (refusal is not null && Environment.TickCount64 >= deadline)
-            {
-                throw refusal;
-            }
-
             var request = new MessageSendRequest
             {
                 StreamId = streamId,
@@ -302,6 +297,12 @@ public partial class HttpMessageStream : IIggyClient
                 $"/streams/{request.StreamId}/topics/{request.TopicId}/messages");
             post.Content = new StringContent(json, Encoding.UTF8, "application/json");
             post.Options.Set(TransientHttpRetryHandler.Deadline, deadline.Value);
+            // A large batch can take the rest of the budget to serialize, and the retry handler sends the first
+            // attempt at once.
+            if (refusal is not null && Environment.TickCount64 >= deadline)
+            {
+                throw refusal;
+            }
 
             var response = await _httpClient.SendAsync(post, token);
 
