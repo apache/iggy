@@ -138,7 +138,6 @@ where
             materialization_missing: false,
             recovered_log_view: None,
             pending_persisted_acks: RefCell::new(BTreeMap::new()),
-            unsynced_required: RefCell::new(VecDeque::new()),
             acknowledged_op: Cell::new(0),
             repair: None,
             gap_ticks: Cell::new(0),

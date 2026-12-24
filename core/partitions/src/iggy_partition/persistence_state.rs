@@ -37,7 +37,7 @@ use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use server_common::{Message, SegmentStorage};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1356,29 +1356,21 @@ where
         true
     }
 
-    /// Remember `op` until the WAL makes it durable when its prepare needs
-    /// persistence. A resubmitted op replaces every later one, which the WAL
-    /// truncated before it took `op` again.
+    /// Have the WAL remember `op` until it makes it durable when its prepare
+    /// needs persistence.
     fn note_submitted(&self, persistence: &PartitionPersistence, op: u64, operation: Operation) {
-        if !self.requires_persistence(operation) {
-            return;
+        if self.requires_persistence(operation) {
+            persistence.note_required(op);
         }
-        let Some(checksum) = persistence.checksum(op) else {
-            return;
-        };
-        let mut unsynced = self.unsynced_required.borrow_mut();
-        let _: Option<u64> = first_unsynced(&mut unsynced, persistence);
-        while unsynced.back().is_some_and(|&(held, _)| held >= op) {
-            let _: Option<(u64, u128)> = unsynced.pop_back();
-        }
-        unsynced.push_back((op, checksum));
     }
 
     /// The highest op through which the WAL holds every op that needs
     /// persistence durable, `None` when it holds all of them.
     pub(super) fn synced_required_through(&self) -> Option<u64> {
-        let persistence = self.persistence.as_ref()?;
-        first_unsynced(&mut self.unsynced_required.borrow_mut(), persistence).map(|op| op - 1)
+        self.persistence
+            .as_ref()?
+            .first_unsynced_required()
+            .map(|op| op - 1)
     }
 
     pub(super) fn persist_repaired_prefix(&self) {
@@ -1611,21 +1603,4 @@ where
 /// store may commit with its append still queued behind the checkpoint.
 pub(super) fn passes_checkpoint(header: &PrepareHeader) -> bool {
     header.operation == Operation::StoreConsumerOffset
-}
-
-/// Drop the entries of `unsynced` that the WAL made durable, truncated or
-/// reset, and return the first op left. An entry the WAL no longer holds
-/// with its checksum names history this replica does not have any more.
-fn first_unsynced(
-    unsynced: &mut VecDeque<(u64, u128)>,
-    persistence: &PartitionPersistence,
-) -> Option<u64> {
-    let durable = persistence.durable_op();
-    while let Some(&(op, checksum)) = unsynced.front() {
-        if op > durable && persistence.checksum(op) == Some(checksum) {
-            return Some(op);
-        }
-        let _: Option<(u64, u128)> = unsynced.pop_front();
-    }
-    None
 }

@@ -378,6 +378,9 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     queue: RefCell<VecDeque<Mutation<S>>>,
     offset_files: RetainedOffsetFiles<S::File>,
     accepted: RefCell<AcceptedPrepares>,
+    /// Ops whose prepares need persistence, with the checksum this WAL took,
+    /// in op order, from the oldest one it may not hold durable yet.
+    unsynced_required: RefCell<VecDeque<(u64, u128)>>,
     // Published with written_head so readers never borrow the journal across writer I/O.
     segment_references: RefCell<BTreeMap<u64, SegmentReference>>,
     accepted_head: Cell<u64>,
@@ -639,6 +642,19 @@ struct AcceptedPrepares {
 }
 
 impl AcceptedPrepares {
+    /// The history a WAL recovered above its checkpoint at `base`.
+    fn recovered(base: u64, prepares: &[Message<PrepareHeader>]) -> Self {
+        let mut checksums = VecDeque::with_capacity(prepares.len());
+        checksums.extend(
+            prepares
+                .iter()
+                .map(Message::header)
+                .filter(|header| header.op > base)
+                .map(|header| header.checksum),
+        );
+        Self { base, checksums }
+    }
+
     /// The last accepted op, or the base when none is.
     fn head(&self) -> u64 {
         u64::try_from(self.checksums.len()).map_or(u64::MAX, |count| self.base + count)
@@ -839,17 +855,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         )
         .await?;
         let prepares = merge_recovered_logs(&mut logs).await?;
-        let mut accepted = AcceptedPrepares {
-            base: logs.data.checkpoint_op(),
-            checksums: VecDeque::with_capacity(prepares.len()),
-        };
-        accepted.checksums.extend(
-            prepares
-                .iter()
-                .map(Message::header)
-                .filter(|header| header.op > accepted.base)
-                .map(|header| header.checksum),
-        );
+        let accepted = AcceptedPrepares::recovered(logs.data.checkpoint_op(), &prepares);
         let head = accepted.head();
         let journal = &logs.data;
         let checkpoint = journal.checkpoint_op();
@@ -895,6 +901,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             queue: RefCell::new(VecDeque::new()),
             offset_files: RetainedOffsetFiles::default(),
             accepted: RefCell::new(accepted),
+            unsynced_required: RefCell::new(VecDeque::new()),
             queued_bytes: PendingBytes::default(),
             in_flight_bytes: PendingBytes::default(),
             waiters: RefCell::new(Vec::new()),
@@ -1122,6 +1129,37 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     /// failed nor retired.
     pub fn is_durable_through(&self, op: u64) -> bool {
         self.is_written_through(op) && op <= self.durable_head.get()
+    }
+
+    /// Remember `op`, whose prepare needs persistence, until the WAL makes it
+    /// durable. A resubmitted op replaces every later one, which the WAL
+    /// truncated before it took `op` again.
+    pub(crate) fn note_required(&self, op: u64) {
+        let Some(checksum) = self.checksum(op) else {
+            return;
+        };
+        let _: Option<u64> = self.first_unsynced_required();
+        let mut unsynced = self.unsynced_required.borrow_mut();
+        while unsynced.back().is_some_and(|&(held, _)| held >= op) {
+            let _: Option<(u64, u128)> = unsynced.pop_back();
+        }
+        unsynced.push_back((op, checksum));
+    }
+
+    /// The first op that needs persistence and is not durable yet. Drops the
+    /// entries the WAL made durable, truncated or reset on the way: an entry
+    /// the WAL no longer holds with its checksum names history this replica
+    /// does not have any more.
+    pub(crate) fn first_unsynced_required(&self) -> Option<u64> {
+        let durable = self.durable_op();
+        let mut unsynced = self.unsynced_required.borrow_mut();
+        while let Some(&(op, checksum)) = unsynced.front() {
+            if op > durable && self.checksum(op) == Some(checksum) {
+                return Some(op);
+            }
+            let _: Option<(u64, u128)> = unsynced.pop_front();
+        }
+        None
     }
 
     /// Reports the queued and in-flight bytes of this WAL to `reserve` as

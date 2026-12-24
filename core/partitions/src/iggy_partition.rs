@@ -313,9 +313,6 @@ where
     pub(crate) materialization_missing: bool,
     recovered_log_view: Option<u32>,
     pending_persisted_acks: RefCell<BTreeMap<u64, PrepareHeader>>,
-    /// Ops whose prepares need persistence, with the checksum the WAL took,
-    /// in op order, from the oldest one the WAL may not hold durable yet.
-    unsynced_required: RefCell<VecDeque<(u64, u128)>>,
     /// Without a WAL, an install must still preserve ops admitted to an ack.
     pub(crate) acknowledged_op: Cell<u64>,
     /// In-flight journal repair session. Boxed like the other session state of
