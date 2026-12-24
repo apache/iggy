@@ -147,7 +147,8 @@ pub struct CommitReplyEntry {
     /// Bit 0, [`Self::STORAGE_RECOVERING`]: the sender may hold less than it
     /// acknowledged and takes no primaryship handoff. Bit 1,
     /// [`Self::ACKS_FENCED`]: the sender voted in a higher view and
-    /// acknowledges nothing in this one, so it keeps no write quorum alive.
+    /// acknowledges nothing in this one, so it keeps no write quorum alive,
+    /// and a leaving or overloaded primary hands it no partition.
     /// Bit 2, [`Self::LEAVING`], excludes the sender from primary handoff.
     /// Bit 3, [`Self::COPY_UNAVAILABLE`], excludes a partition copy from in-sync reports.
     pub flags: u8,
