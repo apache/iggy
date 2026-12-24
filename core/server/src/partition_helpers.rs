@@ -1463,11 +1463,10 @@ async fn load_consensus(
         wal_directory,
     )
     .await?;
-    let resolved = placement.recover_group(resolved, &recovered.0);
+    let (resolved, durable_view) =
+        placement.restored_group(resolved, &recovered.0, recovered_state.as_ref());
     let staging_learner = resolved.learners.is_some();
     let view_floor = resolved.view_floor;
-    let durable_view =
-        durable_view_for_epoch(recovered_state.as_ref(), resolved.configuration.epoch());
 
     // WAL replay can restore local prepares, but a clustered replica still needs to learn the current view.
     let join = if replica_count > 1 {

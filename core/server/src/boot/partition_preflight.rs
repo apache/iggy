@@ -18,9 +18,9 @@
 use super::recovery::{refuse_retired_durability, refuse_unreadable_topics};
 use super::topology::TcpTopology;
 use crate::partition_helpers::{
-    GroupPlacement, StorageDates, decode_partition_superblock, history_record_pending, keeps_chain,
-    partition_initialization_path, partition_retirement_fence, prepare_history_missing,
-    read_anchors, validate_recorded_group,
+    GroupPlacement, ResolvedGroup, StorageDates, decode_partition_superblock,
+    history_record_pending, keeps_chain, partition_initialization_path, partition_retirement_fence,
+    prepare_history_missing, read_anchors, validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -100,6 +100,28 @@ enum Verdict {
     Deferred(&'static str),
     Fenced,
     Unmaterialized,
+}
+
+/// The superblock of a copy, and the group that boot resolves for it from
+/// that record and committed metadata.
+struct RecordedGroup {
+    state: Option<VsrState>,
+    resolved: ResolvedGroup,
+}
+
+impl RecordedGroup {
+    /// The log view that boot restores the copy at once its WAL in
+    /// `persistence` reopened, which that WAL must certify.
+    fn required_log_view(
+        &self,
+        placement: &GroupPlacement,
+        persistence: &PartitionPersistence<ReadOnlyStorage>,
+        created_view: u32,
+    ) -> u32 {
+        let (_, durable_view) =
+            placement.restored_group(self.resolved.clone(), persistence, self.state.as_ref());
+        durable_view.map_or(created_view, |(_, log_view)| log_view)
+    }
 }
 
 struct LocatedCopy {
@@ -287,7 +309,7 @@ impl Preflight<'_> {
             ControlFlow::Break(verdict) => return Ok(verdict),
             ControlFlow::Continue(located) => located,
         };
-        let state = self.superblock(&located.effective, copy, placement).await?;
+        let recorded = self.superblock(&located.effective, copy, placement).await?;
         if initialized && keeps_chain(copy.runtime.topic) {
             let entries = located
                 .storage
@@ -313,20 +335,13 @@ impl Preflight<'_> {
         .await
         .map_err(RefusalReason::MaterializationRecord)?;
         let wal = self
-            .open_wal(
-                copy,
-                &located,
-                machines,
-                placement.replica_count(),
-                state.as_ref(),
-                missing,
-            )
+            .open_wal(copy, &located, machines, placement, &recorded, missing)
             .await?;
         let verdict = self
             .inspect_files(
                 copy,
                 &located,
-                state.as_ref(),
+                recorded.state.as_ref(),
                 &wal,
                 initialized,
                 placement.replica_count(),
@@ -468,8 +483,8 @@ impl Preflight<'_> {
         copy: &OwnedCopy,
         located: &LocatedCopy,
         machines: &mut StateMachines,
-        replicas: u8,
-        recovered: Option<&VsrState>,
+        placement: &GroupPlacement,
+        recorded: &RecordedGroup,
         missing: bool,
     ) -> Result<WalFacts, RefusalReason> {
         let OwnedCopy {
@@ -523,8 +538,8 @@ impl Preflight<'_> {
         if missing {
             return Err(RefusalReason::MaterializationMissing);
         }
-        let required = recovered.map_or(metadata.created_view, |state| state.log_view);
-        if (recovered.is_some() || persistence.head() != 0)
+        let required = recorded.required_log_view(placement, &persistence, metadata.created_view);
+        if (recorded.state.is_some() || persistence.head() != 0)
             && persistence
                 .certified_log_view()
                 .is_none_or(|view| view < required)
@@ -546,9 +561,9 @@ impl Preflight<'_> {
             copy.linked,
         )
         .map_err(RefusalReason::Replay)?;
-        let commit_max = recovered.map_or(0, |state| state.commit_max);
+        let commit_max = recorded.state.as_ref().map_or(0, |state| state.commit_max);
         let head = persistence.head();
-        if replicas == 1 && commit_max > head {
+        if placement.replica_count() == 1 && commit_max > head {
             if metadata.configuration_epoch == 0
                 && runtime.topic.durability.is_persisted()
                 && runtime.topic.consumer_offset_durability.is_persisted()
@@ -560,7 +575,7 @@ impl Preflight<'_> {
                 PartitionCopy(*namespace)
             );
         }
-        let proven_commit = persistence.replay_commit(&prepares, replicas);
+        let proven_commit = persistence.replay_commit(&prepares, placement.replica_count());
         Ok(WalFacts {
             head,
             proven_commit: proven_commit.max(commit_max),
@@ -686,7 +701,7 @@ impl Preflight<'_> {
         directory: &Path,
         copy: &OwnedCopy,
         placement: &GroupPlacement,
-    ) -> Result<Option<VsrState>, RefusalReason> {
+    ) -> Result<RecordedGroup, RefusalReason> {
         let metadata = &copy.metadata;
         let contents = PingPongSuperblock::inspect(directory)
             .await
@@ -707,7 +722,7 @@ impl Preflight<'_> {
             metadata.created_view,
         )
         .map_err(|error| RefusalReason::Superblock(Box::new(error)))?;
-        let _resolved = validate_recorded_group(
+        let resolved = validate_recorded_group(
             &directory.to_string_lossy(),
             state.as_ref(),
             copy.namespace,
@@ -717,7 +732,7 @@ impl Preflight<'_> {
             placement,
         )
         .map_err(|error| RefusalReason::Superblock(Box::new(error)))?;
-        Ok(state)
+        Ok(RecordedGroup { state, resolved })
     }
 
     /// What boot changes about the missing chain of the copy: the chain it
@@ -1066,16 +1081,18 @@ mod tests {
     use crate::partition_helpers::tests::{CLUSTER, solo_config};
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
     use configs::server::ServerConfig;
-    use consensus::{RecordedConfiguration, ReplicaSet, VsrState};
+    use consensus::{GroupConfiguration, RecordedConfiguration, ReplicaSet, VsrState};
     use iggy_binary_protocol::{Command, Operation, PrepareHeader};
     use iggy_common::StorageIncarnation;
     use iggy_common::{Durability, IggyTimestamp, TopicRuntimeOptions};
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
+    use metadata::stm::cluster::{MovePhase, MoveRecord, StoredConfiguration};
     use metadata::stm::stream::Partition;
     use partitions::{CREATED_REVISION_FILE, write_revision_record};
     use server_common::Message;
     use server_common::sharding::IggyNamespace;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io;
     use std::os::unix::fs::symlink;
@@ -1368,6 +1385,141 @@ mod tests {
             preflight.inspect_copy(&copy, &mut machines).await,
             Ok(Verdict::AwaitingHistory(
                 RefusalReason::UncertifiedHistory { required: 8 }
+            ))
+        ));
+    }
+
+    /// A retained voter of a move writes the first view of the target group
+    /// into its WAL before its superblock, which still holds the higher view
+    /// of the source group after a crash between the two writes.
+    #[compio::test]
+    async fn given_a_retained_voter_that_crashed_entering_the_target_when_its_superblock_holds_the_source_view_should_accept_the_wal()
+     {
+        const TARGET_VIEW: u32 = 2;
+        const SOURCE_VIEW: u32 = 4;
+        let root = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.path = root.path().display().to_string();
+        for replica_id in [2, 3] {
+            let mut node = config.cluster.nodes[1].clone();
+            node.replica_id = replica_id;
+            config.cluster.nodes.push(node);
+        }
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
+        metadata.members = Some(ReplicaSet::new(&[0, 1, 2]).unwrap());
+        let target = StoredConfiguration {
+            epoch: 1,
+            members: vec![0, 1, 3],
+            incarnations: [1u128, 2, 4].map(StorageIncarnation::from).to_vec(),
+        };
+        let movement = MoveRecord {
+            operation_id: 8,
+            request_id: 1,
+            namespace: namespace.inner(),
+            partition_incarnation: metadata.created_revision,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: target.clone(),
+            primary_node: 0,
+            phase: MovePhase::CutCommitted {
+                cut_op: 0,
+                cut_checksum: 0,
+                cut_view: 0,
+                target_view: TARGET_VIEW,
+            },
+            acked_nodes: 0,
+            released_nodes: 0,
+            store_checks: BTreeMap::new(),
+            waived_nodes: 0,
+            abandonment: None,
+            retained_donors: BTreeMap::new(),
+            superseded_by: None,
+            created_at_us: 0,
+            updated_op: 0,
+            staged_nodes: 0,
+        };
+        let mut dates = StorageDates::read(&config.get_system_path()).await.unwrap();
+        dates.incarnation = Some(target.incarnations[0]);
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            store: None,
+        };
+        let path = preflight.partition_directory(namespace);
+        fs::create_dir_all(&path).unwrap();
+        let created_revision = metadata.created_revision;
+        // A static group records no configuration of its own.
+        let superblock = |configuration: Option<GroupConfiguration>| VsrState {
+            cluster: topology.cluster_id,
+            replica_id: 0,
+            replica_count: 3,
+            view: SOURCE_VIEW,
+            log_view: SOURCE_VIEW,
+            commit_max: 0,
+            checkpoint_op: 0,
+            checkpoint_checksum: 0,
+            offset_frontier: 0,
+            offset_reserved: 0,
+            adopted_view: None,
+            storage_recovering: false,
+            configuration: configuration.map(|configuration| {
+                Box::new(RecordedConfiguration {
+                    group: namespace.inner(),
+                    partition_incarnation: created_revision,
+                    configuration,
+                })
+            }),
+        };
+        PingPongSuperblock::open(&path)
+            .await
+            .unwrap()
+            .write(&superblock(None).to_bytes())
+            .await
+            .unwrap();
+        PartitionPrepareJournal::open(&path.join("prepares-4"), namespace.inner(), 4)
+            .await
+            .unwrap()
+            .certify_log_view(TARGET_VIEW, 0, 0)
+            .await
+            .unwrap();
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: TopicRuntimeOptions::default().into(),
+            linked: false,
+            movement: Some(movement),
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        match preflight.inspect_copy(&copy, &mut machines).await {
+            Ok(Verdict::Intact(_) | Verdict::Repairable(..)) => {}
+            Ok(Verdict::AwaitingHistory(reason)) | Err(reason) => {
+                panic!("the WAL of the target group was refused: {reason}")
+            }
+            Ok(_) => panic!("the copy was not judged on its WAL"),
+        }
+
+        // A superblock of the target group orders its views against the WAL.
+        let target = GroupConfiguration::try_from(&target).unwrap();
+        PingPongSuperblock::open(&path)
+            .await
+            .unwrap()
+            .write(&superblock(Some(target)).to_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(
+                RefusalReason::UncertifiedHistory {
+                    required: SOURCE_VIEW
+                }
             ))
         ));
     }
