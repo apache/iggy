@@ -25,6 +25,7 @@ import io.netty.util.IllegalReferenceCountException;
 import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
 import org.apache.iggy.client.async.tcp.vsr.VsrHeaders;
 import org.apache.iggy.client.async.tcp.vsr.VsrResponseHandler;
+import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
@@ -57,11 +58,12 @@ import java.util.function.Supplier;
  * so it marks the routes of all targets moved, and a NOT_PRIMARY section marks the route of its partition moved. The
  * next readiness grouping then looks them up again.
  *
- * <p>A client in a rack sends a fetch that stores no offset and starts at no stored one to the in-sync replica in its
- * rack that reads every target, as FetchMessagesFromReplica (code 111). A section that the replica refuses makes that
- * partition read from its primary for a while, and leaves its route. A failed read there, or a link to the replica that
- * is not open, sends the fetch to the primary within the same deadline, and makes the replica read from the primaries
- * for a while unless the session or the deadline failed the read.
+ * <p>A client in a rack sends a fetch of a consumer, not a group, that stores no offset and starts at no stored one to
+ * the in-sync replica in its rack that reads every target, as FetchMessagesFromReplica (code 111). A section that the
+ * replica refuses makes that partition read from its primary for a while, and leaves its route. A failed read there, a
+ * read that it never answered, or a link to the replica that is not open, sends the fetch to the primary within the
+ * same deadline, and makes the replica read from the primaries for a while unless the session failed the read or it
+ * began too close to the deadline. A refusal of the topic or of the user pauses only the partitions of the fetch.
  */
 final class FetchMessages {
     static final int MAX_PARTITIONS_PER_REQUEST = 1000;
@@ -279,10 +281,13 @@ final class FetchMessages {
     }
 
     /**
-     * Whether a replica may serve the fetch whose body is {@code payload}: one that stores no offset and starts at no
-     * stored one, which only the primary holds.
+     * Whether a replica may serve the fetch whose body is {@code payload}: one of a consumer, not a group, that stores
+     * no offset and starts at no stored one. Only the primary holds the stored offsets and the ownership of a group.
      */
     static boolean readsOnReplicas(ByteBuf payload) {
+        if (payload.getUnsignedByte(payload.readerIndex()) != Consumer.Kind.Consumer.asCode()) {
+            return false;
+        }
         int limits = PollRouter.waitParameters(payload, payload.readerIndex());
         if (payload.getUnsignedByte(limits + AUTO_COMMIT_OFFSET) != 0) {
             return false;
@@ -567,6 +572,7 @@ final class FetchMessages {
         private final CompletableFuture<ByteBuf> result = new CompletableFuture<>();
         private final AtomicReference<CompletableFuture<?>> step = new AtomicReference<>();
         private long generation;
+        private long started;
 
         @SuppressWarnings("checkstyle:ParameterNumber")
         NearbyRead(
@@ -617,6 +623,7 @@ final class FetchMessages {
                 result.completeExceptionally(ended);
                 return;
             }
+            started = System.nanoTime();
             CompletableFuture<ByteBuf> nearby = racks.fetch(replica, copy, deadline);
             step.set(nearby);
             if (result.isDone()) {
@@ -632,19 +639,36 @@ final class FetchMessages {
                 if (!result.complete(body)) {
                     body.release();
                 }
-            } else if (state.signedOut()) {
+                return;
+            }
+            if (state.signedOut()) {
                 result.completeExceptionally(state.lineageEnded(failure));
-            } else if (!result.isDone()) {
-                // A session error, a failure that left less than the reply margin before the deadline, and one
-                // under a session that changed meanwhile say nothing of the replica, and the primary path recovers
-                // the session or fails as any read does.
-                if (!RackRouting.isSessionError(failure)
-                        && deadline - System.nanoTime() > DeferredPollOptions.REPLY_MARGIN.toNanos()
-                        && racks.sessionGeneration() == generation) {
+                return;
+            }
+            if (blamesReplica(failure)) {
+                if (RackRouting.refusesTopic(failure)) {
+                    racks.pauseRefusedTopic(replica, topic, partitions, failure);
+                } else {
                     racks.pauseNode(replica, failure);
                 }
-                result.complete(null);
             }
+            result.complete(null);
+        }
+
+        /**
+         * Whether the failed read on the replica tells something of it. A session error, and a read under a session
+         * that changed meanwhile, tell nothing of it, and the primary path recovers the session or fails as any read
+         * does. Neither does a read that began with less than the reply margin before the deadline, nor one that its
+         * caller cancelled. A read that the replica took and never answered by the deadline does.
+         */
+        private boolean blamesReplica(Throwable failure) {
+            if (RackRouting.isSessionError(failure)
+                    || racks.sessionGeneration() != generation
+                    || deadline - DeferredPollOptions.REPLY_MARGIN.toNanos() - started <= 0) {
+                return false;
+            }
+            // The fetch cancels the read once its deadline passed, which a caller who gave up does before it.
+            return !result.isCancelled() || System.nanoTime() - deadline >= 0;
         }
 
         /**

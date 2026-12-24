@@ -39,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -48,6 +49,13 @@ import java.util.function.Supplier;
  * request. Mirrors core/sdk/src/driver/racks.rs.
  */
 final class RackRouting {
+    /**
+     * How long a read or a send waits for the rack lookups that it started before it goes on with the last known
+     * racks. The lookups run on and update the caches, so a silent metadata primary delays one call per interval by
+     * at most this, and never fails it.
+     */
+    static final long REFRESH_BUDGET_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+
     private static final Logger log = LoggerFactory.getLogger(RackRouting.class);
 
     private static final int FETCH_FROM_REPLICA = CommandCode.Messages.FETCH_MESSAGES_FROM_REPLICA.getValue();
@@ -73,28 +81,20 @@ final class RackRouting {
 
     /**
      * Looks the racks of the nodes and the in-sync replicas of the topic up again once their cache expired. The
-     * returned future never fails: a failed lookup leaves them empty until the next expiry, so the reads meanwhile go
-     * to the primaries.
+     * returned future never fails, and completes once both lookups ended or {@link #REFRESH_BUDGET_NANOS} passed. A
+     * failed lookup keeps the last racks and runs again sooner, so a transient failure does not send every read to the
+     * primaries for the whole cache interval. A cancel of the returned future leaves the lookups to end and to set what
+     * they found.
      *
      * @param topic the encoded stream and topic identifiers
      */
     CompletableFuture<Void> refresh(byte[] topic, long deadline) {
-        if (clientRack == null) {
+        String rack = clientRack;
+        if (rack == null) {
             return CompletableFuture.completedFuture(null);
         }
-        return refreshNodes(deadline).thenCompose(ignored -> {
-            TargetKey key = TargetKey.of(topic);
-            if (!cache.claimTopic(key, System.nanoTime())) {
-                return CompletableFuture.<Void>completedFuture(null);
-            }
-            return inSyncReplicas(topic, deadline).<Void>handle((inSync, error) -> {
-                if (error != null) {
-                    log.debug("Failed to read the in-sync replicas of a topic: {}", PollRouter.unwrap(error));
-                }
-                cache.setTopic(key, error == null ? inSync : Map.of());
-                return null;
-            });
-        });
+        return withinBudget(
+                refreshNodes(deadline).thenCompose(ignored -> refreshTopic(rack, topic, deadline)), deadline);
     }
 
     /**
@@ -127,13 +127,17 @@ final class RackRouting {
         if (rack == null) {
             return CompletableFuture.completedFuture(List.of());
         }
-        return refreshNodes(deadline)
-                .thenApply(ignored -> cache.balancedPartitions(
-                        rack,
-                        TargetKey.of(topic),
-                        count,
-                        System.nanoTime(),
-                        partition -> router.cachedPrimary(topic, partition)));
+        // A primary that answered nothing of its partition for the interval counts as unknown, so a send to it
+        // learns whether the partition moved into the rack.
+        return withinBudget(refreshNodes(deadline), deadline).thenApply(ignored -> {
+            long now = System.nanoTime();
+            return cache.balancedPartitions(
+                    rack,
+                    TargetKey.of(topic),
+                    count,
+                    now,
+                    partition -> router.confirmedPrimary(topic, partition, RackCache.RACKS_TTL_NANOS, now));
+        });
     }
 
     /**
@@ -148,23 +152,16 @@ final class RackRouting {
         if (rack == null) {
             return -1;
         }
-        TargetKey key = TargetKey.of(topic);
-        long now = System.nanoTime();
-        int reader = -1;
+        int[] primaries = router.cachedPrimaries(topic, partitions);
+        int[] readers = cache.readNodes(rack, TargetKey.of(topic), partitions, primaries, System.nanoTime());
         boolean offPrimary = false;
-        for (long partition : partitions) {
-            int primary = router.cachedPrimary(topic, partition);
-            if (primary < 0) {
+        for (int index = 0; index < readers.length; index++) {
+            if (primaries[index] < 0 || readers[index] != readers[0]) {
                 return -1;
             }
-            int node = cache.readNode(rack, key, partition, primary, now);
-            if (reader >= 0 && reader != node) {
-                return -1;
-            }
-            reader = node;
-            offPrimary |= node != primary;
+            offPrimary |= readers[index] != primaries[index];
         }
-        return offPrimary ? reader : -1;
+        return offPrimary ? readers[0] : -1;
     }
 
     /**
@@ -213,7 +210,7 @@ final class RackRouting {
         return result;
     }
 
-    /** Makes the reads of {@code replica} go to their primaries for a while, after it failed one. */
+    /** Makes the reads of {@code replica} go to their primaries for a while, after it failed one or never answered. */
     void pauseNode(int replica, Throwable error) {
         log.debug(
                 "Replica {} failed a read in the rack of the client, so the reads go to the primaries for a while",
@@ -228,6 +225,20 @@ final class RackRouting {
      */
     void pausePartitions(byte[] topic, List<Long> partitions) {
         cache.pausePartitions(TargetKey.of(topic), partitions, System.nanoTime());
+    }
+
+    /**
+     * Makes the reads of {@code partitions} go to their primaries for a while, after {@code replica} refused a read of
+     * them for their topic or for the user, which the primary refuses the same way. The replica still reads the other
+     * topics in the rack.
+     */
+    void pauseRefusedTopic(int replica, byte[] topic, List<Long> partitions, Throwable error) {
+        log.debug(
+                "Replica {} refused a read of the topic in the rack of the client, so its partitions read from their"
+                        + " primaries for a while",
+                replica,
+                error);
+        pausePartitions(topic, partitions);
     }
 
     /** Whether the client holds a session now, so a read on a replica waits for no sign-in. */
@@ -249,6 +260,22 @@ final class RackRouting {
                 && (server.getRawErrorCode() == IggyErrorCode.UNAUTHENTICATED.getCode()
                         || server.getRawErrorCode() == IggyErrorCode.STALE_CLIENT.getCode()
                         || server.getRawErrorCode() == IggyErrorCode.SESSION_MISMATCH.getCode());
+    }
+
+    /**
+     * Whether {@code error} refuses a read for its topic or for the user, not for the health of the replica. Mirrors
+     * refuses_topic in core/sdk/src/driver.rs.
+     */
+    static boolean refusesTopic(Throwable error) {
+        if (!(PollRouter.unwrap(error) instanceof IggyServerException server)) {
+            return false;
+        }
+        int code = server.getRawErrorCode();
+        return code == IggyErrorCode.UNAUTHORIZED.getCode()
+                || code == IggyErrorCode.STREAM_ID_NOT_FOUND.getCode()
+                || code == IggyErrorCode.STREAM_NAME_NOT_FOUND.getCode()
+                || code == IggyErrorCode.TOPIC_ID_NOT_FOUND.getCode()
+                || code == IggyErrorCode.TOPIC_NAME_NOT_FOUND.getCode();
     }
 
     /**
@@ -294,15 +321,41 @@ final class RackRouting {
         long now = System.nanoTime();
         List<List<Long>> split = new ArrayList<>(groups.size());
         for (List<Long> group : groups) {
+            int[] readers = cache.readNodes(rack, key, group, router.cachedPrimaries(topic, group), now);
             Map<Integer, List<Long>> byReader = new LinkedHashMap<>();
-            for (long partition : group) {
-                int primary = router.cachedPrimary(topic, partition);
-                int reader = primary < 0 ? primary : cache.readNode(rack, key, partition, primary, now);
-                byReader.computeIfAbsent(reader, ignored -> new ArrayList<>()).add(partition);
+            for (int index = 0; index < readers.length; index++) {
+                byReader.computeIfAbsent(readers[index], ignored -> new ArrayList<>())
+                        .add(group.get(index));
             }
-            byReader.values().forEach(readers -> split.add(List.copyOf(readers)));
+            byReader.values().forEach(partitions -> split.add(List.copyOf(partitions)));
         }
         return List.copyOf(split);
+    }
+
+    /**
+     * {@code lookup}, which also completes, without an error, once {@link #REFRESH_BUDGET_NANOS} or the deadline
+     * passed. A cancel of the returned future leaves {@code lookup} running.
+     */
+    private CompletableFuture<Void> withinBudget(CompletableFuture<Void> lookup, long deadline) {
+        if (lookup.isDone()) {
+            return lookup;
+        }
+        CompletableFuture<Void> bounded = new CompletableFuture<>();
+        lookup.whenComplete((ignored, error) -> bounded.complete(null));
+        long wait = Math.min(REFRESH_BUDGET_NANOS, deadline - System.nanoTime());
+        if (wait <= 0) {
+            bounded.complete(null);
+            return bounded;
+        }
+        try {
+            var timer =
+                    coordinator.get().eventLoop().schedule(() -> bounded.complete(null), wait, TimeUnit.NANOSECONDS);
+            bounded.whenComplete((ignored, error) -> timer.cancel(false));
+        } catch (RuntimeException rejected) {
+            // A loop that shut down runs no timer, so the call goes on with the racks it has.
+            bounded.complete(null);
+        }
+        return bounded;
     }
 
     private CompletableFuture<Void> refreshNodes(long deadline) {
@@ -316,7 +369,7 @@ final class RackRouting {
             reply = CompletableFuture.failedFuture(error);
         }
         return reply.handle((body, error) -> {
-            Map<Integer, String> nodes = Map.of();
+            Map<Integer, String> nodes = null;
             Throwable failure = error;
             if (body != null) {
                 try {
@@ -328,9 +381,51 @@ final class RackRouting {
                 }
             }
             if (failure != null) {
-                log.debug("Failed to read the racks of the nodes: {}", PollRouter.unwrap(failure));
+                log.debug(
+                        "Failed to read the racks of the nodes: {}. Keeping the last racks",
+                        PollRouter.unwrap(failure).toString());
+                cache.retryNodes(System.nanoTime());
+            } else {
+                cache.setNodes(nodes);
             }
-            cache.setNodes(nodes);
+            return null;
+        });
+    }
+
+    private CompletableFuture<Void> refreshTopic(String rack, byte[] topic, long deadline) {
+        // No node sits in the rack of the client, so every read goes to a primary and the in-sync replicas never
+        // decide one.
+        if (!cache.hasRack(rack)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        TargetKey key = TargetKey.of(topic);
+        if (!cache.claimTopic(key, System.nanoTime())) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Map<Long, List<Integer>>> lookup;
+        try {
+            lookup = inSyncReplicas(topic, deadline);
+        } catch (RuntimeException error) {
+            lookup = CompletableFuture.failedFuture(error);
+        }
+        return lookup.handle((inSync, error) -> {
+            if (error == null) {
+                cache.setTopic(key, inSync);
+                return null;
+            }
+            Throwable failure = PollRouter.unwrap(error);
+            // A missing permission is not transient, so it keeps the whole interval rather than a retry each second.
+            if (failure instanceof IggyServerException server
+                    && server.getRawErrorCode() == IggyErrorCode.UNAUTHORIZED.getCode()) {
+                log.warn(
+                        "A client with a rack cannot list the in-sync replicas of a topic: {}. The client rack needs"
+                                + " the read_topic permission, so the reads go to the primaries",
+                        failure.getMessage());
+            } else {
+                log.debug(
+                        "Failed to read the in-sync replicas of a topic: {}. Keeping the last map", failure.toString());
+                cache.retryTopic(key, System.nanoTime());
+            }
             return null;
         });
     }

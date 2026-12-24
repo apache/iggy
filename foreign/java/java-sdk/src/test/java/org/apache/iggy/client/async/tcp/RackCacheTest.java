@@ -38,6 +38,8 @@ class RackCacheTest {
     private static final int PRIMARY = 0;
     private static final TargetKey TOPIC = TargetKey.of(new byte[] {1, 4, 1, 0, 0, 0, 1, 4, 2, 0, 0, 0});
     private static final long NOW = 1_000;
+    // The cap of the rack cache of every SDK.
+    private static final int MAX_TOPICS = 4096;
 
     /** Node 0 in zone-b, nodes 1 and 2 in zone-a, node 3 in zone-c, and each partition below four in sync on all. */
     private static RackCache cache() {
@@ -152,6 +154,56 @@ class RackCacheTest {
         assertThat(cache.claimNodes(NOW + RackCache.RACKS_TTL_NANOS)).isTrue();
         assertThat(cache.claimTopic(TOPIC, NOW)).isTrue();
         assertThat(cache.claimTopic(TOPIC, NOW)).isFalse();
+    }
+
+    @Test
+    void shouldDropTheOldestTopicOnceTheCacheHoldsItsMost() {
+        RackCache cache = new RackCache();
+        assertThat(cache.claimTopic(TOPIC, NOW)).isTrue();
+
+        for (int stream = 0; stream < MAX_TOPICS; stream++) {
+            cache.claimTopic(
+                    TargetKey.of(new byte[] {1, 4, (byte) stream, (byte) (stream >> 8), 0, 0, 1, 4, 3, 0, 0, 0}), NOW);
+        }
+
+        assertThat(RackCache.RACK_CACHE_TOPICS_MAX).isEqualTo(MAX_TOPICS);
+        assertThat(cache.claimTopic(TOPIC, NOW)).isTrue();
+    }
+
+    @Test
+    void shouldKeepTheRacksOfAFailedLookupAndRetryItAfterASecond() {
+        RackCache cache = cache();
+        assertThat(cache.claimNodes(NOW)).isTrue();
+        assertThat(cache.claimTopic(TOPIC, NOW)).isTrue();
+
+        cache.retryNodes(NOW);
+        cache.retryTopic(TOPIC, NOW);
+
+        assertThat(cache.readNode(RACK, TOPIC, 0, PRIMARY, NOW)).isEqualTo(1);
+        assertThat(cache.claimNodes(NOW + RackCache.RACKS_RETRY_NANOS - 1)).isFalse();
+        assertThat(cache.claimTopic(TOPIC, NOW + RackCache.RACKS_RETRY_NANOS - 1))
+                .isFalse();
+        assertThat(cache.claimNodes(NOW + RackCache.RACKS_RETRY_NANOS)).isTrue();
+        assertThat(cache.claimTopic(TOPIC, NOW + RackCache.RACKS_RETRY_NANOS)).isTrue();
+    }
+
+    @Test
+    void shouldKnowWhetherANodeSitsInARack() {
+        RackCache cache = cache();
+
+        assertThat(cache.hasRack(RACK)).isTrue();
+        assertThat(cache.hasRack("zone-d")).isFalse();
+        assertThat(new RackCache().hasRack(RACK)).isFalse();
+    }
+
+    @Test
+    void shouldPickTheReadNodeOfEachPartitionAsASingleReadDoes() {
+        RackCache cache = cache();
+        cache.pauseNode(2, NOW);
+        List<Long> partitions = List.of(0L, 1L, 2L, 3L);
+
+        assertThat(cache.readNodes(RACK, TOPIC, partitions, new int[] {PRIMARY, -1, 1, PRIMARY}, NOW))
+                .containsExactly(1, -1, 1, 1);
     }
 
     @Test

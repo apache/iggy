@@ -248,10 +248,11 @@ public final class AsyncIggyTcpClientBuilder {
     }
 
     /**
-     * Sets the rack, or zone, of the client. A fetch that stores no offset and starts at no stored offset then reads
-     * from an in-sync replica in this rack, and a send without a key or partition goes to the partitions whose primary
-     * is in it. A partition with no such replica, or whose replica refuses the read, reads from its primary. Without a
-     * rack, the default, the client reads from and sends to the primaries only.
+     * Sets the rack, or zone, of the client. A fetch of a consumer that stores no offset and starts at no stored offset
+     * then reads from an in-sync replica in this rack, and a send without a key or partition goes to the partitions
+     * whose primary is in it. A partition with no such replica, or whose replica refuses the read, reads from its
+     * primary. {@code pollMessages}, deferred polls and every read of a consumer group stay on the primary. Without a
+     * rack, the default, the client reads from and sends to the primaries only. A blank rack is refused.
      *
      * @param clientRack the rack of the client, or null for none
      * @return this builder
@@ -492,8 +493,8 @@ public final class AsyncIggyTcpClientBuilder {
     }
 
     private void validateClientRack() {
-        if (clientRack != null && clientRack.isEmpty()) {
-            throw new IggyInvalidArgumentException("ClientRack cannot be empty");
+        if (clientRack != null && clientRack.isBlank()) {
+            throw new IggyInvalidArgumentException("ClientRack cannot be blank");
         }
     }
 

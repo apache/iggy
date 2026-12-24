@@ -91,6 +91,16 @@ class AsyncIggyTcpClientBuilderConnectionStringTest {
     }
 
     @Test
+    void shouldRejectABlankClientRackOfEitherBuilder() {
+        assertThatThrownBy(() -> AsyncIggyTcpClient.builder().clientRack("  ").build())
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("ClientRack");
+        assertThatThrownBy(() -> IggyTcpClient.builder().clientRack(" \t").build())
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("ClientRack");
+    }
+
+    @Test
     void shouldRejectAnEmptyClientRackOfTheBlockingBuilderAndOfAConnectionString() {
         String emptyRack = "iggy://iggy:iggy@localhost:8090?client_rack=";
 
