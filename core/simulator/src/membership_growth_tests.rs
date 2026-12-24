@@ -451,6 +451,68 @@ fn given_an_unavailable_member_of_a_two_voter_target_when_cutting_should_keep_th
     }
 }
 
+/// A voter that stops soon after the cut, in maintenance or while it shuts
+/// down, holds the removal of another voter until it is back. Cut without
+/// it, a target of two voters could neither commit nor elect.
+#[test]
+fn given_a_stopping_voter_when_another_voter_is_removed_should_hold_the_cut_until_it_is_back() {
+    for (seed, maintained) in [(24605, true), (24606, false)] {
+        let (mut sim, client) = initial_voters(seed);
+        let window = maintained.then(|| {
+            manage(
+                &mut sim,
+                &client,
+                100,
+                WireClusterAction::MaintainNode { node: 2 },
+            )
+        });
+        let removal = manage(
+            &mut sim,
+            &client,
+            101,
+            WireClusterAction::RemoveMetadataVoter {
+                node: 1,
+                primary_node: 0,
+            },
+        );
+        for shard in &sim.replicas[2].shards {
+            shard.begin_primary_handoff();
+        }
+        for _ in 0..1000 {
+            sim.step();
+        }
+        assert_eq!(
+            streams(&sim, 0).cluster_state().metadata_transitions[&removal].phase,
+            consensus::BootstrapPhase::Authorized,
+            "seed {seed}"
+        );
+
+        sim.replica_crash(2);
+        let _created = commit_write(
+            &mut sim,
+            client.client_id(),
+            0,
+            client.create_stream("while-stopped"),
+        );
+        sim.replica_restart(2);
+        drive_membership(&sim, 2);
+        if let Some(operation_id) = window {
+            let _closed = manage(
+                &mut sim,
+                &client,
+                102,
+                WireClusterAction::CancelOperation { operation_id },
+            );
+        }
+        wait(&mut sim, |sim| {
+            [0, 2].into_iter().all(|node| {
+                sim.metadata_consensus(node)
+                    .is_some_and(|group| group.members().nodes() == [0, 2])
+            })
+        });
+    }
+}
+
 fn sampled_request(
     sim: &Simulator,
     shadow: &mut Shadow,
