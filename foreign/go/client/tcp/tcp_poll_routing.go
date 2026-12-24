@@ -53,6 +53,10 @@ type pollRoute struct {
 	// cleared is the count of route clears when the route was accepted. Any
 	// later clear makes the route stale.
 	cleared uint64
+	// confirmed is when the route was accepted or when its primary last
+	// answered a request of its partition, which a client with a rack
+	// records.
+	confirmed time.Time
 }
 type routeHint struct {
 	refusal            uint64
@@ -111,13 +115,34 @@ func (p *pollRouter) reset() {
 }
 
 // cachedPrimary is the primary of the cached route of query, also of a stale
-// one. A read in the rack of the client and a balanced send take it only as a
-// hint, because the call itself routes by its own lookup.
+// one. A read in the rack of the client takes it only as a hint, because the
+// call itself routes by its own lookup.
 func (p *pollRouter) cachedPrimary(query []byte) (uint8, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	route, cached := p.routes[string(query)]
 	return route.primary, cached
+}
+
+// confirmedPrimary is cachedPrimary for a balanced send, which counts a
+// primary unconfirmed for racksTTL as unknown, so that a send goes there
+// again and learns whether the partition moved into the rack.
+func (p *pollRouter) confirmedPrimary(query []byte, now time.Time) (uint8, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	route, cached := p.routes[string(query)]
+	return route.primary, cached && now.Sub(route.confirmed) <= racksTTL
+}
+
+// confirm records that the primary of route answered a request of its
+// partition, unless another route replaced it meanwhile.
+func (p *pollRouter) confirm(query []byte, route pollRoute, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cached, found := p.routes[string(query)]; found && cached.age == route.age {
+		cached.confirmed = now
+		p.routes[string(query)] = cached
+	}
 }
 
 func (p *pollRouter) dropRoute(key string) {
@@ -549,6 +574,7 @@ func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, dec
 	route.age = c.polls.clock
 	route.generation = hint.generation
 	route.cleared = c.polls.cleared
+	route.confirmed = time.Now()
 	c.polls.storeLocked(key, route)
 	topicEnd := len(query) - partitionIdSize
 	c.topics.setPartitionsCount(topicKey{stream: string(query[:streamEnd]), topic: string(query[streamEnd:topicEnd])}, decoded.PartitionsCount)

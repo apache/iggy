@@ -147,6 +147,15 @@ type fetchRequest struct {
 	targets int
 }
 
+// partitions are the partitions of the targets of f, in their order.
+func (f fetchRequest) partitions() []uint32 {
+	partitions := make([]uint32, 0, (len(f.body)-f.targets)/fetchTargetSize)
+	for offset := f.targets; offset < len(f.body); offset += fetchTargetSize {
+		partitions = append(partitions, binary.LittleEndian.Uint32(f.body[offset:]))
+	}
+	return partitions
+}
+
 // parseFetch refuses a fetch that the server refuses, before anything is
 // sent.
 func parseFetch(body []byte) (fetchRequest, error) {
@@ -233,13 +242,17 @@ func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) (
 		if err == nil {
 			return reply, sections, nil
 		}
-		switch c.replicaFailureOf(ctx, fence, err) {
+		switch c.replicaFailureOf(ctx, fence, started, err) {
 		case replicaFailureEnds:
 			return nil, nil, err
 		case replicaFailurePauses:
 			c.logger.Debug("A replica in the rack of the client failed a read, so the reads go to the primaries for a while",
 				slog.Int("replica", int(replica)), slog.Any("error", err))
 			c.racks.pauseNode(replica, time.Now())
+		case replicaFailurePausesPartitions:
+			c.logger.Debug("A replica in the rack of the client refused the topic of a read, so its partitions read from their primaries for a while",
+				slog.Int("replica", int(replica)), slog.Any("error", err))
+			c.racks.pausePartitions(topicKeyOf(fetch.topic), fetch.partitions(), time.Now())
 		}
 	}
 	completion := &fetchCompletion{}

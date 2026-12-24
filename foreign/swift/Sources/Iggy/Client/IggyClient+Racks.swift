@@ -27,14 +27,24 @@ extension IggyClient {
         configuration.clientRack
     }
 
+    /// When the lookups of the racks and of the primaries of a call that ends
+    /// by `deadline` give up: ``RackCache/refreshBudget`` from now, or
+    /// `deadline` when that comes first.
+    static func rackLookupBudget(within deadline: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        min(deadline, .now + RackCache.refreshBudget)
+    }
+
     /// The node that reads a partition of the topic, given its primary, after
-    /// the racks are looked up again when due. Nil without a rack, so every
-    /// partition reads from its primary.
-    func readNodeOfTopic(streamID: Identifier, topicID: Identifier) async -> (@Sendable (_ partitionID: UInt32, _ primary: UInt8) -> UInt8)? {
+    /// the racks are looked up again when due, within the budget of a call
+    /// that ends by `deadline`. Nil without a rack, so every partition reads
+    /// from its primary.
+    func readNodeOfTopic(
+        streamID: Identifier, topicID: Identifier, deadline: ContinuousClock.Instant
+    ) async -> (@Sendable (_ partitionID: UInt32, _ primary: UInt8) -> UInt8)? {
         guard let rack = clientRack else {
             return nil
         }
-        await refreshRacks(streamID: streamID, topicID: topicID)
+        await refreshRacks(streamID: streamID, topicID: topicID, by: Self.rackLookupBudget(within: deadline), deadline: deadline)
         let racks = core.racks
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
         return { partitionID, primary in
@@ -44,12 +54,12 @@ extension IggyClient {
 
     /// The replica in the rack of the client that reads every one of
     /// `partitions`, unless one of them reads from its primary or has no
-    /// cached route. Nil without a rack.
-    func readReplica(streamID: Identifier, topicID: Identifier, partitions: [UInt32]) async -> UInt8? {
+    /// cached route. Nil without a rack. It goes by the racks as they are:
+    /// the caller looks them up first.
+    func readReplica(streamID: Identifier, topicID: Identifier, partitions: [UInt32]) -> UInt8? {
         guard let rack = clientRack else {
             return nil
         }
-        await refreshRacks(streamID: streamID, topicID: topicID)
         let router = core.pollRouter
         var routed: [(partitionID: UInt32, primary: UInt8)] = []
         routed.reserveCapacity(partitions.count)
@@ -70,21 +80,30 @@ extension IggyClient {
     /// A fetch read once from `replica`, or nil when the caller reads from
     /// the primaries instead. A section that the replica refuses reads from
     /// its primary for a while, and its route stays, as the primary did not
-    /// move. A failure of the whole read, a reply that does not decode
-    /// included, has the replica read from the primaries for a while, unless
-    /// the replica took no part in it. The caller holds the deferred lease
-    /// that `deferred` marks.
+    /// move. A refusal of the topic or of the user, which the primary answers
+    /// the same way, has the partitions of the fetch read from their
+    /// primaries for a while. Any other failure of the whole read, a reply
+    /// that does not decode included, has the replica read from the
+    /// primaries for a while, unless the replica took no part in it. The
+    /// caller holds the deferred lease that `deferred` marks.
     func fetchFromReplica(
         _ replica: UInt8, streamID: Identifier, topicID: Identifier, partitions: [UInt32], deferred: PollRouter.Deferred, lineage: UInt64
     ) async throws -> (body: [UInt8], sections: [FetchSection])? {
         let read = try await core.pollRouter.readOnReplica(
             replica, body: .deferred(deferred), lineage: lineage, coordinator: core, deadline: deferred.deadline)
+        let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
         let body: [UInt8]
         switch read {
         case .reply(let reply):
             body = reply
         case .notOnReplica(let error):
             logger.debug("A read in the rack of the client goes to the primaries: \(error)", metadata: ["replica": "\(replica)"])
+            return nil
+        case .failed(let error) where Self.refusesTopic(error.code):
+            logger.debug(
+                "Replica \(replica) refused a read of topic \(topicID) in stream \(streamID) in the rack of the client, so its partitions read from their primaries for a while: \(error)"
+            )
+            core.racks.pausePartitions(key, partitions, now: .now)
             return nil
         case .failed(let error):
             pauseReplica(replica, after: error)
@@ -103,24 +122,27 @@ extension IggyClient {
         }
         let refused = sections.filter { $0.status != 0 }.map(\.partitionID)
         if !refused.isEmpty {
-            core.racks.pausePartitions(ConsumerGroupState.TopicKey(stream: streamID, topic: topicID), refused, now: .now)
+            core.racks.pausePartitions(key, refused, now: .now)
         }
         return (body, sections)
     }
 
     /// The partitions of a topic of `count` that a balanced send prefers:
-    /// those whose primary, as the client last saw it, is in the rack of the
-    /// client, and those whose primary it has not seen yet. Empty without a
-    /// rack, or when no primary it saw is in the rack, so the sends spread
-    /// over every partition.
-    func balancedPartitions(_ key: ConsumerGroupState.TopicKey, count: UInt32) async -> [UInt32] {
+    /// those whose primary, as the client saw it within
+    /// ``RackCache/racksTTL``, is in the rack of the client, and those whose
+    /// primary it has not seen in that time. Empty without a rack, or when no
+    /// primary it saw is in the rack, so the sends spread over every
+    /// partition. The racks are looked up again when due, until `budget`.
+    func balancedPartitions(_ key: ConsumerGroupState.TopicKey, count: UInt32, by budget: ContinuousClock.Instant) async -> [UInt32] {
         guard let rack = clientRack else {
             return []
         }
-        await refreshNodeRacks()
+        await refreshNodeRacks(by: budget, deadline: nil)
         let router = core.pollRouter
-        return core.racks.balancedPartitions(rack: rack, key: key, count: count, now: .now) { partition in
-            router.cachedPrimary(PollRouter.RouteKey(stream: key.stream, topic: key.topic, partitionID: partition))
+        let now = ContinuousClock.now
+        return core.racks.balancedPartitions(rack: rack, key: key, count: count, now: now) { partition in
+            router.cachedPrimary(
+                PollRouter.RouteKey(stream: key.stream, topic: key.topic, partitionID: partition), lookedUpWithin: RackCache.racksTTL, now: now)
         }
     }
 
@@ -128,61 +150,133 @@ extension IggyClient {
     /// lookup, so the balanced sends that follow prefer the partitions in the
     /// rack. A send goes over the coordinator and never fills the router's
     /// routes, and a cached partition context skips the lookup of the send, so
-    /// the primary is learned here instead, once per partition. Best effort: a
-    /// failed lookup leaves the primary for a later send.
+    /// the primary is learned here instead, once per partition and
+    /// ``RackCache/racksTTL``. Best effort: a lookup that fails, or that does
+    /// not end by `budget`, leaves the primary for a later send. No request
+    /// of it outlives `deadline`, the deadline of the send.
     func learnSendPrimary(
-        _ key: ConsumerGroupState.TopicKey, partitionID: UInt32, route: PollRouter.RouteKey, lineage: UInt64, deadline: ContinuousClock.Instant
+        _ key: ConsumerGroupState.TopicKey, partitionID: UInt32, route: PollRouter.RouteKey, lineage: UInt64, by budget: ContinuousClock.Instant,
+        deadline: ContinuousClock.Instant
     ) async {
-        guard clientRack != nil, core.pollRouter.cachedPrimary(route) == nil, !core.racks.knowsPrimary(key, partitionID: partitionID) else {
+        let now = ContinuousClock.now
+        guard clientRack != nil, now < budget, core.pollRouter.cachedPrimary(route, lookedUpWithin: RackCache.racksTTL, now: now) == nil,
+            !core.racks.knowsPrimary(key, partitionID: partitionID, now: now)
+        else {
             return
         }
-        do {
-            let looked = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
-            core.racks.learnPrimary(key, partitionID: partitionID, primary: looked.primary)
-        } catch {
+        let core = self.core
+        let router = core.pollRouter
+        switch await lookUp(by: budget, { try await router.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline).primary }) {
+        case .found(let primary):
+            core.racks.learnPrimary(key, partitionID: partitionID, primary: primary, now: .now)
+        case .failed(let error):
             logger.debug("Failed to learn the primary of partition \(partitionID) in topic \(key.topic) of stream \(key.stream): \(error)")
+        case .cancelled:
+            break
         }
     }
 
     /// Looks the racks of the nodes and the in-sync replicas of the topic up
-    /// again once their cache expired. A failed lookup leaves them empty
-    /// until the next expiry, so the reads meanwhile go to the primaries.
-    func refreshRacks(streamID: Identifier, topicID: Identifier) async {
-        await refreshNodeRacks()
-        let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
-        guard core.racks.claimTopic(key, now: .now) else {
+    /// again once their cache expired, until `budget`. No request of the
+    /// lookups outlives `deadline`, the deadline of the call. A failed
+    /// lookup, also one that did not end by `budget`, keeps the last map and
+    /// is due again after ``RackCache/racksRetry``, so the calls meanwhile go
+    /// on with that map. A refused permission keeps it for the whole
+    /// ``RackCache/racksTTL``, and a lookup whose caller was cancelled keeps
+    /// it and is due for the next caller. A rack that no node is in reads
+    /// every partition from its primary, so its topic is not listed.
+    func refreshRacks(streamID: Identifier, topicID: Identifier, by budget: ContinuousClock.Instant, deadline: ContinuousClock.Instant) async {
+        guard let rack = clientRack else {
             return
         }
-        var inSync: [UInt32: [UInt8]] = [:]
-        do {
-            let partitions = try await readWholeList(.getPartitions, item: Responses.partition(from:)) {
+        await refreshNodeRacks(by: budget, deadline: deadline)
+        let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
+        guard !Task.isCancelled, ContinuousClock.now < budget, core.racks.hasRack(rack), core.racks.claimTopic(key, now: .now) else {
+            return
+        }
+        let listed = await lookUp(by: budget) { [self] in
+            let partitions = try await readWholeList(.getPartitions, deadline: deadline, item: Responses.partition(from:)) {
                 try Requests.listPage(streamID, topicID, query: $0)
             }
+            var inSync: [UInt32: [UInt8]] = [:]
+            inSync.reserveCapacity(partitions.count)
             for partition in partitions {
                 inSync[partition.id] = partition.inSyncMembers
             }
-        } catch {
-            logger.debug("Failed to read the in-sync replicas of topic \(topicID) in stream \(streamID): \(error)")
+            return inSync
         }
-        core.racks.setTopic(key, inSync: inSync)
+        switch listed {
+        case .found(let inSync):
+            core.racks.setTopic(key, inSync: inSync)
+        case .failed(let error as IggyError) where error.code == .unauthorized:
+            // A missing permission is not transient, so the next lookup waits
+            // for the whole interval.
+            logger.warning(
+                "A client with a rack cannot list the in-sync replicas of topic \(topicID) in stream \(streamID): \(error). `clientRack` needs the `read_topic` permission, so the reads go to the primaries."
+            )
+        case .failed(let error):
+            logger.debug("Failed to read the in-sync replicas of topic \(topicID) in stream \(streamID), so the last ones stay: \(error)")
+            core.racks.retryTopic(key, now: .now)
+        case .cancelled:
+            core.racks.releaseTopic(key)
+        }
     }
 
-    private func refreshNodeRacks() async {
-        guard core.racks.claimNodes(now: .now) else {
+    /// Looks the racks of the nodes up again once their cache expired, as
+    /// ``refreshRacks(streamID:topicID:by:deadline:)`` does. Nil `deadline`
+    /// gives each request the request timeout of the client.
+    private func refreshNodeRacks(by budget: ContinuousClock.Instant, deadline: ContinuousClock.Instant?) async {
+        guard ContinuousClock.now < budget, core.racks.claimNodes(now: .now) else {
             return
         }
-        var nodes: [UInt8: String] = [:]
-        do {
-            nodes = try Responses.nodeRacks(try await send(.getNodeRacks)[...])
-        } catch {
-            logger.debug("Failed to read the racks of the nodes: \(error)")
+        switch await lookUp(by: budget, { [self] in try Responses.nodeRacks(try await send(.getNodeRacks, deadline: deadline)[...]) }) {
+        case .found(let nodes):
+            core.racks.setNodes(nodes)
+        case .failed(let error):
+            logger.debug("Failed to read the racks of the nodes, so the last ones stay: \(error)")
+            core.racks.retryNodes(now: .now)
+        case .cancelled:
+            core.racks.releaseNodes()
         }
-        core.racks.setNodes(nodes)
     }
 
     private func pauseReplica(_ replica: UInt8, after error: any Error) {
         logger.debug(
             "Replica \(replica) failed a read in the rack of the client, so the reads go to the primaries for a while: \(error)")
         core.racks.pauseNode(replica, now: .now)
+    }
+
+    /// Whether `code` refuses a read for its topic or its user rather than
+    /// for the health of the replica, as `refuses_topic` in the Rust SDK.
+    private static func refusesTopic(_ code: IggyErrorCode) -> Bool {
+        switch code {
+        case .unauthorized, .streamIdNotFound, .streamNameNotFound, .topicIdNotFound, .topicNameNotFound:
+            true
+        default:
+            false
+        }
+    }
+
+    /// What a lookup of the racks or of a primary came to.
+    private enum RackLookup<Value: Sendable> {
+        case found(Value)
+        /// The lookup failed or did not end by its budget.
+        case failed(any Error)
+        /// The caller was cancelled, which tells nothing about the cluster.
+        case cancelled
+    }
+
+    /// Runs `body` until `budget`, when it is cancelled and counts as
+    /// failed. The cancellation abandons its request without closing the
+    /// connection, which a request that ran out its own time would do.
+    private func lookUp<Value: Sendable>(by budget: ContinuousClock.Instant, _ body: @escaping @Sendable () async throws -> Value) async -> RackLookup<Value> {
+        do {
+            guard let value = try await withDeadline(budget, body) else {
+                return .failed(IggyError(.transientNotAccepted, context: "the lookup did not end within \(RackCache.refreshBudget)"))
+            }
+            return .found(value)
+        } catch {
+            return Task.isCancelled ? .cancelled : .failed(error)
+        }
     }
 }

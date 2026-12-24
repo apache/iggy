@@ -27,10 +27,13 @@ import {
 import { sendMessages } from '../wire/message/send-messages.command.js';
 import { Partitioning } from '../wire/message/partitioning.utils.js';
 import { PollingStrategy } from '../wire/message/poll.utils.js';
-import { ConsumerKind } from '../wire/offset/offset.utils.js';
+import { ConsumerKind, type ConsumerKindValue } from '../wire/offset/offset.utils.js';
 import { Command, HEADER_SIZE, REPLY_OFFSET, REQUEST_OFFSET } from '../wire/vsr/header.js';
 import { Operation } from '../wire/vsr/operation.js';
-import { RACKS_TTL_MS, REPLICA_READ_PAUSE_MS, RackCache, deserializeNodeRacks, preferredPartitions } from './client.racks.js';
+import { serializeIdentifier } from '../wire/identifier.utils.js';
+import {
+  RACKS_RETRY_MS, RACKS_TTL_MS, REPLICA_READ_PAUSE_MS, RackCache, deserializeNodeRacks, preferredPartitions
+} from './client.racks.js';
 import { CommandResponseStream } from './client.socket.js';
 
 const RACK = 'zone-a';
@@ -39,6 +42,8 @@ const TOPIC = 'topic';
 const NOT_PRIMARY = 89;
 const INVALID_COMMAND = 3;
 const UNAUTHENTICATED = 40;
+const UNAUTHORIZED = 41;
+const TOPIC_ID_NOT_FOUND = 2010;
 const PARTITIONS_COUNT = 4;
 
 const racks = (): RackCache => {
@@ -53,6 +58,8 @@ const readNodes = (cache: RackCache, rack: string, partitions: number[], primary
 
 const nodeRacksBody = (nodes: [number, string][]): Buffer => Buffer.concat([Buffer.from([nodes.length]),
   ...nodes.map(([node, rack]) => Buffer.concat([Buffer.from([node, Buffer.byteLength(rack)]), Buffer.from(rack)]))]);
+
+const NODE_RACKS = nodeRacksBody([[0, 'zone-b'], [1, RACK], [2, 'zone-b']]);
 
 describe('rack cache', () => {
   it('spreads the partitions over the in-sync replicas in the rack', () => {
@@ -89,6 +96,28 @@ describe('rack cache', () => {
     assert.equal(cache.claimNodes(RACKS_TTL_MS), true);
     assert.equal(cache.claimTopic(TOPIC, 0), true);
     assert.equal(cache.claimTopic(TOPIC, 0), false);
+  });
+
+  it('looks a failed lookup up again after a second, and a cancelled one at once', () => {
+    const cache = new RackCache();
+    assert.equal(cache.claimNodes(0), true);
+    cache.retryNodes(0);
+    assert.equal(cache.claimNodes(RACKS_RETRY_MS - 1), false);
+    assert.equal(cache.claimNodes(RACKS_RETRY_MS), true);
+    cache.releaseNodes();
+    assert.equal(cache.claimNodes(RACKS_RETRY_MS), true);
+    assert.equal(cache.claimTopic(TOPIC, 0), true);
+    cache.retryTopic(TOPIC, 0);
+    assert.equal(cache.claimTopic(TOPIC, RACKS_RETRY_MS - 1), false);
+    assert.equal(cache.claimTopic(TOPIC, RACKS_RETRY_MS), true);
+    cache.releaseTopic(TOPIC);
+    assert.equal(cache.claimTopic(TOPIC, RACKS_RETRY_MS), true);
+  });
+
+  it('knows whether any node is in a rack', () => {
+    assert.equal(racks().hasRack(RACK), true);
+    assert.equal(racks().hasRack('zone-d'), false);
+    assert.equal(new RackCache().hasRack(RACK), false);
   });
 
   it('prefers the partitions with a primary in the rack or not known yet', () => {
@@ -184,11 +213,11 @@ const rosterBody = (ports: number[]): Buffer => {
   })]);
 };
 
-const routeBody = (metadataOp: bigint, primary: number): Buffer => {
+const routeBody = (metadataOp: bigint, primary: number, view: number): Buffer => {
   const route = Buffer.alloc(25);
   route.writeBigUInt64LE(1n, 0);
   route.writeBigUInt64LE(metadataOp, 8);
-  route.writeUInt32LE(Number(metadataOp), 16);
+  route.writeUInt32LE(view, 16);
   route.writeUInt32LE(PARTITIONS_COUNT, 20);
   route.writeUInt8(primary, 24);
   return route;
@@ -241,40 +270,71 @@ const sentPartition = (frame: Buffer): number => {
   return body.readUInt32LE(at + 2);
 };
 
+/** The reply of a node to a frame, none to leave the request unanswered. */
+type Answer = (frame: Buffer) => Buffer | undefined;
+
+type RackClusterOptions = {
+  /** How node 1 answers a FetchMessagesFromReplica. Default: it serves every section. */
+  onReplicaFetch?: Answer,
+  /** The primary of each partition. Default: node 2. */
+  primaryOf?: (partition: number) => number,
+  /** How node 0 answers a GetNodeRacks. Default: the racks of the three nodes. */
+  onNodeRacks?: Answer,
+  /** How node 0 answers a GetPartitions. Default: one page of every partition. */
+  onPartitions?: Answer
+};
+
 /**
  * Node 0 in zone-b leads the metadata, node 1 is in zone-a and node 2 in
  * zone-b. Node 2 is the primary of every partition unless `primaryOf` says
- * otherwise. Node 1 answers a FetchMessagesFromReplica with `onReplicaFetch`.
+ * otherwise, and only the primary of a partition takes a send to it. A route
+ * names a new view each time `primaryOf` moves the primary of a partition.
  */
-const startRackCluster = async (onReplicaFetch: (frame: Buffer) => Buffer,
-  primaryOf: (partition: number) => number = () => 2, onPartitions: () => Buffer = () => partitionsPage()) => {
+const startRackCluster = async ({
+  onReplicaFetch = (frame) => reply(frame, servedSections(frame)),
+  primaryOf = () => 2,
+  onNodeRacks = (frame) => reply(frame, NODE_RACKS),
+  onPartitions = (frame) => reply(frame, partitionsPage())
+}: RackClusterOptions = {}) => {
   const sent: number[] = [];
   let routeLookups = 0;
   const nodes: Node[] = [];
-  const answer = (frame: Buffer, socket: Socket): void => {
+  const primaries = new Map<number, { primary: number, view: number }>();
+  const routeOf = (partition: number) => {
+    const primary = primaryOf(partition);
+    const known = primaries.get(partition);
+    const route = { primary, view: known === undefined ? 1 : known.view + (known.primary === primary ? 0 : 1) };
+    primaries.set(partition, route);
+    return route;
+  };
+  const answer = (node: number, frame: Buffer): Buffer | undefined => {
     const operation = frame[REQUEST_OFFSET.operation];
-    if (operation === Operation.Register) return void socket.write(reply(frame, registerBody()));
+    if (operation === Operation.Register) return reply(frame, registerBody());
     if (operation === Operation.SendMessages) {
-      sent.push(sentPartition(frame));
-      return void socket.write(reply(frame));
+      const partition = sentPartition(frame);
+      if (primaryOf(partition) !== node) return reply(frame, Buffer.alloc(0), NOT_PRIMARY);
+      sent.push(partition);
+      return reply(frame);
     }
     switch (codeOf(frame)) {
-      case COMMAND_CODE.BindSession: return void socket.write(reply(frame, registerBody().subarray(4)));
-      case COMMAND_CODE.GetClusterMetadata:
-        return void socket.write(reply(frame, rosterBody(nodes.map(({ port }) => port))));
-      case COMMAND_CODE.GetPartitionRoute:
+      case COMMAND_CODE.BindSession: return reply(frame, registerBody().subarray(4));
+      case COMMAND_CODE.GetClusterMetadata: return reply(frame, rosterBody(nodes.map(({ port }) => port)));
+      case COMMAND_CODE.GetPartitionRoute: {
         routeLookups += 1;
-        return void socket.write(reply(frame, routeBody(frame.readBigUInt64LE(REQUEST_OFFSET.minimumMetadataOp) || 1n,
-          primaryOf(frame.readUInt32LE(frame.length - 4)))));
-      case COMMAND_CODE.GetNodeRacks:
-        return void socket.write(reply(frame, nodeRacksBody([[0, 'zone-b'], [1, RACK], [2, 'zone-b']])));
-      case COMMAND_CODE.GetPartitions: return void socket.write(reply(frame, onPartitions()));
-      case COMMAND_CODE.FetchMessages: return void socket.write(reply(frame, servedSections(frame)));
-      case COMMAND_CODE.FetchMessagesFromReplica: return void socket.write(onReplicaFetch(frame));
-      default: socket.write(reply(frame));
+        const { primary, view } = routeOf(frame.readUInt32LE(frame.length - 4));
+        return reply(frame, routeBody(frame.readBigUInt64LE(REQUEST_OFFSET.minimumMetadataOp) || 1n, primary, view));
+      }
+      case COMMAND_CODE.GetNodeRacks: return onNodeRacks(frame);
+      case COMMAND_CODE.GetPartitions: return onPartitions(frame);
+      case COMMAND_CODE.FetchMessages: return reply(frame, servedSections(frame));
+      case COMMAND_CODE.FetchMessagesFromReplica: return onReplicaFetch(frame);
+      default: return reply(frame);
     }
   };
-  for (let node = 0; node < 3; node++) nodes.push(await startNode(answer));
+  for (let node = 0; node < 3; node++) nodes.push(await startNode((frame, socket) => {
+    const answered = answer(node, frame);
+    if (answered) socket.write(answered);
+  }));
   const client = new CommandResponseStream({
     transport: 'TCP', options: { host: '127.0.0.1', port: nodes[0].port },
     credentials: { username: 'iggy', password: 'iggy' },
@@ -292,12 +352,20 @@ const startRackCluster = async (onReplicaFetch: (frame: Buffer) => Buffer,
   };
 };
 
-const fetchBody = (partitions: number[], strategy: FetchTarget['pollingStrategy'] = PollingStrategy.Offset(0n),
-  autocommit = false): Buffer =>
+type FetchShape = {
+  strategy?: FetchTarget['pollingStrategy'],
+  autocommit?: boolean,
+  consumer?: ConsumerKindValue,
+  requestTimeout?: number
+};
+
+const fetchBody = (partitions: number[], {
+  strategy = PollingStrategy.Offset(0n), autocommit = false, consumer = ConsumerKind.Single, requestTimeout = 5_000
+}: FetchShape = {}): Buffer =>
   FETCH_MESSAGES.serialize({
-    streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 4 }, count: 10, autocommit,
+    streamId: 1, topicId: 2, consumer: { kind: consumer, id: 4 }, count: 10, autocommit,
     targets: partitions.map((partitionId): FetchTarget => ({ partitionId, pollingStrategy: strategy })),
-    options: { maxWait: 0, requestTimeout: 5_000 }
+    options: { maxWait: 0, requestTimeout }
   });
 
 const fetch = async (client: CommandResponseStream, body: Buffer) =>
@@ -306,9 +374,18 @@ const fetch = async (client: CommandResponseStream, body: Buffer) =>
 const pausedNodes = (client: CommandResponseStream): Map<number, number> =>
   (client as unknown as { racks: { pausedNodes: Map<number, number> } }).racks.pausedNodes;
 
+const TOPIC_KEY = Buffer.concat([serializeIdentifier(1), serializeIdentifier(2)]).toString('hex');
+
+const pausedPartitions = (client: CommandResponseStream): number[] => [...((client as unknown as
+  { racks: { topics: Map<string, { paused: Map<number, number> }> } }).racks.topics.get(TOPIC_KEY)?.paused.keys() ?? [])];
+
+const balancedSend = (client: CommandResponseStream) => sendMessages(async () => client)({
+  streamId: 1, topicId: 2, messages: [{ payload: 'rack' }], partition: Partitioning.Balanced
+});
+
 describe('rack-aware client', () => {
   it('sends a fetch to the replica in its rack, and groups partitions by the node that reads them', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)));
+    const cluster = await startRackCluster();
     try {
       assert.deepEqual(await cluster.client.readinessGroups(1, 2, [3, 0, 1, 2]), [[0, 1, 2], [3]]);
       const sections = await fetch(cluster.client, fetchBody([0, 1]));
@@ -321,11 +398,11 @@ describe('rack-aware client', () => {
   });
 
   it('sends a progress fetch, and one whose partitions read on different nodes, to the primary', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)));
+    const cluster = await startRackCluster();
     try {
       await cluster.client.readinessGroups(1, 2, [0, 3]);
-      await fetch(cluster.client, fetchBody([0], PollingStrategy.Offset(0n), true));
-      await fetch(cluster.client, fetchBody([0], PollingStrategy.Next));
+      await fetch(cluster.client, fetchBody([0], { autocommit: true }));
+      await fetch(cluster.client, fetchBody([0], { strategy: PollingStrategy.Next }));
       await fetch(cluster.client, fetchBody([0, 3]));
       assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 3);
       assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 0);
@@ -333,7 +410,7 @@ describe('rack-aware client', () => {
   });
 
   it('reads from the primary when the replica fails the whole read, and pauses the replica', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, Buffer.alloc(0), INVALID_COMMAND));
+    const cluster = await startRackCluster({ onReplicaFetch: (frame) => reply(frame, Buffer.alloc(0), INVALID_COMMAND) });
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1]);
       assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
@@ -344,8 +421,8 @@ describe('rack-aware client', () => {
   });
 
   it('pauses only the partition of a section the replica refuses, and keeps its route', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, fetchReply(fetchedPartitions(frame)
-      .map((partitionId) => ({ partitionId, status: partitionId === 1 ? NOT_PRIMARY : 0 })))));
+    const cluster = await startRackCluster({ onReplicaFetch: (frame) => reply(frame, fetchReply(fetchedPartitions(frame)
+      .map((partitionId) => ({ partitionId, status: partitionId === 1 ? NOT_PRIMARY : 0 })))) });
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1]);
       const refused = await fetch(cluster.client, fetchBody([0, 1]));
@@ -360,7 +437,7 @@ describe('rack-aware client', () => {
   });
 
   it('reads from the primary when the replica reply does not decode, and pauses the replica', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, fetchReply([{ partitionId: 0 }]).subarray(0, 8)));
+    const cluster = await startRackCluster({ onReplicaFetch: (frame) => reply(frame, fetchReply([{ partitionId: 0 }]).subarray(0, 8)) });
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1]);
       assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
@@ -372,7 +449,7 @@ describe('rack-aware client', () => {
   });
 
   it('reads from the primary without pausing the replica when the replica refuses the session', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, Buffer.alloc(0), UNAUTHENTICATED));
+    const cluster = await startRackCluster({ onReplicaFetch: (frame) => reply(frame, Buffer.alloc(0), UNAUTHENTICATED) });
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1]);
       assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
@@ -383,8 +460,7 @@ describe('rack-aware client', () => {
   });
 
   it('stops the in-sync walk and reads from the primary when a page repeats its cursor', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)),
-      () => 2, () => partitionsPage([1]));
+    const cluster = await startRackCluster({ onPartitions: (frame) => reply(frame, partitionsPage([1])) });
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1]);
       assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
@@ -395,13 +471,13 @@ describe('rack-aware client', () => {
   });
 
   it('sends a raw FetchMessagesFromReplica the way of a raw FetchMessages', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)));
+    const cluster = await startRackCluster();
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1]);
       const raw = (body: Buffer) => cluster.client.sendCommand(COMMAND_CODE.FetchMessagesFromReplica, body);
       assert.deepEqual(FETCH_MESSAGES.deserialize(await raw(fetchBody([0, 1]))).map(({ partitionId }) => partitionId),
         [0, 1]);
-      await raw(fetchBody([0], PollingStrategy.Offset(0n), true));
+      await raw(fetchBody([0], { autocommit: true }));
       assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 1);
       assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
       assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessagesFromReplica), 0);
@@ -409,7 +485,7 @@ describe('rack-aware client', () => {
   });
 
   it('refuses a raw FetchMessagesFromReplica to a replica that the caller names', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)));
+    const cluster = await startRackCluster();
     try {
       await assert.rejects(
         cluster.client.sendCommand(COMMAND_CODE.FetchMessagesFromReplica, fetchBody([0]), { replica: 1 }),
@@ -419,7 +495,7 @@ describe('rack-aware client', () => {
   });
 
   it('sends balanced messages to the partitions with a primary in its rack, and to those not seen yet', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame), (partition) => partition % 2 === 0 ? 1 : 2);
+    const cluster = await startRackCluster({ primaryOf: (partition) => partition % 2 === 0 ? 1 : 2 });
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1, 2]);
       for (let send = 0; send < 4; send++)
@@ -429,5 +505,160 @@ describe('rack-aware client', () => {
       // The send to partition 3 learns that its primary is out of the rack.
       assert.deepEqual(cluster.sent, [0, 2, 3, 2]);
     } finally { await cluster.close(); }
+  });
+
+  it('keeps a group fetch on the primary, and never pauses the replica for it', async () => {
+    const cluster = await startRackCluster({ onReplicaFetch: (frame) => reply(frame, Buffer.alloc(0), INVALID_COMMAND) });
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1], { consumer: ConsumerKind.Group }))).length, 2);
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 0);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
+      assert.equal(pausedNodes(cluster.client).has(1), false);
+    } finally { await cluster.close(); }
+  });
+
+  it('pauses a replica that takes a read and never answers it', async () => {
+    const cluster = await startRackCluster({ onReplicaFetch: () => undefined });
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      await assert.rejects(fetch(cluster.client, fetchBody([0, 1], { requestTimeout: 1_500 })));
+      assert.equal(pausedNodes(cluster.client).has(1), true);
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 1);
+    } finally { await cluster.close(); }
+  });
+
+  it('pauses only the partitions of a read that the replica refuses for its topic or its user', async () => {
+    for (const status of [UNAUTHORIZED, TOPIC_ID_NOT_FOUND]) {
+      const cluster = await startRackCluster({ onReplicaFetch: (frame) => reply(frame, Buffer.alloc(0), status) });
+      try {
+        await cluster.client.readinessGroups(1, 2, [0, 1, 2]);
+        assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+        await fetch(cluster.client, fetchBody([0, 1]));
+        assert.deepEqual(pausedPartitions(cluster.client), [0, 1]);
+        await fetch(cluster.client, fetchBody([2]));
+        assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 2, `status ${status}`);
+        assert.equal(pausedNodes(cluster.client).has(1), false);
+      } finally { await cluster.close(); }
+    }
+  });
+
+  it('keeps the last racks after a failed lookup, and looks them up again a second later', async (context) => {
+    let failing = false;
+    const failOr = (body: Buffer): Answer => (frame) =>
+      failing ? reply(frame, Buffer.alloc(0), INVALID_COMMAND) : reply(frame, body);
+    const cluster = await startRackCluster({ onNodeRacks: failOr(NODE_RACKS), onPartitions: failOr(partitionsPage()) });
+    context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const lookups = () => [COMMAND_CODE.GetNodeRacks, COMMAND_CODE.GetPartitions]
+      .map((code) => cluster.count(cluster.coordinator, code));
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      failing = true;
+      context.mock.timers.tick(RACKS_TTL_MS);
+      await fetch(cluster.client, fetchBody([0, 1]));
+      await fetch(cluster.client, fetchBody([0, 1]));
+      assert.deepEqual(lookups(), [2, 2]);
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 2);
+      context.mock.timers.tick(RACKS_RETRY_MS);
+      await fetch(cluster.client, fetchBody([0, 1]));
+      assert.deepEqual(lookups(), [3, 3]);
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 3);
+    } finally {
+      context.mock.timers.reset();
+      await cluster.close();
+    }
+  });
+
+  it('sends balanced messages again to a partition whose primary moved into its rack', async (context) => {
+    let movedIn = false;
+    const cluster = await startRackCluster({ primaryOf: (partition) => partition === 0 || (partition === 1 && movedIn) ? 1 : 2 });
+    context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1, 2, 3]);
+      await balancedSend(cluster.client);
+      await balancedSend(cluster.client);
+      movedIn = true;
+      context.mock.timers.tick(RACKS_TTL_MS + 1);
+      for (let send = 0; send < 6; send++) await balancedSend(cluster.client);
+      // Each primary older than the racks counts as unknown, so a send to it learns it again.
+      assert.deepEqual(cluster.sent, [0, 0, 2, 3, 0, 1, 0, 1]);
+    } finally {
+      context.mock.timers.reset();
+      await cluster.close();
+    }
+  });
+
+  it('reads with the last known racks once the lookups outlast their budget', async () => {
+    for (const silent of ['onNodeRacks', 'onPartitions'] as const) {
+      const cluster = await startRackCluster({ [silent]: () => undefined });
+      try {
+        const started = Date.now();
+        assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+        assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+        const waited = Date.now() - started;
+        assert.ok(waited < 2_500, `two fetches with a silent ${silent} took ${waited} ms`);
+        assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 2);
+        assert.equal(cluster.count(cluster.coordinator,
+          silent === 'onNodeRacks' ? COMMAND_CODE.GetNodeRacks : COMMAND_CODE.GetPartitions), 1);
+      } finally { await cluster.close(); }
+    }
+  });
+
+  it('skips the in-sync lookup when no node is in its rack', async () => {
+    const cluster = await startRackCluster({
+      onNodeRacks: (frame) => reply(frame, nodeRacksBody([[0, 'zone-b'], [2, 'zone-c']]))
+    });
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+      assert.equal(cluster.count(cluster.coordinator, COMMAND_CODE.GetNodeRacks), 1);
+      assert.equal(cluster.count(cluster.coordinator, COMMAND_CODE.GetPartitions), 0);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
+    } finally { await cluster.close(); }
+  });
+
+  it('warns when the user may not list the in-sync replicas, and keeps the full interval', async (context) => {
+    const warn = context.mock.method(process, 'emitWarning', () => undefined);
+    const cluster = await startRackCluster({ onPartitions: (frame) => reply(frame, Buffer.alloc(0), UNAUTHORIZED) });
+    context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      context.mock.timers.tick(RACKS_RETRY_MS);
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+      const warnings = warn.mock.calls.map(({ arguments: [message] }) => String(message))
+        .filter((message) => message.includes('read_topic'));
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /stream: 1, topic: 2/);
+      assert.equal(cluster.count(cluster.coordinator, COMMAND_CODE.GetPartitions), 1);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
+    } finally {
+      context.mock.timers.reset();
+      await cluster.close();
+    }
+  });
+
+  it('hands the rack lookup of a caller that cancels to the next caller', async () => {
+    for (const site of ['onNodeRacks', 'onPartitions'] as const) {
+      const cancel = new AbortController();
+      const answered: Record<typeof site, Answer> = {
+        onNodeRacks: (frame) => reply(frame, NODE_RACKS),
+        onPartitions: (frame) => reply(frame, partitionsPage())
+      };
+      let lookups = 0;
+      const cluster = await startRackCluster({
+        [site]: (frame: Buffer) => {
+          if (lookups++ > 0) return answered[site](frame);
+          cancel.abort();
+          return undefined;
+        }
+      });
+      try {
+        await assert.rejects(cluster.client.readinessGroups(1, 2, [0, 1], { signal: cancel.signal }));
+        assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+        assert.equal(lookups, 2, site);
+        assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 1);
+      } finally { await cluster.close(); }
+    }
   });
 });

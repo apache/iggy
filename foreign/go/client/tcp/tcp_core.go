@@ -275,8 +275,12 @@ func WithHeartbeatInterval(interval time.Duration) Option {
 // WithClientRack names the rack or zone of the client. Such a client reads
 // from an in-sync replica in its rack when one serves the partitions of a
 // fetch, and its balanced sends prefer the partitions whose primary is in
-// its rack. Connect refuses an empty rack with ierror.ErrInvalidConfiguration.
-// Leave the option out for a client without a rack.
+// its rack. PollMessages, and every read of a consumer group, stay on the
+// primary, and so does a fetch that commits its offsets or reads from the
+// stored one, because only the primary holds the stored offsets and the
+// ownership of the group. Connect refuses an empty rack with
+// ierror.ErrInvalidConfiguration. Leave the option out for a client without
+// a rack.
 func WithClientRack(rack string) Option {
 	return func(opts *Options) {
 		opts.config.clientRack = rack
