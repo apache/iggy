@@ -58,6 +58,12 @@ public sealed partial class TcpMessageStream
     private uint? _rememberedUserId;
     private AutoLoginSettings? _configuredLoginOverride;
 
+    /// <summary>
+    ///     When set, turns the drawn pause after a refusal that a call retries into the pause that the call takes, so a
+    ///     test can end a call at its deadline between two attempts.
+    /// </summary>
+    internal Func<TimeSpan, TimeSpan>? RefusalPauseHook { get; set; }
+
     private readonly record struct PartitionRouteKey(Identifier StreamId, Identifier TopicId, uint PartitionId);
     private sealed record CachedRoute(ulong Generation, PartitionRoute Route,
         PartitionRoute Floor, bool Stale, long Sequence, long RefusedAt = 0)
@@ -687,6 +693,7 @@ public sealed partial class TcpMessageStream
                     lastWasNotPrimary = error.StatusCode == VsrError.NOT_PRIMARY;
                     var pause = retryImmediately ? TimeSpan.Zero
                         : PollRoutingRetryDelay(routingRetries++, Random.Shared.NextDouble());
+                    pause = RefusalPauseHook?.Invoke(pause) ?? pause;
                     if (generation != _consensusSession.Generation
                         || Environment.TickCount64 + (long)pause.TotalMilliseconds >= deadline)
                     {

@@ -1555,13 +1555,18 @@ public sealed partial class NativeRecoveryTests
         var send = Assert.Single(cluster.Sends).Body;
         var lookups = cluster.RouteLookups;
         cluster.OnSend = request => Reply(request.Operation, [], VsrError.FREE_SPACE_RESERVE_REACHED);
+        // The pause after the second refusal ends past the deadline, so the call ends between two attempts and never
+        // while a send waits for its answer.
+        var pauses = 0;
+        client.RefusalPauseHook = _ => ++pauses == 1 ? TimeSpan.Zero : TimeSpan.FromHours(1);
 
         var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendWithinAsync(client,
             CommandCodes.SEND_MESSAGES_CODE, send, TimeSpan.FromMilliseconds(DeadlineMs), cluster.Token));
 
         Assert.Equal(VsrError.FREE_SPACE_RESERVE_REACHED, error.StatusCode);
         Assert.True(error.FromServer);
-        Assert.True(cluster.Sends.Count > 2);
+        // The public send and the two attempts of the call.
+        Assert.Equal(3, cluster.Sends.Count);
         Assert.Equal(lookups, cluster.RouteLookups);
     }
 
