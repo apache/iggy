@@ -19,7 +19,7 @@
 //! A frame that proves a newer view fences it on arrival. A vote or a probe
 //! fences it once consensus handled it, since consensus can refuse it.
 
-use super::consensus_ready;
+use super::coordinator_ready;
 use crate::commit_batch;
 use crate::{IggyShard, MetadataStm};
 use consensus::{MetadataHandle, VsrConsensus};
@@ -93,8 +93,7 @@ where
         frame: Command,
         view: u32,
     ) {
-        if !consensus.is_primary() || !consensus_ready(consensus) || consensus.votes_to_leave_view()
-        {
+        if !coordinator_ready(consensus) {
             self.revoke_rebalance_authority(frame, view);
         }
     }

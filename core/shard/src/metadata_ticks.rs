@@ -429,7 +429,7 @@ where
             .heartbeat_schedule()
             .is_grid_tick(self.shard_ticks.get());
         let actions = consensus.tick_with_grid(PlaneKind::Metadata, false, grid_tick, false);
-        if !consensus.is_primary() || !primary_rebalance::consensus_ready(consensus) {
+        if !primary_rebalance::coordinator_ready(consensus) {
             self.primary_rebalance.borrow_mut().reset_authority();
         }
 

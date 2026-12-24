@@ -314,7 +314,7 @@ pub enum PrimaryHandoff {
         shedding: bool,
         /// A partition still awaiting heartbeat answers goes to the back, and
         /// so does one that a node that leaves cannot hand off before its
-        /// replica move goes on.
+        /// replica move goes on or it commits the start of its view.
         remaining: VecDeque<IggyNamespace>,
         /// Partitions whose handoff started and still needs this node, each
         /// with the transfer it asked for. The pass waits for one until a
@@ -330,8 +330,9 @@ pub enum PrimaryHandoff {
         /// The shard tick by which every peer had the time to answer a
         /// heartbeat of each partition.
         answers_due_at: u64,
-        /// When a shutdown pass stops waiting for a partition that a move
-        /// refuses to hand off, so a stalled move cannot keep the node leading.
+        /// When a shutdown pass stops waiting for a partition that a move or
+        /// the start of its view refuses to hand off, so a stalled move or
+        /// write quorum cannot keep the node leading.
         moves_wait_until: Instant,
     },
     /// The pass of a node that leaves visited every partition, and its view
@@ -1161,8 +1162,7 @@ where
         }
         if self.id != 0
             || !metadata.applied_frontier().storage_verified()
-            || !consensus.is_primary()
-            || !consensus_ready(consensus)
+            || !coordinator_ready(consensus)
         {
             let mut state = self.primary_rebalance.borrow_mut();
             state.reset_authority();
@@ -2206,7 +2206,7 @@ where
         statuses: &[PartitionStatusEntry],
         now: Instant,
     ) {
-        if consensus.is_primary() && consensus_ready(consensus) {
+        if coordinator_ready(consensus) {
             if metadata_target::is_challenge(header.nonce) {
                 self.record_target_reply(consensus, &header, now);
                 return;
@@ -2309,7 +2309,7 @@ where
         header: PrimaryRebalanceHeader,
         now: Instant,
     ) {
-        if !consensus.is_primary() || !consensus_ready(consensus) {
+        if !coordinator_ready(consensus) {
             return;
         }
         let (target, probe, members, eligible) = {
@@ -2366,7 +2366,7 @@ where
         header: PrimaryRebalanceHeader,
         now: Instant,
     ) {
-        if !consensus.is_primary() || !consensus_ready(consensus) {
+        if !coordinator_ready(consensus) {
             return;
         }
         let outgoing = {
@@ -2383,9 +2383,10 @@ where
             // Read the source's readiness here, at the grant, by its live state:
             // a later loss reads only `unready_at`, which a recovered source
             // still carries, so it would read as shedding a primary it kept.
-            let source_shed = members
+            let source_shed = consensus
+                .members()
                 .member(source)
-                .and_then(|replica| state.peers.get(usize::from(replica)))
+                .and_then(|member| state.peers.get(usize::from(member)))
                 .is_some_and(Peer::answered_unready);
             let quorum = quorum_view_change(members.len());
             if members.member(header.replica).is_none()
@@ -2757,10 +2758,7 @@ where
             let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
                 return false;
             };
-            if header.view != consensus.view()
-                || !consensus.is_primary()
-                || !consensus_ready(consensus)
-            {
+            if header.view != consensus.view() || !coordinator_ready(consensus) {
                 return false;
             }
             header.commit = self.plane.metadata().applied_frontier().get();
@@ -2853,11 +2851,18 @@ pub fn consensus_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
     consensus.is_normal()
         && !consensus.has_ceded_primaryship()
         && !consensus.has_observed_newer_view()
-        && !consensus.votes_to_leave_view()
         && !consensus.is_transferring()
         && !consensus.view_log_unproven()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
+}
+
+/// Whether this metadata replica may hold the rebalance authority. A primary
+/// that joined a vote to leave its view stays in normal status until a quorum
+/// joins, but it may lose the view at any time. Readiness for probes ignores
+/// such a vote, because it checks no quorum.
+pub fn coordinator_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
+    consensus.is_primary() && consensus_ready(consensus) && !consensus.votes_to_leave_view()
 }
 
 /// Whether this replica may take the primary of `partition` that `probe`
