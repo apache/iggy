@@ -496,7 +496,7 @@ pub struct PartitionIoPlan {
 /// The source node sets the deadline on its own clock when the grant arrives,
 /// so no coordinator, stalled or replaced, can extend it. The shard rechecks it
 /// and the captured history/view after draining, before election.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreparedPrimaryTransfer {
     /// The created revision of the partition the grant is for.
     pub created_revision: u64,
@@ -509,8 +509,8 @@ pub struct PreparedPrimaryTransfer {
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
     /// Set when an overloaded primary sheds this partition. The source rechecks
-    /// such a grant by the heartbeat answers of its shedding pass, and keeps
-    /// the partition once the pass ended because the node recovered.
+    /// such a grant by the heartbeat answers of the shedding pass that made
+    /// it, and keeps the partition once that pass ended or the node recovered.
     pub shedding: bool,
 }
 

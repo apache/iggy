@@ -79,7 +79,7 @@ where
     /// keeps its own pass.
     pub(crate) fn tick_primary_shedding(&self) {
         let overloaded = self.node_overloaded();
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let now = self.bus.monotonic_now();
         let pass_due = match &*handoff {
             PrimaryHandoff::Off => overloaded,
@@ -175,7 +175,7 @@ where
     /// Each handoff is a view change through the partition I/O lane, so the
     /// limits on heartbeat votes pace the pass.
     pub(crate) fn tick_primary_handoff(&self) {
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let PrimaryHandoff::Walking {
             shedding,
             remaining,
@@ -188,15 +188,16 @@ where
         else {
             return;
         };
-        answers.forget_unreachable(|node| self.bus.replica_is_up(node));
         let partitions = self.plane.partitions();
         let now = self.bus.monotonic_now();
         // The node waits for its own handoffs only. A view change that a peer
         // started ends without it, and one that lost its quorum never ends.
         // A target that cannot lead after all holds its view change until the
         // status timeout. So the wait for each handoff has its own deadline.
-        handed_off.retain(|(namespace, wait_until)| {
-            now < *wait_until
+        // The transfer starts before it expires, and its view change gets one
+        // more grant to end.
+        handed_off.retain(|(namespace, request)| {
+            now < request.expires_at + GRANT_TIMEOUT
                 && partitions.peek_by_ns(namespace).is_some_and(|partition| {
                     let consensus = partition.consensus();
                     // A view change whose next primary went away cannot end
@@ -225,7 +226,7 @@ where
             };
             let consensus = partition.consensus();
             let candidates = self.handoff_candidates(consensus, *leaving);
-            let takers = answers.takers(namespace);
+            let takers = answers.takers(namespace, |node| self.bus.replica_link_epoch(node));
             if waiting_for_answers && candidates & !takers != 0 {
                 remaining.push_front(namespace);
                 continue;
@@ -261,9 +262,7 @@ where
                 started += 1;
                 self.partition_view_moves_inflight
                     .set(self.partition_view_moves_inflight.get() + 1);
-                // The transfer starts before it expires, and its view change
-                // gets one more grant to end.
-                handed_off.push((namespace, expires_at + GRANT_TIMEOUT));
+                handed_off.push((namespace, request));
             }
         }
         if !remaining.is_empty() || !handed_off.is_empty() {

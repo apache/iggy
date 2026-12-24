@@ -863,6 +863,16 @@ pub trait MessageBus {
         true
     }
 
+    /// The connection to `replica` that frames flow over now, as a number
+    /// that changes each time frames stop flowing to it. A reply that answers
+    /// a frame sent over another connection may come from a life of the peer
+    /// that is gone. `None` while [`Self::replica_is_up`] is false. The
+    /// simulator bus and the test buses own no replica link, so for them each
+    /// peer keeps one connection.
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.replica_is_up(replica).then_some(0)
+    }
+
     /// Local disk identity for release activation over authenticated replica links.
     fn release_activation_disk(&self) -> Option<StorageIncarnation> {
         None
@@ -2063,6 +2073,10 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
         (**self).replica_is_up(replica)
     }
 
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        (**self).replica_link_epoch(replica)
+    }
+
     fn release_activation_disk(&self) -> Option<StorageIncarnation> {
         (**self).release_activation_disk()
     }
@@ -2190,6 +2204,15 @@ impl MessageBus for IggyMessageBus {
 
     fn replica_is_up(&self, replica: u8) -> bool {
         self.owner_table.is_up(replica)
+    }
+
+    /// The epoch of the bundle of `replica`. A bundle that goes down takes the
+    /// next epoch, and its links are placed in it once they come back. The
+    /// claim is read before the up flag, so a teardown in between reads as
+    /// down or as the epoch before it, never as a later one.
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        let claim = self.owner_table.claim(replica, METADATA_LINK)?;
+        self.owner_table.is_up(replica).then_some(claim.epoch)
     }
 
     fn release_activation_disk(&self) -> Option<StorageIncarnation> {
@@ -2595,6 +2618,7 @@ mod tests {
         let bus = ProvidedMethodsBus;
         assert!(bus.replica_is_up(0));
         assert!(bus.replica_is_up(u8::MAX));
+        assert_eq!(bus.replica_link_epoch(0), Some(0));
         assert_eq!(bus.retired_nodes(), 0);
     }
 
@@ -3240,6 +3264,30 @@ mod tests {
                 ..ReplicaLinkMetrics::default()
             }
         );
+    }
+
+    /// A reply that answers a frame sent over a bundle that went down may come
+    /// from a life of the peer that is gone, so the epoch that a sender reads
+    /// for its frames changes with each teardown and reads as none while the
+    /// bundle is down.
+    #[test]
+    fn given_a_bundle_that_comes_back_when_its_link_epoch_is_read_should_name_the_new_epoch() {
+        const PEER: u8 = 1;
+        let bus = bus_with_layout(0, 4, 2);
+        let _requests = capture_close_requests(&bus);
+        assert_eq!(bus.replica_link_epoch(PEER), None);
+        for epoch in 0..2 {
+            assert!(bus.owner_table().try_claim(link(PEER, 0, epoch), 1));
+            assert!(bus.owner_table().try_claim(link(PEER, 1, epoch), 2));
+            bus.refresh_replica_bundle(PEER);
+            assert_eq!(bus.replica_link_epoch(PEER), Some(epoch));
+
+            for (index, owner) in [(1, 2), (0, 1)] {
+                assert!(bus.owner_table().release(link(PEER, index, epoch), owner));
+                bus.replica_link_closed(link(PEER, index, epoch));
+                assert_eq!(bus.replica_link_epoch(PEER), None);
+            }
+        }
     }
 
     /// The owner closes a link only while it holds the link in the epoch of

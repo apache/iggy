@@ -1,0 +1,348 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The voters that a primary counts on when it gives a partition away.
+//!
+//! The view change that elects the target needs a quorum of voters, and a
+//! primary commits with fewer. A voter that restarted rejoins in sync while
+//! its copy still recovers, and it votes only once it recovered. So a primary
+//! gives a partition away only while fresh answers to its heartbeats show
+//! that the target and a view change quorum take it, see
+//! [`HeartbeatAnswers`].
+
+use super::{HeartbeatAnswers, PROBE_TIMEOUT, PrimaryHandoff};
+use crate::{IggyShard, RestorableMetadataStm, ShardsTable, commit_batch};
+use consensus::{PartitionsHandle, VsrConsensus};
+use iggy_binary_protocol::{CommitReplyEntry, PrepareHeader};
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
+use message_bus::MessageBus;
+use partitions::PreparedPrimaryTransfer;
+use server_common::Message;
+use server_common::sharding::IggyNamespace;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// How long after the capture of its commit point a partition waits for the
+/// grant of the coordinator. Each phase of a move lasts up to a probe timeout,
+/// and the probe of the target follows the capture.
+const GRANT_WAIT: Duration = PROBE_TIMEOUT.saturating_mul(2);
+
+/// The handoffs of a shard: the pass of a node that leaves or is overloaded,
+/// and the grants of the coordinator.
+#[derive(Debug, Default)]
+pub struct Handoffs {
+    pub(super) pass: RefCell<PrimaryHandoff>,
+    granted: RefCell<GrantedTransfers>,
+}
+
+/// The moves of the coordinator whose partitions this shard holds, and the
+/// answers to the heartbeats that each of these partitions sent since the
+/// coordinator captured its commit point or, without a capture, since its
+/// grant arrived.
+#[derive(Debug, Default)]
+struct GrantedTransfers {
+    grants: BTreeMap<IggyNamespace, Grant>,
+    answers: HeartbeatAnswers,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Grant {
+    /// The coordinator captured the commit point of the partition for a move,
+    /// so its grant may arrive until `until`.
+    Expected { until: Instant },
+    /// The grant arrived, and `deferred` says whether its drain started.
+    Arrived {
+        request: PreparedPrimaryTransfer,
+        deferred: bool,
+    },
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// Whether a pass or a grant of the coordinator waits for heartbeat
+    /// answers.
+    pub(crate) fn heartbeat_answers_wanted(&self) -> bool {
+        matches!(
+            *self.primary_handoff.pass.borrow(),
+            PrimaryHandoff::Walking { .. }
+        ) || !self.primary_handoff.granted.borrow().grants.is_empty()
+    }
+
+    /// Note the heartbeats of `queue` that leave for `node` now, for the pass
+    /// that walks and for the partitions that hold a grant.
+    pub(crate) fn note_heartbeats_sent(&self, node: u8, queue: &[commit_batch::QueuedCommit]) {
+        let mut pass = self.primary_handoff.pass.borrow_mut();
+        let mut pass_answers = match &mut *pass {
+            PrimaryHandoff::Walking { answers, .. } => Some(answers),
+            PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. } => None,
+        };
+        let mut granted = self.primary_handoff.granted.borrow_mut();
+        let GrantedTransfers { grants, answers } = &mut *granted;
+        if pass_answers.is_none() && grants.is_empty() {
+            return;
+        }
+        // A heartbeat that finds the link down reaches nobody.
+        let Some(link) = self.bus.replica_link_epoch(node) else {
+            return;
+        };
+        // The `Commit` of a learner is no heartbeat of the group.
+        for queued in queue.iter().filter(|queued| queued.member != u8::MAX) {
+            let entry = &queued.entry;
+            let namespace = IggyNamespace::from_raw(entry.group);
+            let heartbeat = entry.timestamp_monotonic;
+            if let Some(pass_answers) = pass_answers.as_mut() {
+                pass_answers.note_sent(namespace, entry.view, heartbeat, node, link);
+            }
+            if grants.contains_key(&namespace) {
+                answers.note_sent(namespace, entry.view, heartbeat, node, link);
+            }
+        }
+    }
+
+    /// Note the reply `entry` of `node`, for the pass that walks and for the
+    /// partitions that hold a grant.
+    pub(crate) fn note_heartbeat_answer(&self, node: u8, entry: &CommitReplyEntry) {
+        let Some(link) = self.bus.replica_link_epoch(node) else {
+            return;
+        };
+        let namespace = IggyNamespace::from_raw(entry.group);
+        let takes_handoff = !entry.storage_recovering()
+            && !entry.leaving()
+            && !entry.copy_unavailable()
+            && !entry.acks_fenced();
+        let heartbeat = entry.timestamp_monotonic;
+        if let PrimaryHandoff::Walking { answers, .. } =
+            &mut *self.primary_handoff.pass.borrow_mut()
+        {
+            answers.note_answer(namespace, node, entry.view, heartbeat, link, takes_handoff);
+        }
+        self.primary_handoff
+            .granted
+            .borrow_mut()
+            .answers
+            .note_answer(namespace, node, entry.view, heartbeat, link, takes_handoff);
+    }
+
+    /// The partition `namespace` registered another life of `node`.
+    pub(crate) fn forget_heartbeat_answer(&self, namespace: IggyNamespace, node: u8) {
+        if let PrimaryHandoff::Walking { answers, .. } =
+            &mut *self.primary_handoff.pass.borrow_mut()
+        {
+            answers.forget(namespace, node);
+        }
+        self.primary_handoff
+            .granted
+            .borrow_mut()
+            .answers
+            .forget(namespace, node);
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    SB: SuperblockStore,
+    MJ: JournalHandle,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    T: ShardsTable,
+{
+    /// The voters other than this node that may take the partition of
+    /// `namespace` by `request` now, one bit per node: the members that
+    /// [`Self::handoff_candidates`] names whose latest answer to a heartbeat
+    /// sent over their current link takes this partition. A shedding pass
+    /// reads the answers of its heartbeats, and a grant of the coordinator
+    /// those since it arrived.
+    ///
+    /// `None` once the handoff that made `request` ended: the node recovered,
+    /// or the shedding pass that made it ended, or the grant expired. Another
+    /// shard can clear the last overload before the next tick of this one
+    /// ends its pass, so the overload is read here too.
+    pub(super) fn transfer_takers(
+        &self,
+        consensus: &VsrConsensus<B>,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+    ) -> Option<u32> {
+        let link = |node| self.bus.replica_link_epoch(node);
+        if request.shedding {
+            let PrimaryHandoff::Walking {
+                shedding: true,
+                handed_off,
+                leaving,
+                answers,
+                ..
+            } = &*self.primary_handoff.pass.borrow()
+            else {
+                return None;
+            };
+            return (self.node_overloaded() && handed_off.contains(&(namespace, *request))).then(
+                || self.handoff_candidates(consensus, *leaving) & answers.takers(namespace, link),
+            );
+        }
+        let granted = self.primary_handoff.granted.borrow();
+        match granted.grants.get(&namespace) {
+            Some(Grant::Arrived { request: grant, .. }) if grant == request => Some(
+                self.handoff_candidates(consensus, 0) & granted.answers.takers(namespace, link),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The coordinator captured the commit point of the partition of
+    /// `namespace`, which this node leads in `consensus`, to move it away.
+    /// The answers to the heartbeats sent from now on count for its grant, so
+    /// a grant that arrives after them starts its drain at once.
+    pub(super) fn expect_grant(&self, namespace: IggyNamespace, consensus: &VsrConsensus<B>) {
+        let until = self.bus.monotonic_now() + GRANT_WAIT;
+        let mut granted = self.primary_handoff.granted.borrow_mut();
+        match granted.grants.get_mut(&namespace) {
+            Some(Grant::Expected { until: expected }) => *expected = until,
+            Some(Grant::Arrived { .. }) => return,
+            None => {
+                let _: Option<Grant> = granted.grants.insert(namespace, Grant::Expected { until });
+            }
+        }
+        consensus.request_heartbeat();
+    }
+
+    /// The grant of the coordinator to hand the partition of `namespace` to
+    /// the target of `request` arrived. Its drain starts once the answers to
+    /// the heartbeats sent since the capture, or since now without one,
+    /// confirm the target and a view change quorum.
+    pub(super) fn on_granted_transfer(
+        &self,
+        namespace: IggyNamespace,
+        request: PreparedPrimaryTransfer,
+    ) {
+        if !self.rebalance_incarnation_current(namespace, request.created_revision) {
+            return;
+        }
+        // The lookup wakes the partition, so a heartbeat it asks for leaves
+        // on the next tick.
+        if self.plane.partitions().get_by_ns(&namespace).is_none() {
+            return;
+        }
+        let mut granted = self.primary_handoff.granted.borrow_mut();
+        let GrantedTransfers { grants, answers } = &mut *granted;
+        let captured = match grants.get(&namespace) {
+            Some(Grant::Arrived { deferred: true, .. }) => return,
+            Some(Grant::Expected { .. } | Grant::Arrived { .. }) => true,
+            None => false,
+        };
+        let mut grant = Grant::Arrived {
+            request,
+            deferred: false,
+        };
+        // A refused grant leaves the partition as it is, and the coordinator's
+        // move expires after `TRANSFER_TIMEOUT`.
+        if !self.advance_grant(namespace, &mut grant, answers) {
+            let _: Option<Grant> = grants.remove(&namespace);
+            answers.remove(namespace);
+            return;
+        }
+        if !captured
+            && matches!(
+                grant,
+                Grant::Arrived {
+                    deferred: false,
+                    ..
+                }
+            )
+            && let Some(partition) = self.plane.partitions().peek_by_ns(&namespace)
+        {
+            partition.consensus().request_heartbeat();
+        }
+        let _: Option<Grant> = grants.insert(namespace, grant);
+    }
+
+    /// Start the drain of each grant whose target and a view change quorum
+    /// took the partition, and forget the grants that expired, whose
+    /// partition changed hands or whose transfer ended.
+    pub(crate) fn tick_granted_transfers(&self) {
+        let mut granted = self.primary_handoff.granted.borrow_mut();
+        if granted.grants.is_empty() {
+            return;
+        }
+        let GrantedTransfers { grants, answers } = &mut *granted;
+        grants.retain(|namespace, grant| {
+            let keep = self.advance_grant(*namespace, grant, answers);
+            if !keep {
+                answers.remove(*namespace);
+            }
+            keep
+        });
+    }
+
+    /// Start the drain of `grant` once `answers` show that the target and a
+    /// view change quorum take the partition of `namespace`. Returns whether
+    /// `grant` still waits for its grant, its answers or its drain.
+    fn advance_grant(
+        &self,
+        namespace: IggyNamespace,
+        grant: &mut Grant,
+        answers: &HeartbeatAnswers,
+    ) -> bool {
+        let partitions = self.plane.partitions();
+        let now = self.bus.monotonic_now();
+        let Some(partition) = partitions.peek_by_ns(&namespace) else {
+            return false;
+        };
+        let consensus = partition.consensus();
+        match grant {
+            Grant::Expected { until } => now < *until && consensus.is_primary(),
+            Grant::Arrived { request, deferred } => {
+                if now >= request.expires_at {
+                    return false;
+                }
+                if *deferred {
+                    return partition.primary_transfer_pending();
+                }
+                if !consensus.is_primary() || consensus.view() != request.expected_view {
+                    return false;
+                }
+                let takers = self.handoff_candidates(consensus, 0)
+                    & answers.takers(namespace, |node| self.bus.replica_link_epoch(node));
+                if !takes_transfer(consensus, takers, request.target) {
+                    return true;
+                }
+                *deferred = partitions
+                    .get_mut_by_ns(&namespace)
+                    .is_some_and(|source| source.defer_primary_transfer(*request));
+                *deferred
+            }
+        }
+    }
+}
+
+/// Whether `takers` hold `target` and, with this node, a view change quorum
+/// of `consensus`.
+pub(super) fn takes_transfer<B: MessageBus>(
+    consensus: &VsrConsensus<B>,
+    takers: u32,
+    target: u8,
+) -> bool {
+    1_u32
+        .checked_shl(u32::from(target))
+        .is_some_and(|bit| takers & bit != 0)
+        && takers.count_ones() as usize + 1 >= consensus.quorum_view_change()
+}

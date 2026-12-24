@@ -46,8 +46,8 @@ use iggy_binary_protocol::primitives::partition_status::{
 };
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
-    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, HeartbeatState,
-    PrepareHeader, PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
+    Command, CommitEntry, ConsensusHeader, HEADER_SIZE, HeartbeatState, PrepareHeader,
+    PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -134,6 +134,7 @@ mod losses;
 mod metadata_target;
 mod outbox;
 mod shedding;
+mod takers;
 #[cfg(test)]
 pub mod tests;
 
@@ -147,6 +148,7 @@ pub use shedding::NodeHandoffState;
 pub use shedding::SHED_PASS_INTERVAL;
 #[cfg(test)]
 use shedding::least_given;
+pub use takers::Handoffs;
 
 /// Metadata consensus state and peer observations from shard 0 for cluster
 /// discovery responses.
@@ -304,8 +306,9 @@ pub enum PrimaryHandoff {
         /// A partition still awaiting heartbeat answers goes to the back.
         remaining: VecDeque<IggyNamespace>,
         /// Partitions whose handoff started and still needs this node, each
-        /// with the time after which the pass stops waiting for it.
-        handed_off: Vec<(IggyNamespace, Instant)>,
+        /// with its request. The pass stops waiting for it a grant timeout
+        /// after the request expires.
+        handed_off: Vec<(IggyNamespace, PreparedPrimaryTransfer)>,
         /// Partitions each node took, so the members of a group share them.
         given: Box<[u32; HANDOFF_NODES]>,
         /// Peers that hand a partition to this node, one bit per node. They
@@ -913,7 +916,7 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let handed_off = match &mut *handoff {
             PrimaryHandoff::Walking {
                 shedding: false, ..
@@ -980,61 +983,16 @@ where
     /// its own to wait for.
     pub fn primary_handoff_pending(&self) -> bool {
         matches!(
-            *self.primary_handoff.borrow(),
+            *self.primary_handoff.pass.borrow(),
             PrimaryHandoff::Walking { .. }
         )
-    }
-
-    /// Note the heartbeats of `queue` that leave now, for the pass that walks.
-    pub(crate) fn note_heartbeats_sent(&self, queue: &[commit_batch::QueuedCommit]) {
-        let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut()
-        else {
-            return;
-        };
-        // The `Commit` of a learner is no heartbeat of the group.
-        for queued in queue.iter().filter(|queued| queued.member != u8::MAX) {
-            let entry = &queued.entry;
-            answers.note_sent(
-                IggyNamespace::from_raw(entry.group),
-                entry.view,
-                entry.timestamp_monotonic,
-            );
-        }
-    }
-
-    /// Note the reply `entry` of `node`, for the pass that walks.
-    pub(crate) fn note_heartbeat_answer(&self, node: u8, entry: &CommitReplyEntry) {
-        // A reply read before the link went down may speak for a life that is
-        // gone, see `HeartbeatAnswers::forget_unreachable`.
-        if !self.bus.replica_is_up(node) {
-            return;
-        }
-        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
-            answers.note_answer(
-                IggyNamespace::from_raw(entry.group),
-                node,
-                entry.view,
-                entry.timestamp_monotonic,
-                !entry.storage_recovering()
-                    && !entry.leaving()
-                    && !entry.copy_unavailable()
-                    && !entry.acks_fenced(),
-            );
-        }
-    }
-
-    /// The partition `namespace` registered another life of `node`.
-    pub(crate) fn forget_heartbeat_answer(&self, namespace: IggyNamespace, node: u8) {
-        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
-            answers.forget(namespace, node);
-        }
     }
 
     /// A node that leaves takes no primary: not from a move, not from a
     /// handoff, and not as the first primary of a new partition.
     pub(crate) fn is_leaving(&self) -> bool {
         matches!(
-            *self.primary_handoff.borrow(),
+            *self.primary_handoff.pass.borrow(),
             PrimaryHandoff::Walking {
                 shedding: false,
                 ..
@@ -1087,7 +1045,7 @@ where
         consensus: &VsrConsensus<B>,
         vote: &StartViewChangeHeader,
     ) {
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let PrimaryHandoff::Walking { leaving, .. } = &mut *handoff else {
             return;
         };
@@ -1787,8 +1745,9 @@ where
                     *allowance = allowance.saturating_sub(1);
                     *node &= *allowance > 0;
                 }
-                let mut probe =
-                    probe_header(consensus, self.next_forward_nonce(consensus.replica()));
+                let nonce =
+                    naming_target(self.next_forward_nonce(consensus.replica()), plan.target);
+                let mut probe = probe_header(consensus, nonce);
                 probe.kind = PrimaryRebalanceKind::SourceProbe;
                 probe.namespace = plan.namespace.inner();
                 probe.created_revision = plan.created_revision;
@@ -2516,8 +2475,19 @@ where
                                 && partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
-                            self.accepts_primary_placement()
-                                && partition_ready(partition, &header, self.primary_probation())
+                            match named_target(header.nonce) {
+                                Some(target) if target != partition.consensus().node_id() => {
+                                    !self.is_leaving() && witness_ready(partition, &header, target)
+                                }
+                                _ => {
+                                    self.accepts_primary_placement()
+                                        && partition_ready(
+                                            partition,
+                                            &header,
+                                            self.primary_probation(),
+                                        )
+                                }
+                            }
                         }
                 }));
                 if let Some(partition) = partition {
@@ -2525,6 +2495,9 @@ where
                     header.replica = partition.consensus().node_id();
                     header.kind = if capture {
                         header.commit = partition.consensus().commit_max();
+                        if header.ready == 1 {
+                            self.expect_grant(namespace, partition.consensus());
+                        }
                         PrimaryRebalanceKind::SourceReply
                     } else {
                         PrimaryRebalanceKind::PartitionReply
@@ -2535,13 +2508,7 @@ where
                 }
             }
             LocalRebalance::Transfer { namespace, request } => {
-                if self.rebalance_incarnation_current(namespace, request.created_revision)
-                    && let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
-                {
-                    // A refused grant leaves the partition as it is, and the
-                    // coordinator's move expires after `TRANSFER_TIMEOUT`.
-                    let _: bool = partition.defer_primary_transfer(request);
-                }
+                self.on_granted_transfer(namespace, request);
             }
         }
     }
@@ -2568,30 +2535,26 @@ where
         refresh_partition_dvc_suffix(partition);
         let consensus = partition.consensus();
         // A primary commits with fewer voters than a view change needs, and
-        // the grant can outwait pending work while a backup goes away. Recheck
-        // the voters the handoff counts on before giving leadership away, so
-        // the partition is not left with a view change that nobody can
-        // finish. A node that leaves gives it away regardless.
+        // the grant can outwait pending work while a backup goes away or
+        // restarts. Recheck the voters the handoff counts on before giving
+        // leadership away, so the partition is not left with a view change
+        // that nobody can finish. A node that leaves gives it away regardless.
         if !self.is_leaving() {
-            let Some(takers) = self.transfer_takers(consensus, namespace, request.shedding) else {
-                tracing::info!(
-                    namespace_raw = namespace.inner(),
-                    target = request.target,
-                    "recovered primary keeps a partition it was shedding"
-                );
-                return;
-            };
-            let target_takes = 1_u32
-                .checked_shl(u32::from(request.target))
-                .is_some_and(|bit| takers & bit != 0);
-            let voters = takers.count_ones() as usize + 1;
-            if !target_takes || voters < consensus.quorum_view_change() {
+            let Some(takers) = self.transfer_takers(consensus, namespace, &request) else {
                 tracing::info!(
                     namespace_raw = namespace.inner(),
                     target = request.target,
                     shedding = request.shedding,
-                    target_takes,
-                    voters,
+                    "primary keeps a partition: the handoff that granted it ended"
+                );
+                return;
+            };
+            if !takers::takes_transfer(consensus, takers, request.target) {
+                tracing::info!(
+                    namespace_raw = namespace.inner(),
+                    target = request.target,
+                    shedding = request.shedding,
+                    takers,
                     quorum = consensus.quorum_view_change(),
                     "primary keeps a partition: its target or a view change quorum no longer takes it"
                 );
@@ -2616,36 +2579,6 @@ where
         let (local, wire) = split_local_actions(actions);
         dispatch_partition_journal_actions(consensus, partition, &local).await;
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire).await;
-    }
-
-    /// The voters other than this node that may take the partition of
-    /// `namespace` from it now, one bit per node. While a shedding pass walks,
-    /// those are the members it hands partitions to, see
-    /// [`Self::handoff_candidates`], whose latest heartbeat answer takes this
-    /// partition. Outside the pass no answers remain, so every in-sync member
-    /// that frames reach counts for a grant of the coordinator. A `shedding`
-    /// grant outlives its pass only once the node recovered and may lead
-    /// again, so then it is `None`.
-    fn transfer_takers(
-        &self,
-        consensus: &VsrConsensus<B>,
-        namespace: IggyNamespace,
-        shedding: bool,
-    ) -> Option<u32> {
-        match &*self.primary_handoff.borrow() {
-            PrimaryHandoff::Walking {
-                shedding: true,
-                leaving,
-                answers,
-                ..
-            } => Some(self.handoff_candidates(consensus, *leaving) & answers.takers(namespace)),
-            PrimaryHandoff::Off
-            | PrimaryHandoff::Walking { .. }
-            | PrimaryHandoff::Done
-            | PrimaryHandoff::Shed { .. } => {
-                (!shedding).then(|| self.handoff_candidates(consensus, 0))
-            }
-        }
     }
 
     fn rebalance_incarnation_current(&self, namespace: IggyNamespace, revision: u64) -> bool {
@@ -2911,6 +2844,40 @@ pub fn consensus_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
         && !consensus.view_log_unproven()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
+}
+
+/// A move probe names its target in its nonce, which every reply and the
+/// grant echo. A witness then answers for the view change that elects that
+/// target, see [`witness_ready`]. The nonce of a probe that names none leaves
+/// these bits clear, and its recipients answer as the target.
+const NAMES_TARGET: u128 = 1 << 126;
+const TARGET_SHIFT: u32 = 104;
+
+fn naming_target(nonce: u128, target: u8) -> u128 {
+    nonce | NAMES_TARGET | (u128::from(target) << TARGET_SHIFT)
+}
+
+fn named_target(nonce: u128) -> Option<u8> {
+    (nonce & NAMES_TARGET != 0)
+        .then(|| u8::try_from((nonce >> TARGET_SHIFT) & u128::from(u8::MAX)).ok())
+        .flatten()
+}
+
+/// Whether this replica of `partition` can vote in the view change that
+/// elects `target`, to which `probe` moves the primary. That view change
+/// runs in the next view that the target leads, and a replica that voted in
+/// a later view acknowledges nothing there. Whether this node could lead
+/// does not matter.
+fn witness_ready<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    probe: &PrimaryRebalanceHeader,
+    target: u8,
+) -> bool {
+    let consensus = partition.consensus();
+    partition_history_ready(partition, probe)
+        && consensus
+            .primary_transfer_view(target)
+            .is_some_and(|view| !consensus.acks_fenced_in(view))
 }
 
 /// Whether this replica may take the primary of `partition` that `probe`

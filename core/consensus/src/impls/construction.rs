@@ -270,6 +270,7 @@ where
             quorum_lease_established,
             heartbeat_schedule,
             heartbeat_due,
+            heartbeat_requested,
             group_idle,
             heartbeat_activity,
             eager_commit,
@@ -405,6 +406,8 @@ where
         self.heartbeat_schedule
             .replace(heartbeat_schedule.into_inner());
         self.heartbeat_due.replace(heartbeat_due.into_inner());
+        self.heartbeat_requested
+            .replace(heartbeat_requested.into_inner());
         self.group_idle.replace(group_idle.into_inner());
         self.heartbeat_activity
             .replace(heartbeat_activity.into_inner());
@@ -793,6 +796,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         Ok(consensus)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the constructor names every field of the group once"
+    )]
     fn with_member_index(
         cluster: u128,
         replica: u8,
@@ -893,6 +900,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             quorum_lease_established: Cell::new(false),
             heartbeat_schedule: Cell::new(HeartbeatSchedule::default()),
             heartbeat_due: Cell::new(false),
+            heartbeat_requested: Cell::new(false),
             group_idle: Cell::new(false),
             heartbeat_activity: Cell::new(((0, 0), 0)),
             eager_commit: Cell::new(false),

@@ -103,6 +103,7 @@ where
         // After the sweep, so its count of running view changes holds those
         // that started since the last tick.
         self.tick_primary_handoff();
+        self.tick_granted_transfers();
         fatal
     }
 

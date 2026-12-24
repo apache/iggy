@@ -1243,6 +1243,66 @@ async fn given_a_fenced_replica_when_a_target_probe_arrives_should_answer_by_the
     }
 }
 
+/// A witness of a move votes in the view change that elects the target, in
+/// the next view that the target leads. It answers by that view, which the
+/// probe names through its target, and not by the view it would lead itself:
+/// a vote between the two fences only the earlier one.
+#[compio::test]
+async fn given_a_fenced_witness_when_a_move_probe_names_its_target_should_answer_by_the_view_of_the_target()
+ {
+    const THIS_NODE: u8 = 0;
+    const VOTERS: u8 = 4;
+    for (partition_view, target, views, vote_view, ready, case) in [
+        (1, TARGET, (2, 4), None, 1, "no vote"),
+        (
+            1,
+            TARGET,
+            (2, 4),
+            Some(3),
+            0,
+            "a vote after the view of the target",
+        ),
+        (
+            2,
+            SOURCE,
+            (5, 4),
+            Some(5),
+            1,
+            "a vote after the view this node leads",
+        ),
+    ] {
+        let (shard, _inbox) =
+            owner_at::<PingPongSuperblock>(None, THIS_NODE, VOTERS, METADATA_VIEW);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_partition(&shard, namespace, partition_view);
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        let led_view = |node| partition.consensus().primary_transfer_view(node);
+        assert_eq!(
+            (led_view(target), led_view(THIS_NODE)),
+            (Some(views.0), Some(views.1)),
+            "{case}: the views that the target and this node lead"
+        );
+        if let Some(vote_view) = vote_view {
+            fence_by_an_empty_vote(partition.consensus(), vote_view);
+        }
+        let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+        let mut probe = probe_header(consensus, naming_target(NONCE, target));
+        probe.kind = PrimaryRebalanceKind::PartitionProbe;
+        probe.replica = SOURCE;
+        probe.namespace = namespace.inner();
+        probe.created_revision = partition.created_revision();
+        probe.partition_view = partition_view;
+
+        shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+
+        assert_eq!(
+            shard.bus.sent.borrow().last().unwrap().1.ready,
+            ready,
+            "{case}"
+        );
+    }
+}
+
 /// Fence `consensus` as a replica whose recovered log is untrusted gets
 /// fenced: while it recovers it casts the empty vote of `vote_view`, and it is
 /// back in normal status in its own view.

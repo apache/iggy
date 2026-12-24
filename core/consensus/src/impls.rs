@@ -2028,6 +2028,9 @@ where
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.
     heartbeat_due: Cell<bool>,
+    /// A caller asked for a heartbeat off the grid; see
+    /// [`Self::request_heartbeat`].
+    heartbeat_requested: Cell<bool>,
     /// The commit point of this partition group did not move for the busy
     /// timeout. The metadata group is never idle.
     group_idle: Cell<bool>,
