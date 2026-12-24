@@ -112,6 +112,100 @@ fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_th
     );
 }
 
+/// A topic delete takes a pending group deletion over and drops its intent,
+/// but the group stays until the topic delete completes. A retry of the group
+/// delete must not be told it succeeded while the group is still there.
+#[test]
+fn given_a_group_deletion_taken_over_by_a_topic_delete_when_retried_should_not_succeed_while_the_group_exists()
+ {
+    const CUT_OFF: u8 = 2;
+    const PROGRESS_STEPS: usize = 4_000;
+    let (mut sim, client, other) = consumer_group_disconnect_cluster(3, 2);
+    sim.shell_login(&other);
+    let created = submit_and_wait_for_reply(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_consumer_group(DISCONNECT_STREAM, DISCONNECT_TOPIC, DISCONNECT_GROUP),
+    );
+    assert_eq!(created.header().status, 0);
+    sim.replica_crash(CUT_OFF);
+
+    let delete_group =
+        client.delete_consumer_group(DISCONNECT_STREAM, DISCONNECT_TOPIC, DISCONNECT_GROUP);
+    let pending =
+        submit_and_wait_for_reply(&mut sim, client.client_id(), 0, delete_group.deep_copy());
+    assert_eq!(
+        metadata::stm::result::result_code(pending.body()),
+        Some(IggyError::TransientNotCommitted.as_code())
+    );
+    let group_op = pending.header().op;
+    let deleting = submit_and_wait_for_reply(
+        &mut sim,
+        other.client_id(),
+        0,
+        other.delete_topic(DISCONNECT_STREAM, DISCONNECT_TOPIC),
+    );
+    assert_eq!(
+        metadata::stm::result::result_code(deleting.body()),
+        Some(IggyError::TransientNotCommitted.as_code())
+    );
+    let topic_op = deleting.header().op;
+    let streams = sim.replicas[0].shards[0].plane.metadata().mux_stm.streams();
+    assert!(
+        !streams.lifecycle_pending(group_op) && streams.lifecycle_pending(topic_op),
+        "the topic delete takes the group deletion over"
+    );
+
+    let retried =
+        submit_and_wait_for_reply(&mut sim, client.client_id(), 0, delete_group.deep_copy());
+    assert!(
+        group_exists(&sim),
+        "the group stays until the topic delete completes"
+    );
+    assert_eq!(
+        metadata::stm::result::result_code(retried.body()),
+        Some(IggyError::TransientNotCommitted.as_code()),
+        "a retried group delete succeeded while the group still exists: status {}",
+        retried.header().status
+    );
+
+    sim.replica_restart(CUT_OFF);
+    assert!(
+        (0..PROGRESS_STEPS).any(|_| {
+            sim.step();
+            sim.replicas.iter().all(|replica| {
+                !replica.shards[0]
+                    .plane
+                    .metadata()
+                    .mux_stm
+                    .streams()
+                    .lifecycle_pending(topic_op)
+            })
+        }),
+        "the topic delete must finish once the cut-off replica is back"
+    );
+    assert!(!group_exists(&sim));
+    let retried = submit_and_wait_for_reply(&mut sim, client.client_id(), 0, delete_group);
+    assert_eq!(retried.header().status, 0);
+    assert_eq!(metadata::stm::result::result_code(retried.body()), Some(0));
+    assert_eq!(retried.header().op, group_op);
+}
+
+fn group_exists(sim: &Simulator) -> bool {
+    sim.replicas[0].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .consumer_group_details(
+            &WireIdentifier::named(DISCONNECT_STREAM).unwrap(),
+            &WireIdentifier::named(DISCONNECT_TOPIC).unwrap(),
+            &WireIdentifier::named(DISCONNECT_GROUP).unwrap(),
+        )
+        .is_some()
+}
+
 fn block_second_partition(packet: &packet::Packet) -> bool {
     packet.message.header().command == Command::Prepare
         && bytemuck::checked::from_bytes::<PrepareHeader>(
