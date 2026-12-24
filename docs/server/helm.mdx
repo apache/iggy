@@ -555,7 +555,11 @@ Check reachability on the metadata primary and verify that a test write and read
 
 ## Upgrade a cluster to replica wire revision 22
 
-[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the image of server 0.10.1-edge.16, the first one on revision 22.
+[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with a revision 22 image.
+
+## Upgrade a cluster to replica wire revision 23
+
+[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 23 image. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
 
 ## Kafka gateway
 

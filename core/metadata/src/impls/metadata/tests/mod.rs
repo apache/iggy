@@ -122,6 +122,7 @@ use std::time::{Duration, Instant};
 mod admission;
 mod checkpoint_jobs;
 mod commit_walk;
+mod durable_appends;
 mod logouts;
 mod placement;
 mod prepares;
@@ -131,6 +132,7 @@ mod segment_roots;
 mod segment_transfers;
 mod sessions;
 mod snapshots;
+mod stale_receivers;
 mod topic_options;
 mod transfers;
 
@@ -1214,6 +1216,7 @@ impl SegmentedCheckpoint {
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 op,
                 op,
+                0,
             )
             .await
     }
@@ -1752,6 +1755,7 @@ async fn install_offer(
             ClientTable::decode(table).unwrap(),
             table_entry.frontier,
             offer.commit_op,
+            0,
         )
         .await
 }

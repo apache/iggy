@@ -696,6 +696,7 @@ async fn given_a_manifest_publish_in_flight_when_entering_the_target_at_its_view
     let (job, ..) = partition
         .begin_manifest_publish(now)
         .expect("the source primary publishes");
+    assert_eq!(partition.prior_configuration_end(), None);
 
     partition
         .enter_cut_target(target_view)
@@ -713,6 +714,10 @@ async fn given_a_manifest_publish_in_flight_when_entering_the_target_at_its_view
     let (_, manifest, base, _) = partition
         .begin_manifest_publish(now)
         .expect("the target primary stores its first manifest");
+    assert_eq!(
+        partition.prior_configuration_end(),
+        Some(partition.offset_frontier())
+    );
     assert_eq!(
         (manifest.writer.configuration_epoch, manifest.writer.view),
         (first.target.epoch().into(), target_view)

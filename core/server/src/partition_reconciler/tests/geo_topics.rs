@@ -157,7 +157,7 @@ fn stored_object(objects: &MemoryTopicObjects, key: TopicKey) -> TopicObject {
 
 /// Run the pass of the geo topics as of `now` and let its task finish.
 async fn geo_topics_pass(ctx: &ReconcilerCtx, now: IggyTimestamp) {
-    ctx.geo.geo_topics.pass(&ctx.shard, now);
+    ctx.geo.geo_topics.pass(&ctx.shard, now, now.as_micros());
     for _ in 0..256 {
         if !ctx.geo.geo_topics.running() {
             return;
@@ -555,4 +555,108 @@ async fn given_partitions_added_to_a_geo_topic_when_the_metadata_primary_reconci
             "partition {partition_id} reads back the topic's object"
         );
     }
+}
+
+#[compio::test]
+async fn given_a_deposed_metadata_primary_when_its_sweep_runs_after_a_mode_and_cache_update_should_not_revert_the_object()
+ {
+    const MIB: u64 = 1024 * 1024;
+    let tmp = TempDir::new().unwrap();
+    let config = geo_config(&tmp);
+    let (stale, objects, key) = geo_primary(&config);
+    let stale_ctx = make_ctx(Rc::clone(&stale), Rc::new(config.clone()));
+
+    let current_mux = TestMux::default();
+    seed_stream(&current_mux, 1, "orders");
+    seed_geo_topic(
+        &current_mux,
+        2,
+        0,
+        "payments",
+        vec![assignment(0, 1), assignment(1, 2)],
+    );
+    seed_topic(&current_mux, 3, 0, "normal", vec![assignment(0, 3)]);
+    let current = build_metadata_primary_shard(&config, current_mux);
+    seed_cluster_uid(&current, OWN_CLUSTER_UID);
+    current.set_topic_objects(Some(Rc::clone(&objects) as Rc<dyn TopicObjects>));
+    let current_ctx = make_ctx(Rc::clone(&current), Rc::new(config));
+
+    let start = IggyTimestamp::now();
+    geo_topics_pass(&stale_ctx, start).await;
+    assert_eq!(stored_object(&objects, key).geo_mode, TopicGeoMode::Geo);
+    assert_eq!(stored_object(&objects, key).read_cache_size, None);
+
+    let options: ResourceOptions = [
+        (
+            HeaderKey::from(OptionKey::GeoMode),
+            OptionValue::explicit(HeaderValue::try_from("geo_tiered").unwrap()),
+        ),
+        (
+            HeaderKey::from(OptionKey::ReadCacheSize),
+            OptionValue::explicit(HeaderValue::from(16 * MIB)),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let update = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&options, OptionsProvenance::All).unwrap(),
+        derived_options: WireOptions::empty(),
+    };
+    let reply = current
+        .plane
+        .metadata()
+        .mux_stm
+        .update(build_prepare(4, Operation::UpdateTopicResolved, &update))
+        .expect("UpdateTopicResolved apply succeeds");
+    assert_eq!(reply.code, 0);
+
+    geo_topics_pass(&current_ctx, after(start, Duration::from_secs(2))).await;
+    let updated = stored_object(&objects, key);
+    assert_eq!(updated.geo_mode, TopicGeoMode::GeoTiered);
+    assert_eq!(updated.read_cache_size, Some(16 * MIB));
+
+    // The deposed primary still holds pre-update metadata and runs its sweep.
+    geo_topics_pass(&stale_ctx, after(start, SWEEP_INTERVAL)).await;
+    let after_stale_sweep = stored_object(&objects, key);
+    assert_eq!(
+        after_stale_sweep.geo_mode,
+        TopicGeoMode::GeoTiered,
+        "a deposed primary sweep must not revert geo_mode"
+    );
+    assert_eq!(
+        after_stale_sweep.read_cache_size,
+        Some(16 * MIB),
+        "a deposed primary sweep must not revert read_cache_size"
+    );
+}
+
+#[compio::test]
+async fn given_a_restored_topic_when_deleted_before_republication_should_use_the_successor_revision()
+ {
+    let tmp = TempDir::new().unwrap();
+    let config = geo_config(&tmp);
+    let (shard, objects, key) = geo_primary(&config);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let start = IggyTimestamp::now();
+    geo_topics_pass(&ctx, start).await;
+    let mut previous = stored_object(&objects, key);
+    previous.cluster_uid = OWN_CLUSTER_UID - 1;
+    previous
+        .put_with_revision(objects.executor().store(), &object_layout(), 99)
+        .await
+        .unwrap();
+    seed_delete_topic(&shard.plane.metadata().mux_stm, 4, 0, 0);
+    geo_topics_pass(&ctx, after(start, SWEEP_INTERVAL)).await;
+    let retired = stored_object(&objects, key);
+    assert!(!retired.is_live());
+    assert_eq!(retired.cluster_uid, OWN_CLUSTER_UID);
+    assert_eq!(
+        TopicObject::read_metadata_revision(objects.executor().store(), &object_layout(), &key)
+            .await
+            .unwrap(),
+        Some(4)
+    );
 }

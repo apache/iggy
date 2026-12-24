@@ -580,6 +580,7 @@ impl PlacementState {
             Operation::ShadowTopic => {
                 match ShadowTopicRequest::decode_from(prepare.body())
                     .map_err(|_| IggyError::InvalidCommand)?
+                    .into_operation()
                 {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => create.partitions,
@@ -596,7 +597,8 @@ impl PlacementState {
                     | ShadowTopicRequest::SetGeoMode { .. }
                     | ShadowTopicRequest::StartTiering { .. }
                     | ShadowTopicRequest::ProveTopics { .. }
-                    | ShadowTopicRequest::FinishRecovery { .. } => Vec::new(),
+                    | ShadowTopicRequest::FinishRecovery { .. }
+                    | ShadowTopicRequest::LegacyUnchecked(_) => Vec::new(),
                 }
             }
             _ => return Ok(None),
