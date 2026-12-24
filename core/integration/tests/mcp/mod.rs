@@ -1968,6 +1968,7 @@ async fn should_keep_stdio_logs_free_of_call_payloads_by_default(harness: &TestH
             "MCP call failed: {reply}"
         );
     }
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "iggy-mcp");
     let token: RawPersonalAccessToken = serde_json::from_str(
         replies[2]["result"]["content"][0]["text"]
             .as_str()
