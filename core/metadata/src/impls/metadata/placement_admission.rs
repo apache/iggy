@@ -15,10 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{
-    IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
-    resolve_acting_user_id, validate_partitions_limit,
-};
+use super::{IggyMetadata, StreamsFrontend, resolve_acting_user_id, validate_partitions_limit};
 use crate::impls::placement::PlacementCounts;
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
@@ -46,6 +43,51 @@ use std::mem::size_of;
 use std::ops::ControlFlow;
 use std::time::Instant;
 use tracing::warn;
+
+/// Last locally observed normal view of one committed partition incarnation.
+/// Absence of a newer report preserves this view; it is not a health signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionPlacementView {
+    /// The stream, topic and partition ids of the partition.
+    pub namespace: IggyNamespace,
+    /// [`Partition::created_revision`](crate::stm::stream::Partition::created_revision)
+    /// of the incarnation that this view belongs to.
+    pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`. Only views of the
+    /// committed epoch count, since a sealed source keeps changing views.
+    pub configuration_epoch: u64,
+    /// The newest normal view that this replica saw in the consensus group of
+    /// the partition.
+    pub view: u32,
+}
+
+/// The moves of a round that did not end yet. A pick counts each as done.
+#[derive(Debug)]
+pub struct MovesInflight {
+    /// Each move, by the partition that it moves.
+    pub moves: BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+    /// How many of the moves one node may take part in. Every member of a
+    /// partition joins the view change of its move.
+    pub per_member_max: usize,
+}
+
+/// One suggested transfer, fenced by the observed view, epoch and committed incarnation.
+/// Execution must separately confirm source and target partition readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionPrimaryTransfer {
+    /// The stream, topic and partition ids of the partition to move.
+    pub namespace: IggyNamespace,
+    /// The committed incarnation that the suggestion is for.
+    pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`, as the placement view of
+    /// the partition reported it.
+    pub configuration_epoch: u64,
+    /// The observed view of the current primary. A group that moved past it
+    /// makes the suggestion stale.
+    pub view: u32,
+    /// The replica id of the member that is to become the primary.
+    pub target: u8,
+}
 
 impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     /// Place partitions only on the readiness that a coordinator reports, and
@@ -155,12 +197,13 @@ where
     /// Suggest one count-balancing move only after normal failover has settled.
     /// `after` rotates candidates so a recovering target cannot starve other groups.
     /// Each move in `inflight` counts as done, so a caller plans a round of
-    /// moves by adding each suggestion to `inflight` before the next call.
+    /// moves by adding each suggestion to `inflight` before the next call. A
+    /// member at its limit of them holds up only the partitions it stores.
     pub fn primary_rebalance_candidate(
         &self,
         eligible: &[bool],
         after: Option<IggyNamespace>,
-        inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+        inflight: &MovesInflight,
     ) -> Option<PartitionPrimaryTransfer> {
         self.placement.borrow_mut().primary_rebalance_candidate(
             self.mux_stm.streams(),
