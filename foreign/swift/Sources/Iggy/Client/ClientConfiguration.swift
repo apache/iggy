@@ -111,11 +111,12 @@ public struct ClientConfiguration: Sendable, Hashable {
     /// outcome that the client keeps.
     public var pendingOperations: PendingOperationsOptions
     /// The rack or zone of the client, as `client_rack` in the Rust SDK. A
-    /// fetch that commits nothing and reads no stored offset then goes to an
-    /// in-sync replica in this rack, and falls back to the primary when that
-    /// read fails. A balanced send prefers the partitions whose primary is in
-    /// this rack. Nil reads and sends through the primaries only. A blank
-    /// rack fails ``IggyClient/connect()`` with
+    /// fetch of a single consumer that commits nothing and reads no stored
+    /// offset then goes to an in-sync replica in this rack, and falls back to
+    /// the primary when that read fails. `pollMessages` and every read of a
+    /// consumer group stay on the primary. A balanced send prefers the
+    /// partitions whose primary is in this rack. Nil reads and sends through
+    /// the primaries only. A blank rack fails ``IggyClient/connect()`` with
     /// ``IggyErrorCode/invalidConfiguration``.
     public var clientRack: String?
 

@@ -338,13 +338,16 @@ extension IggyClient {
     /// Reads the whole list that `code` answers one page at a time, in
     /// ascending id order and in pages of ``PageQuery/maxLimit``, until a page
     /// has no next cursor. The walk is one call: it keeps the lineage it
-    /// started with, and one request timeout covers every page. A page can be
-    /// empty and still have a next cursor. A next that equals the cursor
-    /// just sent can never end the walk, so it fails as a malformed reply.
+    /// started with, and one request timeout covers every page, or `limit`
+    /// when it comes first. A page can be empty and still have a next cursor.
+    /// A next that equals the cursor just sent can never end the walk, so it
+    /// fails as a malformed reply.
     func readWholeList<Item: Sendable & Hashable>(
-        _ code: CommandCode, item: (inout ByteReader) throws -> Item, payload: (PageQuery) throws -> [UInt8]
+        _ code: CommandCode, deadline limit: ContinuousClock.Instant? = nil, item: (inout ByteReader) throws -> Item,
+        payload: (PageQuery) throws -> [UInt8]
     ) async throws -> [Item] {
-        let deadline = ContinuousClock.now + core.configuration.requestTimeout
+        let timeout = ContinuousClock.now + core.configuration.requestTimeout
+        let deadline = limit.map { min($0, timeout) } ?? timeout
         let lineage = try await requireAuthenticated(within: deadline)
         var query = PageQuery(limit: PageQuery.maxLimit)
         var items: [Item] = []
