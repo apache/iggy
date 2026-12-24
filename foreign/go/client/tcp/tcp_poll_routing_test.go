@@ -1158,28 +1158,32 @@ func TestSendBinaryRequest_ResendsToTheSamePrimaryBelowTheFreeSpaceReserve(t *te
 }
 
 // At its deadline a send that the primary kept refusing for lack of disk
-// space ends with that refusal, not with TransientNotAccepted.
+// space ends with that refusal, not with TransientNotAccepted. The clock of
+// the bubble moves only while every goroutine waits, so the deadline passes
+// in a pause and never while a send waits for its answer.
 func TestSendBinaryRequest_EndsWithFreeSpaceReserveReachedAtItsDeadline(t *testing.T) {
-	client, serverConn := newPipeClient(t)
-	server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
-		return statusReplyFrame(vsr.OperationSendMessages, uint32(ierror.FreeSpaceReserveReachedCode), nil)
+	synctest.Test(t, func(t *testing.T) {
+		client, serverConn := newPipeClient(t)
+		server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+			return statusReplyFrame(vsr.OperationSendMessages, uint32(ierror.FreeSpaceReserveReachedCode), nil)
+		})
+		stream, topic, _ := groupConsumer(t)
+		payload := rawSendPayload(t, stream, topic, iggcon.PartitionId(3))
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		_, err := client.SendBinaryRequest(ctx, uint32(command.SendMessagesCode), payload)
+		require.ErrorIs(t, err, ierror.ErrFreeSpaceReserveReached)
+
+		recorded := server.recorded()
+		require.Equal(t, uint32(command.GetPartitionRouteCode), recorded[0].code())
+		sends := recorded[1:]
+		require.Greater(t, len(sends), 1, "the send is retried before its deadline")
+		for _, send := range sends {
+			assert.Equal(t, vsr.OperationSendMessages, send.operation())
+			assert.Equal(t, sends[0].requestID(), send.requestID())
+		}
 	})
-	stream, topic, _ := groupConsumer(t)
-	payload := rawSendPayload(t, stream, topic, iggcon.PartitionId(3))
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-
-	_, err := client.SendBinaryRequest(ctx, uint32(command.SendMessagesCode), payload)
-	require.ErrorIs(t, err, ierror.ErrFreeSpaceReserveReached)
-
-	recorded := server.recorded()
-	require.Equal(t, uint32(command.GetPartitionRouteCode), recorded[0].code())
-	sends := recorded[1:]
-	require.Greater(t, len(sends), 1, "the send is retried before its deadline")
-	for _, send := range sends {
-		assert.Equal(t, vsr.OperationSendMessages, send.operation())
-		assert.Equal(t, sends[0].requestID(), send.requestID())
-	}
 }
 
 // A send that loses its connection after that refusal waits for a link, so its
