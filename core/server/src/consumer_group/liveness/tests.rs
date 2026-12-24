@@ -1323,6 +1323,7 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
     const DEBT_OP: u64 = 9;
     let (_directory, shard) = shard_with_members(1).await;
     let metadata = shard.plane.metadata();
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
     let namespace = IggyNamespace::new(0, 0, 0);
     let created_revision = insert_in_memory_partition(&shard, namespace);
     let mut messages = server_common::send_messages::IggyMessages::with_capacity(1);
