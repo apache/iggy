@@ -22,9 +22,9 @@ use crate::assessment::{
 use crate::cluster_control::{ControlError, RequestKey};
 use crate::ids::{BootIdentity, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{
-    ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, JournalError, PlanState,
-    RecordSequence, RecoveryCause, RecoveryChoice, RecoveryRequired, StepIntent, StepOutcome,
-    StepTarget, WithheldReason, encode_frame, single_frame,
+    ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, JournalError, JournalState,
+    PlanState, RecordSequence, RecoveryCause, RecoveryChoice, RecoveryRequired, StepIntent,
+    StepOutcome, StepTarget, WithheldReason, encode_frame, single_frame,
 };
 use crate::matrix::{StepMode, SupportMatrix};
 use crate::release::ReleaseIdentity;
@@ -42,6 +42,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
 
 mod local;
 mod preflight;
@@ -630,6 +632,14 @@ pub trait RestartExecutor: Send {
         _selected: Option<&Selection>,
     ) -> Result<Vec<ProcessIdentity>, ExecutorError> {
         self.occupants(slot).await
+    }
+    /// How long a resumed start waits for a booting occupant to log its wire revision.
+    fn start_settle_budget(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+    /// How often a resumed start polls a booting occupant.
+    fn start_settle_poll_interval(&self) -> Duration {
+        Duration::from_millis(100)
     }
     /// Whether a process recorded as started has since exited.
     async fn exited(
@@ -1277,9 +1287,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 restored_selection(plan, selection, recovery)
             }
         };
-        if !selection
-            .is_some_and(|current| current.plan == plan.generation && current.same_choice(&target))
-        {
+        if !selection_ready_for_start(coordinated.kind, selection, plan, &target) {
             if coordinated.kind == CoordinatedKind::Restart
                 && let Err(recovery) = self.check_growth(coordinated, &progress)
             {
@@ -1587,11 +1595,22 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             },
             detail,
         };
-        let occupants = self
-            .executor
-            .occupants_for(slot, build, Some(selection))
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+        let deadline = Instant::now() + self.executor.start_settle_budget();
+        let poll_interval = self.executor.start_settle_poll_interval();
+        let occupants = loop {
+            match self
+                .executor
+                .occupants_for(slot, build, Some(selection))
+                .await
+            {
+                Ok(occupants) => break occupants,
+                Err(ExecutorError::Uncertain(_)) if Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    sleep(poll_interval.min(remaining)).await;
+                }
+                Err(error) => return Err(failed(error.to_string())),
+            }
+        };
         if let Some(running) = occupants.iter().find(|occupant| {
             occupants.len() == 1
                 && occupant.executable == build.digest
@@ -2348,6 +2367,102 @@ fn restored_selection(
 
 fn next_epoch(current: Option<&Selection>) -> SelectionEpoch {
     SelectionEpoch(current.map_or(1, |current| current.epoch.0.saturating_add(1)))
+}
+
+/// Why an open coordinated plan refuses `select --check` before checking selectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StartGateRefusal {
+    /// A coordinated restore has not selected its restored set yet.
+    #[error(
+        "Restore in progress. All slots stay stopped until the complete restored set is selected."
+    )]
+    RestoreInProgress,
+    /// A coordinated restart holds the deployment before target selection.
+    #[error(
+        "Restart in progress. Keep all slots stopped. Run restart --resume to finish target selection or apply the pending cancellation."
+    )]
+    RestartInProgress,
+}
+
+/// Whether an open coordinated plan refuses a service-manager start before
+/// consulting local selectors.
+#[must_use]
+pub fn start_gate_refusal(state: &JournalState<CoordinatedPlan>) -> Option<StartGateRefusal> {
+    let plan = state.open_plan()?;
+    let selection_unresolved = plan
+        .recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.cause == RecoveryCause::SelectionUnresolved);
+    match plan.plan.kind {
+        CoordinatedKind::Restore => (selection_unresolved
+            || state
+                .selection
+                .as_ref()
+                .is_none_or(|selection| selection.plan != plan.generation))
+        .then_some(StartGateRefusal::RestoreInProgress),
+        CoordinatedKind::Restart => (plan.cancel_requested
+            || selection_unresolved
+            || !target_selected_for_start(state.selection.as_ref(), plan))
+        .then_some(StartGateRefusal::RestartInProgress),
+    }
+}
+
+fn selection_ready_for_start(
+    kind: CoordinatedKind,
+    selection: Option<&Selection>,
+    plan: &PlanState<CoordinatedPlan>,
+    target: &Selection,
+) -> bool {
+    match kind {
+        CoordinatedKind::Restart => target_selected_for_start(selection, plan),
+        CoordinatedKind::Restore => selection
+            .is_some_and(|current| current.plan == plan.generation && current.same_choice(target)),
+    }
+}
+
+fn target_selected_for_start(
+    selection: Option<&Selection>,
+    plan: &PlanState<CoordinatedPlan>,
+) -> bool {
+    let progress = Progress::of(plan);
+    let preflighted = progress.backup.is_some()
+        && progress.rehearsal.is_some()
+        && plan
+            .plan
+            .slots
+            .keys()
+            .all(|slot| progress.preflighted.contains(slot));
+    preflighted
+        && preflight::refusal(plan).is_none()
+        && post_preflight_selection_recorded(plan)
+        && selection.is_some_and(|current| {
+            current.plan == plan.generation
+                && current.same_choice(&planned_selection(plan, selection, BuildChoice::Target))
+        })
+}
+
+fn post_preflight_selection_recorded(plan: &PlanState<CoordinatedPlan>) -> bool {
+    let preflight_steps = plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| {
+            matches!(
+                step.outcome,
+                Some(StepOutcome::Coordinated(
+                    CoordinatedOutcome::Preflighted { .. }
+                ))
+            )
+            .then_some(index + 1)
+        })
+        .max();
+    preflight_steps.is_some_and(|steps| {
+        plan.selected_at_steps.is_some_and(|at| at >= steps)
+            || plan
+                .steps
+                .iter()
+                .any(|step| matches!(step.intent.effect, IntendedEffect::StartProcess { .. }))
+    })
 }
 
 /// Whether this restart recorded a target choice that differs from the source it could return to.

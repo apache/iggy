@@ -865,7 +865,7 @@ where
         let header = *request.header();
         let planes = self.plane.inner();
         let namespace = IggyNamespace::from_raw(header.group);
-        let (consensus, actions, served_partition) = if let Some(consensus) = planes
+        let (consensus, actions) = if let Some(consensus) = planes
             .0
             .consensus
             .as_ref()
@@ -879,7 +879,7 @@ where
             if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
                 return;
             }
-            (consensus, actions, None)
+            (consensus, actions)
         } else {
             let Some(partition) = planes.1.0.get_mut_by_ns(&namespace) else {
                 return;
@@ -907,7 +907,7 @@ where
             if actions.is_empty() || !partition.persist_superblock_if_needed().await {
                 return;
             }
-            (partition.consensus(), actions, Some(&*partition))
+            (partition.consensus(), actions)
         };
         for action in actions {
             if let VsrAction::SendStartView {
@@ -926,9 +926,6 @@ where
                 // again with its next `RequestStartView`.
                 let _: Option<()> = self.bus.send_to_replica(learner, frame).await.ok();
             }
-        }
-        if let Some(partition) = served_partition {
-            partition.note_view_served(learner);
         }
     }
 }

@@ -59,6 +59,7 @@ const ANSWER_REFUSED: u8 = 2;
 const ANSWER_CONFIGURED: u8 = 3;
 const ANSWER_REMOVED: u8 = 4;
 const REFUSAL_SLOT_MISMATCH: u8 = 8;
+const REFUSAL_DISK_RELEASED: u8 = 9;
 const LENGTH_PREFIX_LEN: usize = size_of::<u32>();
 
 /// What a joiner asks a seed for, after both handshake MACs verified.
@@ -237,6 +238,9 @@ pub enum JoinRefusal {
     Unavailable,
     /// The joiner's endpoint differs from the one the operation reserved.
     EndpointMismatch,
+    /// The joiner's disk left this slot in an evacuation or a replacement, and
+    /// no admission binds it there again.
+    DiskReleased,
     /// The operation reserved slot `admitted`, not the joiner's. Nothing was bound.
     SlotMismatch {
         /// The slot the operation reserved.
@@ -256,6 +260,7 @@ impl JoinRefusal {
             Self::Cancelled => "cancelled",
             Self::Unavailable => "unavailable",
             Self::EndpointMismatch => "endpoint_mismatch",
+            Self::DiskReleased => "disk_released",
             Self::SlotMismatch { .. } => "slot_mismatch",
         }
     }
@@ -269,6 +274,7 @@ impl JoinRefusal {
             Self::Cancelled => 5,
             Self::Unavailable => 6,
             Self::EndpointMismatch => 7,
+            Self::DiskReleased => REFUSAL_DISK_RELEASED,
             Self::SlotMismatch { .. } => REFUSAL_SLOT_MISMATCH,
         }
     }
@@ -288,6 +294,7 @@ impl JoinRefusal {
             5 => Self::Cancelled,
             6 => Self::Unavailable,
             7 => Self::EndpointMismatch,
+            REFUSAL_DISK_RELEASED => Self::DiskReleased,
             REFUSAL_SLOT_MISMATCH => {
                 exact(rest, 1)?;
                 return Ok(Self::SlotMismatch {
@@ -865,6 +872,7 @@ mod tests {
             (JoinRefusal::Cancelled, "cancelled"),
             (JoinRefusal::Unavailable, "unavailable"),
             (JoinRefusal::EndpointMismatch, "endpoint_mismatch"),
+            (JoinRefusal::DiskReleased, "disk_released"),
             (JoinRefusal::SlotMismatch { admitted: 3 }, "slot_mismatch"),
         ] {
             assert_eq!(refusal.as_str(), label);
@@ -882,6 +890,7 @@ mod tests {
             (JoinRefusal::Cancelled, vec![ANSWER_REFUSED, 5]),
             (JoinRefusal::Unavailable, vec![ANSWER_REFUSED, 6]),
             (JoinRefusal::EndpointMismatch, vec![ANSWER_REFUSED, 7]),
+            (JoinRefusal::DiskReleased, vec![ANSWER_REFUSED, 9]),
             (
                 JoinRefusal::SlotMismatch { admitted: 3 },
                 vec![ANSWER_REFUSED, 8, 3],
