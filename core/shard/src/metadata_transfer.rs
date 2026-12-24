@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    ChunkReply, IggyShard, MetadataStm, MetadataTransferSession, RestorableMetadataStm,
-    STATE_CHUNK_LEN, ServedOffer, ServedStateTransfer, TransferDescriptor,
+    ChunkReply, IggyShard, MetadataStm, RestorableMetadataStm, STATE_CHUNK_LEN, ServedOffer,
+    ServedStateTransfer, TransferDescriptor,
 };
 use crate::shards_table::ShardsTable;
 use consensus::{
@@ -35,8 +35,44 @@ use metadata::impls::metadata::verify_state_transfer_manifest;
 use metadata::stm::snapshot::SnapshotError;
 use metadata::{CommitWalkStop, IggyMetadata};
 use partitions::state_transfer::TransferPeer;
-use server_common::Message;
+use server_common::iobuf::Frozen;
+use server_common::{MESSAGE_ALIGN, Message};
 use std::rc::Rc;
+
+/// One in-flight metadata state transfer (shard 0 only): a cluster-restart
+/// rejoin replacing its snapshot-shaped state (metadata snapshot + client
+/// table) from the live primary before tail repair.
+#[derive(Debug)]
+pub struct MetadataTransferSession {
+    pub nonce: u128,
+    /// The serving node, also the stall re-request target. Not a member index:
+    /// a node behind a voter change may pull from a voter that its own
+    /// configuration does not name.
+    pub node: u8,
+    /// Serving peer's applied frontier from the accepted descriptor.
+    pub commit_op: u64,
+    /// View of the accepted descriptor when the donor answered, at or above the
+    /// view that committed `commit_op`.
+    pub donor_view: u32,
+    /// Snapshot generation of the ACCEPTED descriptor, the key the decode
+    /// budget is charged against.
+    ///
+    /// Recorded at accept because the install-time scan can fail to find it --
+    /// a manifest whose snapshot entry is absent, or a checksum mismatch on an
+    /// earlier artifact aborting the scan -- and an uncharged failure re-armed
+    /// the same peer forever: an unbounded full-manifest re-pull loop. The
+    /// descriptor cannot be accepted without one, so it is always present here.
+    pub generation: u64,
+    /// Empty until the `StateTransferTarget` manifest is accepted, then one
+    /// entry per offered artifact, pulled in manifest order.
+    pub artifacts: Vec<consensus::ArtifactProgress>,
+    /// Whether a descriptor has been accepted (an accepted EMPTY manifest is
+    /// distinguishable from "still waiting").
+    pub target_accepted: bool,
+    /// Ticks with no frame progress. At the configured repair-retry
+    /// threshold the missing piece is re-requested.
+    pub idle_ticks: u32,
+}
 
 /// The fields of a `StateTransferTarget` frame besides its descriptor, for
 /// [`IggyShard::send_state_transfer_target`].
@@ -61,10 +97,8 @@ pub struct StateChunkRequest {
     pub cluster: u128,
     /// The replica that asks.
     pub self_id: u8,
-    /// The members of the group, which map `target` to a node.
-    pub members: ReplicaSet,
-    /// The replica that serves the transfer.
-    pub target: u8,
+    /// The node that serves the transfer.
+    pub node: u8,
     /// The nonce of the transfer session.
     pub nonce: u128,
     /// The consensus group of the transfer.
@@ -88,7 +122,6 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
     pub(super) async fn send_request_state_transfer<P>(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -98,23 +131,10 @@ where
         B: MessageBus,
         P: Pipeline<Entry = consensus::PipelineEntry>,
     {
-        let msg =
-            Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
-                .transmute_header(|_, h: &mut RequestStateTransferHeader| {
-                    h.command = Command::RequestStateTransfer;
-                    h.cluster = consensus.cluster();
-                    h.replica = consensus.replica();
-                    h.nonce = nonce;
-                    h.group = consensus.group();
-                    h.partition_incarnation = consensus.partition_incarnation();
-                    h.configuration_epoch = consensus.configuration_epoch();
-                    h.size = size_of::<RequestStateTransferHeader>() as u32;
-                    h.seal();
-                });
         // A lost request is not sent again here: the stall retry of the
         // session asks for the descriptor again.
         let _: Option<()> = consensus
-            .send_to_member(target, msg.into_generic().into_frozen())
+            .send_to_member(target, state_transfer_request(consensus, nonce))
             .await
             .ok();
     }
@@ -221,8 +241,7 @@ where
         StateChunkRequest {
             cluster,
             self_id,
-            members,
-            target,
+            node,
             nonce,
             namespace,
             partition_incarnation,
@@ -249,9 +268,6 @@ where
                 h.size = size_of::<RequestStateChunkHeader>() as u32;
                 h.seal();
             });
-        let Some(node) = members.node(target) else {
-            return;
-        };
         // A lost request is not sent again here: the stall retry of the
         // session requests the pending chunk again.
         let _: Option<()> = self
@@ -516,6 +532,7 @@ where
             }
             session.target_accepted = true;
             session.commit_op = header.commit_op;
+            session.donor_view = header.view;
             session.generation = generation;
             #[expect(
                 clippy::cast_possible_truncation,
@@ -587,17 +604,22 @@ where
             peer = header.replica,
             "state transfer unavailable; falling back to journal repair"
         );
-        *self.metadata_transfer.borrow_mut() = None;
+        let refused = self.metadata_transfer.take();
         if consensus.state_transfer_stage() != consensus::StateTransferStage::Idle {
             consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
         }
         let _: CommitWalkStop = metadata.commit_journal().await;
-        self.maybe_request_metadata_repair(consensus, header.replica)
-            .await;
+        // The refusal names the index of the peer in its own configuration,
+        // which may be newer than this one.
+        let Some(peer) = refused.and_then(|session| consensus.members().member(session.node))
+        else {
+            return;
+        };
+        self.maybe_request_metadata_repair(consensus, peer).await;
         // Marked after the arm, which the pump finishes before it takes the
         // repair's reply off the inbox.
         if let Some(session) = self.metadata_repair.borrow_mut().as_mut()
-            && session.peer == header.replica
+            && session.peer == peer
         {
             session.transfer_refused = true;
         }
@@ -768,16 +790,15 @@ where
                     return None;
                 }
                 consensus::next_pending_chunk(&session.artifacts, chunk_len_max).map(
-                    |(artifact, offset, len)| (session.nonce, session.peer, artifact, offset, len),
+                    |(artifact, offset, len)| (session.nonce, session.node, artifact, offset, len),
                 )
             })
         };
-        if let Some((nonce, peer, artifact, offset, len)) = request {
+        if let Some((nonce, node, artifact, offset, len)) = request {
             self.send_request_state_chunk(StateChunkRequest {
                 cluster: consensus.cluster(),
                 self_id: consensus.replica(),
-                members: consensus.members(),
-                target: peer,
+                node,
                 nonce,
                 namespace: consensus.group(),
                 partition_incarnation: consensus.partition_incarnation(),
@@ -790,14 +811,14 @@ where
         }
     }
 
-    /// Arm a fresh metadata transfer session against `peer` and request its
+    /// Arm a fresh metadata transfer session against `node` and request its
     /// descriptor.
     ///
     /// Every arming site goes through here. Three near-identical session
     /// literals had already drifted on the retry budget, which is why that
     /// budget now lives on the shard ([`Self::metadata_transfer_attempts`])
     /// instead of being re-minted with each session.
-    pub(super) async fn arm_metadata_transfer<P>(&self, consensus: &VsrConsensus<B, P>, peer: u8)
+    pub(super) async fn arm_metadata_transfer<P>(&self, consensus: &VsrConsensus<B, P>, node: u8)
     where
         B: MessageBus,
         P: Pipeline<Entry = consensus::PipelineEntry>,
@@ -805,8 +826,9 @@ where
         let nonce = iggy_common::random_id::get_uuid();
         *self.metadata_transfer.borrow_mut() = Some(MetadataTransferSession {
             nonce,
-            peer,
+            node,
             commit_op: 0,
+            donor_view: 0,
             // Set when a descriptor is accepted; a session with no accepted
             // descriptor never reaches the install path that reads it.
             generation: 0,
@@ -814,8 +836,27 @@ where
             target_accepted: false,
             idle_ticks: 0,
         });
-        self.send_request_state_transfer(consensus, peer, nonce)
-            .await;
+        // A lost request is not sent again here: the stall retry of the
+        // session asks for the descriptor again.
+        let _: Option<()> = consensus
+            .send_to_node(node, state_transfer_request(consensus, nonce))
+            .await
+            .ok();
+    }
+
+    /// Repair the metadata journal from `node`, unless the configuration that
+    /// this replica holds does not name it. The voter change that it still has
+    /// to enter then comes first.
+    async fn repair_metadata_from_node(&self, consensus: &VsrConsensus<B>, node: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
+        if let Some(peer) = consensus.members().member(node) {
+            self.maybe_request_metadata_repair(consensus, peer).await;
+        }
     }
 
     /// Largest state-chunk PAYLOAD this side will put on the wire.
@@ -1257,7 +1298,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let peer = session.peer;
+        let node = session.node;
         let commit_op = session.commit_op;
         // From the ACCEPTED descriptor, not re-derived from the artifacts: a
         // scan that aborts before the snapshot entry (unknown kind first, or a
@@ -1281,7 +1322,7 @@ where
                 tracing::warn!(
                     target: "shard",
                     shard = self.id,
-                    peer,
+                    node,
                     snapshot_seq = generation,
                     "state transfer artifacts kept failing to decode; abandoning \
                      and falling back to journal repair"
@@ -1290,7 +1331,7 @@ where
                     consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
                 }
                 let _: CommitWalkStop = metadata.commit_journal().await;
-                self.maybe_request_metadata_repair(consensus, peer).await;
+                self.repair_metadata_from_node(consensus, node).await;
                 return;
             }
             // Restart the session from scratch against the same peer (fresh
@@ -1298,13 +1339,20 @@ where
             if consensus.state_transfer_stage() == consensus::StateTransferStage::Fetching {
                 consensus.set_state_transfer_stage(consensus::StateTransferStage::AwaitingTarget);
             }
-            self.arm_metadata_transfer(consensus, peer).await;
+            self.arm_metadata_transfer(consensus, node).await;
             return;
         };
 
         consensus.set_state_transfer_stage(consensus::StateTransferStage::Installing);
         match metadata
-            .install_state_transfer(&snapshot, segments, table, table_frontier, commit_op)
+            .install_state_transfer(
+                &snapshot,
+                segments,
+                table,
+                table_frontier,
+                commit_op,
+                session.donor_view,
+            )
             .await
         {
             Ok(outcome) => {
@@ -1343,7 +1391,7 @@ where
                 // Walk whatever is already walkable, then let repair fetch
                 // the (snapshot_seq, commit_max] tail.
                 let _: CommitWalkStop = metadata.commit_journal().await;
-                self.maybe_request_metadata_repair(consensus, peer).await;
+                self.repair_metadata_from_node(consensus, node).await;
             }
             Err(error) => {
                 tracing::error!(
@@ -1360,13 +1408,13 @@ where
                     error,
                     SnapshotError::Io(_)
                         | SnapshotError::Persist { .. }
-                        | SnapshotError::HistoryBindingNotDurable { .. }
+                        | SnapshotError::TransferSuperblockNotDurable { .. }
                 ) {
                     let _: bool = self.burn_decode_failure(generation);
                 }
                 consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
                 let _: CommitWalkStop = metadata.commit_journal().await;
-                self.maybe_request_metadata_repair(consensus, peer).await;
+                self.repair_metadata_from_node(consensus, node).await;
             }
         }
     }
@@ -1447,4 +1495,30 @@ where
             None
         }
     }
+}
+
+/// A `RequestStateTransfer` frame under `nonce` for the group of `consensus`.
+#[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
+pub fn state_transfer_request<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    nonce: u128,
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
+        .transmute_header(|_, h: &mut RequestStateTransferHeader| {
+            h.command = Command::RequestStateTransfer;
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.nonce = nonce;
+            h.group = consensus.group();
+            h.partition_incarnation = consensus.partition_incarnation();
+            h.configuration_epoch = consensus.configuration_epoch();
+            h.size = size_of::<RequestStateTransferHeader>() as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
 }
