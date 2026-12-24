@@ -281,7 +281,9 @@ class MessagesHttpClient implements MessagesClient {
         var context = sendContext(streamId, topicId, partitioning);
         long deadlineNanos = httpClient.retryDeadlineNanos();
         try {
-            return post(streamId, topicId, new SendMessages(partitioning, sent, context), deadlineNanos);
+            var request = httpClient.preparePostRequest(
+                    path(streamId, topicId), new SendMessages(partitioning, sent, context));
+            return post(streamId, topicId, request, deadlineNanos);
         } catch (IggyServerException error) {
             if (error.getErrorCode() != IggyErrorCode.HISTORY_UNAVAILABLE) {
                 throw error;
@@ -291,15 +293,19 @@ class MessagesHttpClient implements MessagesClient {
             // resend under the contexts read again cannot duplicate the batch. The binary
             // transports resend once the same way.
             var refreshed = sendContext(streamId, topicId, partitioning);
+            var resend = httpClient.preparePostRequest(
+                    path(streamId, topicId), new SendMessages(partitioning, sent, refreshed));
+            // A large batch can take the rest of the budget to serialize, and the client sends a
+            // prepared request at once.
             if (deadlineNanos - System.nanoTime() <= 0) {
                 throw error;
             }
-            return post(streamId, topicId, new SendMessages(partitioning, sent, refreshed), deadlineNanos);
+            return post(streamId, topicId, resend, deadlineNanos);
         }
     }
 
-    private SendMessagesResponse post(StreamId streamId, TopicId topicId, SendMessages command, long deadlineNanos) {
-        var request = httpClient.preparePostRequest(path(streamId, topicId), command);
+    private SendMessagesResponse post(
+            StreamId streamId, TopicId topicId, ClassicHttpRequest request, long deadlineNanos) {
         String body;
         try {
             body = httpClient.executeWithStringResponse(request, deadlineNanos);
