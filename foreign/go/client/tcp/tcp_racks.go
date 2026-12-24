@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -35,9 +36,17 @@ import (
 
 const (
 	// racksTTL is how long the racks of the nodes and the in-sync replicas
-	// of a topic stay cached. A failed lookup also waits this long before
-	// the next one.
+	// of a topic stay cached, and how long a balanced send trusts a primary
+	// that it has not seen serve its partition since.
 	racksTTL = 30 * time.Second
+	// racksRetry is how long a failed lookup waits before the next one,
+	// shorter than racksTTL so that a transient failure does not keep the
+	// reads on the primaries for the whole cache interval.
+	racksRetry = time.Second
+	// racksRefreshBudget is how long a fetch or a send waits for the rack
+	// lookups that it starts, before it goes on with the last known racks.
+	// The lookups go on without it and serve the calls after it.
+	racksRefreshBudget = 500 * time.Millisecond
 	// replicaReadPause is how long a node that failed a read from a replica,
 	// or a partition whose replica refused one, reads from its primary.
 	replicaReadPause = 30 * time.Second
@@ -74,9 +83,8 @@ func (c *IggyTcpClient) readNodes(ctx context.Context, key topicKey, partitions 
 }
 
 // replicaFor is the replica in the rack of the client that reads every
-// target of fetch, unless a target reads from its primary. A fetch that
-// stores its offsets or reads a stored one needs the primaries, which alone
-// hold them.
+// target of fetch, unless a target reads from its primary or the fetch needs
+// the primaries, as mayReadReplica tells.
 func (c *IggyTcpClient) replicaFor(ctx context.Context, fetch fetchRequest) (uint8, bool) {
 	if !c.mayReadReplica(fetch) {
 		return 0, false
@@ -109,9 +117,11 @@ func (c *IggyTcpClient) replicaFor(ctx context.Context, fetch fetchRequest) (uin
 }
 
 // mayReadReplica reports whether fetch can go to a replica in the rack of the
-// client. A fetch that stores its offsets or reads a stored one cannot.
+// client. A fetch of a consumer group, or one that stores its offsets or
+// reads a stored one, cannot: only the primary holds the stored offsets and
+// the ownership of the group, so a replica refuses such a fetch.
 func (c *IggyTcpClient) mayReadReplica(fetch fetchRequest) bool {
-	return c.config.clientRack != "" && !isProgressFetch(fetch.body)
+	return c.config.clientRack != "" && fetch.body[0] == byte(iggcon.ConsumerKindSingle) && !isProgressFetch(fetch.body)
 }
 
 // fetchFromReplica sends fetch once as a FetchMessagesFromReplica to
@@ -188,11 +198,14 @@ const (
 	replicaFailureFallsBack
 	// replicaFailurePauses reads from the primary and pauses the replica.
 	replicaFailurePauses
+	// replicaFailurePausesPartitions reads from the primary and pauses only
+	// the partitions of the fetch, whose topic or user the replica refused.
+	replicaFailurePausesPartitions
 )
 
 // replicaFailureOf classifies err, the failure of a read from a replica that
-// started under the session of fence.
-func (c *IggyTcpClient) replicaFailureOf(ctx context.Context, fence uint64, err error) replicaFailure {
+// started at started under the session of fence.
+func (c *IggyTcpClient) replicaFailureOf(ctx context.Context, fence uint64, started time.Time, err error) replicaFailure {
 	if errors.Is(err, ierror.ErrClientShutdown) || errors.Is(err, ierror.ErrNotConnected) ||
 		errors.Is(ctx.Err(), context.Canceled) || c.clientDown() != nil {
 		return replicaFailureEnds
@@ -201,25 +214,31 @@ func (c *IggyTcpClient) replicaFailureOf(ctx context.Context, fence uint64, err 
 	sessionChanged := c.sessionFence != fence
 	c.mtx.Unlock()
 	var detached *detachedLinkError
-	// A call past its deadline, or with less than the reply margin left, ends
-	// on the primary path without a request, so the failure says nothing of
-	// the replica.
-	if sessionChanged || replyMarginPassed(ctx) || isSessionError(err) || errors.As(err, &detached) {
+	// Only a read that started with less than the reply margin left was never
+	// sent. One that was sent and got no reply pauses the silent replica.
+	if sessionChanged || startedPastReplyMargin(ctx, started) || isSessionError(err) || errors.As(err, &detached) {
 		return replicaFailureFallsBack
+	}
+	if refusesTopic(err) {
+		return replicaFailurePausesPartitions
 	}
 	return replicaFailurePauses
 }
 
-// replyMarginPassed reports whether the context is done, or its deadline
-// leaves less than the reply margin that a deferred fetch needs. An attempt
-// then stops before it sends a request, as deferredBudget.attempt does, so a
-// failure under it says nothing of the node that received nothing.
-func replyMarginPassed(ctx context.Context) bool {
-	if ctx.Err() != nil {
-		return true
-	}
+// startedPastReplyMargin reports whether a read that started at started had
+// less than the reply margin of a deferred fetch left before the deadline of
+// ctx, so that its attempt stopped before it sent a request.
+func startedPastReplyMargin(ctx context.Context, started time.Time) bool {
 	deadline, ok := ctx.Deadline()
-	return ok && !time.Now().Before(deadline.Add(-iggcon.MinDeferredPollReplyMargin))
+	return ok && !started.Before(deadline.Add(-iggcon.MinDeferredPollReplyMargin))
+}
+
+// refusesTopic reports whether err refuses a read for its topic or its user,
+// not for the health of the replica. The primary answers it the same way.
+func refusesTopic(err error) bool {
+	return errors.Is(err, ierror.ErrUnauthorized) ||
+		errors.Is(err, ierror.ErrStreamIdNotFound) || errors.Is(err, ierror.ErrStreamNameNotFound) ||
+		errors.Is(err, ierror.ErrTopicIdNotFound) || errors.Is(err, ierror.ErrTopicNameNotFound)
 }
 
 // clientDown is the error of a client that is shut down or disconnected as a
@@ -239,64 +258,116 @@ func (c *IggyTcpClient) clientDown() error {
 }
 
 // balancedPartitions are the partitions of a topic of count that a balanced
-// send prefers: those whose primary, as the client last saw it, is in the
-// rack of the client, and those whose primary it has not seen yet. Empty
-// without a rack, or when no primary that it saw is in the rack, so the
-// sends spread over every partition.
+// send prefers: those whose primary is in the rack of the client, and those
+// whose primary the client has not seen serve them within racksTTL, which a
+// send then learns. Empty without a rack, or when no primary that it saw is
+// in the rack, so the sends spread over every partition.
 func (c *IggyTcpClient) balancedPartitions(ctx context.Context, key topicKey, count uint32) []uint32 {
 	rack := c.config.clientRack
 	if rack == "" {
 		return nil
 	}
-	c.refreshNodeRacks(ctx)
+	refresh, cancel := context.WithTimeout(ctx, racksRefreshBudget)
+	awaitLookup(refresh, c.lookUpNodeRacks(refresh))
+	cancel()
 	query := routeQuery([]byte(key.stream+key.topic), 0)
-	return c.racks.balancedPartitions(rack, key, count, time.Now(), func(partition uint32) (uint8, bool) {
+	now := time.Now()
+	return c.racks.balancedPartitions(rack, key, count, now, func(partition uint32) (uint8, bool) {
 		binary.LittleEndian.PutUint32(query[len(query)-partitionIdSize:], partition)
-		return c.polls.cachedPrimary(query)
+		return c.polls.confirmedPrimary(query, now)
 	})
 }
 
 // refreshRacks looks the racks of the nodes and the in-sync replicas of the
-// topic up again once their cache expired. A failed lookup leaves them empty
-// until the next expiry, so the reads meanwhile go to the primaries.
+// topic up again once their cache expired. It waits for both lookups at most
+// racksRefreshBudget, and never past ctx, so that a silent metadata primary
+// does not take the deadline of the call. The call then reads with the last
+// known racks.
 func (c *IggyTcpClient) refreshRacks(ctx context.Context, key topicKey) {
-	c.refreshNodeRacks(ctx)
-	if !c.racks.claimTopic(key, time.Now()) {
+	ctx, cancel := context.WithTimeout(ctx, racksRefreshBudget)
+	defer cancel()
+	awaitLookup(ctx, c.lookUpNodeRacks(ctx))
+	// No node sits in the rack of the client, so every read goes to a primary
+	// and the in-sync replicas never decide one.
+	if !c.racks.hasRack(c.config.clientRack) {
 		return
 	}
-	lookup, cancel := c.detachedLookup(ctx)
-	defer cancel()
-	inSync, err := c.inSyncReplicas(lookup, key)
-	if err != nil {
-		c.logger.Debug("Failed to read the in-sync replicas of a topic", slog.Any("error", err))
-	}
-	c.racks.setTopic(key, inSync)
+	awaitLookup(ctx, c.lookUpInSyncReplicas(ctx, key))
 }
 
-func (c *IggyTcpClient) refreshNodeRacks(ctx context.Context) {
+// lookUpNodeRacks starts a lookup of the racks of the nodes once their cache
+// expired, as detachedLookup runs it, or returns nil when none is due. A
+// failed lookup keeps the last racks, and the next one comes after
+// racksRetry.
+func (c *IggyTcpClient) lookUpNodeRacks(ctx context.Context) <-chan struct{} {
 	if !c.racks.claimNodes(time.Now()) {
-		return
+		return nil
 	}
-	lookup, cancel := c.detachedLookup(ctx)
-	defer cancel()
-	reply, err := c.do(lookup, rawRequest{code: command.GetNodeRacksCode})
-	var nodes map[uint8]string
-	if err == nil {
-		nodes, err = parseNodeRacks(reply)
-	}
-	if err != nil {
-		c.logger.Debug("Failed to read the racks of the nodes", slog.Any("error", err))
-	}
-	c.racks.setNodes(nodes)
+	return c.detachedLookup(ctx, func(lookup context.Context) {
+		reply, err := c.do(lookup, rawRequest{code: command.GetNodeRacksCode})
+		var nodes map[uint8]string
+		if err == nil {
+			nodes, err = parseNodeRacks(reply)
+		}
+		if err != nil {
+			c.logger.Debug("Failed to read the racks of the nodes, keeping the last ones", slog.Any("error", err))
+			c.racks.retryNodes(time.Now())
+			return
+		}
+		c.racks.setNodes(nodes)
+	})
 }
 
-// detachedLookup is the context of a shared rack lookup, detached from the
-// caller. The lookup fills a cache that every read shares, so a cancel of the
-// caller must not store an empty result that all reads then fall back over
-// until the next lookup, racksTTL away. It keeps the values of the call, so
-// the lookup stays in its sign-in, and bounds the lookup on its own.
-func (c *IggyTcpClient) detachedLookup(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), responseReadTimeout)
+// lookUpInSyncReplicas starts a lookup of the in-sync replicas of the topic
+// once their cache expired, as lookUpNodeRacks does for the racks.
+func (c *IggyTcpClient) lookUpInSyncReplicas(ctx context.Context, key topicKey) <-chan struct{} {
+	if !c.racks.claimTopic(key, time.Now()) {
+		return nil
+	}
+	return c.detachedLookup(ctx, func(lookup context.Context) {
+		inSync, err := c.inSyncReplicas(lookup, key)
+		switch {
+		case err == nil:
+			c.racks.setTopic(key, inSync)
+		case errors.Is(err, ierror.ErrUnauthorized):
+			// A missing permission is not transient, so the claim keeps the
+			// whole racksTTL rather than asking every racksRetry.
+			c.logger.Warn("A client with a rack cannot list the in-sync replicas of a topic, so its reads go to the primaries. "+
+				"client_rack needs the permission to read the topic", slog.Any("topic", key), slog.Any("error", err))
+		default:
+			c.logger.Debug("Failed to read the in-sync replicas of a topic, keeping the last ones",
+				slog.Any("topic", key), slog.Any("error", err))
+			c.racks.retryTopic(key, time.Now())
+		}
+	})
+}
+
+// detachedLookup runs lookup on its own goroutine and returns a channel that
+// closes when it ends. The lookup fills a cache that every call shares, so it
+// runs detached from the caller and goes on after the caller stops waiting.
+// It keeps the values of ctx, so it stays in the sign-in of the call, and
+// bounds itself.
+func (c *IggyTcpClient) detachedLookup(ctx context.Context, lookup func(context.Context)) <-chan struct{} {
+	done := make(chan struct{})
+	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), responseReadTimeout)
+	go func() {
+		defer close(done)
+		defer cancel()
+		lookup(detached)
+	}()
+	return done
+}
+
+// awaitLookup waits until the lookup of done ends or ctx is done. A nil done
+// is a lookup that was not due.
+func awaitLookup(ctx context.Context, done <-chan struct{}) {
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // inSyncReplicas reads the in-sync replicas of each partition of the topic,
@@ -350,6 +421,23 @@ func parseNodeRacks(reply []byte) (map[uint8]string, error) {
 		return nil, ierror.ErrInvalidFormat
 	}
 	return nodes, nil
+}
+
+// LogValue names the stream and the topic of k as the caller spelled them.
+func (k topicKey) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("stream", identifierText(k.stream)), slog.String("topic", identifierText(k.topic)))
+}
+
+// identifierText is an encoded identifier as its number or its name.
+func identifierText(encoded string) string {
+	if len(encoded) < fieldPrefixSize {
+		return ""
+	}
+	value := encoded[fieldPrefixSize:]
+	if iggcon.IdKind(encoded[0]) == iggcon.NumericId && len(value) == 4 {
+		return strconv.FormatUint(uint64(binary.LittleEndian.Uint32([]byte(value))), 10)
+	}
+	return value
 }
 
 // topicKeyOf splits the encoded stream and topic of a route query.
@@ -407,6 +495,26 @@ func (r *rackCache) setNodes(nodes map[uint8]string) {
 	}
 }
 
+// retryNodes keeps the racks of the nodes after a failed lookup, and makes
+// the next lookup due after racksRetry.
+func (r *rackCache) retryNodes(now time.Time) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.nodesDue = now.Add(racksRetry)
+}
+
+// hasRack reports whether any node sits in rack.
+func (r *rackCache) hasRack(rack string) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	for _, nodeRack := range r.nodes {
+		if nodeRack == rack {
+			return true
+		}
+	}
+	return false
+}
+
 // claimTopic reports whether the in-sync replicas of the topic need a
 // lookup, which the caller then owes, as claimNodes.
 func (r *rackCache) claimTopic(key topicKey, now time.Time) bool {
@@ -419,6 +527,14 @@ func (r *rackCache) setTopic(key topicKey, inSync map[uint32][]uint8) {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 	r.topicLocked(key).inSync = inSync
+}
+
+// retryTopic keeps the in-sync replicas of the topic after a failed lookup,
+// as retryNodes does.
+func (r *rackCache) retryTopic(key topicKey, now time.Time) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.topicLocked(key).inSyncDue = now.Add(racksRetry)
 }
 
 // readNodes replaces each primary in nodes, of the partition at its index,
