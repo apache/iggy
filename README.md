@@ -160,7 +160,7 @@ The server, SDKs and CLI are versioned independently. For example, server 0.9.0 
 
 We also publish edge releases (versions with an `-edge.N` suffix, and `apache/iggy:edge`) for the SDKs and the Docker images. They track the latest changes, but are not guaranteed to be stable and are not recommended for production use.
 
-This checkout uses client protocol 0.12.7, replica wire revision 21 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together. Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, and format 30 once the cluster stores a migration record.
+This checkout uses client protocol 0.12.7, replica wire revision 23 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together. Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, format 30 with a migration record, and format 31 with a released disk.
 
 Revisions 17, 18 and 19 cannot read formats 28 through 30. To roll back, restore a consistent backup taken before the upgrade or migration. Never restart the source as a writer after granting the export.
 

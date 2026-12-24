@@ -52,6 +52,7 @@ mod partition_dedup;
 mod partition_move;
 mod partition_move_storage;
 mod partition_primary_routing;
+mod partition_release_recovery;
 mod partition_shard_ownership;
 mod partition_state_transfer;
 mod placement_admin;

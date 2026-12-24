@@ -49,6 +49,7 @@ async fn given_message_less_donor_restarted_after_checkpoint_when_persistent_rep
     .await;
     // A view change makes the restarted replica the primary.
     donor.consensus.set_view(1);
+    donor.consensus.mark_superblock_durable(1, 0);
     let offer = donor.state_transfer_offer(&config).await.unwrap();
     let receiver_directory = tempfile::tempdir().unwrap();
     let (receiver_config, mut receiver) =
