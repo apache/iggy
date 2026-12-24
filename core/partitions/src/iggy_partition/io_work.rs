@@ -322,6 +322,18 @@ where
         )
     }
 
+    /// Whether this primary refuses a transfer only until it applies the start
+    /// of its view and commits up to its recovery barrier, as a new primary
+    /// does once a write quorum acknowledges those ops.
+    #[must_use]
+    pub fn view_start_refuses_transfer(&self) -> bool {
+        self.consensus.is_primary()
+            && self.consensus.is_normal()
+            && !self.consensus.has_ceded_primaryship()
+            && (!self.consensus.applied_view_start()
+                || self.consensus.commit_max() < self.consensus.recovery_barrier())
+    }
+
     /// Why the partition refuses the transfer of `request` now, `None` while
     /// it can start.
     fn primary_transfer_refusal(

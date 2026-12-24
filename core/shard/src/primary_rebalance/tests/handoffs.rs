@@ -17,7 +17,9 @@
 
 use super::shedding::{send_to_sleep, set_overloaded};
 use super::*;
-use consensus::Status;
+use crate::primary_rebalance::shedding::SHED_GRANT_TIMEOUT;
+use consensus::{ConfigurationEpoch, Status};
+use partitions::handover::GroupCut;
 use server_common::tracing_capture::{logged_events, logged_events_while};
 
 fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryRebalanceHeader) {
@@ -799,6 +801,130 @@ fn given_a_partition_that_drains_for_a_move_when_the_node_leaves_should_hand_it_
     shard.tick_primary_handoff();
     let partition = partitions.get_by_ns(&namespace).unwrap();
     assert!(partition.primary_transfer_pending());
+}
+
+/// Commits the cut of a move of `namespace` to `nodes`, whose first primary is
+/// the first of them. The cut seals this copy as its source.
+async fn seal_source(shard: &TestShard, namespace: IggyNamespace, nodes: &[u8]) {
+    let partitions = shard.plane.partitions();
+    let config = partitions.config().clone();
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    partition.register_builtin_state_machines().unwrap();
+    partition.begin_handover_drain(shard.bus.monotonic_now() + GRANT_TIMEOUT);
+    let incarnations: Vec<_> = nodes
+        .iter()
+        .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+        .collect();
+    let source_epoch = ConfigurationEpoch::from(partition.consensus().configuration_epoch());
+    let cut = GroupCut {
+        authorized_op: 1,
+        source_epoch,
+        target: GroupConfiguration::new(
+            ConfigurationEpoch::from(u64::from(source_epoch) + 1),
+            ReplicaSet::new(nodes).unwrap(),
+            &incarnations,
+        )
+        .unwrap(),
+        designated: 0,
+    };
+    let request = partition.cut_request(&cut, 1).unwrap();
+    // The prepare of the cut goes to the backups, which this bus does not record.
+    shard.bus.disconnected.set(true);
+    Box::pin(partition.on_request(request, None)).await;
+    shard.bus.disconnected.set(false);
+    let op = partition.consensus().sequencer().current_sequence();
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(&config).await;
+    partition.end_handover_drain();
+    assert!(partition.sealed_source());
+}
+
+/// A source sealed by a cut whose target leaves this node out never leads the
+/// partition again, so a node that leaves does not wait for it. A target that
+/// keeps this node as its first primary makes it lead the partition once the
+/// move ends, so the pass waits to hand it off then.
+#[compio::test]
+async fn given_a_sealed_source_when_the_node_leaves_should_wait_only_for_a_move_that_keeps_it() {
+    for (nodes, waits) in [
+        (&[SOURCE, TARGET][..], false),
+        (&[0, SOURCE, TARGET][..], true),
+    ] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        seal_source(&shard, namespace, nodes).await;
+        shard.begin_primary_handoff();
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+        shard.tick_primary_handoff();
+
+        assert_eq!(shard.primary_handoff_pending(), waits, "target {nodes:?}");
+        let partitions = shard.plane.partitions();
+        assert!(
+            !partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .primary_transfer_pending()
+        );
+    }
+}
+
+/// A new primary refuses a transfer until it commits the ops that its view
+/// starts from, which a slow write quorum delays. A node that leaves right
+/// after an election waits for those commits up to its deadline.
+#[test]
+fn given_a_new_primary_short_of_its_recovery_barrier_when_the_node_leaves_should_hand_it_off_once_it_commits()
+ {
+    for commits in [true, false] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        let partitions = shard.plane.partitions();
+        let barrier = {
+            let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+            let barrier = consensus.commit_max() + 1;
+            consensus.set_recovery_barrier(barrier);
+            barrier
+        };
+        let started_at = shard.bus.monotonic_now();
+        shard.begin_primary_handoff();
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+        shard.tick_primary_handoff();
+        assert!(
+            shard.primary_handoff_pending(),
+            "the node still leads the partition"
+        );
+        assert!(
+            !partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .primary_transfer_pending()
+        );
+
+        if commits {
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .consensus()
+                .advance_commit_max(barrier);
+        } else {
+            shard.bus.now.set(Some(started_at + SHED_GRANT_TIMEOUT));
+        }
+        shard.tick_primary_handoff();
+        assert_eq!(
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .primary_transfer_pending(),
+            commits
+        );
+        assert_eq!(
+            shard.primary_handoff_pending(),
+            commits,
+            "commits={commits}"
+        );
+    }
 }
 
 /// The view frame that cancelled a transfer waits for the history writes of

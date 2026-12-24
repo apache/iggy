@@ -310,7 +310,7 @@ pub enum PrimaryHandoff {
         shedding: bool,
         /// A partition still awaiting heartbeat answers goes to the back, and
         /// so does one that a node that leaves cannot hand off before its
-        /// replica move goes on.
+        /// replica move goes on or it commits the start of its view.
         remaining: VecDeque<IggyNamespace>,
         /// Partitions whose handoff started and still needs this node, each
         /// with the transfer it asked for. The pass waits for one until a
@@ -326,8 +326,9 @@ pub enum PrimaryHandoff {
         /// The shard tick by which every peer had the time to answer a
         /// heartbeat of each partition.
         answers_due_at: u64,
-        /// When a shutdown pass stops waiting for a partition that a move
-        /// refuses to hand off, so a stalled move cannot keep the node leading.
+        /// When a shutdown pass stops waiting for a partition that a move or
+        /// the start of its view refuses to hand off, so a stalled move or
+        /// write quorum cannot keep the node leading.
         moves_wait_until: Instant,
     },
     /// The pass of a node that leaves visited every partition, and its view

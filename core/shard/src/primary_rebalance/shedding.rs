@@ -252,8 +252,9 @@ where
     /// this node gets after it began: peers that leave at the same time hand
     /// partitions to this node, and the pass would send them around. It visits
     /// a partition of its own again while heartbeat answers are due, while a
-    /// replica move refuses the handoff of a node that leaves, and after a
-    /// transfer that was cancelled while this node still leads the partition.
+    /// replica move or the start of a view refuses the handoff of a node that
+    /// leaves, and after a transfer that was cancelled while this node still
+    /// leads the partition.
     ///
     /// Each handoff is a view change through the partition I/O lane, so the
     /// limits on heartbeat votes pace the pass.
@@ -302,19 +303,20 @@ where
             // A transfer would end the drain of a move early. A node that
             // leaves still hands the partition off, or it would lead it until
             // the move ends, which a stalled move never does. The partition
-            // refuses while it drains or its cut is open, so it waits for that.
+            // refuses while it drains or its cut is open, and a new primary
+            // refuses until it commits the start of its view, so the pass
+            // waits for both.
             if *shedding {
                 if self.replicas_move(namespace, partition.created_revision()) {
                     continue;
                 }
-            } else if partition.move_refuses_transfer() {
-                // A sealed source leads this partition no more: the target
-                // serves it from the cut, and this node's move leaves it. A cut
-                // that a move excluding this node never clears is no reason to
-                // wait. Other move refusals clear as the move goes on, but a
-                // deadline bounds that wait so a stalled move cannot keep the
-                // leaving node from shutting down.
-                if !partition.sealed_source() && now < *moves_wait_until {
+            } else if partition.move_refuses_transfer() || partition.view_start_refuses_transfer() {
+                // A source sealed by a cut whose target leaves this node out
+                // never leads the partition again and never clears the cut. The
+                // other refusals clear as the move goes on or a write quorum
+                // acknowledges the commits, but a deadline bounds that wait so a
+                // stalled move or quorum cannot keep the node from shutting down.
+                if !partition.sealed_source_left_out() && now < *moves_wait_until {
                     remaining.push_front(namespace);
                 }
                 continue;

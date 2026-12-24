@@ -866,6 +866,18 @@ where
             })
     }
 
+    /// Whether this copy is a sealed source, see [`Self::sealed_source`], that
+    /// the target of its cut leaves out, so it never leads the partition again.
+    #[must_use]
+    pub fn sealed_source_left_out(&self) -> bool {
+        let own = self.consensus().node_id();
+        self.sealed_source()
+            && self
+                .handover()
+                .and_then(Handover::open_cut)
+                .is_some_and(|open| open.cut.target.members().member(own).is_none())
+    }
+
     /// Records the applied prefix that learner `node` confirmed.
     pub fn note_staged(&self, node: u8, op: u64) {
         let mut staged = self.staged_learners.borrow_mut();
