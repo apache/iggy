@@ -16,6 +16,7 @@
 // under the License.
 
 import { toDate } from '../serialize.utils.js';
+import { deserializeError } from '../error.utils.js';
 
 /**
  * Response from creating an access token.
@@ -55,17 +56,33 @@ type TokenSerialized = {
   data: Token
 }
 
+/** The length prefix each token and token name carries. */
+const TOKEN_LENGTH_PREFIX_SIZE = 1;
+/** The expiry a token record carries after its name. */
+const TOKEN_EXPIRY_SIZE = 8;
+
 /**
  * Deserializes a token creation response from a buffer.
  *
  * @param p - Buffer containing serialized token response
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and token string
+ * @throws DeserializeError if the buffer ends inside the prefix or the token
  */
 export const deserializeCreateToken = (p: Buffer, pos = 0): TokenDeserialized => {
+  const remaining = p.length - pos;
+  if (remaining < TOKEN_LENGTH_PREFIX_SIZE)
+    deserializeError('token', pos, p.length, TOKEN_LENGTH_PREFIX_SIZE);
+
   const len = p.readUInt8(pos);
-  const token = p.subarray(pos + 1, pos + 1 + len).toString();
-  return { bytesRead: 1 + len, data: { token } };
+  const bytesRead = TOKEN_LENGTH_PREFIX_SIZE + len;
+  // `subarray` clamps instead of throwing, so without this the caller receives a
+  // shorter token than the server issued and no error saying so.
+  if (remaining < bytesRead)
+    deserializeError('token', pos, p.length, bytesRead, { tokenLength: len });
+
+  const token = p.subarray(pos + TOKEN_LENGTH_PREFIX_SIZE, pos + bytesRead).toString();
+  return { bytesRead, data: { token } };
 }
 
 /**
@@ -74,13 +91,23 @@ export const deserializeCreateToken = (p: Buffer, pos = 0): TokenDeserialized =>
  * @param p - Buffer containing serialized token data
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and deserialized token data
+ * @throws DeserializeError if the buffer ends inside the name or the expiry
  */
 export const deserializeToken = (p: Buffer, pos = 0): TokenSerialized => {
+  const remaining = p.length - pos;
+  if (remaining < TOKEN_LENGTH_PREFIX_SIZE)
+    deserializeError('token', pos, p.length, TOKEN_LENGTH_PREFIX_SIZE);
+
   const nameLength = p.readUInt8(pos);
-  const name = p.subarray(pos + 1, pos + 1 + nameLength).toString();
-  const expiryRaw = p.readBigUInt64LE(pos + 1 + nameLength);
+  const bytesRead = TOKEN_LENGTH_PREFIX_SIZE + nameLength + TOKEN_EXPIRY_SIZE;
+  // A reply cut inside the name reports the name, not the expiry the read below
+  // would otherwise name on a record it never reached.
+  if (remaining < bytesRead)
+    deserializeError('token', pos, p.length, bytesRead, { nameLength });
+
+  const name = p.subarray(pos + TOKEN_LENGTH_PREFIX_SIZE, pos + TOKEN_LENGTH_PREFIX_SIZE + nameLength).toString();
+  const expiryRaw = p.readBigUInt64LE(pos + TOKEN_LENGTH_PREFIX_SIZE + nameLength);
   const expiry = expiryRaw === 0n ? null : toDate(expiryRaw);
-  const bytesRead = 1 + nameLength + 8;
   return {
     bytesRead,
     data: {

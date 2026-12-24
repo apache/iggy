@@ -332,6 +332,31 @@ impl FromStr for PartitionPrimary {
     }
 }
 
+/// What the HTTP primary lookup resolved for a partition group. A refusal from
+/// the owner is kept apart from a group that has no usable view here yet, so a
+/// caller can answer a refusal at once instead of polling for the deadline.
+enum PrimaryOutcome {
+    /// The primary of the group in this replica's view.
+    Found(PartitionPrimary),
+    /// The owner refused the lookup: this copy will not become the group's
+    /// primary. A sealed source past its cut refuses as `TransientNotAccepted`,
+    /// a copy whose history a delete fence removed as `HistoryUnavailable`.
+    Refused(IggyError),
+    /// No usable view here yet (view change, state transfer, an unmaterialised
+    /// partition, a starting primary, or an older incarnation): poll on.
+    Pending,
+}
+
+impl PrimaryOutcome {
+    /// The resolved primary, for a caller that only wants the routing hint.
+    fn found(self) -> Option<PartitionPrimary> {
+        match self {
+            Self::Found(primary) => Some(primary),
+            Self::Refused(_) | Self::Pending => None,
+        }
+    }
+}
+
 /// The place of a partition request in its single relay hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::http) enum PartitionHop {
@@ -421,6 +446,7 @@ impl Rejection for ReadError {
             Self::CommittingGet
             | Self::NotFound
             | Self::NotPrimary
+            | Self::AwaitingQuorum
             | Self::RedirectToPrimary(_)
             | Self::RecoveryIncomplete
             | Self::MetadataFrontierUnreached
@@ -607,10 +633,21 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
                 .mux_stm
                 .streams()
                 .requires_epoch_routes(namespace))
-        && let Some(primary) = partition_primary(state, namespace, request.deadline).await
-        && primary.configuration_epoch != route.configuration_epoch
     {
-        return Ok(not_primary(Some(primary)));
+        // The route epoch check works off the owner's answer, not off finding a
+        // primary: a copy that refuses to name itself the primary is not the
+        // route's primary either, so it bounces the relay back at once rather
+        // than holding the slot until it enters the route's epoch.
+        match partition_primary(state, namespace, request.deadline).await {
+            PrimaryOutcome::Found(primary)
+                if primary.configuration_epoch != route.configuration_epoch =>
+            {
+                return Ok(not_primary(Some(primary)));
+            }
+            PrimaryOutcome::Refused(IggyError::HistoryUnavailable) => return Ok(history_gone()),
+            PrimaryOutcome::Refused(_) => return Ok(not_primary(None)),
+            PrimaryOutcome::Found(_) | PrimaryOutcome::Pending => {}
+        }
     }
     let target = matches!(request.hop, PartitionHop::Target(_));
     let mut local_first = target || first == FirstAttempt::Local;
@@ -623,7 +660,9 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
             let not_accepted = match served.as_ref().err().and_then(Rejection::rejection) {
                 Some(IggyError::NotPrimary) if target => {
                     return Ok(not_primary(
-                        partition_primary(state, namespace, request.deadline).await,
+                        partition_primary(state, namespace, request.deadline)
+                            .await
+                            .found(),
                     ));
                 }
                 Some(IggyError::NotPrimary) => false,
@@ -636,8 +675,12 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
         };
         let mut waited_for_view = false;
         let primary = loop {
-            if let Some(primary) = partition_primary(state, namespace, request.deadline).await {
-                break primary;
+            match partition_primary(state, namespace, request.deadline).await {
+                PrimaryOutcome::Found(primary) => break primary,
+                // A copy whose history a delete fence removed will not become
+                // the primary, so answer the read now instead of polling it out.
+                PrimaryOutcome::Refused(IggyError::HistoryUnavailable) => return Ok(history_gone()),
+                PrimaryOutcome::Refused(_) | PrimaryOutcome::Pending => {}
             }
             if out_of_time() {
                 return Ok(not_admitted());
@@ -694,9 +737,12 @@ pub(in crate::http) async fn require_local_primary(
     deadline: Instant,
 ) -> Result<(), IggyError> {
     match partition_primary(state, namespace, deadline).await {
-        Some(primary) if is_local_replica(state, primary.replica) => Ok(()),
-        Some(_) => Err(IggyError::NotPrimary),
-        None => Err(IggyError::TransientNotAccepted),
+        PrimaryOutcome::Found(primary) if is_local_replica(state, primary.replica) => Ok(()),
+        PrimaryOutcome::Found(_) => Err(IggyError::NotPrimary),
+        // A delete fence removed this copy's history: surface it at once, so a
+        // write without a session is answered instead of polling for a primary.
+        PrimaryOutcome::Refused(error) => Err(error),
+        PrimaryOutcome::Pending => Err(IggyError::TransientNotAccepted),
     }
 }
 
@@ -943,10 +989,11 @@ pub(in crate::http) async fn answer_metadata_floor(
 /// its own partition requests stop. That bounds the stale window by the
 /// freshness lease, not by a quorum round, so it is not strictly
 /// linearizable.
-fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
+pub(in crate::http) fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
     let consensus = state.shard.plane.metadata().consensus.as_ref()?;
     let frontier = state.shard.plane.metadata().applied_frontier();
     let settled = is_settled_primary(consensus)
+        && consensus.has_quorum_lease()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
         && frontier.partition_requests_allowed(state.shard.bus.monotonic_now());
@@ -1615,34 +1662,36 @@ async fn partition_primary(
     state: &HttpInner,
     namespace: IggyNamespace,
     deadline: Instant,
-) -> Option<PartitionPrimary> {
+) -> PrimaryOutcome {
     let _: u64 = state.metrics.partition_primary_probes.inc();
     let lookup =
         crate::namespace::partition_primary(&state.shard, namespace, PrimaryLookup::AnswerNow);
-    match compio::time::timeout(deadline.saturating_duration_since(Instant::now()), lookup)
-        .await
-        .ok()??
-    {
+    let Ok(Some(reply)) =
+        compio::time::timeout(deadline.saturating_duration_since(Instant::now()), lookup).await
+    else {
+        return PrimaryOutcome::Pending;
+    };
+    match reply {
         PartitionReadReply::Primary {
             configuration_epoch,
             view,
             primary,
-        } => Some(PartitionPrimary {
+        } => PrimaryOutcome::Found(PartitionPrimary {
             configuration_epoch,
             view,
             replica: primary,
         }),
+        PartitionReadReply::Rejected(error) => PrimaryOutcome::Refused(error),
         PartitionReadReply::SessionsRetired(_)
         | PartitionReadReply::RetirementDebt(_)
         | PartitionReadReply::SessionRetirementFailed { .. }
         | PartitionReadReply::Poll { .. }
         | PartitionReadReply::ConsumerOffset { .. }
         | PartitionReadReply::ConsumerOffsets(_)
-        | PartitionReadReply::Rejected(_)
         | PartitionReadReply::GroupOffsetState { .. }
         | PartitionReadReply::SegmentDeleteOffset { .. }
         | PartitionReadReply::NotFound
-        | PartitionReadReply::Ready { .. } => None,
+        | PartitionReadReply::Ready { .. } => PrimaryOutcome::Pending,
     }
 }
 
@@ -1659,6 +1708,13 @@ fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
 /// The refusal that proves nothing was admitted, safe to re-issue anywhere.
 fn not_admitted() -> Response {
     CustomError::from(IggyError::TransientNotAccepted).into_response()
+}
+
+/// The owner reported the partition's history as removed by a delete fence.
+/// Rendered as the owner's own `HistoryUnavailable`, so the lookup path and a
+/// local read answer it the same way, and the SDK refreshes its context.
+fn history_gone() -> Response {
+    CustomError::from(IggyError::HistoryUnavailable).into_response()
 }
 
 /// A hop target's refusal, naming the primary of its own view of the group
