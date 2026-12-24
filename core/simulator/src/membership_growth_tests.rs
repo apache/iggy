@@ -23,7 +23,9 @@ use crate::workload::ops::manage_cluster::{self, admission};
 use crate::workload::options::WorkloadOptions;
 use crate::workload::shadow::Shadow;
 use crate::{Simulator, disk_incarnation};
-use consensus::{BootstrapEndpoint, Consensus, Learner, LearnerSet, MetadataHandle};
+use consensus::{
+    BootstrapEndpoint, Consensus, HistoryCertificate, Learner, LearnerSet, MetadataHandle, VsrState,
+};
 use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, WireClusterAction, WirePromoteMetadataVoters,
@@ -106,6 +108,90 @@ fn given_three_voters_when_two_new_processes_join_should_promote_and_recover_the
         sim.metadata_consensus(4).is_some_and(|group| {
             group.configuration_epoch() == 1 && group.commit_min() >= committed
         })
+    });
+}
+
+/// The disk of a voter that journaled in the target configuration while its
+/// superblock kept the source, at a source view above every view of the target.
+/// Its log must not outrank the logs of the voters that committed there.
+#[test]
+fn given_a_lost_entry_record_when_a_target_voter_restarts_should_rejoin_at_the_view_it_entered() {
+    const RESTARTED: u8 = 2;
+    let (mut sim, client) = initial_voters(24602);
+    let _admission = admit_and_bind(&mut sim, &client, 3);
+    sim.start_replica(1, None, false);
+    drive_membership(&sim, 3);
+    let source_record = sim
+        .metadata_consensus(usize::from(RESTARTED))
+        .expect("source voter")
+        .vsr_state(0, 0);
+    manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+    );
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| {
+            sim.metadata_consensus(node)
+                .is_some_and(|group| group.configuration_epoch() == 1 && group.is_normal())
+        })
+    });
+    let committed = commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("in-the-target"),
+    );
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| {
+            sim.metadata_consensus(node)
+                .is_some_and(|group| group.commit_min() >= committed)
+        })
+    });
+    let target_view = sim.metadata_consensus(0).expect("target voter").view();
+
+    sim.replica_crash(RESTARTED);
+    let source_view = target_view + 2;
+    let lost_entry = VsrState {
+        view: source_view,
+        log_view: source_view,
+        ..source_record
+    };
+    let certificate = lost_entry
+        .history_certificate()
+        .expect("a source voter certifies its log");
+    sim.replicas[usize::from(RESTARTED)].superblock.write_sync(
+        lost_entry
+            .with_history_certificate(Some(HistoryCertificate {
+                view: source_view,
+                ..certificate
+            }))
+            .to_bytes(),
+    );
+    sim.replica_restart(RESTARTED);
+
+    let restarted = sim
+        .metadata_consensus(usize::from(RESTARTED))
+        .expect("restarted voter");
+    assert_eq!(restarted.configuration_epoch(), 1);
+    assert_eq!(
+        (restarted.view(), restarted.log_view()),
+        (target_view, target_view)
+    );
+    drive_membership(&sim, RESTARTED);
+    let after = commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("after-the-restart"),
+    );
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(RESTARTED))
+            .is_some_and(|group| group.commit_min() >= after)
     });
 }
 

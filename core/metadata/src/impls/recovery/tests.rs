@@ -51,6 +51,8 @@ use iggy_common::{IggyTimestamp, MetadataChangeClass, StorageIncarnation, UserSt
 use journal::Journal;
 use server_common::iobuf::Owned;
 use std::cell::RefCell;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 use crate::MuxStateMachine;
@@ -252,6 +254,30 @@ async fn recover_empty_state() {
 
     assert_eq!(recovered.last_applied_op, None);
     assert!(recovered.journal.last_op().is_none());
+}
+
+/// A new metadata directory is durable only once its parent is synced, so a
+/// boot that cannot sync the parent must not go on to acknowledge writes.
+#[compio::test]
+async fn given_a_data_directory_that_cannot_be_synced_when_recovering_should_refuse_to_boot() {
+    let dir = tempdir().unwrap();
+    let mode = std::fs::metadata(dir.path()).unwrap().permissions();
+    std::fs::set_permissions(dir.path(), Permissions::from_mode(0o300)).unwrap();
+    // Root reads a directory whatever its mode.
+    let refuses_reads = std::fs::read_dir(dir.path()).is_err();
+
+    let recovered = recover::<TestStm>(
+        dir.path(),
+        CLUSTERED,
+        journal::prepare_journal::DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await;
+
+    std::fs::set_permissions(dir.path(), mode).unwrap();
+    assert_eq!(recovered.is_err(), refuses_reads);
 }
 
 #[compio::test]

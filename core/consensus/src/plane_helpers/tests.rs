@@ -404,6 +404,7 @@ fn given_a_primary_when_replicating_should_enqueue_every_backup_independently() 
                 consensus.set_log_view(u32::from(primary));
                 consensus.mark_superblock_durable(u32::from(primary), u32::from(primary));
                 consensus.init();
+                consensus.mark_superblock_durable(u32::from(primary), u32::from(primary));
                 let message = prepare_message(1, 0, 42).transmute_header(
                     |old, header: &mut PrepareHeader| {
                         *header = old;
@@ -555,6 +556,33 @@ fn given_committed_prepare_when_selecting_replication_target_should_reject() {
             op: 0,
             commit_min: 0
         })
+    ));
+}
+
+/// A crash of the primary would forget the view, and its peers must not hold a
+/// prepare of a view that never started.
+#[test]
+fn given_a_primary_whose_view_is_not_durable_when_replicating_should_send_only_after_the_write() {
+    const VIEW: u32 = 3;
+    let mut consensus = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+    consensus.set_view(VIEW);
+    consensus.set_log_view(VIEW);
+    consensus.init();
+    let prepare =
+        prepare_message(1, 0, 42).transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.view = VIEW;
+        });
+    assert!(matches!(
+        primary_sends_prepare(&consensus, prepare.header()),
+        Ok(false)
+    ));
+
+    consensus.mark_superblock_durable(VIEW, VIEW);
+
+    assert!(matches!(
+        primary_sends_prepare(&consensus, prepare.header()),
+        Ok(true)
     ));
 }
 

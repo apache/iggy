@@ -26,9 +26,7 @@ use crate::stm::StateMachine;
 use crate::stm::snapshot::{
     MetadataSnapshot, RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
 };
-use consensus::{
-    ClientTable, Consensus, Sequencer, VsrConsensus, is_caught_up_primary_except_barrier,
-};
+use consensus::{ClientTable, Sequencer, VsrConsensus, is_caught_up_primary_except_barrier};
 use iggy_binary_protocol::consensus::CHECKSUM_UNSEALED;
 use iggy_binary_protocol::{PrepareHeader, ProtocolVersion};
 
@@ -445,6 +443,10 @@ where
     /// local root lists. It removes a file only when no root that can be on
     /// disk lists it.
     ///
+    /// `donor_view` is the view in the accepted `StateTransferTarget` reply
+    /// when the donor answered, at or above the view that committed
+    /// `commit_op`.
+    ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.
     ///
@@ -474,6 +476,7 @@ where
         client_table: ClientTable,
         table_frontier: u64,
         commit_op: u64,
+        donor_view: u32,
     ) -> Result<InstallOutcome, SnapshotError>
     where
         M: RestoreSnapshotInPlace<MetadataSnapshot>,
@@ -589,6 +592,7 @@ where
 
             let (truncate_from, remove_boundary) = self.wal_truncation(consensus, snapshot_seq);
 
+            self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
             self.lower_history_binding(consensus, snapshot_seq, truncate_from, remove_boundary);
             pairing_durable = self
                 .persist_installed_pairing(consensus, snapshot_seq, commit_op)
@@ -625,10 +629,19 @@ where
         if snapshot_ahead {
             self.install_snapshot_floor(consensus, snapshot_seq);
         }
-        consensus.advance_commit_max(commit_op);
+        // The commit walk matches by op, and a log of an older view can hold an
+        // entry that the donor's view replaced below `commit_op`. The view this
+        // replica adopts next brings a commit point its log is checked against.
+        // Until then only the installed state counts as committed.
+        let installed_frontier = snapshot_seq.max(local_applied);
+        consensus.advance_commit_max(if consensus.log_view() >= donor_view {
+            commit_op
+        } else {
+            installed_frontier
+        });
 
         Ok(InstallOutcome {
-            installed_frontier: snapshot_seq.max(local_applied),
+            installed_frontier,
             pairing_durable,
         })
     }
@@ -784,10 +797,9 @@ where
                 let pending = consensus
                     .pending_view_log()
                     .or_else(|| consensus.adopted_view_log());
-                let log_proven = consensus.is_normal()
-                    && consensus.log_view() == consensus.view()
-                    && !consensus.view_log_unproven()
-                    && consensus.history_certified();
+                // Whatever the status: a replica that waits for the next view to
+                // start still votes with the log of its own `log_view`.
+                let log_proven = !consensus.view_log_unproven() && consensus.history_certified();
                 let is_vouched = |header: &PrepareHeader| {
                     header.checksum != CHECKSUM_UNSEALED
                         && header.op <= consensus.sequencer().current_sequence()
@@ -811,7 +823,7 @@ where
                         usize::try_from(*op)
                             .ok()
                             .and_then(|slot| journal.header(slot))
-                            .is_none_or(|header| !is_vouched(&header))
+                            .is_some_and(|header| !is_vouched(&header))
                     })
                     .unwrap_or_else(|| head.saturating_add(1));
                 if remove_boundary && truncate_from == snapshot_seq + 1 {
@@ -820,6 +832,29 @@ where
                     (truncate_from, remove_boundary)
                 }
             })
+    }
+
+    /// Begin storage recovery when the install drops an entry above the commit
+    /// point, for [`Self::install_state_transfer`]. This replica may have acked
+    /// that entry, so its `DoViewChange` must not count toward dropping it.
+    fn fence_dropped_entries(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+        truncate_from: u64,
+        remove_boundary: bool,
+    ) {
+        let commit_max = consensus.commit_max();
+        let head = self
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.handle().last_op())
+            .unwrap_or(0);
+        if (head >= truncate_from && head > commit_max)
+            || (remove_boundary && snapshot_seq > commit_max)
+        {
+            consensus.begin_storage_recovery();
+        }
     }
 
     /// Move the binding of the history certificate to the highest WAL entry
@@ -870,11 +905,14 @@ where
             // would deadlock on the same non-reentrant gate.
             pairing_durable = self.write_superblock(consensus, superblock.as_ref()).await;
             // A failed write is only DEGRADED while the durable binding survives
-            // the truncate: the snapshot on disk is the one the recorded pairing
-            // names or a newer one, and `verify_checkpoint_pairing` accepts both.
+            // the truncate and no dropped entry needs the recovery record: the
+            // snapshot on disk is the one the recorded pairing names or a newer
+            // one, and `verify_checkpoint_pairing` accepts both.
             if !pairing_durable {
-                if consensus.history_certificate_needs_persist() {
-                    return Err(SnapshotError::HistoryBindingNotDurable { snapshot_seq });
+                if consensus.history_certificate_needs_persist()
+                    || consensus.storage_recovering_needs_persist()
+                {
+                    return Err(SnapshotError::TransferSuperblockNotDurable { snapshot_seq });
                 }
                 tracing::error!(
                     target: "metadata::impls::metadata",

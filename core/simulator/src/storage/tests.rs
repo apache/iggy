@@ -53,6 +53,7 @@ use twox_hash::XxHash3_64;
 mod barriers;
 mod checkpoints;
 mod direct;
+mod metadata_wal;
 mod owned_segments;
 mod recovery;
 mod sealed_segments;
