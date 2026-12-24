@@ -139,6 +139,18 @@ where
     let status = client_table
         .borrow()
         .check_request(client_id, session, request, operation);
+    // A new primary admits requests before its backups confirm its view. One
+    // that a newer view replaced meanwhile can lack the session it would end.
+    if !matches!(status, RequestStatus::Duplicate(_) | RequestStatus::New)
+        && !consensus.has_quorum_lease()
+    {
+        tracing::debug!(
+            client_id,
+            request,
+            "request_preflight: no quorum lease for a terminal answer, not ready"
+        );
+        return PreflightOutcome::NotReady;
+    }
     match status {
         // Frozen-backed cache -> refcount handoff to the home shard, no copy.
         RequestStatus::Duplicate(cached_reply) => {
@@ -272,8 +284,15 @@ where
     let Ok(registration) = RegisterRequest::decode_from(verifier_body) else {
         return PreflightOutcome::Reject(IggyError::InvalidCommand.as_code());
     };
+    let refuse_registration = || {
+        if consensus.has_quorum_lease() {
+            PreflightOutcome::Reject(IggyError::Unauthenticated.as_code())
+        } else {
+            PreflightOutcome::NotReady
+        }
+    };
     if !accepts_credential(&registration.credential) {
-        return PreflightOutcome::Reject(IggyError::Unauthenticated.as_code());
+        return refuse_registration();
     }
     let table = client_table.borrow();
     match table.registered_session(
@@ -299,7 +318,7 @@ where
                     .into_frozen(),
             )
         }
-        Err(_) => PreflightOutcome::Reject(IggyError::Unauthenticated.as_code()),
+        Err(_) => refuse_registration(),
         Ok(None) if consensus.pipeline_has_message_from_client(client_id) => {
             PreflightOutcome::NotReady
         }
@@ -318,7 +337,7 @@ pub struct EvictionContext {
     pub cluster: u128,
     /// View in which the replica evicts.
     pub view: u32,
-    /// Member index of the evicting replica.
+    /// Member index of the evicting replica, zero for a learner, which has none.
     pub replica: u8,
 }
 
@@ -333,7 +352,11 @@ impl EvictionContext {
         Self {
             cluster: consensus.cluster(),
             view: consensus.view(),
-            replica: consensus.replica(),
+            replica: if consensus.is_learner() {
+                0
+            } else {
+                consensus.replica()
+            },
         }
     }
 }
@@ -407,8 +430,18 @@ fn build_eviction_from_header(header: EvictionHeader) -> Message<EvictionHeader>
     msg
 }
 
-/// True iff primary, Normal, not syncing, and `commit_min == commit_max`.
-/// Safe to dispatch new prepares and emit eviction signals.
+/// [`is_settled_primary`] with `commit_min == commit_max`.
+///
+/// Requires every [`is_settled_primary`] check (acting normal primary, not
+/// transferring, no observed newer view, durable view in the superblock,
+/// active monotonic quorum window, and re-committed recovered suffix) plus
+/// equal `commit_min` and `commit_max` counters.
+///
+/// Safe to dispatch new replicated prepares, which still require a VSR
+/// `PrepareOk` quorum to commit. Eviction signals, terminal refusals and
+/// linearizable primary reads must additionally require
+/// [`VsrConsensus::has_quorum_lease`] (fresh backup replies, no initial grace
+/// period).
 ///
 /// # Safety
 ///
@@ -437,10 +470,14 @@ where
 
 /// [`is_caught_up_primary`] without commit-equality.
 ///
-/// The primary of a Normal view that it has not ceded, not syncing, with its
-/// recovered suffix re-committed, however far it still is from applying
-/// `commit_max`. Enough only for a caller whose reads stop at `commit_min` by
-/// construction.
+/// The primary of a Normal view that it has not ceded, not syncing, without an
+/// observed newer view, with its view persisted in the superblock, inside its
+/// monotonic quorum window (including the initial post-election grace window),
+/// and with its recovered suffix re-committed, however far it still is from
+/// applying `commit_max`. Enough for committed state transfers and write
+/// admission; linearizable primary reads must also require
+/// [`VsrConsensus::has_quorum_lease`] so a multi-voter primary never serves
+/// reads before backup heartbeat replies arrive.
 pub fn is_settled_primary<B, P>(consensus: &VsrConsensus<B, P>) -> bool
 where
     B: MessageBus,
@@ -475,10 +512,11 @@ where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
-    consensus.is_primary()
-        && !consensus.has_ceded_primaryship()
-        && consensus.is_normal()
-        && !consensus.is_transferring()
+    !consensus.is_transferring()
+        && !consensus.has_observed_newer_view()
+        // A crash would forget a view that the superblock does not hold yet.
+        && !consensus.needs_superblock_persist()
+        && consensus.has_check_quorum_monotonic_lease()
 }
 
 /// Build + best-effort send `Eviction`. `SendError` dropped: eviction is
@@ -514,7 +552,8 @@ mod tests {
     use crate::impls::{ConsensusClock, FixedClock};
     use crate::{CLIENTS_TABLE_MAX, LocalPipeline, RequestEntry};
     use iggy_binary_protocol::{
-        Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader,
+        Command, CommitEntry, CommitReplyEntry, HeartbeatState, Operation, PrepareHeader,
+        ReplyHeader, RoutedRequestHeader,
     };
     use message_bus::{BusMessage, SendError};
 
@@ -525,6 +564,41 @@ mod tests {
     /// Production-sized `ClientTable`.
     fn fresh_client_table() -> RefCell<ClientTable> {
         RefCell::new(ClientTable::new(CLIENTS_TABLE_MAX))
+    }
+
+    /// A 3-replica metadata primary that holds a fresh heartbeat quorum lease.
+    fn leased_primary() -> VsrConsensus<ClientSpyBus> {
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        grant_quorum_lease(&consensus);
+        consensus
+    }
+
+    /// Grant a fresh heartbeat quorum lease to a 3-replica primary test fixture.
+    fn grant_quorum_lease(consensus: &VsrConsensus<ClientSpyBus>) {
+        consensus.tick_clock().advance();
+        for action in consensus.tick(crate::PlaneKind::Metadata) {
+            if let crate::VsrAction::SendCommit {
+                view,
+                group,
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&CommitReplyEntry::new(
+                    group,
+                    consensus.partition_incarnation(),
+                    view,
+                    timestamp_monotonic,
+                    1,
+                    consensus.configuration_epoch(),
+                ));
+            }
+        }
+        assert!(
+            consensus.has_quorum_lease(),
+            "backup 1 reply must establish a fresh quorum lease"
+        );
     }
 
     /// Records `send_to_client` for assertion.
@@ -545,6 +619,10 @@ mod tests {
         reason = "the spy records sends in memory and never waits"
     )]
     impl MessageBus for ClientSpyBus {
+        fn monotonic_micros(&self) -> u64 {
+            0
+        }
+
         fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
         async fn send_to_client(
@@ -576,8 +654,7 @@ mod tests {
     // one fence (the inert-fence bug).
     #[test]
     fn register_preflight_replays_original_session_for_registered_client() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
 
         let client_id: u128 = 0xBEEF;
@@ -640,8 +717,7 @@ mod tests {
     // No-session: non-Register from unknown client -> Eviction(NoSession).
     #[test]
     fn request_preflight_no_session_evicts_client() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
 
         let client_id: u128 = 0xCAFE;
@@ -671,6 +747,75 @@ mod tests {
         assert_eq!(header.command, Command::Eviction);
         assert_eq!(header.reason, EvictionReason::NoSession);
         assert_eq!(header.client, client_id);
+    }
+
+    // A new primary has one quorum window to hear from its backups. Until then
+    // a newer view can hold the session that it does not know.
+    #[test]
+    fn given_an_unleased_primary_when_a_request_would_end_terminally_should_not_answer() {
+        const CLIENT: u128 = 0xCAFE;
+        const EPOCH: u64 = 5;
+        const APPLIED: u64 = 2;
+        const WATERMARK: u64 = 200;
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let client_table = fresh_client_table();
+        client_table
+            .borrow_mut()
+            .commit_register(
+                CLIENT,
+                ACTING_USER_ID,
+                [0x5a; 32],
+                synthesize_register_reply(&consensus, CLIENT, EPOCH),
+            )
+            .unwrap();
+        client_table.borrow_mut().commit_reply(
+            CLIENT,
+            ACTING_USER_ID,
+            synthesize_send_messages_reply(&consensus, CLIENT, APPLIED, 99),
+        );
+        let preflight = |client, session, request, operation| {
+            request_preflight(
+                &consensus,
+                &client_table,
+                client,
+                session,
+                request,
+                operation,
+            )
+        };
+        let terminal = [
+            ("no session", CLIENT + 1, EPOCH, WATERMARK),
+            ("stale epoch", CLIENT, EPOCH - 1, WATERMARK),
+            ("future epoch", CLIENT, EPOCH + 1, WATERMARK),
+            ("receipt gone", CLIENT, EPOCH, APPLIED - 1),
+        ];
+
+        assert!(is_caught_up_primary(&consensus) && !consensus.has_quorum_lease());
+        for (reason, client, session, request) in terminal {
+            let outcome = preflight(client, session, request, Operation::SendMessages);
+            assert!(matches!(outcome, PreflightOutcome::NotReady), "{reason}");
+        }
+        assert!(matches!(
+            preflight(CLIENT, EPOCH, APPLIED, Operation::SendMessages),
+            PreflightOutcome::Replay(_)
+        ));
+        assert!(matches!(
+            preflight(CLIENT, EPOCH, WATERMARK, Operation::SendMessages),
+            PreflightOutcome::Dispatch
+        ));
+
+        grant_quorum_lease(&consensus);
+        for (reason, client, session, request) in terminal {
+            let outcome = preflight(client, session, request, Operation::SendMessages);
+            assert!(
+                matches!(
+                    outcome,
+                    PreflightOutcome::Evict(_) | PreflightOutcome::Reject(_)
+                ),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
@@ -780,8 +925,7 @@ mod tests {
     // terminal SessionTooLow eviction.
     #[test]
     fn request_preflight_stale_epoch_evicts_client() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
 
         let client_id: u128 = 0xBEEF;
@@ -829,8 +973,7 @@ mod tests {
     // eviction.
     #[test]
     fn request_preflight_future_epoch_is_silent_drop() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
 
         let client_id: u128 = 0xBEEF;
@@ -898,8 +1041,7 @@ mod tests {
     // re-executed and not dropped.
     #[test]
     fn request_preflight_below_watermark_replays_ring_hit() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
 
         let client_id: u128 = 0xABCD;
@@ -945,8 +1087,7 @@ mod tests {
     // and silence costs the client its read timeout with nothing learned.
     #[test]
     fn request_preflight_aged_out_duplicate_is_terminally_refused() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
 
         let client_id: u128 = 0xABCD;
@@ -995,8 +1136,7 @@ mod tests {
         const OWNER: u32 = ACTING_USER_ID;
         const IMPOSTOR: u32 = ACTING_USER_ID + 1;
 
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
         let client_id: u128 = 0xBEEF;
         let initial_reply = synthesize_register_reply(&consensus, client_id, 17);
@@ -1054,8 +1194,7 @@ mod tests {
     // when non-contiguous (there is no RequestGap).
     #[test]
     fn request_preflight_jump_above_watermark_dispatches() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
 
         let client_id: u128 = 0xABCD;
@@ -1092,8 +1231,7 @@ mod tests {
     // and bump the epoch past the inherited reply's, fencing a live client.
     #[test]
     fn register_preflight_silently_drops_when_behind_on_commits() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         assert!(consensus.is_primary(), "test setup: primary");
 
         // commit_min=0, commit_max=5: behind on local execution.
@@ -1129,14 +1267,38 @@ mod tests {
     // mid-state-transfer.
     #[test]
     fn is_caught_up_primary_gate_states() {
-        // Primary, normal, equal commits -> true.
+        // Primary, normal, equal commits -> false before any backup reply, true
+        // once a fresh quorum reply establishes the lease.
         let primary = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
         primary.init();
         assert!(primary.is_primary());
         assert!(primary.is_normal());
         assert!(!primary.is_transferring());
         assert_eq!(primary.commit_min(), primary.commit_max());
+        assert!(
+            !primary.has_quorum_lease(),
+            "multi-voter primary must not hold a read quorum lease before any backup replies"
+        );
+        assert!(
+            is_settled_primary(&primary) && is_caught_up_primary(&primary),
+            "initial grace window permits replicated writes and state transfer before the first heartbeat reply"
+        );
+        grant_quorum_lease(&primary);
+        assert!(primary.has_quorum_lease());
+        assert!(is_settled_primary(&primary));
         assert!(is_caught_up_primary(&primary));
+
+        // A view that the superblock does not hold -> false until it does.
+        let mut unrecorded =
+            VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        unrecorded.set_view(3);
+        unrecorded.set_log_view(3);
+        unrecorded.init();
+        assert!(unrecorded.is_primary() && unrecorded.is_normal());
+        assert!(!is_caught_up_primary(&unrecorded));
+        assert!(!is_settled_primary(&unrecorded));
+        unrecorded.mark_superblock_durable(3, 3);
+        assert!(is_caught_up_primary(&unrecorded));
 
         // Mid-transfer -> false, even with equal commits.
         primary.begin_state_transfer_await();
@@ -1165,8 +1327,7 @@ mod tests {
 
         // Recovered suffix above commit_max -> neither caught up nor settled, yet
         // its committed state is servable.
-        let recovering = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        recovering.init();
+        let recovering = leased_primary();
         recovering.set_recovery_barrier(recovering.commit_max() + 1);
         assert!(!is_caught_up_primary(&recovering));
         assert!(!is_settled_primary(&recovering));
@@ -1182,8 +1343,7 @@ mod tests {
 
     #[test]
     fn given_reserved_client_id_when_registering_should_reject_before_catchup() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_table = fresh_client_table();
         let body = RegisterRequest {
             credential: CredentialProof::account(1, 1),
@@ -1214,9 +1374,49 @@ mod tests {
     }
 
     #[test]
-    fn register_preflight_new_client_does_not_send_reply() {
+    fn given_an_unleased_primary_when_checking_registration_should_defer_terminal_refusals() {
         let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
         consensus.init();
+        let table = fresh_client_table();
+        let registration = RegisterRequest {
+            credential: CredentialProof::account(1, 1),
+            bind_verifier: [0x5a; 32],
+        }
+        .to_bytes();
+        table
+            .borrow_mut()
+            .commit_register(
+                1,
+                ACTING_USER_ID,
+                [0x5a; 32],
+                synthesize_register_reply(&consensus, 1, 17),
+            )
+            .unwrap();
+        let register = |client, valid| {
+            register_preflight(
+                &consensus,
+                &table,
+                client,
+                ACTING_USER_ID + 1,
+                &registration,
+                0,
+                |_| valid,
+            )
+        };
+        assert!(matches!(register(1, true), PreflightOutcome::NotReady));
+        assert!(matches!(register(2, false), PreflightOutcome::NotReady));
+        assert!(matches!(register(2, true), PreflightOutcome::Dispatch));
+        grant_quorum_lease(&consensus);
+        for outcome in [register(1, true), register(2, false)] {
+            assert!(
+                matches!(outcome, PreflightOutcome::Reject(code) if code == IggyError::Unauthenticated.as_code())
+            );
+        }
+    }
+
+    #[test]
+    fn register_preflight_new_client_does_not_send_reply() {
+        let consensus = leased_primary();
 
         let client_table = fresh_client_table();
         let client_id = message_bus::server_internal_client_id(0) - 1;
@@ -1252,6 +1452,8 @@ mod tests {
             VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
         consensus.set_view(VIEW);
         consensus.init();
+        consensus.mark_superblock_durable(VIEW, 0);
+        grant_quorum_lease(&consensus);
         let client_table = fresh_client_table();
         let client_id: u128 = 0xBEEF;
         let registration = synthesize_register_reply(&consensus, client_id, REGISTER_COMMIT);
@@ -1291,8 +1493,7 @@ mod tests {
     fn given_a_new_client_when_its_register_is_pending_or_the_table_is_full_should_not_dispatch() {
         const PENDING: u128 = 0xBEEF;
         const OTHER: u128 = 0xCAFE;
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let body = RegisterRequest {
             credential: CredentialProof::account(1, 1),
             bind_verifier: [0x5a; 32],
@@ -1342,8 +1543,7 @@ mod tests {
 
     #[test]
     fn given_an_unsupported_protocol_when_evicting_should_name_the_accepted_window() {
-        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
-        consensus.init();
+        let consensus = leased_primary();
         let client_id: u128 = 0xBEEF;
 
         let message = build_incompatible_protocol_eviction_message(
@@ -1437,5 +1637,46 @@ mod tests {
             ..ReplyHeader::default()
         };
         msg
+    }
+
+    #[test]
+    fn given_primary_that_observed_newer_view_when_checking_primary_gates_should_refuse() {
+        let consensus = leased_primary();
+        let client_table = fresh_client_table();
+        assert!(is_settled_primary(&consensus));
+        assert!(is_caught_up_primary(&consensus));
+        assert!(is_caught_up_primary_except_barrier(&consensus));
+
+        let newer_commit = CommitEntry::new(0, 0, 1, 5, 1, HeartbeatState::Busy, 1, 0);
+        let _: crate::CommitOutcome = consensus.handle_commit(&newer_commit);
+        assert!(consensus.has_observed_newer_view());
+        assert!(consensus.is_normal());
+
+        assert!(
+            !is_settled_primary(&consensus),
+            "primary that observed a newer view must not count as settled"
+        );
+        assert!(
+            !is_caught_up_primary(&consensus),
+            "primary that observed a newer view must not count as caught up"
+        );
+        assert!(
+            !is_caught_up_primary_except_barrier(&consensus),
+            "primary that observed a newer view must not pass barrier-exempt check"
+        );
+        assert!(
+            matches!(
+                request_preflight(
+                    &consensus,
+                    &client_table,
+                    0xCAFE,
+                    1,
+                    1,
+                    Operation::CreateStream,
+                ),
+                PreflightOutcome::NotReady
+            ),
+            "stale primary that observed a newer view must return NotReady instead of evicting"
+        );
     }
 }

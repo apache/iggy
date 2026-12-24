@@ -26,6 +26,7 @@ import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
+import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -165,5 +166,32 @@ public abstract class ConsumerOffsetsClientBaseTest extends IntegrationTest {
                 .isInstanceOf(IggyException.class);
         assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
                 .isPresent();
+    }
+
+    @Test
+    void shouldReadNoOffsetAfterTheDeleteOfItsPosition() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1223L));
+        var checkpoint = client.messages()
+                .pollMessages(
+                        STREAM_NAME,
+                        TOPIC_NAME,
+                        Optional.of(0L),
+                        consumer,
+                        PollingStrategy.offset(BigInteger.ZERO),
+                        1L,
+                        false)
+                .checkpoint()
+                .orElseThrow();
+        consumerOffsetsClient.storeConsumerPosition(STREAM_NAME, TOPIC_NAME, consumer, checkpoint);
+
+        // when
+        consumerOffsetsClient.deleteConsumerPosition(STREAM_NAME, TOPIC_NAME, consumer, checkpoint);
+
+        // then
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isEmpty();
     }
 }

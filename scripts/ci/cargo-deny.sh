@@ -47,7 +47,7 @@ case "$mode" in
     ;;
   advisory-ids)
     jq -Rnr '
-      [inputs | fromjson? | select(.type == "diagnostic" and .fields.severity == "error")
+      [inputs | fromjson? | objects | select(.type == "diagnostic" and .fields.severity == "error")
         | .fields.advisory.id | strings | select(test("^RUSTSEC-[0-9]{4}-[0-9]+$"))]
       | unique | join(", ")
     '

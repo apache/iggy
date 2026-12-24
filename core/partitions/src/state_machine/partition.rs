@@ -29,9 +29,7 @@ use crate::geo_positions::GeoPositions;
 use crate::handover::Handover;
 use crate::long_term::LongTermLog;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
-use crate::migration_seal::{
-    MIGRATION_SEAL, MIGRATION_SEAL_MACHINE, MIGRATION_UNSEAL, MigrationSeal,
-};
+use crate::migration_seal::{MIGRATION_SEAL, MIGRATION_UNSEAL, MigrationSeal};
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
 use crate::release_activation::{
     RELEASE_ACTIVATION, RELEASE_ACTIVATION_MACHINE, ReleaseActivation, ReleaseActivationBarrier,
@@ -74,7 +72,11 @@ where
     ///
     /// # Errors
     /// Returns an error when the machine's id or one of its command kinds is
-    /// taken, or after the partition restored or applied an op.
+    /// taken, the machine lists a kind twice, the partition already restored
+    /// or applied an op, or initial state exceeds [`super::SNAPSHOT_BYTES_MAX`]
+    /// after reserving 79 bytes for the migration seal entry (plus 42 bytes
+    /// for an inherited release floor when release activation is also
+    /// registered) ([`RegistrationError::SnapshotTooLarge`]).
     pub fn register_state_machine(
         &mut self,
         machine: Box<dyn PartitionStateMachine>,
@@ -325,18 +327,8 @@ where
             self.state_machines.advance_applied(header.op);
             return true;
         }
-        let unseal_without_space = command.kind == MIGRATION_UNSEAL
-            && self.migration_seal().is_none()
-            && !self.migration_seal_checkpoint_fits();
         match self.state_machines.apply_prepared(header, command) {
             Ok(Applied::Changed) => {
-                if unseal_without_space
-                    && let Some(machine) = self
-                        .state_machines
-                        .machine_mut::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
-                {
-                    machine.note_unseal_without_space();
-                }
                 if let Some(advance) = advance {
                     self.note_tiered_advance(advance);
                 }

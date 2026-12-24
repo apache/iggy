@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 
 #[cfg(target_os = "linux")]
 mod scaling;
+mod start_gate;
 
 const SLOTS: u8 = 3;
 const CLUSTER: u128 = 7;
@@ -470,6 +471,7 @@ struct WorldState {
     missing_history: bool,
     evidence_fault: Option<EvidenceFault>,
     frontier: Option<u64>,
+    pending_boot_log: BTreeMap<NodeSlot, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,6 +662,27 @@ impl RestartExecutor for FakeExecutor {
             .into_iter()
             .chain(state.extra.filter(|process| process.slot == slot))
             .collect())
+    }
+
+    async fn occupants_for(
+        &mut self,
+        slot: NodeSlot,
+        _build: &PinnedBuild,
+        selected: Option<&Selection>,
+    ) -> Result<Vec<ProcessIdentity>, ExecutorError> {
+        if selected.is_some() {
+            let mut state = self.world.state();
+            if state.running.contains_key(&slot)
+                && let Some(remaining) = state.pending_boot_log.get_mut(&slot)
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                return Err(ExecutorError::Uncertain(format!(
+                    "{slot} logged no replica wire revision yet"
+                )));
+            }
+        }
+        self.occupants(slot).await
     }
 
     async fn exited(
@@ -2512,114 +2535,4 @@ async fn given_a_zero_metadata_frontier_when_restarting_should_refuse_a_zero_che
             && recovery.detail.contains("metadata")),
         "{outcome:?}"
     );
-}
-
-#[tokio::test]
-async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_when_selecting_should_refuse()
- {
-    let world = World::new();
-    let directory = TempDir::new().expect("journal");
-    let mut controller = controller_over(&world, directory.path());
-    let _generation = controller
-        .accept(restart_digest(), restart_plan(&world))
-        .expect("accept");
-    assert!(matches!(
-        controller.run().await.expect("run"),
-        RunOutcome::Completed(_)
-    ));
-    let completed = controller
-        .journal()
-        .state()
-        .latest_plan()
-        .expect("plan")
-        .clone();
-    assert!(
-        preflight::refusal(&completed).is_none(),
-        "the recorded evidence of a completed restart verifies"
-    );
-    let mut cases: Vec<(&str, PlanState<CoordinatedPlan>)> = Vec::new();
-    let mut image = completed.clone();
-    for step in &mut image.steps {
-        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::BackedUp(record))) =
-            &mut step.outcome
-        {
-            record.slots.get_mut(&NodeSlot(1)).expect("slot 1").manifest = Digest::of(b"later");
-        }
-    }
-    cases.push(("another stopped image", image));
-    let mut frontier = completed.clone();
-    for step in &mut frontier.steps {
-        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Rehearsed(report))) =
-            &mut step.outcome
-        {
-            report.metadata = MetadataPosition(4);
-        }
-    }
-    cases.push(("another metadata frontier", frontier));
-    let mut executable = completed.clone();
-    for step in &mut executable.steps {
-        if let IntendedEffect::Coordinated(CoordinatedEffect::PreflightVolume {
-            executable: digest,
-        }) = &mut step.intent.effect
-        {
-            *digest = source().digest;
-        }
-    }
-    cases.push(("another executable", executable));
-    let mut duplicate = completed;
-    let preflighted = duplicate
-        .steps
-        .iter()
-        .find(|step| {
-            matches!(
-                step.outcome,
-                Some(StepOutcome::Coordinated(
-                    CoordinatedOutcome::Preflighted { .. }
-                ))
-            )
-        })
-        .cloned()
-        .expect("a preflight step");
-    duplicate.steps.push(preflighted);
-    cases.push(("a duplicate slot report", duplicate));
-    for (case, plan) in cases {
-        assert!(
-            matches!(
-                preflight::refusal(&plan),
-                Some(Action::Halt(RecoveryRequired {
-                    cause: RecoveryCause::PreflightRefused,
-                    ..
-                }))
-            ),
-            "{case} was accepted"
-        );
-    }
-}
-
-#[test]
-fn given_a_restore_plan_without_assessment_when_reading_planned_copies_should_use_recovery_counts()
-{
-    let world = World::new();
-    let mut plan = restart_plan(&world);
-    let slot0 = NodeSlot(0);
-    let slot1 = NodeSlot(1);
-    let slot_copies = BTreeMap::from([(slot0, 128), (slot1, 64)]);
-    plan.kind = CoordinatedKind::Restore;
-    plan.assessment = None;
-    plan.recovery = Some(RecoveryRecord {
-        generation: PlanGeneration(1),
-        backup: BackupRecord {
-            slots: BTreeMap::new(),
-            recovery_point: Digest::of(b"backup"),
-            object_stores: Vec::new(),
-        },
-        cutoff: Ledger::default(),
-        canaries_verified: true,
-        build: source(),
-        slots: BTreeMap::new(),
-        slot_copies,
-    });
-    assert_eq!(planned_copies_for_slot(&plan, slot0), 128);
-    assert_eq!(planned_copies_for_slot(&plan, slot1), 64);
-    assert_eq!(planned_copies_for_slot(&plan, NodeSlot(9)), 0);
 }

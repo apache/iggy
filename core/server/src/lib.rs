@@ -105,9 +105,9 @@ pub(crate) mod peer_manifests;
 pub use peer_manifests::NodePlace;
 pub(crate) mod peer_positions;
 pub use partition_reconciler::{
-    GroupOffsetCleanup, LifecycleReports, SourceCopyDuty, copy_duty, incoming_copy,
-    left_behind_copy, reconcile_consumer_group_offsets, reconcile_partition_lifecycles,
-    reconcile_pending_revocations,
+    GroupOffsetCleanup, LifecycleReports, MountedCopy, MountedRole, SourceCopyDuty, copy_duty,
+    incoming_copy, left_behind_copy, reconcile_consumer_group_offsets,
+    reconcile_partition_lifecycles, reconcile_pending_revocations,
 };
 pub(crate) mod credential_refresh;
 pub(crate) mod gcs_credentials;

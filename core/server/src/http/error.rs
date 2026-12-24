@@ -609,6 +609,7 @@ pub(in crate::http) enum ReadError {
     /// not resolvable from the roster. Fail-closed 503, retryable against the
     /// leader (see [`not_primary_response`]).
     NotPrimary,
+    AwaitingQuorum,
     /// A linearizable read reached a follower and the current VSR primary's HTTP
     /// address resolved: 307 to that address carrying the original path and
     /// query, so the caller re-issues the read against the leader (see
@@ -651,6 +652,10 @@ impl IntoResponse for ReadError {
             // the legacy server's `CustomError::ResourceNotFound` does.
             Self::NotFound => CustomError::ResourceNotFound.into_response(),
             Self::NotPrimary => not_primary_response(),
+            Self::AwaitingQuorum => not_accepted_response(
+                "not_primary",
+                "the metadata primary is waiting for a quorum before serving linearizable reads",
+            ),
             Self::RedirectToPrimary(location) => primary_redirect_response(&location),
             Self::RecoveryIncomplete | Self::MetadataFrontierUnreached => service_unavailable(),
             Self::RelayRefused => relay_refused(),

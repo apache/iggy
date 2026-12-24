@@ -43,18 +43,22 @@ mod wire;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use kafka_protocol::messages::offset_commit_request::{
+    OffsetCommitRequestPartition, OffsetCommitRequestTopic,
+};
+use kafka_protocol::messages::{GroupId, OffsetCommitRequest, OffsetCommitResponse, TopicName};
 use kafka_protocol::protocol::StrBytes;
 use serial_test::serial;
 
 use iggy_gateway_kafka::protocol::api::{
-    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_COORDINATOR_NOT_AVAILABLE, ERROR_NONE,
-    ERROR_NOT_COORDINATOR,
+    API_KEY_OFFSET_COMMIT, ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_COORDINATOR_NOT_AVAILABLE,
+    ERROR_NONE, ERROR_NOT_COORDINATOR,
 };
 use iggy_gateway_kafka::server::bind_listener;
 
 use gateways::{
-    Gateway, commit, coordinators, create_topic, eventually, gateway_config, join_and_sync, listed,
-    start_gateway, start_gateways, try_fetch, try_heartbeat,
+    Gateway, call, commit, connect, coordinators, create_topic, eventually, gateway_config,
+    join_and_sync, listed, start_gateway, start_gateways, try_fetch, try_heartbeat,
 };
 use iggy_server::TestCluster;
 
@@ -158,6 +162,54 @@ async fn given_a_gateway_beside_each_node_when_the_coordinator_gateway_stops_sho
         fetch_through(&addrs, group).await,
         (ERROR_NONE, 5, "before".to_string())
     );
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// The first commit of a group creates its Iggy group. The node that holds a partition can learn of
+/// that group later than the node that created it, and refuses an offset for a group it does not
+/// know.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_partitions_on_each_node_when_new_groups_commit_should_store_every_offset() {
+    const SPREAD_TOPIC: &str = "spread";
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let (cluster, gateways) = start(data_dir.path()).await;
+    let addrs: Vec<SocketAddr> = gateways.iter().map(|gateway| gateway.addr).collect();
+    let bridge = connect(cluster.bridge_config(0)).await;
+    bridge
+        .create_kafka_topic(SPREAD_TOPIC, 6)
+        .await
+        .expect("create the topic");
+    bridge.close().await.expect("close the bridge");
+
+    for number in 0..10 {
+        let group = format!("new-{number}");
+        let coordinator = eventually(RECOVERY, "a coordinator", || find(&addrs, &group)).await;
+        let partitions = (0..6).map(|partition| {
+            OffsetCommitRequestPartition::default()
+                .with_partition_index(partition)
+                .with_committed_offset(1)
+        });
+        let request = OffsetCommitRequest::default()
+            .with_group_id(GroupId(StrBytes::from_string(group.clone())))
+            .with_generation_id_or_member_epoch(-1)
+            .with_topics(vec![
+                OffsetCommitRequestTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str(SPREAD_TOPIC)))
+                    .with_partitions(partitions.collect()),
+            ]);
+        let response: OffsetCommitResponse =
+            call(coordinator, API_KEY_OFFSET_COMMIT, 7, &request).await;
+        let codes: Vec<i16> = response.topics[0]
+            .partitions
+            .iter()
+            .map(|partition| partition.error_code)
+            .collect();
+        assert_eq!(codes, [ERROR_NONE; 6], "{group}");
+    }
 
     for gateway in gateways {
         gateway.stop().await;

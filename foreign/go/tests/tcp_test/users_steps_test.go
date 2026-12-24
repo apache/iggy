@@ -21,7 +21,6 @@ import (
 	"context"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 )
@@ -115,11 +114,10 @@ func itShouldSuccessfullyUpdateUser(id uint32, name string, client iggcon.Client
 	})
 }
 
-func itShouldSuccessfullyDeleteUser(userId uint32, client iggcon.Client) {
-	identifier, _ := iggcon.NewIdentifier(userId)
+func itShouldNotFindUser(identifier iggcon.Identifier, client iggcon.Client) {
 	user, err := client.GetUser(context.Background(), identifier)
 
-	itShouldReturnSpecificError(err, ierror.ErrResourceNotFound)
+	itShouldNotReturnError(err)
 	ginkgo.It("should not return user", func() {
 		gomega.Expect(user).To(gomega.BeNil())
 	})

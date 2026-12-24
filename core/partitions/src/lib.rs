@@ -117,6 +117,7 @@ pub use orphan_sweep::{
 mod fresh_proofs;
 mod orphan_sweep_job;
 pub use fresh_proofs::{FreshProofs, ProofWalk, RebuiltProofs};
+pub use orphan_sweep_job::read_claim;
 mod fresh_upload;
 pub use fresh_upload::{ExecutorFreshUploader, FreshObjectUploader, FreshUploadOutcome};
 mod fresh_sweep;
@@ -138,13 +139,14 @@ mod placed_read;
 mod proven_batch;
 pub use manifest_publish::{
     ExecutorManifestPublisher, MANIFEST_PUT_ATTEMPTS, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
-    ManifestPublished, ManifestPublisher, put_manifest,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishError,
+    ManifestPublishOutcome, ManifestPublished, ManifestPublisher, put_manifest,
 };
 pub use origin_recovery::{
-    DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, PartitionRecovery,
-    RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError, RecoveryPlan, RecoveryPlanError, SkipReason,
-    SkippedObject, plan_partition, scan_fresh_objects,
+    DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, LeftReason, LeftSegment,
+    PartitionRecovery, PublishedSegments, RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError,
+    RecoveryPlan, RecoveryPlanError, SkipReason, SkippedObject, plan_partition, scan_fresh_objects,
+    take_leftover_segments,
 };
 pub use proven_batch::{ProvenBatch, ProvenBatchError};
 mod topic_object;
@@ -260,7 +262,8 @@ pub use partition_storage::{
     recover_consumer_offsets_with_storage, write_created_revision, write_revision_record,
 };
 pub use poll_plan::{
-    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult, ReservedPollReply,
+    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, MissingSegment, PollPlan, PollReadResult,
+    ReservedPollReply,
 };
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
