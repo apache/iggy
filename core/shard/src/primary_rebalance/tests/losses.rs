@@ -27,7 +27,21 @@ const NONE: [u8; 0] = [];
 
 /// The coordinator receives a report that partition `partition` is in `view`.
 fn report_view(shard: &TestShard, partition: usize, configuration_epoch: u64, view: u32) {
-    let namespace = IggyNamespace::new(1, 1, partition);
+    report_namespace_view(
+        shard,
+        IggyNamespace::new(1, 1, partition),
+        configuration_epoch,
+        view,
+    );
+}
+
+/// The coordinator receives a report that `namespace` is in `view`.
+fn report_namespace_view(
+    shard: &TestShard,
+    namespace: IggyNamespace,
+    configuration_epoch: u64,
+    view: u32,
+) {
     let created_revision = shard
         .plane
         .metadata()
@@ -567,10 +581,9 @@ fn given_a_view_granted_twice_when_a_grant_leaves_the_log_should_keep_the_other(
     }
 }
 
-/// The coordinator grants the move of partition `partition` from `SOURCE` to
-/// `target` once the target confirms its probe.
-async fn grant_move(shard: &TestShard, partition: usize, target: u8) {
-    let namespace = IggyNamespace::new(1, 1, partition);
+/// The coordinator grants the move of `namespace` from `SOURCE` to `target`
+/// once the target confirms its probe.
+async fn grant_move(shard: &TestShard, namespace: IggyNamespace, target: u8) {
     let created_revision = shard
         .plane
         .metadata()
@@ -619,7 +632,7 @@ async fn grant_move(shard: &TestShard, partition: usize, target: u8) {
 #[compio::test]
 async fn given_a_granted_move_when_an_election_ends_its_view_first_should_judge_the_source() {
     let (shard, _inbox) = coordinator_with_live_peers();
-    grant_move(&shard, 0, 0).await;
+    grant_move(&shard, IggyNamespace::new(1, 1, 0), 0).await;
     let lost_at = shard.bus.monotonic_now();
 
     report_view(&shard, 0, 0, PARTITION_VIEW + 1);
@@ -684,7 +697,7 @@ async fn given_moves_off_a_node_that_turned_not_ready_when_it_is_ready_again_sho
     let shedding_at = shard.bus.monotonic_now();
     tick_at(&shard, shedding_at).await;
     answer_outstanding_probe(&shard, false).await;
-    grant_move(&shard, 0, TARGET).await;
+    grant_move(&shard, IggyNamespace::new(1, 1, 0), TARGET).await;
     report_view(&shard, 0, 0, PARTITION_VIEW + 1);
     assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
 
@@ -698,6 +711,44 @@ async fn given_moves_off_a_node_that_turned_not_ready_when_it_is_ready_again_sho
         state.eligible[usize::from(SOURCE)],
         "the node is ready again"
     );
+    assert_eq!(
+        state.move_allowances(recovered_at + TICK)[usize::from(SOURCE)],
+        1,
+        "one move first"
+    );
+}
+
+/// The readiness of a node is kept by its metadata member. In a partition on
+/// nodes 1 and 2, node 1 is the first member, which is node 0 among the
+/// metadata members, so the grant must not read the readiness of node 0.
+#[compio::test]
+async fn given_a_move_off_a_not_ready_node_of_a_smaller_group_when_it_is_ready_again_should_get_one_move_first()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let namespace = IggyNamespace::new(1, 2, 0);
+    shard.plane.metadata().mux_stm.streams().seed_namespace_on(
+        namespace,
+        namespace.inner(),
+        PARTITION_VIEW,
+        iggy_common::Durability::Persisted,
+        &[SOURCE, TARGET],
+    );
+    report_namespace_view(&shard, namespace, 0, PARTITION_VIEW);
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    grant_move(&shard, namespace, TARGET).await;
+    report_namespace_view(&shard, namespace, 0, PARTITION_VIEW + 1);
+    assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
+
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    tick_at(&shard, recovered_at + TICK).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.eligible[usize::from(SOURCE)]);
     assert_eq!(
         state.move_allowances(recovered_at + TICK)[usize::from(SOURCE)],
         1,
@@ -720,7 +771,7 @@ async fn given_a_move_off_a_node_that_recovered_before_the_grant_when_it_loses_t
     tick_at(&shard, recovered_at).await;
     answer_outstanding_probe(&shard, true).await;
 
-    grant_move(&shard, 0, TARGET).await;
+    grant_move(&shard, IggyNamespace::new(1, 1, 0), TARGET).await;
     report_view(&shard, 0, 0, PARTITION_VIEW + 1);
     assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
 

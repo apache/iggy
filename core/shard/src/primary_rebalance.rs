@@ -2379,9 +2379,10 @@ where
             // Read the source's readiness here, at the grant, by its live state:
             // a later loss reads only `unready_at`, which a recovered source
             // still carries, so it would read as shedding a primary it kept.
-            let source_shed = members
+            let source_shed = consensus
+                .members()
                 .member(source)
-                .and_then(|replica| state.peers.get(usize::from(replica)))
+                .and_then(|member| state.peers.get(usize::from(member)))
                 .is_some_and(Peer::answered_unready);
             let quorum = quorum_view_change(members.len());
             if members.member(header.replica).is_none()
