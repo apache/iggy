@@ -1506,6 +1506,17 @@ define_state! {
 }
 
 impl StreamsInner {
+    /// Highest metadata op applied to this state machine directly or via a
+    /// restored snapshot.
+    #[must_use]
+    pub const fn last_applied_op(&self) -> u64 {
+        if self.apply_context.metadata_op >= self.installed_snapshot_op {
+            self.apply_context.metadata_op
+        } else {
+            self.installed_snapshot_op
+        }
+    }
+
     /// The streams after `after` in creation order, newest first when
     /// `descending`. The key of a stream is `(created_at micros, stream id)`.
     pub fn streams_by_created(

@@ -1273,6 +1273,9 @@ where
                     Err(IggyError::InvalidCommand)
                 };
             }
+            ShadowTopicRequest::LegacyUnchecked(inner) => {
+                return self.assign_shadow_partitions(inner, frame_limit);
+            }
         };
         let members = replication_factor.map_or(0, usize::from);
         let partitions_count = request

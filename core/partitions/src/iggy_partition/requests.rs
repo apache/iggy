@@ -190,6 +190,7 @@ where
             || consensus.is_follower()
             || !consensus.is_normal()
             || consensus.is_transferring()
+            || consensus.needs_superblock_persist()
     }
 
     /// Whether a send may go to the object store for this partition now: the
@@ -1612,6 +1613,7 @@ where
             if !self.consensus.is_primary()
                 || !self.consensus.is_normal()
                 || self.consensus.is_transferring()
+                || self.consensus.needs_superblock_persist()
                 || self.fatal.is_some()
             {
                 break;
@@ -1949,6 +1951,7 @@ where
                 && self.consensus.is_primary()
                 && self.consensus.is_normal()
                 && !self.consensus.is_transferring()
+                && !self.consensus.needs_superblock_persist()
                 && !self.consensus.pipeline_is_full()
                 && self.consensus.with_pipeline(|pipeline| {
                     pipeline.request_head().is_some_and(|request| {
