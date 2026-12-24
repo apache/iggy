@@ -742,9 +742,10 @@ impl StreamsInner {
             })
     }
 
-    /// The placing partitions that `node` stores no copy of in a cluster of
-    /// `static_nodes` static nodes, by namespace and incarnation. Their groups
-    /// may still place batches in objects `node` wrote.
+    /// The partitions with a long-term log (`geo` or `geo_tiered`) that `node`
+    /// does not host in a cluster of `static_nodes` static nodes, by namespace
+    /// and incarnation. Objects `node` wrote before a move or mode switch may
+    /// still hold batches or proofs for them.
     #[must_use]
     pub fn placing_partitions_without(
         &self,
@@ -754,7 +755,7 @@ impl StreamsInner {
         let mut lacking = Vec::new();
         for (_, stream) in &self.items {
             for (topic_id, topic) in &stream.topics {
-                if !topic.resolved.runtime.places_batches {
+                if !topic.resolved.runtime.keeps_long_term_log() {
                     continue;
                 }
                 for partition in &topic.partitions {
@@ -1582,6 +1583,16 @@ pub(crate) mod tests {
         assert_eq!(lacks(&inner, 0), []);
         assert_eq!(lacks(&inner, 2), [first]);
         assert_eq!(lacks(&inner, 3), [second]);
+        let runtime = &mut inner
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
+            .resolved
+            .runtime;
+        runtime.places_batches = false;
+        runtime.long_term_log = true;
+        assert_eq!(lacks(&inner, 2), [first]);
     }
 
     #[test]

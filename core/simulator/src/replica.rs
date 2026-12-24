@@ -38,7 +38,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::impls::recovery::{remove_unlisted_segment_files, verify_checkpoint_pairing};
 use metadata::stm::LeftRightFactory;
 use metadata::stm::mux::WithFactory;
-use metadata::stm::snapshot::RestoreSnapshot;
+use metadata::stm::snapshot::{RestoreSnapshot, Snapshot};
 use metadata::stm::stream::{Streams, StreamsInner};
 use metadata::stm::user::{Users, UsersInner};
 use metadata::{AppliedFrontier, IggyMetadata, apply_committed_prepare};
@@ -562,12 +562,11 @@ fn recover_metadata(
     data_dir: Option<&std::path::Path>,
 ) -> RecoveredMetadata {
     // Before anything reads the WAL, as production's `metadata::recover` does.
-    let history = HistoryRecovery::new(recovered_state, solo, |op| {
-        let slot = usize::try_from(op).ok()?;
-        metadata_journal
-            .and_then(|journal| journal.header(slot))
-            .map(|header| header.checksum)
-    });
+    let history = HistoryRecovery::new(
+        recovered_state,
+        solo,
+        metadata_journal.map_or_default(|journal| journal.iter_headers_from(0)),
+    );
     let history = recovered_state
         .and_then(|state| state.adopted_view.as_ref())
         .zip(metadata_journal)
@@ -671,6 +670,47 @@ fn writer_mux(
     }
     let streams: Streams = StreamsInner::new().into();
     SimMuxStateMachine::new(variadic!(users, streams))
+}
+
+/// The record of a target configuration that `replica_id` entered before its
+/// restart while its superblock still names the source, as the server boot
+/// finds it. `None` when the replica is not entering one.
+///
+/// # Panics
+/// If the boot authority refuses the recorded role, or if the local checkpoint
+/// does not load.
+pub fn interrupted_entry(
+    system_path: &std::path::Path,
+    data_dir: Option<&std::path::Path>,
+    replica_id: u8,
+    metadata_journal: &SimJournal<MemStorage>,
+    recovered_state: Option<&VsrState>,
+) -> Option<VsrState> {
+    let bootstrap = read_bootstrap(system_path, replica_id)?;
+    let role = MetadataBootstrap::restore(
+        Some(&bootstrap),
+        replica_id,
+        disk_incarnation(replica_id),
+        recovered_state.and_then(|state| state.configuration.as_deref()),
+    )
+    .expect("metadata boot authority");
+    let MetadataRestore::Voter {
+        entry_view: Some(_),
+        ..
+    } = role
+    else {
+        return None;
+    };
+    let checkpoint = data_dir
+        .and_then(load_local_checkpoint)
+        .map_or((0, 0), |(snapshot, checksum)| {
+            (snapshot.sequence_number(), checksum)
+        });
+    bootstrap.interrupted_entry(
+        recovered_state,
+        checkpoint,
+        &metadata_journal.iter_headers_from(checkpoint.0),
+    )
 }
 
 /// Open the metadata consensus of shard 0 in the role that its boot record and

@@ -1075,6 +1075,7 @@ async fn repair_replies_during_held_io_do_not_discard_live_prepares() {
             primary.set_view(1);
             primary.set_log_view(1);
             primary.init();
+            primary.mark_superblock_durable(1, 1);
             let mut origin: IggyPartition<_, HeldSuperblock> =
                 IggyPartition::with_in_memory_storage(
                     Arc::new(PartitionStats::default()),

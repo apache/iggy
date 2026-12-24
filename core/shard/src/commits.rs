@@ -40,7 +40,7 @@ use iggy_binary_protocol::{
     RequestStartViewHeader,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use metadata::CommitWalkStop;
 use metadata::impls::metadata::StreamsFrontend;
@@ -524,6 +524,7 @@ where
             let mut received = consensus.commit_min();
             if ready && let Some(journal) = &planes.0.journal {
                 let journal = journal.handle();
+                stop_on_poisoned_journal(journal);
                 while received < consensus.sequencer().current_sequence() {
                     let next = received + 1;
                     let Ok(index) = usize::try_from(next) else {
