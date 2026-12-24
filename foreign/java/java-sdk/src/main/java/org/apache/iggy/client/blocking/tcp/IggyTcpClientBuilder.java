@@ -246,7 +246,9 @@ public final class IggyTcpClientBuilder {
     }
 
     /**
-     * Sets the rack, or zone, of the client, as {@link AsyncIggyTcpClientBuilder#clientRack(String)} describes.
+     * Sets the rack, or zone, of the client, as {@link AsyncIggyTcpClientBuilder#clientRack(String)} describes. A fetch
+     * of a consumer that stores no offset and starts at no stored offset reads in this rack, while {@code pollMessages}
+     * and every read of a consumer group stay on the primary. A blank rack is refused.
      *
      * @param clientRack the rack of the client, or null for none
      * @return this builder

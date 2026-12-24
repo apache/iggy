@@ -26,6 +26,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -36,11 +38,20 @@ import java.util.function.LongToIntFunction;
  * partition that it reads, and the nodes and partitions that read from their primary for a while. Mirrors RackCache in
  * core/sdk/src/driver/racks.rs. Times are {@link System#nanoTime()} values. A thread that holds this monitor takes
  * the monitor of the router after it, as {@link #balancedPartitions} does through its {@code primaryOf} callback into
- * {@link PollRouter#cachedPrimary}, never the reverse.
+ * {@link PollRouter#confirmedPrimary}, never the reverse.
  */
 final class RackCache {
-    /** How long the racks of the nodes and the in-sync replicas of a topic stay cached, also after a failed lookup. */
+    /** How long the racks of the nodes and the in-sync replicas of a topic stay cached. */
     static final long RACKS_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+    /**
+     * How long a failed lookup waits before the next one, shorter than {@link #RACKS_TTL_NANOS} so a transient failure
+     * does not keep the reads on the primaries for the whole cache interval.
+     */
+    static final long RACKS_RETRY_NANOS = TimeUnit.SECONDS.toNanos(1);
+
+    /** The most topics that the cache holds, as in the other SDKs. A new topic beyond it drops the oldest one. */
+    static final int RACK_CACHE_TOPICS_MAX = 4096;
 
     /** How long a node that failed a read, or a partition whose replica refused one, reads from its primary. */
     static final long REPLICA_READ_PAUSE_NANOS = TimeUnit.SECONDS.toNanos(30);
@@ -50,8 +61,8 @@ final class RackCache {
 
     private Map<Integer, String> nodes = Map.of();
     private final Due nodesDue = new Due();
-    // By the encoded stream and topic identifiers, as the caller spelled them.
-    private final Map<TargetKey, TopicRacks> topics = new HashMap<>();
+    // By the encoded stream and topic identifiers, as the caller spelled them, in the order they were first cached.
+    private final Map<TargetKey, TopicRacks> topics = new LinkedHashMap<>();
     private final Map<Integer, Long> pausedNodes = new HashMap<>();
 
     /**
@@ -67,6 +78,19 @@ final class RackCache {
         topics.values().forEach(topic -> topic.balanced = null);
     }
 
+    /**
+     * Keeps the cached racks of the nodes after a failed lookup, and makes the next lookup due after {@link
+     * #RACKS_RETRY_NANOS}.
+     */
+    synchronized void retryNodes(long now) {
+        nodesDue.retry(now);
+    }
+
+    /** Whether any node sits in {@code rack}. */
+    synchronized boolean hasRack(String rack) {
+        return nodes.containsValue(rack);
+    }
+
     /** Whether the in-sync replicas of the topic need a lookup, which the caller then owes, as {@link #claimNodes}. */
     synchronized boolean claimTopic(TargetKey topic, long now) {
         return topic(topic).inSyncDue.claim(now);
@@ -76,23 +100,32 @@ final class RackCache {
         topic(topic).inSync = Map.copyOf(inSync);
     }
 
+    /** Keeps the cached in-sync replicas of the topic after a failed lookup, as {@link #retryNodes}. */
+    synchronized void retryTopic(TargetKey topic, long now) {
+        topic(topic).inSyncDue.retry(now);
+    }
+
     /**
      * The node that a read of the partition goes to: its primary when the primary is in {@code rack}, else an in-sync
      * replica in {@code rack} that is not paused, else its primary. The partitions of one primary spread over the
      * replicas in the rack by partition id.
      */
     synchronized int readNode(String rack, TargetKey topic, long partition, int primary, long now) {
+        return readNodeOf(rack, topics.get(topic), partition, primary, now);
+    }
+
+    /**
+     * The node that reads each of {@code partitions}, as {@link #readNode} picks it from the primary at the same index
+     * of {@code primaries}, or -1 where that primary is -1.
+     */
+    synchronized int[] readNodes(String rack, TargetKey topic, List<Long> partitions, int[] primaries, long now) {
         TopicRacks racks = topics.get(topic);
-        if (racks == null || inRack(primary, rack) || isPaused(racks.paused.get(partition), now)) {
-            return primary;
+        int[] readers = new int[primaries.length];
+        for (int index = 0; index < primaries.length; index++) {
+            int primary = primaries[index];
+            readers[index] = primary < 0 ? primary : readNodeOf(rack, racks, partitions.get(index), primary, now);
         }
-        List<Integer> local = new ArrayList<>();
-        for (int node : racks.inSync.getOrDefault(partition, List.of())) {
-            if (node != primary && inRack(node, rack) && !isPaused(pausedNodes.get(node), now)) {
-                local.add(node);
-            }
-        }
-        return local.isEmpty() ? primary : local.get((int) (partition % local.size()));
+        return readers;
     }
 
     synchronized void pauseNode(int node, long now) {
@@ -186,6 +219,33 @@ final class RackCache {
         return racks;
     }
 
+    private int readNodeOf(String rack, TopicRacks racks, long partition, int primary, long now) {
+        if (racks == null || inRack(primary, rack) || isPaused(racks.paused.get(partition), now)) {
+            return primary;
+        }
+        List<Integer> members = racks.inSync.getOrDefault(partition, List.of());
+        int local = 0;
+        for (int node : members) {
+            if (readsLocally(node, primary, rack, now)) {
+                local++;
+            }
+        }
+        if (local == 0) {
+            return primary;
+        }
+        int pick = (int) (partition % local);
+        for (int node : members) {
+            if (readsLocally(node, primary, rack, now) && pick-- == 0) {
+                return node;
+            }
+        }
+        return primary;
+    }
+
+    private boolean readsLocally(int node, int primary, String rack, long now) {
+        return node != primary && inRack(node, rack) && !isPaused(pausedNodes.get(node), now);
+    }
+
     private boolean inRack(int node, String rack) {
         return rack.equals(nodes.get(node));
     }
@@ -195,7 +255,17 @@ final class RackCache {
     }
 
     private TopicRacks topic(TargetKey topic) {
-        return topics.computeIfAbsent(topic, ignored -> new TopicRacks());
+        TopicRacks racks = topics.get(topic);
+        if (racks == null) {
+            if (topics.size() >= RACK_CACHE_TOPICS_MAX) {
+                Iterator<TopicRacks> oldest = topics.values().iterator();
+                oldest.next();
+                oldest.remove();
+            }
+            racks = new TopicRacks();
+            topics.put(topic, racks);
+        }
+        return racks;
     }
 
     /** Whether the primary of a partition is in the rack of the client, or null if the client does not know it. */
@@ -228,6 +298,11 @@ final class RackCache {
             claimed = true;
             at = now + RACKS_TTL_NANOS;
             return true;
+        }
+
+        void retry(long now) {
+            claimed = true;
+            at = now + RACKS_RETRY_NANOS;
         }
     }
 }

@@ -185,6 +185,7 @@ final class PollRouter: Sendable {
         var sequence: UInt64 = 0
         var stale = false
         var askFirst: UInt8?
+        let lookedUpAt = ContinuousClock.now
 
         func accepts(_ response: Responses.PartitionRoute, from source: UInt8?, started: UInt64) -> Bool {
             let candidate = (response.configurationEpoch, response.view)
@@ -753,8 +754,10 @@ final class PollRouter: Sendable {
         case reply([UInt8])
         /// The replica took no part in the failure: the client wrote nothing,
         /// the server refused the session, which the primary path recovers,
-        /// the deadline had passed, or the session changed under the read.
+        /// the read began with less than the reply margin left before
+        /// `deadline`, or the session changed under the read.
         case notOnReplica(IggyError)
+        /// The replica failed the read, or took it and never answered.
         case failed(IggyError)
     }
 
@@ -768,6 +771,10 @@ final class PollRouter: Sendable {
     func readOnReplica(
         _ replica: UInt8, body: Body, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
     ) async throws -> ReplicaRead {
+        // The server answers a deferred read by its deadline less the reply
+        // margin, so a read that began before that and got no reply by the
+        // deadline was taken by a silent replica.
+        let lastAttempt = deadline - .microseconds(DeferredPollOptions.replyMarginMicroseconds)
         let code = CommandCode.fetchMessagesFromReplica.rawValue
         if let ended = await coordinator.callRefusal(lineage, code: code) {
             throw ended
@@ -782,6 +789,7 @@ final class PollRouter: Sendable {
         let fence = state.withLockedValue { $0.fence }
         let reconnects = coordinator.configuration.reconnection.enabled
         var opened: Slot?
+        let started = ContinuousClock.now
         do {
             let endpoint = try await endpoint(of: replica, lineage: lineage, coordinator: coordinator, deadline: deadline)
             let slot = try slot(fence: fence, at: endpoint)
@@ -837,7 +845,7 @@ final class PollRouter: Sendable {
                 // says nothing about the link to the replica.
                 opened?.forgetLostConnection()
             }
-            guard !refusesSession, ContinuousClock.now < deadline, await sessionStands(identity, fence: fence, coordinator: coordinator) else {
+            guard !refusesSession, started < lastAttempt, await sessionStands(identity, fence: fence, coordinator: coordinator) else {
                 return .notOnReplica(error)
             }
             return .failed(error)
@@ -1723,6 +1731,16 @@ final class PollRouter: Sendable {
     /// lookup.
     func cachedPrimary(_ key: RouteKey) -> UInt8? {
         state.withLockedValue { $0.routes[key]?.primaryReplica }
+    }
+
+    /// ``cachedPrimary(_:)`` of a route looked up at most `maxAge` before
+    /// `now`, else nil. A balanced send takes an older primary as unknown, so
+    /// it learns the primary again and follows a partition that moved into
+    /// the rack of the client.
+    func cachedPrimary(_ key: RouteKey, lookedUpWithin maxAge: Duration, now: ContinuousClock.Instant) -> UInt8? {
+        state.withLockedValue { state in
+            state.routes[key].flatMap { now - $0.lookedUpAt <= maxAge ? $0.primaryReplica : nil }
+        }
     }
 
     /// The primary of a readiness group and the node that reads it.

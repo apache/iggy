@@ -286,7 +286,9 @@ export type ClientConfig = {
    * The rack or zone of the client, none by default. A client with a rack
    * reads a fetch from an in-sync replica in its rack when one serves every
    * partition of the fetch, and its balanced sends prefer the partitions
-   * whose primary is in its rack. Must not be empty.
+   * whose primary is in its rack. `pollMessages`, consumer group reads and a
+   * fetch that commits or starts at the stored offset stay on the primary.
+   * Must not be empty.
    */
   clientRack?: string
 }

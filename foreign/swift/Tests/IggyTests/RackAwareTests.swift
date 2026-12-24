@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import Logging
 import Testing
 
 @testable import Iggy
@@ -22,6 +23,35 @@ import Testing
 private let rack = "zone-a"
 private let primary: UInt8 = 0
 private let topic = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
+
+/// Keeps the level and the message of each record, for a test that checks
+/// what the client logged.
+private struct RecordingLogHandler: LogHandler {
+    let records: Locked<[(level: Logger.Level, message: String)]>
+    var metadata: Logger.Metadata = [:]
+    var logLevel: Logger.Level = .trace
+
+    subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+        get { metadata[key] }
+        set { metadata[key] = newValue }
+    }
+
+    func log(level: Logger.Level, message: Logger.Message, metadata: Logger.Metadata?, source: String, file: String, function: String, line: UInt) {
+        records.withLock { $0.append((level, message.description)) }
+    }
+}
+
+/// A client of `address` in `clientRack` that signs in on connect.
+private func rackClient(_ address: String, rack clientRack: String? = rack, logger: Logger = testLogger) async throws -> IggyClient {
+    var configuration = ClientConfiguration(address: address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
+    configuration.requestTimeout = .seconds(10)
+    configuration.connectTimeout = .seconds(2)
+    configuration.heartbeatInterval = .seconds(60)
+    configuration.clientRack = clientRack
+    let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: logger)
+    try await client.connect()
+    return client
+}
 
 /// Node 0 in `zone-b`, nodes 1 and 2 in `zone-a`, node 3 in `zone-c`, and
 /// each partition below four in sync on all of them.
@@ -93,17 +123,19 @@ private func readsOnReplica(_ client: IggyClient) -> Bool {
 /// partition, and replica 1 in `zone-a`, in sync on the partitions of
 /// `inSync`. The replica answers a `FetchMessagesFromReplica` with
 /// `replicaFetch`, and refuses its first `refusedBinds` binds as
-/// unauthenticated.
+/// unauthenticated. A command that `lookups` names gets its reply there
+/// instead.
 private struct RackCluster {
     let coordinator: FakeVSRServer
     let replica: FakeVSRServer
 
     static func started(
         inSync: [UInt32: [UInt8]] = [0: [0, 1], 1: [0, 1], 2: [0, 1]],
+        refusedBinds: Int = 0,
+        lookups: [CommandCode: FakeVSRServer.Reply] = [:],
         replicaFetch: @escaping FakeVSRServer.Responder = { request in
             .ok(FakeVSRServer.fetchedBody(fetchedTargets(request) { FakeVSRServer.FetchedSection(partitionID: $0, offsets: [5]) }))
-        },
-        refusedBinds: Int = 0
+        }
     ) async throws -> RackCluster {
         let cluster = RackCluster(coordinator: try await FakeVSRServer.started(), replica: try await FakeVSRServer.started())
         let roster = FakeVSRServer.rosterBody([cluster.coordinator.address, cluster.replica.address])
@@ -114,7 +146,11 @@ private struct RackCluster {
             let address = server.address
             let isReplica = server === cluster.replica
             await server.respond { request in
-                switch request.code.flatMap(CommandCode.init(rawValue:)) {
+                let code = request.code.flatMap(CommandCode.init(rawValue:))
+                if let code, let reply = lookups[code] {
+                    return reply
+                }
+                switch code {
                 case .getClusterMetadata:
                     return .ok(roster)
                 case .getPartitionRoute:
@@ -141,15 +177,8 @@ private struct RackCluster {
         return cluster
     }
 
-    func client(rack clientRack: String? = rack) async throws -> IggyClient {
-        var configuration = ClientConfiguration(address: coordinator.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
-        configuration.requestTimeout = .seconds(10)
-        configuration.connectTimeout = .seconds(2)
-        configuration.heartbeatInterval = .seconds(60)
-        configuration.clientRack = clientRack
-        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
-        try await client.connect()
-        return client
+    func client(rack clientRack: String? = rack, logger: Logger = testLogger) async throws -> IggyClient {
+        try await rackClient(coordinator.address, rack: clientRack, logger: logger)
     }
 
     func stop() async {
@@ -230,10 +259,52 @@ struct RackAwareTests {
         let now = ContinuousClock.now
         let primaries: [UInt32: UInt8] = [0: 1, 1: 0]
         #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0, 2])
-        racks.learnPrimary(topic, partitionID: 2, primary: 3)
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, now: now)
         #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0])
         #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { _ in 2 } == [0])
         #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now + RackCache.balancedPartitionsTTL) { _ in 2 } == [0, 1, 2])
+    }
+
+    /// A primary learned longer ago than the racks stay cached counts as
+    /// unknown, so a balanced send learns it again and follows a partition
+    /// that moved into the rack.
+    @Test func aPrimaryASendLearnedLongAgoCountsAsUnknown() {
+        let racks = makeCache()
+        let now = ContinuousClock.now
+        let primaries: [UInt32: UInt8] = [0: 1, 1: 0]
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, now: now)
+        #expect(racks.knowsPrimary(topic, partitionID: 2, now: now))
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0])
+        let later = now + RackCache.racksTTL + .seconds(1)
+        #expect(!racks.knowsPrimary(topic, partitionID: 2, now: later))
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: later) { primaries[$0] } == [0, 2])
+    }
+
+    /// A route looked up longer ago than the racks stay cached names no
+    /// primary for a balanced send, which then learns it again.
+    @Test func aRouteLookedUpLongAgoNamesNoPrimaryForABalancedSend() async throws {
+        let cluster = try await RackCluster.started()
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        let key = PollRouter.RouteKey(stream: 1, topic: 2, partitionID: 1)
+        let router = client.core.pollRouter
+        let now = ContinuousClock.now
+        #expect(router.cachedPrimary(key, lookedUpWithin: RackCache.racksTTL, now: now) == primary)
+        #expect(router.cachedPrimary(key, lookedUpWithin: RackCache.racksTTL, now: now + RackCache.racksTTL + .seconds(1)) == nil)
+        #expect(router.cachedPrimary(key) == primary)
+        await client.shutdown()
+    }
+
+    @Test func theCacheHoldsAtMostTheTopicLimitOfTheOtherSDKs() {
+        let racks = makeCache()
+        let keys = (UInt32(0)..<4096).map { ConsumerGroupState.TopicKey(stream: 3, topic: Identifier(numeric: $0)) }
+        for key in keys {
+            racks.setTopic(key, inSync: [1: [0, 1]])
+        }
+        let cached = ([topic] + keys).filter { racks.readNode(rack: rack, key: $0, partitionID: 1, primary: primary, now: .now) != primary }
+        #expect(cached.count == 4096)
+        #expect(cached.contains(keys[keys.count - 1]))
     }
 
     @Test func preferredPartitionsTakeTheSharedBalancedCursor() {
@@ -265,13 +336,7 @@ struct RackAwareTests {
                 return FakeVSRServer.defaultReply(request, address: server.address)
             }
         }
-        var configuration = ClientConfiguration(address: server.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
-        configuration.requestTimeout = .seconds(10)
-        configuration.connectTimeout = .seconds(2)
-        configuration.heartbeatInterval = .seconds(60)
-        configuration.clientRack = rack
-        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
-        try await client.connect()
+        let client = try await rackClient(server.address)
         for index in 0..<12 {
             try await client.sendBatch(streamID: 1, topicID: 2, messages: [IggyMessage(stringLiteral: "m\(index)")])
         }
@@ -436,7 +501,11 @@ struct RackAwareTests {
         await client.shutdown()
     }
 
-    @Test func aReadOnTheReplicaPastItsDeadlineDoesNotPauseTheReplica() async throws {
+    /// The read began with more than the reply margin left, so a replica
+    /// that never answered it is silent and stops taking reads in the rack.
+    /// The read spent the budget of the fetch, so no read from the primary
+    /// follows.
+    @Test func aReplicaThatNeverAnswersAReadIsPaused() async throws {
         let cluster = try await RackCluster.started { _ in .stall }
         defer { Task { await cluster.stop() } }
         let client = try await cluster.client()
@@ -447,7 +516,40 @@ struct RackAwareTests {
         }
         #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 1)
         #expect(await requests(cluster.coordinator, .fetchMessages).isEmpty)
-        #expect(readsOnReplica(client))
+        #expect(!readsOnReplica(client))
+        await client.shutdown()
+    }
+
+    /// The primary refuses such a read the same way, so the replica still
+    /// reads the other partitions in the rack.
+    @Test(arguments: [IggyErrorCode.unauthorized, .streamIdNotFound, .topicNameNotFound])
+    func aReplicaThatRefusesTheTopicPausesOnlyThePartitionsOfTheRead(refusal: IggyErrorCode) async throws {
+        let cluster = try await RackCluster.started { _ in .status(refusal.rawValue) }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let sections = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try sections.first?.decode().messages.map(\.offset) == [9])
+        #expect(!readsOnReplica(client))
+        #expect(client.core.racks.readNode(rack: rack, key: topic, partitionID: 2, primary: primary, now: .now) == 1)
+        await client.shutdown()
+    }
+
+    /// A replica refuses the fetch of a consumer group, so it never reads one
+    /// and is never paused for one.
+    @Test func aGroupFetchStaysOnThePrimary() async throws {
+        let cluster = try await RackCluster.started { _ in .status(IggyErrorCode.invalidCommand.rawValue) }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let sections = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], consumer: .group(7), count: 1, autoCommit: false, options: Self.options)
+        #expect(try sections.first?.decode().messages.map(\.offset) == [9])
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).isEmpty)
+        #expect(await requests(cluster.coordinator, .fetchMessages).count == 1)
+        // The replica was not paused, so the next fetch of a plain consumer
+        // still goes to it.
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 1)
         await client.shutdown()
     }
 
@@ -566,6 +668,122 @@ struct RackAwareTests {
             _ = try await client.sendRawRequest(code: CommandCode.fetchMessagesFromReplica.rawValue, payload: fetch, replica: 1)
         }
         #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 2)
+        await client.shutdown()
+    }
+
+    // MARK: Rack lookups
+
+    /// The racks a lookup found stay after a failed one, which is due again
+    /// a second later rather than after the whole interval.
+    @Test(arguments: [CommandCode.getNodeRacks, .getPartitions])
+    func aFailedLookupKeepsTheLastRacksAndIsDueAgainSoon(failing: CommandCode) async throws {
+        let cluster = try await RackCluster.started(lookups: [failing: .status(IggyErrorCode.invalidCommand.rawValue)])
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let racks = client.core.racks
+        racks.setNodes([0: "zone-b", 1: rack])
+        racks.setTopic(topic, inSync: [1: [0, 1]])
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        let failed = ContinuousClock.now
+        #expect(await requests(cluster.coordinator, failing).count == 1)
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 1)
+        let claim = { (now: ContinuousClock.Instant) in failing == .getNodeRacks ? racks.claimNodes(now: now) : racks.claimTopic(topic, now: now) }
+        #expect(!claim(failed))
+        #expect(claim(failed + RackCache.racksRetry))
+        await client.shutdown()
+    }
+
+    /// A caller cancelled during a lookup leaves the last racks, and the next
+    /// caller looks them up again.
+    @Test(arguments: [CommandCode.getNodeRacks, .getPartitions])
+    func aCancelledLookupKeepsTheLastRacksAndReleasesItsClaim(silent: CommandCode) async throws {
+        let cluster = try await RackCluster.started(lookups: [silent: .stall])
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let racks = client.core.racks
+        racks.setNodes([0: "zone-b", 1: rack])
+        racks.setTopic(topic, inSync: [1: [0, 1]])
+        // A budget the test outlasts, so the cancellation ends the lookup.
+        let deadline = ContinuousClock.now + .seconds(30)
+        let refresh = Task { await client.refreshRacks(streamID: 1, topicID: 2, by: deadline, deadline: deadline) }
+        #expect(await eventually { await requests(cluster.coordinator, silent).count == 1 })
+        refresh.cancel()
+        await refresh.value
+        #expect(readsOnReplica(client))
+        #expect(silent == .getNodeRacks ? racks.claimNodes(now: .now) : racks.claimTopic(topic, now: .now))
+        await client.shutdown()
+    }
+
+    /// A silent metadata primary costs a fetch at most the budget of the
+    /// lookups, after which it reads with the racks it knows.
+    @Test(arguments: [CommandCode.getNodeRacks, .getPartitions])
+    func aFetchWaitsForASilentLookupOnlyWithinTheBudget(silent: CommandCode) async throws {
+        let cluster = try await RackCluster.started(lookups: [silent: .stall])
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let started = ContinuousClock.now
+        let sections = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try sections.first?.decode().messages.map(\.offset) == [9])
+        #expect(ContinuousClock.now - started < .seconds(3))
+        await client.shutdown()
+    }
+
+    /// A balanced send waits for silent lookups of the racks and of the
+    /// primary of its partition only within one budget, then sends.
+    @Test(arguments: [[CommandCode.getNodeRacks], [.getPartitionRoute], [.getNodeRacks, .getPartitionRoute]])
+    func aBalancedSendWaitsForSilentLookupsOnlyWithinTheBudget(silent: [CommandCode]) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let contexts = (1...3).map { PartitionContext(incarnation: UInt64($0), ownerGeneration: 0, metadataOp: 10) }
+        await server.respond { request in
+            let code = request.code.flatMap(CommandCode.init(rawValue:))
+            if let code, silent.contains(code) {
+                return .stall
+            }
+            switch code {
+            case .getTopic:
+                return .ok(FakeVSRServer.topicBody(contexts: contexts))
+            case .getNodeRacks:
+                return .ok(racksBody([(0, "zone-b"), (1, rack)]))
+            case .getPartitionRoute:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1))
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = try await rackClient(server.address)
+        let started = ContinuousClock.now
+        try await client.sendBatch(streamID: 1, topicID: 2, messages: [IggyMessage(stringLiteral: "m")])
+        #expect(ContinuousClock.now - started < .seconds(3))
+        #expect(await requests(server, .sendMessages).count == 1)
+        await client.shutdown()
+    }
+
+    /// Every read of a client whose rack no node is in goes to a primary, so
+    /// the in-sync replicas decide nothing.
+    @Test func aRackThatNoNodeIsInListsNoPartitions() async throws {
+        let cluster = try await RackCluster.started()
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client(rack: "zone-x")
+        let sections = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try sections.first?.decode().messages.map(\.offset) == [9])
+        #expect(await requests(cluster.coordinator, .getNodeRacks).count == 1)
+        #expect(await requests(cluster.coordinator, .getPartitions).isEmpty)
+        await client.shutdown()
+    }
+
+    /// A missing permission does not pass by itself, so the user sees it,
+    /// and the listing waits the whole interval before it goes again.
+    @Test func aRefusedListingOfTheInSyncReplicasWarns() async throws {
+        let cluster = try await RackCluster.started(lookups: [.getPartitions: .status(IggyErrorCode.unauthorized.rawValue)])
+        defer { Task { await cluster.stop() } }
+        let records = Locked<[(level: Logger.Level, message: String)]>([])
+        let client = try await cluster.client(logger: Logger(label: "racks") { _ in RecordingLogHandler(records: records) })
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(records.withLock { $0.contains { $0.level == .warning && $0.message.contains("read_topic") } })
+        #expect(!client.core.racks.claimTopic(topic, now: .now + RackCache.racksRetry))
         await client.shutdown()
     }
 

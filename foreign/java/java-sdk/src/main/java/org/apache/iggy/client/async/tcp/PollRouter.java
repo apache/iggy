@@ -33,7 +33,6 @@ import org.apache.iggy.cluster.ClusterNodeRole;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyConnectionException;
 import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyOperationException;
@@ -53,6 +52,7 @@ import java.math.BigInteger;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -182,7 +182,8 @@ final class PollRouter {
                 0,
                 0,
                 false,
-                null);
+                null,
+                new RouteConfirmation(System.nanoTime()));
     }
 
     private void maintain(ConnectionInfo endpoint, Slot slot, long generation, long delay) {
@@ -319,7 +320,7 @@ final class PollRouter {
             long deadline,
             AsyncTcpConnection.TransientFailoverState state) {
         try {
-            byte[] query = partitionQuery(command, payload);
+            byte[] query = PartitionTargets.of(command, payload);
             return send(new Poll(query, command, payload, deadline, context, state));
         } catch (RuntimeException error) {
             payload.release();
@@ -366,7 +367,7 @@ final class PollRouter {
         return targetedRequest(
                 CommandCode.Messages.FETCH_MESSAGES.getValue(),
                 payload,
-                target(topic, partition),
+                PartitionTargets.of(topic, partition),
                 Optional.of(PartitionContext.EMPTY),
                 deadline,
                 state,
@@ -454,7 +455,7 @@ final class PollRouter {
         List<Long> unknown = new ArrayList<>();
         synchronized (this) {
             for (long partition : partitions) {
-                Route route = routes.get(TargetKey.of(target(topic, partition)));
+                Route route = routes.get(TargetKey.of(PartitionTargets.of(topic, partition)));
                 if (route != null && routeIsCurrent(route)) {
                     known.put(partition, route);
                 } else {
@@ -473,7 +474,10 @@ final class PollRouter {
                     : CompletableFuture.allOf(batch.stream()
                             .map(partition -> {
                                 CompletableFuture<Route> lookup = lookup(
-                                        target(topic, partition), deadline, state.nextHistory(), Function.identity());
+                                        PartitionTargets.of(topic, partition),
+                                        deadline,
+                                        state.nextHistory(),
+                                        Function.identity());
                                 lookups.add(lookup);
                                 // If the groups ended after the check above, their cancel missed this lookup.
                                 if (groups.isDone()) {
@@ -510,7 +514,7 @@ final class PollRouter {
      */
     synchronized void mayHaveMoved(byte[] topic, List<Long> partitions) {
         for (long partition : partitions) {
-            TargetKey key = TargetKey.of(target(topic, partition));
+            TargetKey key = TargetKey.of(PartitionTargets.of(topic, partition));
             Route previous = routes.get(key);
             if (previous != null) {
                 routes.markStale(key, previous, false, previous.endpoint);
@@ -518,10 +522,34 @@ final class PollRouter {
         }
     }
 
-    /** The primary of the cached route of a partition, also of a stale one, or -1 without one. Only a hint. */
-    synchronized int cachedPrimary(byte[] topic, long partition) {
-        Route route = routes.get(TargetKey.of(target(topic, partition)));
-        return route == null ? -1 : route.primaryReplica;
+    /**
+     * The primary of the cached route of each of {@code partitions}, also of a stale one, or -1 without one. Only
+     * hints, read under one monitor.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    synchronized int[] cachedPrimaries(byte[] topic, List<Long> partitions) {
+        // A lookup key only probes the map, which never keeps it, so one array serves every partition.
+        byte[] probe = Arrays.copyOf(topic, topic.length + Integer.BYTES);
+        int[] primaries = new int[partitions.size()];
+        for (int index = 0; index < primaries.length; index++) {
+            PartitionTargets.writePartition(probe, topic.length, partitions.get(index));
+            Route route = routes.get(TargetKey.of(probe));
+            primaries[index] = route == null ? -1 : route.primaryReplica;
+        }
+        return primaries;
+    }
+
+    /**
+     * The primary of the cached route of a partition, or -1 without one or once {@code maxAgeNanos} passed since its
+     * lookup and since its primary last answered a request of that partition. A reply for another partition of the
+     * same node renews nothing, so a partition that moved is not taken for one that stayed.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    synchronized int confirmedPrimary(byte[] topic, long partition, long maxAgeNanos, long now) {
+        Route route = routes.get(TargetKey.of(PartitionTargets.of(topic, partition)));
+        return route == null || now - route.confirmed.at() > maxAgeNanos ? -1 : route.primaryReplica;
     }
 
     private static List<List<Long>> groupByPrimary(List<Long> partitions, Map<Long, Route> routes) {
@@ -539,12 +567,6 @@ final class PollRouter {
             }
         }
         return List.copyOf(groups);
-    }
-
-    /** The routing target of {@code partition}, which follows the encoded stream and topic identifiers. */
-    private static byte[] target(byte[] topic, long partition) {
-        return takeBytes(
-                Unpooled.buffer(topic.length + Integer.BYTES).writeBytes(topic).writeIntLE((int) partition));
     }
 
     private <T> CompletableFuture<T> lookup(
@@ -710,46 +732,6 @@ final class PollRouter {
         return metadataPrimary;
     }
 
-    private static byte[] partitionQuery(int command, ByteBuf request) {
-        ByteBuf body = request.duplicate();
-        try {
-            int consumerKind = body.readUnsignedByte();
-            skipIdentifier(body);
-            int streamStart = body.readerIndex();
-            skipIdentifier(body);
-            skipIdentifier(body);
-            int partitionStart = body.readerIndex();
-            boolean explicit = body.readUnsignedByte() != 0;
-            long partition = body.readUnsignedIntLE();
-            if (!explicit) {
-                if (command == CommandCode.ConsumerOffset.STORE.getValue()
-                        || command == CommandCode.ConsumerOffset.DELETE.getValue()
-                        || ((command == CommandCode.Messages.POLL.getValue()
-                                        || command == CommandCode.Messages.POLL_DEFERRED.getValue())
-                                && consumerKind == 2)) {
-                    throw new IggyInvalidArgumentException("A group poll or offset mutation requires a partition id");
-                }
-                partition = 0;
-                body.setByte(partitionStart, 1);
-                body.setIntLE(partitionStart + 1, 0);
-            }
-            ByteBuf query = Unpooled.buffer(partitionStart - streamStart + Integer.BYTES);
-            query.writeBytes(request, streamStart, partitionStart - streamStart).writeIntLE((int) partition);
-            return takeBytes(query);
-        } catch (IndexOutOfBoundsException error) {
-            throw new IggyInvalidArgumentException("Truncated partition target");
-        }
-    }
-
-    private static void skipIdentifier(ByteBuf body) {
-        int kind = body.readUnsignedByte();
-        int length = body.readUnsignedByte();
-        if ((kind == 1 && length != Integer.BYTES) || (kind != 1 && kind != 2) || length == 0) {
-            throw new IggyInvalidArgumentException("Invalid partition target identifier");
-        }
-        body.skipBytes(length);
-    }
-
     static byte[] takeBytes(ByteBuf payload) {
         try {
             return ByteBufUtil.getBytes(payload);
@@ -807,9 +789,9 @@ final class PollRouter {
     static int waitParameters(ByteBuf request, int body) {
         ByteBuf fields = request.duplicate().readerIndex(body);
         fields.skipBytes(Byte.BYTES);
-        skipIdentifier(fields);
-        skipIdentifier(fields);
-        skipIdentifier(fields);
+        PartitionTargets.skipIdentifier(fields);
+        PartitionTargets.skipIdentifier(fields);
+        PartitionTargets.skipIdentifier(fields);
         return fields.readerIndex();
     }
 
@@ -1073,6 +1055,9 @@ final class PollRouter {
                 return;
             }
             if (error == null) {
+                if (poll.route != null) {
+                    poll.route.confirmed.renew(System.nanoTime());
+                }
                 if (!poll.result.complete(response)) {
                     response.release();
                 }
@@ -1425,7 +1410,8 @@ final class PollRouter {
                 decoded.view(),
                 0,
                 false,
-                null);
+                null,
+                new RouteConfirmation(System.nanoTime()));
         if (parent.sessionOwner() != coordinator.get().sessionOwner()
                 || parent.sessionOwner().generation() != generation) {
             throw notAccepted();
@@ -1941,7 +1927,8 @@ final class PollRouter {
             long minimumView,
             long refusedAt,
             boolean stale,
-            ConnectionInfo hint) {
+            ConnectionInfo hint,
+            RouteConfirmation confirmed) {
         int comparePosition(Route other) {
             int order = epoch.compareTo(other.epoch);
             return order != 0 ? order : Long.compare(view, other.view);
@@ -1967,7 +1954,8 @@ final class PollRouter {
                     floorView,
                     refusal,
                     true,
-                    lookupHint);
+                    lookupHint,
+                    confirmed);
         }
     }
 

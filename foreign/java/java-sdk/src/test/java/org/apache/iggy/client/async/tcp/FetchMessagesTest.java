@@ -23,6 +23,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.tcp.vsr.ConsensusSession.LaneKey;
 import org.apache.iggy.client.async.tcp.vsr.VsrHeaders;
+import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.message.DeferredPollOptions;
@@ -151,17 +152,23 @@ class FetchMessagesTest {
         }
     }
 
+    /** The golden fetch is of a group, which only the primary serves, so the reads on replicas set a consumer. */
     @Test
-    void shouldReadOnReplicasOnlyAFetchThatNeitherCommitsNorStartsAtTheNextOffset() {
+    void shouldReadOnReplicasOnlyAConsumerFetchThatNeitherCommitsNorStartsAtTheNextOffset() {
         ByteBuf committing = golden();
         setKind(committing, 1, PollingKind.Offset);
+        committing.setByte(0, Consumer.Kind.Consumer.asCode());
         ByteBuf next = golden();
         next.setByte(GOLDEN_LIMITS + FetchMessages.AUTO_COMMIT_OFFSET, 0);
+        next.setByte(0, Consumer.Kind.Consumer.asCode());
         ByteBuf offsets = next.copy();
         setKind(offsets, 1, PollingKind.Offset);
+        ByteBuf groupOffsets = offsets.copy();
+        groupOffsets.setByte(0, Consumer.Kind.ConsumerGroup.asCode());
 
         assertThat(FetchMessages.readsOnReplicas(committing)).isFalse();
         assertThat(FetchMessages.readsOnReplicas(next)).isFalse();
+        assertThat(FetchMessages.readsOnReplicas(groupOffsets)).isFalse();
         assertThat(FetchMessages.readsOnReplicas(offsets)).isTrue();
     }
 

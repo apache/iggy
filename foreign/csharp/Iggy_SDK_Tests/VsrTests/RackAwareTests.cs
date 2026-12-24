@@ -16,6 +16,8 @@
 // under the License.
 
 using System.Buffers.Binary;
+using System.Collections;
+using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using Apache.Iggy.Configuration;
@@ -28,7 +30,9 @@ using Apache.Iggy.Kinds;
 using Apache.Iggy.Tests.Utils;
 using Apache.Iggy.Utils;
 using Apache.Iggy.Vsr;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using static Apache.Iggy.Tests.VsrTests.MockFrames;
 
 namespace Apache.Iggy.Tests.VsrTests;
@@ -275,11 +279,11 @@ public sealed class RackAwareTests
     }
 
     /// <summary>
-    ///     A replica that stays silent until the deadline of the fetch is not paused, because a primary as slow would
-    ///     fail the same read. The fallback gets what the deadline leaves, which is at most a few milliseconds.
+    ///     A replica that takes a read with more than the reply margin left and never answers it is paused, so the
+    ///     next fetch reads from the primary instead of waiting out its deadline on the same replica.
     /// </summary>
     [Fact]
-    public async Task given_a_replica_silent_past_the_deadline_when_fetched_should_not_pause_it()
+    public async Task given_a_replica_that_takes_a_read_and_never_answers_when_fetched_should_pause_it()
     {
         using var cluster = new RackCluster(_ => null);
         using var client = await cluster.ConnectAsync();
@@ -289,11 +293,213 @@ public sealed class RackAwareTests
         var error = await Record.ExceptionAsync(async () => (await client.FetchMessagesAsync(Stream, Topic,
             Targets(0, 1), Consumer.New(4), 10, false, NoWait with { RequestTimeout = TimeSpan.FromMilliseconds(1_500) },
             token)).Dispose());
+        using var next = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
 
         Assert.True(error is null or IggyInvalidStatusCodeException { StatusCode: VsrError.TRANSIENT_NOT_ACCEPTED },
             error?.ToString());
+        Assert.Equal(2, next.Sections.Count);
         Assert.Equal(1, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.False(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A consumer group reads its offsets on the primary, so its fetch never goes to a replica, and a replica
+    ///     that refuses every read is not paused by it.
+    /// </summary>
+    [Fact]
+    public async Task given_a_group_fetch_when_fetched_should_read_from_the_primary_without_pausing_the_replica()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, [], VsrError.INVALID_COMMAND));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.Group(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(2, reply.Sections.Count);
+        Assert.Equal(0, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
         Assert.True(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A refusal of the topic or of the user, which the primary answers the same way, pauses only the partitions
+    ///     of the fetch, so the replica still serves the other partitions in the rack.
+    /// </summary>
+    [Theory]
+    [InlineData(VsrError.UNAUTHORIZED)]
+    [InlineData(VsrError.STREAM_ID_NOT_FOUND)]
+    [InlineData(VsrError.STREAM_NAME_NOT_FOUND)]
+    [InlineData(VsrError.TOPIC_ID_NOT_FOUND)]
+    [InlineData(VsrError.TOPIC_NAME_NOT_FOUND)]
+    public async Task given_a_replica_that_refuses_the_topic_when_fetched_should_pause_only_its_partitions(int status)
+    {
+        using var cluster = new RackCluster(request => ReadFetch(request).Targets.Any(target => target.PartitionId == 0)
+            ? Reply(request.Operation, [], (uint)status)
+            : Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+
+        using var refused = await client.FetchMessagesAsync(Stream, Topic, Targets(0), Consumer.New(4), 10, false,
+            NoWait, token);
+        using var served = await client.FetchMessagesAsync(Stream, Topic, Targets(1), Consumer.New(4), 10, false,
+            NoWait, token);
+        using var paused = await client.FetchMessagesAsync(Stream, Topic, Targets(0), Consumer.New(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(2, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(2, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+    }
+
+    /// <summary>
+    ///     A failed lookup keeps the racks and the in-sync replicas that the client knew, so the reads stay in the
+    ///     rack, and the next lookup comes after a second instead of after the whole cache interval.
+    /// </summary>
+    [Fact]
+    public async Task given_a_failed_rack_lookup_when_fetched_should_keep_the_last_racks_and_retry_after_a_second()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        RacksOf(client).ReleaseNodes();
+        RacksOf(client).ReleaseTopic(Key);
+        cluster.Lookups = (request, _) => Reply(request.Operation, [], VsrError.FEATURE_UNAVAILABLE);
+
+        using var failed = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
+        cluster.Lookups = null;
+        using var backingOff = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10,
+            false, NoWait, token);
+        var lookupsWhileBackingOff = (cluster.Requests(CommandCodes.GET_NODE_RACKS_CODE),
+            cluster.Requests(CommandCodes.GET_PARTITIONS_CODE));
+        await Task.Delay(TimeSpan.FromMilliseconds(RackCache.RACKS_RETRY_MS + 100), token);
+        using var retried = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(3, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(0, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.Equal((2, 2), lookupsWhileBackingOff);
+        Assert.Equal(3, cluster.Requests(CommandCodes.GET_NODE_RACKS_CODE));
+        Assert.Equal(3, cluster.Requests(CommandCodes.GET_PARTITIONS_CODE));
+    }
+
+    /// <summary>
+    ///     A metadata primary that never answers the rack lookup delays a fetch and a balanced send by the refresh
+    ///     budget at most, after which both go on without racks, and the fetch reads from the primary.
+    /// </summary>
+    [Fact]
+    public async Task given_a_silent_metadata_primary_when_fetching_and_sending_should_wait_for_the_racks_only_the_budget()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync();
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bounded.CancelAfter(TimeSpan.FromSeconds(5));
+        cluster.Lookups = (_, _) => null;
+
+        var fetchWatch = Stopwatch.StartNew();
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, bounded.Token);
+        fetchWatch.Stop();
+        RacksOf(client).ReleaseNodes();
+        var sendWatch = Stopwatch.StartNew();
+        await client.SendMessagesAsync(Stream, Topic, Kinds.Partitioning.None(),
+            [new Messages.Message(Guid.NewGuid(), "rack"u8.ToArray())], bounded.Token);
+        sendWatch.Stop();
+
+        Assert.Equal(2, reply.Sections.Count);
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.Equal(2, cluster.Requests(CommandCodes.GET_NODE_RACKS_CODE));
+        Assert.InRange(fetchWatch.ElapsedMilliseconds, RackCache.RACKS_REFRESH_BUDGET_MS - 50, 2_500);
+        Assert.InRange(sendWatch.ElapsedMilliseconds, RackCache.RACKS_REFRESH_BUDGET_MS - 50, 2_500);
+    }
+
+    /// <summary>
+    ///     A client in a rack that no node has reads from the primaries, so it never lists the partitions.
+    /// </summary>
+    [Fact]
+    public async Task given_a_rack_that_no_node_has_when_fetched_should_not_list_the_partitions()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync(rack: "zone-x");
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.Equal(1, cluster.Requests(CommandCodes.GET_NODE_RACKS_CODE));
+        Assert.Equal(0, cluster.Requests(CommandCodes.GET_PARTITIONS_CODE));
+        Assert.Equal(0, cluster.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+    }
+
+    /// <summary>
+    ///     A user that may not read the topic cannot list its in-sync replicas. The client warns once, because that
+    ///     is why its rack does not work, and asks again only after the whole cache interval.
+    /// </summary>
+    [Fact]
+    public async Task given_a_user_who_may_not_read_the_topic_when_its_racks_are_looked_up_should_warn_and_not_retry()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        var (loggers, warnings) = CountingLogs(LogLevel.Warning);
+        using var client = await cluster.ConnectAsync(loggers: loggers);
+        var token = TestContext.Current.CancellationToken;
+        cluster.Lookups = (request, answer) => request.Code == CommandCodes.GET_PARTITIONS_CODE
+            ? Reply(request.Operation, [], VsrError.UNAUTHORIZED)
+            : answer;
+        var before = warnings();
+
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        await Task.Delay(TimeSpan.FromMilliseconds(RackCache.RACKS_RETRY_MS + 100), token);
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(1, warnings() - before);
+        Assert.Equal(1, cluster.Requests(CommandCodes.GET_PARTITIONS_CODE));
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+    }
+
+    /// <summary>
+    ///     A caller that cancels while it looks the racks up gives the lookup back, so the next caller looks them up
+    ///     at once instead of reading without racks for the whole cache interval.
+    /// </summary>
+    [Theory]
+    [InlineData(CommandCodes.GET_NODE_RACKS_CODE)]
+    [InlineData(CommandCodes.GET_PARTITIONS_CODE)]
+    public async Task given_a_caller_that_cancels_a_rack_lookup_when_fetched_next_should_look_the_racks_up_again(
+        int code)
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        cluster.Lookups = (request, answer) =>
+        {
+            if (request.Code != code)
+            {
+                return answer;
+            }
+            asked.TrySetResult();
+            return null;
+        };
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(token);
+
+        var abandoned = client.ReadinessGroupsAsync(Stream, Topic, [0, 1], canceled.Token);
+        await asked.Task.WaitAsync(token);
+        await canceled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+        cluster.Lookups = null;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(2, cluster.Requests(code));
+        Assert.Equal(1, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(0, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
     }
 
     /// <summary>
@@ -434,6 +640,49 @@ public sealed class RackAwareTests
         Assert.Equal(new uint[] { 0, 2, 3, 2 }, cluster.SentPartitions);
     }
 
+    /// <summary>
+    ///     A cached primary that no reply of its partition confirmed within the racks TTL counts as unknown, so a
+    ///     balanced send learns where a partition went, also one that moved into the rack meanwhile.
+    /// </summary>
+    [Fact]
+    public void given_a_primary_older_than_the_racks_ttl_when_balancing_should_count_it_unknown()
+    {
+        var racks = Racks();
+        const long now = RackCache.RACKS_TTL_MS + 1;
+
+        var partitions = racks.BalancedPartitions(Rack, Key, 3, now, partition => partition switch
+        {
+            0 => ((byte)1, now),
+            1 => (Primary, 0),
+            _ => ((byte)3, now)
+        });
+
+        Assert.Equal(new uint[] { 0, 1 }, partitions);
+    }
+
+    /// <summary>
+    ///     Once every cached primary is older than the racks TTL, the balanced sends spread over all partitions, and
+    ///     each reply confirms the primary of its own partition, so the sends come back to the rack.
+    /// </summary>
+    [Fact]
+    public async Task given_aged_routes_when_sending_balanced_should_confirm_each_primary_by_its_own_reply()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)),
+            partition => partition is 0 or 2 ? (byte)1 : (byte)2, partitionsCount: 4);
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1, 2, 3], token);
+        AgeRoutes(client, RackCache.RACKS_TTL_MS + 1);
+
+        for (var send = 0; send < 8; send++)
+        {
+            await client.SendMessagesAsync(Stream, Topic, Kinds.Partitioning.None(),
+                [new Messages.Message(Guid.NewGuid(), "rack"u8.ToArray())], token);
+        }
+
+        Assert.Equal(new uint[] { 0, 1, 3, 2, 0, 2, 0, 2 }, cluster.SentPartitions);
+    }
+
     private static RackCache Racks()
     {
         var racks = new RackCache();
@@ -453,11 +702,37 @@ public sealed class RackAwareTests
     /// <summary>Whether the client reads partition 0, whose primary is node 2, from node 1: neither is paused.</summary>
     private static bool ReadsFromReplica(TcpMessageStream client)
     {
-        var racks = (RackCache)typeof(TcpMessageStream)
-            .GetField("_racks", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
         var nodes = new byte[] { 2 };
-        racks.ReadNodes(Rack, Key, [0], nodes, Environment.TickCount64);
+        RacksOf(client).ReadNodes(Rack, Key, [0], nodes, Environment.TickCount64);
         return nodes[0] == 1;
+    }
+
+    private static RackCache RacksOf(TcpMessageStream client) => (RackCache)typeof(TcpMessageStream)
+        .GetField("_racks", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+
+    /// <summary>
+    ///     Makes every cached route of the client look as if its primary was last confirmed that long ago.
+    /// </summary>
+    private static void AgeRoutes(TcpMessageStream client, long ageMs)
+    {
+        var routes = (IDictionary)typeof(TcpMessageStream)
+            .GetField("_partitionRoutes", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        foreach (var route in routes.Values)
+        {
+            route!.GetType().GetField("ConfirmedAt", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(route, Environment.TickCount64 - ageMs);
+        }
+    }
+
+    /// <summary>A logger factory whose every logger counts the entries it gets at <paramref name="level" />.</summary>
+    private static (ILoggerFactory Loggers, Func<int> Count) CountingLogs(LogLevel level)
+    {
+        var logger = new Mock<ILogger>();
+        logger.Setup(log => log.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
+        var loggers = new Mock<ILoggerFactory>();
+        loggers.Setup(factory => factory.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+        return (loggers.Object, () => logger.Invocations.Count(call => call.Method.Name == nameof(ILogger.Log)
+            && call.Arguments[0] is LogLevel entry && entry == level));
     }
 
     private static (uint PartitionId, PollingStrategy Strategy)[] Targets(params uint[] partitions) =>
@@ -495,7 +770,10 @@ public sealed class RackAwareTests
             uint partitionsCount = 4, bool localBinds = true)
         {
             primaryOf ??= _ => 2;
-            Coordinator.Serve(request => Answer(request, true));
+            Coordinator.Serve(request => request.Code is CommandCodes.GET_NODE_RACKS_CODE
+                or CommandCodes.GET_PARTITIONS_CODE && Lookups is { } lookups
+                    ? lookups(request, Answer(request, true))
+                    : Answer(request, true));
             Local.Serve(request => request.Code switch
             {
                 CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE => onReplicaFetch(request),
@@ -538,6 +816,12 @@ public sealed class RackAwareTests
             }
         }
 
+        /// <summary>
+        ///     Answers each rack lookup in place of the metadata primary, from the request and the answer it would
+        ///     get, or returns null to leave it unanswered.
+        /// </summary>
+        internal volatile Func<MockRequest, byte[], byte[]?>? Lookups;
+
         internal uint[] SentPartitions
         {
             get
@@ -555,7 +839,7 @@ public sealed class RackAwareTests
         /// <summary>How many requests with the given command code the three nodes answered together.</summary>
         internal int Requests(int code) => new[] { Coordinator, Local, Primary }.Sum(node => node.Requests(code));
 
-        internal async Task<TcpMessageStream> ConnectAsync(string? rack = Rack)
+        internal async Task<TcpMessageStream> ConnectAsync(string? rack = Rack, ILoggerFactory? loggers = null)
         {
             var client = new TcpMessageStream(new IggyClientConfigurator
             {
@@ -563,7 +847,7 @@ public sealed class RackAwareTests
                 Protocol = Protocol.Tcp,
                 HeartbeatInterval = TimeSpan.FromHours(1),
                 ClientRack = rack
-            }, NullLoggerFactory.Instance);
+            }, loggers ?? NullLoggerFactory.Instance);
             await client.ConnectAsync(TestContext.Current.CancellationToken);
             await client.LoginUserAsync("user", "secret", TestContext.Current.CancellationToken);
             return client;

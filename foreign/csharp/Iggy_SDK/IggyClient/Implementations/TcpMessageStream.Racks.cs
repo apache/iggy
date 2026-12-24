@@ -27,30 +27,33 @@ using Microsoft.Extensions.Logging;
 namespace Apache.Iggy.IggyClient.Implementations;
 
 /// <summary>
-///     Reads and sends in the rack of the client, as <c>core/sdk/src/driver/racks.rs</c> does: a fetch that stores
-///     no offset and reads no stored one goes to an in-sync replica in the rack, and a balanced send prefers the
-///     partitions whose primary is in the rack.
+///     Reads and sends in the rack of the client, as <c>core/sdk/src/driver/racks.rs</c> does: a fetch of a consumer
+///     that stores no offset and reads no stored one goes to an in-sync replica in the rack, and a balanced send
+///     prefers the partitions whose primary is in the rack.
 /// </summary>
 public sealed partial class TcpMessageStream
 {
+    private const long ReplyMarginMs = (long)(DeferredPollOptions.REPLY_MARGIN_US / 1_000);
+
     private readonly RackCache _racks = new();
 
     /// <summary>
     ///     The replica in the rack of the client that reads every target, unless a target reads from its primary or
-    ///     has no cached route. A fetch that commits or starts at Next needs the primaries, which alone hold the
-    ///     stored offsets. The rack lookups share the fetch deadline, so a slow lookup never outlasts the fetch.
+    ///     has no cached route. A consumer group, and a fetch that commits or starts at Next, need the primaries,
+    ///     which alone hold the stored offsets and the group state, so their replica refuses them. The rack lookups
+    ///     take at most <see cref="RackCache.RACKS_REFRESH_BUDGET_MS" /> of the fetch deadline.
     /// </summary>
     private async ValueTask<byte?> ReplicaForAsync(Identifier streamId, Identifier topicId,
-        IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, bool autoCommit, long deadline,
-        CancellationToken token)
+        IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, Consumer consumer, bool autoCommit,
+        long deadline, CancellationToken token)
     {
-        if (_configuration.ClientRack is not { } rack || autoCommit
+        if (_configuration.ClientRack is not { } rack || consumer.Type != ConsumerType.Consumer || autoCommit
             || targets.Any(target => target.Strategy.Kind == MessagePolling.Next))
         {
             return null;
         }
 
-        await RefreshRacksAsync(streamId, topicId, deadline, token);
+        await RefreshRacksAsync(rack, streamId, topicId, deadline, token);
         var partitions = targets.Select(target => target.PartitionId).ToArray();
         var nodes = new byte[partitions.Length];
         lock (_pollRoutingGate)
@@ -99,11 +102,13 @@ public sealed partial class TcpMessageStream
     ///     Sends a fetch once to <paramref name="replica" /> as a FetchMessagesFromReplica, in the deferred slot the
     ///     caller holds. A section that the replica refuses pauses only its partition, and its route stays, because
     ///     the primary did not move. Null when the whole read failed, so the caller reads from the primary, and
-    ///     <see cref="PausesReplica" /> decides whether the replica is paused. A stopped or disconnected client and a
+    ///     <see cref="PausesReplica" /> decides whether the replica is paused. A refusal of the topic or of the user
+    ///     pauses only the partitions of <paramref name="targets" /> instead. A stopped or disconnected client and a
     ///     canceled read end the fetch instead.
     /// </summary>
-    private async Task<FetchedMessages?> FetchFromReplicaAsync(byte replica, TopicKey key, byte[] body,
-        long deadline, ulong generation, CancellationToken token)
+    private async Task<FetchedMessages?> FetchFromReplicaAsync(byte replica, TopicKey key,
+        IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, byte[] body, long deadline,
+        ulong generation, CancellationToken token)
     {
         VsrConnection? connection;
         lock (_pollRoutingGate)
@@ -119,6 +124,7 @@ public sealed partial class TcpMessageStream
         }
 
         var startedUnder = _consensusSession.Generation;
+        var started = Environment.TickCount64;
         var attempt = await connection.SendAttemptAsync(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE, body,
             deadline, deadline, false, token, retryTransient: false,
             context: new PartitionContext(0, 0, _metadataWatermark));
@@ -134,8 +140,19 @@ public sealed partial class TcpMessageStream
             {
                 ScheduleSessionRecovery(startedUnder);
             }
-            if (PausesReplica(failure, startedUnder != _consensusSession.Generation,
-                    Environment.TickCount64 >= deadline))
+            if (!PausesReplica(failure, startedUnder != _consensusSession.Generation,
+                    started >= deadline - ReplyMarginMs))
+            {
+                return null;
+            }
+            if (RefusesTopic(failure))
+            {
+                _logger.LogDebug(failure,
+                    "Replica {Replica} refused a read of its topic in the rack of the client, so its partitions read from their primaries for a while",
+                    replica);
+                _racks.PausePartitions(key, targets.Select(target => target.PartitionId), Environment.TickCount64);
+            }
+            else
             {
                 PauseReplica(replica, failure);
             }
@@ -166,16 +183,29 @@ public sealed partial class TcpMessageStream
     /// <summary>
     ///     Whether a replica that failed the whole read of a fetch reads from the primaries for a while. A refusal of
     ///     the session, also one that only detached the link of the replica from a session that stays bound, says
-    ///     nothing of the replica, and neither does a failure that came back past the deadline of the fetch or under
-    ///     another session. The primary path meets those again, and recovers the session or fails as any read does.
+    ///     nothing of the replica, and neither does a failure under another session or of a read that started with
+    ///     less than the reply margin left, which a healthy replica could not answer in time. A read that started
+    ///     earlier and got no reply does pause it, so a silent replica stops taking reads. The primary path meets the
+    ///     others again, and recovers the session or fails as any read does.
     /// </summary>
-    internal static bool PausesReplica(Exception failure, bool sessionChanged, bool deadlinePassed) =>
-        !sessionChanged && !deadlinePassed && !IsSessionFailure(failure, binding: true)
+    internal static bool PausesReplica(Exception failure, bool sessionChanged, bool startedLate) =>
+        !sessionChanged && !startedLate && !IsSessionFailure(failure, binding: true)
         && failure is not (IggyInvalidStatusCodeException { FromServer: true, StatusCode: VsrError.STALE_CLIENT }
             or IggyInvalidStatusCodeException
         {
             InnerException: IggyInvalidStatusCodeException { StatusCode: VsrError.UNAUTHENTICATED }
         });
+
+    /// <summary>
+    ///     Whether a replica refused a read for its topic or its user, not for its own health. The primary answers it
+    ///     the same way, so only the partitions of the read pause.
+    /// </summary>
+    private static bool RefusesTopic(Exception failure) => failure is IggyInvalidStatusCodeException
+    {
+        FromServer: true,
+        StatusCode: VsrError.UNAUTHORIZED or VsrError.STREAM_ID_NOT_FOUND or VsrError.STREAM_NAME_NOT_FOUND
+        or VsrError.TOPIC_ID_NOT_FOUND or VsrError.TOPIC_NAME_NOT_FOUND
+    };
 
     /// <summary>The node that reads each partition, whose primaries are <paramref name="primaries" />.</summary>
     private async ValueTask<byte[]> ReadNodesAsync(Identifier streamId, Identifier topicId,
@@ -186,7 +216,7 @@ public sealed partial class TcpMessageStream
             return primaries;
         }
 
-        await RefreshRacksAsync(streamId, topicId, deadline, token);
+        await RefreshRacksAsync(rack, streamId, topicId, deadline, token);
         var readers = (byte[])primaries.Clone();
         _racks.ReadNodes(rack, new TopicKey(streamId, topicId), partitions, readers, Environment.TickCount64);
         return readers;
@@ -201,7 +231,7 @@ public sealed partial class TcpMessageStream
     private async ValueTask<IReadOnlyList<uint>> BalancedPartitionsAsync(string rack, Identifier streamId,
         Identifier topicId, uint count, long deadline, CancellationToken token)
     {
-        await RefreshNodeRacksAsync(deadline, token);
+        await RefreshNodeRacksAsync(RefreshBudget(deadline), token);
         return _racks.BalancedPartitions(rack, new TopicKey(streamId, topicId), count, Environment.TickCount64,
             partition =>
             {
@@ -209,7 +239,7 @@ public sealed partial class TcpMessageStream
                 {
                     return _partitionRoutes.TryGetValue(new PartitionRouteKey(streamId, topicId, partition),
                         out var route)
-                        ? route.Route.PrimaryReplica
+                        ? (route.Route.PrimaryReplica, Volatile.Read(ref route.ConfirmedAt))
                         : null;
                 }
             });
@@ -217,14 +247,18 @@ public sealed partial class TcpMessageStream
 
     /// <summary>
     ///     Looks the racks of the nodes and the in-sync replicas of the topic up again once their cache expired. A
-    ///     failed lookup leaves them empty until the next expiry, so the reads meanwhile go to the primaries.
+    ///     failed lookup keeps the last ones and is retried after <see cref="RackCache.RACKS_RETRY_MS" />, and both
+    ///     lookups together wait at most <see cref="RackCache.RACKS_REFRESH_BUDGET_MS" />, so a silent metadata
+    ///     primary delays the caller by that much and the caller reads with the last known racks. Without a node in
+    ///     <paramref name="rack" />, every read goes to a primary, so the in-sync replicas are not listed.
     /// </summary>
-    private async ValueTask RefreshRacksAsync(Identifier streamId, Identifier topicId, long deadline,
+    private async ValueTask RefreshRacksAsync(string rack, Identifier streamId, Identifier topicId, long deadline,
         CancellationToken token)
     {
-        await RefreshNodeRacksAsync(deadline, token);
+        var budget = RefreshBudget(deadline);
+        await RefreshNodeRacksAsync(budget, token);
         var key = new TopicKey(streamId, topicId);
-        if (!_racks.ClaimTopic(key, Environment.TickCount64))
+        if (!_racks.HasRack(rack) || !_racks.ClaimTopic(key, Environment.TickCount64))
         {
             return;
         }
@@ -233,40 +267,67 @@ public sealed partial class TcpMessageStream
         try
         {
             var partitions = await ReadWholeListAsync(CommandCodes.GET_PARTITIONS_CODE, [streamId, topicId],
-                BinaryMapper.MapToPartition, token, deadline);
+                BinaryMapper.MapToPartition, token, budget);
             foreach (var partition in partitions)
             {
                 inSync[partition.Id] = partition.InSyncMembers;
             }
         }
-        catch (Exception error) when (error is not OperationCanceledException || !token.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            _logger.LogDebug(error, "Failed to read the in-sync replicas of topic {TopicId} in stream {StreamId}",
+            _racks.ReleaseTopic(key);
+            throw;
+        }
+        catch (IggyInvalidStatusCodeException error) when (error.StatusCode == VsrError.UNAUTHORIZED)
+        {
+            // A missing permission is not transient, so it keeps the whole interval instead of a retry each second.
+            _logger.LogWarning(error,
+                "A client with a rack cannot list the in-sync replicas of topic {TopicId} in stream {StreamId}: ClientRack needs the ReadTopic permission, so the reads go to the primaries",
                 topicId, streamId);
+            return;
+        }
+        catch (Exception error)
+        {
+            _logger.LogDebug(error,
+                "Failed to read the in-sync replicas of topic {TopicId} in stream {StreamId}, so the last ones stay",
+                topicId, streamId);
+            _racks.RetryTopic(key, Environment.TickCount64);
+            return;
         }
         _racks.SetTopic(key, inSync);
     }
 
-    private async ValueTask RefreshNodeRacksAsync(long deadline, CancellationToken token)
+    private async ValueTask RefreshNodeRacksAsync(long budget, CancellationToken token)
     {
         if (!_racks.ClaimNodes(Environment.TickCount64))
         {
             return;
         }
 
-        Dictionary<byte, string> nodes = [];
+        Dictionary<byte, string> nodes;
         try
         {
             using var reply = await SendWithResponseAsync(CommandCodes.GET_NODE_RACKS_CODE, Array.Empty<byte>(),
-                token, deadline: deadline);
+                token, deadline: budget);
             nodes = BinaryMapper.MapNodeRacks(reply.Memory.Span);
         }
-        catch (Exception error) when (error is not OperationCanceledException || !token.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            _logger.LogDebug(error, "Failed to read the racks of the nodes");
+            _racks.ReleaseNodes();
+            throw;
+        }
+        catch (Exception error)
+        {
+            _logger.LogDebug(error, "Failed to read the racks of the nodes, so the last ones stay");
+            _racks.RetryNodes(Environment.TickCount64);
+            return;
         }
         _racks.SetNodes(nodes);
     }
+
+    /// <summary>When the rack lookups of a call with <paramref name="deadline" /> give up.</summary>
+    private static long RefreshBudget(long deadline) =>
+        Math.Min(deadline, Environment.TickCount64 + RackCache.RACKS_REFRESH_BUDGET_MS);
 
     private void PauseReplica(byte replica, Exception? error)
     {

@@ -62,6 +62,12 @@ public sealed partial class TcpMessageStream
     private sealed record CachedRoute(ulong Generation, PartitionRoute Route,
         PartitionRoute Floor, bool Stale, long Sequence, long RefusedAt = 0)
     {
+        /// <summary>
+        ///     When the route was looked up, or when its primary last answered a request of its partition. A balanced
+        ///     send of a client with a rack takes an older primary as unknown. Moves forward without the lock.
+        /// </summary>
+        internal long ConfirmedAt;
+
         internal bool Accepts(PartitionRoute candidate, bool direct, long lookup)
         {
             if (candidate.MetadataOp < Floor.MetadataOp || candidate.Version.CompareTo(Floor.Version) < 0)
@@ -580,6 +586,10 @@ public sealed partial class TcpMessageStream
                         }
                         mayHaveCommitted = false;
                         terminal = true;
+                        if (route is not null)
+                        {
+                            Volatile.Write(ref route.ConfirmedAt, Environment.TickCount64);
+                        }
                         RefreshCommittedCredentials(code, (operation?.Body ?? payload).Span, generation);
                         return response;
                     }
@@ -992,10 +1002,10 @@ public sealed partial class TcpMessageStream
                 await AdmitDeferredAsync(deadline, generation, token);
                 admitted = true;
             }
-            if (await ReplicaForAsync(streamId, topicId, fenced, autoCommit, deadline, token) is { } replica)
+            if (await ReplicaForAsync(streamId, topicId, fenced, consumer, autoCommit, deadline, token) is { } replica)
             {
                 var replicaLeft = Left();
-                if (await FetchFromReplicaAsync(replica, new TopicKey(streamId, topicId),
+                if (await FetchFromReplicaAsync(replica, new TopicKey(streamId, topicId), fenced,
                         TcpContracts.FetchMessages(consumer, streamId, topicId, replicaLeft, count, autoCommit,
                             replicaLeft.MaxBytes, fenced), deadline, generation, token) is { } served)
                 {
@@ -1227,8 +1237,10 @@ public sealed partial class TcpMessageStream
                     };
                 }
                 _groupState.SetPartitionCount(new TopicKey(key.StreamId, key.TopicId), route.PartitionsCount);
-                var cached = new CachedRoute(generation, route, route,
-                    false, checked(++_routeSequence));
+                var cached = new CachedRoute(generation, route, route, false, checked(++_routeSequence))
+                {
+                    ConfirmedAt = Environment.TickCount64
+                };
                 if (_partitionRoutes.Count >= MaxCachedPartitionRoutes && !_partitionRoutes.ContainsKey(key))
                 {
                     var oldest = _partitionRoutes.MinBy(entry => entry.Value.Sequence).Key;
