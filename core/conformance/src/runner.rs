@@ -1055,17 +1055,20 @@ impl Runner {
             .map(serde_json::to_value)
             .collect::<Result<Vec<Value>, _>>()
             .map_err(|error| Step::Errored(format!("a frame: {error}")))?;
-        let expected = Value::Array(expectation.frames.clone());
         match matcher::matches(
-            &expected,
+            &expectation.frames,
             &Value::Array(selected.clone()),
             &mut state.captures,
         ) {
             Ok(()) => Ok(()),
             Err(MatchError::Mismatch(mismatch)) => {
-                let index =
-                    matcher::first_mismatch(&expectation.frames, &selected, &state.captures)
-                        .unwrap_or_default();
+                let index = expectation
+                    .frames
+                    .as_array()
+                    .and_then(|expected| {
+                        matcher::first_mismatch(expected, &selected, &state.captures)
+                    })
+                    .unwrap_or_default();
                 state.answer = Some(json!({
                     "client": expectation.client.to_string(),
                     "index": index,

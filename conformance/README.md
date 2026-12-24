@@ -45,7 +45,8 @@ target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --skips c
 
 `scripts/run-conformance-tests.sh <sdk>` does all of this the way CI does. It starts a single node, a node that
 cannot reach quorum and a two-node cluster on fixed local ports, each with a new data directory and a random root
-password, so no other client can sign in. It builds the agent, runs the corpus with `--disposable` and the skip list,
+password, so no other client can sign in. The leader of the cluster is in rack `zone-leader` and the follower in
+`zone-follower`. It builds the agent, runs the corpus with `--disposable` and the skip list,
 and writes the reports and the server logs to `reports/`. Its header lists the environment variables. Two runs on one
 machine need two loopback addresses in `CONFORMANCE_HOST`. The cluster proxy host, `127.0.1.1` by default, needs
 Linux or a loopback alias on macOS.
@@ -231,7 +232,8 @@ expect_frames:
       - {request: {$$ref: lost}, outcome: forwarded}
 ```
 
-`commands` and `direction` select frames, and pings are left out unless `include_pings` is `true`. `frames` is a list.
+`commands` and `direction` select frames, and pings are left out unless `include_pings` is `true`. `frames` is a list,
+or an operator on the list, such as `{$$contains: [...]}` when the number of frames depends on timing.
 `client` can be a list, such as `["@leader", "@follower"]`. Its frames then match as one list in the order the proxy
 read them.
 

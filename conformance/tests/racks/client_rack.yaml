@@ -16,9 +16,12 @@
 # under the License.
 
 # A client that names a rack reads and sends like any other when no node is in
-# its rack, so these run on a single node: the rack path chooses the primary
-# and must neither drop a message nor misroute one. The `client_rack`
-# capability marks an agent that applies the rack to its client.
+# its rack, so the first two tests run on a single node: the rack path chooses
+# the primary and must neither drop a message nor misroute one. The cluster of
+# the run puts the leader in zone-leader and the follower in zone-follower, so
+# the last test shows that a reader in the follower's rack reads there with
+# FetchMessagesFromReplica, which no client without a rack sends. The
+# `client_rack` capability marks an agent that applies the rack to its client.
 schema_version: "1.0"
 description: >-
   A client with a rack reads its messages through a partition reader and spreads a balanced send
@@ -145,3 +148,82 @@ tests:
           strategy: {offset: 0}
           count: 100
         expect_result: {partition_id: 2, count: 1}
+
+  # New partitions spread their primaries over the nodes, and the run deletes
+  # every stream before a test, so one of the two partitions has its primary
+  # on the leader and the reader in zone-follower reads it from the follower.
+  - description: A reader of a client in the rack of a backup reads from that backup.
+    run_on:
+      - topology: cluster
+        transports: [tcp]
+        capabilities: [reader]
+    create_entities:
+      - client: {id: client0, node: follower, rack: zone-follower}
+    operations:
+      - object: admin
+        name: create_stream
+        arguments: {name: rack-replica-stream}
+      - object: admin
+        name: create_topic
+        arguments:
+          stream_id: rack-replica-stream
+          name: rack-replica-topic
+          partitions_count: 2
+          message_expiry: never
+      - object: admin
+        name: send_messages
+        arguments:
+          stream_id: rack-replica-stream
+          topic_id: rack-replica-topic
+          partitioning: {partition_id: 0}
+          messages: [{payload: replica message 0}, {payload: replica message 1}]
+      - object: admin
+        name: send_messages
+        arguments:
+          stream_id: rack-replica-stream
+          topic_id: rack-replica-topic
+          partitioning: {partition_id: 1}
+          messages: [{payload: replica message 2}, {payload: replica message 3}]
+      # A primary reports the in-sync replicas of a new partition about once a
+      # second, and a client keeps the replicas it looked up for 30 seconds.
+      # The wait also lets the follower apply the last commit.
+      - object: orchestrator
+        name: wait
+        arguments: {duration_ms: 3000}
+      - object: client0
+        name: build_reader
+        arguments:
+          stream_id: rack-replica-stream
+          topic_id: rack-replica-topic
+          partitions: [0]
+          start: {offset: 0}
+          max_wait_ms: 10000
+        save_result_as: reader0
+      - object: reader0
+        name: next
+        within: 5s
+        expect_result:
+          partition_id: 0
+          messages: [{payload: replica message 0}, {payload: replica message 1}]
+      - object: client0
+        name: build_reader
+        arguments:
+          stream_id: rack-replica-stream
+          topic_id: rack-replica-topic
+          partitions: [1]
+          start: {offset: 0}
+          max_wait_ms: 10000
+        save_result_as: reader1
+      - object: reader1
+        name: next
+        within: 5s
+        expect_result:
+          partition_id: 1
+          messages: [{payload: replica message 2}, {payload: replica message 3}]
+    # A reader keeps one fetch waiting, so the count of fetches depends on
+    # timing.
+    expect_frames:
+      - client: "@follower"
+        commands: [message.fetch_from_replica]
+        direction: request
+        frames: {$$contains: [{code: 111, outcome: forwarded}]}

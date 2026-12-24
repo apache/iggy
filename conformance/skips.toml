@@ -143,6 +143,13 @@ reason = "The SDK takes a client rack only in a connection string, which also si
 
 [[skip]]
 sdk = "php"
+test = "racks/client_rack.yaml#A reader of a client in the rack of a backup reads from that backup."
+capability = "client_rack"
+issue = "https://github.com/apache/iggy/issues/5452"
+reason = "The SDK takes a client rack only in a connection string, which also signs the client in"
+
+[[skip]]
+sdk = "php"
 test = "system/system_calls.yaml#A client reads its own info."
 operation = 0
 issue = "https://github.com/apache/iggy/issues/3302"

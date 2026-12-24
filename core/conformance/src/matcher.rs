@@ -631,7 +631,7 @@ fn assign(
 }
 
 /// The operator of a one-key `$$` object.
-fn operator(value: &Value) -> Option<(&str, &Value)> {
+pub fn operator(value: &Value) -> Option<(&str, &Value)> {
     let Value::Object(fields) = value else {
         return None;
     };
