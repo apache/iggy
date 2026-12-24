@@ -308,6 +308,16 @@ impl AppliedFrontier {
         previous <= duration_ns(elapsed)
     }
 
+    /// The oldest evidence [`Self::credit_partition_freshness`] still accepts.
+    /// `None` on an unarmed frontier, which needs no network evidence. Shard 0
+    /// uses it to drop freshness evidence that outran the window.
+    #[must_use]
+    pub fn partition_freshness_window(&self) -> Option<Duration> {
+        self.partition_freshness
+            .as_ref()
+            .map(|freshness| freshness.window)
+    }
+
     /// Drop the quorum credit, so partition requests stay closed until the
     /// next [`Self::credit_partition_freshness`]. Shard 0 calls it when the
     /// metadata group installs a new configuration. No-op on an unarmed
