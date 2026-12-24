@@ -337,6 +337,66 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('closes the replacements that calls used when the provider rejects at shutdown', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const replacements = [new CommandResponseStream(config), new CommandResponseStream(config)];
+    const failure = new Error('provider failed');
+    try {
+      for (const replacement of replacements) {
+        client.clientProvider = async () => replacement;
+        await client.connect();
+      }
+      const sockets = replacements.map((replacement) => replacement.getReadStream() as Socket);
+      let closedAtEnd: boolean | undefined;
+      client.on('end', () => { closedAtEnd = sockets.every((socket) => socket.destroyed); });
+      client.clientProvider = async () => { throw failure; };
+      await assert.rejects(client.destroy(), (error) => error === failure);
+      assert.equal(closedAtEnd, true);
+    } finally {
+      for (const replacement of replacements) replacement.destroy();
+      await server.close();
+    }
+  });
+
+  it('reports the lifecycle events of a replacement client once', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const replacement = new CommandResponseStream(config);
+    const events = record(client);
+    let connected = 0;
+    client.once('connected', () => { connected += 1; });
+    try {
+      client.clientProvider = async () => replacement;
+      await client.connect();
+      await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
+      assert.equal(connected, 1);
+      await client.destroy();
+      assert.deepEqual(events, ['connecting', 'connected', 'end']);
+    } finally {
+      replacement.destroy();
+      await server.close();
+    }
+  });
+
+  it('reports a failed dial of a replacement client', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    await server.close();
+    const client = new Client(config);
+    const replacement = new CommandResponseStream(config);
+    const events = record(client);
+    try {
+      client.clientProvider = async () => replacement;
+      await assert.rejects(client.connect());
+      assert.deepEqual(events, ['connecting', 'error']);
+    } finally {
+      await client.destroy();
+    }
+  });
+
   it('shares the first dial with a connect() made from a synchronous lookup', async () => {
     const server = await startServer();
     let accepted = 0;

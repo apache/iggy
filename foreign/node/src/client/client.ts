@@ -30,16 +30,32 @@ const destroyRawClient = async (client: RawClient): Promise<void> => {
   }
 };
 
-/** The provider that calls resolve through, and whether `destroy()` has started. */
-type ProviderState = { provider: ClientProvider, destroyed: boolean };
+/** The provider that calls resolve through, the replacements that it returned, and whether `destroy()` has started. */
+type ProviderState = { provider: ClientProvider, readonly replacements: Set<RawClient>, destroyed: boolean };
+
+/**
+ * Forwards the lifecycle events of a replacement client to the listeners on `own`, and keeps the client
+ * for `destroy()`, because the provider may not return it again.
+ */
+const trackReplacement = (replacements: Set<RawClient>, client: RawClient, own: CommandResponseStream): void => {
+  if (client === own || replacements.has(client)) return;
+  replacements.add(client);
+  const forget = () => replacements.delete(client);
+  void client.ended?.then(forget, forget);
+  for (const event of ['connecting', 'connected', 'connectionError'])
+    client.on(event, (...args) => { own.emit(event, ...args); });
+};
 
 /**
  * Resolves a client for a request, unless `destroy()` started while the provider call was pending.
  * Such a late client is disposed of before it can dial, and the request fails.
  */
-const provideLive = async (state: ProviderState, own: RawClient): Promise<RawClient> => {
+const provideLive = async (state: ProviderState, own: CommandResponseStream): Promise<RawClient> => {
   const client = await state.provider();
-  if (!state.destroyed) return client;
+  if (!state.destroyed) {
+    trackReplacement(state.replacements, client, own);
+    return client;
+  }
   if (client !== own) await destroyRawClient(client).catch(() => undefined);
   throw new Error('client destroyed');
 };
@@ -57,7 +73,7 @@ export class Client extends CommandAPI {
   constructor(config: ClientConfigOrString) {
     const normalized = normalizeClientConfig(config);
     const client = new CommandResponseStream(normalized);
-    const state: ProviderState = { provider: async () => client, destroyed: false };
+    const state: ProviderState = { provider: async () => client, replacements: new Set(), destroyed: false };
     const provide = () => provideLive(state, client);
     super(provide);
     this._config = normalized;
@@ -110,8 +126,12 @@ export class Client extends CommandAPI {
   }
 
   private async shutdown(): Promise<void> {
-    // Wait for both clients even when one fails, so that `end` never precedes a socket closure.
-    const results = await Promise.allSettled([destroyRawClient(this.events), this.destroyProvidedClient()]);
+    const clients = new Set<RawClient>([this.events, ...this.providerState.replacements]);
+    // Wait for every client even when one fails, so that `end` never precedes a socket closure.
+    const results = await Promise.allSettled([
+      ...Array.from(clients, (client) => destroyRawClient(client)),
+      this.destroyProvidedClient(clients)
+    ]);
     const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     await new Promise<void>((resolve, reject) => {
       // Listener exceptions follow EventEmitter semantics, outside a promise chain.
@@ -131,9 +151,10 @@ export class Client extends CommandAPI {
     return [this.events, event === 'error' ? 'connectionError' : event];
   }
 
-  private async destroyProvidedClient(): Promise<void> {
+  /** Closes a replacement that no call has received yet. */
+  private async destroyProvidedClient(known: ReadonlySet<RawClient>): Promise<void> {
     const client = await this.providerState.provider();
-    if (client !== this.events) await destroyRawClient(client);
+    if (!known.has(client)) await destroyRawClient(client);
   }
 
   private bindListener<E extends keyof ClientEventMap>(listener: (this: this, ...args: ClientEventMap[E]) => void) {
