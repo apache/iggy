@@ -141,7 +141,7 @@ func TestStreamIdentifierCommandsMarshalBinary(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(got, test.want) {
-				t.Fatalf("command body = %x, want %x", got, test.want)
+				t.Fatalf("command body = % x, want % x", got, test.want)
 			}
 		})
 	}
