@@ -113,6 +113,7 @@ async fn loading_after_retention_plants_the_empty_chain_at_the_checkpoint_when_t
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();
@@ -233,6 +234,7 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();
@@ -265,6 +267,7 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();

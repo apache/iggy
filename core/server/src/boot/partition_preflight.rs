@@ -644,7 +644,7 @@ impl Preflight<'_> {
                     position.kind, position.id, position.offset
                 )
             });
-        let rebuild = if initialized && segments.missing_chain {
+        let chain = if initialized && segments.missing_chain {
             self.check_missing_chain(copy, located, wal, &offsets, &mut segments, replica_count)
                 .await?
         } else {
@@ -670,7 +670,7 @@ impl Preflight<'_> {
             .iter()
             .map(ToString::to_string)
             .chain(segments.repairs.iter().map(ToString::to_string))
-            .chain(rebuild)
+            .chain(chain)
             .chain(clamps)
             .collect();
         Ok(if changes.is_empty() {
@@ -720,6 +720,9 @@ impl Preflight<'_> {
         Ok(state)
     }
 
+    /// What boot changes about the missing chain of the copy: the chain it
+    /// rebuilds from the store, and the offsets a stored consumer skips once
+    /// the copy serves from the new or the rebuilt chain on.
     async fn check_missing_chain(
         &self,
         copy: &OwnedCopy,
@@ -729,20 +732,22 @@ impl Preflight<'_> {
         segments: &mut SegmentInspection,
         replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
+        let barrier = offsets.consumer_barrier();
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
             floor: wal.tiered_floor,
-            consumer_barrier: offsets
-                .positions
-                .iter()
-                .map(|position| position.offset)
-                .min(),
+            consumer_barrier: barrier,
             stems_without_log: &segments.stems_without_log,
             replica_count,
         };
         match chain_loss(&local) {
-            ChainLoss::Fresh => return Ok(None),
+            ChainLoss::Fresh => {
+                return Ok(local
+                    .front
+                    .and_then(|front| barrier.skipped_before(front))
+                    .map(|skipped| format!("start a new remote.chain: {skipped}")));
+            }
             ChainLoss::Refuse(lost) => return Err(RefusalReason::ChainLost(lost.into())),
             ChainLoss::Rebuild => {}
         }
@@ -796,10 +801,17 @@ impl Preflight<'_> {
                 segments.remote_segments.push(segment);
             }
         }
-        Ok(Some(format!(
+        let summary = format!(
             "rebuild remote.chain with {} remote segments",
             rebuilt.remote_segments
-        )))
+        );
+        let resume = rebuilt
+            .trim_point
+            .map_or(0, |trim_point| trim_point.saturating_add(1));
+        Ok(Some(match barrier.skipped_before(resume) {
+            Some(skipped) => format!("{summary}: {skipped}"),
+            None => summary,
+        }))
     }
 
     /// How many remote segments the filesystem store holds as their records
@@ -1050,6 +1062,8 @@ mod tests {
     };
     use crate::boot::topology::resolve_tcp_topology;
     use crate::partition_helpers::partition_initialization_path;
+    use crate::partition_helpers::tests::barrier_chains::{BARRIER, evict_the_kept_segments};
+    use crate::partition_helpers::tests::{CLUSTER, solo_config};
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
     use configs::server::ServerConfig;
     use consensus::{RecordedConfiguration, ReplicaSet, VsrState};
@@ -1517,6 +1531,53 @@ mod tests {
             Err(RefusalReason::SymbolicLink(_))
         ));
     }
+
+    /// The truncation covers every sealed segment of a sole copy that lost
+    /// its chain, so boot starts a new chain from offset 6, and the consumer
+    /// at 1 skips the offsets of the evicted segments 2 and 4.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_consumer_needs_evicted_offsets_when_its_chain_is_lost_should_report_the_skipped_offsets()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+        let mut topology = resolve_tcp_topology(&config, None, None).unwrap();
+        topology.cluster_id = CLUSTER;
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            store: None,
+        };
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
+        metadata.deleted_up_to_offset = 5;
+        metadata.first_offset_deleted = true;
+        metadata.members = Some(ReplicaSet::all(1));
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: runtime.into(),
+            linked: false,
+            movement: None,
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+
+        let changes = match preflight.inspect_copy(&copy, &mut machines).await {
+            Ok(Verdict::Repairable(changes, _)) => changes,
+            Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
+            Ok(_) => panic!("the copy was not inspected"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("skips the offsets 2 to 5")),
+            "{changes:?}"
+        );
+    }
+
     #[test]
     fn given_a_damaged_receipt_when_assessing_history_should_require_a_peer_or_refuse_a_singleton()
     {

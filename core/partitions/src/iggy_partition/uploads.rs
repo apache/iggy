@@ -20,6 +20,7 @@ use super::{
     TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
 };
 use crate::PartitionsConfig;
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::long_term_rewrite::LongTermRewrites;
 use crate::segment::{Segment, SegmentLocation};
 use consensus::Consensus;
@@ -439,7 +440,7 @@ where
     /// The last offset a segment may hold for its objects to be deleted: the
     /// lowest of the committed truncation watermark, this replica's own trim
     /// point and the committed consumer barrier. `None` while the watermark
-    /// or the trim point is missing.
+    /// or the trim point is missing, or the barrier is not known.
     ///
     /// Each replica enforces the watermark against its own barrier, at a
     /// moment no partition commit orders, so a peer can keep a segment that
@@ -447,10 +448,11 @@ where
     /// objects for as long as a committed offset needs it.
     pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
         let bound = committed_up_to?.min(self.chain_trim_point()?);
-        Some(
-            self.committed_offset_barrier()
-                .map_or(bound, |barrier| bound.min(barrier)),
-        )
+        match self.committed_offset_barrier() {
+            ConsumerBarrier::None => Some(bound),
+            ConsumerBarrier::At(barrier) => Some(bound.min(barrier)),
+            ConsumerBarrier::Unknown => None,
+        }
     }
 
     pub(super) fn segment_start_offsets(&self) -> Vec<u64> {

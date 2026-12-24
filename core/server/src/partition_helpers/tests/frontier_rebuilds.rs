@@ -79,6 +79,7 @@ async fn given_a_frontier_above_the_recovered_log_when_loading_a_replicated_dura
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .expect("load the partition");
@@ -242,6 +243,7 @@ async fn given_a_stored_consumer_offset_inside_wal_data_when_loading_should_keep
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .expect("load the partition");

@@ -407,3 +407,32 @@ async fn given_a_delete_that_waits_to_run_when_a_consumer_rewinds_should_keep_th
     let _: Option<_> = pass(&mut partition, &deleter, due, watermark).await;
     assert_eq!(store.keys(), Vec::<String>::new());
 }
+
+/// Boot could not load the offset file of the consumer, so the primary does
+/// not know what it committed, and a peer may keep segments for it. The
+/// primary deletes nothing until the consumer stores an offset again.
+#[compio::test]
+async fn given_a_consumer_offset_that_did_not_load_when_the_primary_deletes_should_keep_every_object_until_it_stores_again()
+ {
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let store = Rc::new(MemoryStore::new());
+    while let Some(next) = partition.next_segment_upload() {
+        upload_segment(&*store, &layout(), &next).await.unwrap();
+        partition.note_segment_uploaded(&next.record);
+    }
+    let watermark = SEALED[1].1;
+    assert!(partition.seed_stranded_consumer_offset(ConsumerKind::Consumer, CONSUMER));
+    Box::pin(enforce(&mut partition, watermark)).await;
+    lead(&mut partition);
+    let deleter = deleter_of(&store);
+
+    Box::pin(delete_passes(&mut partition, &deleter, watermark)).await;
+
+    for (start_offset, _) in SEALED {
+        assert!(holds(&store, start_offset), "segment {start_offset}");
+    }
+    Box::pin(commit_store(&mut partition, watermark)).await;
+    Box::pin(delete_passes(&mut partition, &deleter, watermark)).await;
+    assert_eq!(store.keys(), Vec::<String>::new());
+}

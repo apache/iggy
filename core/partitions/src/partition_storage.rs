@@ -243,8 +243,8 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
 /// calling this. These values bound which saved consumer positions are plausible.
 ///
 /// Missing directories produce empty maps. Valid records seed the visible
-/// offsets and their persistence state. Unreadable records and invalid records
-/// whose removal cannot be made durable retain their admission capacity slots.
+/// offsets and their persistence state. Unreadable, torn and corrupt records
+/// stay on disk and retain their admission capacity slots.
 /// Offsets beyond the space reserved by the partition are clamped as
 /// [`clamp_consumer_offsets`] does during server boot. External group offsets
 /// are never clamped.

@@ -639,7 +639,12 @@ writes it on each run of the message cleaner, when a segment was uploaded or
 removed since the last one. The cluster reads its own manifests back only to
 check a chain file it rebuilds, as the next paragraphs describe, and to fence
 a deposed primary, and never takes a segment from one. The objects of a
-removed segment are deleted only once the manifest no longer lists it.
+removed segment are deleted only once the manifest no longer lists it, and
+only up to the lowest offset a consumer or a consumer group stored on the
+primary. While the offset file of one of them did not load at boot, the
+primary deletes no object, since a peer may keep a segment for that offset.
+Boot keeps such a file, torn or corrupt ones included, until a store or a
+delete of its consumer replaces it.
 
 The manifest names the primary that wrote it: the `cluster_uid` of the
 cluster and the view of the partition's consensus group. A primary replaces
@@ -666,13 +671,16 @@ what is left on disk:
   only the segments that were uploaded, never everything that was
   acknowledged, so it never stands in for a lost log.
 - A consumer or a consumer group stored an offset below the truncation that
-  metadata committed: retention kept the segments that end above that offset,
-  and only the chain recorded which of them it kept. A replicated partition
-  sets its files aside and rejoins by state transfer from a peer that kept its
-  chain. A partition with one replica goes on as the cases below decide, from
-  the offset after the truncation, so that consumer skips the offsets between
-  them, and the node logs an error that names the partition, the truncation
-  and the offset.
+  metadata committed, and the first `.log` starts above the offset after it:
+  retention kept the segments that end above that offset, and only the chain
+  recorded which of them left the disk. An offset file that did not load
+  counts as an offset below every `.log`. A replicated partition sets its
+  files aside and rejoins by state transfer from a peer that kept its chain.
+  It is not judged again while it waits for that transfer, so a restart sets
+  nothing aside again. A partition with one replica goes on as the cases below
+  decide. Once it has loaded, the node logs an error that names the partition,
+  the lowest stored offset and the offset the partition serves from, when that
+  consumer skips the offsets between them.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on.

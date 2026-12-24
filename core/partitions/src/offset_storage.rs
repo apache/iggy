@@ -608,7 +608,7 @@ pub(crate) struct PersistedOffset {
 /// [`persist_offset`] and skip covered offsets without reading.
 ///
 /// A file that fails its checksum folds as absent and is overwritten. Its value is
-/// untrusted and the boot loader already discarded it, so nothing is preserved by
+/// untrusted and the boot loader already stranded its key, so nothing is preserved by
 /// refusing, and refusing is not survivable: the caller reads a failed commit as
 /// divergence and aborts the shard, and the key is cold on every boot, so one damaged
 /// file aborts every boot. Redelivery is within at-least-once.

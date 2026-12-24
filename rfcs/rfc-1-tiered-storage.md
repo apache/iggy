@@ -256,7 +256,9 @@ Boot rules:
   The rebuilt trim point is the truncation metadata already committed, so a rebuild drives no new
   truncation or deletion. A partition with no local data is never rebuilt from the store. Only the
   chain records which segments the consumer barrier kept below that truncation, so a replicated
-  partition whose barrier lies below it is refused and rebuilt from its peers.
+  partition whose barrier lies below it is refused and rebuilt from its peers when its first local
+  segment starts above the offset after the barrier. An offset that did not load counts as lying
+  below every segment.
 - A marker of another incarnation is quarantined with the partition. Quarantine, converge and the
   install sweep handle the chain file beside the other partition files.
 
@@ -521,7 +523,8 @@ straight from the watermark, because `DeleteSegments` resolves its offset unclam
 watermark can sit above segments every replica still keeps. A replica that becomes primary lists
 the prefix once and deletes every object whose segment ends at or below `deleted_up_to_offset`, its
 own verified trim point and every consumer offset it committed, which covers a primary move
-mid-deletion and an upload that landed after its segment was deleted. It keeps a bounded number of
+mid-deletion and an upload that landed after its segment was deleted. It deletes nothing while the
+offset of a consumer did not load, since a peer may keep a segment for it. It keeps a bounded number of
 those between that bound and its trim point, and deletes each once the bound passes it. It never
 deletes merely below its own front, since a replica that expired further before tiering has a front
 above segments its peers still hold as markers.
@@ -723,9 +726,9 @@ admission records explicitly set critical keys as well.
 | Replica's hash differs from the advance's | That replica never evicts the segment and raises a divergence alarm. |
 | Crash during eviction | A torn last marker is truncated at boot, and its `.log` was never unlinked. A marker beside its `.log` is a local segment whose eviction resumes without re-upload. The marker is fsynced before the unlink, so no crash leaves a hole. |
 | Undecodable chain record, or chain front above its trim point | Boot refuses the partition and it is rebuilt from its peers, so a lost front never reaches the front truncation. |
-| Chain file missing on a tiered partition | The replica rebuilds its markers from the store before serving the partition, or refuses it when a front stays unaccounted for or the consumer barrier lies below the committed truncation. The rebuilt trim point drives no truncation or deletion until verified. A single replica is rebuilt anyway, and its consumers below the truncation skip to it. |
+| Chain file missing on a tiered partition | The replica rebuilds its markers from the store before serving the partition, or refuses it when a front stays unaccounted for or a segment that the consumer barrier kept below the committed truncation is not on local disk. The rebuilt trim point drives no truncation or deletion until verified. A single replica is rebuilt anyway, and its consumers below the offset it serves from skip to it. |
 | Single-replica re-anchor gap | The `.anchor` stays beside the segment, and the segment's advance carries `start = floor + 1`, so the floor and eviction keep moving. |
-| Object missing on GET | Deletes stop at every committed consumer offset, so a segment a replica still lists keeps its objects. A backup that stays offline through a delete and then applies a later rewind can still keep a marker whose objects are gone. A missing object is reported as `TieredReadFailed` and a metric. |
+| Object missing on GET | Deletes stop at every committed consumer offset, so a segment a replica still lists keeps its objects. A backup offline through the delete is the exception. It keeps the marker when it then applies a later rewind, and it lists the segment until it applies the truncation, so if it leads first, a poll from `first` or an older explicit offset reads objects that are gone. A missing object is reported as `TieredReadFailed` and a metric. |
 | Replica behind in the partition's op sequence | It evicts less until it applies the latest floor. Reads are unaffected. |
 | Replica restarts or is rebuilt by state transfer | Markers rebuild segment metadata, fetched indexes stay on disk and the read cache starts empty. The floor comes back from the machines' snapshot at the checkpoint and the commands above it, or with the install's snapshot. |
 | State-machine log or checkpoint unreadable | Boot refuses the partition and it is rebuilt from its peers, as for the data log. |

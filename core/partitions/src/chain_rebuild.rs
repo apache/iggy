@@ -68,9 +68,8 @@ pub struct LocalFront<'a> {
     pub watermark: Option<u64>,
     /// The tiered floor, `None` before the first advance.
     pub floor: Option<u64>,
-    /// The lowest offset a consumer or a consumer group committed, `None`
-    /// while none is stored.
-    pub consumer_barrier: Option<u64>,
+    /// What the offsets that consumers and consumer groups stored bound.
+    pub consumer_barrier: ConsumerBarrier,
     /// The start offsets of the `.index` and `.anchor` files below the front
     /// that have no `.log`, ascending.
     pub stems_without_log: &'a [u64],
@@ -85,19 +84,84 @@ impl LocalFront<'_> {
         first_kept(self.watermark)
     }
 
-    /// The offsets above the consumer barrier and at or below the truncation
-    /// watermark, while the barrier is below the watermark. Retention keeps
-    /// every segment that ends above the barrier, and only the chain records
-    /// which of them each replica kept.
+    /// The offsets at or below the truncation watermark that a stored
+    /// consumer may still read and that the local log does not hold.
+    /// Retention keeps every segment that ends above the barrier, and only
+    /// the chain records which of them each replica kept off its disk.
     #[must_use]
-    pub fn kept_for_consumers(&self) -> Option<ChainLost> {
-        let barrier = self.consumer_barrier?;
-        let watermark = self.watermark?;
-        (barrier < watermark).then_some(ChainLost {
-            from: barrier + 1,
-            to: watermark,
-            reason: ChainLostReason::BelowConsumerBarrier { barrier },
-        })
+    pub fn missing_for_consumers(&self) -> Option<ChainLost> {
+        let from = self.consumer_barrier.first_needed()?;
+        let to = self.watermark?.min(self.front?.checked_sub(1)?);
+        let reason = match self.consumer_barrier {
+            ConsumerBarrier::At(barrier) => ChainLostReason::BelowConsumerBarrier { barrier },
+            ConsumerBarrier::None | ConsumerBarrier::Unknown => {
+                ChainLostReason::UnknownConsumerOffset
+            }
+        };
+        (from <= to).then_some(ChainLost { from, to, reason })
+    }
+}
+
+/// What the offsets that the consumers and the consumer groups of a replica
+/// stored bound. External groups bound nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerBarrier {
+    /// None is stored.
+    None,
+    /// The lowest stored offset.
+    At(u64),
+    /// The offset file of a consumer or a consumer group did not load, so
+    /// the lowest offset is not known.
+    Unknown,
+}
+
+impl ConsumerBarrier {
+    /// The first offset a stored consumer may still read: the one after the
+    /// lowest stored offset, or the first of all while that is not known.
+    #[must_use]
+    pub const fn first_needed(self) -> Option<u64> {
+        match self {
+            Self::None => None,
+            Self::At(barrier) => Some(barrier.saturating_add(1)),
+            Self::Unknown => Some(0),
+        }
+    }
+
+    /// The offsets that the consumer with the lowest stored offset skips
+    /// when the partition serves from `resume` on. `None` when it skips
+    /// none, or while that offset is not known.
+    #[must_use]
+    pub const fn skipped_before(self, resume: u64) -> Option<SkippedOffsets> {
+        match self {
+            Self::At(barrier) if barrier.saturating_add(1) < resume => {
+                Some(SkippedOffsets { barrier, resume })
+            }
+            Self::None | Self::At(_) | Self::Unknown => None,
+        }
+    }
+}
+
+/// The offsets after `barrier` and before `resume`, which a consumer that
+/// stored `barrier` skips when its partition serves from `resume` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkippedOffsets {
+    /// The lowest offset a consumer or a consumer group stored.
+    pub barrier: u64,
+    /// The first offset the partition serves.
+    pub resume: u64,
+}
+
+impl fmt::Display for SkippedOffsets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a consumer stored offset {}, so it skips the offsets {} to {} when the partition \
+             serves from {} on",
+            self.barrier,
+            self.barrier + 1,
+            self.resume - 1,
+            self.resume
+        )
     }
 }
 
@@ -228,6 +292,8 @@ pub enum ChainLostReason {
         /// The lowest committed consumer offset.
         barrier: u64,
     },
+    /// The offset file of a consumer or a consumer group did not load.
+    UnknownConsumerOffset,
 }
 
 impl fmt::Display for ChainLostReason {
@@ -311,17 +377,20 @@ impl fmt::Display for ChainLostReason {
                 "a consumer committed {barrier}, so retention may have kept segments for it that \
                  only the chain recorded"
             ),
+            Self::UnknownConsumerOffset => f.write_str(
+                "the offset file of a consumer did not load, so retention may have kept segments \
+                 for it that only the chain recorded",
+            ),
         }
     }
 }
 
 /// Decide what a partition of a tiered topic does when it finds no chain.
 ///
-/// A copy with peers whose consumer barrier is below the truncation
-/// watermark is refused, see [`LocalFront::kept_for_consumers`], for a state
-/// transfer from a peer that kept its chain. A sole copy decides as if no
-/// consumer were stored, and its consumers below the watermark go on past
-/// it.
+/// A copy with peers is refused while a stored consumer may still read
+/// offsets below its local log, see [`LocalFront::missing_for_consumers`],
+/// for a state transfer from a peer that kept its chain. A sole copy decides
+/// as if no consumer were stored, and such a consumer goes on past them.
 ///
 /// An eviction needs an applied floor advance, and leaves the `.index` and
 /// the `.anchor` of the segment behind, so a front that starts above the
@@ -340,7 +409,7 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
         });
     };
     if local.replica_count > 1
-        && let Some(lost) = local.kept_for_consumers()
+        && let Some(lost) = local.missing_for_consumers()
     {
         return ChainLoss::Refuse(lost);
     }

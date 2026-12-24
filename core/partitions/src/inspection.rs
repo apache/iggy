@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::PartitionsConfig;
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::iggy_partition::{ReplicatedOperation, checked_batch_last_offset};
 use crate::install_backup::BACKUP;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
@@ -53,8 +54,27 @@ pub struct OffsetsInspection {
     pub positions: Vec<StoredPosition>,
     /// Positions of groups managed outside the server, which boot never bounds.
     pub external_groups: usize,
+    /// Consumers and consumer groups whose offset file did not load, so
+    /// that boot does not know their positions.
+    pub unloaded_positions: usize,
     /// The op the emptied-table marker names, `0` without one.
     pub emptied_op: u64,
+}
+
+impl OffsetsInspection {
+    /// What the stored positions bound, as `IggyPartition::committed_offset_barrier`
+    /// reads it after boot.
+    #[must_use]
+    pub fn consumer_barrier(&self) -> ConsumerBarrier {
+        if self.unloaded_positions > 0 {
+            return ConsumerBarrier::Unknown;
+        }
+        self.positions
+            .iter()
+            .map(|position| position.offset)
+            .min()
+            .map_or(ConsumerBarrier::None, ConsumerBarrier::At)
+    }
 }
 
 /// A position a consumer or a consumer group stored.
@@ -309,6 +329,7 @@ pub async fn inspect_offsets(
     if present(storage, &consumers).await? {
         let recovered = load_consumer_offsets_with_storage(storage, &consumers).await?;
         has_stranded |= !recovered.stranded_ids.is_empty();
+        inspection.unloaded_positions += recovered.stranded_ids.len();
         inspection
             .positions
             .extend(recovered.entries.iter().map(|offset| StoredPosition {
@@ -322,6 +343,7 @@ pub async fn inspect_offsets(
         let recovered =
             load_group_offsets_with_storage(storage, &groups, ConsumerKind::ConsumerGroup).await?;
         has_stranded |= !recovered.stranded_ids.is_empty();
+        inspection.unloaded_positions += recovered.stranded_ids.len();
         inspection
             .positions
             .extend(recovered.entries.iter().map(|(_, offset)| StoredPosition {

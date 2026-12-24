@@ -334,8 +334,8 @@ fn count_chain_recovery(
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
     let (partition, chain) = loaded?;
     match chain {
-        ChainRecovery::Kept => {}
-        ChainRecovery::Rebuilt => ctx.shard.metrics().record_chain_rebuild(),
+        ChainRecovery::Kept | ChainRecovery::Started { .. } => {}
+        ChainRecovery::Rebuilt { .. } => ctx.shard.metrics().record_chain_rebuild(),
         ChainRecovery::Refused => ctx.shard.metrics().record_chain_rebuild_refusal(),
     }
     Ok(partition)
