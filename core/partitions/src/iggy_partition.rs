@@ -314,6 +314,11 @@ where
     pending_retry_checkpoint: Option<u64>,
     pub(crate) materialization_missing: bool,
     recovered_log_view: Option<u32>,
+    /// The view consensus was restored at, when the superblock record that
+    /// boot attached belongs to another configuration epoch. The WAL
+    /// certificate can still name a view of that epoch, which orders nothing
+    /// in the one consensus runs, so boot restores it up to this view only.
+    certified_view_cap: Option<u32>,
     pending_persisted_acks: RefCell<BTreeMap<u64, PrepareHeader>>,
     /// Without a WAL, an install must still preserve ops admitted to an ack.
     pub(crate) acknowledged_op: Cell<u64>,

@@ -37,6 +37,7 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
                 namespace,
                 up_to_offset,
+                ..
             }) = frame
             {
                 trims.push((namespace, up_to_offset));
@@ -99,6 +100,7 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
                 namespace,
                 up_to_offset,
+                ..
             }) = frame
             {
                 trims.push((namespace, up_to_offset));

@@ -112,14 +112,31 @@ impl SegmentUploader for RecordingUploader {
 /// A shard whose partition [`namespace`] is a tiered single-replica primary
 /// on disk, with a segment size that seals every segment at its first batch.
 pub(super) async fn tiered_owner(directory: &Path) -> IoTestShard {
-    let bus = Rc::new(IggyMessageBus::new(0));
-    let (owner, _sender) = test_owner(&bus, None);
+    let owner = Box::pin(local_owner(directory)).await;
     let partitions = owner.plane.partitions();
     partitions.set_io_notifier(
         owner.partition_io.notifier(),
         owner.partition_io.limits.bytes_max(),
     );
-    let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
+    partitions
+        .get_mut_by_ns(&namespace())
+        .unwrap()
+        .open_segment_chain(partitions::object_prefix(namespace(), 0))
+        .await
+        .unwrap();
+    owner
+}
+
+/// [`tiered_owner`] without a chain or an I/O lane: its partition expires its
+/// own segments, and removes them in the frame that asks for it.
+async fn local_owner(directory: &Path) -> IoTestShard {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partition = owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace())
+        .unwrap();
     let segment_size = IggyByteSize::from(1);
     partition.set_runtime_options(TopicRuntimeOptions {
         segment_size: Some(segment_size),
@@ -129,10 +146,6 @@ pub(super) async fn tiered_owner(directory: &Path) -> IoTestShard {
     attach_segment_files(partition, directory, false).await;
     partition.log.active_segment_mut().max_size = segment_size;
     partition.register_builtin_state_machines().unwrap();
-    partition
-        .open_segment_chain(partitions::object_prefix(namespace(), 0))
-        .await
-        .unwrap();
     owner
 }
 
@@ -182,8 +195,8 @@ pub(super) async fn until(owner: &IoTestShard, done: impl Fn(&IoTestShard) -> bo
     }
 }
 
-/// Commit [`SEALED_SEGMENTS`] sends, each of which seals its segment and
-/// records it in the chain on the commit path.
+/// Commit [`SEALED_SEGMENTS`] sends, each of which seals its segment and, on
+/// a tiered partition, records it in the chain on the commit path.
 pub(super) async fn seal_segments(owner: &IoTestShard) {
     for request in 1..=SEALED_SEGMENTS {
         owner.senders[0]
@@ -197,9 +210,10 @@ pub(super) async fn seal_segments(owner: &IoTestShard) {
             let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
             let recorded = partition.log.segments().iter().filter(|segment| {
                 segment.sealed
-                    && partition
-                        .sealed_segment_record(segment.start_offset)
-                        .is_some()
+                    && (!partition.is_tiered()
+                        || partition
+                            .sealed_segment_record(segment.start_offset)
+                            .is_some())
             });
             recorded.count() as u64 == request
         })
@@ -1116,6 +1130,99 @@ async fn given_a_retention_pass_of_another_incarnation_when_it_runs_should_send_
         .unwrap()
         .set_created_revision(created_revision + 1);
     assert_eq!(pass(created_revision), None);
+}
+
+/// The first offset the partition of [`namespace`] holds on disk.
+fn first_offset(owner: &IoTestShard) -> u64 {
+    owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace())
+        .unwrap()
+        .log
+        .segments()[0]
+        .start_offset
+}
+
+/// Mount another incarnation under the ids of [`namespace`], with the sealed
+/// segments of the one it replaces, as a delete and a create of the topic
+/// that apply while frames wait in the inbox.
+fn replace_partition(owner: &IoTestShard) {
+    let partition = owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace())
+        .unwrap();
+    let replaced = partition.created_revision();
+    partition.set_created_revision(replaced + 1);
+}
+
+#[compio::test]
+async fn given_cleanup_requests_queued_before_a_replacement_when_they_run_should_remove_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(local_owner(directory.path())).await;
+    let now = IggyTimestamp::now();
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        until(&owner, |owner| owner.inbox_len() == 0).await;
+        owner.request_clean_partition(namespace(), now, IggyExpiry::NeverExpire, Some(0));
+        owner.request_truncate_partition(namespace(), SEALED_SEGMENTS);
+        replace_partition(&owner);
+        until(&owner, |owner| owner.inbox_len() == 0).await;
+
+        // Runs behind the two requests, so once it removed the first segment
+        // they have run as well.
+        owner.request_truncate_partition(namespace(), 0);
+        until(&owner, |owner| first_offset(owner) > 0).await;
+        assert_eq!(
+            first_offset(&owner),
+            1,
+            "the requests of the replaced partition removed segments of the new one"
+        );
+
+        owner.request_clean_partition(namespace(), now, IggyExpiry::NeverExpire, Some(0));
+        until(&owner, |owner| first_offset(owner) == SEALED_SEGMENTS).await;
+    })
+    .await;
+}
+
+#[compio::test]
+async fn given_an_eviction_request_queued_before_a_replacement_when_it_runs_should_set_no_envelope()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let owner = tiered_owner(directory.path()).await;
+    let now = IggyTimestamp::now();
+    let keep_nothing = LocalEnvelope {
+        age: IggyExpiry::NeverExpire,
+        size: Some(0),
+    };
+    let evicts = |owner: &IoTestShard| {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .unwrap()
+            .eviction_awaits_upload(now)
+    };
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        until(&owner, |owner| owner.inbox_len() == 0).await;
+        owner.request_evict_partition(namespace(), now, keep_nothing);
+        replace_partition(&owner);
+
+        // Runs behind the eviction request, and nothing else removes a
+        // segment before the floor rises.
+        owner.request_truncate_partition(namespace(), 0);
+        until(&owner, |owner| first_offset(owner) == 1).await;
+        assert!(
+            !evicts(&owner),
+            "the new partition took the envelope of the replaced one"
+        );
+
+        owner.request_evict_partition(namespace(), now, keep_nothing);
+        until(&owner, evicts).await;
+    })
+    .await;
 }
 
 /// The primary of the fixture after its first two segments were removed and

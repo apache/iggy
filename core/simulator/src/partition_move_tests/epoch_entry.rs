@@ -18,9 +18,12 @@
 use super::*;
 use crate::partition_repair_driver_tests::is_commit_for;
 use consensus::target_view_after;
+use futures::executor::block_on;
 use iggy_binary_protocol::{CommitReplyEntry, CommitReplyHeader, Operation};
+use partitions::PartitionPersistence;
 use server_common::sharding::METADATA_GROUP;
 use shard::commit_batch;
+use std::path::PathBuf;
 
 const ENTRY_SEED: u64 = 0x5EED_E471;
 /// Each superblock write of the designated primary takes this long once it
@@ -80,45 +83,9 @@ fn given_a_lost_cut_confirmation_when_the_learner_enters_should_retry_to_the_sou
 #[test]
 fn given_a_source_vote_waiting_for_a_slow_write_when_the_designated_primary_enters_the_target_should_keep_its_view()
  {
-    let mut moving = placed(ENTRY_SEED, 4, &|source, idle| {
-        vec![source[0], source[1], idle[0]]
-    });
-    let (primary, designated, outgoing) = (moving.source[0], moving.source[1], moving.source[2]);
-    let incoming = moving.target[2];
-    moving.primary_node = designated;
-    moving.send_until_acked();
-    let movement = moving.admit();
+    let (mut moving, movement, target_view) = cut_behind_a_slow_source_vote();
+    let (designated, outgoing) = (moving.source[1], moving.source[2]);
     let target_epoch = moving.record(movement).target.epoch;
-    step_until(&mut moving, "the incoming node never staged", |moving| {
-        moving.record(movement).staged_nodes & (1 << incoming) != 0
-    });
-    // Staged reports are transition reports too, so the hold starts after them.
-    route(&mut moving, &[], true);
-    step_until(
-        &mut moving,
-        "the cut never committed on every source copy",
-        |moving| {
-            moving.source.iter().all(|node| {
-                moving.with_copy(*node, |copy| {
-                    copy.handover().and_then(Handover::open_cut).is_some()
-                }) == Some(true)
-            })
-        },
-    );
-    let target_view = moving
-        .with_copy(designated, |copy| {
-            let cut = copy.open_cut()?;
-            target_view_after(
-                copy.consensus().view(),
-                cut.target.members().nodes(),
-                designated,
-            )
-        })
-        .flatten()
-        .expect("the designated node leads a later view");
-
-    hold_a_source_vote_behind_a_slow_write(&mut moving, primary, designated, outgoing, target_view);
-
     let links = source_links_except(&moving.source, &[(outgoing, designated)]);
     route(&mut moving, &links, false);
     let mut waited_at_entry = false;
@@ -174,6 +141,165 @@ fn given_a_source_vote_waiting_for_a_slow_write_when_the_designated_primary_ente
     );
 }
 
+/// A retained voter that runs the target in memory restarts from the record
+/// of the source and a WAL certificate of a source view above the first view
+/// of the target. Restored at that source view, it would ignore the primary
+/// of the target view, depose it with a view change of its own and rank the
+/// source log above the target's. Back in the target view, it is the voter
+/// the target needs once that primary stops.
+#[test]
+fn given_a_retained_voter_whose_wal_certifies_a_source_view_above_the_target_when_it_restarts_should_rejoin_the_target_view()
+ {
+    let (mut moving, movement, target_view) = cut_behind_a_slow_source_vote();
+    let (retained, designated, outgoing) = (moving.source[0], moving.source[1], moving.source[2]);
+    let incoming = moving.target[2];
+    let record = moving.record(movement);
+    let (source_epoch, target_epoch) = (record.source.epoch, record.target.epoch);
+    let certified = moving
+        .with_copy(retained, |copy| {
+            copy.wal_keeps_log_view()
+                .then(|| copy.consensus().log_view())
+        })
+        .flatten();
+    assert!(
+        certified.is_some_and(|view| view > target_view),
+        "the WAL of node {retained} certifies {certified:?}, not a source view above {target_view}"
+    );
+    // The retained voter certifies the target view in its WAL before it
+    // records the target, so without syncs a power loss keeps neither.
+    let disk = moving.sim.replicas[usize::from(retained)]
+        .partition_storage
+        .clone();
+    disk.pause_file_syncs();
+    let links = source_links_except(&moving.source, &[(outgoing, designated)]);
+    route(&mut moving, &links, false);
+    // The designated primary serves the target once its slow source write ends.
+    step_until(
+        &mut moving,
+        "the target never confirmed the cut",
+        |moving| {
+            matches!(
+                moving.record(movement).phase,
+                MovePhase::Confirmed { .. } | MovePhase::Completed
+            )
+        },
+    );
+    moving.send_until_acked();
+    // A restarted node replays its metadata only through the last commit point
+    // it journaled, which must hold the cut it entered.
+    moving.persist_applied_metadata(&[retained]);
+    assert_eq!(
+        moving.acks.last().map(|ack| ack.epoch),
+        Some(target_epoch),
+        "the target never acknowledged a send"
+    );
+    assert_eq!(
+        (
+            moving.state(retained).map(|(_, _, epoch)| epoch),
+            moving.recorded_epoch(retained)
+        ),
+        (Some(target_epoch), Some(source_epoch)),
+        "node {retained} must run the target that its superblock does not record"
+    );
+
+    moving.sim.replica_crash(retained);
+    disk.resume();
+    assert_eq!(
+        durable_certificate(&moving, retained),
+        certified,
+        "the power loss must keep the source view that the WAL of node {retained} certified"
+    );
+    moving.sim.replica_restart(retained);
+    route(&mut moving, &[], false);
+    let acked = moving.acks.last().map_or(0, |ack| ack.op);
+    step_until(
+        &mut moving,
+        "the restarted voter never rejoined the target",
+        |moving| {
+            moving
+                .state(retained)
+                .is_some_and(|(status, _, epoch)| status == Status::Normal && epoch == target_epoch)
+                && moving.with_copy(retained, |copy| copy.consensus().commit_min() >= acked)
+                    == Some(true)
+        },
+    );
+    assert_eq!(
+        [retained, designated].map(|node| moving.with_copy(node, |copy| {
+            let consensus = copy.consensus();
+            (consensus.view(), consensus.is_primary())
+        })),
+        [Some((target_view, false)), Some((target_view, true))],
+        "node {retained} must rejoin the first view of the target under node {designated}"
+    );
+
+    // Without the designated primary, the target needs the restarted voter.
+    moving.sim.replica_crash(designated);
+    moving.send_until_acked();
+    assert_eq!(
+        moving.acks.last().map(|ack| ack.epoch),
+        Some(target_epoch),
+        "the target elected no primary with node {retained}"
+    );
+    let acked = moving.acks.last().map_or(0, |ack| ack.op);
+    step_until(
+        &mut moving,
+        "a target voter never committed the last send",
+        |moving| {
+            [retained, incoming].iter().all(|node| {
+                moving.with_copy(*node, |copy| copy.consensus().commit_min() >= acked) == Some(true)
+            })
+        },
+    );
+    for node in [retained, incoming] {
+        assert_serves_every_ack(&mut moving, node);
+    }
+}
+
+/// A move from three source copies to the first two of them and an idle
+/// node, led first by the second, in the state that
+/// [`hold_a_source_vote_behind_a_slow_write`] leaves once every source copy
+/// committed the cut. Returns the move, its operation and the first view of
+/// the target.
+fn cut_behind_a_slow_source_vote() -> (Moving, u64, u32) {
+    let mut moving = placed(ENTRY_SEED, 4, &|source, idle| {
+        vec![source[0], source[1], idle[0]]
+    });
+    let (primary, designated, outgoing) = (moving.source[0], moving.source[1], moving.source[2]);
+    let incoming = moving.target[2];
+    moving.primary_node = designated;
+    moving.send_until_acked();
+    let movement = moving.admit();
+    step_until(&mut moving, "the incoming node never staged", |moving| {
+        moving.record(movement).staged_nodes & (1 << incoming) != 0
+    });
+    // Staged reports are transition reports too, so the hold starts after them.
+    route(&mut moving, &[], true);
+    step_until(
+        &mut moving,
+        "the cut never committed on every source copy",
+        |moving| {
+            moving.source.iter().all(|node| {
+                moving.with_copy(*node, |copy| {
+                    copy.handover().and_then(Handover::open_cut).is_some()
+                }) == Some(true)
+            })
+        },
+    );
+    let target_view = moving
+        .with_copy(designated, |copy| {
+            let cut = copy.open_cut()?;
+            target_view_after(
+                copy.consensus().view(),
+                cut.target.members().nodes(),
+                designated,
+            )
+        })
+        .flatten()
+        .expect("the designated node leads a later view");
+    hold_a_source_vote_behind_a_slow_write(&mut moving, primary, designated, outgoing, target_view);
+    (moving, movement, target_view)
+}
+
 /// Split the source copies until `designated` joins a vote of `outgoing` more
 /// than one view past the first view of the target, and writes that view
 /// slowly. The source votes that follow wait for the write. Metadata holds
@@ -192,19 +318,30 @@ fn hold_a_source_vote_behind_a_slow_write(
         moving.with_copy(primary, |copy| copy.consensus().status() != Status::Normal) == Some(true)
     });
     // Without the designated primary, the other source copies pass the first
-    // view of the target.
+    // view of the target. The source primary proves the log of that view, so
+    // its WAL can certify a source view above the target's.
     let links = source_links_except(&source, &[(primary, outgoing), (outgoing, primary)]);
     route(moving, &links, true);
     step_until(
         moving,
         "the outgoing node never led a later view",
         |moving| {
-            moving.with_copy(outgoing, |copy| {
-                let consensus = copy.consensus();
-                consensus.status() == Status::Normal
-                    && consensus.is_primary()
-                    && consensus.view() > target_view
-            }) == Some(true)
+            let led = moving
+                .with_copy(outgoing, |copy| {
+                    let consensus = copy.consensus();
+                    (consensus.status() == Status::Normal && consensus.is_primary())
+                        .then(|| consensus.view())
+                })
+                .flatten()
+                .filter(|view| *view > target_view);
+            let followed = moving
+                .with_copy(primary, |copy| {
+                    let consensus = copy.consensus();
+                    (consensus.status() == Status::Normal && !consensus.view_log_unproven())
+                        .then(|| consensus.view())
+                })
+                .flatten();
+            led.is_some() && led == followed
         },
     );
     route(moving, &split, true);
@@ -238,6 +375,39 @@ fn source_links_except(source: &[u8], open: &[(u8, u8)]) -> Vec<(u8, u8)> {
         .flat_map(|from| source.iter().map(move |to| (*from, *to)))
         .filter(|link| link.0 != link.1 && !open.contains(link))
         .collect()
+}
+
+/// The view that the WAL on the disk of `node` certifies, reopened from a copy
+/// of the disk so the node's own files stay as they are.
+fn durable_certificate(moving: &Moving, node: u8) -> Option<u32> {
+    let replica = &moving.sim.replicas[usize::from(node)];
+    let incarnation = replica.partition_superblocks.borrow()[&moving.namespace].0;
+    let group = moving.namespace.inner();
+    let path = PathBuf::from(format!(
+        "/partition-{group}-{incarnation}/prepares-{incarnation}"
+    ));
+    let (wal, _) = block_on(PartitionPersistence::open_with_storage(
+        &path,
+        group,
+        incarnation,
+        replica.partition_storage.fork(),
+    ))
+    .expect("a copy of the disk reopens the WAL");
+    wal.certified_log_view()
+}
+
+/// Each acknowledged send, once and in order, among the messages `node` serves.
+fn assert_serves_every_ack(moving: &mut Moving, node: u8) {
+    let acked: Vec<String> = moving.acks.iter().map(|ack| ack.payload.clone()).collect();
+    let served: Vec<String> = polled(&mut moving.sim, node, moving.namespace)
+        .into_iter()
+        .map(|(_, payload)| payload)
+        .filter(|payload| acked.contains(payload))
+        .collect();
+    assert_eq!(
+        served, acked,
+        "node {node} lost, reordered or duplicated an acknowledged send"
+    );
 }
 
 fn step_until(moving: &mut Moving, failure: &str, done: impl Fn(&Moving) -> bool) {
