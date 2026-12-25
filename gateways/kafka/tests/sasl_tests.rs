@@ -1349,6 +1349,56 @@ async fn given_a_rejected_login_when_the_peer_retries_at_once_should_close_until
     );
 }
 
+/// Reports that one node rejected the credentials and that no second node confirmed it.
+#[derive(Debug, Default)]
+struct UnconfirmedAuthenticator {
+    checks: AtomicUsize,
+}
+
+#[async_trait]
+impl SaslAuthenticator for UnconfirmedAuthenticator {
+    async fn authenticate(
+        &self,
+        _credentials: &PlainCredentials,
+        _slot: SemaphorePermit<'_>,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        Err(AuthError::Unconfirmed)
+    }
+}
+
+/// The node that rejected the credentials can be behind, so the client gets no 58 and tries
+/// again. It waits out the delay of a failed login first, or else guesses would cost nothing
+/// while a node is down.
+#[tokio::test]
+async fn given_an_unconfirmed_rejection_when_the_peer_retries_should_close_and_delay_it() {
+    let authenticator = Arc::new(UnconfirmedAuthenticator::default());
+    let (addr, shutdown) =
+        spawn_test_server_with_authenticator(sasl_config(), authenticator.clone()).await;
+    std::mem::forget(shutdown);
+    let frame = build_request_frame(
+        API_KEY_SASL_AUTHENTICATE,
+        AUTHENTICATE_VERSION,
+        2,
+        Some("sasl-test"),
+        &authenticate_body(&plain_token("alice", "s3cret")),
+    );
+    let mut checks = Vec::new();
+    for wait in [Duration::ZERO, Duration::ZERO, Duration::from_millis(600)] {
+        tokio::time::sleep(wait).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        handshake_ok(&mut stream).await;
+        stream.write_all(&frame).await.expect("write request");
+        assert_closed(&mut stream).await;
+        checks.push(authenticator.checks.load(Ordering::SeqCst));
+    }
+    assert_eq!(
+        checks,
+        [1, 1, 2],
+        "the second login came inside the delay, and the third one after it"
+    );
+}
+
 #[tokio::test]
 async fn given_a_pre_auth_request_above_the_firewall_should_close_rather_than_answer_it() {
     // `kafka_protocol`'s encoders reach further than this gateway's firewall, so encoding at the

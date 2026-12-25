@@ -163,7 +163,7 @@ the peer, the listener, the cause and a detail, such as the error or the request
 | `illegal_sasl_state` | warn | A request came before SASL authentication. The client is not configured for SASL on this listener |
 | `unsupported_sasl_mechanism` | warn | The client asked for a SASL mechanism other than `PLAIN` |
 | `authentication_failed` | warn | Iggy rejected the credentials, or the token was malformed |
-| `authentication_dropped` | warn | The credentials, or the user a client certificate names, were not checked. `detail` says why: the peer was throttled after a rejected login, no check slot came free, the check timed out, or Iggy was unreachable. A check cut short by a shutdown counts as `shutdown` |
+| `authentication_dropped` | warn | The credentials, or the user a client certificate names, were not checked. `detail` says why: the peer was throttled after a rejected login, no check slot came free, the check timed out, no second node confirmed a rejection, or Iggy was unreachable. A check cut short by a shutdown counts as `shutdown` |
 | `tls_handshake_failed` | warn | The TLS handshake failed or did not finish in time. A plaintext client on a TLS listener looks the same |
 | `certificate_rejected` | warn | The client certificate names no active Iggy user, or no mapping rule matches its subject |
 | `connection_limit` | warn | The listener held `IGGY_KAFKA_MAX_CONNECTIONS`. Counted in `connections_refused_total` |

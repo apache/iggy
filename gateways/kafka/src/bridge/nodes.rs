@@ -23,6 +23,9 @@
 //! address is down, so a new client also tries the nodes of the last roster that the bridge read.
 //! That roster comes from the cluster itself, so a new client never reaches another cluster.
 //!
+//! The roster also names the metadata primary. It knows every user, so it confirms a SASL login
+//! that another node refused.
+//!
 //! With the roster, the bridge reads the size of the cluster and the replication factor that Iggy
 //! gives a topic by default. Kafka requests that create topics report both.
 
@@ -31,7 +34,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use iggy::prelude::{ClusterMetadata, IggyError};
+use iggy::prelude::{ClusterMetadata, ClusterNodeRole, IggyError};
 
 /// How long an address that a dial could not reach stays at the back of the dial order.
 const UNREACHABLE_FOR: Duration = Duration::from_secs(30);
@@ -47,6 +50,8 @@ pub struct KnownNodes(Arc<Mutex<Known>>);
 struct Known {
     /// The TCP address of each node, in roster order.
     roster: Vec<String>,
+    /// The TCP address of the metadata primary, if the last roster named one.
+    primary: Option<String>,
     /// How many nodes the last roster listed, the ones without an address among them. 0 until
     /// the bridge reads one.
     node_count: usize,
@@ -67,8 +72,14 @@ impl KnownNodes {
             .iter()
             .filter_map(|node| tcp_address(&node.ip, node.endpoints.tcp))
             .collect();
+        let primary = metadata
+            .nodes
+            .iter()
+            .find(|node| node.role == ClusterNodeRole::Leader)
+            .and_then(|node| tcp_address(&node.ip, node.endpoints.tcp));
         let mut known = self.known();
         known.roster = roster;
+        known.primary = primary;
         known.node_count = metadata.nodes.len();
         known.unclustered = metadata.nodes.len() == 1 && metadata.name == UNCLUSTERED_NAME;
     }
@@ -110,17 +121,35 @@ impl KnownNodes {
                 order.push(address.clone());
             }
         }
-        let now = Instant::now();
-        let (mut reachable, unreachable): (Vec<String>, Vec<String>) =
-            order.into_iter().partition(|address| {
-                known
-                    .unreachable
-                    .get(address)
-                    .is_none_or(|until| *until <= now)
-            });
+        let (mut reachable, unreachable): (Vec<String>, Vec<String>) = order
+            .into_iter()
+            .partition(|address| !known.is_unreachable(address));
         drop(known);
         reachable.extend(unreachable);
         reachable
+    }
+
+    /// The node to ask next after the one at `refusing` refused a sign-in: the metadata primary,
+    /// else the first other node of the dial order. An address that a dial could not reach lately
+    /// comes last. `None` when no other node is known, as in a cluster of one node.
+    #[must_use]
+    pub fn second_opinion(&self, configured: &str, refusing: &str) -> Option<String> {
+        // The roster can name the only node by another address than the configured one.
+        if self.node_count() == Some(1) {
+            return None;
+        }
+        let order = self.dial_order(configured);
+        let known = self.known();
+        order
+            .into_iter()
+            .filter(|address| !same_address(address, refusing))
+            .min_by_key(|address| (known.is_unreachable(address), !known.is_primary(address)))
+    }
+
+    /// Whether the last roster named the node at `address` as the metadata primary.
+    #[must_use]
+    pub fn is_primary(&self, address: &str) -> bool {
+        self.known().is_primary(address)
     }
 
     /// Moves `address` to the back of the dial order for a while.
@@ -138,6 +167,21 @@ impl KnownNodes {
 
     fn known(&self) -> MutexGuard<'_, Known> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Known {
+    /// Whether a dial could not reach `address` in the last 30 s.
+    fn is_unreachable(&self, address: &str) -> bool {
+        self.unreachable
+            .get(address)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
+    fn is_primary(&self, address: &str) -> bool {
+        self.primary
+            .as_deref()
+            .is_some_and(|primary| same_address(primary, address))
     }
 }
 
@@ -177,9 +221,7 @@ fn same_address(first: &str, second: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use iggy::prelude::{
-        ClusterMetadata, ClusterNode, ClusterNodeRole, ClusterNodeStatus, TransportEndpoints,
-    };
+    use iggy::prelude::{ClusterNode, ClusterNodeStatus, TransportEndpoints};
 
     use super::*;
 
@@ -286,6 +328,71 @@ mod tests {
         assert_eq!(
             KnownNodes::default().dial_order("127.0.0.1:8090"),
             ["127.0.0.1:8090"]
+        );
+    }
+
+    /// Three nodes, and the second one is the metadata primary.
+    fn led_by_the_second() -> KnownNodes {
+        let known = KnownNodes::default();
+        let mut primary = node(1, "10.0.0.2", 8090);
+        primary.role = ClusterNodeRole::Leader;
+        known.learn(&roster(vec![
+            node(0, "10.0.0.1", 8090),
+            primary,
+            node(2, "10.0.0.3", 8090),
+        ]));
+        known
+    }
+
+    #[test]
+    fn given_a_node_that_refuses_when_another_is_asked_should_take_the_primary() {
+        let known = led_by_the_second();
+
+        assert_eq!(
+            known.second_opinion("10.0.0.3:8090", "10.0.0.3:8090"),
+            Some("10.0.0.2:8090".to_string())
+        );
+        assert!(known.is_primary("10.0.0.2:8090"));
+        assert!(!known.is_primary("10.0.0.3:8090"));
+    }
+
+    #[test]
+    fn given_the_primary_refuses_when_another_is_asked_should_take_the_next_node() {
+        let known = led_by_the_second();
+
+        assert_eq!(
+            known.second_opinion("10.0.0.2:8090", "10.0.0.2:8090"),
+            Some("10.0.0.1:8090".to_string())
+        );
+    }
+
+    #[test]
+    fn given_the_primary_is_out_of_reach_when_another_is_asked_should_take_a_node_in_reach() {
+        let known = led_by_the_second();
+        known.mark_unreachable("10.0.0.2:8090");
+
+        assert_eq!(
+            known.second_opinion("10.0.0.1:8090", "10.0.0.1:8090"),
+            Some("10.0.0.3:8090".to_string())
+        );
+        known.mark_unreachable("10.0.0.3:8090");
+        assert_eq!(
+            known.second_opinion("10.0.0.1:8090", "10.0.0.1:8090"),
+            Some("10.0.0.2:8090".to_string()),
+            "with every other node out of reach, the primary can be back first"
+        );
+    }
+
+    #[test]
+    fn given_one_node_when_it_refuses_should_name_no_other() {
+        let known = KnownNodes::default();
+        assert_eq!(known.second_opinion("iggy:8090", "iggy:8090"), None);
+
+        known.learn(&roster(vec![node(0, "10.0.0.1", 8090)]));
+        assert_eq!(
+            known.second_opinion("iggy:8090", "iggy:8090"),
+            None,
+            "both addresses name the only node"
         );
     }
 

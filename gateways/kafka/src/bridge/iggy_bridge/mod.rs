@@ -798,7 +798,7 @@ impl IggyBridge {
 ///
 /// Waits for a slot of the sign-in gate, `config.sign_ins`. Then it dials `config.address`, then
 /// each node of the last roster, until one answers. A node that answers and refuses the sign-in
-/// ends the dial, since every node would refuse it.
+/// ends the dial.
 async fn connect_client(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     if config.address.trim().is_empty() {
         return Err(BridgeError::InvalidConfig(
