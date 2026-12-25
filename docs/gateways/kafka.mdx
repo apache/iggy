@@ -183,9 +183,11 @@ A Fetch that reads fewer than `fetch.min.bytes` can wait up to `fetch.max.wait.m
 | --- | --- |
 | Produce through the same gateway | The Produce, at once |
 | Produce through another gateway, or a native Iggy client | A record wait, as soon as Iggy commits the record |
-| The same write, to a topic without a record wait | The next probe round, which starts 100 ms after the last one ended |
+| The same write, to a topic without a record wait | The next probe round, which starts 100 ms after the last one ended. In an Iggy cluster, the end of the wait at the latest |
 
 A record wait is a read that the gateway keeps pending in Iggy for the next record. The gateway holds one for each group of partitions of a topic that share an Iggy primary, so a topic of one partition needs one. `IGGY_KAFKA_RECORD_WAITS` limits them, 128 by default and 1024 at most. One connection can start up to a quarter of that limit, rounded down, with a minimum of one when waits are enabled. Each Iggy client used for record waits can hold 32 of them. Topics past the limit keep to probe rounds. A round probes up to 100 topics of the Fetch one after another, so a Fetch of at most 100 topics sees such a write within about 200 ms plus the time of two rounds.
+
+In an Iggy cluster, the node that answers a probe learns the end of a partition that it does not store from reports, about one a second. A probe round can miss a new record there. So at the end of its wait, a Fetch reads each partition without a record wait once, and returns the record then.
 
 Record waits count against Iggy's deferred poll quotas, which the long polls of native clients share. The quotas are `sharding.deferred_poll_max_pending_per_session`, 64 by default, and `sharding.deferred_poll_max_pending`, 1024 for each shard. If native long polls fail with `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`.
 

@@ -1816,13 +1816,16 @@ async fn given_a_slow_probe_when_a_watch_sees_a_record_should_end_the_wait_at_on
         sleep(PROBE_INTERVAL).await;
         see_record_5(&watch);
     };
-    let ((probes, runs), ()) = tokio::join!(wait, record);
+    let ((probes, watched), ()) = tokio::join!(wait, record);
     let took = started.elapsed();
     assert!(
         took < 2 * PROBE_INTERVAL,
         "the record waited for the probe: {took:?}"
     );
-    assert!(runs.contains_key(&(0, 0)), "the record that the watch read");
+    assert!(
+        watched.runs.contains_key(&(0, 0)),
+        "the record that the watch read"
+    );
     assert!(
         matches!(position(&fetch.wanted[0], &probes), Position::Behind { .. }),
         "the end that the watch saw"
