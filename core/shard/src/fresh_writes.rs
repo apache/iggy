@@ -45,7 +45,8 @@
 //! as not accepted, so the producers send them again and no later send of a
 //! partition commits ahead of an earlier one. The same answer goes to every
 //! waiting send of a partition that stopped being a primary in normal
-//! status.
+//! status, and at once to those of a partition that is dropped, as one
+//! created in its place takes its namespace.
 //!
 //! The partition checks a request again when it gets it. A send it then
 //! refuses, such as a duplicate, leaves its messages in the object with
@@ -195,8 +196,6 @@ struct StagedSend {
     /// Bytes of the messages, which count against the cap of the shard and
     /// the share of the partition until the request leaves.
     bytes: u64,
-    /// The revision its partition was created at when it was admitted.
-    created_revision: u64,
     /// The header of its batch, as admitted.
     batch: BatchHeader,
     /// XXH3 of its messages, as its placement records it.
@@ -894,13 +893,12 @@ where
         // Asked before any work on the messages: the partition would refuse
         // the request after the upload, and the producer would have waited
         // for an object that nothing names.
-        let created_revision = self
+        if !self
             .plane
             .partitions()
             .get_by_ns(&namespace)
-            .filter(|partition| partition.takes_placed_sends())
-            .map(IggyPartition::created_revision);
-        let Some(created_revision) = created_revision else {
+            .is_some_and(IggyPartition::takes_placed_sends)
+        {
             if let Some((due_at, deadline)) =
                 self.whole_tail_hold(namespace, u64::from(header.size), whole_tail_deadline)
             {
@@ -922,7 +920,7 @@ where
                 return false;
             }
             return deny(&IggyError::TransientNotAccepted);
-        };
+        }
         // Held before the share of its partition and the cap of the shard are
         // checked, so its messages count in neither while it waits. Never
         // refused: a producer answered as not accepted sends all of them
@@ -984,7 +982,6 @@ where
                 object: window.sequence,
                 object_id: window.id,
                 bytes,
-                created_revision,
                 batch,
                 blob_checksum,
             },
@@ -1974,8 +1971,9 @@ where
     /// with them the later sends of the same partitions. A later send that
     /// committed would sit ahead of the earlier one its producer sends
     /// again. A partition created anew since the object was sealed belongs
-    /// to another topic: of its sends only those of the one before are
-    /// answered, and the proof rows of the one before are not sealed again.
+    /// to another topic. The sends of the one before were answered when it
+    /// was dropped, so those of the new one keep waiting, and the proof rows
+    /// of the one before are not sealed again.
     fn fail_fresh_object(&self, sequence: u64) -> Option<ClosedObject> {
         let object = self.take_settled_fresh_object(sequence, false)?;
         let since = object
@@ -1994,37 +1992,8 @@ where
             }
         }
         for (namespace, created_revision) in &object.partitions {
-            let anew = created_anew(namespace, *created_revision);
-            let denied = self
-                .fresh_writes
-                .staged
-                .borrow_mut()
-                .get_mut(namespace)
-                .map(|queue| {
-                    let first = queue.partition_point(|send| send.object < sequence);
-                    let mut denied = queue.split_off(first);
-                    if anew {
-                        let (before, kept): (VecDeque<_>, VecDeque<_>) = denied
-                            .into_iter()
-                            .partition(|send| send.created_revision == *created_revision);
-                        queue.extend(kept);
-                        denied = before;
-                    }
-                    denied
-                });
-            for send in denied.into_iter().flatten() {
-                if anew {
-                    self.release_staged_send(*namespace, send.bytes);
-                    self.answer_refused_staged_send(
-                        *namespace,
-                        send.object_id,
-                        send.request.header(),
-                        send.reply,
-                        &IggyError::TransientNotAccepted,
-                    );
-                } else {
-                    self.deny_staged_send(*namespace, send);
-                }
+            if !created_anew(namespace, *created_revision) {
+                self.deny_sends_of(*namespace, sequence);
             }
         }
         Some(object)
@@ -2050,11 +2019,7 @@ where
                     .then(|| partition.has_request_room())
             });
             let Some(room) = room else {
-                let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
-                let dropped = fresh.staged.borrow_mut().remove(&namespace);
-                for send in dropped.into_iter().flatten() {
-                    self.deny_staged_send(namespace, send);
-                }
+                self.deny_staged_fresh_sends(namespace);
                 return;
             };
             let send = {
@@ -2162,6 +2127,17 @@ where
             self.fresh_writes.uploads_in_flight.get(),
             self.fresh_writes.staged_sends.get(),
         );
+    }
+
+    /// Answer every waiting send of `namespace` as not accepted, with the
+    /// sends held behind them, for a partition that no longer takes them.
+    pub(crate) fn deny_staged_fresh_sends(&self, namespace: IggyNamespace) {
+        let fresh = &self.fresh_writes;
+        let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
+        let dropped = fresh.staged.borrow_mut().remove(&namespace);
+        for send in dropped.into_iter().flatten() {
+            self.deny_staged_send(namespace, send);
+        }
     }
 
     /// A waiting send of `namespace` left: its bytes no longer count.

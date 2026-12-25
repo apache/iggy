@@ -666,48 +666,14 @@ async fn given_an_object_the_store_fails_for_good_when_its_sends_and_the_later_o
     assert_eq!(committed_sends(&owner), 0);
 }
 
-/// A partition created in place of a deleted one belongs to another topic.
-/// The store failing for good an object of the deleted one answers the sends
-/// of that one, and the sends of the new one still commit.
+/// Sends of a partition wait for their objects while the partition is
+/// deleted and created anew within one tick. They are answered as not
+/// accepted when it is dropped, so the first send of the new partition
+/// claims the offset it commits at and does not wait behind them. The store
+/// failing an object of the deleted partition for good leaves the send of
+/// the new one waiting for its own.
 #[compio::test]
-async fn given_a_replaced_partition_when_the_store_fails_an_object_of_the_one_before_should_commit_the_sends_of_the_new_one()
- {
-    let directory = tempfile::tempdir().unwrap();
-    let replacement = tempfile::tempdir().unwrap();
-    let owner = Box::pin(placing_owner(directory.path())).await;
-    let uploader = GatedUploader::new();
-    owner.set_fresh_uploader(Some(uploader.clone()));
-    owner.set_fresh_upload_pace(Duration::ZERO, 2);
-
-    pumped(&owner, async {
-        let deleted = submit_send(&owner, 1, 100);
-        until(&owner, |_| uploader.started() == 1).await;
-        let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
-        let replacing = submit_send_of(&owner, created_revision, 2, 100).await;
-        until(&owner, |_| uploader.started() == 2).await;
-
-        for (attempt, started) in [(0, 3), (2, 4)] {
-            uploader.settle(attempt, false);
-            until(&owner, |_| uploader.started() == started).await;
-        }
-        uploader.settle(3, false);
-        until(&owner, |_| !deleted.is_empty()).await;
-        assert!(replacing.is_empty(), "the send of the new partition waits");
-
-        uploader.settle(1, true);
-        until(&owner, |_| !replacing.is_empty()).await;
-    })
-    .await;
-
-    assert_eq!(committed(&owner, namespace()), 1);
-}
-
-/// A later send of the deleted partition, in an object the store takes,
-/// would commit ahead of the earlier one its producer sends again. It is
-/// answered with the object the store failed, and the send of the new
-/// partition still commits.
-#[compio::test]
-async fn given_a_replaced_partition_when_the_store_fails_an_object_of_the_one_before_should_answer_its_later_sends_too()
+async fn given_sends_waiting_for_their_objects_when_their_partition_is_replaced_within_a_tick_should_answer_them_and_claim_the_offsets_of_the_new_one()
  {
     let directory = tempfile::tempdir().unwrap();
     let replacement = tempfile::tempdir().unwrap();
@@ -716,46 +682,132 @@ async fn given_a_replaced_partition_when_the_store_fails_an_object_of_the_one_be
     owner.set_fresh_uploader(Some(uploader.clone()));
     owner.set_fresh_upload_pace(Duration::ZERO, 3);
 
-    pumped(&owner, async {
+    let created_revision = pumped(&owner, async {
         let failed = submit_send(&owner, 1, 100);
         until(&owner, |_| uploader.started() == 1).await;
-        let later = submit_send(&owner, 2, 100);
+        let stored = submit_send(&owner, 2, 100);
         until(&owner, |_| uploader.started() == 2).await;
         let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
-        let replacing = submit_send_of(&owner, created_revision, 3, 100).await;
-        until(&owner, |_| uploader.started() == 3).await;
         assert!(
-            failed.is_empty() && later.is_empty(),
-            "the sends of the deleted partition wait for their objects"
+            not_accepted(&failed) && not_accepted(&stored),
+            "the sends of the deleted partition are answered when it is dropped"
         );
 
+        let replacing = submit_send_of(&owner, created_revision, 3, 100).await;
+        until(&owner, |_| uploader.started() == 3).await;
         for (attempt, started) in [(0, 4), (3, 5)] {
             uploader.settle(attempt, false);
             until(&owner, |_| uploader.started() == started).await;
         }
         uploader.settle(4, false);
-        until(&owner, |_| !failed.is_empty()).await;
-        assert!(
-            !later.is_empty(),
-            "the later send of the deleted partition is answered with it"
-        );
+        until(&owner, |owner| owner.metrics().fresh_uploads_value().1 == 1).await;
         assert!(replacing.is_empty(), "the send of the new partition waits");
 
-        uploader.settle(1, true);
         uploader.settle(2, true);
         until(&owner, |_| !replacing.is_empty()).await;
+        uploader.settle(1, true);
+        until(&owner, |owner| owner.metrics().fresh_uploads_value().0 == 2).await;
+        created_revision
     })
     .await;
 
     assert_eq!(committed(&owner, namespace()), 1);
+    let index = stored_index(&uploader, 2).await;
+    let row = index.partition(namespace().inner()).unwrap();
+    assert_eq!(row.created_revision, created_revision);
+    assert_eq!(
+        row.claimed_first_offset, 0,
+        "the send of the new partition claims the offset it commits at"
+    );
+}
+
+/// The store failing for good an object of a deleted partition, which
+/// carries proof rows of that partition, puts no proof row in a later object
+/// again: neither those rows nor the rows of the partition created in its
+/// place that a stored object carries already.
+#[compio::test]
+async fn given_a_replaced_partition_when_the_store_fails_an_object_with_proof_rows_of_the_one_before_should_not_seal_rows_again()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 2);
+
+    let created_revision = pumped(&owner, async {
+        let committed_before = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        uploader.settle(0, true);
+        until(&owner, |_| !committed_before.is_empty()).await;
+        // Its object carries the proof row of the send that committed.
+        let _deleted = submit_send(&owner, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
+
+        // The second object of the new partition carries the proof row of
+        // the send in the first.
+        for (request, attempt) in [(3, 2), (4, 3)] {
+            let replacing = submit_send_of(&owner, created_revision, request, 100).await;
+            until(&owner, |_| uploader.started() == attempt + 1).await;
+            uploader.settle(attempt, true);
+            until(&owner, |_| !replacing.is_empty()).await;
+        }
+        for (attempt, started) in [(1, 5), (4, 6)] {
+            uploader.settle(attempt, false);
+            until(&owner, |_| uploader.started() == started).await;
+        }
+        uploader.settle(5, false);
+        until(&owner, |owner| owner.metrics().fresh_uploads_value().1 == 1).await;
+
+        let replacing = submit_send_of(&owner, created_revision, 5, 100).await;
+        until(&owner, |_| uploader.started() == 7).await;
+        uploader.settle(6, true);
+        until(&owner, |_| !replacing.is_empty()).await;
+        created_revision
+    })
+    .await;
+
+    assert_eq!(committed(&owner, namespace()), 3);
+    let index = stored_index(&uploader, 6).await;
+    let row = index.partition(namespace().inner()).unwrap();
+    assert_eq!(row.created_revision, created_revision);
+    assert_eq!(
+        index
+            .proofs_of(row)
+            .iter()
+            .map(|proof| proof.base_offset)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "only the proof row of the new partition that no stored object carries"
+    );
+}
+
+/// Whether `answer` holds the answer to a send refused as not accepted.
+fn not_accepted(answer: &Receiver<Option<Message<GenericHeader>>>) -> bool {
+    answer.try_recv().ok().flatten().is_some_and(|reply| {
+        reply
+            .try_into_typed::<ReplyHeader>()
+            .is_ok_and(|reply| reply.header().status == IggyError::TransientNotAccepted.as_code())
+    })
+}
+
+/// The index of the object of the attempt `attempt`, which the store took.
+async fn stored_index(uploader: &GatedUploader, attempt: usize) -> FreshIndex {
+    let id = uploader.object_id(attempt);
+    let store = uploader.uploader.executor().store();
+    let key = layout().fresh_key(id);
+    let size = store.head(&key).await.unwrap().size;
+    let bytes = store.get_range(&key, 0..size).await.unwrap().bytes;
+    FreshIndex::decode(&bytes, FreshObjectId::from_raw(id)).unwrap()
 }
 
 /// Delete the partition [`namespace`] the way a delete of its topic does,
 /// and mount the partition of a topic created anew in its place, with its
 /// segment files under `directory`. Returns the revision it was created at.
 ///
-/// Both land between two ticks of the shard, so the sends of the deleted
-/// partition still wait for their objects.
+/// Both land between two ticks of the shard, so no tick finds the namespace
+/// without a partition.
 async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
     let partitions = owner.plane.partitions();
     let created_revision = partitions
