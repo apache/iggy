@@ -698,6 +698,12 @@ func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code comm
 	}
 	frame := append(reserveHeader(nil), body...)
 	c.mtx.Lock()
+	// The epoch changes only under mtx, so a call that a sign-in or a logout
+	// ended never stamps the session that replaced its own.
+	if ended := c.callEpoch(ctx).err(); ended != nil {
+		c.mtx.Unlock()
+		return nil, ended
+	}
 	fence := c.sessionFence
 	bound := c.session.Bound() && code != command.BindSessionCode
 	err := vsr.StampRequestHeader(c.session, uint32(code), frame)

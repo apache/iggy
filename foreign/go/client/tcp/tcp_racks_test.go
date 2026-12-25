@@ -130,6 +130,77 @@ func TestRackCache_HandsEachLookupToOneCallerPerTTL(t *testing.T) {
 	assert.False(t, racks.claimTopic(key, now))
 }
 
+func TestRackCache_OwesARefreshOnlyWhileALookupIsDue(t *testing.T) {
+	key := testTopicKey(t)
+	other := topicKey{stream: key.stream, topic: "other"}
+	now := time.Now()
+	empty := &rackCache{}
+	assert.True(t, empty.refreshDue(testRack, key, now))
+	require.True(t, empty.claimNodes(now))
+	assert.False(t, empty.refreshDue(testRack, key, now), "another caller looks the racks up, and no node is known in the rack")
+
+	racks := testRacks(t)
+	require.True(t, racks.claimNodes(now))
+	require.True(t, racks.claimTopic(key, now))
+	assert.False(t, racks.refreshDue(testRack, key, now))
+	assert.True(t, racks.refreshDue(testRack, other, now), "a topic not listed yet")
+	assert.False(t, racks.refreshDue("zone-d", other, now), "no node in the rack, so no in-sync replicas to list")
+	assert.True(t, racks.refreshDue(testRack, key, now.Add(racksTTL)))
+}
+
+func TestRackCache_ServesAKeptBalancedSetUntilItOrTheRacksAreDue(t *testing.T) {
+	key := testTopicKey(t)
+	now := time.Now()
+	racks := testRacks(t)
+	require.True(t, racks.claimNodes(now))
+	_, cached := racks.cachedBalanced(key, 4, now)
+	assert.False(t, cached)
+	balanced := racks.balancedPartitions(testRack, key, 4, now, func(uint32) (uint8, bool) { return 1, true })
+
+	kept, cached := racks.cachedBalanced(key, 4, now)
+	assert.True(t, cached)
+	assert.Equal(t, balanced, kept)
+	_, cached = racks.cachedBalanced(key, 5, now)
+	assert.False(t, cached)
+	_, cached = racks.cachedBalanced(key, 4, now.Add(balancedPartitionsTTL))
+	assert.False(t, cached)
+	racks.retryNodes(now.Add(-racksRetry))
+	_, cached = racks.cachedBalanced(key, 4, now)
+	assert.False(t, cached, "the racks of the nodes need a lookup first")
+}
+
+// Once the racks, the in-sync replicas and the balanced set are cached, a
+// read and a balanced send take them without a lookup and without
+// allocating a budget for one.
+func TestRackLookups_ACacheHitAllocatesNothing(t *testing.T) {
+	client, _ := newPipeClient(t)
+	client.config.clientRack = testRack
+	key := testTopicKey(t)
+	now := time.Now()
+	require.True(t, client.racks.claimNodes(now))
+	client.racks.setNodes(map[uint8]string{0: "zone-b", 1: testRack, 2: "zone-b"})
+	require.True(t, client.racks.claimTopic(key, now))
+	client.racks.setTopic(key, map[uint32][]uint8{0: {1, 2}, 1: {1, 2}, 2: {1, 2}, 3: {1, 2}})
+	topic := []byte(key.stream + key.topic)
+	for partition, primary := range map[uint32]uint8{0: 1, 1: 2, 2: 1, 3: 2} {
+		query := routeQuery(topic, partition)
+		_, err := client.acceptLookup(client.sessionFence, string(query), query,
+			iggcon.PartitionRoute{Incarnation: 17, PartitionsCount: 4, PrimaryReplica: primary}, 0)
+		require.NoError(t, err)
+	}
+	ctx := context.Background()
+	require.Equal(t, []uint32{0, 2}, client.balancedPartitions(ctx, key, 4))
+
+	var balanced []uint32
+	allocs := testing.AllocsPerRun(100, func() {
+		client.refreshRacks(ctx, key)
+		balanced = client.balancedPartitions(ctx, key, 4)
+	})
+
+	assert.Zero(t, allocs)
+	assert.Equal(t, []uint32{0, 2}, balanced)
+}
+
 func TestPreferredPartitions_PrefersLocalAndUnknownPrimaries(t *testing.T) {
 	inRack := func(partition uint32) (bool, bool) {
 		switch partition {
@@ -757,6 +828,59 @@ func TestFetchMessages_TheFallbackKeepsTheSlotOfTheReadFromTheReplica(t *testing
 		<-client.deferred
 	}
 	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
+}
+
+// A fetch that waits for a deferred slot while its caller logs out and signs
+// in as another user ends with the error of its sign-in, and its read never
+// goes out under the session of that user.
+func TestFetchMessages_ARackReadEndsWhenItsCallerSignsInAgainWhileItWaits(t *testing.T) {
+	fixture := newRackFixture(t, func(read request) []byte {
+		return replyFrame(vsr.OperationNonReplicated, fetchSectionsOf(t, read))
+	})
+	client := fixture.client
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+	require.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode))
+	for range cap(client.deferred) {
+		client.deferred <- struct{}{}
+	}
+	callCtx, cancel := client.DeferredContext(context.Background(), 5*time.Second)
+	defer cancel()
+	type fetched struct {
+		sections []iggcon.FetchMessagesSection
+		err      error
+	}
+	result := make(chan fetched, 1)
+	go func() {
+		// A target with its incarnation looks no route up, so the fetch waits
+		// for a slot first.
+		strategy := iggcon.OffsetPollingStrategy(5).WithContext(iggcon.PartitionContext{Incarnation: 17})
+		sections, err := client.FetchMessages(callCtx, fixture.streamId, fixture.topicId, fixture.consumer,
+			[]iggcon.FetchMessagesTarget{{PartitionId: 0, Strategy: strategy}}, 10, false, deferredOptions(0, 5*time.Second))
+		result <- fetched{sections: sections, err: err}
+	}()
+
+	require.NoError(t, client.LogoutUser(context.Background()))
+	_, err := client.LoginUser(context.Background(), "other", "password")
+	require.NoError(t, err)
+	// The new session has its links and the route, so only the call keeps
+	// the read off the replica.
+	awaitReplicaLinks(t, fixture.primaryPollFixture)
+	key := testTopicKey(t)
+	_, err = client.partitionRoutes(context.Background(), []byte(key.stream+key.topic), []uint32{0})
+	require.NoError(t, err)
+	for range cap(client.deferred) {
+		<-client.deferred
+	}
+
+	select {
+	case outcome := <-result:
+		require.ErrorIs(t, outcome.err, ierror.ErrUnauthenticated)
+		assert.Nil(t, outcome.sections)
+	case <-time.After(managedLinkTestBudget):
+		t.Fatal("the fetch did not end")
+	}
+	assert.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode))
+	assert.Zero(t, fixture.requests(2, command.FetchMessagesCode))
 }
 
 // A section that the replica refuses pauses only its partition, and its

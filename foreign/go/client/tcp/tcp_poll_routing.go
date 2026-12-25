@@ -301,8 +301,7 @@ func (p *pollRouter) staleLocked(route pollRoute) (routeHint, bool) {
 
 // consumerRoute returns the route of the partition that query names, cached or
 // looked up. An ended caller epoch prevents the partition request from being
-// stamped under a later sign-in. The epoch checks between lookup steps do not
-// fence the auxiliary roster reads themselves.
+// stamped under a later sign-in.
 func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ pollRoute, err error) {
 	if len(query) < partitionIdSize {
 		return pollRoute{}, ierror.ErrInvalidCommand

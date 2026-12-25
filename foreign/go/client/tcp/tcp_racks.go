@@ -127,11 +127,13 @@ func (c *IggyTcpClient) mayReadReplica(fetch fetchRequest) bool {
 // fetchFromReplica sends fetch once as a FetchMessagesFromReplica to
 // replica, under the deferred slot that the caller holds for the whole fetch.
 // A section that the replica refuses pauses only its partition, whose route
-// stays, because the primary did not move.
+// stays, because the primary did not move. A sign-in or a logout of the
+// caller since the call started ends it with the error of its epoch.
 func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest, replica uint8) ([]byte, []iggcon.FetchMessagesSection, error) {
 	if err := c.clientDown(); err != nil {
 		return nil, nil, err
 	}
+	epoch := c.callEpoch(ctx)
 	c.mtx.Lock()
 	fence := c.sessionFence
 	bound := c.session.Bound()
@@ -145,7 +147,13 @@ func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest
 	if link == nil {
 		return nil, nil, ierror.ErrTransientNotAccepted
 	}
+	if ended := epoch.err(); ended != nil {
+		return nil, nil, ended
+	}
 	if err := c.bindLink(ctx, link); err != nil {
+		if ended := epoch.err(); ended != nil {
+			return nil, nil, ended
+		}
 		if isSessionError(err) {
 			c.recoverSession(fence)
 		}
@@ -161,6 +169,9 @@ func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest
 	// metadata that the session saw.
 	reply, err := c.readOnLink(ctx, link, command.FetchMessagesFromReplicaCode, attempt.data[vsr.HeaderSize:],
 		&iggcon.PartitionContext{MetadataOp: c.metadataWatermark.Load()})
+	if ended := epoch.err(); ended != nil {
+		return nil, nil, ended
+	}
 	if err != nil {
 		// A StaleClient refusal closed only this link, and its next bind
 		// decides, as for a route lookup.
@@ -207,7 +218,7 @@ const (
 // started at started under the session of fence.
 func (c *IggyTcpClient) replicaFailureOf(ctx context.Context, fence uint64, started time.Time, err error) replicaFailure {
 	if errors.Is(err, ierror.ErrClientShutdown) || errors.Is(err, ierror.ErrNotConnected) ||
-		errors.Is(ctx.Err(), context.Canceled) || c.clientDown() != nil {
+		errors.Is(ctx.Err(), context.Canceled) || c.clientDown() != nil || c.callEpoch(ctx).over() {
 		return replicaFailureEnds
 	}
 	c.mtx.Lock()
@@ -267,6 +278,9 @@ func (c *IggyTcpClient) balancedPartitions(ctx context.Context, key topicKey, co
 	if rack == "" {
 		return nil
 	}
+	if balanced, cached := c.racks.cachedBalanced(key, count, time.Now()); cached {
+		return balanced
+	}
 	refresh, cancel := context.WithTimeout(ctx, racksRefreshBudget)
 	awaitLookup(refresh, c.lookUpNodeRacks(refresh))
 	cancel()
@@ -284,6 +298,9 @@ func (c *IggyTcpClient) balancedPartitions(ctx context.Context, key topicKey, co
 // does not take the deadline of the call. The call then reads with the last
 // known racks.
 func (c *IggyTcpClient) refreshRacks(ctx context.Context, key topicKey) {
+	if !c.racks.refreshDue(c.config.clientRack, key, time.Now()) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, racksRefreshBudget)
 	defer cancel()
 	awaitLookup(ctx, c.lookUpNodeRacks(ctx))
@@ -507,12 +524,48 @@ func (r *rackCache) retryNodes(now time.Time) {
 func (r *rackCache) hasRack(rack string) bool {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
+	return r.hasRackLocked(rack)
+}
+
+func (r *rackCache) hasRackLocked(rack string) bool {
 	for _, nodeRack := range r.nodes {
 		if nodeRack == rack {
 			return true
 		}
 	}
 	return false
+}
+
+// refreshDue reports whether a client in rack that reads the topic owes a
+// rack lookup at now: of the racks of the nodes, or of the in-sync replicas
+// of the topic while a node sits in rack. A lookup that another caller
+// claimed is not owed, so a steady read takes one lock and returns.
+func (r *rackCache) refreshDue(rack string, key topicKey, now time.Time) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	if !held(r.nodesDue, now) {
+		return true
+	}
+	if !r.hasRackLocked(rack) {
+		return false
+	}
+	topic := r.topics[key]
+	return topic == nil || !held(topic.inSyncDue, now)
+}
+
+// cachedBalanced is the set of a topic of count that balancedPartitions last
+// kept, while neither it nor the racks of the nodes are due.
+func (r *rackCache) cachedBalanced(key topicKey, count uint32, now time.Time) ([]uint32, bool) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	if !held(r.nodesDue, now) {
+		return nil, false
+	}
+	topic := r.topics[key]
+	if topic == nil || topic.balanced == nil || topic.balanced.count != count || !now.Before(topic.balanced.due) {
+		return nil, false
+	}
+	return topic.balanced.partitions, true
 }
 
 // claimTopic reports whether the in-sync replicas of the topic need a
@@ -675,9 +728,15 @@ func preferredPartitions(count uint32, inRack func(uint32) (local, known bool)) 
 
 // claim takes the due lookup of due, which is then due again after racksTTL.
 func claim(due *time.Time, now time.Time) bool {
-	if !due.IsZero() && now.Before(*due) {
+	if held(*due, now) {
 		return false
 	}
 	*due = now.Add(racksTTL)
 	return true
+}
+
+// held reports whether a lookup of due is not owed at now: it is fresh, or
+// another caller claimed it.
+func held(due, now time.Time) bool {
+	return !due.IsZero() && now.Before(due)
 }
