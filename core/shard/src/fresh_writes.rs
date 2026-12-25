@@ -278,7 +278,8 @@ struct ClosedObject {
     /// created in place of a deleted one takes the namespaces of its
     /// partitions.
     partitions: BTreeMap<IggyNamespace, u64>,
-    /// The proof rows it carries, by partition.
+    /// The proof rows it carries, by partition, in the order of their
+    /// namespaces and one entry for each.
     proofs: Vec<CarriedProofs>,
     /// When the oldest of those rows began to wait, on the bus's monotonic
     /// clock.
@@ -567,11 +568,14 @@ impl FreshWrites {
         self.closed
             .borrow()
             .values()
-            .flat_map(|object| &object.proofs)
-            .filter(|carried| {
-                carried.namespace == namespace
-                    && carried.created_revision == cursor.created_revision
+            .filter_map(|object| {
+                let carried = object
+                    .proofs
+                    .binary_search_by_key(&namespace, |carried| carried.namespace)
+                    .ok()?;
+                object.proofs.get(carried)
             })
+            .filter(|carried| carried.created_revision == cursor.created_revision)
             .map(|carried| carried.first)
             .fold(cursor.next_to_seal, u64::min)
     }
@@ -1094,6 +1098,8 @@ where
             }
             return false;
         };
+        // In the namespace order of `candidates`, which `unstored_from`
+        // searches by.
         let proofs = sealed
             .iter()
             .filter_map(|partition| {
