@@ -475,6 +475,10 @@ where
     /// partitions. Only it and the shards above it report to the rounds. On
     /// a node that keeps its partitions off shard 0, an offset store whose
     /// reply waits for a round so does not wait for the metadata plane there.
+    /// The round shard owns partitions, so a round puts its objects in a job
+    /// class of its own, [`iggy_object_store::TierJobClass::PositionsUpload`],
+    /// and a round of many logs does not delay the fresh uploads of its
+    /// producers.
     #[must_use]
     pub const fn geo_round_shard(&self) -> u16 {
         self.partition_shards.first_owner()

@@ -466,7 +466,10 @@ pub struct TierJobsConfig {
     #[config_env(leaf)]
     pub upload_bytes: IggyByteSize,
     /// Uploads of fresh objects, which producers wait for. They have slots
-    /// of their own, so they never wait behind a segment upload.
+    /// of their own, so they never wait behind a segment upload. The puts of
+    /// the consumer positions of geo logs, which offset stores wait for, have
+    /// as many slots again, apart from these, so a round that stores many
+    /// logs does not delay producers.
     #[serde(default = "default_fresh_uploads")]
     pub fresh_uploads: u32,
     /// Readahead that no poll waits for yet.

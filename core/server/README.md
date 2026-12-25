@@ -1517,12 +1517,13 @@ makes every shard of a multi-replica node refuse new stores with 58
 started in the last `[geo] consumer_offset_upload_interval` (50 ms by
 default) starts one at once, and the stores that arrive meanwhile share the
 next one, so a busy log costs one put an interval and not one a store. The
-puts take the fresh upload slots of the round shard
-(`[tiered_storage.jobs] fresh_uploads`), so they never wait for an idle
-shard. A put that fails is tried again in a later round, after a wait that
-doubles from twice the interval up to a second. A store whose position is
-not stored within 10 seconds, or whose partition stops being led here, is
-answered with
+puts take upload slots of their own on the round shard, as many as
+`[tiered_storage.jobs] fresh_uploads`, so they never wait for an idle shard,
+and a round that stores many logs does not delay the fresh uploads that the
+producers on that shard wait for. A put that fails is tried again in a later
+round, after a wait that doubles from twice the interval up to a second. A
+store whose position is not stored within 10 seconds, or whose partition
+stops being led here, is answered with
 `TransientNotCommitted` (57): its commit stands, and the SDK sends the same
 request again, which the partition answers from its dedup table and which
 waits again, on the current primary. `disabled` answers these stores at the

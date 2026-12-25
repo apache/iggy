@@ -1904,9 +1904,11 @@ handshake_grace = "10 s"
 # and at least 16 MiB/s in all. Polls that read from the store are demand
 # fetches, and readahead ('read_ahead') takes the speculative fetch caps.
 # 'fresh_uploads' are the uploads that producers of geo topics wait for. They
-# have slots of their own and never wait behind 'uploads'. Housekeeping jobs,
-# such as sweeps and the merges of long-term segments, start only while no
-# fetch or upload waits.
+# have slots of their own and never wait behind 'uploads'. The puts of the
+# consumer positions of geo topics, which offset stores wait for, have as many
+# slots again, apart from them, so a round that stores many logs does not
+# delay producers. Housekeeping jobs, such as sweeps and the merges of
+# long-term segments, start only while no fetch or upload waits.
 # 'second_attempts' are the second attempts at slow create-only puts that run
 # at once (see 'second_attempt_after'). They take no slot of 'fresh_uploads',
 # and a slow put that finds none free waits for its first attempt.
