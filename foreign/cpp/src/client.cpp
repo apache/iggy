@@ -17,6 +17,9 @@
  * under the License.
  */
 
+#include <algorithm>
+#include <cctype>
+
 #include "iggy.hpp"
 
 namespace iggy {
@@ -1005,8 +1008,9 @@ IggyBlockingClient::Builder &IggyBlockingClient::Builder::WithNoDelay() {
 }
 
 IggyBlockingClient::Builder &IggyBlockingClient::Builder::WithClientRack(std::string rack) {
-    if (rack.empty()) {
-        throw IggyException("Client rack cannot be empty");
+    const auto is_space = [](const unsigned char character) { return std::isspace(character) != 0; };
+    if (std::all_of(rack.begin(), rack.end(), is_space)) {
+        throw IggyException("Client rack cannot be empty or whitespace-only");
     }
     client_rack_ = std::move(rack);
     return *this;

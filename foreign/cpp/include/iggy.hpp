@@ -10004,7 +10004,7 @@ class IggyBlockingClient::Builder final {
      *
      * @param rack Rack or zone name.
      * @return Reference to this builder.
-     * @throws IggyException if @p rack is empty.
+     * @throws IggyException if @p rack is empty or whitespace-only.
      */
     Builder &WithClientRack(std::string rack);
 

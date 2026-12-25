@@ -838,6 +838,11 @@ TEST(IggyBlockingClientBuilderTest, RejectsEmptyClientRack) {
     EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack(""), iggy::IggyException);
 }
 
+TEST(IggyBlockingClientBuilderTest, RejectsWhitespaceOnlyClientRack) {
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("   "), iggy::IggyException);
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("\t\n"), iggy::IggyException);
+}
+
 TEST(IggyBlockingClientBuilderTest, RejectsEmptyTlsSettings) {
     EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithTlsDomain(""), iggy::IggyException);
     EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithTlsCaFile(""), iggy::IggyException);
