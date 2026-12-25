@@ -139,7 +139,7 @@ pub async fn handle(
             let keeps_metadata = coordination.is_some() || bridge.serves_consumer_offsets();
             let (mut topics, planned) = plan(&request, &targets, keeps_metadata);
             let access = commit_access(principal);
-            let planned = admit(bridge, &access, &request, planned, &mut topics, &calls).await;
+            let planned = admit(bridge, access, &request, planned, &mut topics, &calls).await;
             if let Some(principal) = principal {
                 log_refusal(principal, &request, &topics);
             }
@@ -225,7 +225,7 @@ fn offset_record(
 /// clients retry, where the topic's ids are not known.
 async fn admit<'a>(
     bridge: &IggyBridge,
-    access: &CommitAccess,
+    access: CommitAccess<'_>,
     request: &OffsetCommitRequest,
     planned: Vec<Planned<'a>>,
     topics: &mut [OffsetCommitResponseTopic],
@@ -936,7 +936,7 @@ mod tests {
 
         let principal = on_stream_1();
         let access = commit_access(Some(&principal));
-        let admitted = admit(&bridge, &access, &request, planned, &mut topics, &calls).await;
+        let admitted = admit(&bridge, access, &request, planned, &mut topics, &calls).await;
 
         assert_eq!(
             admitted

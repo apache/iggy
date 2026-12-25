@@ -324,17 +324,30 @@ The gateway serves every other request without a check of the principal. `Produc
 `manage_streams`. It can use every consumer group, commit offsets and read the log directories. A gateway
 whose listeners all name nobody checks no request.
 
-If the gateway did not read the permissions at the login, it refuses the requests of the table too. Two
-answers differ, because a client gives up after a refusal. If the gateway follows Iggy's metadata change
-log, the requests of a consumer group and `OffsetCommit` answer `COORDINATOR_LOAD_IN_PROGRESS` (14). The
-log shows the permissions within about a second. A missing topic in `Metadata` answers
-`UNKNOWN_TOPIC_OR_PARTITION` (3).
+If the gateway did not read the permissions at the login, it refuses the requests of the table too. Some
+answers differ, because a client gives up after a refusal:
+
+- `JoinGroup`, `Heartbeat`, `LeaveGroup`, `DescribeGroups`, `ListGroups` and `OffsetCommit` answer
+  `COORDINATOR_LOAD_IN_PROGRESS` (14) while the gateway follows Iggy's metadata change log. The log
+  shows the permissions within about a second.
+- `SyncGroup` answers `REBALANCE_IN_PROGRESS` (27) in the same case, and the member joins again. The
+  Java consumer throws an exception when `SyncGroup` answers 14.
+- A missing topic in `Metadata` answers `UNKNOWN_TOPIC_OR_PARTITION` (3).
+
+`DeleteGroups` and `OffsetDelete` need the global `manage_topics` or `manage_streams`, so they answer 30
+in this case too.
 
 A refusal of Iggy itself is another case. Iggy reports each missing permission as `IggyError::Unauthorized`
 (41). The calls of the gateway run as the bridge's user, so this error is about that user and not about the
-principal. `bridge/error.rs` maps it to 29, and the deletion of a group or of its offsets answers 30. Once
-requests run as the principal, the gateway must pick the code by the operation. The error of Iggy does not
-tell a topic, a group and the cluster apart.
+principal. `bridge/error.rs` maps it to 29, which `OffsetDelete` answers for each partition too. Two
+requests answer it in their own way:
+
+- `DeleteGroups` answers 30 for the group.
+- `DescribeLogDirs` leaves out a topic that the bridge user may not read. If Iggy refuses the list of
+  topics, it answers 56 for the log directory.
+
+Once requests run as the principal, the gateway must pick the code by the operation. The error of Iggy does
+not tell a topic, a group and the cluster apart.
 
 Iggy's data-plane permission checks read the local shard's view, so a permission revocation is visible on
 the control plane immediately and on the data plane only after that shard applies it. Say so in the README
@@ -424,8 +437,8 @@ refused there too. Only a gateway whose listeners all name nobody leaves those r
 The principal a certificate yields is the same `AuthenticatedPrincipal` a SASL login yields, with its
 permissions read at admission. It is a snapshot. Unlike a SASL login, it is read again for each
 connection, because the credential cache answers SASL logins only. The Iggy node that answers the read can
-be behind the others. So the connection compares the permissions with the metadata change log before the
-first request.
+be behind the others. So the connection compares the permissions with the metadata change log, once the
+gateway read that log after the lookup.
 Nothing acts as it on the data plane yet ([#4518](https://github.com/apache/iggy/issues/4518)).
 
 The snapshot follows Iggy's metadata change log when the bridge's Iggy user can read it, which needs root

@@ -198,7 +198,9 @@ impl PermissionBoard {
     /// node it read shows it.
     #[must_use]
     pub fn read_since(&self, at: Instant) -> bool {
-        self.fresh_until.load(Ordering::Acquire) >= self.since_start(at + FRESH_FOR)
+        let fresh_until = self.fresh_until.load(Ordering::Acquire);
+        // An `at` from long before the board counts as 0 too, and so would match no read at all.
+        fresh_until != 0 && fresh_until >= self.since_start(at + FRESH_FOR)
     }
 
     /// Records a read that started at `started` and reached the end of the log.
@@ -2746,6 +2748,24 @@ mod tests {
         assert!(!board.read_since(Instant::now()));
         board.stop_following();
         assert!(!board.read_since(before), "a gap");
+    }
+
+    /// The board counts time from its start, so a time from long before it is 0, as is the mark of
+    /// a board without a read.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_board_without_a_read_should_cover_no_time_from_before_its_start() {
+        let long_before = Instant::now();
+        sleep(FRESH_FOR * 2).await;
+        let board = PermissionBoard::default();
+
+        let never_read = board.read_since(long_before);
+        board.reached_the_end(Instant::now());
+        let read = board.read_since(long_before);
+        board.stop_following();
+
+        assert!(!never_read);
+        assert!(read);
+        assert!(!board.read_since(long_before), "a gap");
     }
 
     /// A node behind the position is no gap: the board misses no change, and only stops following.

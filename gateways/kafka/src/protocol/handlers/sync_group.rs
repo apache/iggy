@@ -27,7 +27,7 @@ use kafka_protocol::messages::{SyncGroupRequest, SyncGroupResponse};
 
 use crate::auth::AuthenticatedPrincipal;
 use crate::error::Result;
-use crate::group::{SyncRequest, SyncResult};
+use crate::group::{SyncRequest, SyncResult, sync_error};
 use crate::protocol::api::{
     API_KEY_SYNC_GROUP, ApiVersionRange, ERROR_INVALID_REQUEST, ERROR_UNSUPPORTED_VERSION,
     GatewayState, HandleOutcome, is_supported_version,
@@ -68,7 +68,10 @@ pub(crate) async fn handle(
         }
     };
     if let Some(code) = group_refusal(state, principal, "SyncGroup", &request.group_id.0) {
-        return respond_or_close(encode_error_response(api_version, code), "SyncGroup");
+        return respond_or_close(
+            encode_error_response(api_version, sync_error(code)),
+            "SyncGroup",
+        );
     }
 
     let sync_request = SyncRequest::from(&request);
@@ -95,4 +98,68 @@ pub fn encode_response(version: i16, result: &SyncResult) -> Result<Bytes> {
 /// Returns an error when `kafka_protocol` cannot encode the response at `version`.
 pub fn encode_error_response(version: i16, error_code: i16) -> Result<Bytes> {
     encode_response(version, &SyncResult::error(error_code))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::BytesMut;
+    use kafka_protocol::messages::GroupId;
+    use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::bridge::IggyBridge;
+    use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
+    use crate::protocol::acl::PrincipalPermissions;
+    use crate::protocol::api::{ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_REBALANCE_IN_PROGRESS};
+
+    /// The other requests of a member answer `COORDINATOR_LOAD_IN_PROGRESS` while the change log
+    /// can still show the permissions of a login. The Java consumer throws on that code in
+    /// `SyncGroup`.
+    #[tokio::test]
+    async fn given_permissions_that_were_not_read_when_syncing_should_make_the_member_join_again() {
+        let bridge = Arc::new(IggyBridge::offline());
+        let state = GatewayState::new(
+            Some(Arc::clone(&bridge)),
+            8 * 1024 * 1024,
+            0,
+            GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+        );
+        let unread = AuthenticatedPrincipal {
+            username: "alice".to_owned(),
+            user: None,
+            permissions: PrincipalPermissions::default(),
+            topic_reads: Arc::default(),
+            permissions_known: false,
+            cached_login: None,
+        };
+
+        let not_following = sync(&state, &unread).await;
+        bridge
+            .permission_board()
+            .show_following_for(Duration::from_hours(1));
+        let following = sync(&state, &unread).await;
+
+        assert_eq!(not_following, ERROR_GROUP_AUTHORIZATION_FAILED);
+        assert_eq!(following, ERROR_REBALANCE_IN_PROGRESS);
+    }
+
+    /// The code that a `SyncGroup` of `principal` gets.
+    async fn sync(state: &GatewayState, principal: &AuthenticatedPrincipal) -> i16 {
+        let version = RANGE.max_version;
+        let mut body = BytesMut::new();
+        SyncGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("orders-app")))
+            .encode(&mut body, version)
+            .unwrap();
+        let mut response = handle(state, Some(principal), version, body.freeze())
+            .await
+            .expect_response("SyncGroup answers");
+        SyncGroupResponse::decode(&mut response, version)
+            .unwrap()
+            .error_code
+    }
 }
