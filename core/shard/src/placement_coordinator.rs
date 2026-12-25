@@ -404,12 +404,15 @@ where
             return;
         }
         let own = consensus.node_id();
-        let away = metadata
-            .mux_stm
-            .streams()
-            .read(|inner| inner.cluster.maintained_nodes() | inner.cluster.leaving_nodes());
-        let is_away = |node: u8| away & 1_u32.checked_shl(u32::from(node)).unwrap_or(0) != 0;
-        if !is_away(own) {
+        let (away, draining) = metadata.mux_stm.streams().read(|inner| {
+            (
+                inner.cluster.maintained_nodes() | inner.cluster.leaving_nodes(),
+                inner.cluster.draining_nodes(),
+            )
+        });
+        let is_in =
+            |nodes: u32, node: u8| nodes & 1_u32.checked_shl(u32::from(node)).unwrap_or(0) != 0;
+        if !is_in(away, own) {
             return;
         }
         let view = consensus.view();
@@ -426,7 +429,7 @@ where
             .nodes()
             .iter()
             .copied()
-            .filter(|node| *node != own && !is_away(*node))
+            .filter(|node| *node != own && !is_in(draining, *node))
             .filter(|node| {
                 observations.iter().any(|peer| {
                     peer.node == *node

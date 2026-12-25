@@ -26,7 +26,8 @@ use crate::stm::stream::StreamsInner;
 use consensus::BootstrapPhase;
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::requests::cluster::{
-    ReportClusterTransitionRequest, WireClusterAction, WirePromoteMetadataVoters,
+    ManageClusterRequest, ReportClusterTransitionRequest, WireClusterAction,
+    WirePromoteMetadataVoters,
 };
 use iggy_common::{IggyError, StorageIncarnation};
 #[cfg(any(test, feature = "simulator"))]
@@ -458,6 +459,61 @@ impl ClusterState {
             })
         };
         self.next_metadata_target_for_action(&action, record.static_roster)
+    }
+
+    /// The metadata voter change that a cancel of a placement in `request`
+    /// must name instead, for the primary to propose: the open change that
+    /// the placement started, or its removal of a voter that confirmed and
+    /// that no cancel undoes. Cancelling the change also stops the placement
+    /// waiting for it in the same step, and is refused once the cut
+    /// committed. A retry of a cancel that committed this way names it again.
+    #[must_use]
+    pub fn placement_voter_change_to_cancel(&self, request: &ManageClusterRequest) -> Option<u64> {
+        let WireClusterAction::CancelOperation { operation_id } = request.action else {
+            return None;
+        };
+        let placement = self.placements.get(&operation_id)?;
+        let change = self
+            .metadata_transitions
+            .values()
+            .rev()
+            // A request id is free again once its records were pruned, so an
+            // older change can carry it. A placement starts its own changes
+            // after its first op.
+            .find(|record| {
+                record.request_id == placement.request_id
+                    && record.operation_id > placement.operation_id
+            })?;
+        let redirected = ManageClusterRequest {
+            action: WireClusterAction::CancelOperation {
+                operation_id: change.operation_id,
+            },
+            ..request.clone()
+        };
+        let redirect = if self.requests.contains_key(&request.request_id) {
+            self.matches_legacy_request(&redirected)
+        } else {
+            let removed = node_mask(&change.source.members) & !node_mask(&change.target.members);
+            placement.is_active() && (change.is_open() || (change.is_confirmed() && removed != 0))
+        };
+        redirect.then_some(change.operation_id)
+    }
+
+    /// Whether a cancel of `request` could race the step that starts the
+    /// voter change of its placement, so it waits until that step leaves the
+    /// metadata pipeline.
+    #[must_use]
+    pub fn placement_cancel_races_voter_change(&self, request: &ManageClusterRequest) -> bool {
+        let WireClusterAction::CancelOperation { operation_id } = request.action else {
+            return false;
+        };
+        !self.requests.contains_key(&request.request_id)
+            && self.placement(operation_id).is_some_and(|placement| {
+                matches!(
+                    placement.phase,
+                    PlacementPhase::AwaitingMetadataMembership { .. }
+                )
+            })
     }
 
     pub(super) fn cancel_metadata_transition(

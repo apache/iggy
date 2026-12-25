@@ -61,7 +61,9 @@
 //! metadata primary, then recovers the geo topics of that cluster and claims
 //! the root, see [`crate::origin_recovery`]. Until then the claimer, and every
 //! node whose metadata holds the topics it restored, checks again every few
-//! seconds.
+//! seconds. The recovery waits for a placement operation or a metadata
+//! voter change to end before it starts, and while it is under way the
+//! metadata primary admits neither.
 
 use crate::origin_recovery::{OriginRecovery, may_recover};
 use crate::shell::{ServerShard, ShellBus, ShellShard};
@@ -77,6 +79,7 @@ use journal::superblock::SuperblockStore;
 use metadata::AppliedFrontier;
 use metadata::change_log::ChangeLog;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::cluster::ClusterState;
 use metadata::stm::stream::{Streams, StreamsInner};
 use partitions::{
     FreshObjectSweeper, FreshObjectUploader, LongTermMerger, LongTermWriter, ManifestPublisher,
@@ -333,6 +336,10 @@ impl<S: ObjectStore> IdentityChecker<S> {
             .recovery
             .as_ref()
             .map(OriginRecovery::retired_cluster_uid);
+        let frontier = metadata.applied_frontier();
+        if let Some(pending) = awaits_recovery(&check, retired, streams) {
+            frontier.set_origin_recovery_pending(pending);
+        }
         if may_recover(
             claimer,
             retired,
@@ -340,18 +347,19 @@ impl<S: ObjectStore> IdentityChecker<S> {
             metadata.is_caught_up_primary(),
         ) && self.recover(shard, cluster_uid).await
         {
+            // The recovery claimed the store, so nothing waits for it even
+            // when the check below does not reach the store.
+            frontier.set_origin_recovery_pending(false);
             check = self.check(cluster_uid, false).await;
         }
         // A node told to recover, or one whose metadata holds topics restored
         // from the cluster its store names, checks again soon. The owner
         // claims the store once it restored them.
-        let awaits_recovery = check.foreign_uid().is_some_and(|found| {
-            retired == Some(found)
-                || metadata
-                    .mux_stm
-                    .streams()
-                    .read(|inner| restores_from(inner, found))
-        });
+        let awaits_recovery = awaits_recovery(&check, retired, streams);
+        if let Some(pending) = awaits_recovery {
+            frontier.set_origin_recovery_pending(pending);
+        }
+        let awaits_recovery = awaits_recovery.unwrap_or_default();
         self.unrestored_claim = check.foreign_uid().filter(|_| !awaits_recovery);
         let verified = matches!(check, IdentityCheck::Verified { .. });
         let delay = self.record(
@@ -476,6 +484,32 @@ impl<S: ObjectStore> IdentityChecker<S> {
             return false;
         };
         let retired_cluster_uid = format!("{:032x}", recovery.retired_cluster_uid());
+        // A placement operation or a voter change can take the metadata lead
+        // from this node, or a node to place the restored topics on. The
+        // metadata primary admits none once the recovery runs, but one it
+        // admitted before can still wait in the pipeline.
+        let metadata = shard.plane.metadata();
+        if let Some(operation_id) = metadata
+            .mux_stm
+            .streams()
+            .read(|inner| open_cluster_change(&inner.cluster))
+        {
+            info!(
+                root = self.layout.root(),
+                retired_cluster_uid,
+                operation_id,
+                "the recovery of the retired cluster waits for cluster operation {operation_id} to end"
+            );
+            return false;
+        }
+        if metadata.has_pending_cluster_change() {
+            info!(
+                root = self.layout.root(),
+                retired_cluster_uid,
+                "the recovery of the retired cluster waits for a cluster change in the metadata pipeline to commit"
+            );
+            return false;
+        }
         info!(
             root = self.layout.root(),
             retired_cluster_uid,
@@ -695,6 +729,36 @@ fn log_unclaimed_root(root: &str, cluster_uid: &str, claimer: Option<u8>, was_ve
     }
 }
 
+/// A placement operation or a metadata voter change that is under way.
+fn open_cluster_change(cluster: &ClusterState) -> Option<u64> {
+    cluster
+        .active_placements()
+        .next()
+        .map(|record| record.operation_id)
+        .or_else(|| {
+            cluster
+                .metadata_transition()
+                .map(|record| record.operation_id)
+        })
+}
+
+/// Whether the geo topics of the cluster that `check` found in the store wait
+/// for an origin recovery: this node recovers that cluster, `retired`, or
+/// holds topics restored from it. `None` when the check did not reach the
+/// store.
+fn awaits_recovery(
+    check: &IdentityCheck,
+    retired: Option<u128>,
+    streams: &Streams,
+) -> Option<bool> {
+    if let IdentityCheck::Unreachable(_) = check {
+        return None;
+    }
+    Some(check.foreign_uid().is_some_and(|found| {
+        retired == Some(found) || streams.read(|inner| restores_from(inner, found))
+    }))
+}
+
 /// Whether committed metadata holds a geo topic restored from the store of
 /// `cluster_uid`.
 fn restores_from(inner: &StreamsInner, cluster_uid: u128) -> bool {
@@ -801,6 +865,9 @@ mod tests {
     use bytes::Bytes;
     use futures::executor::block_on;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::cluster::{
+        ManageClusterRequest, ManageClusterResolvedRequest, WireClusterAction,
+    };
     use iggy_binary_protocol::requests::topics::{
         CreateTopicRequest, CreateTopicWithAssignmentsRequest,
     };
@@ -1358,6 +1425,74 @@ mod tests {
             IdentityCheck::run(&shared, &layout(), OURS, false, Some(1)).await,
             IdentityCheck::Verified { claimed: false }
         ));
+    }
+
+    #[test]
+    fn given_each_check_when_deciding_whether_a_recovery_waits_should_follow_the_retired_cluster_and_its_restores()
+     {
+        let bus = SpyBus::default();
+        let shard = test_shard(&bus, 1, 3, 1);
+        let mux_stm = &shard.plane.metadata().mux_stm;
+        let streams = mux_stm.streams();
+        let theirs = IdentityCheck::Foreign(Some(THEIRS));
+        let outage = IdentityCheck::Unreachable(ObjectStoreError::Transport("down".to_owned()));
+
+        assert_eq!(awaits_recovery(&theirs, Some(THEIRS), streams), Some(true));
+        assert_eq!(awaits_recovery(&theirs, Some(OURS), streams), Some(false));
+        assert_eq!(awaits_recovery(&theirs, None, streams), Some(false));
+        assert_eq!(
+            awaits_recovery(&IdentityCheck::Missing, Some(THEIRS), streams),
+            Some(false)
+        );
+        assert_eq!(awaits_recovery(&outage, Some(THEIRS), streams), None);
+        for (request, id) in restore_requests(THEIRS).iter().zip(1..) {
+            mux_stm
+                .update(prepare_message(
+                    Operation::ShadowTopic,
+                    1,
+                    id,
+                    &request.to_bytes(),
+                ))
+                .unwrap();
+        }
+        assert_eq!(
+            awaits_recovery(&theirs, None, streams),
+            Some(true),
+            "a node holding restored topics waits for the claimer too"
+        );
+    }
+
+    #[test]
+    fn given_an_open_maintenance_window_when_a_recovery_would_start_should_wait_for_it() {
+        let bus = SpyBus::default();
+        let shard = test_shard(&bus, 0, 3, 1);
+        let mux_stm = &shard.plane.metadata().mux_stm;
+        let open = || {
+            mux_stm
+                .streams()
+                .read(|inner| open_cluster_change(&inner.cluster))
+        };
+        assert_eq!(open(), None);
+
+        let maintenance = ManageClusterResolvedRequest {
+            static_roster: ROSTER,
+            request: ManageClusterRequest {
+                request_id: 9,
+                expected_revision: 0,
+                action: WireClusterAction::MaintainNode { node: 2 },
+            },
+        };
+        let reply = mux_stm
+            .update(prepare_message(
+                Operation::ManageClusterResolved,
+                1,
+                1,
+                &maintenance.to_bytes(),
+            ))
+            .unwrap();
+
+        assert_eq!(reply.code, 0, "{reply:?}");
+        assert_eq!(open(), Some(1));
     }
 
     #[test]

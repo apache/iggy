@@ -179,6 +179,7 @@ where
                 && (consensus_ready(consensus) || consensus.is_learner())
                 && !consensus.has_untrusted_log()
                 && !consensus.is_transferring()
+                && self.stays_up_for_voter_change(consensus.node_id())
                 && entry_ready
                 && connected.count_ones() as usize >= target_quorum(target),
         );
@@ -217,6 +218,20 @@ where
             });
             peer.answered(now);
         }
+    }
+
+    /// Whether this node, `own`, counts toward the target of a metadata voter
+    /// change. A node that shuts down, or whose maintenance window lets it
+    /// stop, would leave the target short of its quorum right after the cut,
+    /// so the change waits until it is back.
+    fn stays_up_for_voter_change(&self, own: u8) -> bool {
+        !self.is_leaving()
+            && self
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.maintained_nodes() & node_mask(&[own]) == 0)
     }
 
     /// The nodes of `target` that this node has a link to, itself included.
@@ -304,8 +319,12 @@ where
                 return TargetVoters::default();
             }
         }
+        let own = consensus.node_id();
+        let counted = self
+            .stays_up_for_voter_change(own)
+            .then(|| node_mask(&[own]));
         let mut replies = TargetReplies {
-            confirmed: target & node_mask(&[consensus.node_id()]),
+            confirmed: target & counted.unwrap_or_default(),
             ..TargetReplies::default()
         };
         for _ in 0..=FRESH_TARGET_PROBE_WAIT.as_millis() / FRESH_TARGET_PROBE_POLL.as_millis() {

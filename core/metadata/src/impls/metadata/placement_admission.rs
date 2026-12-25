@@ -27,6 +27,7 @@ use consensus::{
 };
 use iggy_binary_protocol::primitives::cluster::{CLUSTER_NODE_SLOTS, WireReachability};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
 use iggy_binary_protocol::{
@@ -127,6 +128,77 @@ where
         } else {
             Ok(())
         }
+    }
+
+    /// Whether a cluster change waits in the metadata pipeline uncommitted,
+    /// or this primary cannot tell. Such a change may have been admitted
+    /// before [`Self::refuse_during_origin_recovery`] began to refuse it.
+    #[must_use]
+    pub fn has_pending_cluster_change(&self) -> bool {
+        self.consensus.as_ref().is_some_and(|consensus| {
+            has_pending(consensus, |header| {
+                header.operation == Operation::ManageClusterResolved
+            })
+            .unwrap_or(true)
+        })
+    }
+
+    /// Name in a cancel of a placement the metadata voter change that the
+    /// placement started, so that both stop in one step, see
+    /// [`crate::stm::cluster::ClusterState::placement_voter_change_to_cancel`].
+    /// A cancel that could commit right after the step that starts the change
+    /// waits for that step.
+    pub(super) fn redirect_placement_cancel(
+        &self,
+        request: &mut ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        let (redirect, races) = self.mux_stm.streams().read(|inner| {
+            let redirect = inner.cluster.placement_voter_change_to_cancel(request);
+            let races =
+                redirect.is_none() && inner.cluster.placement_cancel_races_voter_change(request);
+            (redirect, races)
+        });
+        if let Some(operation_id) = redirect {
+            request.action = WireClusterAction::CancelOperation { operation_id };
+        } else if races {
+            self.check_pending_placement_changes()?;
+        }
+        Ok(())
+    }
+
+    /// Refuse a new placement operation or metadata voter change while this
+    /// node recovers the geo topics of a lost cluster. Only one node may run
+    /// that recovery, and only while it leads the metadata, so such a change
+    /// can stop it for good, or leave a restored topic too few nodes to
+    /// place it on.
+    pub(super) fn refuse_during_origin_recovery(
+        &self,
+        request: &ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        let changes_cluster = matches!(
+            request.action,
+            WireClusterAction::EvacuateNode { .. }
+                | WireClusterAction::RedistributeNodes { .. }
+                | WireClusterAction::ReplaceNode { .. }
+                | WireClusterAction::MaintainNode { .. }
+                | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RemoveMetadataVoter { .. }
+        );
+        if !changes_cluster
+            || !self.applied_frontier.origin_recovery_pending()
+            || self
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.has_request(request.request_id))
+        {
+            return Ok(());
+        }
+        warn!(
+            request_id = request.request_id,
+            "Refusing cluster change {} while geo topics of a lost cluster wait for their recovery from the store",
+            request.request_id
+        );
+        Err(IggyError::ClusterOperationActive)
     }
 
     /// Merge locally published normal views without treating missing reports as
