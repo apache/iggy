@@ -1166,9 +1166,9 @@ stores again each one that a group names and the bucket lost. A record stays whe
 deleted, and goes with the topic's other objects once its tombstone grace ends, so a peer that
 pulls the topic no more stays recorded, see
 [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks) for when to
-delete it. A peer creates its group with its first store of a position, about
-`link_position_interval` after its first read, so a loss of every disk of the origin within that
-time and the next pass leaves the peer unrecorded. A peer whose link account may only read the
+delete it. A peer creates its group with its first store of a position, within about a second of
+the first batch that its shadow commits, so a loss of every disk of the origin within that time
+and the next pass leaves the peer unrecorded. A peer whose link account may only read the
 topic creates no group, see [Link to a peer](#link-to-a-peer), so nothing records it.
 
 On a `geo_link` topic the prefix is reserved: creating or deleting a group whose name starts with
@@ -2119,15 +2119,14 @@ For each partition of each `geo_link` topic that the lost cluster held:
   ends highest. A recorded peer that the rebuilt cluster has no link settings for gives no
   answer. It names the partition by the lost cluster, its stream and topic ids and the revision
   that created the topic, not by its names, so the shadow of an earlier topic of the same name
-  never gives a tail. Of two that end at the same offset it takes the first in `[[geo.peers]]`,
-  then the first recorded peer in the order of its origin. A shadow serves the origin's own
-  batches, so the tail comes back byte for byte, at the origin's offsets and with its
-  timestamps and producers. A
-  peer that answers without a shadow, or with one that ends at the segments' end, holds
-  nothing more. The recovery takes the whole tail, whatever its size: it stores it in the
-  bucket next to the plan in pages of 16 MiB, one partition after the other, so it holds one
-  page in memory at a time, and each replica installs it page by page too. A tail that the
-  peer gives only in part stops the recovery, which asks again at the next check.
+  never gives a tail. Of two that end at the same offset it takes the first in `[[geo.peers]]`.
+  A shadow serves the origin's own batches, so the tail comes back byte for byte, at the
+  origin's offsets and with its timestamps and producers. A peer that answers without a shadow,
+  or with one that ends at the segments' end, holds nothing more. The recovery takes the whole
+  tail, whatever its size: it stores it in the bucket next to the plan in pages of 16 MiB, one
+  partition after the other, so it holds one page in memory at a time, and each replica
+  installs it page by page too. A tail that the peer gives only in part stops the recovery,
+  which asks again at the next check.
 - **Each node of a peer hears the question**, and the first node that names a shadow answers
   for the peer. A node that reads the lost cluster's bucket takes nothing more of it into its
   shadows for 10 minutes, see
@@ -2151,12 +2150,20 @@ For each partition of each `geo_link` topic that the lost cluster held:
   them, as when its backups answer heartbeats and withhold their acknowledgements. The recovery
   waits meanwhile as for a peer it cannot reach, so unless `recover_accept_link_loss` is set, a
   batch that commits later is never past the cutover.
+- **The origin and its peers need 0.10.1-edge.19 or later**, replica wire revision 26, before the
+  origin loses its disks. Peers on 0.10.1-edge.16 or earlier neither refuse to name a shadow whose
+  primary holds batches it did not commit, nor stop taking the lost cluster's segments from its
+  bucket once asked, so a recovery can restart a partition below what their shadows hold. An
+  origin on such a build records no peer that pulls its topics either, see
+  [Upgrade from replica wire revision 23 to 26](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-26).
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already
   took. The same holds for a shadow that starts above the segments' end and goes on past the
   longest tail. The recovery restores nothing, logs which peers it asked and why each one is
-  not settled, and tries again at the next check, so the topics refuse sends meanwhile. With
+  not settled, and tries again at the next check, so the topics refuse sends meanwhile. A
+  recorded peer that the rebuilt cluster has no link settings for and that pulls the topic no
+  more needs only the delete of its record, see [Procedure](#procedure). With
   `recover_accept_link_loss = true` it goes on without those peers: it takes the longest tail
   of the peers that answered, or none, and every message past it is lost. The report and the
   log name each peer it went on without. A peer's linked shadow that holds some of the lost
@@ -2218,8 +2225,10 @@ one starts from the position its peers hold.
    pulls the topic no more, as one whose hold you released, makes the recovery wait as well:
    once it holds no shadow of the topic, delete its record
    `<prefix>/meta/pullers/<stream_id>-<topic_id>-<created_revision>/<origin of the peer>`, and
-   the next check goes on without it. Create no stream before the recovery ends: it restores the
-   streams and topics under the ids they had, and refuses a cluster that holds other streams.
+   the next check goes on without it. If that leaves the topic no peer to ask, the recovery still
+   waits: give it the link settings of a peer that answers, or set `recover_accept_link_loss`.
+   Create no stream before the recovery ends: it restores the streams and topics under the ids
+   they had, and refuses a cluster that holds other streams.
 4. Replica 0 recovers once it is the caught-up metadata primary, as it would claim an empty
    bucket. If another replica leads metadata, restart that replica until replica 0 leads.
    Replica 0 checks the bucket every 5 seconds until the recovery ends, and so does every
@@ -2259,7 +2268,9 @@ that another cluster recovered already. It also refuses a bucket with a topic ob
 build cannot read, damaged or in a format it does not know, so that it never recovers only some
 of the topics. The log names the object and its format marker, the first 8 bytes, such as
 `IGGYTOP3`. A `geo_link` partition that a linked peer does not answer for stops the whole
-recovery the same way, unless `recover_accept_link_loss` is set.
+recovery the same way, unless `recover_accept_link_loss` is set. So does a peer that the bucket
+records as a puller of a `geo_link` topic and that the rebuilt cluster has no link settings for:
+delete its record once it holds no shadow of the topic, rather than accept the loss.
 
 ### What it writes
 
@@ -2655,7 +2666,7 @@ Alert on these first:
 | `[geo] link_hold_max_size`                       | `unlimited` | On the origin: how many bytes more than its share of `max_topic_size` each partition of a `geo_link` topic keeps for the peers. No effect on a topic without a `max_topic_size`.                                                                                                                                                                                                                                                          |
 | `[geo] recover_cluster_uid`                      | empty       | On replica 0: the `cluster_uid` of a cluster that lost every disk, whose geo topics this cluster takes back from its bucket. See [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks).                                                                                                                                                                                                                         |
 | `[geo] recover_unproven`                         | `true`      | Whether that recovery also takes the batches no proof names, at the offsets their writer expected. `false` takes back only what the bucket proves.                                                                                                                                                                                                                                                                                        |
-| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered, and loses what the others hold past it.                                                                                                                       |
+| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered, and loses what the others hold past it. A recorded peer without link settings that pulls a topic no more needs only the delete of its record.                 |
 | `[geo] tombstone_grace`                          | `24 h`      | How long this cluster keeps a deleted topic's objects and tombstone. A topic can override this value at the origin. A peer uses its own grace for detached shadows and can remove a store-backed shadow sooner after two minutes of confirmed absence.                                                                                                                                                                                    |
 | `[[geo.peers]] keep_copy`                        | `false`     | Whether this cluster keeps a copy of the segments that this peer publishes in its own bucket, and serves the peer's shadow topics from it while the peer's region is down. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                                                                                           |
 | `[[geo.peers]] keep_copy_topics`                 | empty       | The topics of this peer that the copy holds, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the peer gives them. Empty copies every topic. The others are read from the peer's bucket as without `keep_copy`. Needs `keep_copy`. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                           |
@@ -2727,8 +2738,10 @@ This version closes fresh objects early at 4 MiB and allows three attempts and 1
   object the bucket did not hold yet.
 - **A `geo_link` recovery waits for every linked peer.** A
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
-  restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It
-  does not compare the shadow's incarnation with the bucket's.
+  restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. A
+  peer that the bucket records as a puller and that the rebuilt cluster has no link settings for
+  makes it wait too, until its record is deleted. It does not compare the shadow's incarnation
+  with the bucket's.
 - **Peers on older builds stop following this build's manifests.** This build writes manifests
   that 0.10.1-edge.2 and earlier builds cannot decode, so their shadows of this cluster's topics
   take no new segment until they are upgraded. Upgrade the clusters that hold shadows first, see

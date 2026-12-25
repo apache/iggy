@@ -2130,7 +2130,11 @@ handshake_grace = "10 s"
 # restores nothing, retries every 5 s and logs why, until every peer answers.
 # With true it takes the longest tail of the peers that answered, or restarts
 # at the end of the store, and the shadows that hold more report
-# "origin_lost_tail". Set it only once those peers cannot come back.
+# "origin_lost_tail". Set it only once those peers cannot come back. A peer
+# that the store records as one that pulled a geo_link topic, and that this
+# cluster has no link settings for, makes the recovery wait too: once that
+# peer holds no shadow of the topic, delete its record, which the log names,
+# rather than accept the loss.
 #recover_accept_link_loss = false
 # One table per peer, at most 16. A peer's store is the [tiered_storage] store
 # of the other cluster, with the same keys. The server only reads it: it never
