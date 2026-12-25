@@ -222,6 +222,16 @@ fn owner_of<SB: SuperblockStore>(
     (shard, inboxes[0].take().unwrap())
 }
 
+/// A fresh quorum of the metadata group credits the partition admission of
+/// `shard` now, so that its partitions serve requests and take primaries.
+pub fn credit_admission<SB: SuperblockStore>(shard: &TestShard<SB>) {
+    let _: bool = shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .credit_partition_freshness(shard.bus.monotonic_now(), Duration::ZERO);
+}
+
 /// The coordinator hears that the partition of `plan` is in `view`.
 fn report_partition_view<SB: SuperblockStore>(
     shard: &TestShard<SB>,

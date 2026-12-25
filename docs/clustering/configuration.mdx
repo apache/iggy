@@ -100,6 +100,18 @@ A node can also lose its partition primaries in a view change it did not ask for
 
 The `partition_primaries_lost_total` counter counts the primaries each shard lost this way.
 
+### A hang of shard 0
+
+Shard 0 renews the quorum credit that lets every shard of a node serve partition requests. While shard 0 hangs, for example on a sync of the metadata journal, the other shards refuse every request to the partitions they lead, and their heartbeats still keep the backups from electing another primary. Once the credit has been out for 2 seconds, about `commit_busy_heartbeat_timeout` plus 5 seconds after shard 0 last renewed it, which is 10 seconds by default:
+
+- The shards of the node hand off their partition primaries with the pass of an overloaded node, with the same view-change quorum and the same pace.
+- Shard 0 answers the probes of the rebalancer as not ready while the credit stays out, even when it renews the credit with that answer. The rebalancer then counts the primaries as handed off and moves them back once the node is ready again.
+- A handoff that cannot start its view change within 10 seconds, for example because the log writes of its partition hang too, stops the heartbeats of the partition, and the backups elect another primary.
+
+A shorter stall moves no primary. While its credit is out, also after a change of the metadata voters until the next credit, the node declines the handoffs of its peers and the moves of the rebalancer. When every node loses its credit at once, for example while the metadata group stays without a primary, no handoff finds a taker and no primary moves.
+
+A node in maintenance, one that an evacuation or a replacement empties and one that leaves the metadata voters decline these handoffs too, and the rebalancer moves no primary to them, so that they can stop. They still vote in the view change of a handoff or a move, so a group of four voters with one of them down and one drained can still move its primary.
+
 ## Coordinator placement
 
 These settings live under `[cluster.coordinator]`.
@@ -109,7 +121,7 @@ These settings live under `[cluster.coordinator]`.
 | `skip_shard_zero_for_replicas` | `true` | Places replica connections on peer shards instead of shard 0 |
 | `replica_connections_per_peer` | Automatic | TCP links per peer. Every node must use the same effective count. |
 | `skip_shard_zero_for_clients` | `false` | When enabled, excludes shard 0 from client connection placement |
-| `skip_shard_zero_for_partitions` | `false` | When enabled, places no partition on shard 0, so a stall of the metadata plane there cannot stop the heartbeats of partition groups. Keep `skip_shard_zero_for_replicas` enabled with it, and use the same value on every node. A server with one shard refuses to start with it enabled. Older server binaries refuse a TOML configuration that contains this key. Remove the key before a rollback to one of them. |
+| `skip_shard_zero_for_partitions` | `false` | When enabled, places no partition on shard 0, so a short stall of the metadata plane there cannot stop the heartbeats of partition groups. A longer one makes the node hand off its partition primaries, see [A hang of shard 0](#a-hang-of-shard-0). Keep `skip_shard_zero_for_replicas` enabled with it, and use the same value on every node. A server with one shard refuses to start with it enabled. Older server binaries refuse a TOML configuration that contains this key. Remove the key before a rollback to one of them. |
 
 With `replica_connections_per_peer` omitted, Iggy divides the allocated shard count by the larger of four and the configured roster size, rounds down, and uses one to eight links per peer within the handshake limit. Three nodes with 32 shards each use eight links per peer. Five nodes with 32 shards each use six. If nodes derive different counts, configure a common value that fits the smallest node.
 

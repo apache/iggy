@@ -17,6 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::fmt;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -502,8 +503,22 @@ pub enum PrimaryTransferOrigin {
     Coordinator,
     /// A handoff this node started because it is overloaded.
     Overload,
+    /// A handoff this node started because its quorum credit stayed out, so
+    /// it serves no partition request.
+    AdmissionLapse,
     /// A handoff this node started because it is leaving.
     Shutdown,
+}
+
+impl fmt::Display for PrimaryTransferOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Coordinator => "coordinator",
+            Self::Overload => "overload",
+            Self::AdmissionLapse => "admission lapse",
+            Self::Shutdown => "shutdown",
+        })
+    }
 }
 
 /// A coordinator grant issued only after fresh target readiness.

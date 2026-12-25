@@ -638,7 +638,7 @@ fn reply_to_heartbeat(shard: &TestShard, node: u8, heartbeat: u64, flags: u8) {
                 consensus.view(),
                 heartbeat,
                 consensus.members().member(node)?,
-                0,
+                consensus.configuration_epoch(),
             );
             entry.flags = flags;
             Some(entry)
@@ -801,6 +801,56 @@ fn given_a_partition_that_drains_for_a_move_when_the_node_leaves_should_hand_it_
     shard.tick_primary_handoff();
     let partition = partitions.get_by_ns(&namespace).unwrap();
     assert!(partition.primary_transfer_pending());
+}
+
+/// A move can end after the answer wait of a shutdown pass. The group that
+/// the partition runs then numbers its heartbeats anew, so the pass waits for
+/// answers in it before it gives the partition up.
+#[test]
+fn given_a_move_that_ends_after_the_answer_wait_when_the_node_leaves_should_wait_for_answers_in_the_new_group()
+ {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let wait = heartbeat_answer_wait(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    let transfer_pending = || {
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .primary_transfer_pending()
+    };
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    partition.begin_handover_drain(shard.bus.monotonic_now() + GRANT_TIMEOUT);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    for _ in 0..=wait {
+        shard.tick_primary_handoff();
+        partitions.tick_clock().advance();
+    }
+
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    partition.end_handover_drain();
+    let moved = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::all(REPLICAS),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(moved, 0)
+        .unwrap();
+    shard.tick_primary_handoff();
+    assert!(
+        shard.primary_handoff_pending(),
+        "the pass waits for answers in the new group"
+    );
+    assert!(!transfer_pending());
+
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    assert!(transfer_pending());
 }
 
 /// Commits the cut of a move of `namespace` to `nodes`, whose first primary is
@@ -1042,7 +1092,7 @@ async fn given_a_transfer_that_ends_in_its_drain_when_it_is_cancelled_should_log
 }
 
 /// The transfer that the pass in progress asked for first.
-fn handed_off_transfer(shard: &TestShard) -> PreparedPrimaryTransfer {
+pub(super) fn handed_off_transfer(shard: &TestShard) -> PreparedPrimaryTransfer {
     match &*shard.primary_handoff.borrow() {
         PrimaryHandoff::Walking { handed_off, .. } => handed_off[0].1,
         other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
@@ -1249,6 +1299,7 @@ async fn given_a_partition_this_node_did_not_keep_up_with_when_a_primary_heartbe
         ("traffic on probation", 0, false),
     ] {
         let (shard, _inbox) = owner();
+        credit_admission(&shard);
         // The reply leaves through the outbox, and the bus of these tests
         // takes rebalance frames only.
         shard.bus.disconnected.set(true);
@@ -1349,6 +1400,7 @@ async fn given_a_batch_of_heartbeats_when_one_partition_lags_should_decline_only
     const SOURCE_VIEW: u32 = 1;
     for overloaded in [false, true] {
         let (shard, _inbox) = owner();
+        credit_admission(&shard);
         let namespaces = [0, 1, 2].map(|partition| IggyNamespace::new(1, 1, partition));
         let lagging = namespaces[1];
         for namespace in namespaces {
@@ -1529,6 +1581,105 @@ async fn given_a_transfer_whose_target_goes_down_during_its_drain_when_the_drain
     assert_eq!(partition.consensus().view(), 0);
 }
 
+/// The target can enter maintenance while the drain of its transfer runs. The
+/// drain does not read placement, so the source checks the target once more
+/// before the view change.
+#[compio::test]
+async fn given_a_target_that_enters_maintenance_during_the_drain_when_the_transfer_applies_should_keep_the_view()
+ {
+    for maintained in [false, true] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        let partitions = shard.plane.partitions();
+        let request = transfer_to_target(&shard, namespace);
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.defer_primary_transfer(request));
+
+        if maintained {
+            shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .seed_maintenance(TARGET, 0b111, 100);
+        }
+        let step = partition.resume_io(partitions.config()).await;
+        let partitions::PartitionIoStep::PrimaryTransfer(request) = step else {
+            panic!("the drain ends with the transfer, maintained={maintained}");
+        };
+        // A view change sends votes that this bus does not record.
+        shard.bus.disconnected.set(true);
+        shard.apply_primary_transfer(namespace, request).await;
+
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        let (status, view) = if maintained {
+            (Status::Normal, 0)
+        } else {
+            (Status::ViewChange, consensus.view().max(1))
+        };
+        assert_eq!(
+            (consensus.status(), consensus.view()),
+            (status, view),
+            "maintained={maintained}"
+        );
+    }
+}
+
+/// A voter change clears the credit of a node, and until the next credit the
+/// node serves no partition request, so it declines handoffs too.
+#[compio::test]
+async fn given_a_credit_that_a_voter_change_cleared_when_a_primary_heartbeats_should_decline_the_handoff()
+ {
+    const SOURCE_VIEW: u32 = 1;
+    for cleared in [false, true] {
+        let (shard, _inbox) = owner();
+        credit_admission(&shard);
+        if cleared {
+            shard
+                .plane
+                .metadata()
+                .applied_frontier()
+                .clear_partition_freshness(shard.bus.monotonic_now());
+        }
+        // The reply leaves through the outbox, and the bus of these tests
+        // takes rebalance frames only.
+        shard.bus.disconnected.set(true);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_partition(&shard, namespace, SOURCE_VIEW);
+        let incarnation = shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .consensus()
+            .partition_incarnation();
+        let heartbeat = CommitEntry::new(
+            namespace.inner(),
+            incarnation,
+            SOURCE_VIEW,
+            0,
+            1,
+            HeartbeatState::Busy,
+            SOURCE,
+            0,
+        );
+
+        shard
+            .dispatch_message(
+                MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[heartbeat]).unwrap()),
+                None,
+            )
+            .await;
+
+        let replies = shard.reply_outbox.take().expect("a backup answers");
+        let entries = &replies.peers[&SOURCE];
+        assert_eq!(entries.len(), 1, "cleared={cleared}");
+        assert_eq!(entries[0].leaving(), cleared, "cleared={cleared}");
+        assert!(!entries[0].copy_unavailable(), "cleared={cleared}");
+    }
+}
+
 /// The link to the target can drop after the last turn of the drain.
 #[compio::test]
 async fn given_a_target_that_is_down_when_its_transfer_applies_should_keep_the_view() {
@@ -1663,6 +1814,7 @@ fn given_a_handoff_that_waits_for_its_drain_when_handing_off_should_keep_the_pas
 #[compio::test]
 async fn given_full_transfer_slots_when_placing_primaries_should_wait_for_capacity() {
     let (shard, _inbox) = owner();
+    credit_admission(&shard);
     let namespace = IggyNamespace::new(1, 1, 0);
     insert_led_partition(&shard, namespace);
     let consensus = shard.plane.metadata().consensus.as_ref().unwrap();

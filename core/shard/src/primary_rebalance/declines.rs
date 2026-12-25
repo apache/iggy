@@ -15,20 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A node takes no new partition primary while it could not keep one.
+//! A node declines the moves and handoffs of partition primaries while it
+//! could not keep one. An election can still make it the primary.
 //!
 //! Placement drains a node in maintenance, one that leaves its placement and
 //! one that leaves the metadata voters, so that it can stop. The planner of
 //! the coordinator moves no primary to it. The node also turns down the
-//! handoffs of its peers and the probes of a move, and the source of a move
-//! checks its target again before the transfer.
+//! handoffs of its peers, and the coordinator and the source of a move check
+//! its target again before the transfer. It still answers the probe of a
+//! move as ready, so that it counts toward the quorum of the view change.
 //!
-//! A node whose quorum credit ran out serves no partition request. Shard 0
-//! alone renews that credit, so a hang of shard 0 stops the requests to the
-//! partitions that the other shards lead while their heartbeats keep the
-//! backups from electing another primary. Once the credit stayed out for
+//! A node whose quorum credit is out serves no partition request, so it
+//! turns down handoffs and the probes of a move too. Shard 0 alone renews
+//! that credit, so a hang of shard 0 stops the requests to the partitions
+//! that the other shards lead while their heartbeats keep the backups from
+//! electing another primary. Once the credit stayed out for
 //! [`ADMISSION_LAPSE_HANDOFF_AFTER`], those shards hand the partitions off,
-//! with the pass of an overloaded node.
+//! with the pass of an overloaded node, and shard 0 answers the metadata
+//! probe as not ready, so that the coordinator counts the handoffs as asked
+//! for.
 
 use crate::{IggyShard, RestorableMetadataStm};
 use consensus::MetadataHandle;
@@ -39,13 +44,13 @@ use std::time::Duration;
 
 /// How long the quorum credit of a node must have stayed out before its
 /// shards hand off the partitions they lead, so that a short lapse moves no
-/// primary. When every node lapses at once, each declines new primaries,
-/// and no handoff finds a taker.
+/// primary. When every node lapses at once, each declines handoffs, and no
+/// handoff finds a taker.
 pub(super) const ADMISSION_LAPSE_HANDOFF_AFTER: Duration = Duration::from_secs(2);
 
-/// What keeps this node from taking new partition primaries, as the last
-/// consensus tick of the shard read it. Every heartbeat answer reads it, and
-/// the placement records it comes from are too many to scan for each.
+/// Whether placement drains this node, as the last consensus tick of the
+/// shard read it. Every heartbeat answer reads it, and the placement records
+/// it comes from are too many to scan for each.
 #[derive(Debug, Default)]
 pub struct PrimaryDeclines {
     draining: Cell<bool>,
@@ -56,10 +61,19 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    /// Whether this node turns down new partition primaries for a reason
-    /// that its pump does not show.
+    /// Whether this node turns down the moves and handoffs of partition
+    /// primaries for a reason that its pump does not show.
     pub(crate) fn declines_partition_primaries(&self) -> bool {
-        self.primary_declines.draining.get() || self.partition_admission_lapsed(Duration::ZERO)
+        self.primary_declines.draining.get() || !self.partition_admission_open()
+    }
+
+    /// Whether the quorum credit of this node lets it serve partition
+    /// requests now.
+    pub(super) fn partition_admission_open(&self) -> bool {
+        self.plane
+            .metadata()
+            .applied_frontier()
+            .partition_requests_allowed(self.bus.monotonic_now())
     }
 
     /// Whether the quorum credit of this node ran out at least `lapse` ago.
@@ -87,14 +101,18 @@ where
     /// Whether placement keeps `node` from taking new primaries, by the
     /// metadata this node applied.
     pub(super) fn node_drains(&self, node: u8) -> bool {
-        let draining = self
-            .plane
+        1_u32
+            .checked_shl(u32::from(node))
+            .is_some_and(|bit| self.draining_nodes() & bit != 0)
+    }
+
+    /// The nodes that placement keeps from taking new primaries, by the
+    /// metadata this node applied, one bit per node.
+    pub(super) fn draining_nodes(&self) -> u32 {
+        self.plane
             .metadata()
             .mux_stm
             .streams()
-            .read(|inner| inner.cluster.draining_nodes());
-        1_u32
-            .checked_shl(u32::from(node))
-            .is_some_and(|bit| draining & bit != 0)
+            .read(|inner| inner.cluster.draining_nodes())
     }
 }

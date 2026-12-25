@@ -332,6 +332,37 @@ impl Streams {
         );
     }
 
+    /// Open a maintenance window on `node` of `static_roster` as the
+    /// committed `ManageClusterResolved` at metadata op `metadata_op`.
+    ///
+    /// # Panics
+    /// As [`Self::seed_namespace`], or if metadata refuses the window.
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn seed_maintenance(&self, node: u8, static_roster: u32, metadata_op: u64) {
+        let maintenance = ManageClusterResolvedRequest {
+            static_roster,
+            request: ManageClusterRequest {
+                request_id: u128::from(metadata_op),
+                expected_revision: self.read(|inner| inner.cluster.revision),
+                action: WireClusterAction::MaintainNode { node },
+            },
+        };
+        self.inner
+            .try_apply(StreamsCommand::ManageClusterResolved(
+                maintenance,
+                IggyTimestamp::from(1),
+                ApplyContext {
+                    metadata_op,
+                    ..ApplyContext::default()
+                },
+            ))
+            .expect("sim maintenance seed applies on the metadata writer");
+        assert!(
+            self.read(|inner| inner.cluster.maintained_nodes()) & (1_u32 << node) != 0,
+            "metadata refused the seeded maintenance window"
+        );
+    }
+
     /// Apply `report` as the committed `ReportClusterTransition` at metadata
     /// op `metadata_op`. Metadata can refuse the report, so the caller reads
     /// the state that it expects.
