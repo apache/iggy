@@ -129,7 +129,7 @@ class PartitionReaderLastStoredOffsetTest {
     @MethodSource("policiesAndTheirOffsetAfterASeekToOffsetZero")
     void shouldReportTheStoredOffsetAfterASeekToOffsetZero(PollOptions options, BigInteger expected) throws Exception {
         FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, options, INITIAL_OFFSET);
+        PartitionReader reader = standalone(transport, options);
         try {
             reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
@@ -139,11 +139,11 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    static PartitionReader standalone(FakeTransport transport, PollOptions options, long offset) throws Exception {
+    static PartitionReader standalone(FakeTransport transport, PollOptions options) throws Exception {
         PartitionReader reader = PartitionReaderTest.standalone(
-                transport, PollingStrategy.offset(BigInteger.valueOf(offset)), options, 1L);
+                transport, PollingStrategy.offset(BigInteger.valueOf(INITIAL_OFFSET)), options, 1L);
         CompletableFuture<PolledMessages> polled = reader.next();
-        transport.nextRead().answer(section(1, offset));
+        transport.nextRead().answer(section(1, INITIAL_OFFSET));
         PolledMessages batch = polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         if (!options.commitsOnRead()) {
             reader.commit(batch.checkpointAt(0).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);

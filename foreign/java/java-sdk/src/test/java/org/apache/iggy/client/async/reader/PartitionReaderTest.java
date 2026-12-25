@@ -1125,7 +1125,7 @@ class PartitionReaderTest {
                         records));
         assertThat(offsets(first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)))
                 .containsExactly(0L);
-        readError(reader);
+        assertThatThrownBy(() -> next(reader)).hasCauseInstanceOf(ReadException.class);
 
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
@@ -1186,7 +1186,8 @@ class PartitionReaderTest {
         CompletableFuture<Void> sought = reader.seek(1L, PollingStrategy.offset(BigInteger.TEN));
         transport.storeFailures.add(new IggyClientException("The connection dropped"));
 
-        assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        CompletableFuture<Void> closed = reader.closeAsync();
+        assertThatThrownBy(() -> closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyClientException.class);
 
         assertThatThrownBy(() -> sought.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
@@ -1521,13 +1522,15 @@ class PartitionReaderTest {
     void shouldFreeTheMetadataLaneAfterAJoinWithAnUnknownOutcome() throws Exception {
         FakeTransport transport = new FakeTransport(true);
         transport.joinFailure = new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 75);
-        assertThatThrownBy(() -> member(transport, MANUAL)).hasCauseInstanceOf(IggyOperationException.class);
+        assertThat(join(transport, MANUAL))
+                .failsWithin(TIMEOUT)
+                .withThrowableThat()
+                .withCauseInstanceOf(IggyOperationException.class);
         transport.joinFailure = null;
         PartitionReader reader = member(transport, MANUAL);
         transport.joinFailure = new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 76);
-        transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).complete(Optional.empty());
-        CompletableFuture<Optional<ConsumerGroupAssignment>> retry =
-                transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        nextAssignmentRead(transport).complete(Optional.empty());
+        CompletableFuture<Optional<ConsumerGroupAssignment>> retry = nextAssignmentRead(transport);
         transport.joinFailure = null;
         retry.complete(Optional.of(new ConsumerGroupAssignment(1, List.of(1L))));
 
@@ -1556,9 +1559,11 @@ class PartitionReaderTest {
         transport.nextRead();
         transport.storeFailures.add(new IggyClientException("The connection dropped"));
 
-        assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        CompletableFuture<Void> firstClose = reader.closeAsync();
+        assertThatThrownBy(() -> firstClose.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyClientException.class);
-        assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        CompletableFuture<Void> laterClose = reader.closeAsync();
+        assertThatThrownBy(() -> laterClose.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyClientException.class);
     }
 
@@ -1731,11 +1736,14 @@ class PartitionReaderTest {
     }
 
     static PartitionReader member(FakeTransport transport, PollOptions options) throws Exception {
+        return join(transport, options).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    static CompletableFuture<PartitionReader> join(FakeTransport transport, PollOptions options) {
         return PartitionReader.builder(transport)
                 .options(options)
                 .retryInterval(RETRY_INTERVAL)
-                .build()
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                .build();
     }
 
     static PolledMessages next(PartitionReader reader) throws Exception {
@@ -1777,10 +1785,16 @@ class PartitionReaderTest {
     /** A server bumps the generation of a group whenever the partitions of a member change. */
     private static void assignmentAt(FakeTransport transport, long generation, Long... partitions)
             throws InterruptedException {
+        nextAssignmentRead(transport)
+                .complete(Optional.of(new ConsumerGroupAssignment(generation, List.of(partitions))));
+    }
+
+    static CompletableFuture<Optional<ConsumerGroupAssignment>> nextAssignmentRead(FakeTransport transport)
+            throws InterruptedException {
         CompletableFuture<Optional<ConsumerGroupAssignment>> sync =
                 transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(sync).as("the reader reads its assignment").isNotNull();
-        sync.complete(Optional.of(new ConsumerGroupAssignment(generation, List.of(partitions))));
+        return sync;
     }
 
     /** Answers an assignment read that the close leaves waiting with the same assignment. */

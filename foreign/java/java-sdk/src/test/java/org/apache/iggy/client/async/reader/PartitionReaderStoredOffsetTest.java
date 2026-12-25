@@ -84,6 +84,9 @@ class PartitionReaderStoredOffsetTest {
     // The owner that a rebalance by another member installs for the member, at an op that no reply of the client named.
     static final PartitionContext INSTALLED =
             new PartitionContext(FakeTransport.CONTEXT.incarnation(), BigInteger.valueOf(5), BigInteger.valueOf(5));
+    // The same owner on a later incarnation of the partition.
+    private static final PartitionContext INSTALLED_ON_OTHER_INCARNATION = new PartitionContext(
+            INSTALLED.incarnation().add(BigInteger.ONE), INSTALLED.ownerGeneration(), INSTALLED.metadataOp());
     // The first message that the poll of a timestamp or Last start finds.
     private static final long POLLED_AT = 7;
     // The read of the gap that loseTheSecondRead() leaves once a later read serves offset 5: from 2, without a store.
@@ -1448,7 +1451,7 @@ class PartitionReaderStoredOffsetTest {
         transport.starts.put(1L, 10L);
         PartitionReader reader = member(transport, ON_READ);
         PartitionContext sent = readFirst ? FakeTransport.CONTEXT : PartitionContext.EMPTY;
-        PartitionContext installed = readFirst ? INSTALLED : otherIncarnation(INSTALLED);
+        PartitionContext installed = readFirst ? INSTALLED : INSTALLED_ON_OTHER_INCARNATION;
         try {
             assignment(transport, 1L);
             await(() -> reader.partitions().contains(1L));
@@ -1527,7 +1530,7 @@ class PartitionReaderStoredOffsetTest {
     static List<Arguments> ownerReads() {
         return List.of(
                 Arguments.of(section(1, INSTALLED, 12), true, false),
-                Arguments.of(section(1, otherIncarnation(INSTALLED), 12), false, false),
+                Arguments.of(section(1, INSTALLED_ON_OTHER_INCARNATION, 12), false, false),
                 Arguments.of(
                         FakeTransport.refused(1, IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode()),
                         false,
@@ -1752,7 +1755,8 @@ class PartitionReaderStoredOffsetTest {
         transport.offsets.put(1L, 9L);
         transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
 
-        assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        CompletableFuture<Void> closed = reader.closeAsync();
+        assertThatThrownBy(() -> closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyOperationException.class);
 
         assertThat(seek).isCompletedExceptionally();
@@ -1773,7 +1777,8 @@ class PartitionReaderStoredOffsetTest {
         transport.nextRead();
         transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
 
-        assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        CompletableFuture<Void> closed = reader.closeAsync();
+        assertThatThrownBy(() -> closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyOperationException.class);
         assertThat(transport.abandoned).containsExactly(42L);
         transport
@@ -1886,11 +1891,6 @@ class PartitionReaderStoredOffsetTest {
     /** The owner generation that {@code read} names for partition 1. */
     private static BigInteger owner(Read read) {
         return read.targets().get(1L).context().orElseThrow().ownerGeneration();
-    }
-
-    private static PartitionContext otherIncarnation(PartitionContext context) {
-        return new PartitionContext(
-                context.incarnation().add(BigInteger.ONE), context.ownerGeneration(), context.metadataOp());
     }
 
     static void await(BooleanSupplier condition) throws InterruptedException {
