@@ -273,6 +273,26 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
 ///
+/// Revision 22 adds transition kind 35, which releases the donors of an abandoned
+/// move whose partition is gone, and kind 36, which drops a closed metadata voter
+/// change from a full history. Kind 37 records a disk that its slot released for
+/// good, and kind 38 drops a store duty release that a cancelled evacuation left
+/// behind. The metadata primary proposes all four, and older operations replay
+/// with their original results. The recorded disks extend the metadata snapshot
+/// under format 31 only once there is one. A member of the directory can ask a
+/// seed for the current voters with a join request of operation 0, and a seed
+/// refuses a released disk with code 9. A learner that restarted on its disk sets bit 126
+/// of the nonce in its answer to a voter readiness probe, which a revision 21
+/// primary discards. Revisions 21 and 22 refuse replica links in both directions.
+///
+/// Revision 23 sets bit 7 on the kind byte of `ShadowTopic` follow operations
+/// (`CreateStream`, `RenameStream`, `AdoptTopic`, `DetachTopic`,
+/// `FollowSuccessor`, `ProveTopics` and `FollowProvenSuccessor`) so they are
+/// refused once their origin is retired. Legacy journal entries without bit 7
+/// replay under the original rules so replicas with different checkpoints
+/// converge to the same state. Earlier builds reject the flagged kinds and
+/// apply unflagged operations after retirement.
+///
 /// Revision 22 lets a `FOLLOW_PEER_MANIFEST` command (kind 7) of a shadow
 /// partition name the cluster that wrote the peer manifest it leads to, in
 /// flag bit 3 and 16 bytes after its header, and drop segments from the end
@@ -281,7 +301,7 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// names that writer, in the `IGGYMAN2` layout it already had. An earlier
 /// build refuses both flags, so its copy of a shadow partition would stop at
 /// the first such command while the others go on.
-pub const REPLICA_WIRE_REVISION: u32 = 22;
+pub const REPLICA_WIRE_REVISION: u32 = 23;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

@@ -34,8 +34,8 @@ fn geo_partition() -> IggyPartition<RecordingBus> {
     partition
 }
 
-fn at(micros: u64) -> IggyTimestamp {
-    IggyTimestamp::from(micros)
+const fn at(micros: u64) -> u64 {
+    micros
 }
 
 fn retry() -> u64 {
@@ -293,7 +293,7 @@ async fn given_topic_objects_of_two_roots_when_listing_one_should_skip_the_keys_
     };
     let scope = TierScope::new();
     objects
-        .put(object(ours), scope.token())
+        .put(object(ours), 0, scope.token())
         .await
         .unwrap()
         .unwrap();
