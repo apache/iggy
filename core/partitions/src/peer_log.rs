@@ -228,9 +228,6 @@ pub enum PeerManifestRefusal {
         /// How they disagree.
         contradiction: PeerManifestContradiction,
     },
-    /// A rewind that does more than drop segments from the end of the log.
-    #[error("the manifest does more than drop segments from the end of the log")]
-    NotARewind,
 }
 
 /// How a manifest that is not older than the applied one disagrees with the
@@ -343,40 +340,22 @@ impl PeerLog {
         self.change(manifest).map(|_| ())
     }
 
-    /// Whether `manifest` only drops segments from the end of the log: it
-    /// keeps the trim point, lists the first segments of the log as they
-    /// are, and fewer of them.
-    ///
-    /// # Errors
-    /// [`PeerManifestRefusal::NotARewind`] for any other manifest, and the
-    /// refusals of another incarnation or of segments that are no run of
-    /// offsets.
-    pub(crate) fn check_rewind(
-        &self,
-        manifest: &PartitionManifest,
-    ) -> Result<(), PeerManifestRefusal> {
-        if manifest.prefix != self.prefix {
-            return Err(PeerManifestRefusal::OtherIncarnation {
-                expected: self.prefix,
-                found: manifest.prefix,
-            });
-        }
-        check_shape(manifest)?;
-        let drops_from_the_end = self
-            .applied
-            .is_some_and(|applied| applied.trim_point == manifest.trim_point)
+    /// Whether `manifest` only drops segments from the end of the log: of
+    /// the same incarnation, a run of offsets, it keeps the trim point,
+    /// lists the first segments of the log as they are, and fewer of them.
+    pub(crate) fn is_rewind(&self, manifest: &PartitionManifest) -> bool {
+        manifest.prefix == self.prefix
+            && check_shape(manifest).is_ok()
+            && self
+                .applied
+                .is_some_and(|applied| applied.trim_point == manifest.trim_point)
             && manifest.segments_keyed_by_both_offsets == self.keyed_by_both_offsets
             && manifest.segments.len() < self.segments.len()
             && self
                 .segments
                 .iter()
                 .zip(&manifest.segments)
-                .all(|(held, listed)| held == listed);
-        if drops_from_the_end {
-            Ok(())
-        } else {
-            Err(PeerManifestRefusal::NotARewind)
-        }
+                .all(|(held, listed)| held == listed)
     }
 
     /// Whether the log can be brought to `manifest` by

@@ -2221,7 +2221,9 @@ rebuilt cluster read the bucket, with segments at offsets where the rebuilt clus
 messages, and a peer that still reads the bucket as the lost cluster's commits them. Once the
 peer reads the bucket as the rebuilt cluster's, a shadow partition whose log the lost cluster
 wrote keeps of it only the segments that end below the end of F in the record, the segments
-that the rebuilt cluster took as they were. The first manifest of the rebuilt cluster that the
+that the rebuilt cluster took as they were. When the lost cluster merged some of those segments
+after the rebuilt cluster read the bucket, the shadow keeps only the segments before the first
+one that the rebuilt cluster lists otherwise. The first manifest of the rebuilt cluster that the
 peer reads drops the rest from the end of the shadow's log, and the shadow then follows the
 rebuilt cluster's manifests. The peer logs a warning that names the partition and how many
 segments it dropped. A consumer of the shadow that read the dropped messages does not see them
