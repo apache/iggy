@@ -26,7 +26,7 @@ dependencies = [
     "argparse==1.4.0",
     "loguru==0.8.0",
     "pyrefly>=1.5.3",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
 ]
 
 [tool.ruff.lint]
