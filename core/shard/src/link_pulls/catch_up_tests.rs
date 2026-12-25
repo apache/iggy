@@ -644,28 +644,45 @@ fn given_a_successor_that_asked_about_the_log_when_reading_should_take_nothing_u
         .unwrap()
     };
     let asked = Instant::now();
-    bucket.status.note_recovery_probe(CLUSTER + 1, asked);
+    assert!(bucket.status.note_recovery_probe(CLUSTER + 1, asked));
     assert!(
         read(&bucket).is_ok(),
         "a probe of another cluster fences nothing"
     );
 
-    bucket.status.note_recovery_probe(CLUSTER, asked);
+    assert!(
+        bucket.status.note_recovery_probe(CLUSTER, asked),
+        "the first probe of the cluster starts the stop"
+    );
+    assert!(
+        !bucket
+            .status
+            .note_recovery_probe(CLUSTER, asked + RECOVERY_PROBE_FENCE / 2),
+        "a probe while the stop holds renews it"
+    );
     let manifest = read_manifest(bucket.clone(), CLUSTER, prefix())
         .now_or_never()
         .unwrap();
 
     assert!(matches!(read(&bucket), Err(BucketReadError::OtherCluster)));
     assert!(matches!(manifest, Err(BucketReadError::OtherCluster)));
+    let renewed = asked + RECOVERY_PROBE_FENCE / 2;
+    assert!(bucket.status.recovery_probed(CLUSTER, renewed));
     assert!(
         bucket
             .status
-            .recovery_probed(CLUSTER, asked + RECOVERY_PROBE_FENCE / 2)
+            .recovery_probed(CLUSTER, asked + RECOVERY_PROBE_FENCE)
     );
     assert!(
         !bucket
             .status
-            .recovery_probed(CLUSTER, asked + RECOVERY_PROBE_FENCE)
+            .recovery_probed(CLUSTER, renewed + RECOVERY_PROBE_FENCE)
+    );
+    assert!(
+        bucket
+            .status
+            .note_recovery_probe(CLUSTER, renewed + RECOVERY_PROBE_FENCE),
+        "a probe after the stop lapsed starts a new one"
     );
 }
 

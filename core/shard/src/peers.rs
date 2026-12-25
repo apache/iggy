@@ -729,14 +729,15 @@ impl SharedPeerStatus {
     /// recovery restarts the partition past what the shadow holds when
     /// asked, so for [`RECOVERY_PROBE_FENCE`] the shadows of `retired` take
     /// nothing more of it from the peer's bucket, see
-    /// [`Self::recovery_probed`].
-    pub fn note_recovery_probe(&self, retired: u128, now: Instant) {
+    /// [`Self::recovery_probed`]. Returns whether the question starts that
+    /// stop, which no earlier question holds any more.
+    pub fn note_recovery_probe(&self, retired: u128, now: Instant) -> bool {
         let mut probes = self
             .recovery_probes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         probes.retain(|_, asked| now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE);
-        let _: Option<Instant> = probes.insert(retired, now);
+        probes.insert(retired, now).is_none()
     }
 
     /// Whether a successor of `cluster_uid` asked this node about the log of

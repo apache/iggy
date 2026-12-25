@@ -1130,7 +1130,9 @@ also one that waits for room in the partition. The link still pulls. Within a mi
 recovery's end the node reads the root as the successor's, and the shadows follow the successor
 from where they end. Only a question about the lost cluster whose log a shadow of the node holds
 counts, whichever successor it names, and a user that may poll the shadow topic can ask it, see
-`GetShadowPartition` in the binary protocol's commands.
+`GetShadowPartition` in the binary protocol's commands. A question that starts the 10 minutes
+while none run logs a warning with the origin, the lost cluster and the successor that the question
+names.
 
 The link stores the position of the shadow partition on the origin the same way, whichever way it
 took the batches, so the origin's retention moves while the shadow catches up. The batches taken

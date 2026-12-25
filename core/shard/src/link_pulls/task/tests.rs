@@ -183,7 +183,7 @@ fn given_a_successor_that_asks_about_the_shadow_while_a_segment_read_is_out_when
 
     let (mut pull, logs, status) = started_pull(true);
     let (read, chunk) = read_out(&mut pull);
-    status.note_recovery_probe(CLUSTER, Instant::now());
+    let _: bool = status.note_recovery_probe(CLUSTER, Instant::now());
     pull.on_segment_read(0, read, Ok(chunk));
 
     assert!(logs.handed.borrow().is_empty());
@@ -199,7 +199,7 @@ fn given_the_rest_of_a_bucket_read_that_waits_for_the_pump_when_a_successor_asks
     assert_eq!(pull.partitions[&0].pending.len(), 2, "the pump had no room");
     assert!(matches!(pull.partitions[&0].phase, Phase::Waiting { .. }));
 
-    status.note_recovery_probe(CLUSTER, Instant::now());
+    let _: bool = status.note_recovery_probe(CLUSTER, Instant::now());
     logs.room.set(true);
     pull.on_wake(0);
 

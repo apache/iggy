@@ -35,8 +35,9 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use shard::peers::RECOVERY_PROBE_FENCE;
 use shard::{PartitionRead, PartitionReadReply};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::namespace::stores_partition;
 use crate::shell::{ShellBus, ShellShard};
@@ -165,9 +166,19 @@ where
     // claims the root.
     if held.fences_catch_up(request)
         && let Some(peer) = shard.peer_stores().get(&request.origin)
+        && peer
+            .shared_status()
+            .note_recovery_probe(request.origin_cluster_uid, Instant::now())
     {
-        peer.shared_status()
-            .note_recovery_probe(request.origin_cluster_uid, Instant::now());
+        warn!(
+            origin = %request.origin,
+            retired_cluster_uid = format!("{:032x}", request.origin_cluster_uid),
+            successor_cluster_uid = format!("{:032x}", request.successor_cluster_uid),
+            fence = ?RECOVERY_PROBE_FENCE,
+            "a cluster that recovers the origin asked where this node holds its shadows; the \
+             shadows of the lost cluster take nothing from its bucket until this long after the \
+             last such question, and the link still pulls"
+        );
     }
     // The peer cannot tell yet whether the shadow holds the asker's log, and
     // an answer that it holds none would let the asker reuse its offsets.
