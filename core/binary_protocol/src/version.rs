@@ -292,7 +292,17 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// replay under the original rules so replicas with different checkpoints
 /// converge to the same state. Earlier builds reject the flagged kinds and
 /// apply unflagged operations after retirement.
-pub const REPLICA_WIRE_REVISION: u32 = 23;
+///
+/// Revision 26 lets a `FOLLOW_PEER_MANIFEST` command (kind 7) of a shadow
+/// partition name the cluster that wrote the peer manifest it leads to, in
+/// flag bit 3 and 16 bytes after its header, and drop segments from the end
+/// of the committed manifest, in flag bit 4, once an origin recovery retired
+/// that writer. The committed peer manifest in the partition snapshot then
+/// names that writer, in the `IGGYMAN2` layout it already had. An earlier
+/// build refuses both flags, so its copy of a shadow partition would stop at
+/// the first such command while the others go on. Revisions 23 and 26 refuse
+/// replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 26;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

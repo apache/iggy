@@ -31,6 +31,27 @@
 //! takes several commands: each lists the next run of new segments and ends
 //! the manifest there, which is a manifest the peer published earlier.
 //!
+//! A command names the cluster that wrote the manifest it leads to, so the
+//! machine knows the writer of the log it holds. Once an origin recovery
+//! retired that writer, the log may hold segments that the writer stored
+//! after its successor read the store, at offsets where the successor holds
+//! other messages. The primary then commits a rewind first: one command that
+//! drops the segments that end at or past the published end of the recovery
+//! record, which the successor took over as they were. The retired writer
+//! can also have merged segments below that end after the successor read
+//! the store, so the rewind drops those too when the successor lists them
+//! unmerged. The machine takes a rewind only from another writer than the
+//! one of the log it holds, so a rewind committed twice drops nothing of the
+//! successor's.
+//!
+//! The trim point that a partition committed never goes down, since its
+//! consumers moved past the offsets it trims. The retired writer can also
+//! have trimmed segments after its successor read the store, which the
+//! successor still lists. Until the successor trims as far, the primary
+//! commits the successor's manifest without the segments that end at or
+//! below the committed trim point, so the committed manifest differs from
+//! the fetched one for that while.
+//!
 //! The machine holds the last applied manifest whole. The partition's peer
 //! log follows it after every change, and again whenever the partition
 //! starts to follow its peer.
@@ -62,11 +83,17 @@ pub const FOLLOW_PEER_MANIFEST: CommandKind = CommandKind(7);
 /// little-endian.
 const DELTA_HEADER_LEN: usize = size_of::<[u64; 8]>() + 2 * size_of::<u32>();
 
+/// The writer's `cluster_uid`, a little-endian `u128` after the header when
+/// the flags say so.
+const DELTA_WRITER_LEN: usize = size_of::<u128>();
+
 /// The most segments one command lists, so it stays within the size of a
 /// command.
-pub const DELTA_SEGMENTS_MAX: usize =
-    (COMMAND_BYTES_MAX - crate::state_machine::MACHINE_COMMAND_HEADER_SIZE - DELTA_HEADER_LEN)
-        / SEGMENT_PAYLOAD_SIZE;
+pub const DELTA_SEGMENTS_MAX: usize = (COMMAND_BYTES_MAX
+    - crate::state_machine::MACHINE_COMMAND_HEADER_SIZE
+    - DELTA_HEADER_LEN
+    - DELTA_WRITER_LEN)
+    / SEGMENT_PAYLOAD_SIZE;
 
 /// The most segments a committed manifest lists, which bounds the machine's
 /// snapshot well below what a partition's machines may write together.
@@ -75,6 +102,8 @@ pub const PEER_MANIFEST_SEGMENTS_MAX: usize = 65_536;
 const HAS_FLOOR: u64 = 1;
 const HAS_TRIM_POINT: u64 = 1 << 1;
 const KEYED_BY_BOTH_OFFSETS: u64 = 1 << 2;
+const HAS_WRITER: u64 = 1 << 3;
+const REWINDS: u64 = 1 << 4;
 
 /// One step from the applied manifest to a newer one of the same partition
 /// incarnation.
@@ -90,6 +119,12 @@ pub(crate) struct PeerManifestDelta {
     pub kept: u32,
     /// The segments that the manifest lists after the kept ones.
     pub segments: Vec<ManifestSegment>,
+    /// The `cluster_uid` of the writer of the manifest it leads to, 0 when
+    /// unknown.
+    pub writer_cluster_uid: u128,
+    /// The delta drops the applied segments past the kept ones and lists
+    /// none, see [`PeerLog::is_rewind`].
+    pub rewinds: bool,
 }
 
 /// Why a fetched manifest cannot be committed.
@@ -122,18 +157,23 @@ impl PeerManifestDelta {
     /// The command payload.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut payload = vec![0; DELTA_HEADER_LEN + self.segments.len() * SEGMENT_PAYLOAD_SIZE];
-        let flags = (if self.floor.is_some() { HAS_FLOOR } else { 0 })
-            | (if self.trim_point.is_some() {
-                HAS_TRIM_POINT
-            } else {
-                0
-            })
-            | (if self.segments_keyed_by_both_offsets {
-                KEYED_BY_BOTH_OFFSETS
-            } else {
-                0
-            });
+        let writer_len = if self.writer_cluster_uid == 0 {
+            0
+        } else {
+            DELTA_WRITER_LEN
+        };
+        let mut payload =
+            vec![0; DELTA_HEADER_LEN + writer_len + self.segments.len() * SEGMENT_PAYLOAD_SIZE];
+        let flags = [
+            (self.floor.is_some(), HAS_FLOOR),
+            (self.trim_point.is_some(), HAS_TRIM_POINT),
+            (self.segments_keyed_by_both_offsets, KEYED_BY_BOTH_OFFSETS),
+            (writer_len > 0, HAS_WRITER),
+            (self.rewinds, REWINDS),
+        ]
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .fold(0, |flags, (_, flag)| flags | flag);
         let integers = [
             self.prefix.stream_id,
             self.prefix.topic_id,
@@ -144,7 +184,8 @@ impl PeerManifestDelta {
             self.floor.unwrap_or(0),
             self.trim_point.unwrap_or(0),
         ];
-        let (header, segments) = payload.split_at_mut(DELTA_HEADER_LEN);
+        let (header, rest) = payload.split_at_mut(DELTA_HEADER_LEN);
+        let (writer, segments) = rest.split_at_mut(writer_len);
         let (words, counts) = header.split_at_mut(size_of::<[u64; 8]>());
         for (field, value) in words.chunks_mut(size_of::<u64>()).zip(integers) {
             field.copy_from_slice(&value.to_le_bytes());
@@ -152,6 +193,9 @@ impl PeerManifestDelta {
         let count = u32::try_from(self.segments.len()).unwrap_or(u32::MAX);
         counts[..size_of::<u32>()].copy_from_slice(&self.kept.to_le_bytes());
         counts[size_of::<u32>()..].copy_from_slice(&count.to_le_bytes());
+        if writer_len > 0 {
+            writer.copy_from_slice(&self.writer_cluster_uid.to_le_bytes());
+        }
         for (segment, out) in self
             .segments
             .iter()
@@ -165,7 +209,7 @@ impl PeerManifestDelta {
     /// The delta that `payload` holds. `None` for bytes no delta encodes to.
     #[must_use]
     pub fn decode(payload: &[u8]) -> Option<Self> {
-        let (header, segments) = payload.split_at_checked(DELTA_HEADER_LEN)?;
+        let (header, rest) = payload.split_at_checked(DELTA_HEADER_LEN)?;
         let (words, counts) = header.split_at(size_of::<[u64; 8]>());
         let mut values = words
             .chunks(size_of::<u64>())
@@ -183,9 +227,20 @@ impl PeerManifestDelta {
         let trim_point = next()?;
         let kept = u32::from_le_bytes(counts[..size_of::<u32>()].try_into().ok()?);
         let count = u32::from_le_bytes(counts[size_of::<u32>()..].try_into().ok()?) as usize;
-        if flags & !(HAS_FLOOR | HAS_TRIM_POINT | KEYED_BY_BOTH_OFFSETS) != 0
-            || count > DELTA_SEGMENTS_MAX
+        if flags & !(HAS_FLOOR | HAS_TRIM_POINT | KEYED_BY_BOTH_OFFSETS | HAS_WRITER | REWINDS) != 0
+        {
+            return None;
+        }
+        let (writer_cluster_uid, segments) = if flags & HAS_WRITER == 0 {
+            (0, rest)
+        } else {
+            let (writer, segments) = rest.split_at_checked(DELTA_WRITER_LEN)?;
+            (u128::from_le_bytes(writer.try_into().ok()?), segments)
+        };
+        let rewinds = flags & REWINDS != 0;
+        if count > DELTA_SEGMENTS_MAX
             || segments.len() != count * SEGMENT_PAYLOAD_SIZE
+            || (rewinds && count > 0)
         {
             return None;
         }
@@ -200,6 +255,8 @@ impl PeerManifestDelta {
                 .chunks(SEGMENT_PAYLOAD_SIZE)
                 .map(decode_segment)
                 .collect::<Option<_>>()?,
+            writer_cluster_uid,
+            rewinds,
         })
     }
 
@@ -219,9 +276,11 @@ impl PeerManifestDelta {
         Some(PartitionManifest {
             prefix: self.prefix,
             published_at: self.published_at,
-            // A shadow follows the peer's manifests without fencing anything,
-            // so a delta does not carry their writer.
-            writer: ManifestWriter::default(),
+            // A shadow fences nothing, so only the writer's cluster counts.
+            writer: ManifestWriter {
+                cluster_uid: self.writer_cluster_uid,
+                ..ManifestWriter::default()
+            },
             floor: self.floor,
             trim_point: self.trim_point,
             segments_keyed_by_both_offsets: self.segments_keyed_by_both_offsets,
@@ -287,6 +346,8 @@ pub(crate) fn deltas(
         segments_keyed_by_both_offsets: fetched.segments_keyed_by_both_offsets,
         kept: u32::try_from(kept).unwrap_or(u32::MAX),
         segments: listed.to_vec(),
+        writer_cluster_uid: fetched.writer.cluster_uid,
+        rewinds: false,
     };
     let first_len = changed.max(rest.len().min(DELTA_SEGMENTS_MAX));
     let mut out = vec![delta(kept_len, &rest[..first_len], first_len == rest.len())];
@@ -297,6 +358,142 @@ pub(crate) fn deltas(
         done += chunk.len();
     }
     Ok(out)
+}
+
+/// The rewind of `applied` toward `fetched`, a manifest of the successor of
+/// the writer that an origin recovery retired, and the manifest it leaves:
+/// it keeps the segments that end below `keep_below`. The retired writer can
+/// have merged segments below `keep_below` after the successor read the
+/// store, which the successor lists as they were, so when those kept
+/// segments do not take `fetched`, it keeps only the ones that `fetched`
+/// trims or lists as they are, if that log takes it. `None` when it keeps
+/// every segment.
+fn rewind_toward(
+    applied: &PartitionManifest,
+    fetched: &PartitionManifest,
+    keep_below: u64,
+) -> Option<(PeerManifestDelta, PartitionManifest)> {
+    let below = applied
+        .segments
+        .iter()
+        .take_while(|segment| segment.end_offset < keep_below)
+        .count();
+    let shared = below.min(shared_prefix(applied, fetched));
+    let bounded = rewind_keeping(applied, below, fetched.writer.cluster_uid)?;
+    let (rewind, rewound) = if shared < below && !takes(&bounded.1, fetched) {
+        rewind_keeping(applied, shared, fetched.writer.cluster_uid)
+            .filter(|(_, rewound)| takes(rewound, fetched))
+            .unwrap_or(bounded)
+    } else {
+        bounded
+    };
+    (rewound.segments.len() < applied.segments.len()).then_some((rewind, rewound))
+}
+
+/// The rewind of `applied` that keeps its first `kept` segments and hands
+/// the log to the writer `writer_cluster_uid`, and the manifest it leaves.
+fn rewind_keeping(
+    applied: &PartitionManifest,
+    kept: usize,
+    writer_cluster_uid: u128,
+) -> Option<(PeerManifestDelta, PartitionManifest)> {
+    let rewind = PeerManifestDelta {
+        prefix: applied.prefix,
+        published_at: applied.published_at,
+        floor: applied.segments[..kept]
+            .last()
+            .map(|segment| segment.end_offset)
+            .or(applied.trim_point),
+        trim_point: applied.trim_point,
+        segments_keyed_by_both_offsets: applied.segments_keyed_by_both_offsets,
+        kept: u32::try_from(kept).unwrap_or(u32::MAX),
+        segments: Vec::new(),
+        writer_cluster_uid,
+        rewinds: true,
+    };
+    let rewound = rewind.rebuild(Some(applied))?;
+    Some((rewind, rewound))
+}
+
+/// How many of the first segments of `applied` a log can keep and still take
+/// `fetched`: the ones that `fetched` trims, then the ones it lists as they
+/// are. Zero while the two key their segments otherwise, since a kept
+/// segment keeps its key.
+fn shared_prefix(applied: &PartitionManifest, fetched: &PartitionManifest) -> usize {
+    if applied.segments_keyed_by_both_offsets != fetched.segments_keyed_by_both_offsets {
+        return 0;
+    }
+    let trimmed = applied
+        .segments
+        .iter()
+        .take_while(|segment| Some(segment.end_offset) <= fetched.trim_point)
+        .count();
+    trimmed
+        + applied.segments[trimmed..]
+            .iter()
+            .zip(&fetched.segments)
+            .take_while(|(held, listed)| held == listed)
+            .count()
+}
+
+/// `fetched` trimmed up to the trim point of `committed` when that one is
+/// higher, `None` when `fetched` trims as far, and for a manifest of another
+/// incarnation.
+///
+/// A committed trim point never goes down: consumers moved past the offsets
+/// it trims, and committing a lower one would serve those segments again.
+/// The successor of a writer that an origin recovery retired lists the
+/// segments it took as they were when it read the store, and the retired
+/// writer can have trimmed some of them since, a trim the shadow committed.
+/// The successor's manifest is newer all the same, so the shadow commits it
+/// without the segments that end at or below the committed trim point,
+/// rather than refusing it and holding the retired writer's log until the
+/// successor trims as far. The committed manifest then differs from the
+/// fetched one, and agrees with it again once the successor's own trim
+/// point reaches the committed one. A segment that the successor merged
+/// across the committed trim point starts at or below it, so the peer log
+/// refuses the result until the successor trims that segment as well.
+///
+/// An older manifest of the committed writer trims less too, and stays
+/// older once trimmed: the peer log refuses it, or it lists what the
+/// committed manifest lists.
+fn trimmed_as_committed(
+    committed: Option<&PartitionManifest>,
+    fetched: &PartitionManifest,
+) -> Option<PartitionManifest> {
+    let trim_point = committed
+        .filter(|committed| committed.prefix == fetched.prefix)?
+        .trim_point
+        .filter(|&trim_point| fetched.trim_point < Some(trim_point))?;
+    let mut trimmed = fetched.clone();
+    trimmed
+        .segments
+        .retain(|segment| segment.end_offset > trim_point);
+    trimmed.trim_point = Some(trim_point);
+    trimmed.floor = fetched.floor.max(Some(trim_point));
+    Some(trimmed)
+}
+
+/// Whether the log of `rewound` takes `fetched`, or lists the same already.
+fn takes(rewound: &PartitionManifest, fetched: &PartitionManifest) -> bool {
+    lists_the_same(rewound, fetched)
+        || PeerLog::of_manifest(rewound.prefix, Some(rewound))
+            .check(fetched)
+            .is_ok()
+}
+
+/// The requests that rewind a shadow partition's committed log, see
+/// [`IggyPartition::peer_rewind_requests`].
+#[derive(Debug)]
+pub struct PeerRewind {
+    /// The rewind, then the commands that take the rewound log to the
+    /// fetched manifest when it takes it.
+    pub requests: Vec<Message<RoutedRequestHeader>>,
+    /// How many segments the rewind drops from the end of the log.
+    pub dropped: usize,
+    /// Why the rewound log does not take the fetched manifest. The requests
+    /// then hold the rewind alone.
+    pub refused: Option<PeerManifestCommitError>,
 }
 
 /// The last peer manifest that the partition committed.
@@ -327,9 +524,21 @@ impl PeerManifests {
         if manifest.segments.len() > PEER_MANIFEST_SEGMENTS_MAX {
             return None;
         }
-        PeerLog::of_manifest(delta.prefix, self.applied.as_ref())
-            .check(&manifest)
-            .ok()?;
+        let log = PeerLog::of_manifest(delta.prefix, self.applied.as_ref());
+        if delta.rewinds {
+            // A rewind hands the log to another writer. Once the log is that
+            // writer's, the same rewind committed again would drop its
+            // segments.
+            let writer = self.applied.as_ref()?.writer.cluster_uid;
+            if delta.writer_cluster_uid == 0 || delta.writer_cluster_uid == writer {
+                return None;
+            }
+            if !log.is_rewind(&manifest) {
+                return None;
+            }
+        } else {
+            log.check(&manifest).ok()?;
+        }
         Some(manifest)
     }
 }
@@ -402,10 +611,28 @@ where
             .and_then(PeerManifests::applied)
     }
 
+    /// What the commands of [`Self::peer_manifest_requests`] and
+    /// [`Self::peer_rewind_requests`] for `fetched` commit, when that is not
+    /// `fetched` itself: while the committed trim point is above the one of
+    /// `fetched`, `fetched` without the segments that end at or below it.
+    /// The trim point of a partition never goes down, so the segments that
+    /// the retired writer of an origin recovery trimmed do not come back
+    /// from its successor's manifest. `None` when the commands commit
+    /// `fetched`.
+    #[must_use]
+    pub fn peer_manifest_trimmed_as_committed(
+        &self,
+        fetched: &PartitionManifest,
+    ) -> Option<PartitionManifest> {
+        trimmed_as_committed(self.committed_peer_manifest(), fetched)
+    }
+
     /// The requests that commit `fetched`, for the primary's `on_request`,
     /// numbered from `first_request`. Empty when the committed manifest
     /// lists the same as `fetched`, whatever it says of the time it was
-    /// published.
+    /// published. While the committed trim point is above the one of
+    /// `fetched`, they commit `fetched` trimmed up to it instead, see
+    /// [`Self::peer_manifest_trimmed_as_committed`].
     ///
     /// # Errors
     /// See [`PeerManifestCommitError`]. The peer log refuses `fetched`, or it
@@ -417,11 +644,13 @@ where
     ) -> Result<Vec<Message<RoutedRequestHeader>>, PeerManifestCommitError> {
         let peer = self.peer_log().ok_or(PeerManifestRefusal::NotFollowing)?;
         let committed = self.committed_peer_manifest();
-        if committed.is_some_and(|committed| lists_the_same(committed, fetched)) {
+        let trimmed = trimmed_as_committed(committed, fetched);
+        let target = trimmed.as_ref().unwrap_or(fetched);
+        if committed.is_some_and(|committed| lists_the_same(committed, target)) {
             return Ok(Vec::new());
         }
-        peer.check(fetched)?;
-        deltas(committed, fetched)?
+        peer.check(target)?;
+        deltas(committed, target)?
             .iter()
             .zip(first_request..)
             .map(|(delta, request)| {
@@ -429,6 +658,77 @@ where
                     .map_err(PeerManifestCommitError::from)
             })
             .collect()
+    }
+
+    /// The requests that drop the segments of the committed manifest that
+    /// end at or past `keep_below`, and then commit `fetched` when the
+    /// rewound log takes it, numbered from `first_request`. When the kept
+    /// segments do not take `fetched`, as after the retired writer merged
+    /// some of them, the rewind drops every segment from the first one that
+    /// `fetched` lists otherwise, if the log that leaves takes it. The rewind
+    /// keeps the committed trim point, and while it is above the one of
+    /// `fetched`, the requests commit `fetched` trimmed up to it, see
+    /// [`Self::peer_manifest_trimmed_as_committed`]. `None` when the rewind
+    /// would drop no segment, and when `fetched` names no writer or the one
+    /// of the committed manifest, whose rewind the machine refuses.
+    ///
+    /// The caller passes a `keep_below` only for a committed manifest of a
+    /// writer that an origin recovery retired, and a `fetched` of its
+    /// successor: the published end of the recovery record, up to which the
+    /// successor took the retired writer's segments as they were. What the
+    /// retired writer listed past it are segments the successor does not
+    /// hold, at offsets where it can hold other messages.
+    ///
+    /// # Errors
+    /// [`PeerManifestRefusal::NotFollowing`] on a partition that follows no
+    /// peer, and a rewind that does not encode to a command.
+    pub fn peer_rewind_requests(
+        &self,
+        fetched: &PartitionManifest,
+        keep_below: u64,
+        first_request: u64,
+    ) -> Result<Option<PeerRewind>, PeerManifestCommitError> {
+        let _: &PeerLog = self.peer_log().ok_or(PeerManifestRefusal::NotFollowing)?;
+        let Some(committed) = self.committed_peer_manifest() else {
+            return Ok(None);
+        };
+        let writer = fetched.writer.cluster_uid;
+        if writer == 0 || writer == committed.writer.cluster_uid {
+            return Ok(None);
+        }
+        let trimmed = trimmed_as_committed(Some(committed), fetched);
+        let target = trimmed.as_ref().unwrap_or(fetched);
+        let Some((rewind, rewound)) = rewind_toward(committed, target, keep_below) else {
+            return Ok(None);
+        };
+        let mut requests =
+            vec![self.command_request(FOLLOW_PEER_MANIFEST, &rewind.encode(), first_request)?];
+        let follows = if lists_the_same(&rewound, target) {
+            Ok(Vec::new())
+        } else {
+            PeerLog::of_manifest(rewound.prefix, Some(&rewound))
+                .check(target)
+                .map_err(PeerManifestCommitError::from)
+                .and_then(|()| deltas(Some(&rewound), target))
+        };
+        let refused = match follows {
+            Ok(steps) => {
+                for (delta, request) in steps.iter().zip(first_request + 1..) {
+                    requests.push(self.command_request(
+                        FOLLOW_PEER_MANIFEST,
+                        &delta.encode(),
+                        request,
+                    )?);
+                }
+                None
+            }
+            Err(error) => Some(error),
+        };
+        Ok(Some(PeerRewind {
+            requests,
+            dropped: committed.segments.len() - rewound.segments.len(),
+            refused,
+        }))
     }
 
     /// What the retention of its topic leaves of the manifest that this
@@ -498,7 +798,8 @@ where
     /// Bring the peer log to the committed manifest. Every replica runs it
     /// after the manifest changes, and a partition that starts to follow its
     /// peer runs it once. The peer log checked the manifest as the machine
-    /// did, so it takes it.
+    /// did, so it takes it, but for a committed rewind and what a state
+    /// transfer carries past one, which drop segments from its end.
     pub(crate) fn follow_committed_peer_manifest(&mut self) {
         let Some(manifest) = self.committed_peer_manifest().cloned() else {
             return;
@@ -506,7 +807,22 @@ where
         if self.peer_log().is_none() {
             return;
         }
-        match self.apply_peer_manifest(&manifest) {
+        let applied = self.apply_peer_manifest(&manifest).or_else(|refusal| {
+            let rebased = self.rebase_peer_log(&manifest);
+            if let Ok(rebased) = &rebased {
+                tracing::warn!(
+                    namespace_raw = self.namespace().inner(),
+                    %refusal,
+                    dropped = rebased.dropped,
+                    floor = ?manifest.floor,
+                    "the committed peer manifest drops segments from the end of the shadow \
+                     partition's log, as the rewind to the successor of an origin recovery does; \
+                     polls of those offsets read what the successor lists from here on"
+                );
+            }
+            rebased
+        });
+        match applied {
             Ok(applied) => self
                 .retired_peer_indexes
                 .extend_from_slice(applied.retired_indexes()),

@@ -64,6 +64,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use configs::geo::{GeoConfig, GeoPeerConfig};
@@ -83,7 +84,9 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use partitions::{DiskIndexFiles, IndexFiles};
 use shard::metrics::ShardMetrics;
-use shard::peers::{PeerIdentity, PeerRead, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
+use shard::peers::{
+    PeerIdentity, PeerRead, PeerStatus, PeerStore, PeerStores, SharedPeerStatus, Succession,
+};
 use shard::{Receiver, Sender, channel};
 use tracing::{debug, error, info, warn};
 
@@ -444,6 +447,11 @@ struct Proof {
     found: u128,
     expected: BTreeSet<u128>,
     walk: Walk,
+    /// The records the walk read, by the cluster each one retired, until it
+    /// ends at the claim.
+    records: Vec<RecoveryRecord>,
+    /// The records that proved the claim, once the walk ended at it.
+    succession: Option<Arc<Succession>>,
 }
 
 enum Walk {
@@ -650,9 +658,14 @@ impl<S: ObjectStore> PeerChecker<S> {
     /// prove or refute yet.
     async fn judge(&mut self, found: u128) -> PeerCheck {
         let Some(&recorded) = self.expected.first() else {
+            self.status.set_succession(None);
             return PeerCheck::read(PeerRead::Found(found));
         };
         if self.expected.contains(&found) {
+            // A shadow partition that still holds a log of a cluster that a
+            // recovery retired gets the records when its primary reads a
+            // manifest of the claim, which also covers a restart.
+            self.status.set_succession(None);
             return PeerCheck::read(PeerRead::Found(found));
         }
         let proof = match self.proof.take() {
@@ -669,10 +682,16 @@ impl<S: ObjectStore> PeerChecker<S> {
                 return PeerCheck::failed(error, outage);
             }
             Ok(()) => match proof.walk {
-                Walk::Ended(Some(of)) => PeerRead::Successor {
-                    of,
-                    cluster_uid: found,
-                },
+                Walk::Ended(Some(of)) => {
+                    // Set before the status that reads the peer as the
+                    // successor, so no shard commits a manifest of it without
+                    // the records.
+                    self.status.set_succession(proof.succession.clone());
+                    PeerRead::Successor {
+                        of,
+                        cluster_uid: found,
+                    }
+                }
                 Walk::Ended(None) => PeerRead::Unknown { recorded, found },
                 Walk::Going { .. } => PeerRead::Unproven {
                     found,
@@ -901,6 +920,8 @@ impl Proof {
                 chains,
                 followed: BTreeSet::new(),
             },
+            records: Vec::new(),
+            succession: None,
         }
     }
 
@@ -927,6 +948,7 @@ impl Proof {
         let Walk::Going { chains, followed } = &mut self.walk else {
             return Ok(());
         };
+        let walked = &mut self.records;
         let mut reads = 0;
         let of = loop {
             let Some(&(start, at)) = chains.last() else {
@@ -946,14 +968,22 @@ impl Proof {
             let _: bool = followed.insert(at);
             let _: Option<(u128, u128)> = chains.pop();
             match read {
-                RecoveryRead::Found(record) if record.successor_cluster_uid == found => {
-                    break Some(start);
+                RecoveryRead::Found(record) => {
+                    let successor = record.successor_cluster_uid;
+                    walked.push(record);
+                    if successor == found {
+                        break Some(start);
+                    }
+                    chains.push((start, successor));
                 }
-                RecoveryRead::Found(record) => chains.push((start, record.successor_cluster_uid)),
                 RecoveryRead::Missing | RecoveryRead::Invalid(_) => {}
             }
         };
         self.walk = Walk::Ended(of);
+        let records = std::mem::take(&mut self.records);
+        if of.is_some() {
+            self.succession = Some(Arc::new(Succession::new(found, records)));
+        }
         Ok(())
     }
 }
@@ -1114,9 +1144,9 @@ mod tests {
     use futures::future::{Either, join};
     use iggy_object_store::s3::Credentials;
     use iggy_object_store::{
-        DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, PutBody,
-        PutOptions, PutOutcome, RecordingStore, StoreCalls, TierExecutor, TierJobClass,
-        TierJobRequest, TierScope,
+        DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
+        PutBody, PutOptions, PutOutcome, RecordingStore, RecoveredCutover, StoreCalls,
+        TierExecutor, TierJobClass, TierJobRequest, TierScope,
     };
     use message_bus::transports::tls::install_default_crypto_provider;
 
@@ -1552,6 +1582,16 @@ mod tests {
         RecordingStore::new(root_store(claim, recoveries).await)
     }
 
+    /// The partition that every recovery record of [`root`] took, up to
+    /// [`TAKEN_END`] as the retired cluster stored it.
+    const TAKEN: ObjectPrefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 1,
+        partition_id: 0,
+        created_revision: 3,
+    };
+    const TAKEN_END: u64 = 20;
+
     /// [`root`] without the recording.
     async fn root_store(claim: u128, recoveries: &[(u128, u128)]) -> MemoryStore {
         let store = MemoryStore::new();
@@ -1561,7 +1601,12 @@ mod tests {
                 successor_cluster_uid: successor,
                 recovered_at: 1,
                 adopted_unproven: false,
-                partitions: Vec::new(),
+                partitions: vec![RecoveredCutover {
+                    prefix: TAKEN,
+                    published_end: TAKEN_END,
+                    proven_end: TAKEN_END,
+                    cutover: TAKEN_END + 5,
+                }],
             };
             assert!(record.create(&store, &layout()).await.unwrap());
         }
@@ -1769,6 +1814,37 @@ mod tests {
             first + 1,
             "the second check reads the identity object alone"
         );
+    }
+
+    /// The records that prove the claim reach every shard with it, so a
+    /// shadow partition whose log the expected cluster wrote keeps only what
+    /// the successor took of it. A check that then reads an expected claim
+    /// takes them back.
+    #[compio::test]
+    async fn given_recovery_records_that_lead_to_the_claim_when_checking_should_hand_the_shards_their_published_ends()
+     {
+        let recoveries = [(DC_B, OTHER), (OTHER, DC_B_RECOVERED)];
+        let (mut checker, status, _) =
+            restarted(root(DC_B_RECOVERED, &recoveries).await, &[DC_B], false);
+        let metrics = ShardMetrics::for_shard();
+
+        checker.step(OWN, &metrics).await;
+
+        let succession = status
+            .succession()
+            .expect("the records came with the claim");
+        assert_eq!(succession.successor(), DC_B_RECOVERED);
+        assert_eq!(succession.keeps_below(DC_B, &TAKEN), Some(TAKEN_END));
+        assert_eq!(succession.keeps_below(OTHER, &TAKEN), Some(TAKEN_END));
+        assert_eq!(succession.keeps_below(DC_B_RECOVERED, &TAKEN), None);
+
+        checker.look(
+            &std::iter::once(DC_B_RECOVERED).collect(),
+            Instant::now(),
+            &metrics,
+        );
+        checker.step(OWN, &metrics).await;
+        assert_eq!(status.succession(), None);
     }
 
     /// A recovery record of a recorded cluster that names another successor

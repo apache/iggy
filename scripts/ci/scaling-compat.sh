@@ -49,7 +49,8 @@ if [[ "$partition" != storage ]]; then
   revision_edge_13=96cac3ac56f15bd6c19ac15a1f1b13e8e33f4a82
   revision_edge_14=787383138138317c2b5e7537185d75ca6f46a849
   revision_edge_15=9d555553255a02dcf71cb7871c9f54550afb1eba
-  for edge in 11 12 13 14 15; do
+  revision_edge_16=00424b3f0cfe1ebfa627d75fc170325dfc63a8ee
+  for edge in 11 12 13 14 15 16; do
     tag="refs/tags/server-0.10.1-edge.$edge"
     pin="revision_edge_$edge"
     if git -C "$repo" show-ref --verify --quiet "$tag"; then
@@ -447,6 +448,7 @@ if [[ "$partition" != storage ]]; then
   build_historical 19 "$revision_edge_13" edge13
   build_historical 20 "$revision_edge_14" edge14
   build_historical 21 "$revision_edge_15" edge15
+  build_historical 22 "$revision_edge_16" edge16
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -618,7 +620,7 @@ use_pair 15 16
 candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
 use_pair 16 17
 candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
-for edge in 4 11 12 13 14 15; do
+for edge in 4 11 12 13 14 15 16; do
   case "$edge" in
     4) select_build OLD 17 ;;
     11) select_build OLD edge11 18 ;;
@@ -626,10 +628,11 @@ for edge in 4 11 12 13 14 15; do
     13) select_build OLD edge13 19 ;;
     14) select_build OLD edge14 20 ;;
     15) select_build OLD edge15 21 ;;
+    16) select_build OLD edge16 22 ;;
   esac
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 23 edge.16 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 26 edge.19 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
@@ -646,8 +649,8 @@ build_rolling_pair
 candidate_case 'Isolated two-build rolling restart and rollback' 'cluster::rolling::given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger' ignored evidence
 wait_for_cases
 
-if [[ $evidence_cases != 16 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 16 cases passed" >&2
+if [[ $evidence_cases != 17 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 17 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (16 exact test executions including the wire 18 protocol change and eight stopped builds restarting on wire 23).'
+report 'Upgrade evidence passed (17 exact test executions including the wire 18 protocol change and nine stopped builds restarting on wire 26).'

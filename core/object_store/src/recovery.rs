@@ -25,7 +25,9 @@
 //! retired cluster. A reader of the store that follows the retired
 //! cluster's fresh objects accepts the batches of those objects only below
 //! each partition's cutover, and ignores the rest: from the cutover on, the
-//! partition's log is the successor's.
+//! partition's log is the successor's. A reader that follows the retired
+//! cluster's manifests keeps of its long-term segments only those that end
+//! below the published end, which the successor took as they were.
 //!
 //! All integers are little-endian:
 //!

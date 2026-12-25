@@ -284,3 +284,118 @@ async fn given_a_root_another_cluster_claimed_when_reading_the_claim_should_refu
     assert!(claimed.is_ok());
     assert!(matches!(refused, Err(OriginRecoveryError::ClaimChanged)));
 }
+
+/// The loser of the record race fails at the record and never replaces the
+/// report under the key that names the retired cluster alone.
+#[compio::test]
+async fn given_two_recoveries_racing_the_record_when_one_loses_should_keep_the_winner_report() {
+    let store = MemoryStore::new();
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let winner = SUCCESSOR;
+    let loser = 0x0c0c;
+    let report = |successor: u128| RecoveryReport {
+        retired_cluster_uid: format!("{RETIRED:032x}"),
+        successor_cluster_uid: format!("{successor:032x}"),
+        recovered_at: NOW,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        skipped_objects: Vec::new(),
+        partitions: Vec::new(),
+        linked_partitions: Vec::new(),
+    };
+    let now = IggyTimestamp::from(NOW);
+
+    recovery
+        .fence_and_report(&store, &layout(), winner, now, (&[], &[]), &report(winner))
+        .await
+        .unwrap();
+    let lost = recovery
+        .fence_and_report(&store, &layout(), loser, now, (&[], &[]), &report(loser))
+        .await;
+
+    assert!(
+        matches!(lost, Err(OriginRecoveryError::RecoveredByAnother(uid)) if uid == winner),
+        "{lost:?}"
+    );
+    assert_eq!(
+        stored_report_successor(&store).await,
+        format!("{winner:032x}")
+    );
+}
+
+/// The `successor_cluster_uid` field of the stored `report.json`.
+async fn stored_report_successor(store: &MemoryStore) -> String {
+    let key = layout().recovery_report_key(RETIRED);
+    let size = store.head(&key).await.unwrap().size;
+    let read = store.get_range(&key, 0..size).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&read.bytes).unwrap();
+    value["successor_cluster_uid"].as_str().unwrap().to_owned()
+}
+
+/// Every object of `store`, by key, with its bytes.
+async fn objects(store: &MemoryStore) -> Vec<(String, Vec<u8>)> {
+    let mut objects = Vec::new();
+    for key in store.keys() {
+        let size = store.head(&key).await.unwrap().size;
+        let read = store.get_range(&key, 0..size).await.unwrap();
+        objects.push((key, read.bytes.to_vec()));
+    }
+    objects
+}
+
+/// An attempt won the record, then the retired cluster, which still runs,
+/// stored batches that a plan made again would adopt. The retry keeps the
+/// plans and the report that the record fences, and writes nothing.
+#[compio::test]
+async fn given_a_won_record_when_the_retired_cluster_writes_before_the_retry_should_keep_the_stored_plans_and_report()
+ {
+    let topic = topic(TopicGeoMode::Geo);
+    let prefix = topic.key.partition_prefix(0);
+    let store = retired_store(prefix, false).await;
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let topics = [topic];
+    let first = recovery
+        .plan_and_fence(
+            (&store, &layout()),
+            &PeerLinks::default(),
+            SUCCESSOR,
+            IggyTimestamp::from(NOW),
+            None,
+            &topics,
+        )
+        .await
+        .unwrap();
+    assert!(first.is_some(), "the first attempt reports what it took");
+    put_unproven_batches(&store, prefix, LEFT_THROUGH + 1, &[2, 3, 1]).await;
+    let stored = objects(&store).await;
+    let won = recovery
+        .won_record(&store, &layout(), SUCCESSOR)
+        .await
+        .unwrap();
+    assert!(won.is_some(), "the first attempt won the record");
+
+    let retry = recovery
+        .plan_and_fence(
+            (&store, &layout()),
+            &PeerLinks::default(),
+            SUCCESSOR,
+            IggyTimestamp::from(NOW + 1),
+            won.as_ref(),
+            &topics,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(objects(&store).await, stored);
+    assert!(retry.is_none());
+}

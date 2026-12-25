@@ -510,12 +510,27 @@ impl ProvenRows {
             named: HashSet::new(),
             invalid: Vec::new(),
         };
+        // Whether a valid proof starts at or below the floor and reaches
+        // above it. Its published part came back from the manifest, so it
+        // installs no batch, but the published segments end at the floor,
+        // inside the batch it proves, so the offsets above the floor that it
+        // binds are disputed whether or not another proof binds them.
+        let mut crosses_floor = false;
         for (index, row) in scan.rows_of(namespace, created_revision) {
             for proof in index.proofs_of(row) {
                 let _: bool = proven.named.insert((proof.object_id, proof.position));
-                // Published offsets come back from the manifest, and a proof
-                // that reaches below the floor names no batch above it.
+                // Published offsets come back from the manifest, so a proof
+                // that starts below the floor installs nothing above it, but
+                // one that crosses the floor still binds the offsets above it.
                 if proof.base_offset < published_end {
+                    if !crosses_floor && proof.end_offset().is_some_and(|end| end > published_end) {
+                        crosses_floor = scan
+                            .indexes
+                            .get(&proof.object_id)
+                            .and_then(|source| ProvenBatch::find(proof, row, source).ok())
+                            .and_then(|found| PlacedBatch::try_from(found).ok())
+                            .is_some();
+                    }
                     continue;
                 }
                 let rebuilt = scan
@@ -546,6 +561,26 @@ impl ProvenRows {
                 }
             }
         }
+        // The walk from the floor then stops at once, and adoption is
+        // blocked, even where no proof starts above the floor.
+        if crosses_floor {
+            let _: bool = proven.conflicts.insert(published_end);
+        }
+        // Two valid proofs can also bind one offset to different batches
+        // without sharing a base offset: an earlier proof reaches above the
+        // base offset of a later one. Record that base offset, the first the
+        // two bind in common, so the walk stops below it.
+        let mut reach: Option<u64> = None;
+        let mut overlaps = Vec::new();
+        for (&base_offset, (proof, _)) in &proven.rows {
+            if reach.is_some_and(|reach| reach > base_offset) {
+                overlaps.push(base_offset);
+            }
+            if let Some(end) = proof.end_offset() {
+                reach = Some(reach.map_or(end, |reach| reach.max(end)));
+            }
+        }
+        proven.conflicts.extend(overlaps);
         proven
     }
 
@@ -556,15 +591,25 @@ impl ProvenRows {
         let mut batches = Vec::new();
         let mut conflict_at = None;
         while let Some((proof, placed)) = self.rows.get(&next) {
-            if self.conflicts.contains(&next) {
-                conflict_at = Some(next);
-                break;
-            }
             let Some(end) = proof.end_offset() else {
                 break;
             };
+            // Stop below the first offset two valid proofs bind to different
+            // batches. The batch that holds it is not proven, so it and the
+            // batches above it are left for the report.
+            if let Some(&offset) = self.conflicts.range(next..end).next() {
+                conflict_at = Some(offset);
+                break;
+            }
             batches.push(*placed);
             next = end;
+        }
+        // A gap, or the end of the proofs, can stop the walk below a conflict
+        // the collected set still holds. Report the earliest conflict at or
+        // above where the walk stopped, so recovery blocks adoption below it
+        // even though no proven batch reached it.
+        if conflict_at.is_none() {
+            conflict_at = self.conflicts.range(next..).next().copied();
         }
         let past_gap = self
             .rows

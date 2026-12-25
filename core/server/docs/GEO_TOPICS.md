@@ -579,7 +579,11 @@ How the copy works:
   follows it. A segment leaves the copy's manifest only once the shadow partition committed the
   manifest that trims it, not when the primary reads that manifest, so the copy never drops a
   segment that the shadow topic still serves. Its objects are deleted an hour later, so polls
-  that planned to read them still can.
+  that planned to read them still can. After an origin recovery, the shadow partition's rewind to
+  the rebuilt cluster drops the lost cluster's segments past what the rebuilt cluster took, and
+  the copy drops them from its manifest once the rewind commits, so it copies the rebuilt
+  cluster's segments at those offsets. Their objects wait until the rebuilt cluster's manifests
+  pass them.
 - The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
   and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
   sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default, and its
@@ -2036,10 +2040,16 @@ lists hold every such message, in the `geo` mode. So a partition of a `geo` topi
 switched from `geo_tiered` and whose rewrite had not yet stored what it wrote in that mode is
 flagged, and one that never ran `geo_tiered`, or whose rewrite stored all of it, is not.
 
-One case can be under-reported. Right after a switch to `geo_tiered`, the leader takes sends
-before it has stored the manifest that says so, and the topic object in the bucket names the
-new mode only after the next pass of the metadata leader. A loss of every disk in that window
-can leave a partition with sends past its last rewrite and no flag.
+Some cases are under-reported. A switch to `geo_tiered` does not wait for the bucket: the leader
+takes sends before it has stored the manifest that says so, and the topic object in the bucket
+names the new mode only after the next pass of the metadata leader. A loss of every disk before
+both reach the bucket can leave a partition with sends past its last rewrite and no flag. The
+same holds once the topic is switched back to `geo` while the marked manifest has not reached
+the bucket, as when its puts fail: the topic object names `geo` again, the stored manifest
+carries no mark, and the bucket reads as for a topic that never ran `geo_tiered`. During an
+outage of the whole bucket the topic object never names `geo_tiered` either, so the window
+lasts as long as the outage. Treat a partition as flagged when you know that its topic ran
+`geo_tiered` while the bucket failed.
 
 The recovery deletes no long-term segment itself, and the report lists each one above the
 manifest's floor that it did not take, and why. How long one stays depends on where its key sits.
@@ -2172,14 +2182,18 @@ one starts from the position its peers hold.
    peer follows the rebuilt cluster the key does nothing, and a later recovery needs it changed
    to the cluster that one rebuilds, or removed on a peer that reads the bucket.
 
-A recovery that fails logs the reason and runs again at the next check, 5 seconds later.
-Each attempt finds what an earlier one stored and goes on. It refuses a topic of another
-`[geo] origin`, a cluster that already holds streams, and a bucket that another cluster
-recovered already. It also refuses a bucket with a topic object that this build cannot read,
-damaged or in a format it does not know, so that it never recovers only some of the topics.
-The log names the object and its format marker, the first 8 bytes, such as `IGGYTOP3`. A
-`geo_link` partition that a linked peer does not answer for stops the whole recovery the same
-way, unless `recover_accept_link_loss` is set.
+A recovery that fails logs the reason and runs again at the next check, 5 seconds later. Each
+attempt finds what an earlier one stored and goes on. Once an attempt stored the record that
+names the rebuilt cluster, a later attempt plans nothing again: it restores the topics and
+partition counts that the record names, and keeps the plans and the report that attempt stored.
+If one of those topics no longer has its object in the bucket, as after a node of the lost
+cluster that still runs deleted a tombstoned topic, the recovery stops and names the topic. It
+refuses a topic of another `[geo] origin`, a cluster that already holds streams, and a bucket
+that another cluster recovered already. It also refuses a bucket with a topic object that this
+build cannot read, damaged or in a format it does not know, so that it never recovers only some
+of the topics. The log names the object and its format marker, the first 8 bytes, such as
+`IGGYTOP3`. A `geo_link` partition that a linked peer does not answer for stops the whole
+recovery the same way, unless `recover_accept_link_loss` is set.
 
 ### What it writes
 
@@ -2201,6 +2215,31 @@ cluster's:
 | `report.json` | What each partition took and dropped, for operators.                                                                                                 |
 
 The rebuilt cluster replaces `<prefix>/meta/identity` with its own identity. A node of the lost cluster that comes back finds the new identity at its next check, within a minute, and stops writes. The rebuilt cluster recovers the lost cluster's fresh batches only up to the cutover of each partition in the record, and peers read only published segments. The rebuilt cluster owns the log from that point.
+
+A peer that follows the partitions' manifests commits only a manifest that the cluster it reads
+the bucket as stored. Until the lost cluster's nodes stop, they can store manifests after the
+rebuilt cluster read the bucket, with segments at offsets where the rebuilt cluster puts other
+messages, and a peer that still reads the bucket as the lost cluster's commits them. Once the
+peer reads the bucket as the rebuilt cluster's, a shadow partition whose log the lost cluster
+wrote keeps of it only the segments that end below the end of F in the record, the segments
+that the rebuilt cluster took as they were. When the lost cluster merged some of those segments
+after the rebuilt cluster read the bucket, the shadow keeps only the segments before the first
+one that the rebuilt cluster lists otherwise. The first manifest of the rebuilt cluster that the
+peer reads drops the rest from the end of the shadow's log, and the shadow then follows the
+rebuilt cluster's manifests. The peer logs a warning that names the partition and how many
+segments it dropped. A consumer of the shadow that read the dropped messages does not see them
+again, and one whose offset passed them skips the rebuilt cluster's messages up to that offset.
+
+The trim point of a shadow partition never goes down, since its consumers moved past the offsets
+it trims. The lost cluster can also have trimmed segments after the rebuilt cluster read the
+bucket, and the rebuilt cluster still lists them. Until the rebuilt cluster's own trim point
+reaches the shadow's, the shadow commits each manifest of the rebuilt cluster without the
+segments that end at or below its trim point, so the trimmed messages do not come back. For that
+while the manifest that the shadow committed differs from the one in the bucket, and a consumer
+of the shadow does not read what the rebuilt cluster lists at or below the shadow's trim point.
+Once the rebuilt cluster trims as far, the two agree again. A segment that the rebuilt cluster
+merged across the shadow's trim point would bring trimmed offsets back, so the shadow commits no
+manifest that lists it, and follows the rebuilt cluster again once it trims that segment.
 
 A peer follows the recovery record from the lost cluster to its successor. It skips this lookup if the bucket identity already matches the cluster that its shadow streams follow. If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
 
