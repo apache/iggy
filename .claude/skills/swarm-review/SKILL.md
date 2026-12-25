@@ -1,9 +1,9 @@
 ---
 name: swarm-review
 description: |
- Dozens of small Haiku agents search a PR, branch, or ref range for defects, and three Sonnet agents read the whole
- change. Another Sonnet agent judges each claim, and one Opus agent checks each serious finding again. The levels medium
- and hard add one and two Opus agents that read the whole change. Costs much less than team-review.
+ Dozens of small Haiku agents search a PR, branch, or ref range for defects. Three Sonnet agents and one Opus agent
+ read the whole change. Another Sonnet agent judges each claim, and another Opus agent checks each serious finding
+ again. The level easy omits the Opus reader, and hard adds a second one. Costs much less than team-review.
  Use only when the user explicitly requests swarm-review.
 argument-hint: "[PR number | branch | ref range] [easy | medium | hard]"
 disable-model-invocation: true
@@ -13,7 +13,7 @@ disable-model-invocation: true
 
 `<TARGET>` is the PR number, branch, or ref range supplied after the skill name. With no target, review `HEAD` from its
 merge base with `origin/master`. `<LEVEL>` is the word `easy`, `medium` or `hard` after the target. With no such word,
-it is `easy`.
+it is `medium`.
 
 Small agents find, and stronger agents decide. A small agent is right often enough to be useful, and wrong too often to
 be trusted. So no claim reaches the report before a judge proves it from the code. Opus then checks each serious finding
@@ -31,7 +31,7 @@ again.
 | Level | Agents that read the whole change | Opus agents, with the checker |
 | ----- | --------------------------------- | ----------------------------- |
 | `easy` | three Sonnet reviewers: `stops`, `world`, `users` | 1 |
-| `medium` | also the Opus reviewer `stale`: values that are no longer true | 2 |
+| `medium`, the default | also the Opus reviewer `stale`: values that are no longer true | 2 |
 | `hard` | also the Opus reviewer `names`: names that point to the wrong thing | 3 |
 
 A higher level adds reviewers and no checkers. A second checker almost always agrees with the first one, but a reviewer

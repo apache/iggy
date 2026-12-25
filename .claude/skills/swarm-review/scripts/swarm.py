@@ -105,7 +105,7 @@ def main():
         command.add_argument("start", help="commit that the change starts from")
         command.add_argument("head", help="reviewed commit")
         if name == "plan":
-            command.add_argument("--level", choices=QUESTIONS_AT_LEVEL, default="easy")
+            command.add_argument("--level", choices=QUESTIONS_AT_LEVEL, default="medium")
             command.add_argument("--max-finders", type=int, default=MAX_FINDERS)
             command.add_argument("--slice-bytes", type=int, default=SLICE_BYTES)
     options = parser.parse_args()
