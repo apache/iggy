@@ -116,7 +116,7 @@ class PartitionReaderCommitTest {
             transport.nextRead().answer(section(1, 0, 1));
             next(reader);
 
-            awaitFirstStore(transport);
+            awaitStores(transport, 1);
             assertThat(transport.stores).containsExactly(new Store(1, 1));
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -177,7 +177,7 @@ class PartitionReaderCommitTest {
 
             reader.mark(batch.checkpointAt(1).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-            awaitFirstStore(transport);
+            awaitStores(transport, 1);
             assertThat(transport.stores).containsExactly(new Store(1, 1));
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -208,7 +208,7 @@ class PartitionReaderCommitTest {
 
             assignment(transport, 2L);
 
-            awaitFirstStore(transport);
+            awaitStores(transport, 1);
             assertThat(transport.stores).containsExactly(new Store(1, 7));
             assertThat(reader.partitions()).containsExactly(2L);
         } finally {
@@ -260,9 +260,9 @@ class PartitionReaderCommitTest {
         assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
-    private static void awaitFirstStore(FakeTransport transport) throws InterruptedException {
+    private static void awaitStores(FakeTransport transport, int count) throws InterruptedException {
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
-        while (transport.stores.isEmpty() && System.nanoTime() < deadline) {
+        while (transport.stores.size() < count && System.nanoTime() < deadline) {
             TimeUnit.MILLISECONDS.sleep(5);
         }
     }

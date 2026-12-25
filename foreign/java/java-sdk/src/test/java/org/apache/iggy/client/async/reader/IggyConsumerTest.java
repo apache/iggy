@@ -67,7 +67,7 @@ class IggyConsumerTest {
 
         assertThat(offset(consumer.next())).isZero();
         assertThat(offset(consumer.next())).isEqualTo(1);
-        awaitFirstStore(transport);
+        awaitStores(transport, 1);
         assertThat(transport.stores).containsExactly(new Store(1, 0));
 
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -84,7 +84,7 @@ class IggyConsumerTest {
 
         offset(consumer.next());
 
-        awaitFirstStore(transport);
+        awaitStores(transport, 1);
         assertThat(transport.stores).containsExactly(new Store(1, 3));
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertLastStoredOffset(consumer::lastStoredOffset, transport);
@@ -413,9 +413,9 @@ class IggyConsumerTest {
                 .longValue();
     }
 
-    private static void awaitFirstStore(FakeTransport transport) throws InterruptedException {
+    private static void awaitStores(FakeTransport transport, int count) throws InterruptedException {
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
-        while (transport.stores.isEmpty() && System.nanoTime() < deadline) {
+        while (transport.stores.size() < count && System.nanoTime() < deadline) {
             TimeUnit.MILLISECONDS.sleep(5);
         }
     }
