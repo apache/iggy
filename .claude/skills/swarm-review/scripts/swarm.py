@@ -17,7 +17,7 @@
 
 """The steps of swarm-review that need no model.
 
-plan  Cut the diff into slices, and write one task file for each finder.
+plan  Cut the diff into slices, and write one task file for each finder and each reviewer.
 gate  Drop candidates whose quote is not in the code, merge the rest by place,
       and write the numbered claims for the judge.
 
@@ -40,7 +40,9 @@ MAX_FINDERS = 96
 # A starter gets two messages for each finder, so this many names keep it under 100,000 tokens too.
 NAMES_PER_STARTER = 16
 PLACES_PER_JUDGE = 50
-REVIEWERS = ["reviewer-stops", "reviewer-world", "reviewer-users"]
+# Each question of reviewer.md with its model. A level takes the first ones of this list.
+QUESTIONS = {"stops": "sonnet", "world": "sonnet", "users": "sonnet", "stale": "opus", "names": "opus"}
+QUESTIONS_AT_LEVEL = {"easy": 3, "medium": 4, "hard": 5}
 CONTEXT_LINES = 12
 BODY_CHARS = 3_000
 MERGE_LINES = 3
@@ -59,7 +61,7 @@ GENERATED = re.compile(r"(\.lock|\.sum|\.snap|\.min\.(js|css)|(^|/)(package-lock
 DOCS = re.compile(r"(\.(md|mdx|rst|adoc)$|^docs/)")
 TESTS = re.compile(r"(^|/)(tests?|e2e|[^/]*Tests?)/|(_test|_tests|\.test|\.spec|Tests?)\.[a-z]+$")
 
-RULES = Path(__file__).resolve().parent.parent / "references" / "finder.md"
+SKILL = Path(__file__).resolve().parent.parent
 
 
 @dataclass
@@ -103,6 +105,7 @@ def main():
         command.add_argument("start", help="commit that the change starts from")
         command.add_argument("head", help="reviewed commit")
         if name == "plan":
+            command.add_argument("--level", choices=QUESTIONS_AT_LEVEL, default="easy")
             command.add_argument("--max-finders", type=int, default=MAX_FINDERS)
             command.add_argument("--slice-bytes", type=int, default=SLICE_BYTES)
     options = parser.parse_args()
@@ -123,7 +126,7 @@ def plan(options):
     tasks = options.dir / "tasks"
     tasks.mkdir(parents=True, exist_ok=True)
     (options.dir / "candidates").mkdir(exist_ok=True)
-    rules, lens_texts = read_rules()
+    rules, lens_texts = read_rules("finder.md", "Lens", LENSES)
     change = describe_change(options)
     names = []
     for number, piece in enumerate(slices, 1):
@@ -131,9 +134,8 @@ def plan(options):
         for first in range(0, len(lenses), lenses_each):
             group = lenses[first : first + lenses_each]
             name = f"s{number:02}-{'-'.join(group)}"
-            output = options.dir / "candidates" / f"{name}.txt"
             text = [
-                rules.replace("<OUT>", str(output)).replace("<REPO>", str(Path.cwd())),
+                fill(rules, name, options),
                 *(lens_texts[lens] for lens in group),
                 change,
                 f"## Your slice: {', '.join(piece.paths)}",
@@ -142,12 +144,21 @@ def plan(options):
             (tasks / f"{name}.md").write_text("\n\n".join(text) + "\n", encoding="utf-8")
             names.append(name)
 
+    rules, question_texts = read_rules("reviewer.md", "Question", QUESTIONS)
+    questions = list(QUESTIONS)[: QUESTIONS_AT_LEVEL[options.level]]
+    for question in questions:
+        name = f"reviewer-{question}"
+        text = f"{fill(rules, name, options)}\n\n{question_texts[question]}\n"
+        (tasks / f"{name}.md").write_text(text, encoding="utf-8")
+
     for number, piece in enumerate(slices, 1):
         print(f"s{number:02}  {piece.size // 1000:3} KB  {'+'.join(sorted(piece.kinds)):14} {len(piece.paths)} file(s)")
     if skipped:
         some = ", ".join(skipped[:40])
         print(f"no slice for {len(skipped)} file(s) that are deleted, generated, binary or only renamed: {some}")
     print(f"{len(names)} finders, {lenses_each} lens(es) each. Task files: {tasks}/<name>.md")
+    for question in questions:
+        print(f"reviewer-{question}: {QUESTIONS[question]}")
     for number, group in enumerate(in_groups(names, NAMES_PER_STARTER), 1):
         print(f"starter {number}: {' '.join(group)}")
 
@@ -219,12 +230,28 @@ def kind_of(path):
     return "test" if TESTS.search(path) else "code"
 
 
-def read_rules():
-    rules, *lenses = re.split(r"^(?=## Lens: )", RULES.read_text(encoding="utf-8"), flags=re.M)
-    texts = {re.match(r"## Lens: (\w+)", lens)[1]: lens.strip() for lens in lenses}
-    if set(texts) != set(LENSES):
-        sys.exit(f"{RULES}: the lenses must be exactly {', '.join(LENSES)}")
+def read_rules(file, title, names):
+    """Split a file of references/ into the common rules and the text of each lens or question."""
+    text = (SKILL / "references" / file).read_text(encoding="utf-8")
+    rules, *parts = re.split(rf"^(?=## {title}: )", text, flags=re.M)
+    texts = {re.match(rf"## {title}: (\w+)", part)[1]: part.strip() for part in parts}
+    if set(texts) != set(names):
+        sys.exit(f"{file}: it must have exactly these sections `## {title}: <name>`: {', '.join(names)}")
     return rules.strip(), texts
+
+
+def fill(rules, name, options):
+    values = {
+        "<OUT>": options.dir / "candidates" / f"{name}.txt",
+        "<REPO>": Path.cwd(),
+        "<DIR>": options.dir,
+        "<SKILL>": SKILL,
+        "<START>": options.start,
+        "<HEAD>": options.head,
+    }
+    for key, value in values.items():
+        rules = rules.replace(key, str(value))
+    return rules
 
 
 def describe_change(options):
@@ -245,19 +272,20 @@ def describe_change(options):
 def gate(options):
     code = Code(options.start, options.head)
     kept, dropped, incomplete = [], [], []
-    finders = [task.stem for task in (options.dir / "tasks").glob("*.md")]
-    for finder in [*REVIEWERS, *sorted(finders)]:
-        file = options.dir / "candidates" / f"{finder}.txt"
+    workers = sorted(task.stem for task in (options.dir / "tasks").glob("*.md"))
+    for worker in workers:
+        file = options.dir / "candidates" / f"{worker}.txt"
         text = file.read_text(encoding="utf-8").strip() if file.exists() else ""
-        candidates = list(parse(finder, text))
+        candidates = list(parse(worker, text))
         if not candidates and text.strip("`. ").lower() != "none":
-            incomplete.append(finder)
+            incomplete.append(worker)
         for candidate in candidates:
             (kept if code.locate(candidate) else dropped).append(candidate)
 
     lines = [f"{c.finder} {c.path}:{c.line} `{c.quote}` {c.problem}" for c in dropped]
     write(options.dir / "dropped.md", "\n".join(lines))
-    print(f"{len(kept) + len(dropped)} candidates from {len(finders)} finders and {len(REVIEWERS)} reviewers")
+    reviewers = sum(worker.startswith("reviewer-") for worker in workers)
+    print(f"{len(kept) + len(dropped)} candidates from {len(workers) - reviewers} finders and {reviewers} reviewers")
     print(f"{len(dropped)} dropped, because their quote is not in the code: {options.dir}/dropped.md")
     if incomplete:
         print("no usable file from: " + " ".join(incomplete))
