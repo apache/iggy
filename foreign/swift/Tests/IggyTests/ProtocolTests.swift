@@ -84,6 +84,31 @@ struct ConsensusSessionTests {
         #expect(Array(retry.bytes[range]) == Array(first.bytes[range]))
     }
 
+    /// A send refused for the free-space reserve goes out again with new ids,
+    /// and its frame must match the one a fresh stamp writes.
+    @Test func restampWritesTheFrameAFreshStampWrites() throws {
+        var session = ConsensusSession(clientID: 7)
+        try session.bind(42)
+        let payload: [UInt8] = [1, 2, 3]
+        let context = PartitionContext(incarnation: 5, ownerGeneration: 6, metadataOp: 7)
+        var refused = try VSRFrame.encodeRequest(
+            session: &session, code: CommandCode.sendMessages.rawValue, payload: payload, partitionContext: context)
+        var freshSession = session
+        let fresh = try VSRFrame.encodeRequest(
+            session: &freshSession, code: CommandCode.sendMessages.rawValue, payload: payload, partitionContext: context)
+
+        refused.needsRestamp = true
+
+        try refused.restamp(session: &session)
+
+        #expect(!refused.needsRestamp)
+        #expect(refused.bytes == fresh.bytes)
+        #expect(refused.requestID == fresh.requestID)
+        #expect(refused.clientID == fresh.clientID)
+        #expect(refused.session == fresh.session)
+        #expect(session.currentRequestID == freshSession.currentRequestID)
+    }
+
     /// A reconnect replays the Register on a bound session and binds to the
     /// fence the server returns again, without losing the request watermark.
     @Test func reconnectPreservesBindingAndRequestCounter() throws {

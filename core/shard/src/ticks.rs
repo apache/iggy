@@ -343,7 +343,7 @@ where
             }
         }
         self.partition_repairs_inflight.set(repairs_live);
-        self.partition_view_moves_inflight.set(view_moves);
+        self.note_swept_view_moves(view_moves);
         self.metrics.set_partition_view_changes(
             view_changes,
             sweep.held_by_sweep,

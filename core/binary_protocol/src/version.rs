@@ -281,21 +281,42 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
 ///
-/// Revision 22 adds partition command kind 17 for machine 9, which commits
+/// Revision 22 adds transition kind 35, which releases the donors of an abandoned
+/// move whose partition is gone, and kind 36, which drops a closed metadata voter
+/// change from a full history. Kind 37 records a disk that its slot released for
+/// good, and kind 38 drops a store duty release that a cancelled evacuation left
+/// behind. The metadata primary proposes all four, and older operations replay
+/// with their original results. The recorded disks extend the metadata snapshot
+/// under format 31 only once there is one. A member of the directory can ask a
+/// seed for the current voters with a join request of operation 0, and a seed
+/// refuses a released disk with code 9. A learner that restarted on its disk sets bit 126
+/// of the nonce in its answer to a voter readiness probe, which a revision 21
+/// primary discards. Revisions 21 and 22 refuse replica links in both directions.
+///
+/// Revision 23 sets bit 7 on the kind byte of `ShadowTopic` follow operations
+/// (`CreateStream`, `RenameStream`, `AdoptTopic`, `DetachTopic`,
+/// `FollowSuccessor`, `ProveTopics` and `FollowProvenSuccessor`) so they are
+/// refused once their origin is retired. Legacy journal entries without bit 7
+/// replay under the original rules so replicas with different checkpoints
+/// converge to the same state. Earlier builds reject the flagged kinds and
+/// apply unflagged operations after retirement.
+///
+/// Revision 25 adds partition command kind 17 for machine 9, which commits
 /// how far a `geo_link` partition that a peer holds may remove segments. The
 /// machine's trim point is part of the partition's state machine snapshot,
-/// so checkpoints and state transfers carry it. Revision 22 also keeps the
+/// so checkpoints and state transfers carry it. Revision 25 also keeps the
 /// link generation that a `StoreConsumerOffset` of an external group names
 /// in `owner_generation`. A partition refuses a store that names a lower
 /// generation than the one that stored the offset, and an apply leaves such
 /// a store without effect. The offset file of such a group holds the
 /// generation after the offset record, and partition format 13 carries the
-/// generations in a state transfer. Revisions 20 and 21 cannot apply kind
-/// 17, refuse a snapshot that holds machine 9, refuse a store that names a
+/// generations in a state transfer. Earlier revisions cannot apply kind 17,
+/// refuse a snapshot that holds machine 9, refuse a store that names a
 /// generation, apply one without the check and read no format 13. An
 /// offset of `u64::MAX` that a peer's link group stores holds every offset
 /// of the partition, which revisions 20 and 21 take for a hold of nothing.
-pub const REPLICA_WIRE_REVISION: u32 = 22;
+/// Revisions 23 and 25 refuse replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 25;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

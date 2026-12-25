@@ -467,7 +467,7 @@ impl GroupAuthority {
 impl GroupConfiguration {
     /// Whether a record of this configuration's epoch holds exactly it.
     /// `None` is a record of the static epoch.
-    fn matches(&self, recorded: Option<&Self>) -> Result<(), ConfigurationMismatch> {
+    pub(crate) fn matches(&self, recorded: Option<&Self>) -> Result<(), ConfigurationMismatch> {
         let Some(recorded) = recorded else {
             return Ok(());
         };

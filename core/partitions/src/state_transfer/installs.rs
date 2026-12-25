@@ -96,7 +96,7 @@ where
             chain_bytes,
             peer,
         )?;
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
         ));
@@ -1877,7 +1877,7 @@ where
             chain_bytes,
             peer,
         )?;
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
         ));

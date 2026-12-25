@@ -162,7 +162,9 @@ impl ProducerCore {
 const fn took_a_deadline(sent: &Result<SendMessagesResponse, IggyError>) -> bool {
     matches!(
         sent,
-        Err(IggyError::TransientNotAccepted | IggyError::TransientNotCommitted)
+        Err(IggyError::TransientNotAccepted
+            | IggyError::TransientNotCommitted
+            | IggyError::FreeSpaceReserveReached)
     )
 }
 

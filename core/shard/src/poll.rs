@@ -1601,6 +1601,7 @@ where
     ) {
         let partitions = self.plane.partitions();
         let consumer_kind = result.consumer_kind();
+        let missing_remote_segment = result.missing_remote_segment();
         match partitions.complete_poll(&namespace, result) {
             Ok(PollCompletion {
                 context,
@@ -1632,6 +1633,8 @@ where
                 }
             }
             Err(error) => {
+                let error =
+                    self.remap_missing_shadow_object(namespace, missing_remote_segment, error);
                 if matches!(error, IggyError::TooManyConsumerOffsets) {
                     self.metrics.record_consumer_offset_denied(consumer_kind);
                 }

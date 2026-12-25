@@ -2636,6 +2636,7 @@ pub(in crate::http) mod tests {
             consensus.handle_do_view_change(PlaneKind::Metadata, dvc.header(), prepare.as_slice());
         let _: Vec<VsrAction> = consensus.start_pending_view(PlaneKind::Metadata);
         consensus.mark_superblock_durable(consensus.view(), consensus.log_view());
+        consensus.mark_history_certificate_durable(consensus.history_certificate());
         acknowledge_heartbeat(consensus);
         assert!(consensus::is_settled_primary(consensus));
         assert!(!consensus.applied_view_start());

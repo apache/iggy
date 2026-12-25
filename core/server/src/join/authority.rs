@@ -30,7 +30,7 @@ use message_bus::replica::join::{
 };
 use message_bus::{DirectoryPeer, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding};
+use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding, StoredConfiguration};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use tracing::{info, warn};
@@ -78,6 +78,62 @@ impl ServerJoinAuthority {
             formation: serde_json::to_vec(&config.cluster.nodes).ok(),
             binds_in_flight: Rc::default(),
         }
+    }
+
+    /// Tell a disk that asks with operation 0 where it stands: the evidence of
+    /// its removal, or the current voters while it holds its slot. Only a seed
+    /// that `decides` answers with a final reason.
+    fn answer_member(
+        &self,
+        state: &ClusterState,
+        request: &JoinRequest,
+        presented_certificate: Option<[u8; 32]>,
+        decides: bool,
+        certificate: impl Fn(u8) -> Option<[u8; 32]> + Copy,
+    ) -> JoinDecision {
+        let refuse = |refusal| {
+            JoinDecision::Refused(if decides {
+                refusal
+            } else {
+                JoinRefusal::Unavailable
+            })
+        };
+        let expected = state
+            .admissions
+            .values()
+            .rev()
+            .find(|bound| {
+                bound.slot.get() == request.slot
+                    && bound.bound_incarnation == request.storage_incarnation
+            })
+            .and_then(|bound| bound.certificate)
+            .or_else(|| certificate(request.slot));
+        if expected.is_some() && expected != presented_certificate {
+            return refuse(JoinRefusal::Consumed);
+        }
+        if decides
+            && let Some(evidence) = removal_evidence(
+                state,
+                self.cluster_id,
+                &self.static_members,
+                request.slot,
+                request.storage_incarnation,
+                certificate,
+            )
+        {
+            return JoinDecision::Removed(evidence);
+        }
+        current_directory(
+            state,
+            &self.static_members,
+            self.formation.as_deref(),
+            request,
+            certificate,
+        )
+        .map_or_else(
+            || refuse(JoinRefusal::UnknownOperation),
+            JoinDecision::Accepted,
+        )
     }
 
     fn submit_bind(
@@ -155,35 +211,13 @@ impl JoinAuthority for ServerJoinAuthority {
                 })
         };
         if request.operation_id == 0 {
-            if !decides {
-                return JoinDecision::Refused(JoinRefusal::Unavailable);
-            }
             return streams.read(|inner| {
-                let expected = inner
-                    .cluster
-                    .admissions
-                    .values()
-                    .rev()
-                    .find(|bound| {
-                        bound.slot.get() == request.slot
-                            && bound.bound_incarnation == request.storage_incarnation
-                    })
-                    .and_then(|bound| bound.certificate)
-                    .or_else(|| certificate(request.slot));
-                if expected.is_some() && expected != presented_certificate {
-                    return JoinDecision::Refused(JoinRefusal::Consumed);
-                }
-                removal_evidence(
+                self.answer_member(
                     &inner.cluster,
-                    self.cluster_id,
-                    &self.static_members,
-                    request.slot,
-                    request.storage_incarnation,
+                    request,
+                    presented_certificate,
+                    decides,
                     certificate,
-                )
-                .map_or(
-                    JoinDecision::Refused(JoinRefusal::UnknownOperation),
-                    JoinDecision::Removed,
                 )
             });
         }
@@ -193,7 +227,12 @@ impl JoinAuthority for ServerJoinAuthority {
         }) {
             return JoinDecision::Refused(JoinRefusal::Consumed);
         }
-        match assess(record.as_ref(), request, self.cluster_id, now_us).at_seed(decides) {
+        let released = streams.read(|inner| {
+            inner
+                .cluster
+                .is_released_disk(request.slot, request.storage_incarnation)
+        });
+        match assess(record.as_ref(), request, self.cluster_id, now_us, released).at_seed(decides) {
             Assessment::Accept {
                 slot: accepted_slot,
                 endpoint,
@@ -211,7 +250,18 @@ impl JoinAuthority for ServerJoinAuthority {
                     JoinDecision::Accepted,
                 )
             }),
-            Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
+            Assessment::Refuse(refusal) => {
+                if refusal == JoinRefusal::DiskReleased {
+                    let slot = request.slot;
+                    warn!(
+                        operation_id = request.operation_id,
+                        slot,
+                        storage_incarnation = %request.storage_incarnation,
+                        "Slot {slot} released this disk before, so it cannot join there again. Join with a new disk instead."
+                    );
+                }
+                JoinDecision::Refused(refusal)
+            }
             Assessment::Bind => {
                 self.submit_bind(Rc::clone(&shard), request, presented_certificate);
                 JoinDecision::Pending
@@ -294,11 +344,13 @@ pub(super) fn static_members(config: &ServerConfig) -> Vec<DirectoryMember> {
 /// Judge `request` against the committed admission `record`. The secret is
 /// checked before the binding is revealed, and the slot and endpoint before
 /// any bind. A cancelled operation has no verifier left to check it against.
+/// A disk that the slot `released` cannot bind it again.
 fn assess(
     record: Option<&AdmissionRecord>,
     request: &JoinRequest,
     cluster_id: u128,
     now_us: u64,
+    released: bool,
 ) -> Assessment {
     let Some(record) = record else {
         return Assessment::Refuse(JoinRefusal::UnknownOperation);
@@ -329,6 +381,9 @@ fn assess(
             slot: reserved,
             endpoint,
         },
+        (ClusterOperationState::Pending, _) if released => {
+            Assessment::Refuse(JoinRefusal::DiskReleased)
+        }
         (ClusterOperationState::Pending, _) => Assessment::Bind,
         (ClusterOperationState::Expired, _) => Assessment::Refuse(JoinRefusal::Expired),
         _ => Assessment::Refuse(JoinRefusal::Cancelled),
@@ -345,6 +400,68 @@ fn acceptance(
     endpoint: ReplicaEndpoint,
     certificate: impl Fn(u8) -> Option<[u8; 32]>,
 ) -> Option<JoinAcceptance> {
+    let members = other_members(state, static_members, joiner_slot);
+    let configuration = match state.metadata_configuration() {
+        Some(group) => Some(join_voters(
+            state,
+            group,
+            &members,
+            formation,
+            None,
+            certificate,
+        )?),
+        None => None,
+    };
+    Some(JoinAcceptance {
+        configuration,
+        slot: joiner_slot,
+        endpoint,
+        directory_revision: state.revision,
+        members,
+    })
+}
+
+/// The current voters, for a node whose disk holds its slot but that knows no
+/// voter which still runs. `None` for every other disk, and while the static
+/// roster votes. A stale answer does no harm, so any seed may give it.
+fn current_directory(
+    state: &ClusterState,
+    static_members: &[DirectoryMember],
+    formation: Option<&[u8]>,
+    request: &JoinRequest,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<JoinAcceptance> {
+    let slot = request.slot;
+    if !request.storage_incarnation.is_bound()
+        || state.node_disk(slot) != Some(request.storage_incarnation)
+        || state.removed_metadata_voter(slot).is_some()
+    {
+        return None;
+    }
+    let members = other_members(state, static_members, slot);
+    let configuration = join_voters(
+        state,
+        state.metadata_configuration()?,
+        &members,
+        formation,
+        Some(slot),
+        certificate,
+    )?;
+    Some(JoinAcceptance {
+        configuration: Some(configuration),
+        slot,
+        endpoint: request.endpoint.clone(),
+        directory_revision: state.revision,
+        members,
+    })
+}
+
+/// Every member of the directory but `slot`, with its disk and replica endpoint.
+fn other_members(
+    state: &ClusterState,
+    static_members: &[DirectoryMember],
+    slot: u8,
+) -> Vec<DirectoryMember> {
     let released_slots = state.released_slots();
     let admitted = state.bound_nodes().filter_map(|admission| {
         Some(DirectoryMember {
@@ -360,45 +477,47 @@ fn acceptance(
                 .filter(|member| released_slots & (1 << member.slot) == 0)
                 .cloned(),
         )
-        .filter(|member| member.slot != joiner_slot)
+        .filter(|member| member.slot != slot)
         .collect();
     members.sort_by_key(|member| member.slot);
     members.dedup_by_key(|member| member.slot);
-    let configuration = if let Some(group) = state.metadata_configuration() {
-        let voters = group
-            .members
-            .iter()
-            .zip(&group.incarnations)
-            .map(|(&slot, &storage_incarnation)| {
-                let member = members.iter().find(|peer| peer.slot == slot)?;
-                let admission = state.bound_nodes().find(|admission| {
-                    admission.slot.get() == slot
-                        && admission.bound_incarnation == storage_incarnation
-                });
-                Some(DirectoryPeer {
-                    slot,
-                    storage_incarnation,
-                    endpoint: member.endpoint.clone(),
-                    certificate: admission
-                        .map_or_else(|| certificate(slot), |admission| admission.certificate),
-                })
+    members
+}
+
+/// The voters of `group` without `skipped`, each with the endpoint that
+/// `members` names. `None` when `members` misses one of them.
+fn join_voters(
+    state: &ClusterState,
+    group: &StoredConfiguration,
+    members: &[DirectoryMember],
+    formation: Option<&[u8]>,
+    skipped: Option<u8>,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<JoinVoters> {
+    let voters = group
+        .members
+        .iter()
+        .zip(&group.incarnations)
+        .filter(|(slot, _)| Some(**slot) != skipped)
+        .map(|(&slot, &storage_incarnation)| {
+            let member = members.iter().find(|peer| peer.slot == slot)?;
+            let admission = state.bound_nodes().find(|admission| {
+                admission.slot.get() == slot && admission.bound_incarnation == storage_incarnation
+            });
+            Some(DirectoryPeer {
+                slot,
+                storage_incarnation,
+                endpoint: member.endpoint.clone(),
+                certificate: admission
+                    .map_or_else(|| certificate(slot), |admission| admission.certificate),
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some(JoinVoters {
-            released_slots,
-            formation: formation?.to_vec(),
-            epoch: group.epoch,
-            members: voters,
         })
-    } else {
-        None
-    };
-    Some(JoinAcceptance {
-        configuration,
-        slot: joiner_slot,
-        endpoint,
-        directory_revision: state.revision,
-        members,
+        .collect::<Option<Vec<_>>>()?;
+    Some(JoinVoters {
+        released_slots: state.released_slots(),
+        formation: formation?.to_vec(),
+        epoch: group.epoch,
+        members: voters,
     })
 }
 
@@ -480,7 +599,7 @@ mod tests {
             (None, NOW_US, JoinRefusal::UnknownOperation),
             (Some(&pending), NOW_US + 2, JoinRefusal::Expired),
         ] {
-            let assessment = assess(observed, &request(DISK), CLUSTER, now);
+            let assessment = assess(observed, &request(DISK), CLUSTER, now, false);
             assert_eq!(
                 assessment.clone().at_seed(false),
                 Assessment::Refuse(JoinRefusal::Unavailable)
@@ -587,16 +706,26 @@ mod tests {
         ];
         for (record, request, expected) in cases {
             assert_eq!(
-                assess(record, &request, CLUSTER, NOW_US),
+                assess(record, &request, CLUSTER, NOW_US, false),
                 expected,
                 "{expected:?}"
             );
         }
         assert_eq!(
-            assess(Some(&bound), &wrong_secret, CLUSTER + 1, NOW_US),
+            assess(Some(&bound), &wrong_secret, CLUSTER + 1, NOW_US, false),
             refuse(JoinRefusal::SecretMismatch),
             "a secret of another cluster reveals nothing about the operation"
         );
+        for (record, expected) in [
+            (&pending, refuse(JoinRefusal::DiskReleased)),
+            (&expired, refuse(JoinRefusal::Expired)),
+        ] {
+            assert_eq!(
+                assess(Some(record), &request(DISK), CLUSTER, NOW_US, true),
+                expected,
+                "a disk that the slot released binds nothing"
+            );
+        }
     }
 
     #[test]
@@ -643,6 +772,66 @@ mod tests {
             endpoint: "10.0.0.5:8071".parse().expect("endpoint"),
         });
         assert_eq!(accepted.members, expected);
+    }
+
+    #[test]
+    fn given_a_member_that_fell_behind_when_asking_should_name_the_current_voters_but_itself() {
+        let admitted = |slot: u8, bound: u128| {
+            let mut admission = record(AdmissionState::Bound, bound);
+            admission.operation_id = OPERATION + u64::from(slot);
+            admission.slot = ClusterNodeId::try_from(slot).expect("slot");
+            admission.endpoint.ip = format!("10.0.0.{slot}");
+            (admission.operation_id, admission)
+        };
+        let mut state = ClusterState {
+            revision: 40,
+            admissions: BTreeMap::from([admitted(4, 0x14), admitted(5, 0x15), admitted(6, 0x16)]),
+            static_bindings: BTreeMap::from([(0, disk(0x10)), (1, disk(0x11)), (2, disk(0x12))]),
+            ..ClusterState::default()
+        };
+        let ask = |cluster: &ClusterState, slot: u8, incarnation: u128| {
+            let request = JoinRequest {
+                operation_id: 0,
+                slot,
+                secret: JoinGrantSecret::from([0; 32]),
+                storage_incarnation: disk(incarnation),
+                endpoint: "10.0.0.9:8071".parse().expect("endpoint"),
+            };
+            current_directory(cluster, &static_members(), Some(b"[]"), &request, |_| None)
+        };
+        assert_eq!(
+            ask(&state, 6, 0x16),
+            None,
+            "every node knows the static roster"
+        );
+
+        state.metadata_configuration = Some(StoredConfiguration {
+            epoch: 5,
+            members: vec![4, 5],
+            incarnations: vec![disk(0x14), disk(0x15)],
+        });
+        for (slot, incarnation, expected) in
+            [(6, 0x16, &[4, 5][..]), (5, 0x15, &[4]), (2, 0x12, &[4, 5])]
+        {
+            let answer = ask(&state, slot, incarnation).expect("a member that fell behind");
+            assert_eq!(answer.directory_revision, 40);
+            let voters = answer.configuration.expect("the voters").members;
+            assert_eq!(
+                voters.iter().map(|voter| voter.slot).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert_eq!(ask(&state, 6, 0x99), None, "another disk holds the slot");
+        assert_eq!(ask(&state, 7, 0x17), None, "no disk holds the slot");
+        assert_eq!(ask(&state, 6, 0), None, "an unbound disk");
+
+        insert(
+            &mut state,
+            30,
+            (4, &[2, 4, 5], &[0x12, 0x14, 0x15]),
+            (&[4, 5], &[0x14, 0x15]),
+        );
+        assert_eq!(ask(&state, 2, 0x12), None, "a removed voter has to stop");
     }
 
     #[test]

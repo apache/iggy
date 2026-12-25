@@ -1008,7 +1008,8 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
         replica_count: ctx.replica_count,
         partition_shards: ctx.partition_shards,
     };
-    ctx.geo.pass(&ctx.shard, now, place);
+    ctx.geo
+        .pass(&ctx.shard, now, ctx.shard.bus.monotonic_micros(), place);
 
     if counters.total() > 0 {
         debug!(

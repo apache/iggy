@@ -286,6 +286,10 @@ The 40-byte prefix is followed by a stream of [batch records](/docs/binary-proto
 
 A record may be a server-sliced view of a larger stored batch, so the first polled offset is `base_offset + offset_delta` of the first frame, not necessarily `base_offset` itself. `current_offset` is the partition's newest offset at poll time. The server rebuilds records when decrypting encrypted payloads.
 
+A live, store-backed shadow can lag behind the origin's segment deletion. For both immediate polls and deferred `FetchMessages` reads, the server returns any messages it found before the missing segment. If the origin's store lacks the first required object, the server returns `TransientNotAccepted` (58) and requests one early manifest refresh for that peer stream. A failed listing or a listing that omits the partition leaves the miss retryable. Once a listing started after the miss confirms that the committed manifest still names the segment, another miss for that segment returns `TieredReadFailed` (96). A missing local copy and detached, linked or retired shadows always return `TieredReadFailed` (96).
+
+Retry at the first unread offset.
+
 **Send messages. Code: 101.**
 
 ```text
@@ -524,6 +528,8 @@ PollMessagesDeferred is code 106. It extends the PollMessages body:
 
 The response uses the same 40-byte prefix as PollMessages. Waiting requests need a positive count, `min_count` from 1 through count and a byte budget of at least 344. A positive wait requires at least one second of reply margin. Waits cannot exceed 600 seconds, and request timeouts cannot exceed 630 seconds. The server can shorten waits through its configuration.
 
+The same shadow retry rule applies to deferred polls. A missing origin segment can end a poll with fewer than `min_count` messages. If no message precedes the missing segment, a live store-backed shadow returns code 58.
+
 CancelDeferredRequest is code 108. It has an empty body and identifies the original request through the header request number on the same authenticated connection. The cancel command has no success reply. A committing deferred read still has one terminal reply that tells the caller whether the cancel won or an offset was stored.
 
 ### Grouped fetches
@@ -611,17 +617,17 @@ placement (104 bytes):
   [moves_abandoned:8][last_progress_op:8][has_blocked_group:1][blocked_group:8]
   [blocked_node:1][choices:1][cancellable:1][stop_kind:1][stop_node:1]
   [safe:1][incarnation:16][primaries:4][decided_op:8]
-metadata (38 bytes on 0.12.4 through 0.12.6, 43 bytes on 0.12.7):
+metadata (38 bytes on 0.12.4 through 0.12.6, 43 bytes on 0.12.7 and later):
   [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
   [staged_nodes:4][cut_op:8][confirm_op:8]
-  [required_voters:1][missing_voters:4]  # protocol 0.12.7 only
+  [required_voters:1][missing_voters:4]  # protocol 0.12.7 and later
 movement (61 bytes):
   [phase:1][operation_id:8][target_epoch:8][target_nodes:4][primary_node:1]
   [cut_op:8][confirm_op:8][witnesses_needed:1][witnesses_present:4]
   [missing_nodes:4][released_nodes:4][store_blocker_node:1][store_blocker_kind:1][start_offset:8]
 ```
 
-Node masks use bit N for node N. An optional node uses 255 for absence. On protocol 0.12.7, `required_voters` is the minimum live target voter count and `missing_voters` is a 4-byte node bitmask naming the target voters without a fresh probe; both are 0 when the quorum is ready or when a backup answers. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
+Node masks use bit N for node N. An optional node uses 255 for absence. On protocol 0.12.7 and later, `required_voters` is the minimum live target voter count and `missing_voters` is a 4-byte node bitmask naming the target voters without a fresh probe; both are 0 when the quorum is ready or when a backup answers. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
 
 Protocol 0.12.5 inserts the activation block immediately before the group page, after the placement and metadata blocks. Operation kind 18 always includes it. Every other kind omits it. The kind determines presence, so there is no activation presence byte.
 
