@@ -60,6 +60,9 @@ final class RackCache: Sendable {
         /// router, so the primary that the route lookup of a send named is
         /// kept here.
         var sentPrimaries: [UInt32: SentPrimary] = [:]
+        /// When the primary lookup of a balanced send to each partition is
+        /// due again, while a caller holds it or after it failed.
+        var primaryLookupsDue: [UInt32: ContinuousClock.Instant] = [:]
         var balanced: BalancedPartitions?
     }
 
@@ -191,11 +194,43 @@ final class RackCache: Sendable {
         }
     }
 
-    /// Records the primary that the route lookup of a send named.
+    /// Records the primary that the route lookup of a send named, which ends
+    /// any claim of its lookup.
     func learnPrimary(_ key: TopicKey, partitionID: UInt32, primary: UInt8, now: ContinuousClock.Instant) {
         state.withLockedValue { state in
-            state.updateTopic(key) { $0.sentPrimaries[partitionID] = SentPrimary(primary: primary, learnedAt: now) }
+            state.updateTopic(key) { topic in
+                topic.sentPrimaries[partitionID] = SentPrimary(primary: primary, learnedAt: now)
+                topic.primaryLookupsDue[partitionID] = nil
+            }
         }
+    }
+
+    /// Whether the primary of the partition needs a lookup of a balanced
+    /// send, which the caller then owes: no send learned it within
+    /// ``racksTTL`` and no other caller looks it up, so concurrent sends ask
+    /// once. The claim lasts ``racksTTL``, as ``claimNodes(now:)``.
+    func claimPrimary(_ key: TopicKey, partitionID: UInt32, now: ContinuousClock.Instant) -> Bool {
+        state.withLockedValue { state in
+            if let topic = state.topics[key],
+                topic.sentPrimaries[partitionID]?.primary(at: now) != nil || topic.primaryLookupsDue[partitionID].map({ now < $0 }) == true
+            {
+                return false
+            }
+            state.updateTopic(key) { $0.primaryLookupsDue[partitionID] = now + Self.racksTTL }
+            return true
+        }
+    }
+
+    /// Has the primary lookup of the partition due again after
+    /// ``racksRetry`` once it failed, as ``retryNodes(now:)``.
+    func retryPrimary(_ key: TopicKey, partitionID: UInt32, now: ContinuousClock.Instant) {
+        state.withLockedValue { state in state.updateTopic(key) { $0.primaryLookupsDue[partitionID] = now + Self.racksRetry } }
+    }
+
+    /// Drops the claim of the primary lookup of the partition, as
+    /// ``releaseNodes()``.
+    func releasePrimary(_ key: TopicKey, partitionID: UInt32) {
+        state.withLockedValue { state in state.topics[key]?.primaryLookupsDue[partitionID] = nil }
     }
 
     /// Whether a send learned the primary of the partition within

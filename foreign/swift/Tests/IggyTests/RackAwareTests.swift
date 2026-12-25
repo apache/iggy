@@ -280,6 +280,55 @@ struct RackAwareTests {
         #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: later) { primaries[$0] } == [0, 2])
     }
 
+    /// Concurrent balanced sends look the primary of one partition up once.
+    /// A failed lookup is due again after the retry interval, a cancelled
+    /// one at once, and a learned primary stands for the racks interval.
+    @Test func eachPrimaryLookupGoesToOneCallerUntilItEnds() {
+        let racks = makeCache()
+        let now = ContinuousClock.now
+        #expect(racks.claimPrimary(topic, partitionID: 2, now: now))
+        #expect(!racks.claimPrimary(topic, partitionID: 2, now: now))
+        #expect(racks.claimPrimary(topic, partitionID: 1, now: now))
+        racks.retryPrimary(topic, partitionID: 2, now: now)
+        #expect(!racks.claimPrimary(topic, partitionID: 2, now: now))
+        #expect(racks.claimPrimary(topic, partitionID: 2, now: now + RackCache.racksRetry))
+        racks.releasePrimary(topic, partitionID: 2)
+        #expect(racks.claimPrimary(topic, partitionID: 2, now: now))
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, now: now)
+        #expect(!racks.claimPrimary(topic, partitionID: 2, now: now + RackCache.racksRetry))
+        #expect(racks.claimPrimary(topic, partitionID: 2, now: now + RackCache.racksTTL + .seconds(1)))
+    }
+
+    /// A send with a key or a partition id never prefers a partition, so it
+    /// looks no primary up for the balanced sends. The topic read of a keyed
+    /// send caches every partition context, and a send by partition id looks
+    /// its own route up once, for its context.
+    @Test(arguments: [(Partitioning.messagesKey("key"), 0), (.partition(1), 1)])
+    func aSendThatIsNotBalancedLearnsNoPrimary(partitioning: Partitioning, routeLookups: Int) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let contexts = (1...3).map { PartitionContext(incarnation: UInt64($0), ownerGeneration: 0, metadataOp: 10) }
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getTopic:
+                return .ok(FakeVSRServer.topicBody(contexts: contexts))
+            case .getNodeRacks:
+                return .ok(racksBody([(0, "zone-b"), (1, rack)]))
+            case .getPartitionRoute:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1))
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = try await rackClient(server.address)
+        for index in 0..<3 {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: partitioning, messages: [IggyMessage(stringLiteral: "m\(index)")])
+        }
+        #expect(await requests(server, .sendMessages).count == 3)
+        #expect(await requests(server, .getPartitionRoute).count == routeLookups)
+        await client.shutdown()
+    }
+
     /// A route looked up longer ago than the racks stay cached names no
     /// primary for a balanced send, which then learns it again.
     @Test func aRouteLookedUpLongAgoNamesNoPrimaryForABalancedSend() async throws {

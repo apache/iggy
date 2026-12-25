@@ -146,21 +146,22 @@ extension IggyClient {
         }
     }
 
-    /// With a rack set, learns the primary of `partitionID` from a route
-    /// lookup, so the balanced sends that follow prefer the partitions in the
-    /// rack. A send goes over the coordinator and never fills the router's
-    /// routes, and a cached partition context skips the lookup of the send, so
-    /// the primary is learned here instead, once per partition and
-    /// ``RackCache/racksTTL``. Best effort: a lookup that fails, or that does
-    /// not end by `budget`, leaves the primary for a later send. No request
-    /// of it outlives `deadline`, the deadline of the send.
+    /// With a rack set, learns the primary of `partitionID` for a balanced
+    /// send from a route lookup, so the balanced sends that follow prefer the
+    /// partitions in the rack. A send goes over the coordinator and never
+    /// fills the router's routes, and a cached partition context skips the
+    /// lookup of the send, so the primary is learned here instead, by one
+    /// caller at a time, once per partition and ``RackCache/racksTTL``. Best
+    /// effort: a lookup that fails, or that does not end by `budget`, leaves
+    /// the primary for a send after ``RackCache/racksRetry``. No request of
+    /// it outlives `deadline`, the deadline of the send.
     func learnSendPrimary(
         _ key: ConsumerGroupState.TopicKey, partitionID: UInt32, route: PollRouter.RouteKey, lineage: UInt64, by budget: ContinuousClock.Instant,
         deadline: ContinuousClock.Instant
     ) async {
         let now = ContinuousClock.now
         guard clientRack != nil, now < budget, core.pollRouter.cachedPrimary(route, lookedUpWithin: RackCache.racksTTL, now: now) == nil,
-            !core.racks.knowsPrimary(key, partitionID: partitionID, now: now)
+            core.racks.claimPrimary(key, partitionID: partitionID, now: now)
         else {
             return
         }
@@ -171,8 +172,9 @@ extension IggyClient {
             core.racks.learnPrimary(key, partitionID: partitionID, primary: primary, now: .now)
         case .failed(let error):
             logger.debug("Failed to learn the primary of partition \(partitionID) in topic \(key.topic) of stream \(key.stream): \(error)")
+            core.racks.retryPrimary(key, partitionID: partitionID, now: .now)
         case .cancelled:
-            break
+            core.racks.releasePrimary(key, partitionID: partitionID)
         }
     }
 

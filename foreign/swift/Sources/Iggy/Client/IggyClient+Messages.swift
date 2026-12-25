@@ -73,7 +73,8 @@ extension IggyClient {
             try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
         }
         let body = try await sendWithPartitionContext(
-            streamID: streamID, topicID: topicID, partitionID: partitionID, batch: batch, lineage: lineage, rackLookups: rackLookups)
+            streamID: streamID, topicID: topicID, partitionID: partitionID, batch: batch, lineage: lineage,
+            rackLookups: partitioning == .balanced ? rackLookups : nil)
         // The batch committed once the reply arrived. An unreadable
         // confirmation must not make a retrying caller write it twice.
         return (try? Responses.sendConfirmations(body[...])) ?? SendMessagesResponse()
@@ -429,14 +430,15 @@ extension IggyClient {
     /// contexts are dropped and one fresh route is tried. A refusal, such as
     /// a namespace miss the metadata primary did not confirm, sends again on
     /// a fresh route until `requestTimeout` from the call passes. The batch
-    /// is encoded once the lane of the partition admits the send. A lookup
-    /// that only teaches balanced sends the primary gives up at
-    /// `rackLookups`, ``RackCache/refreshBudget`` from now when nil.
+    /// is encoded once the lane of the partition admits the send. A balanced
+    /// send passes `rackLookups`, when a lookup that only teaches the
+    /// balanced sends the primary gives up. Any other send, with nil, makes
+    /// no such lookup.
     private func sendWithPartitionContext(
         streamID: Identifier, topicID: Identifier, partitionID: UInt32, batch: WriteBody, lineage: UInt64, rackLookups: ContinuousClock.Instant? = nil
     ) async throws -> [UInt8] {
         let deadline = ContinuousClock.now + core.configuration.requestTimeout
-        let rackLookups = min(deadline, rackLookups ?? .now + RackCache.refreshBudget)
+        let rackLookups = rackLookups.map { min(deadline, $0) }
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
         let route = PollRouter.RouteKey(stream: streamID, topic: topicID, partitionID: partitionID)
         let state = core.groupState
@@ -452,7 +454,9 @@ extension IggyClient {
                     // routes, and the cached context skips the lookup below, so a
                     // balanced send learns the primary of its partition from a
                     // lookup of its own, once per partition and racks interval.
-                    await learnSendPrimary(key, partitionID: partitionID, route: route, lineage: lineage, by: rackLookups, deadline: deadline)
+                    if let rackLookups {
+                        await learnSendPrimary(key, partitionID: partitionID, route: route, lineage: lineage, by: rackLookups, deadline: deadline)
+                    }
                 } else {
                     let looked = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
                     captured = looked.context
