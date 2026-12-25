@@ -80,13 +80,21 @@ See [Connection Strings](/docs/sdk/connection-strings) for the full per-transpor
 
 ## Quick example
 
+The published Rust SDK (`iggy` 0.12.0) uses `reconnection_retries` for TCP.
+With `reconnection_retries=0`, `connect()` returns an error if the initial TCP connection attempt fails.
+The default allows unlimited retries.
+The canonical name in the current source is `reconnection_max_retries`.
+See [Connection Strings](/docs/sdk/connection-strings) for details.
+
 ```rust
 use iggy::prelude::*;
 use std::str::FromStr;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090")?;
+    let client = IggyClient::from_connection_string(
+        "iggy://iggy:iggy@127.0.0.1:8090?reconnection_retries=0",
+    )?;
     client.connect().await?;
 
     // Re-running this example is fine: an existing stream or topic is not an error.
