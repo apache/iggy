@@ -268,7 +268,8 @@ streams, on a stream, or on a topic. With it, the principal can use every group.
 request answers `GROUP_AUTHORIZATION_FAILED` (30), and the group does not change. `poll_messages`
 alone is not enough. For the same principal, `DescribeGroups` answers 30 for each group, and
 `ListGroups` answers an empty list. Both answer in full for a principal with `read_servers`.
-`ANONYMOUS` can use every group, as it can commit.
+`OffsetCommit` asks for the same before it looks at the group, and then for a permission on each
+topic ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md)). `ANONYMOUS` can use every group, as it can commit.
 
 If the gateway did not read the permissions at the login, it answers `COORDINATOR_LOAD_IN_PROGRESS`
 (14), and the client tries again. The change log shows the permissions within about a second. If the
