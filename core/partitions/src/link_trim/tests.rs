@@ -56,28 +56,33 @@ fn apply(machine: &mut LinkTrim, op: u64, trim: &TrimLinkedSegments) -> Applied 
 /// Registered the way every builder does it, with sealed segments that end
 /// at [`SEALED_ENDS`] before the active one. Boxed: a partition is large.
 fn primary() -> Box<IggyPartition<IggyMessageBus>> {
+    primary_from(0, &SEALED_ENDS)
+}
+
+/// [`primary`] with its first segment at `start_offset` and sealed segments
+/// that end at `sealed_ends`.
+fn primary_from(start_offset: u64, sealed_ends: &[u64]) -> Box<IggyPartition<IggyMessageBus>> {
     let mut partition = Box::new(test_partition_with_replicas(1));
     partition.register_builtin_state_machines().unwrap();
-    let mut start_offset = 0;
-    for (index, end_offset) in SEALED_ENDS.into_iter().enumerate() {
-        let mut sealed = Segment::new(start_offset, IggyByteSize::from(0u64));
+    let mut segments = Vec::with_capacity(sealed_ends.len() + 1);
+    let mut next_offset = start_offset;
+    for &end_offset in sealed_ends {
+        let mut sealed = Segment::new(next_offset, IggyByteSize::from(0u64));
         sealed.end_offset = end_offset;
         sealed.sealed = true;
-        if index == 0 {
-            partition.log.segments_mut()[0] = sealed;
-        } else {
-            partition
-                .log
-                .add_persisted_segment(sealed, SegmentStorage::default(), None, None);
-        }
-        start_offset = end_offset + 1;
+        segments.push(sealed);
+        next_offset = end_offset + 1;
     }
-    partition.log.add_persisted_segment(
-        Segment::new(start_offset, IggyByteSize::from(0u64)),
-        SegmentStorage::default(),
-        None,
-        None,
-    );
+    segments.push(Segment::new(next_offset, IggyByteSize::from(0u64)));
+    let mut segments = segments.into_iter();
+    if let Some(first) = segments.next() {
+        partition.log.segments_mut()[0] = first;
+    }
+    for segment in segments {
+        partition
+            .log
+            .add_persisted_segment(segment, SegmentStorage::default(), None, None);
+    }
     partition
 }
 
@@ -181,6 +186,59 @@ fn given_a_hold_below_the_watermark_when_the_primary_judges_a_trim_should_stop_a
         partition.link_trim(3, &hold_of_link_group()),
         Some(trim(0, Some(0)))
     );
+}
+
+#[test]
+fn given_a_primary_that_removed_its_front_when_no_sealed_segment_fits_should_trim_below_its_first_segment()
+ {
+    let partition = primary_from(6, &[9]);
+    store_hold(&partition, 7);
+    assert_eq!(
+        partition.link_trim(9, &hold_of_link_group()),
+        Some(trim(5, Some(7))),
+        "a backup may remove the front the primary lost"
+    );
+
+    let held_lower = primary_from(6, &[9]);
+    store_hold(&held_lower, 2);
+    assert_eq!(
+        held_lower.link_trim(9, &hold_of_link_group()),
+        Some(trim(2, Some(2))),
+        "the hold still stops a backup below the primary's first segment"
+    );
+
+    let whole = primary_from(0, &[9]);
+    store_hold(&whole, 7);
+    assert_eq!(whole.link_trim(9, &hold_of_link_group()), None);
+}
+
+#[test]
+fn given_a_group_the_hold_does_not_know_that_stored_an_offset_when_the_primary_judges_a_trim_should_judge_none()
+ {
+    let partition = primary();
+    assert_eq!(
+        partition.link_trim(9, &hold_of_link_group()),
+        Some(trim(9, None))
+    );
+
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1, 0, 0);
+
+    assert_eq!(partition.link_trim(9, &hold_of_link_group()), None);
+}
+
+#[test]
+fn given_a_store_of_a_group_the_hold_does_not_know_in_flight_when_the_primary_judges_a_trim_should_judge_none()
+ {
+    let mut partition = primary();
+    partition.stage_consumer_offset_upsert(
+        1,
+        ConsumerKind::ExternalGroup,
+        LINK_GROUP + 1,
+        0,
+        false,
+    );
+
+    assert_eq!(partition.link_trim(9, &hold_of_link_group()), None);
 }
 
 #[compio::test]

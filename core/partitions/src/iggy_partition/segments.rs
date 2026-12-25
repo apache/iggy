@@ -632,24 +632,32 @@ where
 
     /// The trim that the primary commits for a truncation through
     /// `watermark` that metadata committed: to the end of the last sealed
-    /// segment that `hold` lets leave this copy. `None` on any replica but a
-    /// current primary, while a trim waits to commit, and when the committed
+    /// segment that `hold` lets leave this copy, or below the first segment
+    /// of a copy that removed its front already. `None` on any replica but a
+    /// current primary, while an external group that `hold` does not know
+    /// stored an offset, while a trim waits to commit, and when the committed
     /// trim reaches as far already.
     #[must_use]
     pub fn link_trim(&self, watermark: u64, hold: &LinkHold) -> Option<TrimLinkedSegments> {
-        if !self.state_machines_current() {
+        // Such a group can be the link group of a peer the hold lacks.
+        if !self.state_machines_current() || self.stores_external_group_from(hold.group_ids_end) {
             return None;
         }
         let limit = self
             .link_hold_limit(hold)
             .map_or(watermark, |limit| limit.min(watermark));
-        let up_to = self
-            .log
-            .segments()
+        let segments = self.log.segments();
+        let up_to = match segments
             .iter()
             .take_while(|segment| segment.sealed && segment.end_offset <= limit)
-            .last()?
-            .end_offset;
+            .last()
+        {
+            Some(segment) => segment.end_offset,
+            // A primary that removed its front before any trim committed, as
+            // an earlier build did, still lets a backup remove what it holds
+            // of that front.
+            None => limit.min(segments.first()?.start_offset.checked_sub(1)?),
+        };
         if self.link_trim_point().is_some_and(|point| point >= up_to)
             || self.command_in_flight(TRIM_LINKED_SEGMENTS)
         {
