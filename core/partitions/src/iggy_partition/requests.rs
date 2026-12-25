@@ -373,31 +373,34 @@ where
 
     /// The answer to a batch of an idempotent producer that this partition
     /// holds from another request. A handover or a seal refuses the request
-    /// before the batch is looked up.
+    /// before the batch is looked up, so neither lets a copy be answered.
+    /// Both are asked only once the batch turns out to be a copy, which most
+    /// sends are not.
     fn answer_to_batch_copy(
         &self,
         message: &Message<RoutedRequestHeader>,
     ) -> Option<Message<ReplyHeader>> {
-        if self.handover_refusal(message).is_some()
-            || self.migration_seal_refusal(message).is_some()
-        {
-            return None;
-        }
-        match self.check_producer_batch(message) {
-            Ok(ProducerAdmission::Duplicate { base_offset }) => {
-                Some(self.producer_duplicate_reply(message.header(), base_offset))
-            }
-            Ok(ProducerAdmission::DuplicateInFlight) => {
-                Some(self.denial_of(message.header(), &IggyError::TransientNotCommitted))
-            }
+        // The offset the copy committed at, `None` for one in flight.
+        let committed_at = match self.check_producer_batch(message) {
+            Ok(ProducerAdmission::Duplicate { base_offset }) => Some(base_offset),
+            Ok(ProducerAdmission::DuplicateInFlight) => None,
             Ok(
                 ProducerAdmission::Append
                 | ProducerAdmission::OutOfOrder
                 | ProducerAdmission::Unknown
                 | ProducerAdmission::StaleEpoch,
             )
-            | Err(_) => None,
+            | Err(_) => return None,
+        };
+        if self.handover_refusal(message).is_some()
+            || self.migration_seal_refusal(message).is_some()
+        {
+            return None;
         }
+        Some(committed_at.map_or_else(
+            || self.denial_of(message.header(), &IggyError::TransientNotCommitted),
+            |base_offset| self.producer_duplicate_reply(message.header(), base_offset),
+        ))
     }
 
     /// Whether the admission of `message`, a send, gets as far as the lookup

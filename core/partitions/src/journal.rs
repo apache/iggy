@@ -1040,10 +1040,7 @@ impl PartitionJournalMemStorage {
     /// so the read can run under a partition borrow without crossing an
     /// `.await` - the property that keeps poll-read sound.
     fn read_at_sync(&self, offset: usize) -> Option<JournalBuffer> {
-        let entries = unsafe { &*self.entries.get() };
-        entries
-            .get(offset.checked_sub(self.front_offset.get())?)
-            .cloned()
+        self.read_at_sync_with(offset, JournalBuffer::clone)
     }
 
     fn entries(&self) -> Vec<JournalBuffer> {
@@ -1522,18 +1519,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// `None` when the op predates the ring (bulk-sync territory) or was
     /// never journaled here.
     pub fn repair_entry(&self, op: u64) -> Option<JournalBuffer> {
-        {
-            let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
-            if let Some(&storage_offset) = op_to_storage_offset.get(&op) {
-                let inner = unsafe { &*self.inner.get() };
-                return inner.storage.read_at_sync(storage_offset);
-            }
-        }
-        let ring = unsafe { &*self.evicted_ring.get() };
-        ring.get(&op)
-            .map(|entry| entry.prepare.clone())
-            .or_else(|| self.repair_tail.borrow().bodies.get(&op).cloned())
-            .or_else(|| self.commands.borrow().get(op))
+        self.read_repair_entry(op, JournalBuffer::clone)
     }
 
     /// The lowest resident `SendMessages` op in `ops` with its entry bytes, in

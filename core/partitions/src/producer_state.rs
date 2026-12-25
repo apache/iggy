@@ -98,6 +98,16 @@ pub(crate) struct StampedBatch {
     pub timestamp: u64,
 }
 
+/// The committed state of one producer with its uncommitted batches folded
+/// in as the primary reads them, in op order, so the check of a batch needs
+/// no list of them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InFlightProducer {
+    entry: Option<ProducerEntry>,
+    /// How many of the newest retained batches of `entry` are uncommitted.
+    uncommitted: usize,
+}
+
 impl ProducerEntry {
     /// An entry that a checkpoint or a transfer carried, oldest batch first.
     /// `None` for more than [`PRODUCER_BATCHES_RETAINED`] batches.
@@ -249,8 +259,19 @@ impl ProducerTable {
         }
     }
 
+    /// The committed state of `producer_id`, to fold its uncommitted batches
+    /// into and check a batch against, see [`InFlightProducer`].
+    #[must_use]
+    pub fn in_flight(&self, producer_id: u64) -> InFlightProducer {
+        InFlightProducer {
+            entry: self.entries.get(&producer_id).copied(),
+            uncommitted: 0,
+        }
+    }
+
     /// Check a batch against the committed state and then `in_flight`, the
     /// uncommitted batches of the same producer in op order.
+    #[cfg(test)]
     #[must_use]
     pub fn admit(
         &self,
@@ -258,16 +279,49 @@ impl ProducerTable {
         message_count: u32,
         in_flight: &[StampedBatch],
     ) -> ProducerAdmission {
-        let mut entry = self.entries.get(&producer.producer_id()).copied();
+        let mut folded = self.in_flight(producer.producer_id());
         for batch in in_flight {
-            match &mut entry {
-                Some(entry) => entry.record(batch),
-                None => entry = Some(ProducerEntry::new(batch)),
-            }
+            folded.record(batch);
         }
+        folded.admit(producer, message_count)
+    }
+
+    #[cfg(test)]
+    fn get(&self, producer_id: u64) -> Option<&ProducerEntry> {
+        self.entries.get(&producer_id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl InFlightProducer {
+    /// Fold in `batch`, the next uncommitted batch of the producer.
+    pub fn record(&mut self, batch: &StampedBatch) {
+        match &mut self.entry {
+            // The entry keeps no batch of an older epoch.
+            Some(entry) if batch.producer.epoch() < entry.epoch => return,
+            Some(entry) => {
+                // A newer epoch drops the batches the entry kept.
+                if batch.producer.epoch() > entry.epoch {
+                    self.uncommitted = 0;
+                }
+                entry.record(batch);
+            }
+            None => self.entry = Some(ProducerEntry::new(batch)),
+        }
+        self.uncommitted = (self.uncommitted + 1).min(PRODUCER_BATCHES_RETAINED);
+    }
+
+    /// Check a batch of the producer against what is folded in. A copy of an
+    /// uncommitted batch is in flight.
+    #[must_use]
+    pub fn admit(&self, producer: BatchProducer, message_count: u32) -> ProducerAdmission {
         // A producer starts at sequence 0. A later batch that overtook the
         // first one through another session would otherwise land ahead of it.
-        let Some(entry) = entry else {
+        let Some(entry) = &self.entry else {
             return if producer.base_sequence() == 0 {
                 ProducerAdmission::Append
             } else {
@@ -276,8 +330,11 @@ impl ProducerTable {
         };
         match entry.check(producer, message_count) {
             ProducerAdmission::Duplicate { base_offset }
-                if in_flight
+                if entry
+                    .batches()
                     .iter()
+                    .rev()
+                    .take(self.uncommitted)
                     .any(|batch| batch.base_offset == base_offset) =>
             {
                 ProducerAdmission::DuplicateInFlight
@@ -289,16 +346,6 @@ impl ProducerTable {
             | ProducerAdmission::Unknown
             | ProducerAdmission::StaleEpoch) => admission,
         }
-    }
-
-    #[cfg(test)]
-    fn get(&self, producer_id: u64) -> Option<&ProducerEntry> {
-        self.entries.get(&producer_id)
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -443,6 +490,52 @@ mod tests {
         );
         assert_eq!(
             table.admit(producer(0, 3), 1, &in_flight),
+            ProducerAdmission::OutOfOrder
+        );
+    }
+
+    #[test]
+    fn given_in_flight_batches_of_other_epochs_when_admitting_should_hold_only_copies_of_the_kept_ones()
+     {
+        let table = table(&[stamped(1, 0, 3, 100), stamped(1, 3, 2, 103)]);
+        let stale_then_newer = [stamped(0, 0, 1, 105), stamped(2, 0, 2, 106)];
+
+        assert_eq!(
+            table.admit(producer(2, 0), 2, &stale_then_newer),
+            ProducerAdmission::DuplicateInFlight
+        );
+        assert_eq!(
+            table.admit(producer(2, 2), 1, &stale_then_newer),
+            ProducerAdmission::Append
+        );
+        assert_eq!(
+            table.admit(producer(1, 3), 2, &stale_then_newer),
+            ProducerAdmission::StaleEpoch
+        );
+        assert_eq!(
+            table.admit(producer(1, 3), 2, &stale_then_newer[..1]),
+            ProducerAdmission::Duplicate { base_offset: 103 }
+        );
+    }
+
+    #[test]
+    fn given_in_flight_batches_past_the_kept_five_when_admitting_should_tell_copies_of_committed_ones_apart()
+     {
+        let table = table(&[stamped(0, 0, 1, 100), stamped(0, 1, 1, 101)]);
+        let in_flight: Vec<StampedBatch> = (2..6u32)
+            .map(|index| stamped(0, index, 1, 100 + u64::from(index)))
+            .collect();
+
+        assert_eq!(
+            table.admit(producer(0, 1), 1, &in_flight),
+            ProducerAdmission::Duplicate { base_offset: 101 }
+        );
+        assert_eq!(
+            table.admit(producer(0, 2), 1, &in_flight),
+            ProducerAdmission::DuplicateInFlight
+        );
+        assert_eq!(
+            table.admit(producer(0, 0), 1, &in_flight),
             ProducerAdmission::OutOfOrder
         );
     }

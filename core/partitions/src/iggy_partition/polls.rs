@@ -631,47 +631,55 @@ where
         let Some(producer) = batch.producer else {
             return Ok(ProducerAdmission::Append);
         };
-        let in_flight = self.in_flight_producer_batches(producer.producer_id())?;
-        Ok(self
-            .producers
-            .admit(producer, batch.message_count, &in_flight))
+        let mut in_flight = self.producers.in_flight(producer.producer_id());
+        for op in self.consensus.commit_min().saturating_add(1)
+            ..=self.consensus.sequencer().current_sequence()
+        {
+            if let Some(uncommitted) = self.uncommitted_batch_of(producer.producer_id(), op)? {
+                in_flight.record(&uncommitted);
+            }
+        }
+        Ok(in_flight.admit(producer, batch.message_count))
     }
 
-    /// The batches of `producer_id` in the uncommitted prepares, in op order.
-    /// A prepare this replica cannot read leaves the answer unknown, so the
-    /// sender is told to retry.
-    fn in_flight_producer_batches(&self, producer_id: u64) -> Result<Vec<StampedBatch>, IggyError> {
-        let head = self.consensus.sequencer().current_sequence();
-        let mut batches = Vec::new();
-        for op in self.consensus.commit_min().saturating_add(1)..=head {
-            let entry = self
-                .log
-                .journal()
-                .inner
-                .repair_entry(op)
-                .filter(|entry| !entry.is_empty())
-                .ok_or(IggyError::TransientNotAccepted)?;
-            if peek_operation(&entry) != Operation::SendMessages {
-                continue;
-            }
-            let batch = entry
-                .as_slice()
-                .get(std::mem::size_of::<PrepareHeader>()..)
-                .and_then(|body| stored_header(body).ok())
-                .ok_or(IggyError::TransientNotAccepted)?;
-            if let Some(producer) = batch
+    /// The batch of `producer_id` in the uncommitted prepare `op`, read where
+    /// the journal holds it. A prepare this replica cannot read leaves the
+    /// answer unknown, so the sender is told to retry.
+    fn uncommitted_batch_of(
+        &self,
+        producer_id: u64,
+        op: u64,
+    ) -> Result<Option<StampedBatch>, IggyError> {
+        let batch = self
+            .log
+            .journal()
+            .inner
+            .read_repair_entry(op, |entry| {
+                if entry.is_empty() {
+                    return Err(IggyError::TransientNotAccepted);
+                }
+                if peek_operation(entry) != Operation::SendMessages {
+                    return Ok(None);
+                }
+                entry
+                    .as_slice()
+                    .get(std::mem::size_of::<PrepareHeader>()..)
+                    .and_then(|body| stored_header(body).ok())
+                    .map(Some)
+                    .ok_or(IggyError::TransientNotAccepted)
+            })
+            .ok_or(IggyError::TransientNotAccepted)??;
+        Ok(batch.and_then(|batch| {
+            batch
                 .producer
                 .filter(|producer| producer.producer_id() == producer_id)
-            {
-                batches.push(StampedBatch {
+                .map(|producer| StampedBatch {
                     producer,
                     message_count: batch.message_count,
                     base_offset: batch.base_offset,
                     timestamp: batch.base_timestamp,
-                });
-            }
-        }
-        Ok(batches)
+                })
+        }))
     }
 
     pub(crate) fn local_request_must_queue(&self) -> bool {

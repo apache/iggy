@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{JournalBuffer, PartitionJournal};
+use super::{JournalBuffer, PartitionJournal, PartitionJournalMemStorage};
 use journal::Storage;
 
 #[expect(
@@ -42,5 +42,60 @@ where
             (Some(data), Some(command)) => Some(data.min(command)),
             (data, command) => data.or(command),
         }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "only the owning shard can reach the journal cells, the borrow of the resident \
+              deque or of the evicted ring lives while `read` runs, and every caller passes a \
+              closure that only reads the entry it is lent and calls no journal method"
+)]
+impl PartitionJournal<PartitionJournalMemStorage> {
+    /// What `read` makes of the entry [`Self::repair_entry`] gives for `op`,
+    /// lent and not cloned, so a read that keeps nothing of it pins nothing.
+    /// `read` runs while the entry is borrowed out of its cell, so it must
+    /// call no method of the journal.
+    pub fn read_repair_entry<R>(
+        &self,
+        op: u64,
+        read: impl FnOnce(&JournalBuffer) -> R,
+    ) -> Option<R> {
+        let storage_offset = unsafe { &*self.op_to_storage_offset.get() }
+            .get(&op)
+            .copied();
+        if let Some(storage_offset) = storage_offset {
+            let inner = unsafe { &*self.inner.get() };
+            return inner.storage.read_at_sync_with(storage_offset, read);
+        }
+        let ring = unsafe { &*self.evicted_ring.get() };
+        if let Some(entry) = ring.get(&op) {
+            return Some(read(&entry.prepare));
+        }
+        if let Some(body) = self.repair_tail.borrow().bodies.get(&op) {
+            return Some(read(body));
+        }
+        self.commands.borrow().entry(op).map(read)
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "only the owning shard can reach the storage cell, the borrow of `entries` lives \
+              while `read` runs, and every caller passes a closure that only reads the entry it \
+              is lent and reaches no storage method"
+)]
+impl PartitionJournalMemStorage {
+    /// What `read` makes of the entry that `read_at_sync` gives for
+    /// `offset`, lent and not cloned.
+    pub(super) fn read_at_sync_with<R>(
+        &self,
+        offset: usize,
+        read: impl FnOnce(&JournalBuffer) -> R,
+    ) -> Option<R> {
+        let entries = unsafe { &*self.entries.get() };
+        entries
+            .get(offset.checked_sub(self.front_offset.get())?)
+            .map(read)
     }
 }
