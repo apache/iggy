@@ -60,6 +60,7 @@ import java.util.stream.LongStream;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
+import static org.apache.iggy.client.async.reader.PartitionReaderLastStoredOffsetTest.assertLastStoredOffset;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.MANUAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.ON_READ;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.QUIET;
@@ -83,6 +84,9 @@ class PartitionReaderStoredOffsetTest {
     // The owner that a rebalance by another member installs for the member, at an op that no reply of the client named.
     static final PartitionContext INSTALLED =
             new PartitionContext(FakeTransport.CONTEXT.incarnation(), BigInteger.valueOf(5), BigInteger.valueOf(5));
+    // The same owner on a later incarnation of the partition.
+    private static final PartitionContext INSTALLED_ON_OTHER_INCARNATION = new PartitionContext(
+            INSTALLED.incarnation().add(BigInteger.ONE), INSTALLED.ownerGeneration(), INSTALLED.metadataOp());
     // The first message that the poll of a timestamp or Last start finds.
     private static final long POLLED_AT = 7;
     // The read of the gap that loseTheSecondRead() leaves once a later read serves offset 5: from 2, without a store.
@@ -109,6 +113,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<PollingStrategy> startsOtherThanNext() {
@@ -136,6 +141,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A failed lookup of the stored offset fails as a read does, and the lookup runs again after the retry interval. */
@@ -168,6 +174,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A member looks the stored offset up at each assignment, so it resumes instead of reading from its start again. */
@@ -195,6 +202,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -216,6 +224,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.offsets).isEqualTo(first == 0 ? Map.of() : Map.of(1L, first - 1));
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<Arguments> startsAndTheirFirstBatch() {
@@ -247,6 +256,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.offsets).isEqualTo(rewound);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -273,6 +283,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.stores).isEmpty();
         assertThat(transport.offsets).isEmpty();
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<Arguments> startsAndTheirRewind() {
@@ -303,6 +314,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.offsets).isEqualTo(Map.of(1L, POLLED_AT - 1));
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<PollingStrategy> startsWithoutAnOffset() {
@@ -321,6 +333,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.lookups).containsExactly(1L);
         assertThat(transport.deleted).isEmpty();
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -355,6 +368,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -383,6 +397,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** The partition reads nothing until the probe of a seek ends, so the probe answers at once. */
@@ -401,6 +416,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     @Test
@@ -420,6 +436,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -460,6 +477,7 @@ class PartitionReaderStoredOffsetTest {
             transport.storeReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<PollingStrategy> seeksToTen() {
@@ -504,6 +522,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<PollingStrategy> seeksThatWrite() {
@@ -537,6 +556,7 @@ class PartitionReaderStoredOffsetTest {
             transport.storeReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -563,6 +583,7 @@ class PartitionReaderStoredOffsetTest {
         closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         toTen.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.stores).containsExactly(new Store(1, 9));
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A seek that its caller cancelled while it waited stops at its turn, before its probe or lookup. */
@@ -584,6 +605,7 @@ class PartitionReaderStoredOffsetTest {
         // The rewind of the read in flight looks the offset up, and the seek adds no lookup.
         assertThat(transport.lookups).containsExactly(1L);
         assertThat(transport.events).isEmpty();
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<PollingStrategy> seeksThatReadBeforeTheirWrite() {
@@ -609,6 +631,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.events).containsExactly("store 1 19");
         assertThat(transport.offsets).containsEntry(1L, 19L);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -643,6 +666,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<Arguments> startsThatAFetchDoesNotTake() {
@@ -676,6 +700,7 @@ class PartitionReaderStoredOffsetTest {
             transport.abandonReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A seek that the caller cancels before its first write stops and changes nothing. */
@@ -701,6 +726,7 @@ class PartitionReaderStoredOffsetTest {
             transport.lookupReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A seek that its caller cancelled after the first write ends in the background, and a failed write is logged. */
@@ -736,6 +762,7 @@ class PartitionReaderStoredOffsetTest {
             transport.storeReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -769,6 +796,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -794,6 +822,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -825,6 +854,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -859,6 +889,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -897,6 +928,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -945,6 +977,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<Arguments> refusalsThatStopAGap() {
@@ -989,6 +1022,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1009,6 +1043,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.offsets).doesNotContainKey(1L);
         assertThat(transport.events).containsExactly("delete 1");
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1037,6 +1072,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.events).containsExactly(closeWrite);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<Arguments> startsWithoutAStoredOffsetAndSeeks() {
@@ -1074,6 +1110,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.events).containsExactly("store 1 4");
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1105,6 +1142,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.events).containsExactly(closeWrite);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<Arguments> storedOffsetsAndPollTimings() {
@@ -1144,6 +1182,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1183,6 +1222,8 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.abandoned).containsExactly(42L);
         assertThat(transport.events).isEmpty();
+        // The only store of this reader had an unknown outcome, so it tracks nothing.
+        assertThat(reader.lastStoredOffset(1L)).isEmpty();
     }
 
     /**
@@ -1225,6 +1266,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.events).isEqualTo(handedOver ? List.of("store 1 29") : List.of());
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1264,6 +1306,7 @@ class PartitionReaderStoredOffsetTest {
         assertThat(transport.written)
                 .extracting(PartitionContext::ownerGeneration)
                 .containsExactly(newOwnerRead ? BigInteger.TWO : BigInteger.ZERO);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A commit, and the final store of an automatic commit, after a lost membership name owner generation 0. */
@@ -1298,6 +1341,7 @@ class PartitionReaderStoredOffsetTest {
         assertThat(transport.written)
                 .extracting(PartitionContext::ownerGeneration)
                 .containsExactly(BigInteger.ZERO);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A seek write after a new session names owner generation 0 and the op that the client saw committed. */
@@ -1324,6 +1368,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.events).containsExactly("store 1 4");
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1359,6 +1404,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.events).containsExactly("store 1 9");
         assertThat(transport.written).extracting(PartitionContext::metadataOp).containsExactly(BigInteger.TWO);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1387,6 +1433,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.written).containsExactly(FakeTransport.CONTEXT);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1404,7 +1451,7 @@ class PartitionReaderStoredOffsetTest {
         transport.starts.put(1L, 10L);
         PartitionReader reader = member(transport, ON_READ);
         PartitionContext sent = readFirst ? FakeTransport.CONTEXT : PartitionContext.EMPTY;
-        PartitionContext installed = readFirst ? INSTALLED : otherIncarnation(INSTALLED);
+        PartitionContext installed = readFirst ? INSTALLED : INSTALLED_ON_OTHER_INCARNATION;
         try {
             assignment(transport, 1L);
             await(() -> reader.partitions().contains(1L));
@@ -1439,6 +1486,7 @@ class PartitionReaderStoredOffsetTest {
                 .containsExactly(
                         sent,
                         new PartitionContext(sent.incarnation(), installed.ownerGeneration(), installed.metadataOp()));
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1476,12 +1524,13 @@ class PartitionReaderStoredOffsetTest {
                     .hasCauseInstanceOf(IggyServerException.class);
         }
         assertThat(transport.events).isEqualTo(moves ? List.of("store 1 11") : List.of());
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     static List<Arguments> ownerReads() {
         return List.of(
                 Arguments.of(section(1, INSTALLED, 12), true, false),
-                Arguments.of(section(1, otherIncarnation(INSTALLED), 12), false, false),
+                Arguments.of(section(1, INSTALLED_ON_OTHER_INCARNATION, 12), false, false),
                 Arguments.of(
                         FakeTransport.refused(1, IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode()),
                         false,
@@ -1529,6 +1578,7 @@ class PartitionReaderStoredOffsetTest {
                         .isEqualTo(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode()));
         assertThat(transport.reads).isEmpty();
         assertThat(transport.events).isEmpty();
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1562,6 +1612,7 @@ class PartitionReaderStoredOffsetTest {
             transport.assignments.forEach(
                     sync -> sync.complete(Optional.of(new ConsumerGroupAssignment(1, List.of(1L)))));
             closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertLastStoredOffset(reader::lastStoredOffset, transport);
         } finally {
             logger.detachAppender(appender);
         }
@@ -1624,6 +1675,7 @@ class PartitionReaderStoredOffsetTest {
         closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.reads).noneMatch(Read::poll);
         assertThat(transport.sent).containsExactly(new Store(1, 11));
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A write of a partition that left the assignment keeps the refusal of the server, and reads nothing for it. */
@@ -1654,6 +1706,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.written).containsExactly(FakeTransport.CONTEXT);
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1680,6 +1733,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.events).isEmpty();
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1701,11 +1755,13 @@ class PartitionReaderStoredOffsetTest {
         transport.offsets.put(1L, 9L);
         transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
 
-        assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        CompletableFuture<Void> closed = reader.closeAsync();
+        assertThatThrownBy(() -> closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyOperationException.class);
 
         assertThat(seek).isCompletedExceptionally();
         assertThat(transport.events).containsExactly("store 1 7");
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -1721,12 +1777,15 @@ class PartitionReaderStoredOffsetTest {
         transport.nextRead();
         transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
 
-        assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        CompletableFuture<Void> closed = reader.closeAsync();
+        assertThatThrownBy(() -> closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyOperationException.class);
         assertThat(transport.abandoned).containsExactly(42L);
         transport
                 .store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT)
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        // The only store of this reader had an unknown outcome, so it tracks nothing.
+        assertThat(reader.lastStoredOffset(1L)).isEmpty();
     }
 
     /**
@@ -1766,6 +1825,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     private static void failSeekWithUnknownStore(FakeTransport transport, PartitionReader reader) {
@@ -1831,11 +1891,6 @@ class PartitionReaderStoredOffsetTest {
     /** The owner generation that {@code read} names for partition 1. */
     private static BigInteger owner(Read read) {
         return read.targets().get(1L).context().orElseThrow().ownerGeneration();
-    }
-
-    private static PartitionContext otherIncarnation(PartitionContext context) {
-        return new PartitionContext(
-                context.incarnation().add(BigInteger.ONE), context.ownerGeneration(), context.metadataOp());
     }
 
     static void await(BooleanSupplier condition) throws InterruptedException {

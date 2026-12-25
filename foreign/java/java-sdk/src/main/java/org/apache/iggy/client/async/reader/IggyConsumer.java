@@ -26,6 +26,7 @@ import org.apache.iggy.message.CommitAfter;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -183,6 +184,16 @@ public final class IggyConsumer {
     /** The partitions of the reader. */
     public List<Long> partitions() {
         return reader.partitions();
+    }
+
+    /**
+     * The offset that this consumer last stored for {@code partitionId}. It is empty until the consumer stores, and a
+     * delete empties it, as does a seek to offset 0 under {@code OnRead}. The call sends no request. Under
+     * {@code OnRead} the value can be ahead of the messages that the consumer handed over. See
+     * {@link PartitionReader#lastStoredOffset}.
+     */
+    public Optional<BigInteger> lastStoredOffset(long partitionId) {
+        return reader.lastStoredOffset(partitionId);
     }
 
     /**

@@ -122,16 +122,25 @@ final class ReaderSupport {
 
     /**
      * If the server holds an offset at or past {@code from}, this runs {@link #storeBefore}. Otherwise no read stored
-     * from there, and the server refuses a delete of a missing offset and a store past the last message.
+     * from there, and the server refuses a delete of a missing offset and a store past the last message. When the
+     * server holds no offset, no store of this reader survives, so the tracked offset is forgotten. A lower offset can
+     * come from another session, so it leaves the tracked offset as it is.
      */
     static CompletableFuture<Void> storeBeforeIfStored(
-            ReaderTransport transport, long partitionId, BigInteger from, PartitionContext context) {
-        return transport
-                .storedOffset(partitionId)
-                .thenCompose(stored ->
-                        stored.isPresent() && stored.get().storedOffset().compareTo(from) >= 0
-                                ? storeBefore(transport, partitionId, from, context)
-                                : CompletableFuture.completedFuture(null));
+            ReaderTransport transport,
+            OffsetTracker offsetTracker,
+            long partitionId,
+            BigInteger from,
+            PartitionContext context) {
+        return transport.storedOffset(partitionId).thenCompose(stored -> {
+            if (stored.isEmpty()) {
+                offsetTracker.forget(partitionId);
+                return CompletableFuture.completedFuture(null);
+            }
+            return stored.get().storedOffset().compareTo(from) >= 0
+                    ? storeBefore(transport, partitionId, from, context)
+                    : CompletableFuture.completedFuture(null);
+        });
     }
 
     /**
@@ -139,9 +148,13 @@ final class ReaderSupport {
      * server holds one.
      */
     static CompletableFuture<Void> restoreBefore(
-            ReaderTransport transport, long partitionId, BigInteger point, PartitionContext context) {
+            ReaderTransport transport,
+            OffsetTracker offsetTracker,
+            long partitionId,
+            BigInteger point,
+            PartitionContext context) {
         return point.signum() == 0
-                ? storeBeforeIfStored(transport, partitionId, point, context)
+                ? storeBeforeIfStored(transport, offsetTracker, partitionId, point, context)
                 : storeBefore(transport, partitionId, point, context);
     }
 
@@ -384,6 +397,12 @@ final class ReaderSupport {
         }
     }
 
+    /** The server installs the owner again under a higher generation, so the partition names owner generation 0. */
+    static void loseOwner(Partition partition) {
+        partition.context = partition.owners.lose(partition.position, partition.context);
+        partition.position = partition.owners.fence(partition.position);
+    }
+
     static void failSeeks(Partition partition, RuntimeException error) {
         for (PartitionReader.Seek seek : partition.seeks) {
             seek.applied().accept(false);
@@ -449,6 +468,23 @@ final class ReaderSupport {
             // The first read stores from the start offset on, so the close moves back before it.
             partition.baseline = partition.position.value();
         }
+    }
+
+    /**
+     * Gives a position without a known next offset the offset that the server held before a seek write with an unknown
+     * outcome. A start without a stored offset stays the start, and the close then restores the missing offset.
+     */
+    static void pin(Partition partition, Optional<ConsumerOffsetInfo> before) {
+        if (partition.startUnresolved) {
+            takeLookup(partition, before);
+        }
+        BigInteger next = nextAfter(before);
+        if (partition.position.kind() == PollingKind.Next && expected(partition) == null) {
+            partition.baseline = next;
+            // The write can have moved the stored offset back as well as ahead, so the next read names its offset.
+            partition.position = PollingStrategy.offset(next);
+        }
+        remember(partition, Optional.ofNullable(expected(partition)).orElse(next), partition.context);
     }
 
     /** Whether the time {@code at} passed, where zero is no time. */

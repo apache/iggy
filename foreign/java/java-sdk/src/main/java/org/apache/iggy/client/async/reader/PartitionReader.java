@@ -81,12 +81,14 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.failSeeks;
 import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext;
 import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
+import static org.apache.iggy.client.async.reader.ReaderSupport.loseOwner;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsCheck;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsProbe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.nextAfter;
 import static org.apache.iggy.client.async.reader.ReaderSupport.noClosePoint;
 import static org.apache.iggy.client.async.reader.ReaderSupport.notOwned;
 import static org.apache.iggy.client.async.reader.ReaderSupport.outcome;
+import static org.apache.iggy.client.async.reader.ReaderSupport.pin;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probed;
 import static org.apache.iggy.client.async.reader.ReaderSupport.releaseUnknown;
@@ -157,6 +159,7 @@ public final class PartitionReader implements AutoCloseable {
     // A join moves ownership only after the partition logs persist the new owner, a few milliseconds later.
     private static final Duration ASSIGNMENT_SETTLE_PAUSE = Duration.ofMillis(10);
 
+    private final OffsetTracker offsetTracker;
     private final ReaderTransport transport;
     private final List<Long> standalonePartitions;
     private final PollingStrategy start;
@@ -227,7 +230,8 @@ public final class PartitionReader implements AutoCloseable {
             PollOptions options,
             int slots,
             Duration retryInterval) {
-        this.transport = transport;
+        this.offsetTracker = new OffsetTracker();
+        this.transport = this.offsetTracker.track(transport);
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -405,6 +409,19 @@ public final class PartitionReader implements AutoCloseable {
      */
     public List<Long> partitions() {
         return partitionIds;
+    }
+
+    /**
+     * The offset that this reader last stored for {@code partitionId}. It is empty until the reader stores, and a
+     * delete empties it. Under {@code OnRead} a seek to offset 0 deletes the stored offset and empties it too. Under
+     * {@code Manual} and {@code Auto} a seek writes nothing, so it stays. It is kept locally and sends no request, so
+     * stores by other readers do not change it. Under {@code OnRead} it can be ahead of the batches that
+     * {@link #next()} returned, because each read stores the end of its batch before the reader hands that batch
+     * over. The server answers such a read before it replicates the offset that the read stored, so a failover of
+     * the primary can lose that offset. A write whose outcome is unknown never moves it forward, and can empty it.
+     */
+    public Optional<BigInteger> lastStoredOffset(long partitionId) {
+        return offsetTracker.lastStoredOffset(partitionId);
     }
 
     /**
@@ -655,7 +672,9 @@ public final class PartitionReader implements AutoCloseable {
                 // read that the close cancelled can have stored before that write, so it decides as a lost read does.
                 BigInteger point = reading.contains(partition.id) && before != null ? before : partition.restorePoint;
                 PartitionContext context = writeContext(partition, partition.context);
-                move = () -> owned(partition, point, context, ReaderSupport::restoreBefore, untilCloseBudget);
+                ReaderSupport.OffsetWrite restore = (writer, partitionId, at, fenced) ->
+                        ReaderSupport.restoreBefore(writer, offsetTracker, partitionId, at, fenced);
+                move = () -> owned(partition, point, context, restore, untilCloseBudget);
             } else if (before != null) {
                 PartitionContext context = writeContext(
                         partition,
@@ -665,7 +684,8 @@ public final class PartitionReader implements AutoCloseable {
                 // At offset 0, or at a start offset without a batch, the server can hold no offset that a read stored.
                 ReaderSupport.OffsetWrite write =
                         before.signum() == 0 || (partition.received == null && partition.startFoundNoOffset)
-                                ? ReaderSupport::storeBeforeIfStored
+                                ? (writer, partitionId, at, fenced) -> ReaderSupport.storeBeforeIfStored(
+                                        writer, offsetTracker, partitionId, at, fenced)
                                 : ReaderSupport::storeBefore;
                 move = () -> owned(partition, before, context, write, untilCloseBudget);
             } else {
@@ -765,23 +785,6 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     /**
-     * Gives a position without a known next offset the offset that the server held before a seek write with an unknown
-     * outcome. A start without a stored offset stays the start, and the close then restores the missing offset.
-     */
-    private void pin(Partition partition, Optional<ConsumerOffsetInfo> before) {
-        if (partition.startUnresolved) {
-            takeLookup(partition, before);
-        }
-        BigInteger next = nextAfter(before);
-        if (partition.position.kind() == PollingKind.Next && expected(partition) == null) {
-            partition.baseline = next;
-            // The write can have moved the stored offset back as well as ahead, so the next read names its offset.
-            partition.position = PollingStrategy.offset(next);
-        }
-        remember(partition, Optional.ofNullable(expected(partition)).orElse(next), partition.context);
-    }
-
-    /**
      * Starts a new generation of the partition at {@code target}, without its queued batches and late replies. Under
      * {@code OnRead} the writes of the seek moved the stored offset before an offset target.
      */
@@ -814,6 +817,9 @@ public final class PartitionReader implements AutoCloseable {
             partition.baseline = target.value();
             if (target.value().signum() > 0) {
                 partition.position = PollingStrategy.next();
+            } else {
+                // The seek skips its delete when the server holds no offset, so no delete forgets the tracked value.
+                offsetTracker.forget(partition.id);
             }
         }
     }
@@ -1302,6 +1308,7 @@ public final class PartitionReader implements AutoCloseable {
                 partition.held =
                         new PolledMessages(partition.id, section.currentOffset(), 0L, List.of(), section.context());
                 partition.received = section.nextOffset().subtract(BigInteger.ONE);
+                offsetTracker.recordLostRead(partition.id, partition.received);
                 return;
             }
             if (!commit && partition.gapFrom != null) {
@@ -1359,6 +1366,7 @@ public final class PartitionReader implements AutoCloseable {
      */
     private void lose(Partition partition, long now) {
         remember(partition, expected(partition), partition.context);
+        offsetTracker.forgetBeforeExpected(partition, partitions.get(partition.id));
         partition.retryAt = now + retryIntervalNanos;
     }
 
@@ -1636,12 +1644,6 @@ public final class PartitionReader implements AutoCloseable {
                 partition.awaitGrant();
             }
         });
-    }
-
-    /** The server installs the owner again under a higher generation, so the partition names owner generation 0. */
-    private void loseOwner(Partition partition) {
-        partition.context = partition.owners.lose(partition.position, partition.context);
-        partition.position = partition.owners.fence(partition.position);
     }
 
     /** Applies the partitions of this member and returns whether they changed. */

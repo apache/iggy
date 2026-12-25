@@ -50,6 +50,7 @@ import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.refused;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
 import static org.apache.iggy.client.async.reader.PartitionReaderCancelTest.loop;
+import static org.apache.iggy.client.async.reader.PartitionReaderLastStoredOffsetTest.assertLastStoredOffset;
 import static org.apache.iggy.client.async.reader.PartitionReaderStoredOffsetTest.await;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.MANUAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.ON_READ;
@@ -104,6 +105,7 @@ class PartitionReaderLeaveTest {
             handler.complete(null);
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     @ParameterizedTest(name = "a refused read came first: {0}")
@@ -125,6 +127,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** The next call to next() counts the batch before it, also when the partition of that batch left meanwhile. */
@@ -143,6 +146,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** The handoff waits for the store, so a mark after the leave does not wait for the event of the policy. */
@@ -161,6 +165,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     @Test
@@ -179,6 +184,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -203,6 +209,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     @Test
@@ -222,6 +229,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     @Test
@@ -238,6 +246,7 @@ class PartitionReaderLeaveTest {
 
         assertThatThrownBy(() -> closeGroupReader(reader, transport)).hasCauseInstanceOf(IggyServerException.class);
         assertThat(transport.stores).isEmpty();
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** The handoff can end at any time, so the marks during a store in flight store only the last one after it. */
@@ -264,6 +273,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** Only a partition with a delivery that no store covers keeps its state after it left, and only until stored. */
@@ -288,6 +298,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** A partition that came back reads from the stored offset, so a late commit of before must not move that offset. */
@@ -307,6 +318,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /** Under Manual the server stored nothing for the queued batches, so a partition that leaves drops them. */
@@ -333,6 +345,7 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -382,6 +395,9 @@ class PartitionReaderLeaveTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        // Without a later read that showed them, the offsets of the lost read are unknown, so none is tracked.
+        assertThat(reader.lastStoredOffset(1L))
+                .isEqualTo(shown ? Optional.of(BigInteger.valueOf(6)) : Optional.empty());
     }
 
     /**
@@ -410,6 +426,7 @@ class PartitionReaderLeaveTest {
         assertThat(transport.written)
                 .as("the close writes no offset for the queued batch of the partition that left")
                 .isEmpty();
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     /**
@@ -436,6 +453,7 @@ class PartitionReaderLeaveTest {
         transport.leaveReply.complete(null);
         closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.membership).containsExactly("join", "leave");
+        assertLastStoredOffset(reader::lastStoredOffset, transport);
     }
 
     private static PollOptions auto(CommitEvery every, CommitAfter after) {

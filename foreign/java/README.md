@@ -595,6 +595,14 @@ The server can refuse a read because another member owns the partition (`CONSUME
 The partition keeps its position and what the close needs, and asks for its assignment. From then on, it names owner generation 0 instead of each owner that it saw up to that refusal. After the n-th such refusal in a row, it reads again after the retry interval times 2^(n-1), at most 32 times the retry interval. Only a leave that the assignment shows drops that state. The sixth such refusal in a row is reported once without a stop, and the count starts again.
 After a lost membership, as after a lost session, the count also starts again, and the partition reads at once.
 
+`lastStoredOffset(partitionId)` is the offset the reader last stored for a partition: by a commit, an automatic store or the close, and under `OnRead` by a seek or at the end of each read, which can be ahead of the batches handed over, because each read stores the end of its batch before the reader hands that batch over. It is empty until the reader stores, and a delete empties it.
+Under `OnRead` a seek to offset 0 deletes the stored offset, so it empties the value too. Under `Manual` and `Auto` a seek writes nothing, so the value stays until the next store.
+The server answers an `OnRead` read before it replicates the offset that the read stored, so a failover of the primary can lose that offset (see [Retained TCP operations](#retained-tcp-operations)).
+The value is kept locally, so stores by other members or sessions do not change it, and a partition that leaves and comes back keeps its earlier value until it stores again.
+When the close looks up the stored offset of a partition to move it back and the server holds none, the close empties the value.
+A store with an unknown outcome or a cancelled read leaves it unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
+`IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
+
 The blocking client builds a blocking reader with `org.apache.iggy.client.blocking.reader.PartitionReader.build(client.reader(...))`, whose `next(Duration)` returns empty at its timeout and keeps the batch for the next call.
 
 ### Consumer
