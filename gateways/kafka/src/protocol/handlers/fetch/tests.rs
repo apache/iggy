@@ -440,7 +440,7 @@ fn given_a_write_before_the_wait_subscribed_when_waiting_should_still_probe_that
     let early = board.writes("b");
     let probed_since = Instant::now();
     board.wrote("b");
-    let writes = vec![board.writes("a"), board.writes("b")];
+    let mut writes = vec![board.writes("a"), board.writes("b")];
     assert!(
         early.has_changed().unwrap(),
         "a receiver from before the write wakes"
@@ -450,11 +450,11 @@ fn given_a_write_before_the_wait_subscribed_when_waiting_should_still_probe_that
         "one from after it does not"
     );
 
-    let missed = writes_since(&writes, probed_since);
+    let missed = writes_since(&mut writes, probed_since);
     let topics: Vec<usize> = missed.iter().map(|&(topic, _)| topic).collect();
     assert_eq!(topics, vec![1]);
     assert!(
-        writes_since(&writes, Instant::now()).is_empty(),
+        writes_since(&mut writes, Instant::now()).is_empty(),
         "a write before the probes shows in them"
     );
 }
@@ -1848,6 +1848,38 @@ async fn given_a_slow_probe_when_a_watch_sees_a_record_should_end_the_wait_at_on
         matches!(position(&fetch.wanted[0], &probes), Position::Behind { .. }),
         "the end that the watch saw"
     );
+}
+
+/// A gateway with many topics forgets the ones that nothing uses, and a write to such a topic
+/// leaves no trace.
+#[tokio::test(start_paused = true)]
+async fn given_a_write_between_the_first_read_and_the_wait_of_a_busy_gateway_should_probe_at_once()
+{
+    let (bridge, state) = offline_gateway();
+    let board = &state.probe_board;
+    let (connection, request) = (ConnectionState::default(), reads_from_5(1));
+    let started = Instant::now();
+    let give_up_at = started + REQUEST_DEADLINE;
+    let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+    // Each name that is new to the board makes it sweep once it holds many.
+    for topic in 0..2_000 {
+        drop(board.writes(&format!("other-{topic}")));
+    }
+    board.wrote("a");
+    let takes = PROBE_INTERVAL / 10;
+    hold_probe(board, takes, (0, probe(6, 10))).await;
+    let wait_until = started + fetch.max_wait;
+    let in_hand = probes(&[(0, probe(5, 10))]);
+    let (probes, _) = fetch.wait(in_hand, &[false], 1, started, wait_until).await;
+    let took = started.elapsed();
+    assert!(
+        took < PROBE_INTERVAL,
+        "the write waited for a probe round: {took:?}"
+    );
+    assert!(matches!(
+        position(&fetch.wanted[0], &probes),
+        Position::Behind { .. }
+    ));
 }
 
 #[tokio::test(start_paused = true)]
