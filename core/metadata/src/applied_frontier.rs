@@ -300,19 +300,20 @@ impl AppliedFrontier {
     #[must_use]
     pub fn partition_freshness_lapsed_for(&self, now: Instant) -> Option<Duration> {
         let freshness = self.partition_freshness.as_ref()?;
-        let until = freshness.until_ns.load(Ordering::Acquire);
-        let ran_out = if until != 0 {
-            until
-        } else if self.storage_verified() {
-            freshness
-                .awaited_since_ns
-                .load(Ordering::Acquire)
-                .saturating_add(duration_ns(freshness.window))
-        } else {
-            return None;
-        };
+        let ran_out = self.partition_freshness_ran_out_ns(freshness)?;
         let elapsed = duration_ns(now.saturating_duration_since(freshness.epoch));
         (ran_out <= elapsed).then(|| Duration::from_nanos(elapsed - ran_out))
+    }
+
+    /// When the quorum credit ran out that is still out at `now`, which names
+    /// the lapse: every later credit that runs out starts another. `None`
+    /// whenever [`Self::partition_freshness_lapsed_for`] is.
+    #[must_use]
+    pub fn partition_freshness_ran_out_at(&self, now: Instant) -> Option<Instant> {
+        let freshness = self.partition_freshness.as_ref()?;
+        let ran_out = self.partition_freshness_ran_out_ns(freshness)?;
+        let ran_out_at = freshness.epoch.checked_add(Duration::from_nanos(ran_out))?;
+        (ran_out_at <= now).then_some(ran_out_at)
     }
 
     /// Publish only after the metadata represented by the evidence is applied.
@@ -480,6 +481,25 @@ impl AppliedFrontier {
             .unwrap_or_else(PoisonError::into_inner)
             .entries
             .len()
+    }
+
+    /// The point past the epoch of `freshness` at which the credit runs or
+    /// ran out, in nanoseconds. `None` while the storage is unverified and no
+    /// credit came since.
+    fn partition_freshness_ran_out_ns(&self, freshness: &PartitionFreshness) -> Option<u64> {
+        let until = freshness.until_ns.load(Ordering::Acquire);
+        if until != 0 {
+            Some(until)
+        } else if self.storage_verified() {
+            Some(
+                freshness
+                    .awaited_since_ns
+                    .load(Ordering::Acquire)
+                    .saturating_add(duration_ns(freshness.window)),
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -676,6 +696,45 @@ mod tests {
         assert_eq!(
             verified.partition_freshness_lapsed_for(verification + window + lapse),
             Some(lapse)
+        );
+    }
+
+    /// The start of a lapse stays put while the lapse lasts, and a credit
+    /// that runs out later starts another.
+    #[test]
+    fn given_a_lapse_when_asked_when_the_credit_ran_out_should_name_it_until_the_next_credit() {
+        let epoch = Instant::now();
+        let window = Duration::from_secs(8);
+        let frontier =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        let credited = epoch + Duration::from_secs(1);
+        assert!(frontier.credit_partition_freshness(credited, Duration::ZERO));
+        let ran_out = credited + window;
+        assert_eq!(
+            frontier.partition_freshness_ran_out_at(
+                ran_out.checked_sub(Duration::from_nanos(1)).unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            frontier.partition_freshness_ran_out_at(ran_out),
+            Some(ran_out)
+        );
+        assert_eq!(
+            frontier.partition_freshness_ran_out_at(ran_out + Duration::from_secs(30)),
+            Some(ran_out)
+        );
+
+        let renewed = ran_out + Duration::from_secs(40);
+        assert!(frontier.credit_partition_freshness(renewed, Duration::ZERO));
+        assert_eq!(frontier.partition_freshness_ran_out_at(renewed), None);
+        assert_eq!(
+            frontier.partition_freshness_ran_out_at(renewed + window),
+            Some(renewed + window)
+        );
+        assert_eq!(
+            AppliedFrontier::default().partition_freshness_ran_out_at(renewed + window),
+            None
         );
     }
 

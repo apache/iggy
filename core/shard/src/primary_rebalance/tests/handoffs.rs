@@ -1103,7 +1103,7 @@ pub(super) fn handed_off_transfer(shard: &TestShard) -> PreparedPrimaryTransfer 
 
 /// The ticks a pass waits for a member in sync to answer a heartbeat of the
 /// partition `namespace`.
-fn heartbeat_answer_wait(shard: &TestShard, namespace: IggyNamespace) -> u64 {
+pub(super) fn heartbeat_answer_wait(shard: &TestShard, namespace: IggyNamespace) -> u64 {
     let partitions = shard.plane.partitions();
     let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
     heartbeat_answer_ticks(consensus.heartbeat_schedule())

@@ -32,7 +32,7 @@ use message_bus::MessageBus;
 use partitions::{IggyPartition, PreparedPrimaryTransfer, PrimaryTransferOrigin};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::mem;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,34 @@ pub const SHED_PASS_INTERVAL: Duration = Duration::from_secs(5);
 /// until the view changes, so the drain outlasts the grant of a node that
 /// leaves and the primary never moves.
 pub(super) const SHED_GRANT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The partitions that this shard handed to a member that declined them, in
+/// the lapse of the quorum credit that began at `lapse`. A lapse allows one
+/// such handoff of each partition. When every node lapses at once, the
+/// partition then goes around at most once instead of on every pass.
+#[derive(Debug, Default)]
+pub struct ForcedHandoffs {
+    lapse: Option<Instant>,
+    partitions: BTreeSet<IggyNamespace>,
+}
+
+impl ForcedHandoffs {
+    /// Whether the lapse that began at `lapse` still allows a handoff of
+    /// `namespace` to a member that declines it.
+    fn allows(&self, lapse: Instant, namespace: IggyNamespace) -> bool {
+        self.lapse != Some(lapse) || !self.partitions.contains(&namespace)
+    }
+
+    /// Note that `namespace` went to a member that declined it in the lapse
+    /// that began at `lapse`.
+    fn note(&mut self, lapse: Instant, namespace: IggyNamespace) {
+        if self.lapse != Some(lapse) {
+            self.lapse = Some(lapse);
+            self.partitions.clear();
+        }
+        let _: bool = self.partitions.insert(namespace);
+    }
+}
 
 /// What a pass does with a handoff it started.
 enum HandoffWait {
@@ -228,7 +256,10 @@ where
     /// Each partition goes to the in-sync member that takes it, see
     /// [`HeartbeatAnswers`], and took the fewest so far. A tie goes to the
     /// member that an election would pick. A member that placement drains
-    /// takes none, even one that answered before the drain began. The pass
+    /// takes none, even one that answered before the drain began. A node
+    /// whose credit stayed out serves no request to a partition that no
+    /// member takes, so it gives the partition once per lapse to an in-sync
+    /// member that declines it, chosen the same way. The pass
     /// takes no partition that this node gets after it began: peers that
     /// leave at the same time hand partitions to this node, and the pass would
     /// send them around. It visits a partition of its own again while
@@ -261,6 +292,9 @@ where
         let waiting_for_answers = tick < *answers_due_at;
         let draining = self.draining_nodes();
         let (grant_timeout, origin) = self.handoff_grant(*shedding);
+        let lapsed_since = self
+            .partition_admission_lapse()
+            .filter(|_| origin == PrimaryTransferOrigin::AdmissionLapse);
         for _ in 0..remaining.len().min(STATUS_ENTRIES_PER_FRAME) {
             if !self.admits_primary_transfer() {
                 return;
@@ -313,16 +347,18 @@ where
                 remaining.push_front(namespace);
                 continue;
             }
-            let confirmed = eligible & takers;
             // An overloaded primary can still commit with fewer voters than an
             // election needs. Only the target must take the partition.
-            if *shedding
-                && (candidates & answers.voters(namespace)).count_ones() as usize + 1
-                    < consensus.quorum_view_change()
-            {
-                continue;
-            }
-            let Some(target) = least_given(consensus, confirmed, given) else {
+            let quorum = !*shedding
+                || (candidates & answers.voters(namespace)).count_ones() as usize + 1
+                    >= consensus.quorum_view_change();
+            let taken = quorum
+                .then(|| least_given(consensus, eligible & takers, given))
+                .flatten();
+            let forced = lapsed_since.filter(|_| taken.is_none());
+            let Some(target) = taken.or_else(|| {
+                self.forced_handoff_target(namespace, consensus, answers, eligible, given, forced?)
+            }) else {
                 continue;
             };
             let request = PreparedPrimaryTransfer {
@@ -340,6 +376,9 @@ where
             {
                 given[usize::from(target)] += 1;
                 handed_off.push((namespace, request));
+                if let Some(lapse) = forced {
+                    self.forced_handoffs.borrow_mut().note(lapse, namespace);
+                }
             }
         }
         if !remaining.is_empty() || !handed_off.is_empty() {
@@ -349,6 +388,30 @@ where
         // moves no primary, so this is not the number that moved.
         let requested = given.iter().sum::<u32>();
         *handoff = self.ended_primary_handoff(*shedding, requested, now);
+    }
+
+    /// The member that gets `namespace` from a node whose credit stayed out
+    /// since `lapse` when no member takes it: of the `eligible` members that
+    /// `consensus` confirms in sync, the one that took the fewest partitions
+    /// of the pass, although it declines. `None` once the lapse handed the
+    /// partition so.
+    fn forced_handoff_target(
+        &self,
+        namespace: IggyNamespace,
+        consensus: &VsrConsensus<B>,
+        answers: &HeartbeatAnswers,
+        eligible: u32,
+        given: &[u32; HANDOFF_NODES],
+        lapse: Instant,
+    ) -> Option<u8> {
+        if !self.forced_handoffs.borrow().allows(lapse, namespace) {
+            return None;
+        }
+        // A copy that cannot vote, for example one that misses commits,
+        // cannot lead the partition either.
+        let unavailable = answers.answered(namespace) & !answers.voters(namespace);
+        let confirmed = consensus.confirmed_in_sync_nodes(consensus::MEMBER_LAG_MAX)?;
+        least_given(consensus, eligible & confirmed & !unavailable, given)
     }
 
     /// Drop the handoffs of the pass that ended, and visit the partitions of

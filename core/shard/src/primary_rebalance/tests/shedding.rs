@@ -16,12 +16,13 @@
 // under the License.
 
 use super::handoffs::{
-    answer_heartbeats, handed_off_transfer, insert_led_partition, insert_partition,
-    transfer_to_target,
+    answer_heartbeats, handed_off_transfer, heartbeat_answer_wait, insert_led_partition,
+    insert_partition, transfer_to_target,
 };
 use super::*;
 use crate::primary_rebalance::shedding::SHED_GRANT_TIMEOUT;
-use consensus::Status;
+use crate::test_support::grant_quorum_lease;
+use consensus::{PlaneKind, Status};
 use server_common::tracing_capture::logged_events_while;
 
 /// The nodes of the static roster of these tests.
@@ -829,4 +830,69 @@ async fn given_a_drained_voter_when_a_move_probes_it_should_answer_ready_unless_
         0,
         "a voter whose credit is out"
     );
+}
+
+/// A node whose credit stayed out serves no request to the partitions it
+/// leads, and its heartbeats keep the backups from electing another primary.
+/// When every member in sync declines a partition, the node still gives it to
+/// the one that an election would pick, but once per lapse: when the credits
+/// of every node lapse at once, a partition would otherwise go around on
+/// every pass.
+#[test]
+fn given_a_lapsed_primary_whose_members_all_decline_when_handing_off_should_force_one_handoff_per_lapse()
+ {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let wait = heartbeat_answer_wait(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    let pass = || {
+        // The members confirm the copies they hold by their answers to the
+        // heartbeats of the partition.
+        grant_quorum_lease(
+            partitions.get_by_ns(&namespace).unwrap().consensus(),
+            PlaneKind::Partitions,
+        );
+        shard.tick_primary_shedding();
+        assert!(shedding(&shard));
+        answer_heartbeats(&shard, &[SOURCE, TARGET], CommitReplyEntry::LEAVING);
+        for _ in 0..=wait {
+            shard.tick_primary_handoff();
+            partitions.tick_clock().advance();
+        }
+    };
+    let cancel = |request: &PreparedPrimaryTransfer| {
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.cancel_primary_transfer_of(request));
+    };
+
+    lapse_admission(&shard);
+    pass();
+    let forced = handed_off_transfer(&shard);
+    assert_eq!(forced.target, SOURCE, "the member an election would pick");
+    assert_eq!(forced.origin, PrimaryTransferOrigin::AdmissionLapse);
+
+    // The view change did not happen, so the node still leads the partition.
+    cancel(&forced);
+    shard.tick_primary_handoff();
+    assert_eq!(transfers_pending(&shard, &[namespace]), 0);
+    assert!(!shedding(&shard), "the pass ends without another handoff");
+    shard
+        .bus
+        .now
+        .set(Some(shard.bus.monotonic_now() + SHED_PASS_INTERVAL));
+    pass();
+    assert_eq!(
+        transfers_pending(&shard, &[namespace]),
+        0,
+        "a later pass of the same lapse"
+    );
+
+    lapse_admission(&shard);
+    shard
+        .bus
+        .now
+        .set(Some(shard.bus.monotonic_now() + SHED_PASS_INTERVAL));
+    pass();
+    assert_eq!(handed_off_transfer(&shard).target, SOURCE, "another lapse");
 }

@@ -33,19 +33,22 @@
 //! [`ADMISSION_LAPSE_HANDOFF_AFTER`], those shards hand the partitions off,
 //! with the pass of an overloaded node, and shard 0 answers the metadata
 //! probe as not ready, so that the coordinator counts the handoffs as asked
-//! for.
+//! for. A partition that no member takes goes once per lapse to an in-sync
+//! member that declines it, so that the node does not keep a partition it
+//! serves no request for.
 
 use crate::{IggyShard, RestorableMetadataStm};
 use consensus::MetadataHandle;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use std::cell::Cell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the quorum credit of a node must have stayed out before its
 /// shards hand off the partitions they lead, so that a short lapse moves no
-/// primary. When every node lapses at once, each declines handoffs, and no
-/// handoff finds a taker.
+/// primary. When every node lapses at once, each declines handoffs, so each
+/// partition goes on only to members that decline it, at most once from each
+/// node per lapse.
 pub(super) const ADMISSION_LAPSE_HANDOFF_AFTER: Duration = Duration::from_secs(2);
 
 /// Whether placement drains this node, as the last consensus tick of the
@@ -83,6 +86,15 @@ where
             .applied_frontier()
             .partition_freshness_lapsed_for(self.bus.monotonic_now())
             .is_some_and(|lapsed| lapsed >= lapse)
+    }
+
+    /// When the quorum credit of this node ran out, which names the lapse
+    /// that lasts now. `None` while the credit lasts.
+    pub(super) fn partition_admission_lapse(&self) -> Option<Instant> {
+        self.plane
+            .metadata()
+            .applied_frontier()
+            .partition_freshness_ran_out_at(self.bus.monotonic_now())
     }
 }
 

@@ -754,11 +754,12 @@ attestation_key_file = ""
 # late the consensus ticks of its message pump run, for example when a CPU quota
 # or a noisy neighbour starves the process. The CPU time of the password checks
 # of clients that sign in does not count. While any shard is overloaded, the
-# node hands off a partition primary only if the in-sync backups that accept
-# the handoff form a view-change quorum with it. The node stays a backup and
-# takes no new primaries until it recovers. The metadata primary does not
-# move, and the HTTP readiness probe still reports the node ready. The
-# metric pump_overloaded is 1 on each overloaded shard.
+# node hands off a partition primary only if an in-sync backup accepts the
+# handoff and the backups with a healthy copy form a view-change quorum with
+# it. The node stays a backup and takes no new primaries until it recovers.
+# The metadata primary does not move, and the HTTP readiness probe still
+# reports the node ready. The metric pump_overloaded is 1 on each overloaded
+# shard.
 # Older server binaries reject a TOML config containing this section. Remove
 # it before a rollback to one.
 [cluster.overload]
@@ -815,17 +816,19 @@ skip_shard_zero_for_clients = false
 # Place no partition on shard 0, so a short stall of the metadata plane there
 # cannot stop the heartbeats of partition groups. A stall that keeps the quorum
 # credit of the node out, about commit_busy_heartbeat_timeout plus 5 seconds,
-# makes the node hand off its partition primaries. Keep
+# makes the node hand off its partition primaries. A partition that no backup
+# accepts goes to one that declines it, once per partition while the credit
+# stays out, which bounds the churn when every node loses its credit. Keep
 # skip_shard_zero_for_replicas on with it, or a replica link can still sit on
 # shard 0. With two shards every partition lands on shard 1. A server with one
-# shard refuses to start with this on, because no shard would own a partition. Placement is
-# recomputed at every boot and no shard id is stored, so a restart may change
-# this freely. Run the same value on every node: a node that differs still
-# routes correctly, but frames between it and its peers can take an extra hop
-# between shards, as with differing shard counts. In both cases a peer can
-# send partition frames over link 0, and a node keeps that link on shard 0
-# when the shard range of the link holds only shard 0. Nodes with the same
-# shard count and the same value never do that.
+# shard refuses to start with this on, because no shard would own a partition.
+# Placement is recomputed at every boot and no shard id is stored, so a restart
+# may change this freely. Run the same value on every node: a node that differs
+# still routes correctly, but frames between it and its peers can take an extra
+# hop between shards, as with differing shard counts. In both cases a peer can
+# send partition frames over link 0, and a node keeps that link on shard 0 when
+# the shard range of the link holds only shard 0. Nodes with the same shard
+# count and the same value never do that.
 # Older server binaries reject a TOML config containing this key. Remove the
 # key before a rollback to one.
 skip_shard_zero_for_partitions = false
