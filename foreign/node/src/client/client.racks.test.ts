@@ -459,6 +459,26 @@ describe('rack-aware client', () => {
     } finally { await cluster.close(); }
   });
 
+  it('reads from the primary without pausing the replica when the session recovers during the rack lookup', async () => {
+    type Recovering = { routingGeneration: number, recoverSession(generation: number): void };
+    const started: { client?: Recovering } = {};
+    let resets = 0;
+    const cluster = await startRackCluster({
+      onPartitions: (frame) => {
+        if (resets++ === 0) started.client?.recoverSession(started.client.routingGeneration);
+        return reply(frame, partitionsPage());
+      }
+    });
+    started.client = cluster.client as unknown as Recovering;
+    try {
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+      assert.equal(resets > 0, true);
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 0);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
+      assert.equal(pausedNodes(cluster.client).has(1), false);
+    } finally { await cluster.close(); }
+  });
+
   it('stops the in-sync walk and reads from the primary when a page repeats its cursor', async () => {
     const cluster = await startRackCluster({ onPartitions: (frame) => reply(frame, partitionsPage([1])) });
     try {

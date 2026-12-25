@@ -825,9 +825,11 @@ export class CommandResponseStream extends EventEmitter {
         throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
       }
     }
+    const generation = this.routingGeneration;
     const replica = await this.replicaFor(topic, targets, needsPrimary, { deadline, signal, lineage });
     if (replica !== undefined) {
-      const served = await this.fetchFromReplica(replica, topic, targets, body, options, deadline, signal, lineage);
+      const served = await this.fetchFromReplica(replica, generation, topic, targets, body, options, deadline, signal,
+        lineage);
       if (served) return served;
     }
     let response: CommandResponse;
@@ -976,11 +978,15 @@ export class CommandResponseStream extends EventEmitter {
    * replica, also a read that it took and never answered. A refused or
    * changed session pauses nothing, as the primary path recovers it, and
    * neither does a read that began within the reply margin of its deadline.
+   * `generation` is the routing generation in which the caller chose the
+   * replica.
    */
-  private async fetchFromReplica(replica: number, topic: Buffer, targets: Buffer[], body: Buffer,
+  private async fetchFromReplica(replica: number, generation: number, topic: Buffer, targets: Buffer[], body: Buffer,
     options: DriveOptions, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse | undefined> {
     const command = COMMAND_CODE.FetchMessagesFromReplica;
-    const generation = this.routingGeneration;
+    // A session reset while the replica was chosen also dropped its link,
+    // which says nothing of the replica.
+    if (generation !== this.routingGeneration || !this.isAuthenticated) return undefined;
     const started = Date.now();
     let attempt: Attempt;
     let sections: FetchMessagesSection[] = [];

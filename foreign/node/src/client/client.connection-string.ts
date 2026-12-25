@@ -225,8 +225,8 @@ const parseConnectionOptions = (
         break;
       }
       case 'client_rack':
-        if (value.length === 0)
-          throw new TypeError(`option "${name}" must not be empty`);
+        if (value.trim().length === 0)
+          throw new TypeError(`option "${name}" must not be blank`);
         parsed.clientRack = value;
         break;
       default:
