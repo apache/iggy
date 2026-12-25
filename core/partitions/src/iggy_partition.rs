@@ -98,6 +98,8 @@ mod polls;
 mod settings;
 mod whole_tail;
 
+pub use io_work::TransferCancel;
+
 const PREPARE_GAP_LOG_INTERVAL_MICROS: u64 = 1_000_000;
 
 /// Which of a partition's offset counters are live.
@@ -399,7 +401,7 @@ where
     deferred_views: Vec<server_common::MessageBag>,
     /// Monotonic deadline of the drain before this source's cut.
     pub(crate) handover_drain: Option<std::time::Instant>,
-    /// Per staged learner node, the op through which the primary served it.
+    /// The last applied op confirmed by each staged learner.
     #[expect(
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"
@@ -497,7 +499,7 @@ where
     superblock_intent: Cell<Option<SuperblockIntent>>,
     superblock_running: Cell<Option<(SuperblockIntent, bool)>>,
     superblock_completed: Cell<Option<(SuperblockIntent, bool)>>,
-    pending_wire_actions: RefCell<Option<PendingWireActions>>,
+    pending_wire_actions: RefCell<Option<Box<PendingWireActions>>>,
     /// Consecutive failed superblock writes, and the clock reading after which
     /// the next attempt may run. A persistent `ENOSPC` / `EIO` would otherwise
     /// re-run a full `atomic_replace` on every 10 ms consensus tick. Reset on
@@ -940,6 +942,8 @@ struct PendingPartitionMaintenance {
     removing: Option<PendingSegmentRemoval>,
     /// Outstanding sidecar cleanup, in retry order.
     removing_sidecars: VecDeque<PendingSidecarCleanup>,
+    /// Retired segments waiting for a slot in the sidecar retry queue.
+    deferred_sidecars: VecDeque<PendingSidecarCleanup>,
     sidecars_next: bool,
     sidecars_yielding: bool,
     install_removals: VecDeque<Arc<str>>,
@@ -959,6 +963,7 @@ struct PendingSegmentRemoval {
 }
 
 struct PendingSidecarCleanup {
+    segment: Segment,
     paths: Arc<[Option<String>; 3]>,
     retry_at: u64,
 }
@@ -986,6 +991,7 @@ impl PendingPartitionMaintenance {
         retention: None,
         removing: None,
         removing_sidecars: VecDeque::new(),
+        deferred_sidecars: VecDeque::new(),
         sidecars_next: false,
         sidecars_yielding: false,
         install_removals: VecDeque::new(),
@@ -998,6 +1004,7 @@ impl PendingPartitionMaintenance {
         self.retention.is_none()
             && self.removing.is_none()
             && self.removing_sidecars.is_empty()
+            && self.deferred_sidecars.is_empty()
             && self.install_removals.is_empty()
             && self.discarded_install_op_floor == 0
             && self.is_idle_except_retention()
@@ -1017,6 +1024,7 @@ impl PendingPartitionMaintenance {
             retention: _,
             removing: _,
             removing_sidecars: _,
+            deferred_sidecars: _,
             sidecars_next: _,
             sidecars_yielding: _,
             install_removals: _,
@@ -1119,9 +1127,18 @@ const TIERING_RETRY_BACKOFF_BASE_MICROS: u64 = 1_000_000;
 const TIERING_RETRY_BACKOFF_MAX_SHIFT: u32 = 6;
 
 struct PendingWireActions {
+    configuration_epoch: u64,
     view: u32,
     log_view: u32,
     actions: Vec<consensus::VsrAction>,
+}
+
+impl PendingWireActions {
+    fn matches<B: MessageBus>(&self, consensus: &VsrConsensus<B>) -> bool {
+        self.configuration_epoch == consensus.configuration_epoch()
+            && self.view == consensus.view()
+            && self.log_view == consensus.log_view()
+    }
 }
 
 /// What a partition did with a flush that the shard budget asked for.
@@ -1738,9 +1755,11 @@ fn accumulate_committed_info(
 /// it -- only a backlog does, and that one drains over several passes.
 const SEGMENT_REMOVAL_BUDGET_PER_PASS: usize = 16;
 
-/// Per partition. Overflow stays on disk for boot or the next destructive
-/// install; it never holds the retirement of a later log.
+/// Active sidecar retries per partition.
 const RETENTION_SIDECAR_RETRIES_MAX: usize = 16;
+/// Keep a second bounded batch for overflow. At saturation leave the next log
+/// live: after deleting it we would have nowhere to record its cleanup debt.
+const RETENTION_SIDECAR_OVERFLOW_MAX: usize = RETENTION_SIDECAR_RETRIES_MAX;
 
 /// Consecutive denials that end one promotion drain. Denials free no slot, so
 /// without this bound a single commit turn could answer every queued request,

@@ -40,6 +40,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 mod install_retry_frontier;
+#[cfg(unix)]
+mod retention_sidecars;
 
 const NAMESPACE: (usize, usize, usize) = (1, 1, 0);
 
@@ -733,7 +735,7 @@ async fn retire_with_blocked_anchor(
     assert!(receiver.retention_retry_deadline().is_some());
     assert_eq!(
         receiver.stats.segments_count_inconsistent(),
-        initial_segments - 1
+        initial_segments
     );
     anchor
 }
@@ -885,6 +887,10 @@ async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_
         }
 
         let live_bytes = partition.log.active_segment().size.as_bytes_u64();
+        let blocked_bytes: Vec<_> = partition.log.segments()[..2]
+            .iter()
+            .map(|segment| segment.size.as_bytes_u64())
+            .collect();
         let stats = |partition: &IggyPartition<IggyMessageBus>| {
             (
                 partition.stats.segments_count_inconsistent(),
@@ -898,9 +904,11 @@ async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_
                 .retired
                 .due(IggyTimestamp::from(u64::MAX), u64::MAX, |_| false)
         };
-        Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+        let removal = Box::pin(partition.remove_sealed_segments_up_to(81)).await;
         if dispatched {
             Box::pin(settle_partition_io(&mut partition, &config)).await;
+        } else {
+            assert_eq!((removal.segments, removal.messages), (1, 2));
         }
 
         assert!(Path::new(&index).is_dir());
@@ -919,8 +927,8 @@ async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_
         assert_eq!(Box::pin(recovered_bounds(&config)).await, [(120, 121)]);
         assert_eq!(
             stats(&partition),
-            (1, 2, live_bytes),
-            "all durably removed logs are accounted before sidecar cleanup"
+            (3, 7, live_bytes + blocked_bytes.iter().sum::<u64>()),
+            "only the fully cleaned segment is accounted"
         );
         let retired_before_retry = retired(&partition);
         assert_eq!(
@@ -931,7 +939,7 @@ async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_
             [(0, 2), (40, 41), (80, 81)]
         );
 
-        for path in [index, anchor] {
+        for (position, path) in [index, anchor].into_iter().enumerate() {
             std::fs::remove_dir(&path).unwrap();
             std::fs::write(&path, b"obsolete sidecar").unwrap();
             let deadline = partition.retention_retry_deadline().unwrap();
@@ -942,10 +950,18 @@ async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_
             if dispatched {
                 Box::pin(settle_partition_io(&mut partition, &config)).await;
             } else {
-                Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+                let removal = Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+                assert_eq!((removal.segments, removal.messages), (1, [3, 2][position]));
             }
             assert!(!Path::new(&path).exists());
-            assert_eq!(stats(&partition), (1, 2, live_bytes));
+            assert_eq!(
+                stats(&partition),
+                if position == 0 {
+                    (2, 4, live_bytes + blocked_bytes[1])
+                } else {
+                    (1, 2, live_bytes)
+                }
+            );
             assert_eq!(retired(&partition), retired_before_retry);
         }
         assert!(partition.retention_retry_deadline().is_none());
@@ -999,8 +1015,6 @@ async fn retire_with_sidecar_overflow(
         }
     }
     assert_eq!(named_offsets(config, "log"), [through + 39]);
-    assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
-    assert_eq!(receiver.stats.messages_count_inconsistent(), 2);
     assert!(receiver.pending_retention_start().is_none());
     assert_eq!(
         receiver.maintenance.removing_sidecars.len(),
@@ -1069,8 +1083,8 @@ async fn given_sidecars_above_the_retry_cap_when_restarting_should_sweep_the_ove
 
 #[cfg(unix)]
 #[compio::test]
-async fn given_an_untracked_retired_anchor_when_an_isolated_install_reuses_its_name_should_remove_it()
- {
+async fn given_a_deferred_retired_anchor_when_an_isolated_install_reuses_its_name_should_remove_it()
+{
     let batches = sidecar_overflow_batches();
     let (_origin, offer) = Box::pin(offer_of(&batches)).await;
     let root = tempfile::tempdir().unwrap();
@@ -1328,7 +1342,7 @@ async fn given_an_older_sidecar_due_during_log_backoff_when_retried_should_prese
                 partition.stats.messages_count_inconsistent(),
             )
         };
-        assert_eq!(counts(&partition), (3, 6));
+        assert_eq!(counts(&partition), (4, 9));
         assert_eq!(named_offsets(&config, "log"), [40, 80, 120]);
         assert_eq!(partition.pending_retention_start(), Some(40));
         assert_eq!(partition.retention_retry_deadline(), Some(sidecar_deadline));
@@ -2096,7 +2110,7 @@ async fn prepare_held_sidecar_retry(
             .remove_sealed_segments_up_to(through)
             .await
             .segments,
-        1
+        0
     );
     assert!(!Path::new(log).exists());
     let deadline = receiver.retention_retry_deadline().unwrap();

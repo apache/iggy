@@ -785,7 +785,8 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
         segment_shapes(partition.log.segments()),
         [MIXED_SEGMENTS[2]]
     );
-    assert_eq!(counts(&partition), (messages, bytes, segments - 2));
+    let remaining_segments = segments - if cfg!(unix) { 1 } else { 2 };
+    assert_eq!(counts(&partition), (messages, bytes, remaining_segments));
     #[cfg(unix)]
     {
         assert!(!log.exists());
@@ -802,7 +803,11 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
 
     assert_eq!(
         counts(&partition),
-        (messages - 2, bytes - first_bytes, segments - 2)
+        if cfg!(unix) {
+            (messages, bytes, remaining_segments)
+        } else {
+            (messages - 2, bytes - first_bytes, remaining_segments)
+        }
     );
     #[cfg(unix)]
     {

@@ -99,6 +99,7 @@ async fn given_idle_owner_when_polled_or_view_changed_should_require_drain_evide
     partition.complete_poll(read).unwrap();
     assert!(!partition.consumer_group_drained(GROUP_ID));
     partition.consensus.set_view(1);
+    partition.consensus.mark_superblock_durable(1, 0);
     partition.resynchronize_consumer_offset_reservations();
     assert!(!partition.consumer_group_drained(GROUP_ID));
     install_test_owner(&mut partition, GROUP_ID, CLIENT_ID).await;
@@ -217,6 +218,7 @@ async fn unapplied_installs_after_view_change(
         partition.on_replicate(prepare).await;
     }
     partition.consensus.set_view(1);
+    partition.consensus.mark_superblock_durable(1, 0);
     first
 }
 
@@ -1509,6 +1511,7 @@ async fn given_unapplied_catalog_retiring_group_when_its_durable_offset_is_delet
     let catalog_op = prepare.header().op;
     partition.on_replicate(prepare).await;
     partition.consensus.set_view(1);
+    partition.consensus.mark_superblock_durable(1, 0);
 
     partition
         .on_request(fenced_group_offset_delete(&fence), None)

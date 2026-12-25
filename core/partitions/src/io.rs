@@ -140,6 +140,7 @@ pub struct RetentionIoJob {
     pub(crate) namespace: IggyNamespace,
     pub(crate) paths: Arc<[Option<String>; 3]>,
     pub(crate) trim: Option<crate::segment_chain::ChainAppend>,
+    pub(crate) index_publication: Option<crate::remote_segments::IndexPublication>,
 }
 
 /// The trim and the cleanup have separate durability boundaries.
@@ -287,6 +288,22 @@ pub enum PartitionIoResult {
         /// The next segment, or why it was not created.
         outcome: Result<InstalledSegment, IggyError>,
     },
+}
+
+impl PartitionIoResult {
+    /// The retention trim is durable, or none was required, even if file
+    /// cleanup is still pending.
+    #[must_use]
+    pub const fn retention_trim_settled(&self) -> bool {
+        matches!(
+            self,
+            Self::Retention(
+                RetentionIoResult::LogPending
+                    | RetentionIoResult::SidecarsPending
+                    | RetentionIoResult::Cleaned
+            )
+        )
+    }
 }
 
 /// Identifies the owner continuation that may accept a completed phase.
@@ -516,12 +533,27 @@ pub struct PartitionIoPlan {
     pub allocation_charge: usize,
 }
 
+/// What asked for a primary transfer.
+///
+/// A shedding handoff and a coordinator grant can line up on every other field
+/// on a discrete clock, so the origin keeps them apart: shedding recovery then
+/// cancels only its own handoffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryTransferOrigin {
+    /// A grant from the metadata primary that coordinates the rebalance.
+    Coordinator,
+    /// A handoff this node started because it is overloaded.
+    Overload,
+    /// A handoff this node started because it is leaving.
+    Shutdown,
+}
+
 /// A coordinator grant issued only after fresh target readiness.
 ///
 /// The source node sets the deadline on its own clock when the grant arrives,
 /// so no coordinator, stalled or replaced, can extend it. The shard rechecks it
 /// and the captured history/view after draining, before election.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreparedPrimaryTransfer {
     /// The created revision of the partition the grant is for.
     pub created_revision: u64,
@@ -533,6 +565,8 @@ pub struct PreparedPrimaryTransfer {
     pub target: u8,
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
+    /// What asked for this transfer, so two that coincide otherwise differ.
+    pub origin: PrimaryTransferOrigin,
 }
 
 impl PreparedPrimaryTransfer {
@@ -1208,6 +1242,16 @@ pub mod test_file_op {
         })
     }
 
+    /// Return a held rename for this source, if a test armed one.
+    pub fn held_rename(
+        source: &str,
+        target: &str,
+    ) -> Option<impl Future<Output = io::Result<()>> + use<>> {
+        let operation = take(source)?;
+        let target = target.to_owned();
+        Some(operation.run(move |staged_path| std::fs::rename(staged_path, target)))
+    }
+
     impl HeldFileOp {
         pub(super) async fn run(
             self,
@@ -1243,6 +1287,11 @@ async fn unlink_segment_files(
 
 impl RetentionIoJob {
     pub(crate) async fn execute(self) -> RetentionIoResult {
+        if let Some(publication) = self.index_publication {
+            // Before success or failure releases the lane, the old publisher
+            // must stop touching this name. A staged store read holds no permit.
+            let _: Option<()> = publication.await.ok();
+        }
         if let Some(trim) = self.trim
             && let Err(error) = trim.execute().await
         {

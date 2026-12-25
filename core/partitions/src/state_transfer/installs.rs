@@ -133,7 +133,7 @@ where
             peer,
             false,
         )?;
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
         ));
@@ -2099,7 +2099,7 @@ where
             pending.sweep_untracked_logs |=
                 matches!(previous.disposition, InstallDisposition::Mutating);
         }
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
         ));

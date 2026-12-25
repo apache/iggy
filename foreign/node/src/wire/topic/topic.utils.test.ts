@@ -165,6 +165,28 @@ describe('deserializeBaseTopic', () => {
     assert.deepEqual(topic.derivedOptions, { geo_mode: 'geo_tiered' });
   });
 
+  it('takes the explicit value when both blocks carry the same key', () => {
+    // The counterpart of the stream decoder's case: the same tie-break, pinned
+    // on the decoder that already resolved it this way.
+    const fixed = Buffer.alloc(34);
+    fixed.writeUInt32LE(4, 0);
+    fixed.writeUInt32LE(1, 12);
+    fixed.writeUInt8(1, 32);
+    fixed.write('g', 33);
+    const prefix = (block: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32LE(block.length, 0);
+      return Buffer.concat([len, block]);
+    };
+    const explicit = serializeOptions([{ key: 'topic_type', value: HeaderValue.String('geo') }]);
+    const derived = serializeOptions([{ key: 'topic_type', value: HeaderValue.String('normal') }]);
+    const data = Buffer.concat([fixed, prefix(explicit), prefix(derived)]);
+
+    const { data: topic } = deserializeBaseTopic(data);
+
+    assert.equal(topic.topicType, TopicType.Geo);
+  });
+
   it('reads a geo_link topic with the tiering and durabilities its mode fixes', () => {
     const fixed = Buffer.alloc(34);
     fixed.writeUInt8(1, 32);

@@ -1062,17 +1062,24 @@ impl RestartExecutor for LocalRestartExecutor {
                         process.pid.0
                     ))
                 })?;
-            if (log.dev(), log.ino()) != (stdout.dev(), stdout.ino())
-                || logged_wire(&launch.log_file) != Some(build.identity.key.wire.0)
-                || supervisor.probe(process)? != ProcessState::Running
-            {
-                return Err(refused(
-                    ExecutorRefusal::IdentityMismatch,
-                    format!("cannot verify boot log and process lifetime for {slot}"),
-                ));
-            }
+            verify_boot_identity(
+                slot,
+                &log,
+                &stdout,
+                logged_wire(&launch.log_file),
+                build.identity.key.wire.0,
+                || supervisor.probe(process),
+            )?;
         }
         Ok(occupants)
+    }
+
+    fn start_settle_budget(&self) -> Duration {
+        self.settings.boot_budget
+    }
+
+    fn start_settle_poll_interval(&self) -> Duration {
+        self.settings.poll_interval
     }
 
     async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
@@ -2344,6 +2351,34 @@ fn metadata_position(report: &str) -> Result<MetadataPosition, ExecutorError> {
         })
 }
 
+fn verify_boot_identity(
+    slot: NodeSlot,
+    log: &fs::Metadata,
+    stdout: &fs::Metadata,
+    logged: Option<u32>,
+    expected: u32,
+    probe: impl FnOnce() -> Result<ProcessState, SupervisorError>,
+) -> Result<(), ExecutorError> {
+    if (log.dev(), log.ino()) != (stdout.dev(), stdout.ino()) || probe()? != ProcessState::Running {
+        return Err(refused(
+            ExecutorRefusal::IdentityMismatch,
+            format!("cannot verify boot log and process lifetime for {slot}"),
+        ));
+    }
+    match logged {
+        Some(revision) if revision == expected => Ok(()),
+        Some(revision) => Err(refused(
+            ExecutorRefusal::IdentityMismatch,
+            format!(
+                "{slot} logged replica wire revision {revision}, the build declares {expected}"
+            ),
+        )),
+        None => Err(ExecutorError::Uncertain(format!(
+            "{slot} logged no replica wire revision yet"
+        ))),
+    }
+}
+
 /// The replica wire revision the newest boot in `log` reported.
 fn logged_wire(log: &Path) -> Option<u32> {
     const WINDOW: u64 = 64 * 1024;
@@ -2362,8 +2397,8 @@ fn logged_wire(log: &Path) -> Option<u32> {
         let boot = &text[boundary.unwrap_or(0)..];
         if let Some(position) = boot.rfind(WIRE_LOG_FIELD) {
             return boot[position + WIRE_LOG_FIELD.len()..]
-                .split(|character: char| !character.is_ascii_digit())
-                .next()?
+                .split_once(|character: char| !character.is_ascii_digit())?
+                .0
                 .parse()
                 .ok();
         }

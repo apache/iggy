@@ -168,7 +168,7 @@ where
     /// already runs, drops a superblock write that is not final, and retires
     /// the I/O lane.
     pub fn begin_quarantine(&mut self, frontier: u64) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::Quarantine);
         if self
             .superblock_intent
             .get()
@@ -1506,25 +1506,26 @@ where
     }
 
     /// Holds `actions` until the I/O lane persists the superblock of the
-    /// current view. A held batch of an older view is dropped, and a timer
+    /// current view. A batch from another epoch or view is dropped, and a timer
     /// action replaces its held copy.
     pub fn defer_wire_actions(&self, actions: Vec<consensus::VsrAction>) {
         if actions.is_empty() || !self.has_io_dispatcher() {
             return;
         }
         let mut pending = self.pending_wire_actions.borrow_mut();
-        let view = self.consensus.view();
-        let log_view = self.consensus.log_view();
         if pending
             .as_ref()
-            .is_some_and(|pending| pending.view != view || pending.log_view != log_view)
+            .is_some_and(|pending| !pending.matches(&self.consensus))
         {
             *pending = None;
         }
-        let pending = pending.get_or_insert_with(|| PendingWireActions {
-            view,
-            log_view,
-            actions: Vec::new(),
+        let pending = pending.get_or_insert_with(|| {
+            Box::new(PendingWireActions {
+                configuration_epoch: self.consensus.configuration_epoch(),
+                view: self.consensus.view(),
+                log_view: self.consensus.log_view(),
+                actions: Vec::new(),
+            })
         });
         for action in actions {
             // Timers keep firing during a held write. Retain only their latest snapshot.
@@ -1551,8 +1552,20 @@ where
                 | consensus::VsrAction::RetryLocalWrite { .. }
                 | consensus::VsrAction::RebuildPipeline { .. }
                 | consensus::VsrAction::CommitJournal
-                | consensus::VsrAction::SendCommitReply { .. }
                 | consensus::VsrAction::SendRecoveryChallenge { .. } => None,
+                consensus::VsrAction::SendCommitReply { .. } => {
+                    let held = pending
+                        .actions
+                        .iter_mut()
+                        .find(|held| matches!(held, consensus::VsrAction::SendCommitReply { .. }));
+                    if held
+                        .as_deref()
+                        .is_some_and(|held| !action.supersedes_commit_reply(held))
+                    {
+                        continue;
+                    }
+                    held
+                }
             };
             if let Some(previous) = previous {
                 *previous = action;

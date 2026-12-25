@@ -40,6 +40,11 @@ use twox_hash::XxHash3_64;
 /// [`TickClock`] at this cadence.
 pub const TICK_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Wall-clock length of one consensus tick, in microseconds.
+pub const TICK_INTERVAL_MICROS: u64 = 10_000;
+
+const _: () = assert!(TICK_INTERVAL.as_micros() == TICK_INTERVAL_MICROS as u128);
+
 /// Deadline of a stopped timeout. No tick reaches it.
 const STOPPED: u64 = u64::MAX;
 
@@ -599,6 +604,13 @@ impl HeartbeatSchedule {
         } else {
             self.busy_timeout_ticks
         }
+    }
+
+    /// Wall-clock microseconds of the primary's quorum window.
+    #[must_use]
+    pub const fn quorum_window_micros(self, idle: bool) -> u64 {
+        self.quorum_window_ticks(idle)
+            .saturating_mul(TICK_INTERVAL_MICROS)
     }
 }
 

@@ -152,15 +152,18 @@ async fn given_a_blocked_index_when_retention_retries_should_not_account_twice()
     assert!(index_path.is_dir());
     assert_eq!(
         (blocked.segments, blocked.messages),
-        (2, 2 * MESSAGES_PER_SEGMENT)
+        (1, MESSAGES_PER_SEGMENT)
     );
     assert!(blocked.invalidates_transfer, "retirement precedes cleanup");
     assert_eq!(
         partition.stats.segments_count_inconsistent(),
-        initial_segments - 2
+        initial_segments - 1
     );
-    assert_eq!(partition.stats.messages_count_inconsistent(), 0);
-    assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
+    assert_eq!(
+        partition.stats.messages_count_inconsistent(),
+        MESSAGES_PER_SEGMENT
+    );
+    assert_eq!(partition.stats.size_bytes_inconsistent(), BYTES_PER_SEGMENT);
 
     std::fs::remove_dir(&index_path).unwrap();
     std::fs::write(&index_path, []).unwrap();
@@ -175,7 +178,14 @@ async fn given_a_blocked_index_when_retention_retries_should_not_account_twice()
         clock.advance();
     }
     let retried = partition.remove_sealed_segments_up_to(through).await;
-    assert_eq!(retried, SegmentRemoval::default());
+    assert_eq!(
+        retried,
+        SegmentRemoval {
+            segments: 1,
+            messages: MESSAGES_PER_SEGMENT,
+            ..SegmentRemoval::default()
+        }
+    );
     assert_eq!(
         partition.stats.segments_count_inconsistent(),
         initial_segments - 2
@@ -422,9 +432,9 @@ async fn given_the_only_message_retired_when_index_cleanup_retries_should_refuse
     );
 
     let blocked = partition.remove_sealed_segments_up_to(0).await;
-    assert_eq!((blocked.segments, blocked.messages), (1, 1));
+    assert_eq!((blocked.segments, blocked.messages), (0, 0));
     assert!(blocked.invalidates_transfer);
-    assert_eq!(partition.stats.messages_count_inconsistent(), 0);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 1);
     for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
         assert_eq!(
             partition.store_offset_range_error(kind, 0),
@@ -444,7 +454,11 @@ async fn given_the_only_message_retired_when_index_cleanup_retries_should_refuse
     }
     assert_eq!(
         partition.remove_sealed_segments_up_to(0).await,
-        SegmentRemoval::default()
+        SegmentRemoval {
+            segments: 1,
+            messages: 1,
+            ..SegmentRemoval::default()
+        }
     );
     assert_eq!(partition.stats.messages_count_inconsistent(), 0);
     assert_eq!(

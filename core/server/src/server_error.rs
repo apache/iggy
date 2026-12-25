@@ -133,6 +133,19 @@ pub enum ServerError {
         /// The identifier for looking up the original admission.
         admission_id: u64,
     },
+    /// Both histories were pruned. The cluster still knows that the slot
+    /// released the disk.
+    #[error(
+        "local storage preflight at {path} found disk {disk}, which replica slot {node} released for good. Keep this disk offline and admit a new empty disk or follow the lost voter retirement procedure"
+    )]
+    StoragePreflightReleasedDisk {
+        /// The local data directory.
+        path: PathBuf,
+        /// The replica slot under inspection.
+        node: u8,
+        /// The incarnation read from the local disk.
+        disk: iggy_common::StorageIncarnation,
+    },
     /// Partition copies assigned to the local replica that boot cannot serve as they are.
     #[error("local storage preflight refused {refusals}")]
     StoragePreflightPartitions {

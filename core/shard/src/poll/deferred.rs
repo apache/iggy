@@ -407,7 +407,9 @@ impl PartitionStatus {
                 || consensus.is_learner()
                 || partition.sealed_source(),
             view_started: consensus.applied_view_start() && !consensus.needs_superblock_persist(),
-            primary: consensus.is_primary(),
+            primary: consensus.is_primary()
+                && !consensus.has_observed_newer_view()
+                && consensus.has_quorum_lease(),
             epoch: consensus.configuration_epoch(),
             incarnation,
         }
@@ -1907,9 +1909,15 @@ where
             return;
         }
         waiter.store_deadline = None;
+        let missing_remote_segment = result.missing_remote_segment();
         let result = match result.checked() {
             Ok(result) => result,
             Err(error) => {
+                let error = self.remap_missing_shadow_object(
+                    waiter.namespace,
+                    missing_remote_segment,
+                    error,
+                );
                 self.reject_deferred_poll(id, &waiter, error);
                 return;
             }

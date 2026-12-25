@@ -230,7 +230,8 @@ async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_with
         let stats = partitions.get_by_ns(&namespace()).unwrap().stats.clone();
         let initial_segments = stats.segments_count_inconsistent();
         let initial_messages = stats.messages_count_inconsistent();
-        let bytes_after_removal = stats.size_bytes_inconsistent()
+        let initial_bytes = stats.size_bytes_inconsistent();
+        let bytes_after_removal = initial_bytes
             - partitions.get_by_ns(&namespace()).unwrap().log.segments()[0]
                 .size
                 .as_bytes_u64();
@@ -257,9 +258,17 @@ async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_with
         );
         assert!(!log.exists());
         assert!(index.is_dir());
-        assert_eq!(stats.segments_count_inconsistent(), initial_segments - 1);
-        assert_eq!(stats.messages_count_inconsistent(), initial_messages - 1);
-        assert_eq!(stats.size_bytes_inconsistent(), bytes_after_removal);
+        assert_eq!(stats.segments_count_inconsistent(), initial_segments);
+        assert_eq!(stats.messages_count_inconsistent(), initial_messages);
+        assert_eq!(stats.size_bytes_inconsistent(), initial_bytes);
+        assert!(
+            owner
+                .metrics
+                .scrape()
+                .lines()
+                .any(|line| line == "partition_retention_removals_total 1"),
+            "logical retirement is counted while file cleanup is still pending"
+        );
 
         std::fs::remove_dir(&index).unwrap();
         std::fs::write(&index, []).unwrap();
@@ -270,11 +279,34 @@ async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_with
         assert_eq!(stats.segments_count_inconsistent(), initial_segments - 1);
         assert_eq!(stats.messages_count_inconsistent(), initial_messages - 1);
         assert_eq!(stats.size_bytes_inconsistent(), bytes_after_removal);
+        assert!(
+            owner
+                .metrics
+                .scrape()
+                .lines()
+                .any(|line| line == "partition_retention_removals_total 1"),
+            "cleanup retries do not count the same retirement twice"
+        );
         let chain_after_retry = partitions::segment_chain::read_chain(path.to_str().unwrap())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(chain_after_retry, chain_before_retry);
+
+        owner.request_truncate_partition(namespace(), 1);
+        until(&owner, |owner| {
+            let partition = partitions.get_by_ns(&namespace()).unwrap();
+            partition.log.segments()[0].start_offset == 2 && owner.partition_io.outstanding() == 0
+        })
+        .await;
+        assert!(
+            owner
+                .metrics
+                .scrape()
+                .lines()
+                .any(|line| line == "partition_retention_removals_total 2"),
+            "the next segment, with no cleanup failure, also counts once"
+        );
     })
     .await;
 }

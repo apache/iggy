@@ -285,6 +285,7 @@ impl UnprovenAssignments {
     }
 
     fn shadow(&mut self, op: u64, shadow: ShadowTopicRequest) {
+        let shadow = shadow.into_operation();
         if let ShadowTopicRequest::RemoveTopic { target } = shadow {
             self.deletes
                 .push((op, WireIdentifier::numeric(target.stream_id)));

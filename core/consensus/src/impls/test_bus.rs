@@ -111,6 +111,7 @@ pub fn make_start_view_change(view: u32, replica: u8) -> Message<StartViewChange
 }
 
 /// A [`MessageBus`] that accepts everything and remembers nothing.
+#[derive(Clone)]
 pub struct NoopBus;
 
 #[expect(
@@ -118,6 +119,10 @@ pub struct NoopBus;
     reason = "the stub accepts every send at once and never waits"
 )]
 impl MessageBus for NoopBus {
+    fn monotonic_micros(&self) -> u64 {
+        0
+    }
+
     async fn send_to_client(
         &self,
         _client_id: u128,
