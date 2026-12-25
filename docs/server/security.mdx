@@ -123,6 +123,27 @@ Each transport configures TLS in its own section, and the `self_signed` semantic
 
 For production deployments, provide proper certificates via `cert_file` and `key_file`. Ephemeral certificates change on every start, so a trust configuration pinned to one generated certificate does not survive a restart. See [Networking](/docs/server/networking) for the surrounding transport configuration.
 
+### Client certificates
+
+The TCP listener can ask clients for a certificate during the TLS handshake. Set `[tcp.tls.client_auth]` to restrict connections to clients whose certificate chains to a CA you trust:
+
+```toml
+[tcp.tls]
+enabled = true
+
+[tcp.tls.client_auth]
+mode = "required"
+ca_file = "/etc/iggy/client-ca.pem"
+```
+
+With `required`, the server refuses a client whose certificate is missing, expired, signed by another CA or not valid for client authentication. With `optional`, a client without a certificate still connects, and a certificate that fails these checks ends the connection.
+
+A client certificate only decides whether the connection is accepted. The client still signs in with a username and password or a personal access token, and its permissions come from that user. Mapping a certificate to a user is not part of this setting.
+
+Revocation lists are not checked, and a connection that is already open keeps running until it closes. To stop trusting a CA, remove it from `ca_file` and restart the server. A single certificate cannot be revoked, so use short-lived certificates or a dedicated issuing CA per trust group.
+
+Client certificates apply to the TCP listener only. None of the shipped SDKs present a client certificate yet (the Rust SDK cannot), so with `mode = "required"` they cannot connect. This setting only verifies certificates a client presents. Mapping a certificate to a user will follow.
+
 ## Data encryption at rest
 
 Each encrypted stream has its own AES-256-GCM-SIV data key. The server encrypts message payloads and user headers before storage and decrypts them for polling. Metadata journals, metadata snapshots and structural headers are not encrypted as a whole.

@@ -221,6 +221,15 @@ TCP is the highest-throughput transport. These two keys, plus the TLS block belo
 | `cert_file` | `"core/certs/iggy_cert.pem"` | PEM certificate path. |
 | `key_file` | `"core/certs/iggy_key.pem"` | PEM key path. |
 
+#### `[tcp.tls.client_auth]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `mode` | `"disabled"` | `disabled` asks clients for no certificate. `optional` lets a client present one: a certificate that does not verify ends the connection, and a client without one connects as before. `required` refuses a client that has no verifying certificate. Any mode other than `disabled` needs `tcp.tls.enabled = true` and a `ca_file`. |
+| `ca_file` | `""` | PEM file with the CA certificates that client certificates must chain to. |
+
+A client certificate verifies when its chain ends in a certificate of `ca_file`, it is inside its validity period, and it may be used for client authentication. The TLS handshake proves the client holds the matching private key. The server does not check revocation, and a connection that is already open stays open. To stop trusting a CA, remove it from `ca_file` and restart the server. A single certificate cannot be revoked, so use short-lived certificates or a dedicated issuing CA per trust group. See [Client certificates](/docs/server/security#client-certificates).
+
 ### `[quic]`
 
 | Key | Default | Description |

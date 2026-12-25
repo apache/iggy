@@ -245,6 +245,26 @@ cert_file = "core/certs/iggy_cert.pem"
 # Path to the TLS key file. Read together with cert_file.
 key_file = "core/certs/iggy_key.pem"
 
+# Client certificate checks of the TCP TLS listener. Applies only while
+# tcp.tls.enabled is true.
+[tcp.tls.client_auth]
+# Whether to ask clients for a certificate.
+# `disabled` requests none.
+# `optional` lets a client present one. A certificate that does not verify
+# against ca_file ends the connection, and a client without one connects as
+# before.
+# `required` refuses a client that has no certificate verifying against
+# ca_file.
+# Revocation lists are not checked and open connections stay open. To stop
+# trusting a CA, remove it from ca_file and restart the server. A single
+# certificate cannot be revoked, so use short-lived certificates or a
+# dedicated issuing CA per trust group.
+mode = "disabled"
+
+# Path to the PEM file with the CA certificates that client certificates must
+# chain to. Needed unless mode is "disabled".
+ca_file = ""
+
 # QUIC protocol configuration.
 [quic]
 # Controls whether the QUIC server is enabled.

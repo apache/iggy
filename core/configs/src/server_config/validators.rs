@@ -26,6 +26,7 @@ use super::COMPONENT;
 use super::cluster::STATE_CHUNK_HEADER_LEN;
 use super::partition::{CONCURRENT_SERVED_SEGMENTS, SEGMENT_SIZE_OVERSHOOT_BYTES};
 use super::server::{QUIC_ADDRESS, ServerConfig};
+use super::tcp::ClientAuthMode;
 use crate::common::http::HMAC_JWT_ALGORITHMS;
 use crate::common::validators::SEGMENT_MAX_SIZE_BYTES;
 use crate::{ConfigEnvMappings, ConfigurationError};
@@ -157,6 +158,7 @@ impl ServerConfig {
             format!("{COMPONENT} (error: {e}) - failed to validate node config")
         })?;
         self.validate_tcp_bind_address()?;
+        self.validate_tcp_client_auth()?;
         self.validate_client_facing_address()?;
         self.metadata.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate metadata config")
@@ -527,6 +529,31 @@ impl ServerConfig {
         Ok(())
     }
 
+    /// Client certificates are asked for during the TLS handshake, so the
+    /// mode needs TLS, and a mode that checks certificates needs the CA that
+    /// they chain to.
+    fn validate_tcp_client_auth(&self) -> Result<(), ConfigurationError> {
+        let client_auth = &self.tcp.tls.client_auth;
+        if client_auth.mode == ClientAuthMode::Disabled {
+            return Ok(());
+        }
+        if !self.tcp.enabled || !self.tcp.tls.enabled {
+            eprintln!(
+                "{COMPONENT} - tcp.tls.client_auth.mode = \"{}\" needs tcp.enabled = true and tcp.tls.enabled = true",
+                client_auth.mode
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if client_auth.ca_file.trim().is_empty() {
+            eprintln!(
+                "{COMPONENT} - tcp.tls.client_auth.mode = \"{}\" needs tcp.tls.client_auth.ca_file",
+                client_auth.mode
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(())
+    }
+
     /// The listener the client-facing address is derived from must not bind a
     /// wildcard unless that address is declared outright. Cluster mode derives
     /// no address, each roster entry carries its own, so a wildcard passes.
@@ -752,6 +779,78 @@ mod tests {
             let config = config_with_override(&format!("[ipc]\n{key}\n"));
             assert!(config.validate().is_err(), "[ipc] {key} must refuse boot");
         }
+    }
+
+    #[test]
+    fn given_the_shipped_config_when_reading_client_auth_should_default_to_disabled() {
+        let config = config_with_override("");
+
+        assert_eq!(config.tcp.tls.client_auth.mode, ClientAuthMode::Disabled);
+        assert_eq!(config.tcp.tls.client_auth.ca_file, "");
+        config.validate().expect("the shipped defaults must boot");
+    }
+
+    #[test]
+    fn given_client_auth_without_tls_when_validating_should_reject() {
+        for mode in ["optional", "required"] {
+            let config = config_with_override(&format!(
+                "[tcp.tls]\nenabled = false\n[tcp.tls.client_auth]\nmode = \"{mode}\"\nca_file = \"ca.pem\"\n"
+            ));
+            assert!(
+                config.validate().is_err(),
+                "mode {mode} without tcp.tls.enabled must refuse boot"
+            );
+        }
+    }
+
+    #[test]
+    fn given_client_auth_with_the_tcp_listener_disabled_when_validating_should_reject() {
+        for mode in ["optional", "required"] {
+            let config = config_with_override(&format!(
+                "[tcp]\nenabled = false\n[tcp.tls]\nenabled = true\n[tcp.tls.client_auth]\nmode = \"{mode}\"\nca_file = \"ca.pem\"\n"
+            ));
+            assert!(
+                config.validate().is_err(),
+                "mode {mode} without tcp.enabled must refuse boot"
+            );
+        }
+    }
+
+    #[test]
+    fn given_client_auth_without_a_ca_file_when_validating_should_reject() {
+        for ca_file in ["", "  "] {
+            let config = config_with_override(&format!(
+                "[tcp.tls]\nenabled = true\n[tcp.tls.client_auth]\nmode = \"required\"\nca_file = \"{ca_file}\"\n"
+            ));
+            assert!(
+                config.validate().is_err(),
+                "a blank ca_file must refuse boot while client certificates are checked"
+            );
+        }
+    }
+
+    #[test]
+    fn given_client_auth_with_tls_and_a_ca_file_when_validating_should_accept() {
+        for mode in ["optional", "required"] {
+            let config = config_with_override(&format!(
+                "[tcp.tls]\nenabled = true\n[tcp.tls.client_auth]\nmode = \"{mode}\"\nca_file = \"ca.pem\"\n"
+            ));
+            config
+                .validate()
+                .expect("a checked mode with TLS and a CA must boot");
+        }
+    }
+
+    #[test]
+    fn given_an_unknown_client_auth_mode_when_deserializing_should_fail() {
+        let parsed = Figment::new()
+            .merge(Toml::string(DEFAULT_CONFIG))
+            .merge(Toml::string(
+                "[tcp.tls.client_auth]\nmode = \"mandatory\"\n",
+            ))
+            .extract::<ServerConfig>();
+
+        assert!(parsed.is_err(), "a mode outside the three names is a typo");
     }
 
     /// The link is on by default, and the boot keeps it off without the TCP

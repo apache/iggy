@@ -37,6 +37,8 @@
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::ClientCertVerifier;
 use rustls::{ConfigBuilder, DigitallySignedStruct, WantsVerifier};
 use std::io::{self, BufReader};
 use std::path::Path;
@@ -179,15 +181,22 @@ pub fn self_signed_for_loopback() -> TlsServerCredentials {
 }
 
 /// Load one or more PEM trust anchors from `ca_path` into a
-/// [`rustls::RootCertStore`] for the replica dialer's certificate
-/// verification.
+/// [`rustls::RootCertStore`], for the replica dialer's certificate
+/// verification and for [`client_cert_verifier`].
 ///
 /// # Errors
 ///
 /// Returns [`io::Error`] when the file cannot be read, contains no
 /// certificate, or none of the certificates parse as a trust anchor.
 pub fn load_ca_pem(ca_path: &Path) -> io::Result<rustls::RootCertStore> {
-    let ca_file = std::fs::File::open(ca_path)?;
+    // Names the path for the same reason as `load_pem`: the caller's error
+    // says only which listener failed.
+    let ca_file = std::fs::File::open(ca_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot open CA file '{}': {error}", ca_path.display()),
+        )
+    })?;
     let mut ca_reader = BufReader::new(ca_file);
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut ca_reader).collect::<Result<_, _>>()?;
@@ -200,6 +209,46 @@ pub fn load_ca_pem(ca_path: &Path) -> io::Result<rustls::RootCertStore> {
         ));
     }
     Ok(roots)
+}
+
+/// Whether a TLS listener lets a client connect without a certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCertPolicy {
+    /// A client may present a certificate. One that fails verification ends
+    /// the handshake, and a client with none connects.
+    Optional,
+    /// A client without a verifying certificate cannot connect.
+    Required,
+}
+
+/// Build the verifier of a TLS listener that asks its clients for a
+/// certificate.
+///
+/// A certificate is accepted when its chain ends in `roots`, it is inside
+/// its validity period and it may be used for client authentication, and the
+/// client proves that it holds the private key during the handshake.
+/// Revocation is not checked.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] when `roots` is empty or the provider cannot verify
+/// any signature scheme.
+pub fn client_cert_verifier(
+    roots: rustls::RootCertStore,
+    policy: ClientCertPolicy,
+) -> io::Result<Arc<dyn ClientCertVerifier>> {
+    let builder =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), default_crypto_provider());
+    let builder = match policy {
+        ClientCertPolicy::Required => builder,
+        ClientCertPolicy::Optional => builder.allow_unauthenticated(),
+    };
+    builder.build().map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("client certificate verifier build failed: {error}"),
+        )
+    })
 }
 
 /// A [`ServerCertVerifier`] that accepts ANY server certificate.
@@ -382,6 +431,26 @@ mod tests {
             .expect("client config builder")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth();
+    }
+
+    #[test]
+    fn given_no_trust_anchors_when_building_a_client_cert_verifier_should_fail() {
+        install_default_crypto_provider();
+
+        for policy in [ClientCertPolicy::Optional, ClientCertPolicy::Required] {
+            let error = client_cert_verifier(RootCertStore::empty(), policy)
+                .expect_err("a verifier without trust anchors would refuse every client");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn given_a_missing_ca_file_when_loading_trust_anchors_should_name_the_path() {
+        let error = load_ca_pem(Path::new("/nonexistent/iggy-ca.pem"))
+            .expect_err("a missing file cannot hold trust anchors");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("/nonexistent/iggy-ca.pem"));
     }
 
     #[test]
