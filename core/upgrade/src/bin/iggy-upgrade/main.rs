@@ -377,6 +377,7 @@ impl CommandError {
                 | MigrationError::InputChanged(_)
                 | MigrationError::SourceGranted(_)
                 | MigrationError::GrantRecorded { .. }
+                | MigrationError::RevocationPending { .. }
                 | MigrationError::PlanOpen { .. }
                 | MigrationError::Configuration { .. }
                 | MigrationError::InvalidProfile(_)
@@ -1127,7 +1128,11 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let held = match migrate::ensure_available(deployment) {
         Ok(()) => false,
-        Err(error @ (MigrationError::SourceGranted(_) | MigrationError::GrantRecorded { .. })) => {
+        Err(
+            error @ (MigrationError::SourceGranted(_)
+            | MigrationError::GrantRecorded { .. }
+            | MigrationError::RevocationPending { .. }),
+        ) => {
             print(&error.to_string())?;
             return Ok(ExitCode::from(REFUSED));
         }
@@ -1729,6 +1734,13 @@ http="http://127.0.0.1:3000"
                 MigrationError::GrantRecorded {
                     id: MigrationId::try_from(1).expect("migration id"),
                     marker: PathBuf::from("data.migration-granted"),
+                },
+                REFUSED,
+            ),
+            (
+                MigrationError::RevocationPending {
+                    journal: PathBuf::from("migration"),
+                    id: MigrationId::try_from(1).expect("migration id"),
                 },
                 REFUSED,
             ),

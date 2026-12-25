@@ -213,6 +213,16 @@ pub enum MigrationError {
         /// The marker next to the source data directory.
         marker: PathBuf,
     },
+    /// A signed destination revocation still waits for delivery.
+    #[error(
+        "the destination revocation of migration {id} is still pending (journal {journal}). Run resume with the source deployment to deliver it, or migrate --discard-revocation if it can never be delivered"
+    )]
+    RevocationPending {
+        /// Migration journal of the source deployment.
+        journal: PathBuf,
+        /// Migration identity.
+        id: MigrationId,
+    },
     /// A controller already has an accepted plan for this deployment.
     #[error("the {kind} plan for {generation} is still open")]
     PlanOpen {
@@ -546,8 +556,20 @@ pub fn opened_operation(source: &Path) -> Result<u64> {
 /// Returns the first journal, deployment or migration failure.
 pub fn ensure_available(deployment: &Deployment) -> Result<()> {
     check_available(&deployment.journal, None)?;
-    if pending(deployment)? {
-        return Err(MigrationError::Reserved);
+    let directory = deployment.journal.join(DIRECTORY);
+    if directory.try_exists().map_err(io_at(&directory))? {
+        let state = Journal::inspect(&directory)?;
+        if state.open_plan().is_some() {
+            return Err(MigrationError::Reserved);
+        }
+        if let Some(plan) = state.latest_plan()
+            && revocation_pending(&directory, plan)?
+        {
+            return Err(MigrationError::RevocationPending {
+                journal: directory,
+                id: plan.plan.id,
+            });
+        }
     }
     check_grant_markers(deployment, None)
 }
@@ -752,7 +774,10 @@ fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> 
     }
     if (source || target) && cancelled {
         if target && start.is_none() && revocation_pending(&guard.journal, plan)? {
-            return Err(MigrationError::Reserved);
+            return Err(MigrationError::RevocationPending {
+                journal: guard.journal,
+                id: guard.id,
+            });
         }
         return Ok(());
     }

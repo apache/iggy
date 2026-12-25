@@ -713,6 +713,44 @@ async fn given_an_unreachable_destination_when_closing_should_abort_without_a_re
 }
 
 #[tokio::test]
+async fn given_a_pending_revocation_when_checking_either_deployment_should_name_it_and_resume() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    for (deployment, uid) in [
+        (&source, plan.plan.source.uid),
+        (&target, plan.plan.target.uid),
+    ] {
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).expect("lock"),
+            uid,
+        )
+        .expect("reserve");
+    }
+    // The Close is dispatched but its reply is lost, so the abort leaves a
+    // revocation pending on the destination.
+    let mut world = Fake {
+        fail: Some(Effect::Close),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    let id = journal.state().latest_plan().expect("plan").plan.id;
+    for deployment in [&source, &target] {
+        let error = ensure_available(deployment).expect_err("revocation pending");
+        assert!(matches!(
+            error,
+            MigrationError::RevocationPending { id: pending, .. } if pending == id
+        ));
+        assert!(error.to_string().contains("Run resume"));
+    }
+}
+
+#[tokio::test]
 async fn given_a_crash_during_reservation_when_aborting_should_never_begin_capture() {
     let directory = tempdir().expect("directory");
     let mut journal = accepted(directory.path());
