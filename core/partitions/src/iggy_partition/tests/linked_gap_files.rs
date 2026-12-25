@@ -1132,8 +1132,7 @@ async fn given_a_deferred_retired_anchor_when_an_isolated_install_reuses_its_nam
 
 #[cfg(unix)]
 #[compio::test]
-async fn given_an_undeletable_overflow_sidecar_when_an_isolated_install_is_disjoint_should_succeed()
-{
+async fn given_blocked_old_sidecars_when_a_disjoint_install_succeeds_should_retry_them_online() {
     Box::pin(install_with_blocked_overflow(false, false)).await;
 }
 
@@ -1159,10 +1158,11 @@ async fn install_with_blocked_overflow(matching: bool, block_fallback: bool) {
     receiver.io_notifier.borrow_mut().take();
     Box::pin(retire_with_sidecar_overflow(&mut receiver, &config)).await;
 
-    // Offset 720 overflowed the 16-entry cap. A directory is not unlinkable
-    // as a file even on a test runner with elevated privileges.
+    // Block a deferred anchor without relying on file permissions. The
+    // successful install reuses the next segment's name, not this one.
     let dir = config.get_partition_path(1, 1, 0);
-    let start = (BLOCKED_SIDECAR_SEGMENTS as u64 - 1) * 40;
+    let first = BLOCKED_SIDECAR_SEGMENTS - 1;
+    let start = (if matching { first } else { first - 1 }) as u64 * 40;
     let anchor = crate::segment_anchor::anchor_path(&dir, start);
     std::fs::remove_file(&anchor).unwrap();
     std::fs::create_dir(&anchor).unwrap();
@@ -1174,11 +1174,6 @@ async fn install_with_blocked_overflow(matching: bool, block_fallback: bool) {
         std::fs::create_dir(crate::segment_anchor::anchor_path(&dir, frontier)).unwrap();
     }
 
-    let first = if matching {
-        BLOCKED_SIDECAR_SEGMENTS - 1
-    } else {
-        batches.len() - 1
-    };
     let expected = offered_segment_bytes(&offer);
     let mut staged = Vec::new();
     for (source, bytes) in offer.segments.iter().zip(&expected).skip(first) {
@@ -1219,14 +1214,29 @@ async fn install_with_blocked_overflow(matching: bool, block_fallback: bool) {
         );
         assert_eq!(receiver.log.active_segment().start_offset, frontier);
         assert_eq!(named_offsets(&config, "log"), [frontier]);
+        Box::pin(retention_sidecars::check_installed_sidecar_retries(
+            &mut receiver,
+            &config,
+            [&anchor, &unrelated_index],
+            frontier,
+        ))
+        .await;
     } else {
         result.unwrap();
-        let tail = (batches.len() as u64 - 1) * 40;
         assert_eq!(segment_file_bytes(Path::new(&dir)), expected[first..]);
+        Box::pin(retention_sidecars::check_installed_sidecar_retries(
+            &mut receiver,
+            &config,
+            [&anchor, &unrelated_index],
+            first as u64 * 40,
+        ))
+        .await;
         drop(receiver);
         assert_eq!(
             Box::pin(recovered_bounds(&config)).await,
-            [(tail, tail + 1)]
+            (first as u64..batches.len() as u64)
+                .map(|index| (index * 40, index * 40 + 1))
+                .collect::<Vec<_>>()
         );
     }
 }

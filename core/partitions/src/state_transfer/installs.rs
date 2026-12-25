@@ -169,6 +169,7 @@ where
             | InstallPhase::CommitOffsets(_) => base.checked_mul(OFFSET_PERSIST_CONCURRENCY),
             InstallPhase::Sweep => pending.staged.iter().try_fold(
                 base.checked_add(SEGMENT_SWEEP_STACK_BYTES)?
+                    .checked_add(Self::install_sidecar_sweep_charge())?
                     .checked_add(
                         pending
                             .sidecar_target_count()
@@ -199,7 +200,8 @@ where
             InstallPhase::Backup => base.checked_add(crate::install_backup::COPY_BUFFER_BYTES),
             InstallPhase::RetryCheckpoint => base.checked_add(pending.retry_checkpoint.capacity()),
             InstallPhase::Converge => ConsumerKind::ALL.into_iter().try_fold(
-                base.checked_add(size_of::<[HashSet<u32>; ConsumerKind::COUNT]>())?,
+                base.checked_add(size_of::<crate::io::ConvergenceFiles>())?
+                    .checked_add(Self::install_sidecar_sweep_charge())?,
                 |charge, kind| {
                     charge
                         .checked_add(self.offset_cleanup_charge(kind)?)?
@@ -646,7 +648,10 @@ where
                 self.fence_install_failure(install.commit_op);
                 InstallPhase::Done
             }
-            InstallDisposition::Backup | InstallDisposition::Mutating => InstallPhase::Converge,
+            InstallDisposition::Backup | InstallDisposition::Mutating => {
+                self.take_over_retention_cleanup();
+                InstallPhase::Converge
+            }
         };
     }
 
@@ -676,7 +681,7 @@ where
                 InstallFilePhase::Backup,
             ),
             InstallPhase::RemoveSegments => self.remove_segment_job()?,
-            InstallPhase::Sweep => Self::sweep_job(pending),
+            InstallPhase::Sweep => self.sweep_job(pending),
             InstallPhase::RenameIndexes(cursor) => Self::rename_index_job(pending, *cursor),
             InstallPhase::IndexDirectory => (
                 file_job(crate::io::TransferFileJob::IndexDirectory(
@@ -789,6 +794,7 @@ where
     }
 
     fn sweep_job<Store>(
+        &self,
         install: &PendingInstall,
     ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         (
@@ -801,6 +807,7 @@ where
                     .collect(),
                 untracked_logs: install.sweep_untracked_logs,
                 sidecar_targets: install.sidecar_targets(),
+                sidecars: self.install_sidecar_sweep(),
                 chain: install
                     .chain
                     .as_ref()
@@ -973,12 +980,15 @@ where
                 offset_directories: ConsumerKind::ALL
                     .map(|kind| self.consumer_offsets_dir(kind).map(str::to_owned)),
                 emptied_marker: self.emptied_marker_path(),
-                stranded_offsets: Box::new(ConsumerKind::ALL.map(|kind| {
-                    let capacity = self.consumer_offset_capacity_for(kind);
-                    let mut known = HashSet::with_capacity(capacity.stranded_count());
-                    capacity.extend_stranded_ids(&mut known);
-                    known
-                })),
+                files: Box::new(crate::io::ConvergenceFiles {
+                    stranded_offsets: ConsumerKind::ALL.map(|kind| {
+                        let capacity = self.consumer_offset_capacity_for(kind);
+                        let mut known = HashSet::with_capacity(capacity.stranded_count());
+                        capacity.extend_stranded_ids(&mut known);
+                        known
+                    }),
+                    sidecars: self.install_sidecar_sweep(),
+                }),
                 segment: self.prepare_empty_segment(config, install.established_frontier),
             }),
             InstallFilePhase::Converge,
@@ -995,22 +1005,18 @@ where
         let submitted = std::mem::replace(&mut install.phase, InstallPhase::Done);
         let outcome = match (submitted, result) {
             (
-                InstallPhase::Submitted(InstallFilePhase::ClearMissing),
-                crate::PartitionIoResult::Transfer(crate::io::TransferFileResult::Finished(Err(
-                    error,
-                ))),
-            ) => {
-                // The install is already published. Keep its recovery marker
-                // without rolling back or fencing the installed data.
-                install.failure = Some(error);
-                Ok(InstallPhase::Done)
-            }
-            (
                 InstallPhase::Submitted(phase),
                 crate::PartitionIoResult::Transfer(crate::io::TransferFileResult::Finished(
                     outcome,
                 )),
-            ) => outcome.map(|()| self.finished_install_phase(&mut install, &phase)),
+            ) => self.accept_finished_install_phase(&mut install, &phase, outcome),
+            (
+                InstallPhase::Submitted(InstallFilePhase::Sweep),
+                crate::PartitionIoResult::Transfer(crate::io::TransferFileResult::Swept(outcome)),
+            ) => outcome.map(|sidecars| {
+                self.accept_install_sidecar_sweep(&sidecars);
+                InstallPhase::RenameIndexes(0)
+            }),
             (
                 InstallPhase::Submitted(InstallFilePhase::RemoveSegment),
                 crate::PartitionIoResult::SegmentRemoved(outcome),
@@ -1065,8 +1071,14 @@ where
                     segment,
                     stranded,
                     released,
+                    sidecars,
                 }),
-            ) => Ok(self.accept_converged(&mut install, segment, stranded, released)),
+            ) => {
+                if segment.is_ok() {
+                    self.accept_install_sidecar_sweep(&sidecars);
+                }
+                Ok(self.accept_converged(&mut install, segment, stranded, released))
+            }
             _ => Err(PartitionInstallError::SwapIo {
                 path: install.partition_dir.clone(),
                 source: std::io::Error::other(
@@ -1096,6 +1108,24 @@ where
         Ok(InstallPhase::RemoveSegments)
     }
 
+    fn accept_finished_install_phase(
+        &mut self,
+        install: &mut PendingInstall,
+        phase: &InstallFilePhase,
+        outcome: Result<(), PartitionInstallError>,
+    ) -> Result<InstallPhase, PartitionInstallError> {
+        match outcome {
+            Ok(()) => Ok(self.finished_install_phase(install, phase)),
+            Err(error) if matches!(phase, InstallFilePhase::ClearMissing) => {
+                // The install is already published. Keep its recovery marker
+                // without rolling back or fencing the installed data.
+                install.failure = Some(error);
+                Ok(InstallPhase::Done)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The phase that follows a transfer file job that finished without error.
     fn finished_install_phase(
         &mut self,
@@ -1109,7 +1139,6 @@ where
                 install.backup_ready = true;
                 InstallPhase::Frontier
             }
-            InstallFilePhase::Sweep => InstallPhase::RenameIndexes(0),
             InstallFilePhase::RenameIndex(cursor) => InstallPhase::RenameIndexes(cursor + 1),
             InstallFilePhase::RenameLog(cursor) => InstallPhase::RenameLogs(cursor + 1),
             InstallFilePhase::EmptiedMarker => {
@@ -1138,6 +1167,7 @@ where
                 InstallPhase::Done
             }
             InstallFilePhase::RemoveSegment
+            | InstallFilePhase::Sweep
             | InstallFilePhase::IndexDirectory
             | InstallFilePhase::OpenSegment(_)
             | InstallFilePhase::EmptyDirectory

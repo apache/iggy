@@ -22,12 +22,13 @@ use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, InlineRetentionIo,
     InlineRetentionKind, LinkHoldCap, LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup,
     PendingTiering, RETENTION_SIDECAR_OVERFLOW_MAX, RETENTION_SIDECAR_RETRIES_MAX,
-    SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval, leading_expired_end, leading_oversized_end,
-    peek_operation, retention_end, settle_cleaned_segment,
+    SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval, SidecarCleanupTarget, leading_expired_end,
+    leading_oversized_end, peek_operation, retention_end, settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
 use crate::io::{PartitionIoContinuation, PartitionIoJob, RetentionIoJob, RetentionIoResult};
 use crate::segment::{Segment, SegmentLocation};
+use crate::state_transfer::InstallSidecarSweep;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
@@ -1002,11 +1003,36 @@ where
 
     fn capture_retention_sidecars(&self) -> Option<RetentionIoJob> {
         let cleanup = self.maintenance.removing_sidecars.front()?;
+        let (paths, index_publication) = match cleanup.target {
+            SidecarCleanupTarget::Replaced(start) => {
+                let name_is_owned = self
+                    .log
+                    .segments()
+                    .binary_search_by_key(&start, |segment| segment.start_offset)
+                    .is_ok()
+                    || self
+                        .maintenance
+                        .removing
+                        .as_ref()
+                        .is_some_and(|removal| removal.segment.start_offset == start);
+                if name_is_owned {
+                    // The replacement owns this name. Consume the old retry
+                    // without submitting an unlink.
+                    (Arc::new([None, None, None]), None)
+                } else {
+                    (
+                        Arc::clone(&cleanup.paths),
+                        self.index_fetches.publishing_index(start),
+                    )
+                }
+            }
+            SidecarCleanupTarget::Retired(_) => (Arc::clone(&cleanup.paths), None),
+        };
         Some(RetentionIoJob {
             namespace: self.namespace(),
-            paths: Arc::clone(&cleanup.paths),
+            paths,
             trim: None,
-            index_publication: None,
+            index_publication,
         })
     }
 
@@ -1095,9 +1121,8 @@ where
     /// Cancellation can leave a durable trim at the chain's next write
     /// position. Accept it before another inline writer can overwrite it.
     pub(super) async fn settle_retention_trim(&mut self) -> Result<(), IggyError> {
-        if !self.retention_trim_pending() {
-            return Ok(());
-        }
+        // An inline cleanup can still own a name after its caller is
+        // cancelled. Await it before a writer can plant a new segment.
         let _: Option<SegmentRemoval> = self.settle_inline_retention_io().await?;
         if self.retention_trim_pending() {
             let job = self
@@ -1224,7 +1249,7 @@ where
                 Arc::make_mut(&mut paths)[0] = None;
             }
             self.queue_sidecar_cleanup(PendingSidecarCleanup {
-                segment,
+                target: SidecarCleanupTarget::Retired(segment),
                 paths,
                 retry_at,
             });
@@ -1285,23 +1310,81 @@ where
             self.queue_sidecar_cleanup(cleanup);
             return Ok(None);
         }
-        Ok(Some(self.settle_retention_cleanup(&cleanup.segment)))
+        match cleanup.target {
+            SidecarCleanupTarget::Retired(segment) => {
+                Ok(Some(self.settle_retention_cleanup(&segment)))
+            }
+            SidecarCleanupTarget::Replaced(_) => Ok(None),
+        }
     }
 
-    /// The destructive install owns the cleanup from here on. Neither a
-    /// cancelled install nor convergence may hand it back to retention,
-    /// which would settle the old segment against the replacement history.
+    /// The destructive install must unlink outstanding logs before swapping
+    /// files. It sweeps sidecars too, but disjoint names can survive a failed
+    /// unlink. Retain those retries without carrying old segment counts over.
     pub(crate) fn take_over_retention_cleanup(&mut self) {
         debug_assert!(!self.inline_retention_io_pending());
-        if let Some(removal) = self.maintenance.removing.take()
-            && let Some(log) = removal.paths[0].as_deref()
-        {
-            self.maintenance.install_removals.push_back(Arc::from(log));
+        if let Some(removal) = self.maintenance.removing.take() {
+            let mut paths = removal.paths;
+            if let Some(log) = paths[0].as_deref() {
+                self.maintenance.install_removals.push_back(Arc::from(log));
+                Arc::make_mut(&mut paths)[0] = None;
+            }
+            if paths[1..].iter().any(Option::is_some) {
+                self.queue_sidecar_cleanup(PendingSidecarCleanup {
+                    target: SidecarCleanupTarget::Replaced(removal.segment.start_offset),
+                    paths,
+                    retry_at: removal.retry_at,
+                });
+            }
         }
-        // The install sweep owns all retired sidecars before it can reuse
-        // their names. No old completion may settle against the new history.
-        self.maintenance.removing_sidecars.clear();
-        self.maintenance.deferred_sidecars.clear();
+        if let Some(active) = self.maintenance.0.as_deref_mut() {
+            for cleanup in active
+                .pending
+                .removing_sidecars
+                .iter_mut()
+                .chain(&mut active.pending.deferred_sidecars)
+            {
+                if let SidecarCleanupTarget::Retired(segment) = &cleanup.target {
+                    cleanup.target = SidecarCleanupTarget::Replaced(segment.start_offset);
+                }
+            }
+        }
+    }
+
+    pub(crate) const fn install_sidecar_sweep_charge() -> usize {
+        (RETENTION_SIDECAR_RETRIES_MAX + RETENTION_SIDECAR_OVERFLOW_MAX) * size_of::<(u64, bool)>()
+    }
+
+    pub(crate) fn install_sidecar_sweep(&self) -> InstallSidecarSweep {
+        InstallSidecarSweep::new(
+            self.maintenance
+                .removing_sidecars
+                .iter()
+                .chain(&self.maintenance.deferred_sidecars)
+                .filter_map(|cleanup| match cleanup.target {
+                    SidecarCleanupTarget::Retired(_) => None,
+                    SidecarCleanupTarget::Replaced(start) => Some(start),
+                }),
+        )
+    }
+
+    pub(crate) fn accept_install_sidecar_sweep(&mut self, swept: &InstallSidecarSweep) {
+        let Some(active) = self.maintenance.0.as_deref_mut() else {
+            return;
+        };
+        let pending = &mut active.pending;
+        let keep = |cleanup: &PendingSidecarCleanup| match cleanup.target {
+            SidecarCleanupTarget::Retired(_) => true,
+            SidecarCleanupTarget::Replaced(start) => swept.needs_retry(start),
+        };
+        pending.removing_sidecars.retain(keep);
+        pending.deferred_sidecars.retain(keep);
+        while pending.removing_sidecars.len() < RETENTION_SIDECAR_RETRIES_MAX {
+            let Some(cleanup) = pending.deferred_sidecars.pop_front() else {
+                break;
+            };
+            pending.removing_sidecars.push_back(cleanup);
+        }
     }
 
     pub(crate) fn has_install_removals(&self) -> bool {

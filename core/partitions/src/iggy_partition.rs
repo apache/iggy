@@ -963,9 +963,16 @@ struct PendingSegmentRemoval {
 }
 
 struct PendingSidecarCleanup {
-    segment: Segment,
+    target: SidecarCleanupTarget,
     paths: Arc<[Option<String>; 3]>,
     retry_at: u64,
+}
+
+enum SidecarCleanupTarget {
+    Retired(Segment),
+    /// Offset naming files from a previous history. Their deletion has no
+    /// effect on the replacement partition's counts.
+    Replaced(u64),
 }
 
 struct InlineRetentionIo {

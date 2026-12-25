@@ -1776,6 +1776,31 @@ pub(crate) async fn segment_dir_entries(partition_dir: &str) -> std::io::Result<
 
 const SEGMENT_SWEEP_ENTRIES_PER_BATCH: usize = 64;
 
+/// Tracks failures only for sidecars already owned by the bounded retention
+/// queues. Other orphan files do not consume retry slots during a sweep.
+#[derive(Default)]
+pub struct InstallSidecarSweep(Vec<(u64, bool)>);
+
+impl InstallSidecarSweep {
+    pub(crate) fn new(starts: impl Iterator<Item = u64>) -> Self {
+        Self(starts.map(|start| (start, false)).collect())
+    }
+
+    pub(crate) fn note_failure(&mut self, start: Option<u64>) {
+        if let Some(start) = start
+            && let Some((_, failed)) = self.0.iter_mut().find(|(known, _)| *known == start)
+        {
+            *failed = true;
+        }
+    }
+
+    pub(crate) fn needs_retry(&self, start: u64) -> bool {
+        self.0
+            .iter()
+            .any(|&(known, failed)| known == start && failed)
+    }
+}
+
 /// Best-effort cleanup of retired sidecars, except at the exact names the
 /// install will reuse. A stale anchor at one of those names can vouch for
 /// the wrong history at boot.
@@ -1783,19 +1808,21 @@ pub(crate) async fn remove_public_segment_files(
     partition_dir: &str,
     untracked_logs: bool,
     sidecar_targets: Vec<u64>,
-) -> std::io::Result<()> {
+    mut sidecars: InstallSidecarSweep,
+) -> std::io::Result<InstallSidecarSweep> {
     let mut entries = None;
     let mut targets = sidecar_targets;
     loop {
         let directory = PathBuf::from(partition_dir);
-        (entries, targets) = run_blocking("iggy-segment-sweep", move || {
+        (entries, targets, sidecars) = run_blocking("iggy-segment-sweep", move || {
             let entries = entries.map_or_else(|| std::fs::read_dir(directory), Ok)?;
-            let next = sweep_public_segment_batch(entries, untracked_logs, &targets)?;
-            Ok((next, targets))
+            let next =
+                sweep_public_segment_batch(entries, untracked_logs, &targets, &mut sidecars)?;
+            Ok((next, targets, sidecars))
         })
         .await?;
         if entries.is_none() {
-            return Ok(());
+            return Ok(sidecars);
         }
         // Keep the cursor, but let other shard work take the filesystem permit
         // before we submit another batch.
@@ -1807,6 +1834,7 @@ fn sweep_public_segment_batch(
     mut entries: std::fs::ReadDir,
     untracked_logs: bool,
     sidecar_targets: &[u64],
+    sidecars: &mut InstallSidecarSweep,
 ) -> std::io::Result<Option<std::fs::ReadDir>> {
     for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
         let Some(entry) = entries.next().transpose()? else {
@@ -1831,12 +1859,12 @@ fn sweep_public_segment_batch(
         if let Err(error) = std::fs::remove_file(&name)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            if !sidecar
-                || canonical_segment_stem(&name)
-                    .is_some_and(|start| sidecar_targets.binary_search(&start).is_ok())
+            let start = canonical_segment_stem(&name);
+            if !sidecar || start.is_some_and(|start| sidecar_targets.binary_search(&start).is_ok())
             {
                 return Err(error);
             }
+            sidecars.note_failure(start);
             tracing::warn!(path = %name.display(), %error, "cannot sweep an orphan segment sidecar");
         }
     }

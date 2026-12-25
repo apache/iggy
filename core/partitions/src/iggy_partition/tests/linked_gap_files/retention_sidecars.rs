@@ -18,6 +18,45 @@
 use super::*;
 use crate::iggy_partition::RETENTION_SIDECAR_OVERFLOW_MAX;
 
+pub(super) async fn check_installed_sidecar_retries(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    obsolete: [&str; 2],
+    reused_start: u64,
+) {
+    let live_index = config.get_index_path(1, 1, 0, reused_start);
+    let live_index_bytes = std::fs::read(&live_index).unwrap();
+    let counts = |partition: &IggyPartition<IggyMessageBus>| {
+        (
+            partition.stats.segments_count_inconsistent(),
+            partition.stats.messages_count_inconsistent(),
+            partition.stats.size_bytes_inconsistent(),
+        )
+    };
+    let installed_counts = counts(partition);
+    for path in obsolete {
+        std::fs::remove_dir(path).unwrap();
+        std::fs::write(path, b"obsolete sidecar").unwrap();
+    }
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    if let Some(deadline) = partition.retention_retry_deadline() {
+        let clock = partition.consensus.tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        Box::pin(settle_partition_io(partition, config)).await;
+    }
+    for path in obsolete {
+        assert!(!Path::new(path).exists(), "lost retry for {path}");
+    }
+    assert!(partition.retention_retry_deadline().is_none());
+    assert_eq!(counts(partition), installed_counts);
+    assert_eq!(std::fs::read(&live_index).unwrap(), live_index_bytes);
+}
+
 #[compio::test]
 async fn given_more_failed_sidecars_than_retry_slots_when_access_returns_should_clean_without_restart()
  {

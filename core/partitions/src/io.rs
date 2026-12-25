@@ -743,6 +743,7 @@ pub enum TransferFileJob {
         untracked_logs: bool,
         /// Sorted starts of the segments whose exact sidecar names must be clear.
         sidecar_targets: Vec<u64>,
+        sidecars: crate::state_transfer::InstallSidecarSweep,
         /// The transferred chain's bytes, which replace the chain; `None`
         /// removes it.
         chain: Option<Vec<u8>>,
@@ -772,20 +773,37 @@ pub enum TransferFileJob {
         directory: String,
         offset_directories: [Option<String>; ConsumerKind::COUNT],
         emptied_marker: Option<String>,
-        // Keep recovery-only snapshots out of every file job's inline state.
-        stranded_offsets: Box<[HashSet<u32>; ConsumerKind::COUNT]>,
+        files: Box<ConvergenceFiles>,
         segment: SegmentIoJob,
     },
 }
 
+/// Keep recovery-only bookkeeping out of every transfer job's inline state.
+pub struct ConvergenceFiles {
+    pub(crate) stranded_offsets: [HashSet<u32>; ConsumerKind::COUNT],
+    pub(crate) sidecars: crate::state_transfer::InstallSidecarSweep,
+}
+
+struct ConvergedOffsets {
+    stranded: Option<(ConsumerKind, u32)>,
+    released: Vec<(ConsumerKind, u32)>,
+}
+
 pub enum TransferFileResult {
     Finished(Result<(), crate::state_transfer::PartitionInstallError>),
+    Swept(
+        Result<
+            crate::state_transfer::InstallSidecarSweep,
+            crate::state_transfer::PartitionInstallError,
+        >,
+    ),
     Directory(std::io::Result<File>),
     Opened(Result<InstalledSegment, crate::state_transfer::PartitionInstallError>),
     Converged {
         segment: Result<InstalledSegment, IggyError>,
         stranded: Option<(ConsumerKind, u32)>,
         released: Vec<(ConsumerKind, u32)>,
+        sidecars: crate::state_transfer::InstallSidecarSweep,
     },
 }
 
@@ -1460,8 +1478,19 @@ impl TransferFileJob {
                 keep,
                 untracked_logs,
                 sidecar_targets,
+                sidecars,
                 chain,
-            } => Self::sweep(directory, keep, untracked_logs, sidecar_targets, chain).await,
+            } => {
+                Self::sweep(
+                    directory,
+                    keep,
+                    untracked_logs,
+                    sidecar_targets,
+                    sidecars,
+                    chain,
+                )
+                .await
+            }
             Self::Rename {
                 from,
                 to,
@@ -1513,27 +1542,17 @@ impl TransferFileJob {
                 directory,
                 offset_directories,
                 emptied_marker,
-                mut stranded_offsets,
+                files,
                 segment,
             } => {
-                let mut stranded = None;
-                let mut released =
-                    Vec::with_capacity(stranded_offsets.iter().map(HashSet::len).sum());
-                let outcome = Self::converge(
-                    &directory,
+                Self::converge_files(
+                    directory,
                     offset_directories,
-                    emptied_marker.as_deref(),
-                    &mut stranded_offsets,
-                    &mut stranded,
-                    &mut released,
+                    emptied_marker,
+                    files,
                     segment,
                 )
-                .await;
-                TransferFileResult::Converged {
-                    segment: outcome,
-                    stranded,
-                    released,
-                }
+                .await
             }
         }
     }
@@ -1562,14 +1581,16 @@ impl TransferFileJob {
         keep: Vec<std::path::PathBuf>,
         untracked_logs: bool,
         sidecar_targets: Vec<u64>,
+        sidecars: crate::state_transfer::InstallSidecarSweep,
         chain: Option<Vec<u8>>,
     ) -> TransferFileResult {
         crate::state_transfer::sweep_staging_except(&directory, keep.into_iter().collect()).await;
         let outcome = async {
-            crate::state_transfer::remove_public_segment_files(
+            let sidecars = crate::state_transfer::remove_public_segment_files(
                 &directory,
                 untracked_logs,
                 sidecar_targets,
+                sidecars,
             )
             .await?;
             // The chain describes the segments the install replaces.
@@ -1581,10 +1602,11 @@ impl TransferFileJob {
                     remove_if_present(&crate::segment_chain::chain_path(&directory)).await?;
                 }
             }
-            crate::state_transfer::fsync_dir(&directory).await
+            crate::state_transfer::fsync_dir(&directory).await?;
+            Ok(sidecars)
         }
         .await;
-        TransferFileResult::Finished(outcome.map_err(|source| {
+        TransferFileResult::Swept(outcome.map_err(|source| {
             crate::state_transfer::PartitionInstallError::SwapIo {
                 path: directory,
                 source,
@@ -1748,13 +1770,40 @@ impl TransferFileJob {
         TransferFileResult::Finished(results.into_iter().try_for_each(std::convert::identity))
     }
 
+    async fn converge_files(
+        directory: String,
+        offset_directories: [Option<String>; ConsumerKind::COUNT],
+        emptied_marker: Option<String>,
+        mut files: Box<ConvergenceFiles>,
+        segment: SegmentIoJob,
+    ) -> TransferFileResult {
+        let mut offsets = ConvergedOffsets {
+            stranded: None,
+            released: Vec::with_capacity(files.stranded_offsets.iter().map(HashSet::len).sum()),
+        };
+        let segment = Self::converge(
+            &directory,
+            offset_directories,
+            emptied_marker.as_deref(),
+            &mut files,
+            &mut offsets,
+            segment,
+        )
+        .await;
+        TransferFileResult::Converged {
+            segment,
+            stranded: offsets.stranded,
+            released: offsets.released,
+            sidecars: files.sidecars,
+        }
+    }
+
     async fn converge(
         directory: &str,
         offset_directories: [Option<String>; ConsumerKind::COUNT],
         emptied_marker: Option<&str>,
-        stranded_offsets: &mut [HashSet<u32>; ConsumerKind::COUNT],
-        stranded: &mut Option<(ConsumerKind, u32)>,
-        released: &mut Vec<(ConsumerKind, u32)>,
+        files: &mut ConvergenceFiles,
+        offsets: &mut ConvergedOffsets,
         segment: SegmentIoJob,
     ) -> Result<InstalledSegment, IggyError> {
         // First, because convergence discards the history the marker
@@ -1788,11 +1837,11 @@ impl TransferFileJob {
                     })
                     .await
                     {
-                        *stranded = Some((ConsumerKind::ALL[kind], id));
+                        offsets.stranded = Some((ConsumerKind::ALL[kind], id));
                         return Err(error);
                     }
-                    if stranded_offsets[kind].remove(&id) {
-                        released.push((ConsumerKind::ALL[kind], id));
+                    if files.stranded_offsets[kind].remove(&id) {
+                        offsets.released.push((ConsumerKind::ALL[kind], id));
                     }
                 } else if entry
                     .file_name()
@@ -1827,12 +1876,11 @@ impl TransferFileJob {
                     .any(|suffix| path.ends_with(suffix))
             }) && let Err(error) = remove_if_present(name).await
             {
-                if !sidecar
-                    || crate::state_transfer::canonical_segment_stem(&path)
-                        == Some(segment.start_offset)
-                {
+                let start = crate::state_transfer::canonical_segment_stem(&path);
+                if !sidecar || start == Some(segment.start_offset) {
                     return Err(IggyError::CannotDeleteFile);
                 }
+                files.sidecars.note_failure(start);
                 warn!(path = name, %error, "cannot sweep an orphan segment sidecar during convergence");
             }
         }
@@ -2105,6 +2153,7 @@ mod tests {
             path,
             false,
             Vec::new(),
+            crate::state_transfer::InstallSidecarSweep::default(),
         ));
         let first_poll = futures::poll!(sweep.as_mut());
 
@@ -2118,10 +2167,10 @@ mod tests {
             entries.len(),
             2 * SEGMENTS,
         );
-        match first_poll {
+        let _sidecars = match first_poll {
             Poll::Pending => sweep.await.unwrap(),
             Poll::Ready(outcome) => outcome.unwrap(),
-        }
+        };
         assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
     }
 
@@ -2308,7 +2357,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         );
-        let mut stranded_offsets = Box::new(std::array::from_fn(|_| HashSet::new()));
+        let mut stranded_offsets = std::array::from_fn(|_| HashSet::new());
         stranded_offsets[ConsumerKind::Consumer.index()].insert(OFFSET_ID);
         let messages_path = directory.path().join("00000000000000000000.log");
         let index_path = directory.path().join("00000000000000000000.index");
@@ -2316,7 +2365,10 @@ mod tests {
             directory: directory.path().to_string_lossy().into_owned(),
             offset_directories,
             emptied_marker: Some(emptied_marker.to_string_lossy().into_owned()),
-            stranded_offsets,
+            files: Box::new(ConvergenceFiles {
+                stranded_offsets,
+                sidecars: crate::state_transfer::InstallSidecarSweep::default(),
+            }),
             segment: SegmentIoJob {
                 messages_path: messages_path.to_string_lossy().into_owned(),
                 index_path: index_path.to_string_lossy().into_owned(),
@@ -2336,6 +2388,7 @@ mod tests {
             segment,
             stranded,
             released,
+            ..
         } = result
         else {
             panic!("convergence returned another result");
