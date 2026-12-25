@@ -168,3 +168,7 @@ it('explains migration refusals', () => {
   assert.equal(translateErrorCode(15063), 'Migration receipt or manifest differs from the frozen inventory');
   assert.equal(translateErrorCode(15064), 'Import signature does not verify the prepared destination and grant evidence');
 });
+
+it('explains the refusal while an origin recovery is pending', () => {
+  assert.equal(translateErrorCode(15065), 'The geo topics of a lost cluster wait for their origin recovery');
+});

@@ -343,6 +343,7 @@ export const translateErrorCode = (code: number): string => {
     case '15062': return "Import requires an empty destination with no previous migration";
     case '15063': return "Migration receipt or manifest differs from the frozen inventory";
     case '15064': return "Import signature does not verify the prepared destination and grant evidence";
+    case '15065': return "The geo topics of a lost cluster wait for their origin recovery";
 
     default: return 'error';
   }

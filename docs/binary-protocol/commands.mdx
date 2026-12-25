@@ -691,6 +691,7 @@ Admission requires `manage_servers` before checking the cluster configuration an
 | `ClusterHistoryFull` (15005) | The admission history has no room. |
 | `ClusterAdmissionRefused` (15007) | The request cancels a bound admission. |
 | `ClusterInvalidAdmissionExpiry` (15008) | The expiry is at or before the prepare timestamp or more than 7 days after it. |
+| `ClusterOriginRecoveryPending` (15065) | The geo topics of a lost cluster wait for their origin recovery, so the metadata primary refuses evacuations, redistributions, replacements, maintenance windows and metadata voter changes until it ends. A primary that does not run the recovery still admits a maintenance window of its own and, before the first topic is restored, the removal, evacuation or replacement of the node that runs it. See [Recover an origin that lost its disks](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#recover-an-origin-that-lost-its-disks). |
 
 The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
 

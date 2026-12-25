@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::stm::cluster::tests::{
-    EXPIRES_US, START_US, admission_request, apply_at, client, learner_fixture, movable,
+    EXPIRES_US, START_US, admission_request, apply_at, client, learner_fixture, movable, partition,
     remove_voter, reply, report, resolved_request,
 };
 use crate::stm::cluster::{BootstrapPhase, ClusterHistoryLimit, NodeBinding};
@@ -1333,51 +1333,159 @@ fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refu
 
 #[test]
 fn given_a_pending_origin_recovery_when_admitting_a_cluster_change_should_refuse_it() {
-    let actions = [
+    let refused = [
         WireClusterAction::RemoveMetadataVoter {
             node: 3,
             primary_node: 2,
         },
         WireClusterAction::MaintainNode { node: 1 },
         WireClusterAction::EvacuateNode { node: 3 },
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+        WireClusterAction::ReplaceNode { node: 2, spare: 3 },
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
     ];
-    for action in actions {
-        for (pending, expected) in [
-            (true, Err(IggyError::ClusterOperationActive)),
-            (false, Ok(Operation::ManageClusterResolved)),
-        ] {
-            let streams = movable();
-            let change = ManageClusterRequest {
-                request_id: 40,
-                expected_revision: streams.cluster.revision,
-                action: action.clone(),
-            }
-            .to_bytes();
-            let metadata = primary_with_clients(
-                NoopBus,
-                UsersInner::new().into(),
-                streams,
-                0,
-                [FIRST_CLIENT],
+    for (index, action) in refused.into_iter().enumerate() {
+        let admitted = admit_during_recovery(movable(), &action, true);
+        assert_eq!(
+            admitted,
+            Err(IggyError::ClusterOriginRecoveryPending),
+            "{action:?}"
+        );
+        if index < 3 {
+            assert_eq!(
+                admit_during_recovery(movable(), &action, false),
+                Ok(Operation::ManageClusterResolved),
+                "{action:?} without a recovery"
             );
-            metadata.set_static_roster(3);
-            metadata.mux_stm.users().ensure_root_user("root", "hash");
-            metadata
-                .applied_frontier()
-                .set_origin_recovery_pending(pending);
-
-            let admitted = metadata
-                .prepare_request(pat_request(
-                    FIRST_CLIENT,
-                    1,
-                    Operation::ManageCluster,
-                    &change,
-                ))
-                .map(|prepare| prepare.header().operation);
-
-            assert_eq!(admitted, expected, "{action:?}, pending: {pending}");
         }
     }
+}
+
+#[test]
+fn given_a_pending_origin_recovery_when_admitting_a_cancel_or_a_retry_should_pass_it() {
+    let maintenance = WireClusterAction::MaintainNode { node: 1 };
+    let mut retried = movable();
+    let opening = resolved_request(40, retried.cluster.revision, maintenance.clone());
+    let _opened: ManageClusterResponse = reply(&apply_at(&mut retried, &opening, client(20)));
+    let cancel = WireClusterAction::CancelOperation { operation_id: 20 };
+
+    assert_eq!(
+        admit_during_recovery(retried.clone(), &cancel, true),
+        Ok(Operation::ManageClusterResolved)
+    );
+    assert_eq!(
+        admit_during_recovery(retried, &maintenance, true),
+        Ok(Operation::ManageClusterResolved),
+        "a retry of request 40"
+    );
+}
+
+/// Node 0 leads while the open removal of node 0 makes node 1 the claimer,
+/// which runs the recovery, so node 0 lets through a window of its own and
+/// the removal of node 1 while node 1 owes no claim.
+#[test]
+fn given_a_pending_origin_recovery_when_the_claimer_does_not_lead_should_admit_its_removal() {
+    let removing_zero = || {
+        let mut streams = movable();
+        let mut target = streams.cluster.metadata_configuration.clone().unwrap();
+        target.members.retain(|node| *node != 0);
+        target.incarnations.remove(0);
+        for partition_id in 0..2 {
+            let namespace = IggyNamespace::new(0, 0, partition_id);
+            let incarnation = partition(&streams, partition_id).created_revision;
+            streams.reconfigure_partition(namespace, incarnation, &target, 1, None);
+        }
+        reply(&remove_voter(&mut streams, 20, 0, 1));
+        streams
+    };
+    let refusal = |streams: StreamsInner, action: WireClusterAction| {
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata
+            .applied_frontier()
+            .set_origin_recovery_pending(true);
+        metadata.refuse_during_origin_recovery(&ManageClusterRequest {
+            request_id: 40,
+            expected_revision: 0,
+            action,
+        })
+    };
+
+    for action in [
+        WireClusterAction::RemoveMetadataVoter {
+            node: 1,
+            primary_node: 2,
+        },
+        WireClusterAction::EvacuateNode { node: 1 },
+        WireClusterAction::MaintainNode { node: 0 },
+    ] {
+        assert_eq!(
+            refusal(removing_zero(), action.clone()),
+            Ok(()),
+            "{action:?}"
+        );
+        assert_eq!(
+            refusal(movable(), action.clone()),
+            Err(IggyError::ClusterOriginRecoveryPending),
+            "node 0 claims, so it refuses {action:?}"
+        );
+    }
+    assert_eq!(
+        refusal(removing_zero(), WireClusterAction::MaintainNode { node: 2 }),
+        Err(IggyError::ClusterOriginRecoveryPending)
+    );
+    assert_eq!(
+        admit_during_recovery(
+            removing_zero(),
+            &WireClusterAction::MaintainNode { node: 0 },
+            true
+        ),
+        Ok(Operation::ManageClusterResolved)
+    );
+}
+
+/// Admit `action` as request 40 on the primary node 0 over `streams`, with
+/// an origin recovery `pending` or not.
+fn admit_during_recovery(
+    streams: StreamsInner,
+    action: &WireClusterAction,
+    pending: bool,
+) -> Result<Operation, IggyError> {
+    let change = ManageClusterRequest {
+        request_id: 40,
+        expected_revision: streams.cluster.revision,
+        action: action.clone(),
+    }
+    .to_bytes();
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        streams,
+        0,
+        [FIRST_CLIENT],
+    );
+    metadata.set_static_roster(3);
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    metadata
+        .applied_frontier()
+        .set_origin_recovery_pending(pending);
+    metadata
+        .prepare_request(pat_request(
+            FIRST_CLIENT,
+            1,
+            Operation::ManageCluster,
+            &change,
+        ))
+        .map(|prepare| prepare.header().operation)
 }
 
 #[test]

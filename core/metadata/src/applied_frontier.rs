@@ -260,10 +260,12 @@ impl AppliedFrontier {
     }
 
     /// Record whether the geo topics of a lost cluster wait for their
-    /// recovery from this node's store: the last check found the store
-    /// naming that cluster, and this node is told to recover it or holds
-    /// topics restored from it. False until the server's identity check sets
-    /// it.
+    /// recovery from this node's store: the last check that read the store
+    /// identity found it naming that cluster, and this node is told to
+    /// recover it or holds topics restored from it. Before such a check, as
+    /// after a restart while the store does not answer, whether this node is
+    /// told to recover one or holds topics of an unfinished restore. False
+    /// until the server's identity check sets it.
     pub fn set_origin_recovery_pending(&self, pending: bool) {
         self.origin_recovery_pending
             .store(pending, Ordering::Release);

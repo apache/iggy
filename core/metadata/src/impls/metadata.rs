@@ -3808,6 +3808,7 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
         IggyError::TransientNotAccepted
             | IggyError::Unauthorized
             | IggyError::ClusterOperationActive
+            | IggyError::ClusterOriginRecoveryPending
             | IggyError::ClusterNodeStorageUnknown
             | IggyError::ClusterMetadataVoterRemoved
             | IggyError::ClusterSpareInUse

@@ -493,6 +493,9 @@ where
         let view = primary_view();
         let target = metadata.consensus.as_ref().and_then(|consensus| {
             let _: u32 = view?;
+            // The ordinary submit answers a change that an origin recovery
+            // holds with its own code, which a short target would hide.
+            metadata.refuse_during_origin_recovery(&manage).ok()?;
             let static_roster = (0..consensus.replica_count())
                 .filter_map(|slot| 1_u32.checked_shl(u32::from(slot)))
                 .fold(0, |mask, bit| mask | bit);

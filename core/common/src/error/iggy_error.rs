@@ -1384,6 +1384,11 @@ pub enum IggyError {
     /// Import signature does not verify the prepared destination and grant evidence.
     #[error("Import signature does not verify the prepared destination and grant evidence")]
     ClusterImportSignatureInvalid = 15064,
+    /// The geo topics of a lost cluster wait for their recovery from the
+    /// object store, so the metadata primary admits no placement operation
+    /// and no metadata voter change until the recovery ends.
+    #[error("The geo topics of a lost cluster wait for their origin recovery")]
+    ClusterOriginRecoveryPending = 15065,
 }
 
 impl IggyError {

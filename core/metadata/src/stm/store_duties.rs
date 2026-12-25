@@ -24,7 +24,9 @@ use crate::stm::cluster::{ClusterState, node_mask};
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::stream::StreamsInner;
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WireClusterAction, WireStoreDuty,
+};
 use iggy_common::{IggyError, StorageIncarnation};
 use serde::{Deserialize, Serialize};
 use server_common::sharding::IggyNamespace;
@@ -548,6 +550,54 @@ impl ClusterState {
             },
             |claim| claim.successor.is_none().then_some(claim.node),
         )
+    }
+
+    /// Whether node `own`, as the metadata primary, admits `action` while
+    /// the geo topics of a lost cluster wait for their recovery, which only
+    /// the store claimer runs. A primary that is not the claimer admits a
+    /// maintenance window of its own, which hands its lead on toward the
+    /// claimer. It also admits the removal of the claimer while the claimer
+    /// owes no claim, before the first restore, so that the next voter can
+    /// claim and recover in place of a lost one. Once the claimer owes the
+    /// claim, its removal waits for a claim that only the recovery makes.
+    #[must_use]
+    pub fn admits_during_origin_recovery(
+        &self,
+        action: &WireClusterAction,
+        own: u8,
+        static_roster: u32,
+        streams: &StreamsInner,
+    ) -> bool {
+        let Some(claimer) = self
+            .store_claimer(static_roster)
+            .filter(|claimer| *claimer != own)
+        else {
+            return false;
+        };
+        match *action {
+            WireClusterAction::EvacuateNode { node }
+            | WireClusterAction::ReplaceNode { node, .. }
+            | WireClusterAction::RemoveMetadataVoter { node, .. } => {
+                node == claimer
+                    && self.store_duty(claimer, static_roster, streams) != Some(StoreDuty::Claim)
+            }
+            WireClusterAction::MaintainNode { node } => node == own,
+            WireClusterAction::AdmitNode(_)
+            | WireClusterAction::CancelAdmission { .. }
+            | WireClusterAction::CancelOperation { .. }
+            | WireClusterAction::MovePartition(_)
+            | WireClusterAction::RedistributeNodes { .. }
+            | WireClusterAction::PromoteMetadataVoters(_)
+            | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => false,
+        }
     }
 
     /// Disk incarnation recorded for a node slot.
@@ -1493,6 +1543,54 @@ pub(crate) mod tests {
         let voters = voters.expect("metadata configuration");
         voters.members.remove(0);
         voters.incarnations.remove(0);
+    }
+
+    #[test]
+    fn given_a_pending_origin_recovery_when_a_primary_admits_changes_should_let_through_only_what_frees_the_claimer()
+     {
+        let unclaimed = movable();
+        let mut removing_zero = movable();
+        store_on(&mut removing_zero, &[1, 2, 3]);
+        reply(&remove_voter(&mut removing_zero, 20, 0, 1));
+        let mut restored = movable();
+        keep_store_data(&mut restored, true);
+        let admits = |inner: &StreamsInner, action: &WireClusterAction, own: u8| {
+            inner
+                .cluster
+                .admits_during_origin_recovery(action, own, MOVABLE_ROSTER, inner)
+        };
+        let evacuate = |node| WireClusterAction::EvacuateNode { node };
+        let maintain = |node| WireClusterAction::MaintainNode { node };
+        let remove = |node| WireClusterAction::RemoveMetadataVoter {
+            node,
+            primary_node: 2,
+        };
+        let replace = |node| WireClusterAction::ReplaceNode { node, spare: 3 };
+
+        assert_eq!(unclaimed.cluster.store_claimer(MOVABLE_ROSTER), Some(0));
+        for action in [evacuate(0), remove(0), replace(0)] {
+            assert!(admits(&unclaimed, &action, 1), "{action:?}");
+            assert!(!admits(&unclaimed, &action, 0), "the claimer: {action:?}");
+            assert!(
+                !admits(&restored, &action, 1),
+                "the claimer owes the claim: {action:?}"
+            );
+        }
+        assert!(admits(&unclaimed, &maintain(1), 1));
+        assert!(admits(&restored, &maintain(1), 1));
+        for (action, own) in [
+            (maintain(0), 0),
+            (maintain(2), 1),
+            (evacuate(2), 1),
+            (remove(2), 1),
+            (WireClusterAction::RedistributeNodes { nodes: vec![2] }, 1),
+        ] {
+            assert!(!admits(&unclaimed, &action, own), "{action:?} on {own}");
+        }
+        assert_eq!(removing_zero.cluster.store_claimer(MOVABLE_ROSTER), Some(1));
+        assert!(admits(&removing_zero, &evacuate(1), 0));
+        assert!(admits(&removing_zero, &maintain(0), 0));
+        assert!(!admits(&removing_zero, &evacuate(0), 2));
     }
 
     fn keep_store_data(inner: &mut StreamsInner, tiered: bool) {

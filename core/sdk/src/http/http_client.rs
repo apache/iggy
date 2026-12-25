@@ -957,6 +957,7 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterImportNotEmpty,
         IggyError::ClusterMigrationReceiptMismatch,
         IggyError::ClusterImportSignatureInvalid,
+        IggyError::ClusterOriginRecoveryPending,
         IggyError::ClusterOperationNotFound,
         IggyError::ClusterNodeConflict,
         IggyError::ClusterHistoryFull,
@@ -1245,6 +1246,7 @@ mod tests {
             IggyError::ClusterImportNotEmpty,
             IggyError::ClusterMigrationReceiptMismatch,
             IggyError::ClusterImportSignatureInvalid,
+            IggyError::ClusterOriginRecoveryPending,
             IggyError::ClusterOperationNotFound,
             IggyError::ClusterNodeConflict,
             IggyError::ClusterHistoryFull,
@@ -1299,6 +1301,7 @@ mod tests {
                     | IggyError::ClusterImportNotEmpty
                     | IggyError::ClusterMigrationReceiptMismatch
                     | IggyError::ClusterImportSignatureInvalid
+                    | IggyError::ClusterOriginRecoveryPending
             ) {
                 StatusCode::CONFLICT
             } else {

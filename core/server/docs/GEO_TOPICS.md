@@ -2127,7 +2127,7 @@ one starts from the position its peers hold.
    rebuilt cluster stored: it logs the `cluster_uid` that owns the bucket and stores nothing.
 2. Read the lost cluster's `cluster_uid`, the second line of `<prefix>/meta/identity`.
 3. Start the rebuilt cluster on empty disks, with the same `[tiered_storage]` section and the
-   same `[geo] origin` as the lost one on every node, and on replica 0 also:
+   same `[geo] origin` as the lost one on every node, and on every node also:
 
    ```toml
    [geo]
@@ -2140,19 +2140,36 @@ one starts from the position its peers hold.
    ```
 
    Or `IGGY_GEO_RECOVER_CLUSTER_UID`, `IGGY_GEO_RECOVER_UNPROVEN` and
-   `IGGY_GEO_RECOVER_ACCEPT_LINK_LOSS`. The other nodes need none of them. A cluster that
+   `IGGY_GEO_RECOVER_ACCEPT_LINK_LOSS`. Only the lowest metadata voter, replica 0, runs the
+   recovery, but every node that names the lost cluster holds cluster changes off while it
+   waits, and the next voter can take the recovery over if replica 0 is lost. A cluster that
    recovers `geo_link` topics needs the link settings of the peers that pulled them, see
    [How the link pulls](#how-the-link-pulls). Create no stream before the recovery ends: it restores the streams and topics
    under the ids they had, and refuses a cluster that holds other streams.
 4. Replica 0 recovers once it is the caught-up metadata primary, as it would claim an empty
-   bucket. If another replica leads metadata, restart that replica until replica 0 leads.
-   Replica 0 checks the bucket every 5 seconds until the recovery ends, and so does every
-   node once the restored topics reach its metadata. Replica 0 starts no recovery while a
-   maintenance window, an evacuation, a redistribution, a replacement or a metadata voter
-   change is open. Until the recovery ends, replica 0 refuses each of them with
-   `ClusterOperationActive` (15002) while it leads metadata, and so does any metadata primary
-   that holds restored topics. Another replica that leads before the first topic is restored
-   admits them, so start none while you wait for replica 0 to lead.
+   bucket. If another replica leads metadata, open a maintenance window on that replica. It
+   hands its lead to another voter. Repeat until replica 0 leads, then cancel the windows.
+   Restarting the leading replica works too. Replica 0 checks the bucket every 5 seconds until
+   the recovery ends, and so does every node once the restored topics reach its metadata.
+
+   Until the recovery ends, every metadata primary refuses evacuations, redistributions,
+   replacements, maintenance windows and metadata voter changes with
+   `ClusterOriginRecoveryPending` (15065). A node holds them off once a check finds the
+   bucket claimed by the lost cluster while `recover_cluster_uid` names that cluster or its
+   metadata holds topics the recovery restored. After a restart, or while the bucket does not
+   answer, it holds them off from the start. A primary that does not run the recovery still
+   admits a maintenance window of its own, and, before the first topic is restored, the
+   removal, evacuation or replacement of replica 0. Cancelling an operation is never refused. Replica 0 starts no recovery while a
+   maintenance window or a metadata voter change is open, nor, before the first topic is
+   restored, while an evacuation, a redistribution or a replacement is open. Cancel it to let
+   the recovery start.
+
+   If replica 0 is lost before the first topic is restored, remove it from the metadata
+   voters with `RemoveMetadataVoter`, issued while another voter leads metadata. The lowest
+   voter that stays then runs the recovery in its place. Once a topic is restored, replica 0
+   owes the claim of the bucket: its removal fails with `ClusterStoreClaimHeld` (15051), and
+   the moves of its evacuation wait for the recovery, so the recovery waits until replica 0
+   comes back with its disk.
 5. The recovery is done when `object_store_identity_verified` is 1 on every node, and replica
    0 logs `the retired cluster's geo topics are recovered and this cluster owns the store`.
    Each restored topic carries a mark in metadata that names the lost cluster, so every node
@@ -2160,8 +2177,9 @@ one starts from the position its peers hold.
    first, whatever its own configuration says. The partitions then serve their messages and
    take new sends after the cutover.
 6. Read the report, `<prefix>/meta/recovery/<cluster_uid>/report.json`.
-7. Remove `recover_cluster_uid` from replica 0. It does nothing once the bucket names the
-   rebuilt cluster.
+7. Remove `recover_cluster_uid` from every node. It does nothing once the bucket names the
+   rebuilt cluster, except that a node that restarts with it holds cluster changes off until
+   its first check reads the bucket.
 8. On every node of each peer that pulls this cluster's `geo_link` topics over a link and does
    not read its bucket, name the rebuilt cluster in that peer's `[[geo.peers]]` entry for this
    origin, and restart the node:
@@ -2185,6 +2203,13 @@ damaged or in a format it does not know, so that it never recovers only some of 
 The log names the object and its format marker, the first 8 bytes, such as `IGGYTOP3`. A
 `geo_link` partition that a linked peer does not answer for stops the whole recovery the same
 way, unless `recover_accept_link_loss` is set.
+
+Such a refusal lasts until an operator changes the bucket, the metadata or the configuration,
+so replica 0 then admits cluster changes again until an attempt gets further. The other
+nodes that name the lost cluster still hold them off. To give the recovery up, remove
+`recover_cluster_uid` from every node and restart each one. A node whose metadata holds
+topics the recovery restored holds cluster changes off until those topics are deleted or the
+recovery ends.
 
 ### What it writes
 
@@ -2564,7 +2589,7 @@ Alert on these first:
 | `[geo] link_position_interval`                   | `1 s`       | How often, at most, the link stores on the origin how far each shadow partition committed. The origin holds about this much more than the shadow lacks.                                                                                                                                                                                                                                                                                   |
 | `[geo] link_hold_max_age`                        | `7 days`    | On the origin: how much longer than a `geo_link` topic's `message_expiry` the position of a peer keeps what the peer did not pull. Past it, retention removes those messages and the peer skips them. No effect on a topic that never expires. `0 s` keeps nothing past the expiry.                                                                                                                                                       |
 | `[geo] link_hold_max_size`                       | `unlimited` | On the origin: how many bytes more than its share of `max_topic_size` each partition of a `geo_link` topic keeps for the peers. No effect on a topic without a `max_topic_size`.                                                                                                                                                                                                                                                          |
-| `[geo] recover_cluster_uid`                      | empty       | On replica 0: the `cluster_uid` of a cluster that lost every disk, whose geo topics this cluster takes back from its bucket. See [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks).                                                                                                                                                                                                                         |
+| `[geo] recover_cluster_uid`                      | empty       | On every node: the `cluster_uid` of a cluster that lost every disk, whose geo topics this cluster takes back from its bucket. See [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks).                                                                                                                                                                                                                        |
 | `[geo] recover_unproven`                         | `true`      | Whether that recovery also takes the batches no proof names, at the offsets their writer expected. `false` takes back only what the bucket proves.                                                                                                                                                                                                                                                                                        |
 | `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered, and loses what the others hold past it.                                                                                                                       |
 | `[geo] tombstone_grace`                          | `24 h`      | How long this cluster keeps a deleted topic's objects and tombstone. A topic can override this value at the origin. A peer uses its own grace for detached shadows and can remove a store-backed shadow sooner after two minutes of confirmed absence.                                                                                                                                                                                    |

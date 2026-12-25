@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{IggyMetadata, StreamsFrontend, resolve_acting_user_id, validate_partitions_limit};
+use super::{
+    IggyMetadata, StreamsFrontend, resolve_acting_user_id, static_roster_mask,
+    validate_partitions_limit,
+};
 use crate::impls::placement::PlacementCounts;
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
@@ -132,7 +135,7 @@ where
 
     /// Whether a cluster change waits in the metadata pipeline uncommitted,
     /// or this primary cannot tell. Such a change may have been admitted
-    /// before [`Self::refuse_during_origin_recovery`] began to refuse it.
+    /// before `refuse_during_origin_recovery` began to refuse it.
     #[must_use]
     pub fn has_pending_cluster_change(&self) -> bool {
         self.consensus.as_ref().is_some_and(|consensus| {
@@ -184,13 +187,28 @@ where
                 | WireClusterAction::PromoteMetadataVoters(_)
                 | WireClusterAction::RemoveMetadataVoter { .. }
         );
-        if !changes_cluster
-            || !self.applied_frontier.origin_recovery_pending()
-            || self
-                .mux_stm
-                .streams()
-                .read(|inner| inner.cluster.has_request(request.request_id))
-        {
+        if !changes_cluster || !self.applied_frontier.origin_recovery_pending() {
+            return Ok(());
+        }
+        let own = self.consensus.as_ref().map(|consensus| {
+            let roster = self
+                .static_roster
+                .get()
+                .unwrap_or_else(|| consensus.replica_count());
+            (consensus.node_id(), static_roster_mask(roster))
+        });
+        let admitted = self.mux_stm.streams().read(|inner| {
+            inner.cluster.has_request(request.request_id)
+                || own.is_some_and(|(own, static_roster)| {
+                    inner.cluster.admits_during_origin_recovery(
+                        &request.action,
+                        own,
+                        static_roster,
+                        inner,
+                    )
+                })
+        });
+        if admitted {
             return Ok(());
         }
         warn!(
@@ -198,7 +216,7 @@ where
             "Refusing cluster change {} while geo topics of a lost cluster wait for their recovery from the store",
             request.request_id
         );
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterOriginRecoveryPending)
     }
 
     /// Merge locally published normal views without treating missing reports as

@@ -1607,3 +1607,7 @@
   code: 15064
   format: "import signature does not verify the prepared destination and grant evidence"
   fields: []
+- name: ClusterOriginRecoveryPending
+  code: 15065
+  format: "the geo topics of a lost cluster wait for their origin recovery"
+  fields: []

@@ -3441,6 +3441,17 @@ func (e ClusterImportSignatureInvalid) Is(target error) bool {
 	return ok
 }
 
+type ClusterOriginRecoveryPending struct{}
+
+func (e ClusterOriginRecoveryPending) Error() string {
+	return "the geo topics of a lost cluster wait for their origin recovery"
+}
+func (e ClusterOriginRecoveryPending) Code() Code { return 15065 }
+func (e ClusterOriginRecoveryPending) Is(target error) bool {
+	_, ok := target.(ClusterOriginRecoveryPending)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3753,6 +3764,7 @@ var (
 	ErrClusterImportNotEmpty                      = ClusterImportNotEmpty{}
 	ErrClusterMigrationReceiptMismatch            = ClusterMigrationReceiptMismatch{}
 	ErrClusterImportSignatureInvalid              = ClusterImportSignatureInvalid{}
+	ErrClusterOriginRecoveryPending               = ClusterOriginRecoveryPending{}
 )
 
 type Code uint32
@@ -4069,6 +4081,7 @@ const (
 	ClusterImportNotEmptyCode                      Code = 15062
 	ClusterMigrationReceiptMismatchCode            Code = 15063
 	ClusterImportSignatureInvalidCode              Code = 15064
+	ClusterOriginRecoveryPendingCode               Code = 15065
 )
 
 func (c Code) String() string {
@@ -4695,6 +4708,8 @@ func (c Code) String() string {
 		return "ClusterMigrationReceiptMismatch"
 	case ClusterImportSignatureInvalidCode:
 		return "ClusterImportSignatureInvalid"
+	case ClusterOriginRecoveryPendingCode:
+		return "ClusterOriginRecoveryPending"
 	default:
 		return "Unknown error code"
 	}
@@ -5324,6 +5339,8 @@ func FromCode(code Code) IggyError {
 		return ErrClusterMigrationReceiptMismatch
 	case ClusterImportSignatureInvalidCode:
 		return ErrClusterImportSignatureInvalid
+	case ClusterOriginRecoveryPendingCode:
+		return ErrClusterOriginRecoveryPending
 	default:
 		return ErrError
 	}

@@ -59,11 +59,15 @@
 //! A root that another cluster claimed is refused, unless the operator named
 //! that cluster in `[geo] recover_cluster_uid`. The claimer, as the caught-up
 //! metadata primary, then recovers the geo topics of that cluster and claims
-//! the root, see [`crate::origin_recovery`]. Until then the claimer, and every
-//! node whose metadata holds the topics it restored, checks again every few
-//! seconds. The recovery waits for a placement operation or a metadata
-//! voter change to end before it starts, and while it is under way the
-//! metadata primary admits neither.
+//! the root, see [`crate::origin_recovery`]. Until then every node that names
+//! that cluster, and every node whose metadata holds the topics it restored,
+//! checks again every few seconds. Such a node marks the recovery as pending
+//! from the check that finds the root claimed by that cluster, and from its
+//! start until a check reads the identity. While the mark is set, the node
+//! as metadata primary refuses placement operations and metadata voter
+//! changes, see [`AppliedFrontier::origin_recovery_pending`]. The recovery
+//! waits for a placement operation or a metadata voter change that was
+//! admitted before to end, see `open_cluster_change`.
 
 use crate::origin_recovery::{OriginRecovery, may_recover};
 use crate::shell::{ServerShard, ShellBus, ShellShard};
@@ -79,7 +83,7 @@ use journal::superblock::SuperblockStore;
 use metadata::AppliedFrontier;
 use metadata::change_log::ChangeLog;
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::cluster::ClusterState;
+use metadata::stm::placement_operation::PlacementKind;
 use metadata::stm::stream::{Streams, StreamsInner};
 use partitions::{
     FreshObjectSweeper, FreshObjectUploader, LongTermMerger, LongTermWriter, ManifestPublisher,
@@ -137,6 +141,37 @@ pub struct IdentityChecker<S> {
     /// The store duty of an unreachable node this node last asked metadata to
     /// pass on, and how often it asked.
     requested_release: Option<((u8, WireStoreDuty), u64)>,
+    /// Whether a check of this process read the identity object, so that
+    /// the mark of a pending origin recovery follows what it found.
+    identity_read: bool,
+    /// Whether the last attempt at the origin recovery that ran failed in a
+    /// way that only an operator can fix.
+    recovery_refused: bool,
+    /// What the recovery last logged that it waits for, so a log line marks
+    /// each change.
+    reported_wait: Option<RecoveryWait>,
+}
+
+/// What keeps the origin recovery from starting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryWait {
+    /// A placement operation or a metadata voter change, by its id.
+    Operation(u64),
+    /// A cluster change that the metadata pipeline did not commit yet.
+    Pipeline,
+}
+
+/// How one attempt at the origin recovery ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryOutcome {
+    /// The geo topics are restored and this cluster claimed the store.
+    Recovered,
+    /// The attempt did not start, see [`RecoveryWait`].
+    Waiting,
+    /// The attempt stopped, and the next one can get further.
+    Failed,
+    /// The attempt stopped in a way that only an operator can fix.
+    Refused,
 }
 
 /// What one check of the store identity found.
@@ -307,6 +342,9 @@ impl<S: ObjectStore> IdentityChecker<S> {
             reported: None,
             reported_missing_claimer: None,
             requested_release: None,
+            identity_read: false,
+            recovery_refused: false,
+            reported_wait: None,
         }
     }
 
@@ -314,7 +352,11 @@ impl<S: ObjectStore> IdentityChecker<S> {
     /// long to wait before the next check.
     async fn step(&mut self, shard: &ServerShard) -> Duration {
         let metadata = shard.plane.metadata();
-        if !metadata.applied_frontier().storage_verified() {
+        let frontier = metadata.applied_frontier();
+        if !self.identity_read {
+            frontier.set_origin_recovery_pending(self.assumes_recovery(metadata.mux_stm.streams()));
+        }
+        if !frontier.storage_verified() {
             return CLUSTER_UID_WAIT;
         }
         let Some(cluster_uid) = metadata.change_log().read(ChangeLog::log_id).flatten() else {
@@ -336,30 +378,31 @@ impl<S: ObjectStore> IdentityChecker<S> {
             .recovery
             .as_ref()
             .map(OriginRecovery::retired_cluster_uid);
-        let frontier = metadata.applied_frontier();
-        if let Some(pending) = awaits_recovery(&check, retired, streams) {
-            frontier.set_origin_recovery_pending(pending);
-        }
+        self.mark_recovery(&check, streams, frontier);
         if may_recover(
             claimer,
             retired,
             check.foreign_uid(),
             metadata.is_caught_up_primary(),
-        ) && self.recover(shard, cluster_uid).await
-        {
-            // The recovery claimed the store, so nothing waits for it even
-            // when the check below does not reach the store.
-            frontier.set_origin_recovery_pending(false);
-            check = self.check(cluster_uid, false).await;
+        ) {
+            match self.recover(shard, cluster_uid).await {
+                RecoveryOutcome::Recovered => {
+                    self.recovery_refused = false;
+                    // The recovery claimed the store, so nothing waits for it
+                    // even when the check below does not reach the store.
+                    frontier.set_origin_recovery_pending(false);
+                    check = self.check(cluster_uid, false).await;
+                }
+                RecoveryOutcome::Waiting => {}
+                RecoveryOutcome::Failed => self.recovery_refused = false,
+                RecoveryOutcome::Refused => self.recovery_refused = true,
+            }
         }
+        self.mark_recovery(&check, streams, frontier);
         // A node told to recover, or one whose metadata holds topics restored
         // from the cluster its store names, checks again soon. The owner
         // claims the store once it restored them.
-        let awaits_recovery = awaits_recovery(&check, retired, streams);
-        if let Some(pending) = awaits_recovery {
-            frontier.set_origin_recovery_pending(pending);
-        }
-        let awaits_recovery = awaits_recovery.unwrap_or_default();
+        let awaits_recovery = awaits_recovery(&check, retired, streams).unwrap_or_default();
         self.unrestored_claim = check.foreign_uid().filter(|_| !awaits_recovery);
         let verified = matches!(check, IdentityCheck::Verified { .. });
         let delay = self.record(
@@ -477,43 +520,90 @@ impl<S: ObjectStore> IdentityChecker<S> {
         }
     }
 
-    /// Run the recovery the operator asked for. Whether it finished: one
-    /// that failed runs again at the next check.
-    async fn recover(&self, shard: &ServerShard, cluster_uid: u128) -> bool {
-        let Some(recovery) = &self.recovery else {
-            return false;
+    /// Record in `frontier` whether the geo topics of a lost cluster wait
+    /// for their recovery, from what `check` found in the store. A check that
+    /// did not read the identity leaves the mark as it was. A recovery that
+    /// failed for good holds no cluster change off by itself, but topics it
+    /// restored still do.
+    fn mark_recovery(
+        &mut self,
+        check: &IdentityCheck,
+        streams: &Streams,
+        frontier: &AppliedFrontier,
+    ) {
+        let retired = self
+            .recovery
+            .as_ref()
+            .filter(|_| !self.recovery_refused)
+            .map(OriginRecovery::retired_cluster_uid);
+        if let Some(pending) = awaits_recovery(check, retired, streams) {
+            self.identity_read = true;
+            frontier.set_origin_recovery_pending(pending);
+        }
+    }
+
+    /// Whether a recovery waits before any check read the identity, after a
+    /// restart or while the store does not answer: this node is told to run
+    /// one, or metadata holds topics that a recovery restored and did not
+    /// finish.
+    fn assumes_recovery(&self, streams: &Streams) -> bool {
+        self.recovery.is_some() || streams.read(holds_unfinished_restore)
+    }
+
+    /// Run the recovery the operator asked for, unless a cluster change can
+    /// still take the metadata lead from this node, or a node to place the
+    /// restored topics on. The metadata primary refuses new ones while the
+    /// recovery waits, but one it admitted before can still be open or wait
+    /// in the pipeline.
+    async fn recover(&mut self, shard: &ServerShard, cluster_uid: u128) -> RecoveryOutcome {
+        let Some(retired) = self
+            .recovery
+            .as_ref()
+            .map(OriginRecovery::retired_cluster_uid)
+        else {
+            return RecoveryOutcome::Waiting;
         };
-        let retired_cluster_uid = format!("{:032x}", recovery.retired_cluster_uid());
-        // A placement operation or a voter change can take the metadata lead
-        // from this node, or a node to place the restored topics on. The
-        // metadata primary admits none once the recovery runs, but one it
-        // admitted before can still wait in the pipeline.
+        let retired_cluster_uid = format!("{retired:032x}");
         let metadata = shard.plane.metadata();
-        if let Some(operation_id) = metadata
+        let wait = metadata
             .mux_stm
             .streams()
-            .read(|inner| open_cluster_change(&inner.cluster))
-        {
-            info!(
-                root = self.layout.root(),
-                retired_cluster_uid,
-                operation_id,
-                "the recovery of the retired cluster waits for cluster operation {operation_id} to end"
-            );
-            return false;
+            .read(|inner| open_cluster_change(inner, retired))
+            .map(RecoveryWait::Operation)
+            .or_else(|| {
+                metadata
+                    .has_pending_cluster_change()
+                    .then_some(RecoveryWait::Pipeline)
+            });
+        if let Some(wait) = wait {
+            if self.reported_wait.replace(wait) == Some(wait) {
+                debug!(?wait, "the recovery of the retired cluster still waits");
+            } else {
+                match wait {
+                    RecoveryWait::Operation(operation_id) => info!(
+                        root = self.layout.root(),
+                        retired_cluster_uid,
+                        operation_id,
+                        "the recovery of the retired cluster waits for cluster operation {operation_id} to end"
+                    ),
+                    RecoveryWait::Pipeline => info!(
+                        root = self.layout.root(),
+                        retired_cluster_uid,
+                        "the recovery of the retired cluster waits for a cluster change in the metadata pipeline to commit"
+                    ),
+                }
+            }
+            return RecoveryOutcome::Waiting;
         }
-        if metadata.has_pending_cluster_change() {
-            info!(
-                root = self.layout.root(),
-                retired_cluster_uid,
-                "the recovery of the retired cluster waits for a cluster change in the metadata pipeline to commit"
-            );
-            return false;
-        }
+        self.reported_wait = None;
+        let Some(recovery) = &self.recovery else {
+            return RecoveryOutcome::Waiting;
+        };
         info!(
             root = self.layout.root(),
             retired_cluster_uid,
-            "the store names the cluster that recover_cluster_uid retires; recovering its geo              topics into this cluster"
+            "the store names the cluster that recover_cluster_uid retires; recovering its geo \
+             topics into this cluster"
         );
         match recovery
             .run(
@@ -525,7 +615,18 @@ impl<S: ObjectStore> IdentityChecker<S> {
             )
             .await
         {
-            Ok(_) => true,
+            Ok(_) => RecoveryOutcome::Recovered,
+            Err(error) if error.needs_operator() => {
+                error!(
+                    root = self.layout.root(),
+                    retired_cluster_uid,
+                    %error,
+                    "the recovery of the retired cluster stopped in a way that only an operator \
+                     can fix. It runs again at the next check, and until one gets further, \
+                     cluster changes are admitted unless topics it restored wait for it"
+                );
+                RecoveryOutcome::Refused
+            }
             Err(error) => {
                 error!(
                     root = self.layout.root(),
@@ -533,7 +634,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
                     %error,
                     "the recovery of the retired cluster stopped; it runs again at the next check"
                 );
-                false
+                RecoveryOutcome::Failed
             }
         }
     }
@@ -729,11 +830,18 @@ fn log_unclaimed_root(root: &str, cluster_uid: &str, claimer: Option<u8>, was_ve
     }
 }
 
-/// A placement operation or a metadata voter change that is under way.
-fn open_cluster_change(cluster: &ClusterState) -> Option<u64> {
+/// The placement operation or metadata voter change that the recovery of
+/// `retired` waits for, by its operation id. A restored partition serves
+/// nothing before this cluster claims the store, so once a topic is
+/// restored, a move of an evacuation, a redistribution or a replacement
+/// waits for the recovery, and the recovery waits only for maintenance
+/// windows and voter changes.
+fn open_cluster_change(inner: &StreamsInner, retired: u128) -> Option<u64> {
+    let cluster = &inner.cluster;
+    let restored = restores_from(inner, retired);
     cluster
         .active_placements()
-        .next()
+        .find(|record| !restored || matches!(record.kind, PlacementKind::Maintain { .. }))
         .map(|record| record.operation_id)
         .or_else(|| {
             cluster
@@ -744,19 +852,33 @@ fn open_cluster_change(cluster: &ClusterState) -> Option<u64> {
 
 /// Whether the geo topics of the cluster that `check` found in the store wait
 /// for an origin recovery: this node recovers that cluster, `retired`, or
-/// holds topics restored from it. `None` when the check did not reach the
-/// store.
+/// holds topics restored from it. `None` when the check did not read the
+/// identity object.
 fn awaits_recovery(
     check: &IdentityCheck,
     retired: Option<u128>,
     streams: &Streams,
 ) -> Option<bool> {
-    if let IdentityCheck::Unreachable(_) = check {
+    // A refusal, such as a credential the store rejects, says nothing of
+    // the identity object either.
+    if let IdentityCheck::Unreachable(_) | IdentityCheck::Refused(_) = check {
         return None;
     }
     Some(check.foreign_uid().is_some_and(|found| {
         retired == Some(found) || streams.read(|inner| restores_from(inner, found))
     }))
+}
+
+/// Whether committed metadata holds a geo topic restored by a recovery that
+/// did not finish: the end of a recovery names its cluster a predecessor.
+fn holds_unfinished_restore(inner: &StreamsInner) -> bool {
+    inner.items.iter().any(|(_, stream)| {
+        stream.topics.iter().any(|(_, topic)| {
+            topic
+                .recovered_from
+                .is_some_and(|cluster_uid| !inner.predecessors.contains(&cluster_uid))
+        })
+    })
 }
 
 /// Whether committed metadata holds a geo topic restored from the store of
@@ -862,7 +984,11 @@ mod tests {
     use super::test_stores::{IgnoresCondition, IgnoresIfMatch};
     use super::*;
     use crate::dispatch::test_support::{SpyBus, prepare_message, test_shard};
+    use crate::shell::{ServerMetadata, ServerMuxStateMachine};
     use bytes::Bytes;
+    use configs::geo::GeoConfig;
+    use configs::server::ServerConfig;
+    use consensus::{LocalPipeline, VsrConsensus};
     use futures::executor::block_on;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::cluster::{
@@ -872,20 +998,27 @@ mod tests {
         CreateTopicRequest, CreateTopicWithAssignmentsRequest,
     };
     use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName, WireOptions};
+    use iggy_common::{IggyByteSize, StorageIncarnation};
     use iggy_object_store::{
         DeleteOutcome, FsStore, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta,
         ObjectRange, PutBody, PutMode, PutOptions, PutOutcome, RecordingStore, StoreCall,
     };
+    use message_bus::IggyMessageBus;
     use metadata::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
     use metadata::stm::snapshot::Snapshotable;
     use metadata::stm::{StateHandler, StateMachine as _};
     use partitions::{
         ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
         ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
-        ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader,
+        ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, IggyPartitions,
+        PartitionPathLayout, PartitionsConfig,
     };
+    use server_common::sharding::{METADATA_GROUP, ShardId};
+    use shard::shards_table::PapayaShardsTable;
+    use shard::{PartitionConsensusConfig, ReplicaTopology, ShardIdentity};
     use std::future::{Future, pending, ready};
     use std::ops::Range;
+    use std::sync::Arc;
 
     const OURS: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
     const ROSTER: u32 = 0b111;
@@ -1462,37 +1595,292 @@ mod tests {
         );
     }
 
-    #[test]
-    fn given_an_open_maintenance_window_when_a_recovery_would_start_should_wait_for_it() {
-        let bus = SpyBus::default();
-        let shard = test_shard(&bus, 0, 3, 1);
-        let mux_stm = &shard.plane.metadata().mux_stm;
-        let open = || {
-            mux_stm
-                .streams()
-                .read(|inner| open_cluster_change(&inner.cluster))
-        };
-        assert_eq!(open(), None);
+    /// The recovery that `[geo] recover_cluster_uid` asks for on every node.
+    fn recovery_of(cluster_uid: u128) -> OriginRecovery {
+        OriginRecovery::from_config(&GeoConfig {
+            origin: "dc-a".to_owned(),
+            recover_cluster_uid: format!("{cluster_uid:032x}"),
+            ..GeoConfig::default()
+        })
+        .unwrap()
+    }
 
+    /// Shard 0 of a one-node cluster, as a server runs it.
+    fn server_shard() -> Rc<ServerShard> {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let consensus = VsrConsensus::new(
+            1,
+            0,
+            1,
+            METADATA_GROUP,
+            Rc::clone(&bus),
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let metadata = ServerMetadata::new(
+            Some(consensus),
+            None,
+            None,
+            None,
+            ServerMuxStateMachine::default(),
+            None,
+        );
+        let config = ServerConfig::default();
+        let partitions = IggyPartitions::new(
+            ShardId::new(0),
+            PartitionsConfig {
+                messages_required_to_save: iggy_common::DEFAULT_MESSAGES_REQUIRED_TO_SAVE,
+                size_of_messages_required_to_save: IggyByteSize::from(
+                    iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
+                ),
+                disk_io: config.partition.disk_io,
+                validate_checksum: config.partition.validate_checksum,
+                segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
+                preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
+                key_context: Arc::default(),
+                path_layout: PartitionPathLayout::default(),
+            },
+        );
+        Rc::new(ServerShard::without_inbox(
+            ShardIdentity::new(0, "store-identity-test".to_owned()),
+            Rc::clone(&bus),
+            metadata,
+            partitions,
+            PapayaShardsTable::new(),
+            PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 1), bus),
+        ))
+    }
+
+    /// Apply a maintenance window for `node`, which takes operation id 1, the
+    /// op of every prepare here.
+    fn open_maintenance(shard: &ServerShard, node: u8) {
+        let mux_stm = &shard.plane.metadata().mux_stm;
         let maintenance = ManageClusterResolvedRequest {
             static_roster: ROSTER,
             request: ManageClusterRequest {
                 request_id: 9,
-                expected_revision: 0,
-                action: WireClusterAction::MaintainNode { node: 2 },
+                expected_revision: mux_stm.streams().read(|inner| inner.cluster.revision),
+                action: WireClusterAction::MaintainNode { node },
             },
         };
         let reply = mux_stm
             .update(prepare_message(
                 Operation::ManageClusterResolved,
                 1,
-                1,
+                10,
                 &maintenance.to_bytes(),
             ))
             .unwrap();
-
         assert_eq!(reply.code, 0, "{reply:?}");
-        assert_eq!(open(), Some(1));
+    }
+
+    fn restore(shard: &ServerShard, cluster_uid: u128) {
+        let mux_stm = &shard.plane.metadata().mux_stm;
+        for (request, op) in restore_requests(cluster_uid).iter().zip(1..) {
+            mux_stm
+                .update(prepare_message(
+                    Operation::ShadowTopic,
+                    1,
+                    op,
+                    &request.to_bytes(),
+                ))
+                .unwrap();
+        }
+    }
+
+    #[compio::test]
+    async fn given_an_open_maintenance_window_when_the_recovery_would_start_should_wait_without_reading_the_store()
+     {
+        let shard = server_shard();
+        open_maintenance(&shard, 2);
+        let store = RecordingStore::new(MemoryStore::new());
+        let calls = store.calls();
+        let mut checker = IdentityChecker::new(
+            store,
+            layout(),
+            0,
+            ROSTER,
+            Duration::from_secs(5),
+            Some(recovery_of(THEIRS)),
+        );
+
+        for _ in 0..2 {
+            assert_eq!(
+                checker.recover(&shard, OURS).await,
+                RecoveryOutcome::Waiting
+            );
+        }
+
+        assert_eq!(checker.reported_wait, Some(RecoveryWait::Operation(1)));
+        assert!(calls.all().is_empty(), "{:?}", calls.all());
+    }
+
+    #[test]
+    fn given_restored_topics_when_choosing_what_the_recovery_waits_for_should_pass_over_moves() {
+        let restored = server_shard();
+        let fresh = server_shard();
+        restore(&restored, THEIRS);
+        open_maintenance(&restored, 2);
+        open_maintenance(&fresh, 2);
+        let as_evacuation = |shard: &ServerShard| {
+            let mut inner = shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(StreamsInner::clone);
+            let record = inner.cluster.placements.get_mut(&1).unwrap();
+            record.kind = PlacementKind::Evacuate {
+                node: 2,
+                incarnation: StorageIncarnation::from(0x12_u128),
+            };
+            inner
+        };
+        let waits_for = |shard: &ServerShard| {
+            shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(|inner| open_cluster_change(inner, THEIRS))
+        };
+
+        assert_eq!(waits_for(&restored), Some(1), "a window holds it off");
+        assert_eq!(waits_for(&fresh), Some(1));
+        assert_eq!(
+            open_cluster_change(&as_evacuation(&restored), THEIRS),
+            None,
+            "the moves of an evacuation wait for the recovery"
+        );
+        assert_eq!(
+            open_cluster_change(&as_evacuation(&fresh), THEIRS),
+            Some(1),
+            "before a restore an evacuation can end"
+        );
+    }
+
+    #[test]
+    fn given_a_recovery_mark_when_a_check_cannot_read_the_identity_should_keep_it() {
+        let bus = SpyBus::default();
+        let shard = test_shard(&bus, 0, 3, 1);
+        let streams = shard.plane.metadata().mux_stm.streams();
+        let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
+        let mut checker = IdentityChecker::new(
+            MemoryStore::new(),
+            layout(),
+            0,
+            ROSTER,
+            Duration::from_secs(5),
+            Some(recovery_of(THEIRS)),
+        );
+        let unread = || {
+            [
+                IdentityCheck::Unreachable(ObjectStoreError::Transport("down".to_owned())),
+                IdentityCheck::Refused(ObjectStoreError::Auth("denied".to_owned())),
+            ]
+        };
+
+        checker.mark_recovery(&IdentityCheck::Foreign(Some(THEIRS)), streams, &frontier);
+        assert!(frontier.origin_recovery_pending());
+        for check in unread() {
+            checker.mark_recovery(&check, streams, &frontier);
+            assert!(frontier.origin_recovery_pending(), "{check:?}");
+        }
+        checker.mark_recovery(
+            &IdentityCheck::Verified { claimed: false },
+            streams,
+            &frontier,
+        );
+        assert!(!frontier.origin_recovery_pending());
+        for check in unread() {
+            checker.mark_recovery(&check, streams, &frontier);
+            assert!(!frontier.origin_recovery_pending(), "{check:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_recovery_that_failed_for_good_when_marking_should_wait_only_for_its_restored_topics()
+    {
+        let shard = server_shard();
+        let mux_stm = &shard.plane.metadata().mux_stm;
+        let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
+        let mut checker = IdentityChecker::new(
+            MemoryStore::new(),
+            layout(),
+            0,
+            ROSTER,
+            Duration::from_secs(5),
+            Some(recovery_of(THEIRS)),
+        );
+        checker.recovery_refused = true;
+        let theirs = IdentityCheck::Foreign(Some(THEIRS));
+
+        checker.mark_recovery(&theirs, mux_stm.streams(), &frontier);
+        assert!(!frontier.origin_recovery_pending());
+
+        restore(&shard, THEIRS);
+        checker.mark_recovery(&theirs, mux_stm.streams(), &frontier);
+        assert!(frontier.origin_recovery_pending());
+    }
+
+    /// Before a check reads the identity, as after a restart while the store
+    /// is down, a node assumes the recovery it is told to run, and one that
+    /// restored topics and did not finish.
+    #[compio::test]
+    async fn given_no_check_read_the_identity_when_stepping_should_assume_a_named_or_unfinished_recovery()
+     {
+        let shard = server_shard();
+        let metadata = shard.plane.metadata();
+        let frontier = metadata.applied_frontier();
+        let checker = |recovery| {
+            IdentityChecker::new(
+                SilentStore,
+                layout(),
+                0,
+                ROSTER,
+                Duration::from_millis(10),
+                recovery,
+            )
+        };
+        let mut named = checker(Some(recovery_of(THEIRS)));
+        let mut unnamed = checker(None);
+
+        assert_eq!(named.step(&shard).await, CLUSTER_UID_WAIT, "no check runs");
+        assert!(frontier.origin_recovery_pending());
+        unnamed.step(&shard).await;
+        assert!(!frontier.origin_recovery_pending());
+
+        restore(&shard, THEIRS);
+        unnamed.step(&shard).await;
+        assert!(frontier.origin_recovery_pending(), "an unfinished restore");
+
+        let finish = ShadowTopicRequest::FinishRecovery {
+            source: ShadowStream {
+                origin: "dc-a".to_owned(),
+                cluster_uid: THEIRS,
+                stream_id: 0,
+            },
+        };
+        let reply = metadata
+            .mux_stm
+            .update(prepare_message(
+                Operation::ShadowTopic,
+                1,
+                3,
+                &finish.to_bytes(),
+            ))
+            .unwrap();
+        assert_eq!(reply.code, 0, "{reply:?}");
+        unnamed.step(&shard).await;
+        assert!(!frontier.origin_recovery_pending(), "a finished restore");
+
+        frontier.set_origin_recovery_pending(true);
+        unnamed.identity_read = true;
+        unnamed.step(&shard).await;
+        assert!(
+            frontier.origin_recovery_pending(),
+            "a check that read the identity decides"
+        );
     }
 
     #[test]

@@ -344,6 +344,7 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case clusterImportNotEmpty = 15062
     case clusterMigrationReceiptMismatch = 15063
     case clusterImportSignatureInvalid = 15064
+    case clusterOriginRecoveryPending = 15065
 }
 
 extension IggyErrorCode {
@@ -667,6 +668,7 @@ extension IggyErrorCode {
         case .clusterImportNotEmpty: "cluster_import_not_empty"
         case .clusterMigrationReceiptMismatch: "cluster_migration_receipt_mismatch"
         case .clusterImportSignatureInvalid: "cluster_import_signature_invalid"
+        case .clusterOriginRecoveryPending: "cluster_origin_recovery_pending"
         }
     }
 }

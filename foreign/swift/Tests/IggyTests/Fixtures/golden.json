@@ -960,7 +960,8 @@
     "15061": "cluster_migration_unsupported_profile",
     "15062": "cluster_import_not_empty",
     "15063": "cluster_migration_receipt_mismatch",
-    "15064": "cluster_import_signature_invalid"
+    "15064": "cluster_import_signature_invalid",
+    "15065": "cluster_origin_recovery_pending"
   },
   "vectors": {
     "cluster.members.request": "0000640000000000",

@@ -177,6 +177,24 @@ pub enum OriginRecoveryError {
     Unrestorable(TopicKey),
 }
 
+impl OriginRecoveryError {
+    /// Whether every later attempt stops the same way until an operator
+    /// changes the store, the metadata or the configuration.
+    #[must_use]
+    pub const fn needs_operator(&self) -> bool {
+        matches!(
+            self,
+            Self::OtherOrigin { .. }
+                | Self::UndecodableTopic { .. }
+                | Self::Manifest { .. }
+                | Self::NotEmpty(_)
+                | Self::RecoveredByAnother(_)
+                | Self::InvalidRecord
+                | Self::Unrestorable(_)
+        )
+    }
+}
+
 /// The machine-readable summary of one recovery, stored next to its record.
 #[derive(Debug, Clone, Serialize)]
 pub struct RecoveryReport {
