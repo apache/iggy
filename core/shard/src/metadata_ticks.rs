@@ -551,7 +551,7 @@ where
             .heartbeat_schedule()
             .is_grid_tick(self.shard_ticks.get());
         let actions = consensus.tick_with_grid(PlaneKind::Metadata, false, grid_tick, false);
-        if !consensus.is_primary() || !primary_rebalance::consensus_ready(consensus) {
+        if !primary_rebalance::coordinator_ready(consensus) {
             self.primary_rebalance.borrow_mut().reset_authority();
         }
 
@@ -594,6 +594,7 @@ where
         self.tick_metadata_primary_handoff().await;
 
         self.advance_pending_metadata_view().await;
+        metadata.refresh_applied_settled_primary_hint();
 
         // Level-triggered gap detector, the metadata twin of the one in
         // `tick_partitions`, and starvable in exactly the same way:

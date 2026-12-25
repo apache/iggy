@@ -90,7 +90,6 @@ use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::Frozen;
-use server_common::sharding::IggyNamespace;
 use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 
@@ -123,6 +122,8 @@ mod plane;
 mod replication;
 mod segments;
 mod state_transfer;
+
+pub use placement_admission::{MovesInflight, PartitionPlacementView, PartitionPrimaryTransfer};
 
 // The writer retains this gate after caller cancellation, until the rename is durable.
 static SNAPSHOT_IO: Mutex<()> = Mutex::new(());
@@ -264,41 +265,6 @@ fn freeze_client_reply(
     message: Message<GenericHeader>,
 ) -> server_common::iobuf::Frozen<{ server_common::MESSAGE_ALIGN }> {
     message.into_frozen()
-}
-
-/// Last locally observed normal view of one committed partition incarnation.
-/// Absence of a newer report preserves this view; it is not a health signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PartitionPlacementView {
-    /// The stream, topic and partition ids of the partition.
-    pub namespace: IggyNamespace,
-    /// [`Partition::created_revision`](crate::stm::stream::Partition::created_revision)
-    /// of the incarnation that this view belongs to.
-    pub created_revision: u64,
-    /// The epoch of the voter set that leads `view`. Only views of the
-    /// committed epoch count, since a sealed source keeps changing views.
-    pub configuration_epoch: u64,
-    /// The newest normal view that this replica saw in the consensus group of
-    /// the partition.
-    pub view: u32,
-}
-
-/// One suggested transfer, fenced by the observed view, epoch and committed incarnation.
-/// Execution must separately confirm source and target partition readiness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PartitionPrimaryTransfer {
-    /// The stream, topic and partition ids of the partition to move.
-    pub namespace: IggyNamespace,
-    /// The committed incarnation that the suggestion is for.
-    pub created_revision: u64,
-    /// The epoch of the voter set that leads `view`, as the placement view of
-    /// the partition reported it.
-    pub configuration_epoch: u64,
-    /// The observed view of the current primary. A group that moved past it
-    /// makes the suggestion stale.
-    pub view: u32,
-    /// The replica id of the member that is to become the primary.
-    pub target: u8,
 }
 
 /// Read access to the users and streams state machines of the metadata mux,
@@ -2287,6 +2253,7 @@ where
             self.applied_frontier
                 .record_recovery_revision(self.mux_stm.streams().read(|inner| inner.revision));
             self.advance_applied_frontier(consensus.commit_min());
+            self.refresh_applied_settled_primary_hint();
         }
     }
 }

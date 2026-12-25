@@ -643,13 +643,13 @@ pub enum MetadataSubmit {
         /// Gets the commit op, or `None` on a transient submit failure.
         reply: Sender<Option<u64>>,
     },
-    /// A peer shard asks whether the local metadata consensus considers
-    /// this node the normal-status primary. Non-metadata shards have
+    /// A peer shard asks whether this node is the metadata primary and
+    /// applied the log it inherited. Non-metadata shards have
     /// `consensus: None` and cannot answer this locally; shard 0 reads
-    /// its consensus state and replies. Used by the ext-auth guard to
-    /// allow callouts only on the primary in normal status.
-    IsMetadataPrimary {
-        /// Gets `true` when this node is the normal-status metadata primary.
+    /// its consensus state and replies. Used by the ext-auth guard, which
+    /// must not send out a credential that an unapplied op makes local.
+    IsAppliedSettledPrimary {
+        /// Gets `true` when this node is the applied settled metadata primary.
         reply: Sender<bool>,
     },
     /// A home shard asks what shard 0 observes of the metadata group, for a
@@ -3031,11 +3031,15 @@ where
     /// plane would alias; one sweep stale at worst.
     partition_repairs_inflight: Cell<usize>,
 
-    /// Partitions of this shard whose view change runs or whose primary
-    /// transfer waits for its drain, whoever started it. Republished by every
-    /// partition sweep, which visits each of them, and incremented as a
-    /// handoff starts one, for [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`].
-    partition_view_moves_inflight: Cell<usize>,
+    /// The pace of the view changes of this shard, in three parts. The first
+    /// counts the partitions whose view change runs or whose primary transfer
+    /// waits for its drain, whoever started it, for
+    /// [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`]. Every partition sweep
+    /// republishes it, and a handoff or a coordinator grant that starts a
+    /// transfer adds one. The second counts the transfers started since the
+    /// last tick, for [`PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`]. The third
+    /// queues the grants that wait for a later tick.
+    partition_view_moves: RefCell<primary_rebalance::ViewMoves>,
 
     /// Live gap debounce in consensus ticks: how long a group holds a hole
     /// before the tick opens a repair session for it. Shared by both planes.
@@ -4085,7 +4089,8 @@ const PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX: usize = 4;
 ///
 /// The concurrency half of the pair: the rate cap above cannot see how fast
 /// the I/O lane finishes view changes. View changes that a peer or a primary
-/// transfer started count too, and nothing here delays them.
+/// transfer started count too. Primary transfers start only below a lower
+/// limit and at the rate above, so failover votes keep room.
 ///
 /// A view change stops counting once this replica votes to leave it
 /// ([`consensus::VsrConsensus::view_change_in_flight`]). A group that lost
