@@ -19,8 +19,8 @@ use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_start_view_change};
 use crate::{
     AuthorizedTransition, ConfigurationEpoch, EvictionContext, GroupAuthority, GroupConfiguration,
-    GroupRole, Learner, LearnerSet, LocalPipeline, RestoredRole, VsrState, build_eviction_message,
-    target_view_after,
+    GroupRole, Learner, LearnerSet, LocalPipeline, RecoveryReply, RestoredRole, VsrState,
+    build_eviction_message, target_view_after,
 };
 use iggy_binary_protocol::{ConsensusHeader, EvictionReason};
 use iggy_common::StorageIncarnation;
@@ -888,4 +888,34 @@ fn given_a_learner_when_evicting_a_client_should_build_a_valid_frame() {
     );
     assert_eq!(header.reason, EvictionReason::NoSession);
     assert!(header.validate().is_ok());
+}
+
+/// Node 2 is lost and the target replaces it with node 3, which never held it
+/// as a voter and so never retires it.
+#[test]
+fn given_a_lost_voter_request_when_the_target_replaces_that_voter_should_bind() {
+    const LOST: u8 = 2;
+    let consensus = voter(1, &[0, 1, LOST]);
+    consensus.set_incarnation(7);
+    consensus.set_retirement_requests(1 << LOST);
+    consensus.require_recovery_view();
+    consensus
+        .enter_configuration_in_place(target_configuration(&[0, 1, 3]), 2)
+        .expect("enter");
+    assert!(consensus.awaits_recovery_view());
+    for member in [0, 2] {
+        consensus.record_recovery_view(RecoveryReply {
+            member,
+            view: 2,
+            trusted: true,
+            history: CopyHistory::Recorded,
+            unserved: false,
+            retired: 0,
+        });
+    }
+    assert!(
+        !consensus.awaits_recovery_view(),
+        "both voters of the target answered, still awaited: {:#b}",
+        consensus.recovery_view_awaited()
+    );
 }
