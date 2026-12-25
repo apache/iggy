@@ -18,7 +18,11 @@
 //! The second question to the peers of a `geo_link` partition, after its
 //! tail was taken and before the record fences the retired cluster.
 
+use std::cell::Cell;
+use std::task::Poll;
+
 use futures::executor::block_on;
+use futures::future::poll_fn;
 use iggy_object_store::MemoryStore;
 use partitions::TailPage;
 
@@ -52,15 +56,50 @@ fn holds(end: u64) -> PeerAnswer {
     }
 }
 
+fn prefix(partition_id: u64) -> ObjectPrefix {
+    ObjectPrefix {
+        stream_id: 1,
+        topic_id: 2,
+        partition_id,
+        created_revision: 7,
+    }
+}
+
+fn walk() -> StoreWalk {
+    StoreWalk {
+        trim_point: None,
+        segments: Vec::new(),
+        stopped_at: None,
+        left_out: 0,
+    }
+}
+
+/// The tail of the partition `prefix` past a store that holds nothing.
+fn target(prefix: ObjectPrefix) -> TailTarget {
+    TailTarget {
+        shadow: GetShadowPartitionRequest {
+            origin: "dc-a".to_owned(),
+            stream_id: prefix.stream_id,
+            topic_id: prefix.topic_id,
+            created_revision: prefix.created_revision,
+            origin_cluster_uid: RETIRED,
+            successor_cluster_uid: SUCCESSOR,
+            partition_id: u32::try_from(prefix.partition_id).unwrap(),
+        },
+        store_end: 0,
+    }
+}
+
 /// A partition whose store holds nothing, with a tail up to [`CUTOVER`]
 /// taken from [`PEER`], which held up to there when the probe asked.
 fn linked() -> LinkedRecovery {
-    let prefix = ObjectPrefix {
-        stream_id: 1,
-        topic_id: 2,
-        partition_id: 0,
-        created_revision: 7,
-    };
+    linked_of(0, vec![(PEER.to_owned(), holds(CUTOVER))])
+}
+
+/// [`linked`] for the partition `partition_id`, whose peers gave `peers`
+/// at the first question.
+fn linked_of(partition_id: u64, peers: Vec<(String, PeerAnswer)>) -> LinkedRecovery {
+    let prefix = prefix(partition_id);
     LinkedRecovery {
         plan: LinkRecoveryPlan {
             retired_cluster_uid: RETIRED,
@@ -75,28 +114,26 @@ fn linked() -> LinkedRecovery {
                 crc32c: 0,
             }],
         },
-        walk: StoreWalk {
-            trim_point: None,
-            segments: Vec::new(),
-            stopped_at: None,
-            left_out: 0,
-        },
-        target: TailTarget {
-            shadow: GetShadowPartitionRequest {
-                origin: "dc-a".to_owned(),
-                stream_id: prefix.stream_id,
-                topic_id: prefix.topic_id,
-                created_revision: prefix.created_revision,
-                origin_cluster_uid: RETIRED,
-                successor_cluster_uid: SUCCESSOR,
-                partition_id: 0,
-            },
-            store_end: 0,
-        },
-        peers: vec![(PEER.to_owned(), holds(CUTOVER))],
+        walk: walk(),
+        target: target(prefix),
+        peers,
         tail_from: Some(PEER.to_owned()),
         link_loss_accepted: false,
     }
+}
+
+/// Return pending once, so that the other questions of a pass start.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|context| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Ask the peer of [`linked`] again, which answers `answer`, and fence the
@@ -161,9 +198,20 @@ fn given_a_peer_whose_loss_the_operator_accepts_when_asking_again_should_store_t
         first: CUTOVER + 10,
         end: CUTOVER + 20,
     };
-    for answer in [
-        gap_past_the_cutover,
-        PeerAnswer::NoAnswer("unreachable".to_owned()),
+    for (answer, end, reason) in [
+        (
+            gap_past_the_cutover,
+            Some(CUTOVER + 20),
+            format!(
+                "its shadow goes on at {}, above the store's end",
+                CUTOVER + 10
+            ),
+        ),
+        (
+            PeerAnswer::NoAnswer("unreachable".to_owned()),
+            None,
+            "unreachable".to_owned(),
+        ),
     ] {
         let store = MemoryStore::new();
         let waits = ask_again(&recovery(false), &store, &answer);
@@ -176,8 +224,160 @@ fn given_a_peer_whose_loss_the_operator_accepts_when_asking_again_should_store_t
         let report = ask_again(&recovery(true), &store, &answer).unwrap();
 
         assert_eq!(stored_cutover(&store), Some(CUTOVER), "{answer:?}");
-        assert!(report.linked_partitions[0].link_loss_accepted, "{answer:?}");
+        let partition = &report.linked_partitions[0];
+        assert!(partition.link_loss_accepted, "{answer:?}");
+        assert_eq!(partition.peers[0].end, end, "{answer:?}");
+        assert_eq!(
+            partition.peers[0].reason.as_deref(),
+            Some(reason.as_str()),
+            "the report tells why the recovery went on without the peer"
+        );
     }
+}
+
+#[test]
+fn given_many_partitions_and_a_silent_peer_whose_loss_the_first_question_accepted_when_asking_again_should_ask_them_at_once_and_that_peer_until_it_fails()
+ {
+    const SILENT: &str = "dc-c";
+    const PARTITIONS: usize = 3 * ASK_AGAIN_AT_ONCE;
+    let mut linked: Vec<LinkedRecovery> = (0..PARTITIONS as u64)
+        .map(|partition_id| {
+            linked_of(
+                partition_id,
+                vec![
+                    (PEER.to_owned(), holds(CUTOVER)),
+                    (
+                        SILENT.to_owned(),
+                        PeerAnswer::NoAnswer("unreachable".to_owned()),
+                    ),
+                ],
+            )
+        })
+        .collect();
+    let in_flight = Cell::new(0_usize);
+    let most_in_flight = Cell::new(0_usize);
+    let asked = RefCell::new(BTreeMap::<String, usize>::new());
+    let store = MemoryStore::new();
+    let layout = KeyLayout::new("iggy").unwrap();
+
+    let report = block_on(recovery(true).confirm_and_fence(
+        (&store, &layout),
+        (SUCCESSOR, IggyTimestamp::from(1)),
+        (&FreshScan::default(), &[]),
+        (&[], &mut linked),
+        async |origin: &str, _: &TailTarget| {
+            *asked.borrow_mut().entry(origin.to_owned()).or_default() += 1;
+            in_flight.set(in_flight.get() + 1);
+            most_in_flight.set(most_in_flight.get().max(in_flight.get()));
+            yield_now().await;
+            in_flight.set(in_flight.get() - 1);
+            if origin == SILENT {
+                PeerAnswer::NoAnswer("timed out".to_owned())
+            } else {
+                holds(CUTOVER)
+            }
+        },
+    ))
+    .unwrap();
+
+    assert!(
+        (2..=ASK_AGAIN_AT_ONCE).contains(&most_in_flight.get()),
+        "{} questions at once",
+        most_in_flight.get()
+    );
+    let asked = asked.into_inner();
+    assert_eq!(asked[PEER], PARTITIONS);
+    assert!(
+        asked[SILENT] <= ASK_AGAIN_AT_ONCE,
+        "the silent peer was asked {} times",
+        asked[SILENT]
+    );
+    assert_eq!(stored_cutover(&store), Some(CUTOVER));
+    assert_eq!(report.linked_partitions.len(), PARTITIONS);
+    for partition in &report.linked_partitions {
+        assert!(partition.link_loss_accepted);
+        assert!(partition.peers[1].reason.is_some());
+    }
+}
+
+#[test]
+fn given_recorded_pullers_of_several_topics_without_link_settings_when_checking_should_name_every_record_in_one_error()
+ {
+    let layout = KeyLayout::new("iggy").unwrap();
+    let topic = |topic_id| TopicKey {
+        stream_id: 1,
+        topic_id,
+        created_revision: 7,
+    };
+    let pullers = BTreeMap::from([
+        (topic(1), vec![PEER.to_owned(), "dc-c".to_owned()]),
+        (topic(2), vec!["dc-c".to_owned(), "dc-d".to_owned()]),
+    ]);
+
+    let refused = refuse_unlinked_pullers(&layout, &pullers, |origin| origin == PEER);
+
+    let Err(OriginRecoveryError::UnlinkedPullers { records }) = refused else {
+        panic!("{refused:?}");
+    };
+    for (key, origin) in [(topic(1), "dc-c"), (topic(2), "dc-c"), (topic(2), "dc-d")] {
+        assert!(
+            records.contains(&layout.puller_key(&key, origin)),
+            "{records}"
+        );
+    }
+    assert!(!records.contains(&layout.puller_key(&topic(1), PEER)));
+    assert!(refuse_unlinked_pullers(&layout, &pullers, |_| true).is_ok());
+}
+
+#[test]
+fn given_the_answers_of_the_probes_when_renewing_their_fence_should_ask_each_peer_that_may_hold_a_shadow_once()
+ {
+    let not_held = PeerAnswer::Holds {
+        end: 0,
+        shadow: None,
+    };
+    let probed = |partition_id, peers: Vec<(&str, PeerAnswer)>| ProbedPartition {
+        prefix: prefix(partition_id),
+        walk: walk(),
+        target: target(prefix(partition_id)),
+        peers: peers
+            .into_iter()
+            .map(|(origin, answer)| (origin.to_owned(), answer))
+            .collect(),
+        choice: TailChoice::Nothing,
+    };
+    let probed = [
+        probed(
+            0,
+            vec![
+                (PEER, not_held.clone()),
+                ("dc-c", holds(CUTOVER)),
+                ("dc-d", not_held.clone()),
+            ],
+        ),
+        probed(
+            1,
+            vec![
+                (PEER, holds(CUTOVER)),
+                ("dc-c", holds(CUTOVER)),
+                ("dc-d", not_held),
+            ],
+        ),
+        probed(
+            2,
+            vec![("dc-e", PeerAnswer::NoAnswer("unreachable".to_owned()))],
+        ),
+    ];
+
+    let questions = renewal_questions(&probed);
+
+    assert_eq!(
+        questions
+            .iter()
+            .map(|(origin, question)| (origin.as_str(), question.partition_id))
+            .collect::<Vec<_>>(),
+        vec![("dc-c", 0), (PEER, 1), ("dc-e", 2)]
+    );
 }
 
 #[test]

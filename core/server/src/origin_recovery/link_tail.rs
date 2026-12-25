@@ -36,17 +36,19 @@
 //!
 //! Every node of a peer hears the question, and a node that reads the
 //! retired cluster's bucket takes nothing more from it into the shadows of
-//! that cluster for a while, see [`shard::peers::RECOVERY_PROBE_FENCE`]. The
-//! recovery asks again before it stores its record, see [`confirmation`]: a
-//! shadow that moved past the cutover since stops the attempt.
+//! that cluster for a while, see [`RECOVERY_PROBE_FENCE`]. The recovery asks
+//! again while it pulls the tails, see [`FenceRenewal`], and before it
+//! stores its record, see [`confirmation`]: a shadow that moved past the
+//! cutover since stops the attempt.
 //!
 //! A read tells only what the shadow committed, and a batch its primary
 //! prepared can commit after the recovery. A node whose copy holds such a
-//! batch does not name the shadow, so the recovery takes the end of a read
-//! only from a node that named it, see [`answer_of_served`].
+//! batch does not name the shadow, so the end of a read at a node that did
+//! not name it is only where the shadow ends at least, see
+//! [`answer_of_served`].
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iggy_binary_protocol::codes::GET_SHADOW_PARTITION_CODE;
 use iggy_binary_protocol::linked::carries_linked_flags;
@@ -61,13 +63,22 @@ use peer_link::{
     ServedPartition,
 };
 use shard::peer_links::PeerLinks;
+use shard::peers::RECOVERY_PROBE_FENCE;
 
 /// The most bytes of one read of a shadow partition.
 const READ_BYTES: u32 = 4 * 1024 * 1024;
 /// The most messages of one read of a shadow partition.
 const READ_COUNT: u32 = 100_000;
+/// The messages of the read that tells where a shadow ends. Its reply
+/// carries where the partition ends whatever it returns, and the first
+/// batch tells whether the shadow continues the log.
+const PROBE_COUNT: u32 = 1;
 /// The consumer the reads name. They store no offset.
 const READ_CONSUMER: u32 = 1;
+/// How long after its last questions a [`FenceRenewal`] asks the peers
+/// again. What is left of [`RECOVERY_PROBE_FENCE`] covers the read of a
+/// tail or the store of its page that runs when the time is up.
+const RENEW_AFTER: Duration = RECOVERY_PROBE_FENCE.saturating_sub(Duration::from_mins(5));
 
 /// The partition of a retired `geo_link` topic whose tail a recovery reads.
 #[derive(Debug, Clone)]
@@ -89,21 +100,21 @@ pub(super) struct ShadowPartition {
 }
 
 impl TailTarget {
-    fn request(&self, shadow: ShadowPartition, start: u64, max_bytes: u32) -> FetchRequest {
+    fn request(&self, shadow: ShadowPartition, start: u64, count: u32) -> FetchRequest {
         FetchRequest {
             consumer: WireConsumer::consumer(WireIdentifier::numeric(READ_CONSUMER)),
             stream_id: WireIdentifier::numeric(shadow.stream_id),
             topic_id: WireIdentifier::numeric(shadow.topic_id),
             wait: Duration::ZERO,
             min_count: 1,
-            count: READ_COUNT,
-            max_bytes,
+            count,
+            max_bytes: READ_BYTES,
             auto_commit: false,
             metadata_op: 0,
             targets: vec![FetchTarget {
                 partition_id: self.shadow.partition_id,
                 start: FetchStart::Offset(start),
-                max_bytes,
+                max_bytes: READ_BYTES,
                 incarnation: Some(shadow.incarnation),
                 owner_generation: 0,
             }],
@@ -121,6 +132,15 @@ pub(super) enum PeerAnswer {
         end: u64,
         shadow: Option<ShadowPartition>,
     },
+    /// The shadow holds every offset from the store's end up to `end`,
+    /// exclusive, and may hold more past it, for `reason`: the node that
+    /// served the read did not name the shadow, so batches that it did not
+    /// commit yet can commit past `end`.
+    HoldsAtLeast {
+        end: u64,
+        shadow: ShadowPartition,
+        reason: String,
+    },
     /// The shadow's first offset past the store's end is `first`, above it,
     /// so it cannot continue the log, and it holds offsets up to `end`,
     /// exclusive.
@@ -130,12 +150,28 @@ pub(super) enum PeerAnswer {
     NoAnswer(String),
 }
 
+impl PeerAnswer {
+    /// Where the shadow holds offsets from the store's end on, up to the
+    /// end, exclusive, that the recovery can read as a tail. `None` for an
+    /// answer that names no shadow that continues the log.
+    pub(super) const fn tail(&self) -> Option<(u64, ShadowPartition)> {
+        match self {
+            Self::Holds {
+                end,
+                shadow: Some(shadow),
+            }
+            | Self::HoldsAtLeast { end, shadow, .. } => Some((*end, *shadow)),
+            Self::Holds { shadow: None, .. } | Self::Gap { .. } | Self::NoAnswer(_) => None,
+        }
+    }
+}
+
 /// Where a recovery takes the tail of a partition from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TailChoice {
     /// From the peer at this index, up to `end`, exclusive. With
-    /// `loss_accepted`, a peer may hold offsets past `end`, and the operator
-    /// accepts their loss.
+    /// `loss_accepted`, a peer may hold offsets past `end`, that one too,
+    /// and the operator accepts their loss.
     Pull {
         peer: usize,
         end: u64,
@@ -152,16 +188,16 @@ pub(super) enum TailChoice {
 
 /// The peer that holds the most past `store_end`, the first of them in the
 /// order of `answers` on a tie, once no peer may hold more than it: every
-/// peer answered, and no shadow that cannot continue the log goes on past
-/// it. See [`TailChoice`].
+/// peer answered, no shadow may hold batches that commit later, and no
+/// shadow that cannot continue the log goes on past it. See [`TailChoice`].
 pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: bool) -> TailChoice {
     let mut best: Option<(usize, u64)> = None;
     for (peer, answer) in answers.iter().enumerate() {
-        if let PeerAnswer::Holds { end, .. } = answer
-            && *end > store_end
-            && best.is_none_or(|(_, longest)| *end > longest)
+        if let Some((end, _)) = answer.tail()
+            && end > store_end
+            && best.is_none_or(|(_, longest)| end > longest)
         {
-            best = Some((peer, *end));
+            best = Some((peer, end));
         }
     }
     let cutover = best.map_or(store_end, |(_, end)| end);
@@ -170,7 +206,7 @@ pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: b
         || answers.iter().any(|answer| match answer {
             PeerAnswer::Holds { .. } => false,
             PeerAnswer::Gap { end, .. } => *end > cutover,
-            PeerAnswer::NoAnswer(_) => true,
+            PeerAnswer::HoldsAtLeast { .. } | PeerAnswer::NoAnswer(_) => true,
         });
     match best {
         _ if unsettled && !accept_link_loss => TailChoice::Wait,
@@ -189,9 +225,9 @@ pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: b
 pub(super) enum Confirmation {
     /// The shadow holds nothing past the cutover.
     Holds,
-    /// The peer gave no answer, or its shadow cannot continue the log and
-    /// goes on past the cutover, and the operator accepts the loss of what
-    /// it holds.
+    /// The peer gave no answer, or its shadow may hold batches that commit
+    /// later, or it cannot continue the log and goes on past the cutover,
+    /// and the operator accepts the loss of what it holds past the cutover.
     LossAccepted,
     /// The shadow continues the log past the cutover, or it may hold
     /// offsets past it whose loss the operator does not accept.
@@ -207,10 +243,12 @@ pub(super) const fn confirmation(
     accept_link_loss: bool,
 ) -> Confirmation {
     let settled = match answer {
-        PeerAnswer::Holds { end, .. } if *end > cutover => return Confirmation::Moved,
+        PeerAnswer::Holds { end, .. } | PeerAnswer::HoldsAtLeast { end, .. } if *end > cutover => {
+            return Confirmation::Moved;
+        }
         PeerAnswer::Holds { .. } => true,
         PeerAnswer::Gap { end, .. } => *end <= cutover,
-        PeerAnswer::NoAnswer(_) => false,
+        PeerAnswer::HoldsAtLeast { .. } | PeerAnswer::NoAnswer(_) => false,
     };
     match (settled, accept_link_loss) {
         (true, _) => Confirmation::Holds,
@@ -252,7 +290,7 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
                 topic_id,
                 incarnation,
             };
-            let request = target.request(shadow, target.store_end, READ_BYTES);
+            let request = target.request(shadow, target.store_end, PROBE_COUNT);
             match verified.link().fetch_served(&request).await {
                 Ok(partitions) => partitions.first().map_or_else(
                     || PeerAnswer::NoAnswer("the peer answered for no partition".to_owned()),
@@ -277,6 +315,56 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
     }
 }
 
+/// The questions that a recovery asks the peers again while it pulls the
+/// tails, so that no shadow takes more of the retired cluster from its
+/// bucket once the fence of the probes would lapse: a tail past a damaged
+/// segment of the store can take longer to pull than the fence lasts, and
+/// a shadow that passes the cutover meanwhile costs the attempt.
+#[derive(Debug)]
+pub(super) struct FenceRenewal {
+    /// The peer and the shadow partition to ask it about, one for each peer.
+    questions: Vec<(String, GetShadowPartitionRequest)>,
+    asked_at: Instant,
+}
+
+impl FenceRenewal {
+    /// The renewal of `questions`, which the probes asked just now.
+    pub(super) fn new(questions: Vec<(String, GetShadowPartitionRequest)>) -> Self {
+        Self {
+            questions,
+            asked_at: Instant::now(),
+        }
+    }
+
+    /// Whether the questions are due at `now`, see [`RENEW_AFTER`].
+    fn due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.asked_at) >= RENEW_AFTER
+    }
+
+    /// Ask each peer its question again once it is due. Each node of the
+    /// peer that holds the shadow notes the question, whatever it answers,
+    /// so the answers are left unread.
+    pub(super) async fn keep(&mut self, links: &PeerLinks) {
+        let now = Instant::now();
+        if !self.due(now) {
+            return;
+        }
+        self.asked_at = now;
+        for (origin, question) in &self.questions {
+            let Ok(verified) = links.verified(origin).await else {
+                continue;
+            };
+            let asked: Result<Vec<NodeReply>, LinkError> = verified
+                .link()
+                .call_each_node(GET_SHADOW_PARTITION_CODE, |_| question.clone())
+                .await;
+            if let Err(error) = asked {
+                links.note_failure(origin, &error);
+            }
+        }
+    }
+}
+
 /// What one node of a peer answered to the question where it holds a
 /// shadow, by the node's client address.
 type NodeReply = (SocketAddr, Result<ShadowPartitionResponse, LinkError>);
@@ -294,8 +382,11 @@ enum HeldError {
 /// of each. A node that holds it answers for the peer, so a node whose
 /// metadata lags cannot hide it from a node that answers. The peer holds
 /// none when no node refused the question and one node at least says so,
-/// also when the others could not be reached: a node that lags then hides
-/// a shadow that only the unreached nodes name.
+/// also when the others could not be reached: the question carries the
+/// session op of the link, the highest metadata commit that the link saw
+/// of the peer, and a node whose metadata is behind it refuses the
+/// question, so a node that answers knows every shadow that the peer
+/// committed up to there.
 ///
 /// # Errors
 /// [`HeldError::Disagree`] when two nodes name different shadows, else the
@@ -346,16 +437,16 @@ pub(super) enum PullError {
 
 /// Read the batches of `shadow`, the shadow of `target` in the peer
 /// `origin`, from the store's end up to `end`, whole and verified, back to
-/// back, and store them
-/// in the pages of `pages`, one page in memory at a time. Returns the pages,
-/// which hold every offset up to `end` at least.
+/// back, and store them in the pages of `pages`, one page in memory at a
+/// time, with `renewal` kept before each read. Returns the pages, which
+/// hold every offset up to `end` at least.
 ///
 /// # Errors
 /// See [`PullError`]. A shadow that gives less than `end` gives no tail: it
 /// held up to `end` when the probe asked, and a partition that restarts
 /// below it writes other messages at offsets that shadow holds.
 pub(super) async fn pull<S: ObjectStore>(
-    links: &PeerLinks,
+    (links, renewal): (&PeerLinks, &mut FenceRenewal),
     (origin, target): (&str, &TailTarget),
     (end, shadow): (u64, ShadowPartition),
     (store, layout): (&S, &KeyLayout),
@@ -368,7 +459,8 @@ pub(super) async fn pull<S: ObjectStore>(
     let mut read_at = target.store_end;
     let mut assembler = BatchAssembler::new();
     while pages.next_offset() < end {
-        let request = target.request(shadow, read_at, READ_BYTES);
+        renewal.keep(links).await;
+        let request = target.request(shadow, read_at, READ_COUNT);
         let mut partitions = verified.link().fetch(&request).await.map_err(|error| {
             links.note_failure(origin, &error);
             PullError::Peer(error.to_string())
@@ -435,26 +527,52 @@ pub(super) async fn pull<S: ObjectStore>(
 /// named the shadow first. A node refuses to name it while its copy holds a
 /// batch that it prepared and did not commit, and the read of a primary
 /// that holds one reports only what committed, below a batch that can
-/// commit after the recovery.
+/// commit after the recovery. What such a read took is a tail the shadow
+/// holds at least, and the reason names the node and its reply.
 fn answer_of_served(
     replies: &[NodeReply],
     read: &ServedPartition,
     store_end: u64,
     shadow: ShadowPartition,
 ) -> PeerAnswer {
-    let named = read.node.is_some_and(|node| {
-        replies.iter().any(|(address, reply)| {
-            *address == node && matches!(reply, Ok(ShadowPartitionResponse::Held { .. }))
-        })
+    let reply = read.node.and_then(|node| {
+        replies
+            .iter()
+            .find(|(address, _)| *address == node)
+            .map(|(_, reply)| reply)
     });
-    if read.partition.status.is_ok() && !named {
-        return PeerAnswer::NoAnswer(
-            "the node that served the read of the shadow did not name it, so it may hold batches \
-             it did not commit"
-                .to_owned(),
-        );
+    let answer = answer_of(&read.partition, store_end, shadow);
+    if read.partition.status.is_err()
+        || matches!(reply, Some(Ok(ShadowPartitionResponse::Held { .. })))
+    {
+        return answer;
     }
-    answer_of(&read.partition, store_end, shadow)
+    let node = read
+        .node
+        .map_or_else(|| "of the peer".to_owned(), |node| node.to_string());
+    let reply = match reply {
+        Some(Ok(_)) => "it holds no such shadow".to_owned(),
+        Some(Err(error)) => format!("its answer: {error}"),
+        None => "it was not asked".to_owned(),
+    };
+    let reason = format!(
+        "the node {node} that served the read of the shadow did not name it ({reply}), so it may \
+         hold batches that it did not commit"
+    );
+    match answer {
+        PeerAnswer::Holds {
+            end,
+            shadow: Some(shadow),
+        } => PeerAnswer::HoldsAtLeast {
+            end,
+            shadow,
+            reason,
+        },
+        PeerAnswer::Holds { shadow: None, .. }
+        | PeerAnswer::HoldsAtLeast { .. }
+        | PeerAnswer::Gap { .. }
+        | PeerAnswer::NoAnswer(_) => PeerAnswer::NoAnswer(reason),
+    }
 }
 
 /// What the read of one partition of `shadow` says of it from `store_end`
@@ -555,6 +673,14 @@ mod tests {
         PeerAnswer::NoAnswer("unreachable".to_owned())
     }
 
+    fn holds_at_least(end: u64) -> PeerAnswer {
+        PeerAnswer::HoldsAtLeast {
+            end,
+            shadow: SHADOW,
+            reason: "a batch waits for its commit".to_owned(),
+        }
+    }
+
     #[test]
     fn given_peers_that_all_answered_when_choosing_should_pull_from_the_longest() {
         let answers = [
@@ -648,6 +774,8 @@ mod tests {
                     end: 160,
                 },
             ],
+            vec![holds_at_least(120), holds(110)],
+            vec![holds(120), holds_at_least(STORE_END)],
         ] {
             assert_eq!(
                 choose(&answers, STORE_END, false),
@@ -664,6 +792,17 @@ mod tests {
                 "{answers:?}"
             );
         }
+    }
+
+    #[test]
+    fn given_a_renewal_of_the_probes_when_time_passes_should_ask_again_before_the_fence_lapses() {
+        let renewal = FenceRenewal::new(Vec::new());
+        let asked = renewal.asked_at;
+
+        assert!(!renewal.due(asked));
+        assert!(!renewal.due(asked + RENEW_AFTER - Duration::from_secs(1)));
+        assert!(renewal.due(asked + RENEW_AFTER));
+        assert!(RENEW_AFTER + Duration::from_mins(4) < RECOVERY_PROBE_FENCE);
     }
 
     #[test]
@@ -755,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_read_at_a_node_that_did_not_name_the_shadow_when_judging_should_wait_for_what_it_did_not_commit()
+    fn given_a_read_at_a_node_that_did_not_name_the_shadow_when_judging_should_take_what_it_committed_only_with_the_loss_accepted()
      {
         // The primary of the shadow committed up to 110 and holds the
         // batches from 110 up to 120 prepared. It refuses to say where it
@@ -788,11 +927,37 @@ mod tests {
         };
 
         let at_primary = answer_of_served(&replies, &read(primary), STORE_END, SHADOW);
+        let PeerAnswer::HoldsAtLeast {
+            end,
+            shadow,
+            reason,
+        } = &at_primary
+        else {
+            panic!("{at_primary:?}");
+        };
+        assert_eq!((*end, *shadow), (110, SHADOW));
+        let refusal = LinkError::Transient(IggyError::TransientNotAccepted).to_string();
         assert!(
-            matches!(at_primary, PeerAnswer::NoAnswer(_)),
-            "{at_primary:?}"
+            reason.contains(&primary.to_string()) && reason.contains(&refusal),
+            "{reason}"
         );
-        assert_eq!(choose(&[at_primary], STORE_END, false), TailChoice::Wait);
+        assert_eq!(
+            choose(std::slice::from_ref(&at_primary), STORE_END, false),
+            TailChoice::Wait
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&at_primary), STORE_END, true),
+            TailChoice::Pull {
+                peer: 0,
+                end: 110,
+                loss_accepted: true
+            }
+        );
+        assert_eq!(
+            confirmation(&at_primary, 110, true),
+            Confirmation::LossAccepted
+        );
+        assert_eq!(confirmation(&at_primary, 110, false), Confirmation::Moved);
 
         let named = [(primary, Ok(held)), (backup, Ok(held))];
         assert_eq!(
@@ -814,12 +979,15 @@ mod tests {
                     "{settled:?}"
                 );
             }
-            assert_eq!(
-                confirmation(&holds(cutover + 1), cutover, accept_link_loss),
-                Confirmation::Moved
-            );
+            for past_the_cutover in [holds(cutover + 1), holds_at_least(cutover + 1)] {
+                assert_eq!(
+                    confirmation(&past_the_cutover, cutover, accept_link_loss),
+                    Confirmation::Moved,
+                    "{past_the_cutover:?}"
+                );
+            }
         }
-        for unsettled in [gap(cutover + 1), no_answer()] {
+        for unsettled in [gap(cutover + 1), no_answer(), holds_at_least(cutover)] {
             assert_eq!(
                 confirmation(&unsettled, cutover, false),
                 Confirmation::Moved,
@@ -846,6 +1014,8 @@ mod tests {
             (vec![holds(120), no_answer()], true),
             (vec![holds(STORE_END), gap_past_the_tail.clone()], true),
             (vec![no_answer(), gap_past_the_tail], true),
+            (vec![holds_at_least(120), holds(110)], true),
+            (vec![holds(120), holds_at_least(110)], true),
         ] {
             let cutover = match choose(&answers, STORE_END, accept_link_loss) {
                 TailChoice::Pull { end, .. } => end,

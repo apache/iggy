@@ -2131,25 +2131,31 @@ For each partition of each `geo_link` topic that the lost cluster held:
   for the peer. A node that reads the lost cluster's bucket takes nothing more of it into its
   shadows for 10 minutes, see
   [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket), so no shadow grows past
-  the cutover while the rebuilt cluster finishes. Once it took every tail, the recovery asks each
-  peer again before it stores its record. A shadow that now ends past the cutover, as one does
-  when batches on their way at the first question commit later, stops the attempt, and the next
-  check plans the partition again. So does a peer that no longer answers, or whose shadow now
-  starts above the segments' end and goes on past the cutover, unless
-  `recover_accept_link_loss` is set, which goes on without it as at the first question and
-  reports the loss. Each question starts the 10 minutes again, and the recovery stores its
-  record, restores the topics and claims the bucket after the second round, so a second round
-  that takes longer than 7 minutes stops the attempt too.
+  the cutover while the rebuilt cluster finishes. Each question starts the 10 minutes again, and
+  while the recovery pulls the tails it asks each peer again every 5 minutes, so a long pull, as
+  of a tail past a damaged segment, keeps the shadows where they were. Once it took every tail,
+  the recovery asks each peer again before it stores its record. A shadow that now ends past the
+  cutover, as one does when batches on their way at the first question commit later, stops the
+  attempt, and the next check plans the partition again. So does a peer that no longer answers,
+  or whose shadow now starts above the segments' end and goes on past the cutover, or may hold
+  batches that commit later, unless `recover_accept_link_loss` is set, which goes on without it
+  as at the first question and reports the loss with that answer. The recovery stores its record,
+  restores the topics and claims the bucket after the second round, so a second round that takes
+  longer than 7 minutes stops the attempt too. The second round asks 16 partitions at once, and
+  once a peer that gave no answer at the first question gives none again, it asks that peer no
+  more about the partitions that it gave no answer for at the first question.
 - **A read of a shadow tells only what it committed.** The primary of the shadow partition does not
   name the partition while it holds a batch of messages that it prepared and did not commit yet, or
   one that waits for room in its pipeline, or while it has not applied what its group committed
   before it took over, and neither does a node whose copy of the partition is not built yet. The
   other operations that the primary prepares, such as the stores of consumer offsets, hold nothing
-  back. The recovery takes where a shadow ends only from a read at a node that named it. So a
-  shadow whose primary holds such batches gives no answer until they commit or its group drops
-  them, as when its backups answer heartbeats and withhold their acknowledgements. The recovery
-  waits meanwhile as for a peer it cannot reach, so unless `recover_accept_link_loss` is set, a
-  batch that commits later is never past the cutover.
+  back. The end of a read at a node that did not name the shadow is only where the shadow ends at
+  least: such batches can commit past it, until they commit or its group drops them, as when its
+  backups answer heartbeats and withhold their acknowledgements. The recovery waits meanwhile as
+  for a peer it cannot reach, so unless `recover_accept_link_loss` is set, a batch that commits
+  later is never past the cutover. With it set, the recovery takes what such a shadow committed
+  as a tail like any other, and reports the loss of what commits past the cutover. The reason in
+  the report and the log names the node that served the read and its answer to the question.
 - **The origin and its peers need 0.10.1-edge.19 or later**, replica wire revision 26, before the
   origin loses its disks. Peers on 0.10.1-edge.16 or earlier neither refuse to name a shadow whose
   primary holds batches it did not commit, nor stop taking the lost cluster's segments from its
@@ -2219,11 +2225,11 @@ one starts from the position its peers hold.
    [How the link pulls](#how-the-link-pulls), also of those that the lost cluster had no settings
    for. The bucket records each such peer whose link account may create its `__link_` group, see
    [The position of the link and the retention of the origin](#the-position-of-the-link-and-the-retention-of-the-origin),
-   and the recovery waits for a recorded peer that it has no link settings for, and names the
-   peer and its record in the log. A peer whose link account may only read the topic is not
-   recorded, and without its link settings the recovery does not ask it. A recorded peer that
-   pulls the topic no more, as one whose hold you released, makes the recovery wait as well:
-   once it holds no shadow of the topic, delete its record
+   and the recovery waits for a recorded peer that it has no link settings for. Its log names the
+   record of each such peer, of every `geo_link` topic, in one error. A peer whose link account
+   may only read the topic is not recorded, and without its link settings the recovery does not
+   ask it. A recorded peer that pulls the topic no more, as one whose hold you released, makes
+   the recovery wait as well: once it holds no shadow of the topic, delete its record
    `<prefix>/meta/pullers/<stream_id>-<topic_id>-<created_revision>/<origin of the peer>`, and
    the next check goes on without it. If that leaves the topic no peer to ask, the recovery still
    waits: give it the link settings of a peer that answers, or set `recover_accept_link_loss`.
@@ -2363,8 +2369,8 @@ The report lists, per partition:
 | `segments_left_out`                     | Segments in the bucket that the walk did not take.                                                                                           |
 | `tail_from`                             | The peer whose shadow gave the tail. `null` without a tail.                                                                                  |
 | `cutover_through`                       | The last offset the partition holds. The next send takes the one after it.                                                                   |
-| `peers`                                 | Each peer asked: the end its shadow held at the first question, or why it gave no answer.                                                    |
-| `link_loss_accepted`                    | `recover_accept_link_loss` went on without a peer that `peers` gives a reason for, or without one that gave no such answer when asked again. |
+| `peers`                                 | Each peer asked: the end its shadow held and why it is not settled, at the first question, or at the second for a peer lost only then.       |
+| `link_loss_accepted`                    | `recover_accept_link_loss` went on without a peer that `peers` gives a reason for.                                                           |
 
 The reasons a batch is dropped: `lost_overlap` (a batch of a higher view, writer or object
 expected one of its offsets), `past_gap` (an offset before it is not taken),
