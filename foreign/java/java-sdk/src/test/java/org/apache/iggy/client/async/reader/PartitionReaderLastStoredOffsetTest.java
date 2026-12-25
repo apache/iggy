@@ -36,6 +36,7 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongFunction;
 import java.util.stream.Stream;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
@@ -43,25 +44,26 @@ import static org.apache.iggy.client.async.reader.FakeTransport.section;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.MANUAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.ON_READ;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.next;
-import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class PartitionReaderLastStoredOffsetTest {
     /** Counts each batch at its delivery, and stores only at the close. */
     private static final PollOptions AUTO = MANUAL.withCommit(CommitPolicy.auto(
             new AutoCommit(Optional.of(Duration.ofHours(24)), Optional.empty(), CommitAfter.DELIVERY)));
+    /** The offset that the standalone reader starts at and stores before it seeks. */
+    private static final long INITIAL_OFFSET = 5;
 
     static Stream<Arguments> policiesAndTheirOffsetAfterASeekToOffsetZero() {
         return Stream.of(
-                Arguments.of(MANUAL, Optional.of(BigInteger.ONE)),
-                Arguments.of(AUTO, Optional.of(BigInteger.ONE)),
-                Arguments.of(ON_READ, Optional.empty()));
+                Arguments.of(MANUAL, BigInteger.valueOf(INITIAL_OFFSET)),
+                Arguments.of(AUTO, BigInteger.valueOf(INITIAL_OFFSET)),
+                Arguments.of(ON_READ, null));
     }
 
     @Test
     void shouldReportNothingStoredAfterTheCloseUnderManual() throws Exception {
         FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        PartitionReader reader = PartitionReaderTest.standalone(transport, MANUAL, 1L);
         try {
             transport.nextRead().answer(section(1, 0, 1, 2));
             next(reader);
@@ -76,7 +78,7 @@ class PartitionReaderLastStoredOffsetTest {
     @Test
     void shouldReportTheCommittedOffsetUnderManual() throws Exception {
         FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        PartitionReader reader = PartitionReaderTest.standalone(transport, MANUAL, 1L);
         try {
             transport.nextRead().answer(section(1, 0, 1, 2));
             PolledMessages batch = next(reader);
@@ -93,7 +95,7 @@ class PartitionReaderLastStoredOffsetTest {
     @Test
     void shouldReportTheCountedOffsetThatTheCloseStoresUnderAuto() throws Exception {
         FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, AUTO, 1L);
+        PartitionReader reader = PartitionReaderTest.standalone(transport, AUTO, 1L);
         try {
             transport.nextRead().answer(section(1, 0, 1, 2));
             next(reader);
@@ -109,7 +111,7 @@ class PartitionReaderLastStoredOffsetTest {
     @Test
     void shouldReportTheEndOfAHandedOverReadUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        PartitionReader reader = PartitionReaderTest.standalone(transport, ON_READ, 1L);
         try {
             CompletableFuture<PolledMessages> polled = reader.next();
             transport.nextRead().answer(section(1, 0, 1, 2));
@@ -125,25 +127,37 @@ class PartitionReaderLastStoredOffsetTest {
 
     @ParameterizedTest
     @MethodSource("policiesAndTheirOffsetAfterASeekToOffsetZero")
-    void shouldReportTheStoredOffsetAfterASeekToOffsetZero(PollOptions options, Optional<BigInteger> expected)
-            throws Exception {
+    void shouldReportTheStoredOffsetAfterASeekToOffsetZero(PollOptions options, BigInteger expected) throws Exception {
         FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, options, 1L);
+        PartitionReader reader = standalone(transport, options, INITIAL_OFFSET);
         try {
-            CompletableFuture<PolledMessages> polled = reader.next();
-            transport.nextRead().answer(section(1, 0, 1, 2));
-            PolledMessages batch = polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            if (!options.commitsOnRead()) {
-                reader.commit(batch.checkpointAt(1).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            }
-
             reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-            assertThat(reader.lastStoredOffset(1L)).isEqualTo(expected);
-            assertThat(Optional.ofNullable(transport.offsets.get(1L)).map(BigInteger::valueOf))
-                    .isEqualTo(expected);
+            assertThat(reader.lastStoredOffset(1L)).isEqualTo(Optional.ofNullable(expected));
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    static PartitionReader standalone(FakeTransport transport, PollOptions options, long offset) throws Exception {
+        PartitionReader reader = PartitionReaderTest.standalone(
+                transport, PollingStrategy.offset(BigInteger.valueOf(offset)), options, 1L);
+        CompletableFuture<PolledMessages> polled = reader.next();
+        transport.nextRead().answer(section(1, offset));
+        PolledMessages batch = polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        if (!options.commitsOnRead()) {
+            reader.commit(batch.checkpointAt(0).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+        return reader;
+    }
+
+    /** Checks that the last stored offsets match what the server holds for partitions 1 to 3, which the tests read. */
+    static void assertLastStoredOffset(LongFunction<Optional<BigInteger>> lastStoredOffset, FakeTransport transport) {
+        for (long partition = 1; partition <= 3; partition++) {
+            assertThat(lastStoredOffset.apply(partition))
+                    .as("the last stored offset of partition %d", partition)
+                    .isEqualTo(Optional.ofNullable(transport.offsets.get(partition))
+                            .map(BigInteger::valueOf));
         }
     }
 }

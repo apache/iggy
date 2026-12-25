@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
 import static org.apache.iggy.client.async.reader.PartitionReaderCancelTest.TRANSIENT_REFUSAL;
+import static org.apache.iggy.client.async.reader.PartitionReaderLastStoredOffsetTest.assertLastStoredOffset;
 import static org.apache.iggy.client.async.reader.PartitionReaderStoredOffsetTest.INSTALLED;
 import static org.apache.iggy.client.async.reader.PartitionReaderStoredOffsetTest.await;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.QUIET;
@@ -72,6 +73,7 @@ class IggyConsumerTest {
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.stores).containsExactly(new Store(1, 0), new Store(1, 1));
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     @Test
@@ -85,6 +87,7 @@ class IggyConsumerTest {
         awaitStores(transport, 1);
         assertThat(transport.stores).containsExactly(new Store(1, 3));
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** A handler that fails leaves its message uncounted and ends the loop with its error. */
@@ -107,6 +110,7 @@ class IggyConsumerTest {
         assertThat(handled).containsExactly(0L, 1L, 2L);
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.stores).containsExactly(new Store(1, 0), new Store(1, 1));
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** Under OnRead the server stored the whole batch, so the shutdown moves the offset back to the last one taken. */
@@ -124,6 +128,7 @@ class IggyConsumerTest {
         assertThat(transport.stores).containsExactly(new Store(1, 1));
         assertThatThrownBy(() -> consumer.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyClientException.class);
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** Under OnRead the read stored its whole batch, and the shutdown moves it back to the last message handed over. */
@@ -162,6 +167,7 @@ class IggyConsumerTest {
         } finally {
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     @Test
@@ -180,6 +186,7 @@ class IggyConsumerTest {
             read.reply().complete(List.of());
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** A seek drops only the batches of its own partition, so a batch of another one that the reader handed over stays. */
@@ -200,6 +207,7 @@ class IggyConsumerTest {
         } finally {
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /**
@@ -240,6 +248,7 @@ class IggyConsumerTest {
             transport.storeReply.complete(null);
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /**
@@ -273,6 +282,7 @@ class IggyConsumerTest {
             transport.storeReply.complete(null);
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /**
@@ -304,6 +314,7 @@ class IggyConsumerTest {
         shutdown.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.events).containsExactly("store 1 29");
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** A cancel of the shutdown cancels its close, which ends the owner read of the move back. A later one waits. */
@@ -331,6 +342,7 @@ class IggyConsumerTest {
                 .hasCauseInstanceOf(IggyServerException.class);
         assertThat(transport.membership).containsExactly("join", "leave");
         assertThat(transport.events).isEmpty();
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** A geo consumer waits for a batch and takes only what it yields, so the rest counts at no shutdown. */
@@ -348,6 +360,7 @@ class IggyConsumerTest {
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.stores).containsExactly(new Store(1, 3));
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** Under OnRead the read stored the whole batch, so the shutdown moves back to the last polled message. */
@@ -363,6 +376,7 @@ class IggyConsumerTest {
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.stores).containsExactly(new Store(1, 0));
+        assertLastStoredOffset(consumer::lastStoredOffset, transport);
     }
 
     /** Leaves a batch queued in the reader: its read answers a {@code next()} that the caller cancelled. */
