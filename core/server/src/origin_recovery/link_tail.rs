@@ -562,10 +562,10 @@ fn answer_of_served(
     match answer {
         PeerAnswer::Holds {
             end,
-            shadow: Some(shadow),
+            shadow: Some(held),
         } => PeerAnswer::HoldsAtLeast {
             end,
-            shadow,
+            shadow: held,
             reason,
         },
         PeerAnswer::Holds { shadow: None, .. }
@@ -800,7 +800,7 @@ mod tests {
         let asked = renewal.asked_at;
 
         assert!(!renewal.due(asked));
-        assert!(!renewal.due(asked + RENEW_AFTER - Duration::from_secs(1)));
+        assert!(!renewal.due(asked + RENEW_AFTER.saturating_sub(Duration::from_secs(1))));
         assert!(renewal.due(asked + RENEW_AFTER));
         assert!(RENEW_AFTER + Duration::from_mins(4) < RECOVERY_PROBE_FENCE);
     }
