@@ -32,8 +32,8 @@ use super::{
 };
 use crate::dispatch::host::ServerHost;
 use crate::dispatch::test_support::{
-    FIRST_BOOT, SpyBus, TestShard, attach_root_session, create_one_partition, prepare_message,
-    request_message, test_shard,
+    FIRST_BOOT, SpyBus, TestShard, attach_root_session, create_one_partition, create_partitions_in,
+    prepare_message, request_message, test_shard,
 };
 use crate::reply_frame::{build_deny_reply, build_reply_from_bytes};
 use bytes::Bytes;
@@ -1303,6 +1303,56 @@ async fn given_a_full_primary_pipeline_when_a_retention_decision_arrives_should_
         Some(Err(MetadataSubmitError::PipelineFull))
     );
     assert_eq!(consensus.pipeline_len(), PIPELINE_PREPARE_QUEUE_MAX);
+}
+
+/// Every voter reports each partition it trimmed in the same cleaner pass,
+/// more at once than the metadata pipeline holds. The primary commits them a
+/// few at a time and queues the rest instead of refusing them.
+#[compio::test]
+async fn given_more_retention_starts_than_the_pipeline_holds_when_they_arrive_together_should_queue_the_rest()
+ {
+    let bus = SpyBus::default();
+    let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
+    let reports = PIPELINE_PREPARE_QUEUE_MAX + 8;
+    let namespaces = create_partitions_in(
+        &shard.plane.metadata().mux_stm,
+        u32::try_from(reports).unwrap(),
+    );
+    // A cluster transition report waits for the first op of the view.
+    let (created_revision, _) = committed_truncation(&shard, namespaces[0]);
+    assert!(
+        commit_retention_truncate(&shard, namespaces[0], created_revision, 1)
+            .now_or_never()
+            .is_none()
+    );
+    for &namespace in &namespaces {
+        let (incarnation, _) = committed_truncation(&shard, namespace);
+        handle_metadata_submit(
+            Rc::clone(&shard),
+            shard::MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::RetentionStart {
+                    namespace: namespace.inner(),
+                    incarnation,
+                    configuration_epoch: 0,
+                    node: PRIMARY,
+                    start_offset: 20,
+                },
+            ),
+            &Rc::default(),
+            SESSION_TIMEOUT,
+            &relay_map(),
+        );
+    }
+    for _ in 0..reports {
+        compio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    assert_eq!(pipeline_len(&shard), 1 + shard::RETENTION_START_DRAINS);
+    let mut queued = 0;
+    while shard.next_queued_retention_start().is_some() {
+        queued += 1;
+    }
+    assert_eq!(queued, reports - shard::RETENTION_START_DRAINS);
 }
 
 #[compio::test]

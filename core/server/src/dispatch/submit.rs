@@ -369,6 +369,13 @@ async fn report_cluster_transition<B, MJ, S, SB>(
     {
         return;
     }
+    if matches!(
+        report,
+        ReportClusterTransitionRequest::RetentionStart { .. }
+    ) {
+        commit_retention_starts(shard, *report).await;
+        return;
+    }
     if let Err(error) = shard
         .plane
         .metadata()
@@ -383,6 +390,49 @@ async fn report_cluster_transition<B, MJ, S, SB>(
             kind = ?report.kind(),
             "cluster transition report not committed, the next pass reports again"
         );
+    }
+}
+
+/// Queue a retention start on this metadata primary and, while fewer than
+/// [`shard::RETENTION_START_DRAINS`] drains run, commit the queue one report
+/// at a time. Every voter reports each partition it trimmed in the same
+/// cleaner pass, more at once than the metadata pipeline holds, and a report
+/// that met a full pipeline would wait for the next pass. A report that
+/// stopped being news while queued takes no prepare.
+async fn commit_retention_starts<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: ReportClusterTransitionRequest,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if !shard.queue_retention_start(report) {
+        return;
+    }
+    while let Some(queued) = shard.next_queued_retention_start() {
+        if !retention_start_is_news(shard, &queued) {
+            continue;
+        }
+        match shard
+            .plane
+            .metadata()
+            .submit_report_cluster_transition_in_process(&queued)
+            .await
+        {
+            Ok(_) => {}
+            Err(MetadataSubmitError::NotPrimary | MetadataSubmitError::NotCaughtUp) => {
+                shard.clear_queued_retention_starts();
+            }
+            Err(error) => {
+                trace!(
+                    ?error,
+                    "retention start not committed, the next pass reports again"
+                );
+            }
+        }
     }
 }
 
@@ -1282,6 +1332,13 @@ async fn propose_relayed_transition<B, MJ, S, SB>(
         return;
     }
     if !shard.store_heir_ready(&report) || !retention_start_is_news(shard, &report) {
+        return;
+    }
+    if matches!(
+        report,
+        ReportClusterTransitionRequest::RetentionStart { .. }
+    ) {
+        commit_retention_starts(shard, report).await;
         return;
     }
     let applied = metadata

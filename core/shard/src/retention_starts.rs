@@ -16,7 +16,8 @@
 // under the License.
 
 //! The first offset each voter still retains after its own retention, which
-//! it reports to the metadata primary.
+//! it reports to the metadata primary, and the queue in which shard 0 of the
+//! primary commits those reports.
 
 use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm, ShardsTable};
 use consensus::{MetadataHandle, PartitionsHandle};
@@ -29,6 +30,24 @@ use metadata::stm::migration::MigrationGate;
 use partitions::IggyPartition;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::collections::BTreeMap;
+
+/// How many drains of a [`RetentionStartQueue`] commit at once.
+///
+/// Each drain waits for the commit of its report before it takes the next,
+/// so the retention starts hold at most this many slots of the metadata
+/// pipeline.
+pub const RETENTION_START_DRAINS: usize = 8;
+
+/// The retention starts that shard 0 of the metadata primary has still to
+/// commit, the latest per voter of each partition incarnation, and how many
+/// drains commit them. Every voter reports each partition it trimmed in the
+/// same cleaner pass, more at once than the metadata pipeline holds.
+#[derive(Debug, Default)]
+pub struct RetentionStartQueue {
+    pending: BTreeMap<(u64, u64, u8), ReportClusterTransitionRequest>,
+    drains: usize,
+}
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -54,6 +73,25 @@ where
         if let Some(report) = report {
             self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
         }
+    }
+
+    /// Queue `report`, a retention start that this node commits as the
+    /// metadata primary, in place of the one its voter queued before.
+    /// Returns whether the caller drains the queue, which it does while fewer
+    /// than [`RETENTION_START_DRAINS`] drains run.
+    pub fn queue_retention_start(&self, report: ReportClusterTransitionRequest) -> bool {
+        self.retention_starts.borrow_mut().queue(report)
+    }
+
+    /// The next retention start for a drain to commit. `None` ends the drain.
+    pub fn next_queued_retention_start(&self) -> Option<ReportClusterTransitionRequest> {
+        self.retention_starts.borrow_mut().next()
+    }
+
+    /// Drop the queued retention starts once this node commits none. Voters
+    /// report again to the next metadata primary on their next pass.
+    pub fn clear_queued_retention_starts(&self) {
+        self.retention_starts.borrow_mut().pending.clear();
     }
 
     /// Report this voter's first retained offset to the metadata primary when
@@ -149,5 +187,86 @@ where
                 start_offset: 0,
             },
         ));
+    }
+}
+
+impl RetentionStartQueue {
+    /// Keep `report` as the latest start of its voter. Returns whether the
+    /// caller starts a drain.
+    fn queue(&mut self, report: ReportClusterTransitionRequest) -> bool {
+        let ReportClusterTransitionRequest::RetentionStart {
+            namespace,
+            incarnation,
+            node,
+            ..
+        } = report
+        else {
+            return false;
+        };
+        let _: Option<ReportClusterTransitionRequest> =
+            self.pending.insert((namespace, incarnation, node), report);
+        if self.drains >= RETENTION_START_DRAINS {
+            return false;
+        }
+        self.drains += 1;
+        true
+    }
+
+    /// The next start of a drain. `None` ends that drain.
+    fn next(&mut self) -> Option<ReportClusterTransitionRequest> {
+        let next = self.pending.pop_first().map(|(_, report)| report);
+        if next.is_none() {
+            self.drains = self.drains.saturating_sub(1);
+        }
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(namespace: u64, node: u8, start_offset: u64) -> ReportClusterTransitionRequest {
+        ReportClusterTransitionRequest::RetentionStart {
+            namespace,
+            incarnation: 7,
+            configuration_epoch: 0,
+            node,
+            start_offset,
+        }
+    }
+
+    #[test]
+    fn given_more_reports_than_drains_when_queueing_should_start_only_the_bounded_drains() {
+        let mut queue = RetentionStartQueue::default();
+        let namespaces = u64::try_from(RETENTION_START_DRAINS).unwrap() + 4;
+        let started = (0..namespaces)
+            .filter(|&namespace| queue.queue(start(namespace, 0, 20)))
+            .count();
+        assert_eq!(started, RETENTION_START_DRAINS);
+
+        let mut drained = Vec::new();
+        while let Some(report) = queue.next() {
+            drained.push(report);
+        }
+        assert_eq!(drained.len(), usize::try_from(namespaces).unwrap());
+        assert_eq!(queue.drains, RETENTION_START_DRAINS - 1);
+        for _ in 1..RETENTION_START_DRAINS {
+            assert_eq!(queue.next(), None);
+        }
+        assert_eq!(queue.drains, 0);
+        assert!(queue.queue(start(1, 0, 20)), "an idle queue starts a drain");
+    }
+
+    #[test]
+    fn given_a_queued_start_when_its_voter_reports_again_should_keep_only_the_latest() {
+        let mut queue = RetentionStartQueue::default();
+        for report in [start(1, 0, 20), start(1, 1, 20), start(1, 0, 30)] {
+            let _: bool = queue.queue(report);
+        }
+
+        assert_eq!(queue.next(), Some(start(1, 0, 30)));
+        assert_eq!(queue.next(), Some(start(1, 1, 20)));
+        assert_eq!(queue.next(), None);
     }
 }
