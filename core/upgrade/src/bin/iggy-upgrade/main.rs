@@ -132,7 +132,7 @@ struct MigrateArguments {
     /// Retain the source before a grant, even when the destination is unavailable.
     #[arg(long, conflicts_with = "discard_revocation")]
     abort: bool,
-    /// Discard an undeliverable pending destination revocation after the destination was wiped or rebuilt.
+    /// Discard a pending destination revocation that can never be delivered: the destination was wiped or rebuilt, or it has no record of the close.
     #[arg(long)]
     discard_revocation: bool,
 }
@@ -362,17 +362,22 @@ impl CommandError {
         if let Self::Migration(error) = self {
             return match error.as_ref() {
                 MigrationError::Pending
+                | MigrationError::CloseMissing
+                | MigrationError::CaptureHeld(_)
                 | MigrationError::CopyLagging { .. }
                 | MigrationError::PauseBudget { .. } => ExitCode::from(HALTED),
                 MigrationError::Window { .. }
                 | MigrationError::Deadline(_)
                 | MigrationError::CaptureRejected(_)
+                | MigrationError::SourceMigrated
                 | MigrationError::GrantRequested
                 | MigrationError::Reserved
                 | MigrationError::GuardHeld { .. }
                 | MigrationError::Occupied
                 | MigrationError::InputChanged(_)
                 | MigrationError::SourceGranted(_)
+                | MigrationError::GrantRecorded { .. }
+                | MigrationError::RevocationPending { .. }
                 | MigrationError::PlanOpen { .. }
                 | MigrationError::Configuration { .. }
                 | MigrationError::InvalidProfile(_)
@@ -482,15 +487,24 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
             let _outcome = migrate::execute(&cli.deployment, Action::Retire).await?;
             status(&deployment, &StatusArguments::default())
         }
-        Command::Resume if migrate::pending(&deployment)? => {
-            let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
-            let _reported = status(&deployment, &StatusArguments::default())?;
-            Ok(migration_exit(outcome))
+        Command::Resume => {
+            let pending = migrate::pending(&deployment)?;
+            if resume_reconciles_migration(
+                pending,
+                migrate::stale_signing_key(&deployment)?,
+                plans_open(&deployment)?,
+            ) {
+                let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
+                if !resume_continues_roll(pending, roll_completed(&deployment)?) {
+                    let _reported = status(&deployment, &StatusArguments::default())?;
+                    return Ok(migration_exit(outcome));
+                }
+            }
+            resume(&deployment).await
         }
         Command::Assess(arguments) => assess_target(&deployment, &arguments).await,
         Command::Roll(arguments) => roll(&deployment, arguments).await,
         Command::Status(arguments) => status(&deployment, &arguments),
-        Command::Resume => resume(&deployment).await,
         Command::Cancel { orphan: None } => cancel(&deployment).await,
         Command::Cancel {
             orphan: Some(fingerprint),
@@ -1117,7 +1131,11 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let held = match migrate::ensure_available(deployment) {
         Ok(()) => false,
-        Err(error @ MigrationError::SourceGranted(_)) => {
+        Err(
+            error @ (MigrationError::SourceGranted(_)
+            | MigrationError::GrantRecorded { .. }
+            | MigrationError::RevocationPending { .. }),
+        ) => {
             print(&error.to_string())?;
             return Ok(ExitCode::from(REFUSED));
         }
@@ -1297,6 +1315,46 @@ fn coordinated_controller(
 
 fn coordinated_journal(deployment: &Deployment) -> PathBuf {
     deployment.journal.join(COORDINATED_JOURNAL)
+}
+
+/// Whether a resume reconciles the migration journal rather than a rolling or
+/// coordinated plan. A pending migration always reconciles. A cancelled
+/// migration's leftover signing key diverts the resume only when no rolling or
+/// coordinated plan is open, because locking the migration journal fails
+/// against an open plan and would strand that plan's own resume.
+const fn resume_reconciles_migration(
+    pending: bool,
+    stale_signing_key: bool,
+    plan_open: bool,
+) -> bool {
+    pending || (stale_signing_key && !plan_open)
+}
+
+/// Whether a resume that only removed a cancelled migration's leftover signing
+/// key goes on with the normal resume, so a completed roll that did not record
+/// its selection yet still records it.
+const fn resume_continues_roll(pending: bool, roll_completed: bool) -> bool {
+    !pending && roll_completed
+}
+
+/// Whether the latest rolling plan of this deployment completed.
+fn roll_completed(deployment: &Deployment) -> Result<bool, CommandError> {
+    Ok(ControlJournal::<RollingPlan>::inspect(&deployment.journal)?
+        .latest_plan()
+        .is_some_and(|plan| plan.terminal == Some(Terminal::Completed)))
+}
+
+/// Whether a rolling or coordinated plan is open on this deployment.
+fn plans_open(deployment: &Deployment) -> Result<bool, CommandError> {
+    if ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?
+        .open_plan()
+        .is_some()
+    {
+        return Ok(true);
+    }
+    Ok(ControlJournal::<RollingPlan>::inspect(&deployment.journal)?
+        .open_plan()
+        .is_some())
 }
 
 /// The one executable every slot runs.
@@ -1545,7 +1603,7 @@ fn print(text: &str) -> Result<(), CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy::prelude::IggyError;
+    use iggy::prelude::{IggyError, MigrationId};
     use std::collections::BTreeSet;
     use tempfile::tempdir;
     use upgrade::cluster_control::{ReleaseState, RequestKey};
@@ -1629,6 +1687,31 @@ http="http://127.0.0.1:3000"
     }
 
     #[test]
+    fn given_a_stale_signing_key_when_a_plan_is_open_resume_should_not_reconcile_the_migration() {
+        // A pending migration reconciles the migration journal regardless.
+        assert!(resume_reconciles_migration(true, false, false));
+        assert!(resume_reconciles_migration(true, true, true));
+        // A leftover signing key reconciles only while no plan is open.
+        assert!(resume_reconciles_migration(false, true, false));
+        assert!(!resume_reconciles_migration(false, true, true));
+        // Nothing left to reconcile: a resume handles the open plan instead.
+        assert!(!resume_reconciles_migration(false, false, false));
+        assert!(!resume_reconciles_migration(false, false, true));
+    }
+
+    #[test]
+    fn given_a_leftover_signing_key_when_the_latest_roll_completed_resume_should_continue_the_roll()
+    {
+        // After the key cleanup, a completed roll still records its selection.
+        assert!(resume_continues_roll(false, true));
+        // A cleanup without a completed roll reports the migration alone.
+        assert!(!resume_continues_roll(false, false));
+        // A pending migration is the whole resume, whatever the roll did.
+        assert!(!resume_continues_roll(true, true));
+        assert!(!resume_continues_roll(true, false));
+    }
+
+    #[test]
     fn given_a_status_query_when_requesting_migration_json_should_require_version_two() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from(
@@ -1659,6 +1742,7 @@ http="http://127.0.0.1:3000"
     fn given_migration_errors_when_exiting_should_distinguish_halt_refusal_and_failure() {
         for (error, code) in [
             (MigrationError::Pending, HALTED),
+            (MigrationError::CloseMissing, HALTED),
             (
                 MigrationError::Window {
                     remaining_seconds: 1,
@@ -1669,7 +1753,26 @@ http="http://127.0.0.1:3000"
                 MigrationError::CaptureRejected(IggyError::ClusterRevisionChanged),
                 REFUSED,
             ),
+            (MigrationError::SourceMigrated, REFUSED),
+            (
+                MigrationError::CaptureHeld(IggyError::ClusterMigrationUnsupportedProfile),
+                HALTED,
+            ),
             (MigrationError::GrantRequested, REFUSED),
+            (
+                MigrationError::GrantRecorded {
+                    id: MigrationId::try_from(1).expect("migration id"),
+                    marker: PathBuf::from("data.migration-granted"),
+                },
+                REFUSED,
+            ),
+            (
+                MigrationError::RevocationPending {
+                    journal: PathBuf::from("migration"),
+                    id: MigrationId::try_from(1).expect("migration id"),
+                },
+                REFUSED,
+            ),
             (MigrationError::Occupied, REFUSED),
             (
                 MigrationError::Certificate {

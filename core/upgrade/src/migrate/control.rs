@@ -56,6 +56,7 @@ const KEY_PAYLOAD_BYTES: usize = size_of::<u32>() + size_of::<u128>() + 32;
 const REVOCATION_FORMAT: u32 = 1;
 const POINTER: &str = "migration.guard";
 const DIRECTORY: &str = "migration";
+const GRANT_SUFFIX: &str = ".migration-granted";
 
 /// The command the operator requested.
 #[derive(Debug)]
@@ -66,8 +67,9 @@ pub enum Action {
     Resume,
     /// Cancel before the grant intent is durable.
     Abort,
-    /// Discard an undeliverable pending destination revocation after the
-    /// destination was wiped or rebuilt.
+    /// Discard a pending destination revocation that can never be delivered,
+    /// for example when the destination was wiped or rebuilt, or an otherwise
+    /// reachable destination has no record of its close.
     DiscardRevocation,
     /// Archive the source disks after verification.
     Retire,
@@ -99,6 +101,17 @@ pub enum MigrationError {
         "the source refused capture: {0}. Both reservations are released. Correct the cause and start a new migration"
     )]
     CaptureRejected(IggyError),
+    /// The source refused capture because an earlier migration granted it.
+    #[error(
+        "the source refused capture because an earlier migration granted its writes to another cluster. Both reservations are released. A grant is permanent: this source stays sealed and must never be restored from a backup"
+    )]
+    SourceMigrated,
+    /// The source refused a re-sent capture for a cause a client can clear,
+    /// so an earlier copy of the same request can still commit.
+    #[error(
+        "the source refused the re-sent capture: {0}. Both reservations stay held, because an earlier copy of the request may still commit. Clear the cause on the source, then run resume. migrate --abort releases them only after the source cluster revision changes"
+    )]
+    CaptureHeld(IggyError),
     /// The grant may already be committed, so an abort could contradict it.
     #[error("the source granted the migration. Run resume to complete the transfer")]
     GrantRequested,
@@ -190,6 +203,26 @@ pub enum MigrationError {
         "migration {0} granted ownership to the destination. The source stays sealed permanently"
     )]
     SourceGranted(MigrationId),
+    /// A file next to a source data directory records a permanent grant.
+    #[error(
+        "migration {id} granted ownership to the destination, as {marker} records. The source stays sealed permanently. Delete that file only to start a new cluster on the same path, after retire archived the source data directory or after the directory and every backup of it were destroyed"
+    )]
+    GrantRecorded {
+        /// Migration identity.
+        id: MigrationId,
+        /// The marker next to the source data directory.
+        marker: PathBuf,
+    },
+    /// A signed destination revocation still waits for delivery.
+    #[error(
+        "the destination revocation of migration {id} is still pending (journal {journal}). Run resume with the source deployment to deliver it, or migrate --discard-revocation if it can never be delivered"
+    )]
+    RevocationPending {
+        /// Migration journal of the source deployment.
+        journal: PathBuf,
+        /// Migration identity.
+        id: MigrationId,
+    },
     /// A controller already has an accepted plan for this deployment.
     #[error("the {kind} plan for {generation} is still open")]
     PlanOpen {
@@ -255,6 +288,13 @@ pub enum MigrationError {
     /// The remote outcome remains unknown and must be reconciled.
     #[error("the cluster has not confirmed the migration step. Resume to reconcile it")]
     Pending,
+    /// The destination primary has no record of the import close operation,
+    /// which may never have reached it, so the pending revocation cannot be
+    /// delivered there.
+    #[error(
+        "the destination primary has no record of the migration close operation, so the pending revocation cannot be delivered. Run migrate --discard-revocation if it can never be delivered"
+    )]
+    CloseMissing,
     /// The pause deadline cannot bound the write pause.
     #[error(transparent)]
     Deadline(#[from] DeadlineRefusal),
@@ -473,9 +513,14 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
     let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
         " Capture did not start. Both reservations are released."
     } else if revocation_pending(&path, &plan)? {
-        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if the destination was wiped."
+        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if it can never be delivered, such as a wiped or rebuilt destination or one with no record of the close."
     } else if plan.outstanding_migration().is_some() && plan.migration_prepared {
         " Not sent yet. Run resume to continue it."
+    } else if plan
+        .outstanding_migration()
+        .is_some_and(|intent| intent.effect == MigrationEffect::Capture)
+    {
+        " Outcome pending. Both reservations stay held until the capture settles. Run resume to reconcile it."
     } else if plan.outstanding_migration().is_some() {
         " Outcome pending. Run resume to reconcile it."
     } else {
@@ -511,10 +556,22 @@ pub fn opened_operation(source: &Path) -> Result<u64> {
 /// Returns the first journal, deployment or migration failure.
 pub fn ensure_available(deployment: &Deployment) -> Result<()> {
     check_available(&deployment.journal, None)?;
-    if pending(deployment)? {
-        return Err(MigrationError::Reserved);
+    let directory = deployment.journal.join(DIRECTORY);
+    if directory.try_exists().map_err(io_at(&directory))? {
+        let state = Journal::inspect(&directory)?;
+        if state.open_plan().is_some() {
+            return Err(MigrationError::Reserved);
+        }
+        if let Some(plan) = state.latest_plan()
+            && revocation_pending(&directory, plan)?
+        {
+            return Err(MigrationError::RevocationPending {
+                journal: directory,
+                id: plan.plan.id,
+            });
+        }
     }
-    Ok(())
+    check_grant_markers(deployment, None)
 }
 
 /// Check whether a voter can restart on its original disk during a transfer.
@@ -526,7 +583,140 @@ pub fn ensure_voter_start(deployment: &Deployment, slot: NodeSlot) -> Result<()>
     if pending(deployment)? && !pointer.try_exists().map_err(io_at(&pointer))? {
         return Err(MigrationError::Reserved);
     }
-    check_available(&deployment.journal, Some((deployment, slot)))
+    check_available(&deployment.journal, Some((deployment, slot)))?;
+    check_grant_markers(deployment, Some(slot))
+}
+
+/// Record a committed grant next to every source data directory, outside both
+/// the journal and the disks, so neither an older journal copy nor a restored
+/// backup can hide it. One durable marker refuses the whole deployment, so a
+/// source disk that cannot take its copy does not keep both clusters without
+/// writes.
+///
+/// # Errors
+/// Returns the encoding failure, or the first file failure when no marker is
+/// durable.
+fn record_grant(directory: &Path, plan: &Plan, data_directories: &[PathBuf]) -> Result<()> {
+    let bytes = serde_json::to_vec(&Guard {
+        journal: directory.to_path_buf(),
+        generation: plan.generation,
+        uid: plan.plan.source.uid,
+        id: plan.plan.id,
+    })?;
+    let mut durable = false;
+    let mut failures = Vec::new();
+    for data_directory in data_directories {
+        match write_grant_marker(&grant_marker(data_directory), &bytes) {
+            Ok(()) => durable = true,
+            Err(error) => failures.push(error),
+        }
+    }
+    if !durable {
+        return failures.into_iter().next().map_or(Ok(()), Err);
+    }
+    for error in failures {
+        tracing::warn!(
+            %error,
+            "Cannot record the grant next to this source data directory. A marker next to another source data directory still refuses the source"
+        );
+    }
+    Ok(())
+}
+
+fn write_grant_marker(path: &Path, bytes: &[u8]) -> Result<()> {
+    if read_if_present(path)?.as_deref() != Some(bytes) {
+        return archive(path, bytes);
+    }
+    // A crash between the rename and the directory sync leaves a marker with
+    // the right bytes that is not durable yet.
+    let parent = path
+        .parent()
+        .ok_or_else(|| MigrationError::InputChanged(path.to_owned()))?;
+    sync_directory(parent)
+}
+
+/// Write and remove a file at every grant marker path while the source still
+/// takes writes, so a path that cannot hold a marker stops the transfer before
+/// the seal rather than after the grant.
+///
+/// # Errors
+/// Returns the first file failure.
+fn probe_grant_markers(data_directories: &[PathBuf]) -> Result<()> {
+    for data_directory in data_directories {
+        let probe = grant_marker(data_directory).with_added_extension("probe");
+        archive(&probe, &[])?;
+        fs::remove_file(&probe).map_err(io_at(&probe))?;
+        let parent = probe
+            .parent()
+            .ok_or_else(|| MigrationError::InputChanged(probe.clone()))?;
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+/// Refuse a deployment whose source voters recorded a grant, unless `start`
+/// names a voter of the same transfer while the journal still holds it open.
+/// A starting voter reads its own marker strictly, but only warns about a
+/// marker of another slot that cannot be read, since that disk may have failed.
+fn check_grant_markers(deployment: &Deployment, start: Option<NodeSlot>) -> Result<()> {
+    for launch in &deployment.slots {
+        let path = grant_marker(&launch.data_directory);
+        let bytes = match read_if_present(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(error) if start.is_some_and(|slot| slot.0 != launch.slot) => {
+                tracing::warn!(
+                    %error,
+                    slot = launch.slot,
+                    "Cannot read the grant marker of another source voter"
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let marker: Guard = serde_json::from_slice(&bytes)
+            .map_err(|error| io_at(&path)(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        if start.is_some() && transfer_open(deployment, &bytes, &marker)? {
+            continue;
+        }
+        return Err(MigrationError::GrantRecorded {
+            id: marker.id,
+            marker: path,
+        });
+    }
+    Ok(())
+}
+
+/// Whether the journal still holds open the granted transfer a marker names.
+/// The journal records the grant before the first marker, so a journal copy
+/// from before the grant does not count as the open transfer.
+fn transfer_open(deployment: &Deployment, bytes: &[u8], marker: &Guard) -> Result<bool> {
+    let pointer = deployment.journal.join(POINTER);
+    if read_if_present(&pointer)?.as_deref() != Some(bytes) {
+        return Ok(false);
+    }
+    Ok(Journal::inspect(&marker.journal)?
+        .open_plan()
+        .is_some_and(|plan| {
+            plan.generation == marker.generation
+                && plan.plan.id == marker.id
+                && plan.plan.retire.is_none()
+                && plan.granted()
+        }))
+}
+
+fn grant_marker(data_directory: &Path) -> PathBuf {
+    let mut name = data_directory.file_name().unwrap_or_default().to_owned();
+    name.push(GRANT_SUFFIX);
+    data_directory.with_file_name(name)
+}
+
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_at(path)(error)),
+    }
 }
 
 fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> Result<()> {
@@ -584,7 +774,10 @@ fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> 
     }
     if (source || target) && cancelled {
         if target && start.is_none() && revocation_pending(&guard.journal, plan)? {
-            return Err(MigrationError::Reserved);
+            return Err(MigrationError::RevocationPending {
+                journal: guard.journal,
+                id: guard.id,
+            });
         }
         return Ok(());
     }
@@ -722,7 +915,7 @@ async fn resume_source(
     source_input: Digest,
     action: &Action,
     journal: &mut Journal,
-    world: &mut live::Deployments<'_>,
+    world: &mut impl World,
 ) -> Result<Option<Terminal>> {
     if matches!(action, Action::DiscardRevocation) {
         if let Some(open) = journal.state().open_plan() {
@@ -758,10 +951,17 @@ async fn resume_source(
     if matches!(action, Action::Abort | Action::Resume) {
         if journal.state().open_plan().is_none() {
             return if matches!(action, Action::Resume) {
-                if let Some(plan) = journal.state().latest_plan()
-                    && revocation_pending(journal.directory(), plan)?
-                {
-                    world.revoke_target(plan).await?;
+                if let Some(plan) = journal.state().latest_plan() {
+                    if revocation_pending(journal.directory(), plan)? {
+                        world.deliver_revocation(plan).await?;
+                    } else if plan.terminal == Some(Terminal::Cancelled)
+                        && !revocation_needs_signing_key(journal.directory(), plan)?
+                    {
+                        // A crash can leave the signing key after the revocation
+                        // record turned delivered; the removal is idempotent, so
+                        // repeat it on the next resume.
+                        remove_signing_key(journal.directory(), plan.plan.id)?;
+                    }
                 }
                 terminal(journal).map(Some)
             } else {
@@ -778,8 +978,8 @@ async fn resume_source(
             if plan.plan.source_input != source_input {
                 return Err(MigrationError::InputChanged(source_path.to_owned()));
             }
-            Box::pin(drive(journal, world, abort)).await?;
-            if abort {
+            Box::pin(drive(journal, world, matches!(action, Action::Abort))).await?;
+            if abort && journal.state().open_plan().is_none() {
                 return terminal(journal).map(Some);
             }
         }
@@ -1456,6 +1656,11 @@ async fn execute_intent(
     let before = journal.state().open_plan().ok_or(MigrationError::Missing)?;
     let uncertain = !before.migration_prepared;
     if before.migration_prepared && !(before.cancel_requested && intent.effect.is_disruptive()) {
+        if intent.effect == MigrationEffect::Close {
+            // A recorded Close dispatch makes every later abort revoke the
+            // import on the destination, so reach the destination first.
+            world.connect_destination(before).await?;
+        }
         let _sequence = journal.append(JournalEntry::MigrationDispatched {
             generation,
             step: intent.step,
@@ -1493,6 +1698,14 @@ async fn execute_intent(
         Err(MigrationError::CaptureRejected(error))
             if intent.effect == MigrationEffect::Capture =>
         {
+            // A refusal of a re-sent capture is no proof the first copy never
+            // reached the source, unless it is final for this request id and
+            // expected revision. Closing the plan on a non-final refusal could
+            // release both reservations while an earlier copy still commits, so
+            // leave the plan open for the operator to resume.
+            if uncertain && !MigrationError::capture_refusal_is_final(&error) {
+                return Err(MigrationError::CaptureHeld(error));
+            }
             let cancelling = current.cancel_requested;
             let id = current.plan.id;
             let _recorded = journal.append(JournalEntry::MigrationFinished {
@@ -1505,7 +1718,7 @@ async fn execute_intent(
             }
             remove_signing_key(journal.directory(), id)?;
             let _finished = journal.append(JournalEntry::CancellationApplied { generation })?;
-            Err(MigrationError::CaptureRejected(error))
+            Err(MigrationError::closed_capture(error))
         }
         Err(error) if error.should_abort(intent.effect) => {
             tracing::warn!(%error, effect = ?intent.effect, "The migration cannot continue. Requesting a source abort");
@@ -1523,6 +1736,10 @@ async fn next_intent(
 ) -> Result<Option<MigrationIntent>> {
     let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
     let generation = plan.generation;
+    // Before any later intent, so the destination never opens without it.
+    if plan.granted() {
+        record_grant(journal.directory(), plan, &world.source_directories())?;
+    }
     if let Some(intent) = plan.outstanding_migration() {
         return Ok(Some(intent.clone()));
     }
@@ -1572,6 +1789,7 @@ async fn next_intent(
         None
     };
     let deadline_us = if effect == MigrationEffect::Seal {
+        probe_grant_markers(&world.source_directories())?;
         let initial = seal_deadline(now()?, world.source_clock(plan).await?)?;
         let deadline = if *copy_checked {
             initial
@@ -1743,11 +1961,41 @@ impl MigrationError {
                 | IggyError::ClusterMigrationProducerState
                 | IggyError::ClusterMigrationUnsupportedProfile
                 | IggyError::ClusterOperationFinished
+                | IggyError::ClusterActivationLevelMismatch
+                | IggyError::ClusterMigrated
         ) {
             Self::CaptureRejected(error)
         } else {
             Self::Client(error)
         }
+    }
+
+    /// The error that reports a final capture refusal once the plan closed. A
+    /// source that granted an earlier migration stays sealed for good, so it
+    /// gets its own error rather than the advice to correct the cause.
+    fn closed_capture(error: IggyError) -> Self {
+        if matches!(error, IggyError::ClusterMigrated) {
+            Self::SourceMigrated
+        } else {
+            Self::CaptureRejected(error)
+        }
+    }
+
+    /// Whether a capture refusal is final for its request id and expected
+    /// revision, so an earlier copy of the same begin request can never commit.
+    /// A catalog refusal is not final: a client can remove its cause without
+    /// moving the cluster revision that the request names. An activation level
+    /// mismatch is final: reaching the expected level commits a record that
+    /// moves the revision the request names, so the mismatch cannot clear at it.
+    const fn capture_refusal_is_final(error: &IggyError) -> bool {
+        matches!(
+            error,
+            IggyError::InvalidCommand
+                | IggyError::ClusterRevisionChanged
+                | IggyError::ClusterOperationFinished
+                | IggyError::ClusterActivationLevelMismatch
+                | IggyError::ClusterMigrated
+        )
     }
 }
 
@@ -1909,6 +2157,29 @@ pub fn pending(deployment: &Deployment) -> Result<bool> {
     state
         .latest_plan()
         .map_or(Ok(false), |plan| revocation_pending(&directory, plan))
+}
+
+/// Check whether a cancelled plan still holds a signing key a resume should
+/// remove, for example after a crash between the delivered record and the
+/// removal.
+///
+/// # Errors
+/// Returns the first journal, deployment or migration failure.
+pub fn stale_signing_key(deployment: &Deployment) -> Result<bool> {
+    let directory = deployment.journal.join(DIRECTORY);
+    if !directory.try_exists().map_err(io_at(&directory))? {
+        return Ok(false);
+    }
+    let state = Journal::inspect(&directory)?;
+    let Some(plan) = state.latest_plan() else {
+        return Ok(false);
+    };
+    if plan.terminal != Some(Terminal::Cancelled) || revocation_needs_signing_key(&directory, plan)?
+    {
+        return Ok(false);
+    }
+    let key = directory.join(format!("{}.key", plan.plan.id));
+    key.try_exists().map_err(io_at(&key))
 }
 
 #[cfg(test)]
