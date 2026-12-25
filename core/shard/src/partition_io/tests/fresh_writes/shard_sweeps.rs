@@ -61,7 +61,7 @@ async fn sweep_asking_the_second_shard(
     asked: &Receiver<ShardFrame>,
     now: IggyTimestamp,
 ) -> u64 {
-    owner.request_sweep_fresh_objects(now);
+    request_test_sweep(owner, now);
     until(owner, |_| !asked.is_empty()).await;
     asked_sweep(asked).expect("the first shard asks the second")
 }
@@ -313,7 +313,7 @@ impl FreshObjectSweeper for FlakySweeper {
         if self.refuses.get() {
             return Box::pin(std::future::ready(Ok(partitions::FreshDeleted {
                 failed: objects,
-                kept: Vec::new(),
+                ..Default::default()
             })));
         }
         let keeps = std::mem::take(&mut *self.keeps.borrow_mut());
@@ -342,7 +342,7 @@ async fn sweep_until(owner: &IoTestShard, now: IggyTimestamp, done: impl Fn(&IoT
             std::time::Instant::now() < deadline,
             "the sweeps did not get there"
         );
-        owner.request_sweep_fresh_objects(now);
+        request_test_sweep(owner, now);
         compio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -367,7 +367,7 @@ async fn given_more_objects_past_their_grace_than_one_delete_job_takes_when_a_sw
             owner.metrics().fresh_objects_unnamed_value(),
             i64::try_from(OBJECTS).unwrap()
         );
-        owner.request_sweep_fresh_objects(past_grace(now));
+        request_test_sweep(&owner, past_grace(now));
         until(&owner, |_| fresh_objects(store).is_empty()).await;
         compio::time::sleep(Duration::from_millis(50)).await;
     })
@@ -411,19 +411,20 @@ async fn given_a_sweeper_when_the_pump_ticks_should_sweep_without_being_asked() 
 async fn given_a_sweep_that_deleted_some_objects_and_left_one_due_when_it_ends_should_start_the_next_one_at_once()
  {
     let directory = tempfile::tempdir().unwrap();
-    let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    let (mut owner, executor) = Box::pin(swept_owner(directory.path())).await;
     let store = executor.0.store();
     let sweeper = FlakySweeper::wrap(&owner);
     let objects = Box::pin(store_orphans(&owner, store, 0, 3)).await;
     owner.set_fresh_sweep_pace(Duration::from_mins(1), FRESH_OBJECTS_PER_SWEEP);
-    let now = IggyTimestamp::now();
+    owner.fresh_sweeps.grace = Duration::from_millis(20);
 
     pumped(&owner, async {
-        // The sweep the owner starts by itself reads the clock, so the
-        // objects are found unnamed in the past.
-        sweep(&owner, before_grace(now)).await;
+        owner.request_sweep_fresh_objects(IggyTimestamp::now());
+        until(&owner, |owner| owner.fresh_sweeps_settled() == 1).await;
+        assert_eq!(fresh_objects(store), objects);
+        compio::time::sleep(owner.fresh_sweeps.grace).await;
         sweeper.keeps.borrow_mut().push(objects[0]);
-        owner.request_sweep_fresh_objects(now);
+        owner.request_sweep_fresh_objects(IggyTimestamp::now());
         until(&owner, |_| fresh_objects(store).is_empty()).await;
         compio::time::sleep(Duration::from_millis(50)).await;
     })
@@ -514,7 +515,7 @@ async fn given_a_shard_that_holds_more_objects_than_a_sweep_lists_when_sweeps_ru
     let now = IggyTimestamp::now();
 
     pumped(&owner, async {
-        owner.request_sweep_fresh_objects(now);
+        request_test_sweep(&owner, now);
         until(&owner, |owner| {
             owner.metrics().fresh_objects_unnamed_value() == 7
         })
@@ -601,7 +602,7 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
         consensus.handle_start_view_change(consensus::PlaneKind::Partitions, change.header());
         assert!(!consensus.is_normal());
 
-        owner.request_sweep_fresh_objects(now);
+        request_test_sweep(&owner, now);
         until(&owner, |owner| {
             owner.metrics().fresh_sweeps_held_value() == 1
         })
@@ -617,7 +618,7 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
 /// Ask for a sweep at `now` that a shard which cannot tell ends, and give it
 /// the time a sweep takes to settle and delete.
 pub(super) async fn sweep_that_cannot_settle(owner: &IoTestShard, now: IggyTimestamp) {
-    owner.request_sweep_fresh_objects(now);
+    request_test_sweep(owner, now);
     compio::time::sleep(Duration::from_millis(200)).await;
 }
 
@@ -940,7 +941,7 @@ async fn given_a_sweep_in_flight_when_more_sweeps_are_asked_for_should_start_non
     let now = IggyTimestamp::now();
     let ask_often = || async {
         for _ in 0..12 {
-            owner.request_sweep_fresh_objects(past_grace(now));
+            request_test_sweep(&owner, past_grace(now));
             compio::time::sleep(Duration::from_millis(5)).await;
         }
     };
@@ -948,7 +949,7 @@ async fn given_a_sweep_in_flight_when_more_sweeps_are_asked_for_should_start_non
     pumped(&owner, async {
         let (release, held) = futures::channel::oneshot::channel();
         *sweeper.held_list.borrow_mut() = Some(held);
-        owner.request_sweep_fresh_objects(now);
+        request_test_sweep(&owner, now);
         until(&owner, |_| sweeper.lists.get() == 1).await;
         ask_often().await;
         assert_eq!(sweeper.lists.get(), 1);
@@ -957,7 +958,7 @@ async fn given_a_sweep_in_flight_when_more_sweeps_are_asked_for_should_start_non
 
         let (release, held) = futures::channel::oneshot::channel();
         *sweeper.held_delete.borrow_mut() = Some(held);
-        owner.request_sweep_fresh_objects(past_grace(now));
+        request_test_sweep(&owner, past_grace(now));
         until(&owner, |_| sweeper.deletes.get() == 1).await;
         ask_often().await;
         assert_eq!(sweeper.lists.get(), 2);
