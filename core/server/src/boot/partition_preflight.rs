@@ -110,8 +110,11 @@ struct RecordedGroup {
 }
 
 impl RecordedGroup {
-    /// The log view that boot restores the copy at once its WAL in
-    /// `persistence` reopened, which that WAL must certify.
+    /// The log view that the WAL in `persistence` must certify. With a
+    /// durable view of the group that boot restores, that is the log view
+    /// boot restores the copy at. Without one, boot takes the log view from
+    /// the WAL, and `created_view` is only the lowest log view this check
+    /// accepts.
     fn required_log_view(
         &self,
         placement: &GroupPlacement,
