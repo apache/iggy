@@ -317,6 +317,8 @@ wire_code_enum! {
         ReleasedDiskRecorded = 37,
         /// Drop the settled objects record of a voter that stays.
         StoreReleaseDropped = 38,
+        /// A voter reports the first offset it still retains after local retention.
+        RetentionStart = 39,
     }
 }
 
@@ -697,7 +699,11 @@ mod tests {
             WireClusterTransitionKind::from_code(38).expect("a dropped store release"),
             WireClusterTransitionKind::StoreReleaseDropped
         );
-        assert!(WireClusterTransitionKind::from_code(39).is_err());
+        assert_eq!(
+            WireClusterTransitionKind::from_code(39).unwrap(),
+            WireClusterTransitionKind::RetentionStart
+        );
+        assert!(WireClusterTransitionKind::from_code(40).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());

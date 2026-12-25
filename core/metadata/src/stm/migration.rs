@@ -2183,6 +2183,7 @@ impl ClusterState {
                 ),
             ),
             ReportClusterTransitionRequest::MigrationExpired { .. }
+            | ReportClusterTransitionRequest::RetentionStart { .. }
             | ReportClusterTransitionRequest::BindStaticDisk { .. }
             | ReportClusterTransitionRequest::CutCommitted { .. }
             | ReportClusterTransitionRequest::MoveAbandoned { .. }

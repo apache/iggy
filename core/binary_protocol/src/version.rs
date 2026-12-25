@@ -292,7 +292,19 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// replay under the original rules so replicas with different checkpoints
 /// converge to the same state. Earlier builds reject the flagged kinds and
 /// apply unflagged operations after retirement.
-pub const REPLICA_WIRE_REVISION: u32 = 23;
+///
+/// Revision 24 adds transition kind 39, `RetentionStart`, by which a voter
+/// tells the metadata primary the first offset it still retains after local
+/// retention trimmed its prefix. The metadata primary raises the partition's
+/// deletion floor to the offset below the lowest start every voter reports, so
+/// a source that retention trimmed equally on all voters covers its promised
+/// range. A start at or below the committed floor retracts the voter's report,
+/// which a voter sends when its first retained offset fell back, as after a
+/// state transfer installed earlier segments. An earlier build cannot decode
+/// the report. It carries no snapshot state, so metadata and partition
+/// transfer formats are unchanged. Revisions 23 and 24 refuse replica links in
+/// both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 24;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

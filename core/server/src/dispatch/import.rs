@@ -100,7 +100,7 @@ where
     SB: SuperblockStore + 'static,
 {
     let (import, namespace) = decode_import(request)?;
-    let (floor, deleted_up_to_offset) = match shard
+    let (floor, deleted_up_to_offset, imported) = match shard
         .plane
         .metadata()
         .mux_stm
@@ -126,7 +126,8 @@ where
         ImportAdmission::Forward {
             floor,
             deleted_up_to_offset,
-        } => (floor, deleted_up_to_offset),
+            imported,
+        } => (floor, deleted_up_to_offset, imported),
     };
     match import.step {
         WireImportPartitionStep::Fence {
@@ -157,6 +158,7 @@ where
                 shard.migration_import(namespace, step).await,
                 floor,
                 deleted_up_to_offset,
+                imported,
             )
         }
         WireImportPartitionStep::ReadGroupCounter => Err(IggyError::ClusterRequestMismatch),
@@ -274,16 +276,29 @@ where
     })
 }
 
+/// The retained range of a log for a migration read, which starts at the
+/// committed `floor`. An `imported` destination holds no message until the
+/// first one copies, and a source whose every message was deleted copies
+/// none, so its empty log at offset 0 sits at the floor, where the fence
+/// resumes it. A fence installs its start, so a fenced log never reads as
+/// empty at 0 above its floor. Any other log that ends below the floor misses
+/// committed offsets.
 fn range_reply(
     reply: MigrationImportReply,
     floor: u64,
     deleted_up_to_offset: u64,
+    imported: bool,
 ) -> Result<ImportPartitionResponse, IggyError> {
     match reply {
         MigrationImportReply::End {
             start_offset,
             next_offset,
         } => {
+            let next_offset = if imported && start_offset == 0 && next_offset == 0 {
+                floor
+            } else {
+                next_offset
+            };
             let start_offset = start_offset.max(floor);
             if start_offset > next_offset {
                 return Err(IggyError::ClusterRequestMismatch);
@@ -329,6 +344,8 @@ enum ImportAdmission {
     Forward {
         floor: u64,
         deleted_up_to_offset: u64,
+        /// Whether an import created the partition.
+        imported: bool,
     },
 }
 
@@ -366,7 +383,8 @@ fn import_admission(
     let partition = state
         .committed_partition(namespace)
         .ok_or(IggyError::ClusterRequestMismatch)?;
-    if writes && !state.imported_partition(partition) {
+    let imported = state.imported_partition(partition);
+    if writes && !imported {
         return Err(IggyError::ClusterRequestMismatch);
     }
     let floor = partition.migration_start_offset();
@@ -382,6 +400,7 @@ fn import_admission(
     let forward = ImportAdmission::Forward {
         floor,
         deleted_up_to_offset,
+        imported,
     };
     let WireImportPartitionStep::Fence {
         start_offset,
@@ -594,6 +613,33 @@ mod tests {
     }
 
     #[test]
+    fn given_an_empty_imported_destination_below_the_floor_when_reading_its_range_should_answer_the_emptied_range_at_the_floor()
+     {
+        assert_eq!(range_reply(end(0, 0), 21, 20, true), Ok(range(21, 21)));
+        assert_eq!(range_reply(end(21, 21), 21, 20, true), Ok(range(21, 21)));
+        assert_eq!(range_reply(end(0, 30), 21, 20, true), Ok(range(21, 30)));
+        assert_eq!(range_reply(end(0, 0), 0, 0, true), Ok(range_at(0, 0, 0)));
+    }
+
+    #[test]
+    fn given_a_log_that_ends_below_the_floor_when_reading_its_range_should_refuse_it() {
+        for (case, reply, imported) in [
+            ("an empty source", end(0, 0), false),
+            ("an emptied source", end(15, 15), false),
+            ("an emptied destination", end(15, 15), true),
+            ("a partial source", end(0, 15), false),
+            ("a partial destination", end(0, 15), true),
+        ] {
+            assert_eq!(
+                range_reply(reply, 21, 20, imported),
+                Err(IggyError::ClusterRequestMismatch),
+                "{case} misses committed offsets"
+            );
+        }
+        assert_eq!(range_reply(end(21, 21), 21, 20, false), Ok(range(21, 21)));
+    }
+
+    #[test]
     fn given_a_resent_range_when_polling_should_validate_only_the_overlapping_prefix() {
         let message = |offset| ImportedMessage {
             offset,
@@ -615,5 +661,28 @@ mod tests {
         let mut changed = page;
         changed[1].payload = Bytes::new();
         assert!(verify_page(&changed, &mut batches.messages().peekable(), 11).is_err());
+    }
+
+    fn end(start_offset: u64, next_offset: u64) -> MigrationImportReply {
+        MigrationImportReply::End {
+            start_offset,
+            next_offset,
+        }
+    }
+
+    fn range(start_offset: u64, next_offset: u64) -> ImportPartitionResponse {
+        range_at(start_offset, next_offset, 20)
+    }
+
+    fn range_at(
+        start_offset: u64,
+        next_offset: u64,
+        deleted_up_to_offset: u64,
+    ) -> ImportPartitionResponse {
+        ImportPartitionResponse::End {
+            start_offset,
+            next_offset,
+            deleted_up_to_offset,
+        }
     }
 }

@@ -29,6 +29,7 @@ pub mod mux;
 pub mod partition_directory;
 pub mod placement_operation;
 pub mod result;
+pub mod retention_floor;
 pub mod segment;
 pub mod shadow;
 pub mod snapshot;

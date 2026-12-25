@@ -1870,7 +1870,7 @@ where
         }
     }
 
-    async fn on_clean_partition(
+    pub(crate) async fn on_clean_partition(
         &self,
         namespace: IggyNamespace,
         now: IggyTimestamp,
@@ -1897,41 +1897,45 @@ where
         // Pump-side: the single writer of partition state. The timer
         // task already resolved the retention decision off-pump, so
         // this only mutates, serialized with reads on the same loop.
-        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
-            let removal = partition
-                .clean_expired_segments(now, message_expiry, max_bytes)
-                .await;
-            if removal.segments > 0 {
-                // Any unlink invalidates what this shard is SERVING:
-                // the offer names files that are gone and the payload
-                // cache can answer from RAM without touching disk, so a
-                // puller would install deleted messages. Neither cache
-                // can notice on its own -- one is keyed on the
-                // partition's commit_op, which retention does not move,
-                // the other on a checksum over the deleted bytes.
-                self.drop_partition_transfer_state(namespace, partition);
-                tracing::debug!(
-                    shard = self.id,
-                    namespace_raw = namespace.inner(),
-                    segments = removal.segments,
-                    messages = removal.messages,
-                    "segment cleaner removed sealed segments"
-                );
-            }
-            if removal.budget_spent {
-                // The pass stopped on its per-frame budget with more to
-                // remove. Leaving the rest to the next interval tick
-                // caps reclaim at one budget per interval, which a
-                // producer outruns forever on small segments. Re-stage
-                // as a frame rather than looping, so the pump keeps
-                // interleaving consensus ticks between passes. This
-                // terminates: a pass re-arms only when MORE than a full
-                // budget was removable and it retires exactly the
-                // budget, so the backlog strictly shrinks; a pass held
-                // by the consumer barrier stops at or below the budget
-                // and does not re-arm at all.
-                self.request_clean_partition(namespace, now, message_expiry, max_bytes);
-            }
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        let removal = partition
+            .clean_expired_segments(now, message_expiry, max_bytes)
+            .await;
+        if removal.segments > 0 {
+            // Any unlink invalidates what this shard is SERVING:
+            // the offer names files that are gone and the payload
+            // cache can answer from RAM without touching disk, so a
+            // puller would install deleted messages. Neither cache
+            // can notice on its own -- one is keyed on the
+            // partition's commit_op, which retention does not move,
+            // the other on a checksum over the deleted bytes.
+            self.drop_partition_transfer_state(namespace, partition);
+            tracing::debug!(
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                segments = removal.segments,
+                messages = removal.messages,
+                "segment cleaner removed sealed segments"
+            );
+        }
+        if removal.budget_spent {
+            // The pass stopped on its per-frame budget with more to
+            // remove. Leaving the rest to the next interval tick
+            // caps reclaim at one budget per interval, which a
+            // producer outruns forever on small segments. Re-stage
+            // as a frame rather than looping, so the pump keeps
+            // interleaving consensus ticks between passes. This
+            // terminates: a pass re-arms only when MORE than a full
+            // budget was removable and it retires exactly the
+            // budget, so the backlog strictly shrinks; a pass held
+            // by the consumer barrier stops at or below the budget
+            // and does not re-arm at all. The re-staged pass reports
+            // the start it reaches.
+            self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+        } else {
+            self.report_retention_start(namespace, partition);
         }
     }
 

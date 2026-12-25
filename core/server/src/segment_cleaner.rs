@@ -89,7 +89,11 @@ pub async fn run_segment_cleaner(shard: Rc<ServerShard>, stop: Receiver<()>, int
 
 /// Stage a cleaner pass for every partition this shard owns whose topic has a
 /// retention policy. Reads config off-pump and hands the resolved decision to
-/// the pump; partitions with no policy are skipped without a frame.
+/// the pump. A partition with no policy stages no pass, but a voter still
+/// reports the start an earlier policy left when it passed the floor. A
+/// migration needs retention off, and the I/O lane finishes a removal after
+/// its pass, so without these reports the deletion floor would stay below the
+/// last trim.
 ///
 /// `reported_floors` carries the topics already named in a floor-raise log
 /// across passes, so the disclosure lands once per topic instead of once per
@@ -200,6 +204,9 @@ pub fn stage_owned_partitions(
             continue;
         }
         if !has_expiry && budget.is_none() {
+            if long_term.is_none() {
+                shard.report_unretained_start(namespace);
+            }
             continue;
         }
         if let Some(budget) = budget
@@ -217,17 +224,30 @@ pub fn stage_owned_partitions(
         // The long-term passes hold the retention of a partition that
         // places its batches.
         if long_term.is_none() {
-            stage_active_segment_roll(shard, namespace, now, message_expiry);
-            if stage_link_origin(shard, streams, namespace, now, (message_expiry, max_bytes)) {
-                continue;
-            }
-            shard.request_clean_partition(namespace, now, message_expiry, max_bytes);
+            stage_local_retention(shard, streams, namespace, now, (message_expiry, max_bytes));
         }
     }
     // The timed pass is what retries an upload the store refused and an
     // advance that did not commit. It is also the only upload pass that
     // knows the committed truncation watermark.
     shard.request_upload_passes(&tiered, now);
+}
+
+/// Stage the retention of a partition that expires its own segments by
+/// `message_expiry` and `max_bytes`, unless its topic is a `geo_link` topic
+/// of this cluster, whose primary decides it.
+fn stage_local_retention(
+    shard: &Rc<ServerShard>,
+    streams: &Streams,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    (message_expiry, max_bytes): (IggyExpiry, Option<u64>),
+) {
+    stage_active_segment_roll(shard, namespace, now, message_expiry);
+    if stage_link_origin(shard, streams, namespace, now, (message_expiry, max_bytes)) {
+        return;
+    }
+    shard.request_clean_partition(namespace, now, message_expiry, max_bytes);
 }
 
 /// Stage the retention of `namespace` when it is a shadow partition whose

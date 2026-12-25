@@ -365,3 +365,91 @@ async fn given_two_matching_replicas_when_only_one_trims_should_refuse_the_missi
         assert_eq!(copy.migration_coverage(21), None);
     }
 }
+
+#[compio::test]
+async fn given_three_voters_trimmed_the_same_prefix_when_covering_should_pass_at_the_committed_minimum_floor()
+ {
+    let mut copies = (0..3)
+        .map(|_| partition_with_sealed_run(2))
+        .collect::<Vec<_>>();
+    for copy in &mut copies {
+        copy.offset.store(19, std::sync::atomic::Ordering::Release);
+        copy.dirty_offset
+            .store(19, std::sync::atomic::Ordering::Relaxed);
+        copy.set_offset_space_used(true);
+        assert_eq!(
+            (copy.migration_start_offset(), copy.migration_end_offset()),
+            (0, 20)
+        );
+    }
+    // Retention trims the same leading segment on every voter, so each reports
+    // the same first retained offset.
+    for copy in &mut copies {
+        let removal = copy
+            .clean_expired_segments(
+                IggyTimestamp::now(),
+                IggyExpiry::NeverExpire,
+                Some(BYTES_PER_SEGMENT),
+            )
+            .await;
+        assert_eq!(removal.segments, 1);
+    }
+    // The committed floor is the lowest start every voter reports, which they
+    // all share. Coverage passes there, so the migration proceeds, while the
+    // unraised floor of 0 or any offset below the common start is still
+    // refused, as it is for a source only one voter trimmed.
+    let common_start = 10;
+    for copy in &copies {
+        assert_eq!(copy.migration_start_offset(), common_start);
+        assert_eq!(copy.migration_coverage(common_start), Some(common_start));
+        assert_eq!(copy.migration_coverage(common_start - 1), None);
+        assert_eq!(copy.migration_coverage(0), None);
+    }
+}
+
+#[compio::test]
+async fn given_a_voter_whose_first_segment_can_still_move_when_reading_its_retention_start_should_report_none()
+ {
+    let mut partition = partition_with_sealed_run(2);
+    partition.offset.store(
+        2 * MESSAGES_PER_SEGMENT - 1,
+        std::sync::atomic::Ordering::Release,
+    );
+    partition.dirty_offset.store(
+        2 * MESSAGES_PER_SEGMENT - 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    partition.set_offset_space_used(true);
+    let removal = partition
+        .clean_expired_segments(
+            IggyTimestamp::now(),
+            IggyExpiry::NeverExpire,
+            Some(BYTES_PER_SEGMENT),
+        )
+        .await;
+    assert_eq!(removal.segments, 1);
+    assert_eq!(
+        partition.reportable_retention_start(),
+        Some(MESSAGES_PER_SEGMENT)
+    );
+
+    partition.maintenance.retention = Some(2 * MESSAGES_PER_SEGMENT - 1);
+    assert_eq!(
+        partition.reportable_retention_start(),
+        None,
+        "the I/O lane has not finished a removal"
+    );
+    partition.maintenance.retention = None;
+
+    partition.materialization_missing = true;
+    assert_eq!(
+        partition.reportable_retention_start(),
+        None,
+        "only a state transfer restores the history"
+    );
+    partition.materialization_missing = false;
+    assert_eq!(
+        partition.reportable_retention_start(),
+        Some(MESSAGES_PER_SEGMENT)
+    );
+}

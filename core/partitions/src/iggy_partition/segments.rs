@@ -517,11 +517,7 @@ where
         // log of a partition that follows another cluster's. The primary of
         // a `geo_link` partition decides too, tiered or not, because the
         // peers that pull it hold its retention.
-        if self.commits_retention()
-            || self.peer_log.is_some()
-            || self.migration_seal().is_some()
-            || self.imports_open()
-        {
+        if self.retention_decided_elsewhere() {
             return SegmentRemoval::default();
         }
         // Its segments hold placed batches, whose size and age say nothing
@@ -1151,6 +1147,34 @@ where
             .tiering
             .as_ref()
             .map(|pending| pending.prefix)
+    }
+
+    /// The first offset this voter retains, when the metadata floor can follow
+    /// it: the voter's own retention pass decides what leaves its log by the
+    /// topic's limits, and nothing can still move its first segment. A
+    /// committed truncation, the long-term log, another cluster's manifests, a
+    /// migration seal or an open import decide what leaves otherwise, and
+    /// their local start says nothing of what is readable. A view it has not
+    /// applied, a missing or installing history, a delete fence and a removal
+    /// the I/O lane has not finished leave the segment list shifted or empty.
+    #[must_use]
+    pub fn reportable_retention_start(&self) -> Option<u64> {
+        (!self.consensus().is_learner()
+            && !self.retention_decided_elsewhere()
+            && !self.keeps_long_term_log()
+            && self.local_state_machines_current()
+            && !self.requires_state_transfer()
+            && !self.read_history_is_changing()
+            && !self.history_deleted()
+            && self.maintenance.retention.is_none())
+        .then(|| self.migration_start_offset())
+    }
+
+    fn retention_decided_elsewhere(&self) -> bool {
+        self.commits_retention()
+            || self.peer_log.is_some()
+            || self.migration_seal().is_some()
+            || self.imports_open()
     }
 
     /// Whether the primary commits what retention removes from this

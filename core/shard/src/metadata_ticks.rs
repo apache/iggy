@@ -590,6 +590,7 @@ where
         metadata.refresh_placement().await;
         self.tick_primary_rebalance().await;
         self.tick_placement_coordinator();
+        self.tick_retention_floor_commit();
         self.tick_release_activation().await;
         self.tick_metadata_primary_handoff().await;
 
