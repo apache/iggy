@@ -651,7 +651,10 @@ impl<'a> Fetch<'a> {
         let mut round_at = (Instant::now() + board.interval()).min(wait_until);
         // A record that a watch saw before the waits were on the board marked its end there.
         let mut seen_first = watched;
-        while Instant::now() < wait_until {
+        let uncovered = loop {
+            if Instant::now() >= wait_until {
+                break self.last_look(held, &waits, &mut probes);
+            }
             let cause = if seen_first {
                 seen_first = false;
                 Woke::Missed
@@ -710,44 +713,50 @@ impl<'a> Fetch<'a> {
             // size estimate can reach `min_bytes` while the read did not, and a wake with nothing
             // new, as when a record wait ends with no records, must not end the wait on it.
             if fresh && ready(&self.wanted, held, &probes, self.response_bytes, min_bytes) {
-                break;
+                // A wait that ended early leaves the idle partitions to the next Fetch.
+                break HashSet::new();
             }
             missed.extend(left.lapsed(&waits));
             if watched {
                 self.wait_on(&mut waits, held, &probes, (&wake, &mailbox));
             }
-        }
-        let uncovered = self.uncovered(held, &waits);
+        };
         drop(waits);
         let runs = mailbox.take();
         (probes, Watched { runs, uncovered })
     }
 
-    /// The partitions that wait, except the `held` ones and those that `waits` cover. None with a
-    /// single Iggy node: its probes read the counters that its writes update.
-    fn uncovered(
+    /// Raises `probes` to the ends that record waits saw, once the wait ran out, and returns the
+    /// partitions that wait, except the `held` ones and those that `waits` cover. None without a
+    /// cluster: the probes then read the counters that the writes update.
+    fn last_look(
         &self,
         held: &[bool],
         waits: &BTreeMap<usize, WaitGuard>,
+        probes: &mut Probes,
     ) -> HashSet<(usize, u32)> {
-        if self.bridge.iggy_node_count() == Some(1) {
-            return HashSet::new();
+        let now = Instant::now();
+        let clustered = !self.bridge.iggy_is_unclustered();
+        let mut uncovered = HashSet::new();
+        for (&topic, wait) in waits {
+            let (seen, missed) = wait.seen_and_uncovered(now);
+            let _: bool = raise_to_seen(&mut probes[topic], &seen);
+            if clustered {
+                uncovered.extend(missed.into_iter().map(|partition| (topic, partition)));
+            }
         }
-        let uncovered: HashMap<usize, HashSet<u32>> = waits
-            .iter()
-            .map(|(&topic, wait)| (topic, wait.uncovered().into_iter().collect()))
-            .collect();
-        self.wanted
-            .iter()
-            .zip(held)
-            .filter(|&(_, &held)| !held)
-            .filter_map(|(want, _)| want.probe_at.ok())
-            .filter(|at| {
-                let topic = uncovered.get(&at.topic);
-                topic.is_none_or(|partitions| partitions.contains(&at.index))
-            })
-            .map(|at| (at.topic, at.index))
-            .collect()
+        if clustered {
+            let unwatched = self
+                .wanted
+                .iter()
+                .zip(held)
+                .filter(|&(_, &held)| !held)
+                .filter_map(|(want, _)| want.probe_at.ok())
+                .filter(|at| !waits.contains_key(&at.topic))
+                .map(|at| (at.topic, at.index));
+            uncovered.extend(unwatched);
+        }
+        uncovered
     }
 
     /// One answer per requested partition, in request order, and the read slot, if taken. A
@@ -767,8 +776,8 @@ impl<'a> Fetch<'a> {
 struct Watched {
     /// The records that they read for it. The read serves them with no poll.
     runs: Runs,
-    /// The partitions, by topic index and partition, that none of them covered when the wait ended.
-    /// In a cluster, records can be there that the probe does not show, so the read polls.
+    /// The partitions, by topic index and partition, that none of them covered when the wait ran
+    /// out. In a cluster, records can be there that the probe does not show, so the read polls.
     uncovered: HashSet<(usize, u32)>,
 }
 
@@ -1538,7 +1547,8 @@ impl<'a> Reader<'a> {
     ///
     /// - Records: serve them. The probe missed them.
     /// - Nothing, and Iggy's commit ends just before `offset`: caught up. A commit that ends at 0
-    ///   is that of an empty partition too. See [`Self::written_ends`].
+    ///   is that of an empty partition too, so the probe has to agree. If it does not, an offset of
+    ///   1 needs one more read. See [`Self::written_ends`].
     /// - Nothing else: a probe taken after the poll decides. See [`Self::decide`].
     ///
     /// No poll when nothing that fits could come back and no record is owed. `first` stands in
@@ -1586,6 +1596,10 @@ impl<'a> Reader<'a> {
                 polled.add(page);
                 self.read(want, at, offset, probe, polled, None).await
             }
+            Page::Polled(Ok(page)) if caught_up(offset, page.current_offset, probe) => {
+                self.placed(want, at);
+                Read::Done(served(want.partition, offset, Bytes::new()))
+            }
             Page::Polled(Ok(page)) => {
                 let read = EmptyRead {
                     at,
@@ -1593,19 +1607,11 @@ impl<'a> Reader<'a> {
                     before: probe,
                     asked,
                 };
-                let at_end = match (offset, page.current_offset) {
-                    // Nothing to read past 0, or a poll that failed. The consumer asks again.
-                    (0, 0) => true,
-                    // The probe counted the record at 0.
-                    (1, 0) if probe.high_watermark == 1 => true,
-                    (1, 0) => return Read::MaybeExpired(read),
-                    (_, current_offset) => caught_up(offset, current_offset),
-                };
-                if !at_end {
-                    return Read::Empty(read);
+                if offset == 1 && page.current_offset == 0 && !probe.is_loading() {
+                    Read::MaybeExpired(read)
+                } else {
+                    Read::Empty(read)
                 }
-                self.placed(want, at);
-                Read::Done(served(want.partition, offset, Bytes::new()))
             }
         }
     }
@@ -2046,10 +2052,16 @@ impl PagePoll {
 }
 
 /// Whether an empty poll at `offset` proves the consumer is at the end: Iggy's commit counter,
-/// `current_offset`, ends just before it. A 0 proves nothing, since an empty partition and a failed
-/// read send 0 too.
-const fn caught_up(offset: u64, current_offset: u64) -> bool {
-    current_offset > 0 && current_offset.saturating_add(1) == offset
+/// `current_offset`, ends just before it.
+///
+/// A 0 alone proves nothing, since an empty partition, one with a single record and a failed read
+/// all send it. So `probe`, from before the poll, has to end at `offset` too, and one that loads
+/// shows no end.
+const fn caught_up(offset: u64, current_offset: u64, probe: PartitionProbe) -> bool {
+    if current_offset > 0 {
+        return current_offset.saturating_add(1) == offset;
+    }
+    offset <= 1 && offset == probe.high_watermark && !probe.is_loading()
 }
 
 /// What an empty poll proves.

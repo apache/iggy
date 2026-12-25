@@ -923,9 +923,9 @@ Limits:
   probes 100 of them per round, so each further 100 topics add about 100 ms and the time of one
   more round.
 - In a cluster, a probe round can miss such a write for about a second, because the node that
-  answers the probe learns the end of a partition that it does not store from reports. So at the end
-  of its wait, a Fetch polls each partition that no record wait covers, and returns the write then
-  at the latest.
+  answers the probe learns the end of a partition that it does not store from reports. So a Fetch
+  whose wait runs out polls each partition that no record wait covers, and returns the write then at
+  the latest.
 
 ### Connection config
 

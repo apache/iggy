@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::bridge::iggy_bridge::{WaitPage, test_pages};
 use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
-use crate::protocol::probe_board::{Good, ProbeBoard, TopicWatch};
+use crate::protocol::probe_board::{Good, ProbeBoard, SEEN_TTL, TopicWatch};
 use crate::records::{MAPPING_VERSION, TimestampWindow, VERSION_HEADER, to_iggy};
 
 const CREATE_TIME: i64 = 1_700_000_000_123;
@@ -1591,14 +1591,32 @@ fn given_many_topics_when_waiting_should_probe_each_within_a_few_rounds() {
 
 #[test]
 fn given_an_empty_poll_when_the_commit_ends_before_the_offset_should_read_as_caught_up() {
-    assert!(caught_up(42, 41));
-    assert!(!caught_up(42, 40), "a message may still wait");
-    assert!(!caught_up(42, 42), "past the end");
+    let lags = probe(40, 10);
+    assert!(caught_up(42, 41, lags));
+    assert!(!caught_up(42, 40, lags), "a message may still wait");
+    assert!(!caught_up(42, 42, lags), "past the end");
+}
+
+#[test]
+fn given_an_empty_poll_of_an_empty_partition_when_the_probe_agrees_should_read_as_caught_up() {
+    let (empty, one) = (probe(0, 0), probe(1, 10));
+    assert!(caught_up(0, 0, empty));
+    assert!(caught_up(1, 0, one));
     assert!(
-        !caught_up(1, 0),
-        "0 comes from an empty partition or a failed read too"
+        !caught_up(0, 0, one),
+        "the read of the record at 0 failed, or it expired"
     );
-    assert!(!caught_up(0, 0));
+    assert!(
+        !caught_up(1, 0, empty),
+        "past the end, or the only record expired"
+    );
+    assert!(!caught_up(2, 0, probe(2, 10)), "the commit cannot end at 0");
+    let loading = |high_watermark| PartitionProbe {
+        messages_count: 50,
+        ..probe(high_watermark, 10)
+    };
+    assert!(!caught_up(0, 0, loading(0)), "the end is not known yet");
+    assert!(!caught_up(1, 0, loading(1)), "the end is not known yet");
 }
 
 #[test]
@@ -1864,6 +1882,74 @@ async fn given_a_record_below_min_bytes_when_it_cuts_a_probe_short_should_go_on_
     assert_eq!(
         shown.probe.get(0).map(|probe| probe.high_watermark),
         Some(105)
+    );
+}
+
+/// Reads partitions 0 and 1 of topic `a` from offset 5, as soon as a record waits there.
+fn reads_both_from_5() -> FetchRequest {
+    let mut request = reads_from_5(1);
+    let mut second = request.topics[0].partitions[0].clone();
+    second.partition = 1;
+    request.topics[0].partitions.push(second);
+    request
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_partitions_that_no_record_wait_covers_when_the_wait_ends_should_poll_only_after_all_of_it()
+ {
+    let (bridge, state) = offline_gateway();
+    let watch = watch_of(&state.probe_board, "a").await;
+    let (connection, request) = (ConnectionState::default(), reads_both_from_5());
+    let at_end = [(0, probe(5, 10)), (1, probe(5, 10))];
+    // It outlasts both waits, so no round ends them.
+    hold_probe(&state.probe_board, Duration::from_mins(1), at_end[0]).await;
+    for (sees_a_record, uncovered) in [(true, vec![]), (false, vec![(0, 0), (0, 1)])] {
+        let started = Instant::now();
+        let give_up_at = started + REQUEST_DEADLINE;
+        let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+        let wait = fetch.wait(
+            probes(&at_end),
+            &[false, false],
+            request.min_bytes,
+            started,
+            started + fetch.max_wait,
+        );
+        let record = async {
+            sleep(PROBE_INTERVAL / 2).await;
+            if sees_a_record {
+                see_record_5(&watch);
+            }
+        };
+        let ((_, watched), ()) = tokio::join!(wait, record);
+        assert_eq!(started.elapsed() < fetch.max_wait, sees_a_record);
+        assert_eq!(watched.uncovered, uncovered.into_iter().collect());
+        // The end that the watch saw counts for a second.
+        sleep(SEEN_TTL).await;
+    }
+}
+
+#[tokio::test]
+async fn given_an_end_that_comes_as_the_wait_runs_out_should_show_in_the_probe_of_its_partition() {
+    let (bridge, state) = offline_gateway();
+    let watch = watch_of(&state.probe_board, "a").await;
+    let (connection, request) = (ConnectionState::default(), reads_both_from_5());
+    let give_up_at = Instant::now() + REQUEST_DEADLINE;
+    let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+    let mut in_hand = probes(&[(0, probe(5, 10)), (1, probe(5, 10))]);
+    let held = [false, false];
+    let mut waits = BTreeMap::new();
+    let nothing = (&Arc::new(Notify::new()), &Arc::new(Mailbox::default()));
+    fetch.wait_on(&mut waits, &held, &in_hand, nothing);
+    see_record_5(&watch);
+
+    let uncovered = fetch.last_look(&held, &waits, &mut in_hand);
+    assert_eq!(uncovered, HashSet::from([(0, 1)]));
+    assert!(
+        matches!(
+            position(&fetch.wanted[0], &in_hand),
+            Position::Behind { .. }
+        ),
+        "the end that leaves partition 0 out also shows its record"
     );
 }
 
