@@ -19,8 +19,8 @@
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
 use super::{
-    GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, PrimaryHandoff, STATUS_ENTRIES_PER_FRAME,
-    partition_kept_up, partition_log_ready,
+    ADMISSION_LAPSE_HANDOFF_AFTER, GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, HeartbeatTerm,
+    PrimaryHandoff, STATUS_ENTRIES_PER_FRAME, partition_kept_up, partition_log_ready,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
 use consensus::{MetadataHandle, PartitionsHandle, Status, VsrConsensus};
@@ -105,16 +105,18 @@ where
     }
 
     /// Start a pass over the partitions this shard leads while the node is
-    /// overloaded, and stop passing once it recovered. A node that leaves
-    /// keeps its own pass.
+    /// overloaded or its quorum credit stays out, and stop passing once it
+    /// recovered. A node that leaves keeps its own pass.
     pub(crate) fn tick_primary_shedding(&self) {
         let overloaded = self.node_overloaded();
+        let admission_lapsed = self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER);
+        let sheds = overloaded || admission_lapsed;
         let mut handoff = self.primary_handoff.borrow_mut();
         let now = self.bus.monotonic_now();
         let pass_due = match &mut *handoff {
-            PrimaryHandoff::Off => overloaded,
+            PrimaryHandoff::Off => sheds,
             PrimaryHandoff::Shed { next_pass } => {
-                if !overloaded {
+                if !sheds {
                     *handoff = PrimaryHandoff::Off;
                     return;
                 }
@@ -125,7 +127,7 @@ where
                 handed_off,
                 ..
             } => {
-                if !overloaded {
+                if !sheds {
                     // A drain refuses requests to a partition that this node
                     // can lead again.
                     let handed_off = mem::take(handed_off);
@@ -167,7 +169,10 @@ where
         tracing::info!(
             shard = self.id,
             partitions = led.len(),
-            "began a primary handoff of this shard: the node is overloaded"
+            overloaded,
+            admission_lapsed,
+            "began a primary handoff of this shard: the node is overloaded or serves no \
+             partition request"
         );
         *handoff = PrimaryHandoff::Walking {
             shedding: true,
@@ -231,6 +236,7 @@ where
             overloaded: self.node_overloaded(),
             leaving: self.is_leaving(),
             probation: self.primary_probation(),
+            declines: self.declines_partition_primaries(),
         }
     }
 }
@@ -322,6 +328,7 @@ where
                 continue;
             }
             let consensus = partition.consensus();
+            answers.follow(namespace, HeartbeatTerm::from(consensus));
             let candidates = self.handoff_candidates(consensus, *leaving);
             let takers = answers.takers(namespace);
             // A member that declines answered, but one may still take the
@@ -477,10 +484,17 @@ pub(super) fn least_given<B: MessageBus>(
 /// The node-wide part of the answer to a partition handoff. It is read from
 /// every shard of the node, so a batch of heartbeats reads it once.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one state of the node that the answers read on its own"
+)]
 pub struct NodeHandoffState {
     pub overloaded: bool,
     leaving: bool,
     probation: bool,
+    /// The node takes no new primary for a reason that its pump does not
+    /// show, see `declines_partition_primaries`.
+    declines: bool,
 }
 
 impl NodeHandoffState {
@@ -497,7 +511,8 @@ impl NodeHandoffState {
         }
     }
 
-    /// A healthy copy can still decline primaryship until the node recovers from overload or probation.
+    /// A healthy copy can still decline primaryship until the node recovers from overload or
+    /// probation, or for as long as it declines new primaries.
     pub(crate) fn partition_reply_flags<B: MessageBus, SB: SuperblockStore>(
         self,
         partition: &IggyPartition<B, SB>,
@@ -509,7 +524,8 @@ impl NodeHandoffState {
             || !partition.holds_known_commits()
         {
             CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING
-        } else if self.overloaded || !partition_kept_up(partition, self.probation) {
+        } else if self.overloaded || self.declines || !partition_kept_up(partition, self.probation)
+        {
             CommitReplyEntry::LEAVING
         } else {
             0
