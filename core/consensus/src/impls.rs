@@ -1014,6 +1014,18 @@ impl LocalPipeline {
                 .any(|r| r.message.header().client == client)
     }
 
+    /// True if either queue holds an entry of `operation`.
+    #[must_use]
+    pub fn holds_operation(&self, operation: Operation) -> bool {
+        self.prepare_queue
+            .iter()
+            .any(|entry| entry.header.operation == operation)
+            || self
+                .request_queue
+                .iter()
+                .any(|entry| entry.message.header().operation == operation)
+    }
+
     /// Verify pipeline invariants.
     ///
     /// # Panics

@@ -40,6 +40,7 @@ const FRESH_REPLICA_DIGITS: usize = 2;
 const FRESH_SHARD_DIGITS: usize = 4;
 const TOPICS: &str = "topics";
 const POSITIONS: &str = "positions";
+const PULLERS: &str = "pullers";
 const RECOVERY: &str = "recovery";
 const RECOVERED: &str = "recovered";
 const RECOVERY_RECORD: &str = "record";
@@ -777,6 +778,63 @@ impl KeyLayout {
         (ids.next().is_none() && self.positions_key(&parsed) == key).then_some(parsed)
     }
 
+    /// The listing prefix of the peers that pulled any `geo_link` topic over
+    /// a link, with a trailing `/`. No id of a stream is `pullers`, so no
+    /// manifest key is under it.
+    #[must_use]
+    pub fn pullers_prefix(&self) -> String {
+        format!("{}/{META}/{PULLERS}/", self.root)
+    }
+
+    /// The listing prefix of the peers that pulled the `geo_link` topic
+    /// incarnation `key` over a link, with a trailing `/`, under
+    /// [`Self::pullers_prefix`].
+    #[must_use]
+    pub fn topic_pullers_prefix(&self, key: &TopicKey) -> String {
+        format!(
+            "{}{}-{}-{}/",
+            self.pullers_prefix(),
+            key.stream_id,
+            key.topic_id,
+            key.created_revision
+        )
+    }
+
+    /// The key of the record that the peer `origin` pulled the `geo_link`
+    /// topic incarnation `key` over a link, see
+    /// [`crate::record_puller`].
+    #[must_use]
+    pub fn puller_key(&self, key: &TopicKey, origin: &str) -> String {
+        format!("{}{origin}", self.topic_pullers_prefix(key))
+    }
+
+    /// The topic incarnation and the peer that a listed key names, or `None`
+    /// when this layout did not build the key for a record of a puller.
+    /// Parsing is strict, so only a key that [`Self::puller_key`] builds
+    /// again byte for byte parses.
+    #[must_use]
+    pub fn parse_puller_key(&self, key: &str) -> Option<(TopicKey, String)> {
+        let (ids, origin) = key
+            .strip_prefix(self.root.as_str())?
+            .strip_prefix('/')?
+            .strip_prefix(META)?
+            .strip_prefix('/')?
+            .strip_prefix(PULLERS)?
+            .strip_prefix('/')?
+            .split_once('/')?;
+        let mut ids = ids.split('-');
+        let topic = TopicKey {
+            stream_id: parse_id(ids.next()?)?,
+            topic_id: parse_id(ids.next()?)?,
+            created_revision: parse_id(ids.next()?)?,
+        };
+        (ids.next().is_none()
+            && !origin.is_empty()
+            && !origin.contains('/')
+            && self.puller_key(&topic, origin) == key)
+            .then(|| (topic, origin.to_owned()))
+    }
+
     /// The segment object that a listed key names, or `None` when this layout
     /// did not build the key for a segment, as for a manifest or a key under
     /// another root. Parsing is strict, so only a key that
@@ -1071,6 +1129,51 @@ mod tests {
             "tenant/iggy2/meta/positions/dc-a/1-2-3-4",
         ] {
             assert_eq!(layout.parse_positions_key(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn given_built_puller_keys_when_parsing_should_round_trip_and_refuse_others() {
+        let layout = layout();
+        let longest_root = KeyLayout::new(root_of_len(MAX_ROOT_LEN)).unwrap();
+        for (origin, id) in [("dc-c", 0), ("a".repeat(32).as_str(), u64::MAX)] {
+            let topic = TopicKey {
+                stream_id: id,
+                topic_id: 22,
+                created_revision: id,
+            };
+            let built = layout.puller_key(&topic, origin);
+
+            assert!(validate_key(&built).is_ok(), "{built}");
+            assert!(validate_key(&longest_root.puller_key(&topic, origin)).is_ok());
+            assert!(built.starts_with(&layout.topic_pullers_prefix(&topic)));
+            assert!(built.starts_with(&layout.pullers_prefix()));
+            assert_eq!(
+                layout.parse_puller_key(&built),
+                Some((topic, origin.to_owned())),
+                "{built}"
+            );
+            assert_eq!(layout.parse_manifest_key(&built), None);
+            assert_eq!(layout.parse_topic_key(&built), None);
+            assert_eq!(layout.parse_positions_key(&built), None);
+        }
+        assert_eq!(
+            layout.topic_pullers_prefix(&TopicKey {
+                stream_id: 1,
+                topic_id: 2,
+                created_revision: 3,
+            }),
+            "tenant/iggy/meta/pullers/1-2-3/"
+        );
+        for key in [
+            "tenant/iggy/meta/pullers/1-2-3/",
+            "tenant/iggy/meta/pullers/1-2-3/dc-c/x",
+            "tenant/iggy/meta/pullers/1-2-03/dc-c",
+            "tenant/iggy/meta/pullers/1-2/dc-c",
+            "tenant/iggy/meta/pullers/1-2-3-4/dc-c",
+            "tenant/iggy2/meta/pullers/1-2-3/dc-c",
+        ] {
+            assert_eq!(layout.parse_puller_key(key), None, "{key}");
         }
     }
 

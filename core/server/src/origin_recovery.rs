@@ -28,16 +28,20 @@
 //!    long-term segments it stored after them and the indexes of its
 //!    self-describing fresh objects, and plans each partition, see
 //!    [`partitions::plan_partition`]. For a `geo_link` partition it walks
-//!    the store's segments and asks every linked peer where its shadow
-//!    ends. Nothing is written before every partition is planned and every
-//!    linked peer answered, and a topic object under the root that does not
-//!    decode stops the recovery.
+//!    the store's segments and asks every linked peer, and every peer that
+//!    the store records as a puller of the topic, where its shadow ends.
+//!    Nothing is written before every partition is planned and every such
+//!    peer answered, and a topic object under the root that does not decode
+//!    stops the recovery.
 //! 2. Pulls the tail of each `geo_link` partition and stores it in pages
 //!    with its plan, one partition after the other, so it holds one page of
-//!    one tail at a time. A plan that an earlier attempt stored for the same
-//!    segments and cutover is taken as it is. Then it stores each other
-//!    plan, the report of what it took and dropped, and the
-//!    [`RecoveryRecord`] that retires the cluster with a cutover per
+//!    one tail at a time, and asks the peers again meanwhile so that their
+//!    shadows stay where the probe found them. A plan that an earlier
+//!    attempt stored for the same segments and cutover is taken as it is.
+//!    Then it stores each other
+//!    plan, asks every peer of each `geo_link` partition again where its
+//!    shadow ends, and stores the report of what it took and dropped and
+//!    the [`RecoveryRecord`] that retires the cluster with a cutover per
 //!    partition. No node reads a plan before that record names this
 //!    cluster.
 //! 3. Restores the streams and geo topics into metadata, at their ids and
@@ -59,11 +63,14 @@
 //! pins, at its partition counts, and keeps the plans and the report that
 //! the record fences.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
+use futures::StreamExt;
+use futures::stream;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, GetShadowPartitionRequest,
 };
@@ -79,7 +86,7 @@ use iggy_object_store::{
     KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
     PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome, RecoveredCutover, RecoveryRead,
     RecoveryRecord, StoreIdentity, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
-    TopicObjectError, TopicRead, TopicState, UserMetadata,
+    TopicObjectError, TopicRead, TopicState, UserMetadata, list_pullers,
 };
 use metadata::impls::metadata::{MetadataSubmitError, StreamsFrontend};
 use metadata::stm::shadow::{
@@ -93,14 +100,30 @@ use partitions::{
 };
 use serde::Serialize;
 use shard::peer_links::PeerLinks;
+use shard::peers::RECOVERY_PROBE_FENCE;
 use tracing::{info, warn};
 
 use crate::shell::ServerShard;
-use link_tail::{PeerAnswer, PullError, TailChoice, TailTarget};
+use link_tail::{Confirmation, FenceRenewal, PeerAnswer, PullError, TailChoice, TailTarget};
 
+#[cfg(test)]
+mod confirm_tests;
 #[cfg(test)]
 mod leftover_tests;
 mod link_tail;
+
+/// The longest that the pass which asks every peer again before the record
+/// may take. A question stops the bucket catch-up of a peer's shadows of the
+/// retired cluster for [`RECOVERY_PROBE_FENCE`], and what is left of that
+/// covers the record, the restore of metadata, the claim of the root and
+/// the peer's next check of the root after the claim, a minute at most.
+const ASK_AGAIN_MAX: Duration = RECOVERY_PROBE_FENCE.saturating_sub(Duration::from_mins(3));
+
+/// How many partitions the pass that asks every peer again before the
+/// record asks at once. One by one, the questions of thousands of
+/// partitions, or of a peer that gives no answer until its requests time
+/// out, take longer than [`ASK_AGAIN_MAX`].
+const ASK_AGAIN_AT_ONCE: usize = 16;
 
 /// What `[geo]` asks of a recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +159,31 @@ pub enum OriginRecoveryError {
          peer answers. Set [geo] recover_accept_link_loss to go on without what those peers hold"
     )]
     LinkTailUnavailable { prefix: ObjectPrefix, peers: String },
+    #[error(
+        "the store records peers that pulled geo_link topics and that this cluster has no link \
+         settings for ({records}). Only the shadow topics of the peers hold what those topics \
+         committed past the store's sealed segments, so the recovery waits. Add the link \
+         settings of each such peer, or delete its record once the peer holds no shadow of the \
+         topic, or set [geo] recover_accept_link_loss to go on without what those peers hold"
+    )]
+    UnlinkedPullers { records: String },
+    #[error(
+        "a linked peer's shadow of the geo_link partition {prefix:?} may hold more than the \
+         cutover {cutover} that the recovery planned ({peers}). The recovery plans the \
+         partition again at the next check"
+    )]
+    LinkTailMoved {
+        prefix: ObjectPrefix,
+        cutover: u64,
+        peers: String,
+    },
+    #[error(
+        "the recovery took {took:?} to ask the linked peers again, more than the {max:?} that \
+         leaves it time to claim the root before a peer's shadows catch up from the bucket \
+         again. The recovery plans the partitions again at the next check",
+        max = ASK_AGAIN_MAX
+    )]
+    LinkFenceLapsed { took: Duration },
     #[error("the geo_link partition {prefix:?} cannot be planned: {reason}")]
     LinkPlan {
         prefix: ObjectPrefix,
@@ -221,7 +269,7 @@ pub struct LinkedPartitionReport {
     pub tail_from: Option<String>,
     /// The last offset the rebuilt partition holds: where it goes on.
     pub cutover_through: Option<u64>,
-    /// Every linked peer, the end each one held, and why one was not used.
+    /// Every peer asked, the end each one held, and why one was not used.
     pub peers: Vec<PeerReport>,
     /// A peer gave no answer, or holds offsets past the cutover that its
     /// shadow cannot continue the log with, and the operator accepted the
@@ -235,8 +283,10 @@ pub struct PeerReport {
     /// One past the last offset the peer's shadow holds, `None` when it gave
     /// no answer.
     pub end: Option<u64>,
-    /// Why the peer gave no answer, or why its shadow cannot continue the
-    /// log.
+    /// Why the peer gave no answer, why its shadow may hold more than `end`,
+    /// or why it cannot continue the log. For a peer that the recovery went
+    /// on without only when it asked again, the end and the reason are those
+    /// of that answer.
     pub reason: Option<String>,
 }
 
@@ -254,6 +304,7 @@ struct ProbedPartition {
 struct LinkedRecovery {
     plan: LinkRecoveryPlan,
     walk: StoreWalk,
+    target: TailTarget,
     peers: Vec<(String, PeerAnswer)>,
     tail_from: Option<String>,
     link_loss_accepted: bool,
@@ -396,7 +447,8 @@ impl OriginRecovery {
         Ok(report)
     }
 
-    /// Plan every partition of `topics`, store the plans, then the record
+    /// Plan every partition of `topics`, store the plans, ask the peers of
+    /// the linked ones again where their shadows end, then store the record
     /// that retires the cluster and the report, and return the report.
     ///
     /// `None`, and nothing read or written, when `won` is the record that an
@@ -419,16 +471,26 @@ impl OriginRecovery {
         }
         let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, self.retired_cluster_uid).await?;
+        let mut pullers = BTreeMap::new();
+        for topic in topics {
+            if topic.geo_mode == TopicGeoMode::GeoLink {
+                let origins = self.pullers_of((store, layout), links, &topic.key).await?;
+                let _: Option<Vec<String>> = pullers.insert(topic.key, origins);
+            }
+        }
+        if !self.accept_link_loss {
+            refuse_unlinked_pullers(layout, &pullers, |origin| links.is_configured(origin))?;
+        }
         let mut recoveries = Vec::new();
         let mut probed = Vec::new();
         for topic in topics {
             for partition_id in 0..u64::from(topic.partition_count) {
                 let prefix = topic.key.partition_prefix(partition_id);
-                if topic.geo_mode == TopicGeoMode::GeoLink {
+                if let Some(origins) = pullers.get(&topic.key) {
                     probed.push(
                         self.probe_linked(
                             (store, layout),
-                            links,
+                            (links, origins),
                             successor_cluster_uid,
                             topic,
                             prefix,
@@ -443,11 +505,20 @@ impl OriginRecovery {
                 );
             }
         }
+        // The pulls ask nothing, and a tail past a damaged segment of the
+        // store can take longer to pull than the fence of the probes lasts.
+        let mut renewal = FenceRenewal::new(renewal_questions(&probed));
         let mut linked = Vec::with_capacity(probed.len());
         for partition in probed {
+            renewal.keep(links).await;
             linked.push(
-                self.take_linked((store, layout), successor_cluster_uid, links, partition)
-                    .await?,
+                self.take_linked(
+                    (store, layout),
+                    successor_cluster_uid,
+                    (links, &mut renewal),
+                    partition,
+                )
+                .await?,
             );
         }
         for recovery in &recoveries {
@@ -465,23 +536,17 @@ impl OriginRecovery {
                 delete_plan(store, layout, successor_cluster_uid, &recovery.plan.prefix).await?;
             }
         }
-        let report = self.report(
-            successor_cluster_uid,
-            now,
-            &scan,
-            topics,
-            &recoveries,
-            &linked,
-        );
-        self.fence_and_report(
-            store,
-            layout,
-            successor_cluster_uid,
-            now,
-            (&recoveries, &linked),
-            &report,
-        )
-        .await?;
+        let report = self
+            .confirm_and_fence(
+                (store, layout),
+                (successor_cluster_uid, now),
+                (&scan, topics),
+                (&recoveries, &mut linked),
+                async |origin: &str, target: &TailTarget| {
+                    ask_peer((links, layout), origin, target).await
+                },
+            )
+            .await?;
         Ok(Some(report))
     }
 
@@ -714,10 +779,31 @@ impl OriginRecovery {
         }
     }
 
+    /// The peers to ask for their shadows of the `geo_link` topic `key`:
+    /// every peer with link settings, in the order of the configuration,
+    /// then every other peer that the store records as one that pulled the
+    /// topic. A peer pulls on its own link settings, so the retired cluster
+    /// could have had none for it.
+    async fn pullers_of<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        links: &PeerLinks,
+        key: &TopicKey,
+    ) -> Result<Vec<String>, OriginRecoveryError> {
+        let mut peers: Vec<String> = links.origins().map(str::to_owned).collect();
+        for puller in list_pullers(store, layout, key).await? {
+            if puller != self.origin && !peers.contains(&puller) {
+                peers.push(puller);
+            }
+        }
+        Ok(peers)
+    }
+
     /// Walk the store's segments of the `geo_link` partition `prefix` of
-    /// `topic` above the trim point of its manifest, and ask every linked
-    /// peer what its shadow holds past them, or past the trim point when
-    /// retention removed every segment.
+    /// `topic` above the trim point of its manifest, and ask each of
+    /// `origins` what its shadow holds past them, or past the trim point when
+    /// retention removed every segment. A peer without link settings gives
+    /// no answer.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
@@ -725,7 +811,7 @@ impl OriginRecovery {
     async fn probe_linked<S: ObjectStore>(
         &self,
         (store, layout): (&S, &KeyLayout),
-        links: &PeerLinks,
+        (links, origins): (&PeerLinks, &[String]),
         successor_cluster_uid: u128,
         topic: &RetiredTopic,
         prefix: ObjectPrefix,
@@ -755,10 +841,10 @@ impl OriginRecovery {
             },
             store_end,
         };
-        let mut peers = Vec::new();
-        for origin in links.origins() {
-            let answer = link_tail::probe(links, origin, &target).await;
-            peers.push((origin.to_owned(), answer));
+        let mut peers = Vec::with_capacity(origins.len());
+        for origin in origins {
+            let answer = ask_peer((links, layout), origin, &target).await;
+            peers.push((origin.clone(), answer));
         }
         let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
         let choice = link_tail::choose(&answers, store_end, self.accept_link_loss);
@@ -785,7 +871,7 @@ impl OriginRecovery {
         &self,
         (store, layout): (&S, &KeyLayout),
         successor_cluster_uid: u128,
-        links: &PeerLinks,
+        (links, renewal): (&PeerLinks, &mut FenceRenewal),
         probed: ProbedPartition,
     ) -> Result<LinkedRecovery, OriginRecoveryError> {
         let ProbedPartition {
@@ -823,11 +909,7 @@ impl OriginRecovery {
                 let tail = match source {
                     Some((peer, end)) => {
                         let (origin, answer) = &peers[peer];
-                        let PeerAnswer::Holds {
-                            shadow: Some(shadow),
-                            ..
-                        } = answer
-                        else {
+                        let Some((_, shadow)) = answer.tail() else {
                             unreachable!("a tail comes only from a peer that holds one");
                         };
                         let pages = TailPageWriter::new(
@@ -836,9 +918,9 @@ impl OriginRecovery {
                             target.store_end,
                         );
                         link_tail::pull(
-                            links,
+                            (links, renewal),
                             (origin, &target),
-                            (end, *shadow),
+                            (end, shadow),
                             (store, layout),
                             pages,
                         )
@@ -874,10 +956,198 @@ impl OriginRecovery {
         Ok(LinkedRecovery {
             plan,
             walk,
+            target,
             peers,
             tail_from,
             link_loss_accepted,
         })
+    }
+
+    /// Ask each peer of every partition of `linked` again, through `ask`,
+    /// where its shadow ends, see [`Self::confirm_linked`], then fence the
+    /// retired cluster with the record and store the report.
+    ///
+    /// A question stops a peer's bucket catch-up for
+    /// [`RECOVERY_PROBE_FENCE`], and every partition is asked again within
+    /// this pass, so each shadow stays where the pass found it until the
+    /// fence of its peer, renewed by the question, lapses. The pass must
+    /// leave time for the record, the restore and the claim, so it asks
+    /// [`ASK_AGAIN_AT_ONCE`] partitions at once, and once a question to a
+    /// peer got no answer, it asks that peer no more about a partition that
+    /// it gave no answer for at the first question either.
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::LinkTailMoved`] and
+    /// [`OriginRecoveryError::LinkFenceLapsed`] before the record is stored.
+    /// The next attempt plans the partitions again.
+    async fn confirm_and_fence<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        (successor_cluster_uid, now): (u128, IggyTimestamp),
+        (scan, topics): (&FreshScan, &[RetiredTopic]),
+        (recoveries, linked): (&[PartitionRecovery], &mut [LinkedRecovery]),
+        ask: impl AsyncFn(&str, &TailTarget) -> PeerAnswer,
+    ) -> Result<RecoveryReport, OriginRecoveryError> {
+        let asked_again_at = Instant::now();
+        let silent = RefCell::new(BTreeSet::new());
+        let mut confirmations = stream::iter(linked.iter_mut())
+            .map(|partition| self.confirm_linked(partition, &ask, &silent))
+            .buffer_unordered(ASK_AGAIN_AT_ONCE);
+        while let Some(confirmed) = confirmations.next().await {
+            confirmed?;
+        }
+        drop(confirmations);
+        asked_again_in_time(asked_again_at.elapsed())?;
+        let report = self.report(successor_cluster_uid, now, scan, topics, recoveries, linked);
+        self.fence_and_report(
+            store,
+            layout,
+            successor_cluster_uid,
+            now,
+            (recoveries, linked),
+            &report,
+        )
+        .await?;
+        Ok(report)
+    }
+
+    /// Ask each peer of `linked` again, through `ask`, where its shadow
+    /// ends, now that the tail is taken. A shadow can take batches that were
+    /// on their way when the probe asked, and a partition that restarts below
+    /// what a shadow holds writes other messages at offsets that shadow took.
+    /// A loss that the operator accepts now and that the probe did not see
+    /// is reported as accepted, with the answer that tells why.
+    ///
+    /// `silent` holds the peers that gave no answer to a question of this
+    /// pass. A peer in it whose loss the first question accepted already is
+    /// not asked again, so a peer that gives no answer until its requests
+    /// time out costs that once and not once per partition.
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::LinkTailMoved`] when a shadow ends past the
+    /// cutover now, or a peer may hold offsets past it whose loss the
+    /// operator does not accept, see [`link_tail::confirmation`].
+    async fn confirm_linked(
+        &self,
+        linked: &mut LinkedRecovery,
+        ask: &impl AsyncFn(&str, &TailTarget) -> PeerAnswer,
+        silent: &RefCell<BTreeSet<String>>,
+    ) -> Result<(), OriginRecoveryError> {
+        let cutover = linked.plan.cutover();
+        let mut moved = Vec::new();
+        for (origin, first) in &mut linked.peers {
+            let skip = matches!(first, PeerAnswer::NoAnswer(_))
+                && silent.borrow().contains(origin.as_str());
+            let answer = if skip {
+                first.clone()
+            } else {
+                ask(origin.as_str(), &linked.target).await
+            };
+            if !skip && matches!(answer, PeerAnswer::NoAnswer(_)) {
+                let _: bool = silent.borrow_mut().insert(origin.clone());
+            }
+            match link_tail::confirmation(&answer, cutover, self.accept_link_loss) {
+                Confirmation::Holds => {}
+                Confirmation::LossAccepted => {
+                    linked.link_loss_accepted = true;
+                    *first = answer;
+                }
+                Confirmation::Moved => moved.push((origin.clone(), answer)),
+            }
+        }
+        if moved.is_empty() {
+            Ok(())
+        } else {
+            Err(OriginRecoveryError::LinkTailMoved {
+                prefix: linked.plan.prefix,
+                cutover,
+                peers: describe_peers(&moved),
+            })
+        }
+    }
+}
+
+/// Ask the peer `origin` where its shadow of `target` ends. A peer that the
+/// store records as a puller of the topic, and that this cluster has no link
+/// settings for, gives no answer.
+async fn ask_peer(
+    (links, layout): (&PeerLinks, &KeyLayout),
+    origin: &str,
+    target: &TailTarget,
+) -> PeerAnswer {
+    if links.is_configured(origin) {
+        return link_tail::probe(links, origin, target).await;
+    }
+    let topic = TopicKey {
+        stream_id: target.shadow.stream_id,
+        topic_id: target.shadow.topic_id,
+        created_revision: target.shadow.created_revision,
+    };
+    PeerAnswer::NoAnswer(format!(
+        "the store records under {} that it pulled the topic, and this cluster has no link \
+         settings for it. Add them, or delete that object once the peer holds no shadow of the \
+         topic",
+        layout.puller_key(&topic, origin)
+    ))
+}
+
+/// Refuse the peers of `pullers`, by topic, that the store records as
+/// pullers and that `is_configured` says this cluster has no link settings
+/// for, all in one error: an error per topic would take an attempt for each
+/// record to delete or peer to configure.
+///
+/// # Errors
+/// [`OriginRecoveryError::UnlinkedPullers`] naming the record of each such
+/// peer.
+fn refuse_unlinked_pullers(
+    layout: &KeyLayout,
+    pullers: &BTreeMap<TopicKey, Vec<String>>,
+    is_configured: impl Fn(&str) -> bool,
+) -> Result<(), OriginRecoveryError> {
+    let records: Vec<String> = pullers
+        .iter()
+        .flat_map(|(key, origins)| {
+            origins
+                .iter()
+                .filter(|origin| !is_configured(origin))
+                .map(|origin| layout.puller_key(key, origin))
+        })
+        .collect();
+    if records.is_empty() {
+        Ok(())
+    } else {
+        Err(OriginRecoveryError::UnlinkedPullers {
+            records: records.join(", "),
+        })
+    }
+}
+
+/// The questions that renew the fence of the probes while the tails are
+/// pulled: for each peer, the shadow partition of `probed` that the first
+/// question found it holds, or could not tell. A node notes the question
+/// for every shadow of the retired cluster that it holds, so one question
+/// per peer covers them all. A peer that holds no shadow of any partition
+/// fences nothing.
+fn renewal_questions(probed: &[ProbedPartition]) -> Vec<(String, GetShadowPartitionRequest)> {
+    let mut questions: Vec<(String, GetShadowPartitionRequest)> = Vec::new();
+    for partition in probed {
+        for (origin, answer) in &partition.peers {
+            let holds_none = matches!(answer, PeerAnswer::Holds { shadow: None, .. });
+            if !holds_none && !questions.iter().any(|(asked, _)| asked == origin) {
+                questions.push((origin.clone(), partition.target.shadow.clone()));
+            }
+        }
+    }
+    questions
+}
+
+/// Whether the pass that asked every peer again before the record, which
+/// took `took`, leaves time to claim the root, see [`ASK_AGAIN_MAX`].
+fn asked_again_in_time(took: Duration) -> Result<(), OriginRecoveryError> {
+    if took > ASK_AGAIN_MAX {
+        Err(OriginRecoveryError::LinkFenceLapsed { took })
+    } else {
+        Ok(())
     }
 }
 
@@ -977,7 +1247,9 @@ impl LinkedPartitionReport {
                 .map(|(origin, answer)| PeerReport {
                     origin: origin.clone(),
                     end: match answer {
-                        PeerAnswer::Holds { end, .. } | PeerAnswer::Gap { end, .. } => Some(*end),
+                        PeerAnswer::Holds { end, .. }
+                        | PeerAnswer::HoldsAtLeast { end, .. }
+                        | PeerAnswer::Gap { end, .. } => Some(*end),
                         PeerAnswer::NoAnswer(_) => None,
                     },
                     reason: match answer {
@@ -985,7 +1257,9 @@ impl LinkedPartitionReport {
                         PeerAnswer::Gap { first, .. } => Some(format!(
                             "its shadow goes on at {first}, above the store's end"
                         )),
-                        PeerAnswer::NoAnswer(reason) => Some(reason.clone()),
+                        PeerAnswer::HoldsAtLeast { reason, .. } | PeerAnswer::NoAnswer(reason) => {
+                            Some(reason.clone())
+                        }
                     },
                 })
                 .collect(),
@@ -1016,6 +1290,9 @@ fn describe_peers(peers: &[(String, PeerAnswer)]) -> String {
         .map(|(origin, answer)| match answer {
             PeerAnswer::NoAnswer(reason) => format!("{origin}: {reason}"),
             PeerAnswer::Holds { end, .. } => format!("{origin}: holds up to {end}"),
+            PeerAnswer::HoldsAtLeast { end, reason, .. } => {
+                format!("{origin}: holds up to {end} at least, {reason}")
+            }
             PeerAnswer::Gap { first, end } => {
                 format!("{origin}: holds {first}..{end}, above the store's end")
             }

@@ -1529,6 +1529,48 @@ async fn given_a_reply_without_a_section_of_a_partition_when_fetched_should_repo
 }
 
 #[compio::test]
+async fn given_a_partition_whose_node_cannot_be_reached_when_fetched_should_name_only_the_nodes_its_reads_reached()
+ {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let listed = Rc::clone(&addresses);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+        GET_PARTITION_EPOCH_ROUTE_CODE => {
+            let query = GetPartitionRouteRequest::decode_from(&request.payload).unwrap();
+            Some(route(1, u8::try_from(query.partition_id).unwrap()))
+        }
+        FETCH_MESSAGES_CODE => {
+            let records = batch_record(TEST_PARTITION, 0, 0, &["a"]);
+            Some(fetch_reply(vec![section(0, 0, 0, 1, &records)]))
+        }
+        _ => None,
+    })
+    .await;
+    // Nothing listens at the address of the second node once the listener
+    // that drew its port is gone.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    addresses.borrow_mut().extend([peer.address, closed]);
+    let link = link_to(&peer);
+
+    let served = link
+        .fetch_served(&fetch_of(&[(0, 0), (1, 0)]))
+        .await
+        .unwrap();
+
+    assert_eq!(served.len(), 2);
+    assert!(served[0].partition.status.is_ok());
+    assert_eq!(served[0].node, Some(peer.address));
+    assert!(served[1].partition.status.is_err());
+    assert_eq!(
+        served[1].node, None,
+        "no read of the second partition reached its node"
+    );
+}
+
+#[compio::test]
 async fn given_a_peer_that_stays_behind_the_session_when_binding_should_start_a_new_session() {
     let closed = Cell::new(false);
     let behind_binds = Rc::new(Cell::new(0_u32));

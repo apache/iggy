@@ -63,6 +63,155 @@ async fn given_a_primary_with_a_deferred_view_change_when_reading_should_refuse_
 }
 
 #[compio::test]
+async fn given_a_primary_with_a_batch_it_did_not_commit_when_asked_should_report_it_until_the_commit()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let (op, _reply) = prepare_messages(&mut partition, namespace, &["pending"], (2, 0)).await;
+    let created_revision = partition.created_revision();
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+    let ask = |namespace| {
+        let owner = &owner;
+        async move {
+            let (reply, replies) = channel(1);
+            owner
+                .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+                .await;
+            replies.try_recv().expect("the owner answers at once")
+        }
+    };
+
+    let pending = ask(namespace).await;
+    assert!(
+        matches!(
+            pending,
+            PartitionReadReply::Uncommitted { pending: true, created_revision: revision }
+                if revision == created_revision
+        ),
+        "the batch waits in the pipeline, got {pending:?}"
+    );
+    let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(&config).await;
+    let settled = ask(namespace).await;
+    assert!(
+        matches!(
+            settled,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the batch committed, got {settled:?}"
+    );
+    let absent = ask(IggyNamespace::new(0, 0, 1)).await;
+    assert!(
+        matches!(absent, PartitionReadReply::NotFound),
+        "no copy of the partition here, got {absent:?}"
+    );
+}
+
+#[compio::test]
+async fn given_a_primary_with_commits_it_did_not_apply_outside_its_pipeline_when_asked_should_report_them_until_applied()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let (op, _reply) = prepare_messages(&mut partition, namespace, &["recovered"], (2, 0)).await;
+    // A primary that took over rebuilds its pipeline past the commit of its
+    // group, and the batch that committed below waits in its journal alone.
+    partition
+        .consensus()
+        .with_pipeline_mut(LocalPipeline::pop_message);
+    partition.consensus().advance_commit_max(op);
+    let created_revision = partition.created_revision();
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+    let ask = || {
+        let owner = &owner;
+        async move {
+            let (reply, replies) = channel(1);
+            owner
+                .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+                .await;
+            replies.try_recv().expect("the owner answers at once")
+        }
+    };
+
+    let pending = ask().await;
+    assert!(
+        matches!(
+            pending,
+            PartitionReadReply::Uncommitted { pending: true, created_revision: revision }
+                if revision == created_revision
+        ),
+        "the committed batch is not applied yet, got {pending:?}"
+    );
+    let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    partition.commit_journal(&config).await;
+    assert_eq!(partition.consensus().commit_min(), op);
+    let applied = ask().await;
+    assert!(
+        matches!(
+            applied,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the committed batch is applied, got {applied:?}"
+    );
+}
+
+#[compio::test]
+async fn given_a_primary_with_a_prepare_that_appends_no_message_when_asked_should_report_no_uncommitted_batch()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let created_revision = partition.created_revision();
+    let installation = InstallConsumerGroupOwnerRequest {
+        incarnation: created_revision,
+        group_id: 3,
+        owner: ConsumerGroupOwner {
+            client_id: 1,
+            session: 1,
+            generation: 1,
+        },
+        metadata_op: 1,
+    };
+    prepare_group_owner(&mut partition, installation).await;
+    assert!(!partition.consensus().pipeline_is_empty());
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+
+    let answer = replies.try_recv().expect("the owner answers at once");
+    assert!(
+        matches!(
+            answer,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the prepare installs a group owner and appends no message, got {answer:?}"
+    );
+}
+
+#[compio::test]
 async fn given_deleted_history_when_retirement_read_names_old_incarnation_should_refuse_replacement()
  {
     const ORIGINAL_REVISION: u64 = 7;

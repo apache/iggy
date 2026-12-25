@@ -23,10 +23,11 @@ use crate::geo_topics::SWEEP_INTERVAL;
 use iggy_binary_protocol::requests::streams::UpdateStreamResolvedRequest;
 use iggy_common::{
     CompressionAlgorithm, GeoMode, GeoTopicDurations, IggyByteSize, MaxTopicSize,
-    TopicCreateOptions, TopicType,
+    TopicCreateOptions, TopicType, link_group_name,
 };
 use iggy_object_store::{
-    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead, TopicState,
+    ObjectStore, TierScope, TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead,
+    TopicState, list_pullers,
 };
 use partitions::{ExecutorTopicObjects, TopicObjects};
 
@@ -555,6 +556,116 @@ async fn given_partitions_added_to_a_geo_topic_when_the_metadata_primary_reconci
             "partition {partition_id} reads back the topic's object"
         );
     }
+}
+
+/// Drive the create of a `geo_link` topic that tiers, of one partition,
+/// through the state machine.
+fn seed_geo_link_topic(mux: &TestMux, op: u64, stream_id: u32, name: &str) {
+    let options = TopicCreateOptions {
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
+        ..TopicCreateOptions::default()
+    };
+    let req = CreateTopicWithAssignmentsRequest {
+        request: CreateTopicRequest {
+            stream_id: WireIdentifier::numeric(stream_id),
+            partitions_count: 1,
+            name: WireName::new(name).expect("test topic name fits WireName"),
+            options: options.to_wire().expect("geo_link topic options encode"),
+        },
+        derived_options: WireOptions::empty(),
+        partitions: vec![assignment(0, 1)],
+        initial_segments_count: 1,
+    };
+    mux.update(build_prepare(
+        op,
+        Operation::CreateTopicWithAssignments,
+        &req,
+    ))
+    .expect("CreateTopicWithAssignments apply succeeds");
+}
+
+fn recorded_pullers(objects: &MemoryTopicObjects, key: TopicKey) -> Vec<String> {
+    futures::executor::block_on(list_pullers(
+        objects.executor().store(),
+        &object_layout(),
+        &key,
+    ))
+    .expect("a memory store answers")
+}
+
+/// A peer pulls a `geo_link` topic on its own link settings, so only its
+/// link group on the topic tells the origin of it, and a recovery of the
+/// origin reads the record to ask that peer. A primary records a peer once,
+/// so the sweep stores again a record that the store lost.
+#[compio::test]
+async fn given_link_groups_of_peers_on_a_geo_link_topic_when_the_metadata_primary_reconciles_should_keep_a_record_of_each_peer_until_the_topic_is_deleted()
+ {
+    let tmp = TempDir::new().unwrap();
+    let config = geo_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "orders");
+    seed_geo_link_topic(&mux, 2, 0, "payments");
+    seed_create_consumer_group(&mux, 3, 0, 0, &link_group_name("dc-c"));
+    // Neither this cluster's own origin, a name no origin can have, nor a
+    // group of another kind names a peer.
+    seed_create_consumer_group(&mux, 4, 0, 0, &link_group_name("dc-a"));
+    seed_create_consumer_group(&mux, 5, 0, 0, &link_group_name("Not_An_Origin"));
+    seed_create_consumer_group(&mux, 6, 0, 0, "analytics");
+    let shard = build_metadata_primary_shard(&config, mux);
+    seed_cluster_uid(&shard, OWN_CLUSTER_UID);
+    let objects = install_memory_topic_objects(&shard);
+    let key = topic_key(&shard, IggyNamespace::new(0, 0, 0));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let start = IggyTimestamp::now();
+
+    geo_topics_pass(&ctx, start).await;
+
+    assert_eq!(recorded_pullers(&objects, key), vec!["dc-c".to_owned()]);
+
+    seed_create_consumer_group(
+        &shard.plane.metadata().mux_stm,
+        7,
+        0,
+        0,
+        &link_group_name("dc-b"),
+    );
+    geo_topics_pass(&ctx, after(start, Duration::from_secs(2))).await;
+
+    assert_eq!(
+        recorded_pullers(&objects, key),
+        vec!["dc-b".to_owned(), "dc-c".to_owned()]
+    );
+
+    let lost = object_layout().puller_key(&key, "dc-c");
+    let deleted = objects
+        .executor()
+        .store()
+        .delete(std::slice::from_ref(&lost))
+        .await
+        .expect("a memory store answers");
+    assert!(deleted.failed.is_empty());
+    geo_topics_pass(&ctx, after(start, 2 * SWEEP_INTERVAL)).await;
+
+    assert_eq!(
+        recorded_pullers(&objects, key),
+        vec!["dc-b".to_owned(), "dc-c".to_owned()],
+        "the sweep stores the lost record again"
+    );
+
+    let scope = TierScope::new();
+    let left = objects
+        .delete_topic(key, 1, scope.token())
+        .await
+        .expect("the scope lives")
+        .expect("a memory store answers");
+
+    assert_eq!(left, 0);
+    assert!(
+        objects.executor().store().keys().is_empty(),
+        "the delete of the topic leaves no record of a puller"
+    );
 }
 
 #[compio::test]

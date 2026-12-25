@@ -60,6 +60,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use consensus::PartitionsHandle;
 use futures::channel::{mpsc, oneshot};
@@ -200,6 +201,14 @@ pub struct PeerStatus {
     pub retired: bool,
 }
 
+/// How long a node takes nothing of a peer's cluster from the peer's bucket
+/// into its shadows once a successor of that cluster asked about its log.
+///
+/// The successor restarts each partition past what the shadows held when it
+/// asked, and the node reads the root as the successor's at its next check
+/// after the successor claimed it, a minute later at most.
+pub const RECOVERY_PROBE_FENCE: Duration = Duration::from_mins(10);
+
 /// The status of one peer, shared by every shard of the node. Shard 0 sets
 /// it after each check, and every shard reads it.
 #[derive(Debug, Clone, Default)]
@@ -212,6 +221,10 @@ pub struct SharedPeerStatus {
     /// The records that proved the claim the node reads the peer as, `None`
     /// while it reads a cluster that committed metadata expects.
     succession: Arc<Mutex<Option<Arc<Succession>>>>,
+    /// The clusters of the peer whose successor asked this node where it
+    /// holds their logs, with when it asked last, see
+    /// [`SharedPeerStatus::note_recovery_probe`].
+    recovery_probes: Arc<Mutex<BTreeMap<u128, Instant>>>,
     /// A shard's poll of a live shadow hit a missing remote object, and asks
     /// shard 0 to list that peer stream's manifests at once without backoff.
     manifest_refresh_streams: Arc<Mutex<std::collections::BTreeSet<u64>>>,
@@ -709,6 +722,33 @@ impl SharedPeerStatus {
             .succession
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = succession;
+    }
+
+    /// Note that a cluster that recovers `retired` asked this node at `now`
+    /// where it holds the linked shadow of a partition of `retired`. The
+    /// recovery restarts the partition past what the shadow holds when
+    /// asked, so for [`RECOVERY_PROBE_FENCE`] the shadows of `retired` take
+    /// nothing more of it from the peer's bucket, see
+    /// [`Self::recovery_probed`]. Returns whether the question starts that
+    /// stop, which no earlier question holds any more.
+    pub fn note_recovery_probe(&self, retired: u128, now: Instant) -> bool {
+        let mut probes = self
+            .recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        probes.retain(|_, asked| now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE);
+        probes.insert(retired, now).is_none()
+    }
+
+    /// Whether a successor of `cluster_uid` asked this node about the log of
+    /// `cluster_uid` less than [`RECOVERY_PROBE_FENCE`] before `now`.
+    #[must_use]
+    pub fn recovery_probed(&self, cluster_uid: u128, now: Instant) -> bool {
+        self.recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cluster_uid)
+            .is_some_and(|asked| now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE)
     }
 
     /// Ask shard 0 to list the manifests of `peer_stream_id` at once without

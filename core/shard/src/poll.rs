@@ -38,7 +38,9 @@ use crate::{
     PartitionReadReply, ReadHold, Sender, ShardFrame,
 };
 use consensus::client_table::SessionAttachment;
-use consensus::{Consensus, MetadataHandle, PartitionsHandle, is_partition_receipt_operation};
+use consensus::{
+    Consensus, MetadataHandle, PartitionsHandle, Pipeline, is_partition_receipt_operation,
+};
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::system::SessionIdentity;
@@ -166,7 +168,8 @@ impl HeldRead {
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => 1,
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => 1,
         }
     }
 }
@@ -489,6 +492,12 @@ where
             let _: Option<()> = reply.try_send(self.primary_answer(namespace, &read)).ok();
             return;
         }
+        if matches!(read, PartitionRead::Uncommitted) {
+            // The only reply on this channel of one slot: an error means that
+            // the requester stopped waiting.
+            let _: Option<()> = reply.try_send(self.uncommitted_reply(namespace)).ok();
+            return;
+        }
         let partitions = self.plane.partitions();
         if matches!(read, PartitionRead::SessionsRetired { .. }) {
             let failed_revision = partitions.failed_revision(&namespace).or_else(|| {
@@ -575,8 +584,8 @@ where
                 debt_op,
             } => self.retirement_debt_reply(namespace, created_revision, debt_op),
             PartitionRead::DeferredPoll(_) => unreachable!("deferred admission handled above"),
-            PartitionRead::Primary | PartitionRead::PrimaryNow => {
-                unreachable!("primary read answered above")
+            PartitionRead::Primary | PartitionRead::PrimaryNow | PartitionRead::Uncommitted => {
+                unreachable!("lookup answered above")
             }
             // Answered above, entry by entry.
             PartitionRead::ConsumerOffsetsOnPrimary { .. } => {
@@ -790,6 +799,37 @@ where
                 current_offset,
             }
         })
+    }
+
+    /// The reply to a [`PartitionRead::Uncommitted`]. A primary holds the
+    /// batches it prepared and has not committed in its pipeline, and the
+    /// ones that wait for a slot there in its request queue. The other
+    /// operations of a partition, such as a store of a consumer offset, append no
+    /// message, so consumers of the partition do not hold the answer back.
+    ///
+    /// A primary that took over rebuilds its pipeline past the commit of its
+    /// group and applies the committed ops below it from its journal, so its
+    /// reads end below batches that commit with no entry in the pipeline. It
+    /// counts as pending until it applied them, whatever their operation:
+    /// it refuses requests meanwhile, so consumers do not prolong that.
+    fn uncommitted_reply(&self, namespace: IggyNamespace) -> PartitionReadReply {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                let consensus = partition.consensus();
+                let (commit_min, commit_max) = (consensus.commit_min(), consensus.commit_max());
+                let pending = consensus.with_pipeline(|pipeline| {
+                    pipeline.holds_operation(Operation::SendMessages)
+                        || (commit_min < commit_max
+                            && (pipeline.entry_by_op(commit_min + 1).is_none()
+                                || pipeline.entry_by_op(commit_max).is_none()))
+                });
+                PartitionReadReply::Uncommitted {
+                    pending,
+                    created_revision: partition.created_revision(),
+                }
+            })
+            .unwrap_or(PartitionReadReply::NotFound)
     }
 
     /// The reply to a [`PartitionRead::ResolveSegmentDeleteOffset`].
@@ -1090,7 +1130,8 @@ where
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. }) => read
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted) => read
                 .reads_messages_or_offset()
                 .then(|| hold(read_namespace, read.requires_primary()))
                 .flatten(),
@@ -1196,7 +1237,8 @@ where
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {}
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => {}
         }
         let held_read = HeldRead {
             read: partition_read,
@@ -1246,7 +1288,8 @@ where
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => {
                 PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
             }
         };
@@ -1681,7 +1724,8 @@ fn split_poll_attachment(read: PartitionRead) -> (PartitionRead, Option<PollAtta
         | PartitionRead::ConsumerOffsetsOnPrimary { .. }
         | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
         | PartitionRead::GroupOffsetState { .. }
-        | PartitionRead::ResolveSegmentDeleteOffset { .. }) => (read, None),
+        | PartitionRead::ResolveSegmentDeleteOffset { .. }
+        | PartitionRead::Uncommitted) => (read, None),
     }
 }
 

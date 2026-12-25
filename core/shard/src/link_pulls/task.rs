@@ -81,6 +81,9 @@ use super::{
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::peer_links::{LinkUnusable, VerifiedLink};
 
+#[cfg(test)]
+mod tests;
+
 /// How long a topic reads plainly after the origin first refused chained
 /// reads, before it tries them again.
 const PLAIN_READS_MIN: Duration = Duration::from_mins(1);
@@ -1181,11 +1184,23 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    /// Hand the pending batches of a partition to the pump.
+    /// Hand the pending batches of a partition to the pump. The rest of a
+    /// read of the bucket that waited for room goes only while the bucket
+    /// still gives batches, see [`bucket_gives`].
     fn hand_over(&mut self, partition_id: u32) {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
+        if pulled.pending_source == Source::Bucket
+            && !pulled.pending.is_empty()
+            && !bucket_gives(&*self.logs, &self.key)
+        {
+            pulled.pending.clear();
+            pulled
+                .catch_up
+                .pause(Instant::now(), self.settings.bucket_pause);
+            return self.after(partition_id, NextRead::Now);
+        }
         let handovers = std::mem::take(&mut pulled.pending);
         match self.logs.hand_over(
             pulled.member.namespace,
@@ -1739,6 +1754,16 @@ pub(super) const fn probed(
         current_offset: polled.current_offset,
         found: polled.messages_count > 0,
     })
+}
+
+/// Whether the origin's bucket may still give the shadows of `key` batches
+/// that were read from it, see [`PeerBucket::reads`]. A successor of the
+/// origin's cluster can ask this node about a shadow while a read is out,
+/// or while what it brought waits for the pump, and it restarts the
+/// partition past what the shadow held when it asked.
+fn bucket_gives<L: LinkedLogs>(logs: &L, key: &TopicKey) -> bool {
+    logs.peer_bucket(&key.origin)
+        .is_some_and(|bucket| bucket.reads(key.cluster_uid))
 }
 
 /// A partition that a read named and whose answer is missing.

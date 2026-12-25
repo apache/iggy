@@ -23,6 +23,7 @@
 //! adopted from.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use iggy_object_store::{
     KeyLayout, LongTermKey, ObjectPrefix, ObjectStoreError, PartitionManifest, SegmentKey,
@@ -55,7 +56,10 @@ pub struct SegmentChunk {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BucketReadError {
-    #[error("this node does not read the peer's root as the cluster the shadow came from")]
+    #[error(
+        "this node does not read the peer's root as the cluster the shadow came from, or a \
+         successor of that cluster asked it about the shadow"
+    )]
     OtherCluster,
     #[error(transparent)]
     Store(#[from] ObjectStoreError),
@@ -74,10 +78,15 @@ pub enum BucketReadError {
 }
 
 impl PeerBucket {
-    /// Whether the node reads the peer's root as `cluster_uid` now.
+    /// Whether the node reads the peer's root as `cluster_uid` now, and no
+    /// successor of `cluster_uid` asked it lately where it holds the log of
+    /// `cluster_uid`: that successor restarts each partition past what the
+    /// shadow held when it asked.
     pub(super) fn reads(&self, cluster_uid: u128) -> bool {
         let status = self.status.get();
-        status.serves_jobs() && status.identity.readable() == Some(cluster_uid)
+        status.serves_jobs()
+            && status.identity.readable() == Some(cluster_uid)
+            && !self.status.recovery_probed(cluster_uid, Instant::now())
     }
 
     fn check(&self, cluster_uid: u128) -> Result<(), BucketReadError> {

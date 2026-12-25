@@ -33,6 +33,7 @@ use iggy_binary_protocol::{
 };
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// A read of one or more partitions of one topic of the peer cluster.
@@ -152,6 +153,16 @@ impl FetchedPartition {
             batches: Vec::new(),
         }
     }
+}
+
+/// What one partition answered, with the node its read went to.
+#[derive(Debug)]
+pub struct ServedPartition {
+    /// The answer.
+    pub partition: FetchedPartition,
+    /// The client address of the node the read went to, `None` for a read
+    /// that the link sent nowhere.
+    pub node: Option<SocketAddr>,
 }
 
 /// One batch record of a fetch reply in a buffer of its own.

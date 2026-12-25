@@ -36,6 +36,9 @@
 //!   older than its grace, and then the tombstone. The grace is the topic's
 //!   own `tombstone_grace`, which its object records because the topic is no
 //!   longer in metadata then, or else `[geo] tombstone_grace`.
+//! - It lists the records of the peers that pull the `geo_link` topics, see
+//!   [`iggy_object_store::record_puller`], and stores again each one that
+//!   committed metadata names and the store lost.
 //!
 //! The store holds everything that the sweep acts on, so nothing is lost
 //! when the node restarts or another node becomes the metadata primary. The
@@ -58,10 +61,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use configs::geo::GeoConfig;
+use configs::geo::{GeoConfig, check_origin};
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_common::{CompressionAlgorithm, GeoMode, IggyExpiry, IggyTimestamp, MaxTopicSize};
+use iggy_common::{
+    CompressionAlgorithm, GeoMode, IggyExpiry, IggyTimestamp, MaxTopicSize, link_group_origin,
+};
 use iggy_object_store::{
     ObjectStoreError, TierJobCancelled, TierScope, TierScopeToken, TopicCompression, TopicGeoMode,
     TopicKey, TopicObject, TopicRead, TopicState,
@@ -106,6 +111,9 @@ struct State {
     /// the metadata primary, with [`unstamped`] times. A pass stores only
     /// the objects that differ from it.
     stored: BTreeMap<TopicKey, TopicObject>,
+    /// The pullers this node recorded since it became the metadata primary,
+    /// see [`Committed::pullers`]. A pass records only the others.
+    recorded: BTreeSet<(TopicKey, String)>,
     /// The task in flight with its number. Dropping the scope cancels it.
     running: Option<(u64, TierScope)>,
     /// Number of the last task this node started.
@@ -188,8 +196,13 @@ impl GeoTopics {
             .filter(|object| state.stored.get(&object.key) != Some(&unstamped(object)))
             .cloned()
             .collect();
+        let pullers: Vec<(TopicKey, String)> = committed
+            .pullers
+            .difference(&state.recorded)
+            .cloned()
+            .collect();
         let sweep = monotonic_now >= state.next_sweep_at;
-        if puts.is_empty() && !sweep {
+        if puts.is_empty() && pullers.is_empty() && !sweep {
             return;
         }
         if sweep {
@@ -214,6 +227,7 @@ impl GeoTopics {
         shard.bus.spawn(async move {
             task.run(
                 puts,
+                pullers,
                 metadata_revision,
                 sweep.then_some((committed, tombstone_grace)),
             )
@@ -250,6 +264,7 @@ impl Task {
     async fn run(
         self,
         puts: Vec<TopicObject>,
+        pullers: Vec<(TopicKey, String)>,
         metadata_revision: u64,
         sweep: Option<(Committed, u64)>,
     ) {
@@ -258,6 +273,14 @@ impl Task {
             if self.put(object, metadata_revision).await.is_err() {
                 stopped = true;
                 break;
+            }
+        }
+        if !stopped {
+            for puller in pullers {
+                if self.record_puller(puller).await.is_err() {
+                    stopped = true;
+                    break;
+                }
             }
         }
         if !stopped && let Some((committed, tombstone_grace)) = sweep {
@@ -304,6 +327,36 @@ impl Task {
                 ?key,
                 %error,
                 "storing the object of a geo topic failed; a later pass stores it again"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Record in the store that a peer pulled a topic. `Err` when the task's
+    /// scope ended.
+    async fn record_puller(&self, puller: (TopicKey, String)) -> Result<(), TierJobCancelled> {
+        let (key, origin) = puller;
+        match self
+            .objects
+            .record_puller(key, origin.clone(), self.token.clone())
+            .await?
+        {
+            Ok(()) => {
+                info!(
+                    ?key,
+                    puller = %origin,
+                    "recorded a peer that pulls a geo_link topic; a recovery of this cluster asks it"
+                );
+                let mut state = self.state.borrow_mut();
+                if state.running.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                    let _: bool = state.recorded.insert((key, origin));
+                }
+            }
+            Err(error) => warn!(
+                ?key,
+                puller = %origin,
+                %error,
+                "recording a peer that pulls a geo_link topic failed; a later pass records it again"
             ),
         }
         Ok(())
@@ -363,6 +416,41 @@ impl Task {
                 self.put(object.clone(), committed.metadata_revision)
                     .await?;
             }
+        }
+        self.restore_pullers(committed).await
+    }
+
+    /// Store again each record of a puller that committed metadata names and
+    /// the store lost. A pass records a puller once per metadata primary, so
+    /// without this a recovery of this cluster would miss the peer until the
+    /// primary changes. `Err` when the task's scope ended.
+    async fn restore_pullers(&self, committed: &Committed) -> Result<(), TierJobCancelled> {
+        if committed.pullers.is_empty() {
+            return Ok(());
+        }
+        let recorded: BTreeSet<(TopicKey, String)> = match self
+            .objects
+            .list_puller_records(self.token.clone())
+            .await?
+        {
+            Ok(recorded) => recorded.into_iter().collect(),
+            Err(error) => {
+                warn!(
+                    %error,
+                    "listing the records of the peers that pull geo_link topics failed; the next \
+                     sweep lists them again"
+                );
+                return Ok(());
+            }
+        };
+        for (key, origin) in committed.pullers.difference(&recorded) {
+            warn!(
+                ?key,
+                puller = %origin,
+                "the store holds no record of a peer that pulls a geo_link topic; the sweep \
+                 stores it"
+            );
+            self.record_puller((*key, origin.clone())).await?;
         }
         Ok(())
     }
@@ -437,6 +525,12 @@ struct Committed {
     /// Every incarnation that a partition of a geo topic names, which the
     /// sweep never turns into a tombstone.
     incarnations: BTreeSet<TopicKey>,
+    /// Each `geo_link` topic with an object and the origin of each peer
+    /// whose link group the topic holds. A peer creates that group with its
+    /// first store of a position, and the store records the peer so that a
+    /// recovery of this cluster asks it, see
+    /// [`iggy_object_store::record_puller`].
+    pullers: BTreeSet<(TopicKey, String)>,
 }
 
 impl Committed {
@@ -450,6 +544,7 @@ impl Committed {
     ) -> Self {
         let mut objects = BTreeMap::new();
         let mut incarnations = BTreeSet::new();
+        let mut pullers = BTreeSet::new();
         for (stream_id, stream) in &inner.items {
             for (topic_id, topic) in &stream.topics {
                 if !topic.is_geo() {
@@ -474,6 +569,12 @@ impl Committed {
                     max_message_size,
                     now,
                 ) {
+                    if topic.resolved.runtime.geo_link_origin {
+                        pullers.extend(
+                            topic_pullers(topic, &settings.origin)
+                                .map(|origin| (object.key, origin.to_owned())),
+                        );
+                    }
                     let _: Option<TopicObject> = objects.insert(object.key, object);
                 }
             }
@@ -483,8 +584,20 @@ impl Committed {
             metadata_revision,
             objects,
             incarnations,
+            pullers,
         }
     }
+}
+
+/// The origins of the peers whose link groups `topic` holds, other than
+/// `own_origin`. A name that is no origin a peer can have, such as one that a
+/// user gave a group of their own, names no peer.
+fn topic_pullers<'a>(topic: &'a Topic, own_origin: &'a str) -> impl Iterator<Item = &'a str> {
+    topic
+        .consumer_groups
+        .values()
+        .filter_map(|group| link_group_origin(&group.name))
+        .filter(move |origin| *origin != own_origin && check_origin(origin).is_ok())
 }
 
 /// The live object of one geo topic. `None` for a topic without partitions,

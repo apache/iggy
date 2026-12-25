@@ -38,7 +38,8 @@ use futures::future::LocalBoxFuture;
 use iggy_object_store::{
     KeyLayout, ListRequest, MAX_TOPIC_OBJECT_LEN, ObjectPrefix, ObjectStore, ObjectStoreError,
     PositionsKey, PositionsObject, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest,
-    TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
+    TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead, list_every_puller, list_pullers,
+    record_puller,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -82,10 +83,28 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<TopicKey>>>;
 
+    /// Record that the peer `origin` pulled the `geo_link` topic
+    /// incarnation `key` over a link, see
+    /// [`iggy_object_store::record_puller`].
+    fn record_puller(
+        &self,
+        key: TopicKey,
+        origin: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// Every topic incarnation and peer that the store records a puller
+    /// of, in key order, see [`iggy_object_store::list_every_puller`].
+    fn list_puller_records(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(TopicKey, String)>>>;
+
     /// Delete every segment object and manifest of the first
-    /// `partition_count` partitions of the topic incarnation `key`, and then
-    /// the topic's object. Returns how many objects are still to delete. The
-    /// topic's object stays while any other object does.
+    /// `partition_count` partitions of the topic incarnation `key`, the
+    /// records of its pullers, and then the topic's object. Returns how many
+    /// objects are still to delete. The topic's object stays while any other
+    /// object does.
     fn delete_topic(
         &self,
         key: TopicKey,
@@ -202,6 +221,36 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
         self.executor
             .submit(request, move |store| async move {
                 list_topic_keys(&*store, &layout).await
+            })
+            .boxed_local()
+    }
+
+    /// In the upload class, as a topic object: a recovery of this cluster
+    /// misses the peer until its record is stored.
+    fn record_puller(
+        &self,
+        key: TopicKey,
+        origin: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Upload, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                record_puller(&*store, &layout, &key, &origin).await
+            })
+            .boxed_local()
+    }
+
+    fn list_puller_records(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(TopicKey, String)>>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                list_every_puller(&*store, &layout).await
             })
             .boxed_local()
     }
@@ -323,8 +372,9 @@ pub async fn list_topic_keys<S: ObjectStore>(
     }
 }
 
-/// Delete the objects of each partition of the topic incarnation `key`, and
-/// then the topic's object. Returns how many objects are still to delete.
+/// Delete the objects of each partition of the topic incarnation `key`, the
+/// records of the peers that pulled it, and then the topic's object. Returns
+/// how many objects are still to delete.
 ///
 /// # Errors
 /// The store's error for a listing that failed.
@@ -340,6 +390,15 @@ pub async fn delete_topic<S: ObjectStore>(
             // The topic's object is the one object left to count besides them.
             return Ok(left + 1);
         }
+    }
+    let pullers: Vec<String> = list_pullers(store, layout, key)
+        .await?
+        .iter()
+        .map(|origin| layout.puller_key(key, origin))
+        .collect();
+    let left = delete_objects(store, &pullers).await.len();
+    if left > 0 {
+        return Ok(left + 1);
     }
     Ok(delete_objects(store, &[layout.topic_key(key)]).await.len())
 }

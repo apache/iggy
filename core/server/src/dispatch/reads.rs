@@ -66,9 +66,9 @@ use iggy_binary_protocol::codes::{
     GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
     GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
     GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
-    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
-    IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    SYNC_CONSUMER_GROUP_CODE,
+    GET_SHADOW_PARTITION_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE,
+    GET_TOPICS_CODE, IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
@@ -510,6 +510,9 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         }
         ATTEST_MIGRATION_CODE => {
             serve_attest_migration(shard, read, attachment, watermark).await;
+        }
+        GET_SHADOW_PARTITION_CODE => {
+            serve_shadow_partition(shard, read, attachment, watermark).await;
         }
         IMPORT_PARTITION_CODE => {
             serve_import_partition(
@@ -1102,6 +1105,59 @@ async fn serve_attest_migration<B, MJ, S, SB>(
                 bytes,
                 FrameChannel::Reply,
                 "attest_migration",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Answer a `GetShadowPartition` request. Its answer waits for the copy of
+/// the shadow partition on this node, see
+/// [`crate::link_shadow::build_shadow_partition_response`].
+async fn serve_shadow_partition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_default_read(shard, code, request_body(request), user_id);
+    let reply = match authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        Ok(()) => crate::link_shadow::build_shadow_partition_response(
+            shard,
+            request_body(request),
+            user_id,
+        )
+        .await
+        .and_then(|response| {
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+            Ok(response.to_bytes())
+        }),
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "shadow_partition",
             )
             .await;
         }
