@@ -26,6 +26,14 @@ type Client interface {
 	// Close closes the client and releases all the resources.
 	Close() error
 
+	// SubscribeEvents returns a channel that receives every DiagnosticEvent
+	// the client publishes from the subscription on. Each subscriber gets its
+	// own channel, so every one of them sees every event independently of the
+	// pace of the others. A subscriber that lets its buffer fill loses the
+	// oldest pending events, never the newest. The channel closes when the
+	// client shuts down, after its Shutdown event.
+	SubscribeEvents() <-chan DiagnosticEvent
+
 	// ResolveOperation replays a retained mutation until its final result or ctx deadline.
 	// A retained committing poll or fetch returns FetchProgressUncertain without I/O and
 	// stays blocked until explicit AbandonOperation. Its ID is not a replay receipt.

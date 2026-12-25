@@ -303,6 +303,7 @@ func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, 
 		} else {
 			link.bindProtocol(fence, vsr.ProtocolVersionMin)
 		}
+		c.events.publish(iggcon.DiagnosticEventSignedIn)
 		return &iggcon.IdentityInfo{UserId: registered.UserID}, nil
 	}
 }
@@ -547,6 +548,7 @@ func (c *IggyTcpClient) recoverSession(expected uint64) {
 	c.invalidateSessionLocked()
 	c.mtx.Unlock()
 	c.links.disconnect(false)
+	c.events.publish(iggcon.DiagnosticEventDisconnected)
 	go func() {
 		defer cancel()
 		c.connectMu.Lock()
@@ -648,6 +650,7 @@ func (c *IggyTcpClient) finishLogout(epoch *signInEpoch) {
 	stopped := c.links.detach()
 	c.mtx.Unlock()
 	stopped(true)
+	c.events.publish(iggcon.DiagnosticEventSignedOut)
 }
 
 // signInCredentials are the last sign-in, else the configured AutoLogin. A
