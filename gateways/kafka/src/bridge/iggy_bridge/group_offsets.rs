@@ -31,14 +31,15 @@ use iggy::prelude::{
     Checkpoint, Client, Consumer, ConsumerGroupClient, ConsumerOffsetClient, Identifier,
     IggyClient, IggyError, PartitionContext, StreamClient, TopicClient,
 };
+use iggy_common::{binary_operation_deadline, with_binary_deadline};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{debug, error, info, warn};
 
 use super::group_index::Scanned;
 use super::{
-    IggyBridge, KafkaTopicMetadata, LazyClient, OffsetGroups, REQUEST_TIMEOUT, SLOT_LIMIT,
-    ScannedGroups, TopicTarget, permit_by, resolve_blocker, with_request_timeout,
+    IggyBridge, KafkaTopicMetadata, LazyClient, OffsetGroups, REQUEST_TIMEOUT, SDK_STOP_ROOM,
+    SLOT_LIMIT, ScannedGroups, TopicTarget, permit_by, resolve_blocker, with_request_timeout,
     write_with_recovery,
 };
 use crate::bridge::error::BridgeError;
@@ -62,6 +63,10 @@ pub const LISTING_CALLS: usize = 16;
 /// that Iggy deleted.
 const DELETE_CHECK_FIRST: Duration = Duration::from_millis(5);
 const DELETE_CHECK_MAX: Duration = Duration::from_millis(100);
+
+/// How long the Iggy calls of one commit can take together. The SDK ends the last one before the
+/// lane of the commit frees, at `SLOT_LIMIT`.
+const COMMIT_LIMIT: Duration = SLOT_LIMIT.saturating_sub(SDK_STOP_ROOM);
 
 /// The first pause, and the longest, between two tries to settle a write that ended in doubt.
 const SETTLE_PAUSE_FIRST: Duration = Duration::from_millis(50);
@@ -1247,20 +1252,27 @@ pub(super) fn kafka_group_of(name: &str) -> Option<String> {
 
 /// One commit on `client`. A store that finds no Iggy group creates it, passes its numeric id to
 /// `created`, and stores again.
+///
+/// Its calls end by [`COMMIT_LIMIT`], before a newer commit of the partition can get the lane, and
+/// none starts after that. So this one never stores after the newer one. A call that ends in doubt
+/// keeps its place in the SDK, which settles it before the next call there.
 async fn commit_on(
     client: &IggyClient,
     names: &OffsetNames,
     write: OffsetWrite<'_>,
     created: impl FnOnce(u32),
 ) -> Result<(), BridgeError> {
-    let deadline = (Instant::now() + SLOT_LIMIT).into_std();
+    let stop = Instant::now() + COMMIT_LIMIT;
     let consumer = &names.consumer;
     let (stream_id, topic_id) = (&write.topic.stream_id, &write.topic.topic_id);
     let Ok(offset) = u64::try_from(write.offset) else {
         // A deletion takes the partition of the position, and no offset.
         let position = Checkpoint::new(write.partition, 0, write.context);
-        return match write_with_recovery(client, deadline, || {
-            client.delete_consumer_position(consumer, stream_id, topic_id, &position)
+        return match write_with_recovery(client, stop.into_std(), || {
+            stopped_by(
+                stop,
+                client.delete_consumer_position(consumer, stream_id, topic_id, &position),
+            )
         })
         .await
         {
@@ -1272,25 +1284,34 @@ async fn commit_on(
     };
     let store = async |context: PartitionContext| {
         let position = Checkpoint::new(write.partition, offset, context);
-        write_with_recovery(client, deadline, || {
-            client.store_consumer_position(consumer, stream_id, topic_id, &position)
+        write_with_recovery(client, stop.into_std(), || {
+            stopped_by(
+                stop,
+                client.store_consumer_position(consumer, stream_id, topic_id, &position),
+            )
         })
         .await
     };
     match store(write.context).await {
         Err(IggyError::ConsumerGroupNameNotFound(..)) => {
-            if let Some(id) = create_offset_group(client, stream_id, topic_id, &names.group).await?
-            {
+            if let Some(id) = create_offset_group(client, write.topic, &names.group, stop).await? {
                 created(id);
             }
-            let context = context_with_group(client, write).await?;
+            let context = context_with_group(client, write, stop).await?;
             landed(store(context).await)
         }
         stored => landed(stored),
     }
 }
 
-/// The context of `write`, once `client` made sure that its Iggy group exists.
+/// `call`, one Iggy call of a commit, which the SDK ends at `stop` at the latest. Past `stop` it
+/// sends nothing.
+fn stopped_by<F: Future>(stop: Instant, call: F) -> impl Future<Output = F::Output> {
+    // The SDK's own limit stays, which `with_binary_deadline` would replace.
+    with_binary_deadline(stop.min(binary_operation_deadline()), call)
+}
+
+/// The context of `write`, once `client` made sure that its Iggy group exists. Read by `stop`.
 ///
 /// The node that holds the partition can learn of the group later than the node that created it. A
 /// context names the metadata that a node must have before it answers, and that of `write` can be
@@ -1298,9 +1319,11 @@ async fn commit_on(
 async fn context_with_group(
     client: &IggyClient,
     write: OffsetWrite<'_>,
+    stop: Instant,
 ) -> Result<PartitionContext, BridgeError> {
     let (stream_id, topic_id) = (&write.topic.stream_id, &write.topic.topic_id);
-    let topic = with_request_timeout(client.get_topic(stream_id, topic_id)).await?;
+    let read = stopped_by(stop, client.get_topic(stream_id, topic_id));
+    let topic = with_request_timeout(read).await?;
     let metadata_op = topic
         .iter()
         .flat_map(|topic| &topic.partitions)
@@ -1331,17 +1354,20 @@ fn landed(result: Result<(), IggyError>) -> Result<(), BridgeError> {
     }
 }
 
-/// Creates the Iggy group `name` on the topic. Its numeric id when this call created it. A group
-/// that exists counts as created, since another commit or another gateway can create it first.
+/// Creates the Iggy group `name` on `topic`, by `stop`. Its numeric id when this call created it. A
+/// group that exists counts as created, since another commit or another gateway can create it
+/// first.
 async fn create_offset_group(
     client: &IggyClient,
-    stream_id: &Identifier,
-    topic_id: &Identifier,
+    topic: &TopicTarget,
     name: &str,
+    stop: Instant,
 ) -> Result<Option<u32>, BridgeError> {
-    let deadline = (Instant::now() + SLOT_LIMIT).into_std();
-    match write_with_recovery(client, deadline, || {
-        client.create_consumer_group(stream_id, topic_id, name)
+    match write_with_recovery(client, stop.into_std(), || {
+        stopped_by(
+            stop,
+            client.create_consumer_group(&topic.stream_id, &topic.topic_id, name),
+        )
     })
     .await
     {

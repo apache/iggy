@@ -159,7 +159,9 @@ org.apache.kafka.tools.consumer.OffsetsMessageFormatter` prints the records as K
 - A partition always takes the same slot. The partitions of a topic take the slots in turn.
 - A commit keeps its slot until it ends, or for at most 45 s. The commits of a slot share one
   client, which sends one call at a time, so the commits of a partition reach Iggy in order, even
-  after a caller gives up.
+  after a caller gives up. The first commit of a group on a topic takes up to four calls, because
+  the store finds no Iggy group, and the gateway creates it and stores again. No call of a commit
+  starts after its 45 s, so an older commit never stores after a newer one.
 - A read frees its slot at the deadline. A read cut off there drops its client, so the next read
   does not wait behind it.
 - A request gives up at half of the minimum session timeout: 3 s at the default 6 s. A heartbeat

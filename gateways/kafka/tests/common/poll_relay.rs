@@ -16,7 +16,7 @@
 // under the License.
 
 //! A relay between a bridge and a test `iggy-server` that holds back the polls of some partitions,
-//! or every send, or the reads of one kind, or loses a request, as a node does that stops
+//! or every send, or the requests of one kind, or loses a request, as a node does that stops
 //! answering, or sends replies slowly or late, as a slow link does.
 
 #![allow(
@@ -53,7 +53,8 @@ const CHUNK: usize = 64 * 1024;
 /// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
 /// [`Self::stall_waits`] holds, each of those polls that waits for messages. While
 /// [`Self::stall_sends`] holds, it keeps each send of messages. While [`Self::stall_reads`] holds a
-/// command code, it keeps each read with that code. It sends the kept ones on when their stall ends.
+/// command code, it keeps each read with that code, and while [`Self::stall_writes`] holds an
+/// operation, each write of that kind. It sends the kept ones on when their stall ends.
 /// Iggy then answers them late, on the connections they came in on. While
 /// [`Self::stall_send_replies`] holds, the sends pass, but not their replies, and so do the reads of
 /// one kind while [`Self::stall_read_replies`] holds their command code. While [`Self::pace`]
@@ -154,6 +155,12 @@ impl PollRelay {
         self.stall.send_modify(|stalls| stalls.reads = code);
     }
 
+    /// Starts the stall of the writes with the operation `write`, or ends it with `None`. Ending it
+    /// sends on every write it kept.
+    pub fn stall_writes(&self, write: Option<Operation>) {
+        self.stall.send_modify(|stalls| stalls.write = write);
+    }
+
     /// Starts or ends the stall of the replies to sends. A connection that carries a send meanwhile
     /// gets none of its replies. Ending the stall passes every reply it kept.
     pub fn stall_send_replies(&self, stall: bool) {
@@ -219,6 +226,8 @@ struct Stalls {
     sends: bool,
     /// The reads with this command code.
     reads: Option<u32>,
+    /// The writes with this operation.
+    write: Option<Operation>,
     /// The replies on each connection that carries a send of messages.
     send_replies: bool,
     /// The replies on each connection that carries a read with this command code.
@@ -243,6 +252,7 @@ impl Stalls {
         (polls && polled_partition(frame).is_some_and(|polled| stalled.contains(&polled)))
             || (self.sends && is_send(frame))
             || (self.reads.is_some() && self.reads == request_code(frame))
+            || self.write.is_some_and(|write| is_write(frame, write))
     }
 
     /// Whether the replies on the connection of `frame` wait from here on.
@@ -378,9 +388,14 @@ async fn pass_replies(
 
 /// Whether a request frame sends messages.
 fn is_send(frame: &[u8]) -> bool {
+    is_write(frame, Operation::SendMessages)
+}
+
+/// Whether a request frame is a write with the operation `write`.
+fn is_write(frame: &[u8], write: Operation) -> bool {
     frame
         .get(offset_of!(RequestHeader, operation))
-        .is_some_and(|&operation| operation == Operation::SendMessages as u8)
+        .is_some_and(|&operation| operation == write as u8)
 }
 
 /// The command code of a request frame that changes nothing, as a read.
