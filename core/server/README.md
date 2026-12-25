@@ -334,12 +334,11 @@ A primary advertises evidence to a backup only after that backup answered its
 previous probe, and ages the evidence to the arrival of that answer. The backup
 ages the evidence from the arrival of that previous probe, so the time between
 the two probes counts once. A delayed probe therefore cannot extend backup
-credit past K. The one exception is a primary restart in the same view: a late
-probe of the old incarnation can then add its own transit time. A probe carries
-the evidence of the probes before it, and the aging adds the transit time of
-the backup's answer. If the primary stops probing, a backup therefore stops
-admitting up to one probe interval and that transit time before the primary
-does.
+credit past K. A probe carries the evidence of the probes before it, and with
+three or more voters the primary can renew its own evidence from another backup
+almost one probe interval after its last probe of this one. If the primary
+stops probing, a backup on healthy links therefore stops admitting up to about
+two probe intervals (2 seconds) before the primary does.
 K is a lease, not an instantaneous revocation guarantee.
 
 Message and size counters in stream, topic and system stats (`get_stream`,

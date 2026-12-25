@@ -579,6 +579,54 @@ async fn given_an_overdue_probe_when_probing_again_should_withhold_evidence_unti
     assert!(carries_evidence(4), "the reply restores the evidence");
 }
 
+/// The backup ages the evidence of a probe from its receipt of the probe
+/// before, so the primary ages it to the answer to that probe. An age taken
+/// at the send would count the time between the two probes twice.
+#[compio::test]
+async fn given_an_answered_probe_when_probing_again_later_should_age_the_evidence_to_the_answer() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, REPLICAS, 0);
+    let epoch = shard.bus.monotonic_now();
+    let advance = |millis| {
+        shard
+            .bus
+            .now
+            .set(Some(epoch + Duration::from_millis(millis)));
+    };
+    let sent = |index: usize| shard.bus.sent.borrow()[index];
+    let answer = |index: usize| {
+        let (replica, mut reply) = sent(index);
+        reply.replica = replica;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        reply
+    };
+    let age = |millis| u64::try_from(Duration::from_millis(millis).as_nanos()).unwrap();
+
+    shard.tick_primary_rebalance().await;
+    advance(10);
+    shard.on_primary_rebalance(answer(0), Vec::new()).await;
+    advance(400);
+    shard.tick_primary_rebalance().await;
+    let (replica, reprobe) = sent(2);
+    assert_eq!(replica, 1);
+    assert_eq!(
+        reprobe.quorum_age_ns,
+        age(10),
+        "the evidence of the probe sent at 0 ms is aged to its answer at 10 ms"
+    );
+
+    advance(450);
+    shard.on_primary_rebalance(answer(2), Vec::new()).await;
+    advance(1_400);
+    shard.tick_primary_rebalance().await;
+    let (replica, probe) = sent(3);
+    assert_eq!(replica, 1);
+    assert_eq!(
+        probe.quorum_age_ns,
+        age(50),
+        "the evidence of the probe sent at 400 ms is aged to its answer at 450 ms"
+    );
+}
+
 /// A probe carries the metadata configuration epoch of its primary. A backup
 /// that entered a newer epoch must not refresh its admission from a primary
 /// still in the old one, the direction a revoked user's write takes, or it

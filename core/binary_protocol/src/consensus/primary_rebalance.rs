@@ -95,7 +95,9 @@ pub struct PrimaryRebalanceHeader {
     /// `commit_max`, which the `PartitionProbe` and the grant carry on. Zero in a `MetadataReply`.
     pub commit: u64,
     /// Metadata primary's quorum-evidence age when the answer to its previous probe of the peer
-    /// arrived, or `NO_QUORUM_EVIDENCE`.
+    /// arrived, or `NO_QUORUM_EVIDENCE`. Zero also stands for evidence newer than that answer.
+    /// The peer adds the time since it received that previous probe, which bounds the age of the
+    /// evidence when this probe arrives.
     pub quorum_age_ns: u64,
     /// View of the partition's group. Zero in the metadata kinds.
     pub partition_view: u32,

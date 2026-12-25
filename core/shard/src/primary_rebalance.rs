@@ -192,8 +192,9 @@ pub struct PrimaryRebalance {
     pending: BTreeMap<IggyNamespace, PendingMove>,
     /// Identity and local receipt time of the newest accepted metadata probe.
     received_probe: Option<((u32, u64, u128), Instant)>,
-    /// The earliest probe of the view with evidence whose commit this node
-    /// has not applied yet. Its credit waits for that commit.
+    /// The earliest probe of the view with evidence that this node cannot
+    /// credit yet: the `StartView` of the view has not reached it, or it has
+    /// not applied the probe's commit. Its credit waits for both.
     held_probe: Option<HeldProbe>,
     /// When this coordinator first held quorum evidence under this authority,
     /// or its partition admission last opened. A probe sent before then
@@ -815,9 +816,10 @@ impl PrimaryRebalance {
 
     /// Records a probe newer than every accepted one and returns when the
     /// previous accepted probe of its view arrived. A primary advertises
-    /// evidence only once the peer answered its previous probe, so that
-    /// receipt precedes the evidence leaving the primary, however long this
-    /// probe was in transit.
+    /// evidence only once the peer answered its previous probe, and ages it
+    /// to the arrival of that answer. That receipt precedes the arrival, so
+    /// the advertised age and the time since that receipt bound the age of
+    /// the evidence, however long this probe was in transit.
     fn accept_probe(&mut self, header: &PrimaryRebalanceHeader, now: Instant) -> Option<Instant> {
         // A restarted primary with retained metadata must advance the view.
         // An empty view-0 restart may lower its boot-seeded nonce, but cannot
@@ -860,11 +862,14 @@ struct EarlyProbe {
     received: Instant,
 }
 
-/// A metadata probe that waits for this node to apply its commit.
+/// A metadata probe that waits for the `StartView` of its view to reach
+/// this node, and for this node to apply its commit.
 ///
-/// Under a steady metadata load a probe often names a commit that reaches
-/// this node a moment later. Without the wait such a probe gives no credit,
-/// and a run of them closes partition admission on a healthy backup.
+/// The new primary of a view probes as it starts the view, often before its
+/// `StartView` arrives, and under a steady metadata load a probe often names
+/// a commit that reaches this node a moment later. Without the wait such a
+/// probe gives no credit, and a run of them closes partition admission on a
+/// healthy backup.
 #[derive(Debug, Clone, Copy)]
 struct HeldProbe {
     view: u32,
@@ -2021,15 +2026,9 @@ where
     fn sync_probe_configuration(&self, consensus: &VsrConsensus<B>) {
         let mut state = self.primary_rebalance.borrow_mut();
         if state.installed_at != consensus.installed_at() {
-            // Evidence of touch with the quorum of the configuration before
-            // must not count in this one, so only a probe of this one or a
-            // later one is kept.
-            let early_probe = state.early_probe.take().filter(|probe| {
-                probe.header.configuration_epoch >= consensus.configuration_epoch()
-            });
             *state = PrimaryRebalance {
                 installed_at: consensus.installed_at(),
-                early_probe,
+                early_probe: state.early_probe.take(),
                 ..PrimaryRebalance::default()
             };
             self.plane
