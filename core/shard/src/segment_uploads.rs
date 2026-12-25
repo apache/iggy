@@ -215,12 +215,7 @@ where
         // incarnation it would let a floor advance pass over offsets nothing
         // committed as deleted there. The finished uploads are still settled:
         // they wait for a pass, whatever partition it is for.
-        let staged_for_this_incarnation = self
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .is_some_and(|partition| partition.created_revision() == created_revision);
-        if !staged_for_this_incarnation {
+        if !self.mounts_incarnation(namespace, created_revision) {
             let _: bool = self.settle_undelivered_uploads(namespace, now).await;
             return;
         }

@@ -384,7 +384,7 @@ where
         self.mounted_revision(namespace) == Some(created_revision)
     }
 
-    fn mounted_revision(&self, namespace: IggyNamespace) -> Option<u64> {
+    pub(crate) fn mounted_revision(&self, namespace: IggyNamespace) -> Option<u64> {
         self.plane
             .partitions()
             .with_partition(&namespace, IggyPartition::created_revision)
