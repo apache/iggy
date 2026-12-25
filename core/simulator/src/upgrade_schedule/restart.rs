@@ -27,14 +27,14 @@ use upgrade::assessment::{
     AssessmentRequest, ControlProof, DeploymentObservation, GroupEvidence, GroupRevision,
     SlotHealth, SlotObservation, SlotRole, Supervision, VolumeCapacity, assess,
 };
-use upgrade::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use upgrade::catalog::{compiled_matrix, historical_identities};
 use upgrade::ids::{
     BootIdentity, ClusterLifetime, Digest, DiskIncarnation, MetadataPosition, NodeSlot,
     PlanGeneration,
 };
 use upgrade::journal::{ControlJournal, RecoveryCause, RecoveryChoice, Terminal};
 use upgrade::matrix::{DeploymentProfile, StepMode};
-use upgrade::release::ActivationLevel;
+use upgrade::release::{ActivationLevel, ReleaseIdentity, ReleaseKey};
 use upgrade::restart::{
     AssessmentInputs, BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger,
     CoordinatedKind, CoordinatedPlan, CoordinatedRestart, IdentityProof, Ledger, LedgerEntry,
@@ -836,16 +836,22 @@ fn restart_plan(world: &World, deployment: &Path) -> CoordinatedPlan {
     }
 }
 
-fn source() -> PinnedBuild {
-    let identity = historical_identities()
+// These scenarios exercise restart recovery, so use a qualified pair that
+// does not change when the candidate gains a new wire revision.
+fn historical_build(server: &str, wire: u32) -> ReleaseIdentity {
+    let key = ReleaseKey::parse(server, wire).expect("restart fixture release");
+    historical_identities()
         .expect("catalog")
         .into_iter()
-        .max_by_key(|identity| identity.key.wire)
-        .expect("a historical build");
+        .find(|identity| identity.key == key)
+        .expect("restart fixture is in the catalog")
+}
+
+fn source() -> PinnedBuild {
     PinnedBuild {
         executable: PathBuf::from("/simulated/source"),
         digest: Digest::of(b"source"),
-        identity,
+        identity: historical_build("0.10.1-edge.15", 21),
         proof: IdentityProof::Declared,
         configuration: None,
     }
@@ -855,7 +861,7 @@ fn target() -> PinnedBuild {
     PinnedBuild {
         executable: PathBuf::from("/simulated/target"),
         digest: Digest::of(b"target"),
-        identity: candidate_identity().expect("candidate"),
+        identity: historical_build("0.10.1-edge.16", 23),
         proof: IdentityProof::Reported,
         configuration: None,
     }
