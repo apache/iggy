@@ -23,8 +23,8 @@ flink = "2.3.1"
 pinot = "1.6.0"
 
 # Jackson
-jackson = "3.3.0"
-jackson2 = "2.23.0"
+jackson = "3.3.1"
+jackson2 = "2.23.1"
 
 # Apache Commons
 commons-lang3 = "3.22.0"
