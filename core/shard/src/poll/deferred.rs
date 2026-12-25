@@ -406,10 +406,11 @@ struct PartitionStatus {
     /// but [`MAX_REPLICA_READ_LAG`] of the commits it knows, it stopped
     /// hearing its primary, heard a newer view or votes to leave its view, so
     /// its committed line may already be stale while it still counts as a
-    /// normal backup, or it reads another cluster's geo link log, of which
-    /// only the primary keeps a copy in this cluster's store, so each zone
-    /// would otherwise fetch it across regions on its own. A backup behind a
-    /// newer view never times out its heartbeat, so that view counts here.
+    /// normal backup, or it serves a store-backed geo shadow, which reads
+    /// another cluster's log from a store and of which only the primary keeps
+    /// a copy in this cluster's store, so each zone would otherwise fetch it
+    /// across regions on its own. A backup behind a newer view never times
+    /// out its heartbeat, so that view counts here.
     refers_readers: bool,
     /// The configuration epoch installed on the partition.
     epoch: u64,
@@ -486,7 +487,10 @@ impl PartitionStatus {
             }
             PollingConsumer::Consumer(..) => true,
         };
-        if self.unstable || (primary && (!self.view_started || !self.primary)) {
+        // A primary needs the lease and its started view also for a read
+        // meant for a replica: a cut-off backup refers such a read, but
+        // nothing else would stop a cut-off primary from serving it stale.
+        if self.unstable || ((primary || !self.backup) && (!self.view_started || !self.primary)) {
             return Err(IggyError::TransientNotAccepted);
         }
         Ok(installed)
