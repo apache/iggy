@@ -308,6 +308,23 @@ for (GeoTopicLog log : found.logs()) {
 
 `find` refuses a topic in this cluster that is not a geo topic, or a shadow stream as the stream. `GeoTopicFinder.namesMissingLog(error)` tells a read error of a stream or topic that is gone, such as the shadow of a retired origin, from the other errors. The Flink connector's source reads geo topics this way.
 
+## Offset management
+
+`lastStoredOffset(partitionId)` returns the offset that a partition reader last stored for a partition, or empty if there is none. `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for. `0.10.0` does not have this method.
+
+The commit policy decides what changes the value:
+
+| Event | `lastStoredOffset` value under `Manual` or `Auto` commit policies | `lastStoredOffset` value under `OnRead` commit policy |
+| --- | --- | --- |
+| Nothing stored yet | Empty | Empty |
+| A read returns messages | No change. Reading does not commit an offset | Equals the offset of the last message read. The server stores it as part of the read, before the reader hands you the messages |
+| Manual or Auto commit | Equals the committed offset. That is the offset of the checkpoint you pass to `commit(checkpoint)`, or, under `Auto`, the offset that the reader commits for you. It changes only after the server accepts the commit | No change. `commit(checkpoint)` is refused and there is no automatic commit, because the read already stored the offset |
+| Seek to offset 0 or `first()` | No change | Empty, because no message comes before offset 0 |
+| Seek to an offset above 0 | No change | Equals the offset just before the target. A seek to 10 gives 9 |
+| Seek to a timestamp | No change | Works like a seek to the offset of the first message at or after that time. No change if there is no such message |
+| Seek to `last()` or `next()` | No change | No change |
+| Close | `Manual`: no change, because close commits nothing. `Auto`: equals the offset that close commits, for the latest message that counts under `CommitAfter` | No change if the reader handed you every batch it read. Otherwise equals the offset of the last message handed to you |
+
 ## System snapshots
 
 Build the Java SDK and server from the same checkout to use `snapshot()`. It returns a ZIP archive of server
