@@ -20,7 +20,7 @@ use crate::{
     IggyShard, MetadataSubmit, RestorableMetadataStm, ShardsTable, dispatch_vsr_actions,
     refresh_metadata_dvc_suffix, split_local_actions,
 };
-use consensus::MetadataHandle;
+use consensus::{MetadataHandle, Pipeline};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
 use journal::superblock::SuperblockStore;
@@ -136,9 +136,16 @@ impl RetentionFloorProposals {
     }
 
     /// The floors of `ready` to propose at `now`: each one not proposed
-    /// within [`RETENTION_FLOOR_RETRY`]. Keeps a proposal only while its
-    /// partition is ready, so one that committed or is held is forgotten.
-    fn due(&mut self, ready: Vec<RetentionFloor>, now: Instant) -> Vec<RetentionFloor> {
+    /// within [`RETENTION_FLOOR_RETRY`], at most `slots` of them. Keeps a
+    /// proposal only while its partition is ready, so one that committed or
+    /// is held is forgotten. A floor past `slots` stays unrecorded, so the
+    /// next walk proposes it without waiting for the retry.
+    fn due(
+        &mut self,
+        ready: Vec<RetentionFloor>,
+        now: Instant,
+        slots: usize,
+    ) -> Vec<RetentionFloor> {
         let mut proposed = BTreeMap::new();
         let mut due = Vec::new();
         for floor in ready {
@@ -150,10 +157,11 @@ impl RetentionFloorProposals {
                 {
                     at
                 }
-                _ => {
+                _ if due.len() < slots => {
                     due.push(floor);
                     now
                 }
+                _ => continue,
             };
             let _: Option<(u64, Instant)> = proposed.insert(key, (floor.up_to_offset, at));
         }
@@ -241,12 +249,23 @@ where
     /// a migration source that retention trimmed equally on all voters covers
     /// its promised range. A partition that only some voters trimmed keeps a
     /// voter unreported, so its floor stays put and the source is still refused.
+    ///
+    /// The walk waits for verified storage, as the placement walk does, since
+    /// that walk resets the coordinator and its throttles until then. Each
+    /// walk proposes no more floors than the metadata pipeline has free
+    /// slots, since a submit past them is refused. A partition with no member
+    /// set of its own stores a copy on every node of the partition roster,
+    /// which metadata voter changes do not grow.
     pub(crate) fn tick_retention_floor_commit(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
             return;
         };
-        if self.id != 0 || !consensus.is_primary() || !consensus_ready(consensus) {
+        if self.id != 0
+            || !metadata.applied_frontier().storage_verified()
+            || !consensus.is_primary()
+            || !consensus_ready(consensus)
+        {
             return;
         }
         let now = self.bus.monotonic_now();
@@ -255,11 +274,15 @@ where
             if !coordinator.retention_floors.walk_due(now) {
                 return;
             }
+            let nodes = self.partition_consensus.replica_count;
             let ready = metadata
                 .mux_stm
                 .streams()
-                .read(|inner| inner.ready_retention_floors(consensus.replica_count()));
-            coordinator.retention_floors.due(ready, now)
+                .read(|inner| inner.ready_retention_floors(nodes));
+            let slots = consensus.with_pipeline(|pipeline| {
+                pipeline.prepare_queue_max().saturating_sub(pipeline.len())
+            });
+            coordinator.retention_floors.due(ready, now, slots)
         };
         for floor in floors {
             self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
@@ -654,10 +677,100 @@ mod tests {
     async fn given_every_voter_reported_when_ticking_should_propose_the_floor_once_per_retry() {
         let (shard, inbox) = owner();
         let namespace = IggyNamespace::new(1, 1, 0);
+        let incarnation = report_starts(&shard, namespace, 0..REPLICAS);
+        let start = shard.bus.monotonic_now();
+
+        shard.tick_retention_floor_commit();
+        assert_eq!(proposed_floors(&inbox), [(namespace, incarnation, 19)]);
+        shard.tick_retention_floor_commit();
+        shard.bus.now.set(Some(start + RETENTION_FLOOR_INTERVAL));
+        shard.tick_retention_floor_commit();
+        assert_eq!(
+            proposed_floors(&inbox),
+            [],
+            "the proposed floor waits for its commit"
+        );
+
+        shard.bus.now.set(Some(start + RETENTION_FLOOR_RETRY));
+        shard.tick_retention_floor_commit();
+        assert_eq!(proposed_floors(&inbox), [(namespace, incarnation, 19)]);
+    }
+
+    /// The placement walk resets the coordinator on every tick until the
+    /// storage is verified, which would clear the throttles of the floors.
+    #[compio::test]
+    async fn given_unverified_storage_when_ticking_should_propose_no_floor_until_it_is_verified() {
+        let (shard, inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let incarnation = report_starts(&shard, namespace, 0..REPLICAS);
+        let frontier = shard.plane.metadata().applied_frontier();
+        frontier.begin_storage_verification();
+
+        for _ in 0..3 {
+            shard.tick_placement_coordinator();
+            shard.tick_retention_floor_commit();
+        }
+        assert_eq!(proposed_floors(&inbox), []);
+
+        frontier.finish_storage_verification();
+        shard.tick_placement_coordinator();
+        shard.tick_retention_floor_commit();
+        assert_eq!(proposed_floors(&inbox), [(namespace, incarnation, 19)]);
+    }
+
+    /// A partition without a member set of its own stores a copy on every
+    /// node of the partition roster, not on each metadata voter a promotion
+    /// added, which never reports.
+    #[compio::test]
+    async fn given_more_metadata_voters_than_partition_replicas_when_ticking_should_wait_only_for_the_partition_voters()
+     {
+        let metadata_voters = REPLICAS + 1;
+        let (mut shard, inbox) =
+            owner_at::<PingPongSuperblock>(None, 0, metadata_voters, u32::from(metadata_voters));
+        shard.partition_consensus.replica_count = REPLICAS;
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let incarnation = report_starts(&shard, namespace, 0..REPLICAS);
+
+        shard.tick_retention_floor_commit();
+
+        assert_eq!(proposed_floors(&inbox), [(namespace, incarnation, 19)]);
+    }
+
+    #[compio::test]
+    async fn given_more_ready_floors_than_free_pipeline_slots_when_ticking_should_propose_the_rest_on_the_next_walk()
+     {
+        let (mut shard, _single_frame_inbox) = owner();
+        let floors = consensus::PIPELINE_PREPARE_QUEUE_MAX + 2;
+        let (senders, mut inboxes, _reply_inboxes) = crate::shard_mesh_channels(1, 2 * floors, 1);
+        shard.attach_senders(senders);
+        let inbox = inboxes[0].take().unwrap();
+        for partition_id in 0..floors {
+            let _: u64 = report_starts(&shard, IggyNamespace::new(1, 1, partition_id), 0..REPLICAS);
+        }
+        let start = shard.bus.monotonic_now();
+
+        shard.tick_retention_floor_commit();
+        let first = proposed_floors(&inbox);
+        assert_eq!(first.len(), consensus::PIPELINE_PREPARE_QUEUE_MAX);
+
+        shard.bus.now.set(Some(start + RETENTION_FLOOR_INTERVAL));
+        shard.tick_retention_floor_commit();
+        let rest = proposed_floors(&inbox);
+        assert_eq!(rest.len(), floors - first.len());
+        assert!(rest.iter().all(|floor| !first.contains(floor)));
+    }
+
+    /// Seed `namespace` and a retention start of 20 from each of `nodes`,
+    /// returning the incarnation they name.
+    fn report_starts(
+        shard: &TestShard,
+        namespace: IggyNamespace,
+        nodes: std::ops::Range<u8>,
+    ) -> u64 {
         let streams = shard.plane.metadata().mux_stm.streams();
         streams.seed_namespace(namespace, namespace.inner(), 0);
         let incarnation = streams.created_revision_for_namespace(namespace).unwrap();
-        for node in 0..REPLICAS {
+        for node in nodes {
             let start = ReportClusterTransitionRequest::RetentionStart {
                 namespace: namespace.inner(),
                 incarnation,
@@ -667,34 +780,25 @@ mod tests {
             };
             streams.seed_cluster_report(start, 10 + u64::from(node));
         }
-        let proposed = || {
-            let mut floors = Vec::new();
-            while let Ok(frame) = inbox.try_recv() {
-                if let ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
-                    MetadataSubmit::RetentionTruncate {
-                        namespace: proposed,
-                        created_revision,
-                        up_to_offset,
-                    },
-                )) = frame
-                {
-                    floors.push((proposed, created_revision, up_to_offset));
-                }
+        incarnation
+    }
+
+    /// The deletion floors the ticks proposed so far, taken off `inbox`.
+    fn proposed_floors(inbox: &Receiver<ShardFrame>) -> Vec<(IggyNamespace, u64, u64)> {
+        let mut floors = Vec::new();
+        while let Ok(frame) = inbox.try_recv() {
+            if let ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                MetadataSubmit::RetentionTruncate {
+                    namespace,
+                    created_revision,
+                    up_to_offset,
+                },
+            )) = frame
+            {
+                floors.push((namespace, created_revision, up_to_offset));
             }
-            floors
-        };
-        let start = shard.bus.monotonic_now();
-
-        shard.tick_retention_floor_commit();
-        assert_eq!(proposed(), [(namespace, incarnation, 19)]);
-        shard.tick_retention_floor_commit();
-        shard.bus.now.set(Some(start + RETENTION_FLOOR_INTERVAL));
-        shard.tick_retention_floor_commit();
-        assert_eq!(proposed(), [], "the proposed floor waits for its commit");
-
-        shard.bus.now.set(Some(start + RETENTION_FLOOR_RETRY));
-        shard.tick_retention_floor_commit();
-        assert_eq!(proposed(), [(namespace, incarnation, 19)]);
+        }
+        floors
     }
 
     #[compio::test]
