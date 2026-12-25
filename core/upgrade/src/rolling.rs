@@ -951,15 +951,22 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                             "the revision moved",
                         );
                     }
-                    Err(ControlError::OperationActive) => {
-                        return self.withhold(
-                            intent,
-                            WithheldReason::OperationActive,
-                            "another operation is active",
-                        );
+                    // The open gate saw no active operation, so a withheld
+                    // step would reopen at once and spin for as long as the
+                    // refusal lasts, a whole origin recovery included.
+                    Err(ControlError::OperationActive | ControlError::OriginRecoveryPending)
+                        if Instant::now() < deadline =>
+                    {
+                        self.pause().await;
+                        continue;
                     }
-                    Err(error @ (ControlError::RequestMismatch | ControlError::Refused(_))) => {
-                        self.withhold(intent, WithheldReason::Refused, &error.to_string())?;
+                    Err(
+                        error @ (ControlError::OperationActive
+                        | ControlError::OriginRecoveryPending
+                        | ControlError::RequestMismatch
+                        | ControlError::Refused(_)),
+                    ) => {
+                        self.withhold(intent, WithheldReason::from(&error), &error.to_string())?;
                         return self.halt(
                             Some(slot),
                             RecoveryCause::MaintenanceRefused,

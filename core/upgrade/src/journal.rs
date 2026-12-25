@@ -17,7 +17,7 @@
 
 mod store;
 
-use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
+use crate::cluster_control::{ControlError, MembershipRevision, OperationId, RequestKey};
 use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
 };
@@ -385,7 +385,7 @@ pub enum WithheldReason {
     AssessmentChanged,
     /// The server refused the request at a stale membership revision.
     RevisionChanged,
-    /// Another cluster operation holds the deployment.
+    /// Another cluster operation or an origin recovery holds the deployment.
     OperationActive,
     /// The slot runs a process the journal never started, which is never signaled.
     ForeignOccupant,
@@ -393,6 +393,24 @@ pub enum WithheldReason {
     StartFailed,
     /// The server refused the request for a reason a retry does not change.
     Refused,
+}
+
+impl From<&ControlError> for WithheldReason {
+    /// The reason that records a request the cluster refused with `error`.
+    fn from(error: &ControlError) -> Self {
+        match error {
+            ControlError::RevisionChanged => Self::RevisionChanged,
+            ControlError::OperationActive | ControlError::OriginRecoveryPending => {
+                Self::OperationActive
+            }
+            ControlError::NoPrimary(_)
+            | ControlError::Uncertain(_)
+            | ControlError::Refused(_)
+            | ControlError::RequestMismatch
+            | ControlError::OperationNotFound
+            | ControlError::Evidence(_) => Self::Refused,
+        }
+    }
 }
 
 /// Why a plan halted and the one choice that continues it.

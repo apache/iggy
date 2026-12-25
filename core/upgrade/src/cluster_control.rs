@@ -297,6 +297,10 @@ pub enum ControlError {
     /// Another operation holds the cluster.
     #[error("another cluster operation is active")]
     OperationActive,
+    /// The geo topics of a lost cluster wait for their origin recovery, and
+    /// the metadata primary admits no cluster change until it ends.
+    #[error("the geo topics of a lost cluster wait for their origin recovery")]
+    OriginRecoveryPending,
     /// The operation is unknown.
     #[error("the operation is unknown")]
     OperationNotFound,
@@ -325,6 +329,7 @@ impl ControlError {
             | Self::Uncertain(_)
             | Self::RevisionChanged
             | Self::OperationActive
+            | Self::OriginRecoveryPending
             | Self::OperationNotFound
             | Self::Evidence(_) => false,
         }
@@ -1260,6 +1265,8 @@ impl From<IggyError> for ControlError {
             Self::RequestMismatch
         } else if matches!(error, IggyError::ClusterOperationActive) {
             Self::OperationActive
+        } else if matches!(error, IggyError::ClusterOriginRecoveryPending) {
+            Self::OriginRecoveryPending
         } else if matches!(error, IggyError::ClusterOperationNotFound) {
             Self::OperationNotFound
         } else if matches!(

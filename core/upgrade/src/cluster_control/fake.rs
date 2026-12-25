@@ -116,6 +116,8 @@ pub struct WorldState {
     pub empty_occupant_reads: u32,
     pub uncertain_verifications: u32,
     pub members_error: Option<ControlError>,
+    /// Refuses every maintenance request that has no operation yet.
+    pub open_refusal: Option<ControlError>,
     pub foreign_holder: Option<NodeSlot>,
     pub events: Vec<Event>,
     pub most_down: usize,
@@ -185,6 +187,7 @@ impl FakeWorld {
             empty_occupant_reads: 0,
             uncertain_verifications: 0,
             members_error: None,
+            open_refusal: None,
             foreign_holder: None,
             events: Vec::new(),
             most_down: 0,
@@ -536,6 +539,9 @@ impl ClusterControl for FakeWorld {
                     existing: true,
                 }
             } else {
+                if let Some(error) = &state.open_refusal {
+                    return Err(error.clone());
+                }
                 if revision.0 != state.revision {
                     return Err(ControlError::RevisionChanged);
                 }
