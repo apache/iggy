@@ -349,7 +349,7 @@ async fn given_offset_growth_during_capture_when_sealing_should_refuse_each_over
     }
 }
 
-fn import_partition<B: MessageBus>(mut partition: IggyPartition<B>) -> IggyPartition<B> {
+pub(super) fn import_partition<B: MessageBus>(mut partition: IggyPartition<B>) -> IggyPartition<B> {
     partition.set_runtime_options(server_common::PartitionRuntimeOptions {
         migration_import: true,
         topic: partition.runtime_options(),
@@ -357,7 +357,7 @@ fn import_partition<B: MessageBus>(mut partition: IggyPartition<B>) -> IggyParti
     partition
 }
 
-fn client_send(namespace: IggyNamespace) -> Message<RoutedRequestHeader> {
+pub(super) fn client_send(namespace: IggyNamespace) -> Message<RoutedRequestHeader> {
     let mut send = checksumless_send_request(namespace, 1);
     send.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
         .copy_from_slice(&build_segment_record(namespace, 0));
@@ -366,7 +366,7 @@ fn client_send(namespace: IggyNamespace) -> Message<RoutedRequestHeader> {
 
 /// Commit every prepare. The batches stay in the journal, where a poll reads
 /// them: a partition without files has nowhere else to read them from.
-async fn commit_all<B: MessageBus>(partition: &mut IggyPartition<B>) {
+pub(super) async fn commit_all<B: MessageBus>(partition: &mut IggyPartition<B>) {
     let config = PartitionsConfig {
         messages_required_to_save: 10_000,
         ..repair_config()
@@ -383,7 +383,10 @@ async fn commit_all<B: MessageBus>(partition: &mut IggyPartition<B>) {
     assert_eq!(partition.consensus.commit_min(), head);
 }
 
-async fn fence_import<B: MessageBus>(partition: &mut IggyPartition<B>, next_offset: u64) {
+pub(super) async fn fence_import<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
+    next_offset: u64,
+) {
     let target = ImportFenceTarget {
         operation_id: 17,
         namespace: partition.namespace().inner(),

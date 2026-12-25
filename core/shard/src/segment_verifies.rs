@@ -16,7 +16,9 @@
 // under the License.
 
 //! The verify passes over the segments tiered partitions stored, run by
-//! their primary, see `partitions::SegmentVerifies`.
+//! their primary, see `partitions::SegmentVerifies`, and the floor repairs
+//! that every replica runs in the same jobs, see
+//! `partitions::IggyPartition::begin_floor_repair`.
 //!
 //! A pass over a partition starts one job in a detached task, as a delete
 //! pass does, from the same timed request, so the passes add no frame of
@@ -166,7 +168,8 @@ where
         let due = |(namespace, created_revision): &(IggyNamespace, u64)| {
             partitions.get_by_ns(namespace).is_some_and(|partition| {
                 partition.created_revision() == *created_revision
-                    && partition.segment_verify_due(now, grant)
+                    && (partition.segment_verify_due(now, grant)
+                        || partition.floor_repair_due(grant))
             })
         };
         let key = (partition_namespace, partition_revision);
@@ -185,14 +188,18 @@ where
             return;
         };
         // Asked of a partition that is not due too: one that stopped
-        // verifying drops what it found.
-        let (id, job, scope) = match partition.begin_segment_verify(now, grant) {
-            VerifyBegin::Idle => return,
+        // verifying drops what it found. The floor repair takes the turn
+        // that the pass leaves.
+        let begin = match partition.begin_segment_verify(now, grant) {
+            VerifyBegin::Idle => partition.begin_floor_repair(grant),
             VerifyBegin::PassEnded => {
                 self.metrics.record_segment_verify_pass();
-                return;
+                partition.begin_floor_repair(grant)
             }
-            VerifyBegin::Job { id, job, scope } => (id, job, scope),
+            job @ VerifyBegin::Job { .. } => job,
+        };
+        let VerifyBegin::Job { id, job, scope } = begin else {
+            return;
         };
         self.segment_verify_slots.borrow_mut().running += 1;
         let undelivered = Rc::clone(&self.undelivered_segment_verifies);
@@ -229,11 +236,16 @@ where
         {
             return;
         }
+        // The pass and the floor repair number their jobs from one counter,
+        // so a result belongs to the one that waits for its number.
         if let Some(partition) = self
             .plane
             .partitions()
             .get_mut_by_ns(&finished.namespace)
             .filter(|partition| partition.created_revision() == finished.created_revision)
+            && partition
+                .finish_floor_repair(finished.id, &finished.outcome)
+                .is_none()
             && let Some(tally) = partition.finish_segment_verify(finished.id, &finished.outcome)
         {
             self.metrics.record_stored_segments_verified(tally.checked);

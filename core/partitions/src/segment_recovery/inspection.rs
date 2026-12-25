@@ -41,6 +41,9 @@ pub struct SegmentInspection {
     pub verified_prefixes: Vec<(PathBuf, u64, u64)>,
     /// Local front and surviving anchors when a tiered chain needs reconstruction.
     pub missing_chain: bool,
+    /// The chain file of a tiered partition is there and records no trim
+    /// point, see [`crate::untrimmed_front`].
+    pub untrimmed_chain: bool,
     /// First offset of the recovered log.
     pub first_start: Option<u64>,
     /// Lower bound recorded by the first batch after a gap.
@@ -223,6 +226,10 @@ pub async fn inspect_segments(
     let mut inspection = SegmentInspection {
         remote_segments: tiered,
         missing_chain: files == SegmentFiles::TieredLogs && chain.is_none(),
+        untrimmed_chain: files == SegmentFiles::TieredLogs
+            && chain
+                .as_ref()
+                .is_some_and(|chain| chain.trim_point().is_none()),
         first_start: planned.first().map(|plan| plan.segment.start_offset),
         first_gap_start: planned.first().and_then(|plan| plan.gap_start),
         stems_without_log,

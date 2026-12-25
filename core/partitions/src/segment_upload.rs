@@ -47,8 +47,9 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::remote_segments::IndexCheck;
 use crate::segment_chain::{SegmentHasher, SegmentRecord};
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
-use crate::segment_verify::{index_divergence, log_divergence};
+use crate::segment_verify::{index_divergence, log_divergence, log_metadata_differs};
 use crate::state_transfer::{ChunkHasher, hash_segment_range};
+use tracing::warn;
 
 /// Bytes of a file that one piece of a put body holds.
 const UPLOAD_PIECE_LEN: usize = 1 << 20;
@@ -241,9 +242,10 @@ async fn upload_segment_at<S: ObjectStore>(
 /// `.index` under `index_key`.
 ///
 /// An object that is there already counts as stored when it is the same one:
-/// a `.log` of the recorded size and checksum, and an `.index` that holds
-/// whole entries. A retried upload and one that a new primary repeats both
-/// meet their own objects this way.
+/// a `.log` of the recorded size and checksum whose metadata describes the
+/// recorded segment, and an `.index` that holds whole entries. A retried
+/// upload and one that a new primary repeats both meet their own objects
+/// this way, also where that primary recorded another largest timestamp.
 ///
 /// # Errors
 /// [`UploadError::MediaFault`] when the local files are not what the chain
@@ -352,6 +354,14 @@ pub async fn store_segment<S: ObjectStore>(
             let held = store.head(&log_key).await.map_err(UploadError::Store)?;
             if log_divergence(&held, record).is_some() {
                 return Err(UploadError::Diverged { key: log_key });
+            }
+            if log_metadata_differs(&held, record) {
+                warn!(
+                    key = log_key,
+                    start_offset = record.start_offset,
+                    "the store holds the segment's bytes under another largest timestamp than \
+                     this replica records"
+                );
             }
         }
         // The bytes changed after they were checked.

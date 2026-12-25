@@ -17,23 +17,30 @@
 
 //! The HEADs of a verify job, see [`crate::segment_verify`], and the
 //! partition's side of a pass: which replica runs it, and what it logs.
+//! The floor repair, see [`IggyPartition::begin_floor_repair`], runs its
+//! HEADs in the same jobs.
+
+use std::collections::BTreeSet;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentKey, SegmentObject,
-    TierExecutor, TierJobClass, TierJobRequest, TierScopeToken,
+    TierExecutor, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use tracing::{debug, error, info, warn};
 
 use crate::IggyPartition;
+use crate::segment_chain::SegmentRecord;
 use crate::segment_verify::{
-    Finding, ObjectHead, SegmentHeads, SegmentVerifies, SegmentVerifyJob, SegmentVerifyOutcome,
-    SegmentVerifyReport, Transition, Unanswered, VerifyBegin, VerifyTally, log_divergence,
+    Finding, ObjectHead, SEGMENT_VERIFY_BATCH_MAX, SegmentHeads, SegmentVerifies, SegmentVerifyJob,
+    SegmentVerifyOutcome, SegmentVerifyReport, Transition, Unanswered, VerifyBegin, VerifyTally,
+    index_divergence, log_divergence, log_metadata_differs,
 };
+use crate::tiered_floor::AdvanceTieredFloor;
 
 /// Runs the jobs of a shard's verify passes, behind a pointer, so the shard
 /// does not carry the executor's type.
@@ -287,7 +294,334 @@ where
         for transition in &settled.transitions {
             log_transition(namespace_raw, transition);
         }
+        if let Ok(report) = outcome {
+            log_other_largest_timestamps(namespace_raw, &report.answered);
+        }
         Some(tally)
+    }
+}
+
+/// A `.log` whose metadata differs from the record only in its largest
+/// timestamp is no finding, since replicas can recover other ones for the
+/// same bytes.
+fn log_other_largest_timestamps(namespace_raw: u64, answered: &[SegmentHeads]) {
+    for heads in answered {
+        if let ObjectHead::Found(held) = &heads.log
+            && log_divergence(held, &heads.record).is_none()
+            && log_metadata_differs(held, &heads.record)
+        {
+            warn!(
+                namespace_raw,
+                start_offset = heads.record.start_offset,
+                end_offset = heads.record.end_offset,
+                "a segment the partition stored is in the object store with another largest \
+                 timestamp than the partition recorded"
+            );
+        }
+    }
+}
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// Whether this replica confirms the segments at or below the tiered
+    /// floor against the store: any replica of a tiered partition whose
+    /// segments are its own, one that neither places its batches nor follows
+    /// another cluster's log.
+    const fn repairs_floor(&self) -> bool {
+        self.is_tiered() && !self.keeps_long_term_log() && self.peer_log.is_none()
+    }
+
+    /// Whether [`Self::begin_floor_repair`] under the verifier `grant` would
+    /// start a job.
+    #[must_use]
+    pub fn floor_repair_due(&self, grant: u64) -> bool {
+        self.floor_repair_segments(grant).next().is_some()
+    }
+
+    /// Start a job that asks the store, under the shard's verifier `grant`,
+    /// for the sealed segments at or below the tiered floor that no recorded
+    /// advance confirmed. A replica holds such segments when a checkpoint
+    /// let the WAL drop an advance before the chain recorded it, or when it
+    /// started a new chain for a lost one under an existing floor. No later
+    /// advance covers them, and eviction stops at the first of them. The
+    /// caller runs the job under its scope and hands the result to
+    /// [`Self::finish_floor_repair`] with its number.
+    ///
+    /// Runs on every replica, and only while the chain takes appends and
+    /// records every applied advance, so the advances it adds do not wait
+    /// behind a retry and do not stand in for an applied one.
+    pub fn begin_floor_repair(&mut self, grant: u64) -> VerifyBegin {
+        if !self.repairs_floor() {
+            if let Some(chain) = self.segment_chain.as_deref_mut() {
+                chain.floor_repair = None;
+            }
+            return VerifyBegin::Idle;
+        }
+        if let Some(state) = self
+            .segment_chain
+            .as_deref_mut()
+            .and_then(|chain| chain.floor_repair.as_deref_mut())
+            .filter(|state| state.grant == grant)
+        {
+            state.retry_in = state.retry_in.saturating_sub(1);
+        }
+        let (Some(prefix), Some(floor)) = (self.object_prefix(), self.tiered_floor()) else {
+            return VerifyBegin::Idle;
+        };
+        let segments: Vec<SegmentRecord> = self
+            .floor_repair_segments(grant)
+            .take(SEGMENT_VERIFY_BATCH_MAX)
+            .copied()
+            .collect();
+        let Some(chain) = self
+            .segment_chain
+            .as_deref_mut()
+            .filter(|_| !segments.is_empty())
+        else {
+            return VerifyBegin::Idle;
+        };
+        let id = self.segment_verify_jobs + 1;
+        self.segment_verify_jobs = id;
+        let state = match &mut chain.floor_repair {
+            Some(state) if state.grant == grant => state,
+            slot => slot.insert(Box::new(FloorRepair::new(grant))),
+        };
+        let scope = TierScope::new();
+        let token = scope.token();
+        state.running = Some(RunningRepair {
+            id,
+            floor,
+            _scope: scope,
+        });
+        VerifyBegin::Job {
+            id,
+            job: SegmentVerifyJob { prefix, segments },
+            scope: token,
+        }
+    }
+
+    /// Take the result of the floor repair job numbered `id`. A segment the
+    /// store holds as this replica records it gets the advance the primary
+    /// would have sent, which the chain records like an applied one, so the
+    /// segment may leave the disk. Returns how many segments got one, `None`
+    /// for a result this replica does not wait for.
+    ///
+    /// A segment the store lacks, or holds otherwise, is asked for again once
+    /// the floor moved, or after a number of passes of the segment cleaner
+    /// that doubles with each such answer at the same floor, up to
+    /// `FLOOR_REPAIR_RETRY_PASSES_MAX`. One the store did not answer for is
+    /// asked for again by the next job.
+    pub fn finish_floor_repair(
+        &mut self,
+        id: u64,
+        outcome: &SegmentVerifyOutcome,
+    ) -> Option<usize> {
+        let repairs_floor = self.repairs_floor();
+        let namespace_raw = self.namespace().inner();
+        let floor = self.tiered_floor();
+        let chain = self.segment_chain.as_deref_mut()?;
+        if !repairs_floor {
+            chain.floor_repair = None;
+            return None;
+        }
+        let started_at = chain
+            .floor_repair
+            .as_deref_mut()?
+            .running
+            .take_if(|running| running.id == id)?
+            .floor;
+        let Ok(report) = outcome else {
+            return Some(0);
+        };
+        let unanswered_at = report
+            .unanswered
+            .as_ref()
+            .map(|unanswered| unanswered.start_offset);
+        let mut stored = Vec::new();
+        let mut refused = false;
+        for heads in &report.answered {
+            let record = &heads.record;
+            // The chain may have moved on while the job ran, and a segment
+            // with a HEAD left unanswered is asked for again.
+            if unanswered_at == Some(record.start_offset)
+                || floor.is_none_or(|floor| record.end_offset > floor)
+                || !chain.lacks_confirmation(record)
+            {
+                continue;
+            }
+            match stored_copy_finding(heads) {
+                None => stored.push(*record),
+                Some(finding) => {
+                    warn!(
+                        namespace_raw,
+                        start_offset = record.start_offset,
+                        end_offset = record.end_offset,
+                        %finding,
+                        "the object store does not hold a segment at or below the tiered floor \
+                         as this replica records it, which stays on disk until it is asked for again"
+                    );
+                    if let Some(state) = chain.floor_repair.as_deref_mut() {
+                        state.refuse(started_at, record.start_offset);
+                        refused = true;
+                    }
+                }
+            }
+        }
+        if refused && let Some(state) = chain.floor_repair.as_deref_mut() {
+            state.back_off();
+        }
+        if let Some(Unanswered {
+            start_offset,
+            error,
+        }) = &report.unanswered
+        {
+            debug!(
+                namespace_raw,
+                start_offset,
+                %error,
+                "the object store did not answer for a segment at or below the tiered floor, \
+                 which the next job asks for again"
+            );
+        }
+        for record in &stored {
+            info!(
+                namespace_raw,
+                start_offset = record.start_offset,
+                end_offset = record.end_offset,
+                "the object store holds a segment at or below the tiered floor as this replica \
+                 records it, which may leave the disk"
+            );
+            self.note_tiered_advance(AdvanceTieredFloor {
+                start: record.start_offset,
+                up_to: record.end_offset,
+                hash: record.hash,
+            });
+        }
+        Some(stored.len())
+    }
+
+    /// The segments the next floor repair job under the verifier `grant`
+    /// asks the store for, in offset order: none while a job runs, while an
+    /// applied advance waits for its record or while a step toward a complete
+    /// chain waits for its retry.
+    fn floor_repair_segments(&self, grant: u64) -> impl Iterator<Item = &SegmentRecord> + '_ {
+        let state = self
+            .segment_chain
+            .as_deref()
+            .and_then(|chain| chain.floor_repair.as_deref())
+            .filter(|state| state.grant == grant);
+        let ready = self.repairs_floor()
+            && self.pending_advances.is_empty()
+            && !self.tiering_retry_pending()
+            && state.is_none_or(|state| state.running.is_none());
+        let chain = self.segment_chain.as_deref().filter(|_| ready);
+        chain
+            .zip(self.tiered_floor())
+            .into_iter()
+            .flat_map(move |(chain, floor)| {
+                chain.unconfirmed_through(floor).filter(move |record| {
+                    state.is_none_or(|state| !state.refused(floor, record.start_offset))
+                })
+            })
+    }
+}
+
+/// What a replica's floor repair knows of the segments of its chain, see
+/// [`IggyPartition::begin_floor_repair`]. Nothing here is persisted, and a
+/// chain that replaces the one it belongs to starts without it.
+#[derive(Debug)]
+pub struct FloorRepair {
+    /// The grant of the shard's verifier this state was built under. A job
+    /// of a revoked verifier counts for nothing.
+    grant: u64,
+    running: Option<RunningRepair>,
+    /// The tiered floor at which the store answered for `refused`.
+    refused_at: u64,
+    /// The start offsets of the segments that the store lacks, or holds
+    /// otherwise than this replica records them. They wait for the floor to
+    /// move, or for `retry_in` to run out.
+    refused: BTreeSet<u64>,
+    /// The passes of the segment cleaner left before `refused` is asked for
+    /// again while the floor stays. An idle partition's floor does not
+    /// move, and the primary can store a missing segment again.
+    retry_in: u32,
+    /// The passes the next refusal waits, doubled by each refusal at the
+    /// same floor up to [`FLOOR_REPAIR_RETRY_PASSES_MAX`].
+    backoff: u32,
+}
+
+/// The passes of the segment cleaner that the floor repair waits after the
+/// first refusal at a floor before it asks the store again.
+const FLOOR_REPAIR_RETRY_PASSES_MIN: u32 = 2;
+
+/// The most passes of the segment cleaner a refused segment waits to be
+/// asked for again: an hour at the default interval of one minute.
+const FLOOR_REPAIR_RETRY_PASSES_MAX: u32 = 64;
+
+/// A floor repair job in flight.
+#[derive(Debug)]
+struct RunningRepair {
+    id: u64,
+    /// The tiered floor when the job started.
+    floor: u64,
+    /// The scope whose end stops the job.
+    _scope: TierScope,
+}
+
+impl FloorRepair {
+    const fn new(grant: u64) -> Self {
+        Self {
+            grant,
+            running: None,
+            refused_at: 0,
+            refused: BTreeSet::new(),
+            retry_in: 0,
+            backoff: FLOOR_REPAIR_RETRY_PASSES_MIN,
+        }
+    }
+
+    /// Whether the store refused the segment starting at `start_offset` at
+    /// the tiered floor `floor`, and its retry is not due yet.
+    fn refused(&self, floor: u64, start_offset: u64) -> bool {
+        self.refused_at == floor && self.retry_in > 0 && self.refused.contains(&start_offset)
+    }
+
+    fn refuse(&mut self, floor: u64, start_offset: u64) {
+        if self.refused_at != floor {
+            self.refused.clear();
+            self.refused_at = floor;
+            self.backoff = FLOOR_REPAIR_RETRY_PASSES_MIN;
+        }
+        let _: bool = self.refused.insert(start_offset);
+    }
+
+    /// Wait before the refused segments are asked for again, twice as long
+    /// as after the refusal before.
+    fn back_off(&mut self) {
+        self.retry_in = self.backoff;
+        self.backoff = self
+            .backoff
+            .saturating_mul(2)
+            .min(FLOOR_REPAIR_RETRY_PASSES_MAX);
+    }
+}
+
+/// What keeps the answers from proving that the store holds the segment of
+/// `heads` as recorded, `None` when they prove it.
+fn stored_copy_finding(heads: &SegmentHeads) -> Option<Finding> {
+    let ObjectHead::Found(log) = &heads.log else {
+        return Some(Finding::Missing(SegmentObject::Log));
+    };
+    if let Some(divergence) = log_divergence(log, &heads.record) {
+        return Some(Finding::Diverged(SegmentObject::Log, divergence));
+    }
+    match &heads.index {
+        Some(ObjectHead::Found(index)) => index_divergence(index)
+            .map(|divergence| Finding::Diverged(SegmentObject::Index, divergence)),
+        Some(ObjectHead::NotFound) | None => Some(Finding::Missing(SegmentObject::Index)),
     }
 }
 

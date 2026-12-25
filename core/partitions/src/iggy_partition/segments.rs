@@ -343,14 +343,14 @@ where
             if !retires_empty {
                 return chain.seal(segment, self.created_revision());
             }
-            // Boot refuses a front above the offset after the trim point. The
-            // empty segment retention left as the front goes, so the trim
-            // point moves to the gap's last offset first, as retention moves
-            // it before a segment goes.
-            let retires_front = self.log.segments().len() == 1;
-            self.chain_trim_point()
-                .filter(|_| retires_front)
-                .and_then(|_| chain.trim(start_offset.checked_sub(1)?))
+            // The empty front goes, so the trim point moves to the gap's last
+            // offset first, as retention moves it before a segment goes. Boot
+            // refuses a front above the offset after the trim point, and the
+            // first floor advance over the gap waits for its truncation.
+            if self.log.segments().len() > 1 {
+                return None;
+            }
+            chain.trim(start_offset.checked_sub(1)?)
         });
         let target = crate::io::RotationTarget {
             chain_record: chain_append.as_ref().map(|append| append.record),

@@ -46,6 +46,7 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::object_delete::{ListedSegment, list_incarnation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, HashSource, SegmentRecord};
+use crate::segment_recovery::PartitionRecoveryRefusal;
 use crate::tiered_floor::AdvanceTieredFloor;
 
 #[cfg(test)]
@@ -71,6 +72,8 @@ pub struct LocalFront<'a> {
     /// The start offsets of the `.index` and `.anchor` files below the front
     /// that have no `.log`, ascending.
     pub stems_without_log: &'a [u64],
+    /// The replicas of the partition's consensus group.
+    pub replica_count: u8,
 }
 
 impl LocalFront<'_> {
@@ -291,8 +294,16 @@ impl fmt::Display for ChainLostReason {
 /// the `.anchor` of the segment behind, so a front that starts above the
 /// first offset retention kept with neither a floor nor such a file was
 /// never evicted. Retention that ran before tiering took effect commits no
-/// watermark and leaves such a front, so the partition recovers as it would
-/// untiered, and its new chain records that front.
+/// watermark and leaves such a front, and so does a front lost with the
+/// chain. A sole copy recovers as it would untiered, and its new chain
+/// records that front. A copy with peers is refused for a state transfer:
+/// its primary would commit the trim point of that front as a truncation
+/// of every replica.
+///
+/// A new chain under an existing floor holds no advance for the segments at
+/// or below it. The floor repair, see
+/// [`crate::IggyPartition::begin_floor_repair`], finds them in the store
+/// once the partition serves, so boot does not wait for the store.
 #[must_use]
 pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     let from = local.first_kept();
@@ -309,7 +320,43 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     if local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from) {
         return ChainLoss::Rebuild;
     }
+    if local.replica_count > 1 {
+        return ChainLoss::Refuse(ChainLost {
+            from,
+            to: front.saturating_sub(1),
+            reason: ChainLostReason::AboveFloor { floor: None },
+        });
+    }
     ChainLoss::Fresh
+}
+
+/// Whether a copy whose chain file records no trim point is refused, for a
+/// log that starts at `front` under the truncation `watermark`, in a group
+/// of `replica_count` replicas.
+///
+/// A new chain holds the trim point of a front above zero from its first
+/// write, and retention raises the trim point before it unlinks anything.
+/// So a front above the first offset retention kept left the disk some
+/// other way after the chain was created. A copy with peers is refused for
+/// a state transfer: its primary would commit the trim point of that front
+/// as a truncation of every replica. A sole copy serves it, as one that
+/// lost its chain does.
+#[must_use]
+pub const fn untrimmed_front(
+    front: Option<u64>,
+    watermark: Option<u64>,
+    replica_count: u8,
+) -> Option<PartitionRecoveryRefusal> {
+    let first_kept = first_kept(watermark);
+    match front {
+        Some(first_start) if first_start > first_kept && replica_count > 1 => {
+            Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+                first_start,
+                first_kept,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// What a rebuild asks of the store.
@@ -1014,7 +1061,8 @@ impl Walk<'_> {
     }
 
     /// Check what the walk took against the manifest, and take each CRC32C
-    /// the store did not give from it.
+    /// the store did not give from it, and each largest timestamp above the
+    /// stored one.
     fn cross_check(&self, walked: &mut [Walked], from: u64) -> Result<(), ChainLost> {
         let ManifestRead::Read(manifest) = &self.view.manifest else {
             return Ok(());
@@ -1046,18 +1094,20 @@ impl Walk<'_> {
             };
             let object = &mut walked[at];
             let metadata = &object.metadata;
+            // The largest timestamp is not compared: the primary that wrote
+            // the manifest may have recovered it otherwise than the one that
+            // stored the object. Neither is above the newest batch's, so the
+            // larger one is kept below.
             let agrees = (
                 metadata.end_offset,
                 metadata.start_timestamp,
                 metadata.end_timestamp,
-                metadata.max_timestamp,
                 metadata.size,
                 metadata.hash,
             ) == (
                 segment.end_offset,
                 segment.start_timestamp,
                 segment.end_timestamp,
-                segment.max_timestamp,
                 segment.size,
                 segment.hash,
             ) && object.crc32c.is_none_or(|crc32c| crc32c == segment.crc32c);
@@ -1069,6 +1119,8 @@ impl Walk<'_> {
                 ));
             }
             let _: &mut u32 = object.crc32c.get_or_insert(segment.crc32c);
+            object.metadata.max_timestamp =
+                object.metadata.max_timestamp.max(segment.max_timestamp);
         }
         Ok(())
     }

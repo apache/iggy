@@ -52,6 +52,7 @@ use partitions::{
     PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentFiles,
     SegmentInspection, SegmentInspectionError, StoreViewRequest, chain_loss, inspect_segments,
     install_backup, object_prefix, read_revision_record, read_store_view, rebuild_front,
+    untrimmed_front,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
@@ -323,7 +324,14 @@ impl Preflight<'_> {
             )
             .await?;
         let verdict = self
-            .inspect_files(copy, &located, state.as_ref(), &wal, initialized)
+            .inspect_files(
+                copy,
+                &located,
+                state.as_ref(),
+                &wal,
+                initialized,
+                placement.replica_count(),
+            )
             .await?;
         if pending || (replicated && !initialized && copy.metadata.configuration_epoch != 0) {
             return Err(RefusalReason::HistoryPending);
@@ -573,6 +581,7 @@ impl Preflight<'_> {
         state: Option<&VsrState>,
         wal: &WalFacts,
         initialized: bool,
+        replica_count: u8,
     ) -> Result<Verdict, RefusalReason> {
         let OwnedCopy {
             namespace, runtime, ..
@@ -636,8 +645,9 @@ impl Preflight<'_> {
                     position.kind, position.id, position.offset
                 )
             });
+        check_untrimmed_chain(copy, located, &segments, initialized, replica_count)?;
         let rebuild = if initialized && segments.missing_chain {
-            self.check_missing_chain(copy, located, wal, &mut segments)
+            self.check_missing_chain(copy, located, wal, &mut segments, replica_count)
                 .await?
         } else {
             None
@@ -718,12 +728,14 @@ impl Preflight<'_> {
         located: &LocatedCopy,
         wal: &WalFacts,
         segments: &mut SegmentInspection,
+        replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
             floor: wal.tiered_floor,
             stems_without_log: &segments.stems_without_log,
+            replica_count,
         };
         match chain_loss(&local) {
             ChainLoss::Fresh => return Ok(None),
@@ -958,6 +970,34 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
         }
         owned
     })
+}
+
+/// Refuse, as boot does, an initialized copy whose chain file records no
+/// trim point under a front it does not account for, see [`untrimmed_front`].
+fn check_untrimmed_chain(
+    copy: &OwnedCopy,
+    located: &LocatedCopy,
+    segments: &SegmentInspection,
+    initialized: bool,
+    replica_count: u8,
+) -> Result<(), RefusalReason> {
+    let refusal = untrimmed_front(
+        segments.first_start,
+        copy.metadata.delete_watermark(),
+        replica_count,
+    );
+    match refusal {
+        Some(reason) if initialized && segments.untrimmed_chain => Err(RefusalReason::Segments(
+            SegmentInspectionError::Recovery(PartitionRecoveryError::Refused {
+                dir: located.effective.clone(),
+                stream_id: copy.namespace.stream_id(),
+                topic_id: copy.namespace.topic_id(),
+                partition_id: copy.namespace.partition_id(),
+                reason,
+            }),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn classify_history(

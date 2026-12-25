@@ -63,7 +63,7 @@ where
     pub fn next_segment_upload(&self) -> Option<crate::SegmentUpload> {
         let slot = self.oldest_unuploaded_segment()?;
         let (segment, storage) = (&self.log.segments()[slot], &self.log.storages()[slot]);
-        let record = self.undisputed_segment_record(segment.start_offset)?;
+        let record = self.undisputed_segment_record(segment)?;
         let (log_path, index_path) = storage.segment_and_index_paths();
         Some(crate::SegmentUpload {
             disk_io: self.disk_io(),
@@ -74,9 +74,10 @@ where
         })
     }
 
-    /// Start the next upload, when this replica is the primary and none is in
-    /// flight. The caller runs it under the returned scope and hands the
-    /// result to [`Self::finish_segment_upload`] with the returned attempt.
+    /// Start the next upload, when this replica is the primary, applied every
+    /// command committed before its view started, and none is in flight. The
+    /// caller runs it under the returned scope and hands the result to
+    /// [`Self::finish_segment_upload`] with the returned attempt.
     ///
     /// A replica that is no longer the primary cancels the upload it started,
     /// so a scan of a demoted replica is what stops its job.
@@ -97,13 +98,19 @@ where
             self.upload_cursor = None;
             return None;
         }
+        if !self.state_machines_current() {
+            return None;
+        }
         if self.segment_upload.is_some() {
             return None;
         }
         let upload = self.next_segment_upload()?;
         // A segment whose advance cannot be sent stays local: storing it
         // would spend disk reads on bytes no replica may evict.
-        let _: crate::tiered_floor::AdvanceTieredFloor = self.floor_advance_over(&upload.record)?;
+        if self.floor_advance_over(&upload.record).is_none() {
+            self.request_owed_trim_point();
+            return None;
+        }
         if !admit(upload.record.size) {
             return None;
         }
@@ -113,6 +120,23 @@ where
         let attempt = crate::SegmentUploadAttempt(self.segment_upload_attempts);
         self.segment_upload = Some((attempt, scope));
         Some((upload, token, attempt))
+    }
+
+    /// Ask the tiering lane for the trim point below the first segment when
+    /// the chain lacks it: the truncation an advance waits for is committed
+    /// only from a recorded trim point, and nothing else wakes an idle lane
+    /// for it.
+    fn request_owed_trim_point(&mut self) {
+        let owed = self
+            .log
+            .segments()
+            .first()
+            .and_then(|front| front.start_offset.checked_sub(1))
+            .is_some_and(|removed| self.chain_trim_point() < Some(removed));
+        if owed && let Some(prefix) = self.object_prefix() {
+            self.request_tiering(prefix);
+            self.notify_io();
+        }
     }
 
     /// The upload this partition waits for the result of.
@@ -129,7 +153,8 @@ where
 
     /// Take the result of upload `attempt`, of the segment in `record`.
     /// Returns the advance to commit when the segment is stored and this
-    /// replica is still the primary that started the upload.
+    /// replica is still the primary that started the upload, with every
+    /// command committed before its view started applied.
     ///
     /// The result of an attempt other than the one in flight changes nothing.
     /// A failure leaves the segment local, so a later scan offers it again. A
@@ -165,9 +190,7 @@ where
             return None;
         }
         match outcome {
-            Ok(Ok(())) if self.consensus.is_primary() && self.consensus.is_normal() => {
-                self.note_segment_uploaded(record)
-            }
+            Ok(Ok(())) if self.state_machines_current() => self.note_segment_uploaded(record),
             Ok(Ok(())) | Err(_) => None,
             Ok(Err(failure)) => {
                 if failure.is_transient() {
@@ -611,11 +634,11 @@ where
     /// Account for a finished upload of the segment in `record`, and return
     /// the advance that tells every replica the store holds it.
     ///
-    /// `None` when the advance would reach over offsets that this replica
-    /// removed and nothing committed as deleted, as for
-    /// `floor_advance_over`. The segment counts as uploaded either
-    /// way, and [`Self::pending_floor_advance`] offers its advance once the
-    /// watermark covers them.
+    /// `None` when `floor_advance_over` builds none: an older segment above
+    /// the floor still owes its advance, or the advance would reach over
+    /// offsets that this replica removed and nothing committed as deleted.
+    /// The segment counts as uploaded either way, and
+    /// [`Self::pending_floor_advance`] offers its advance once it can be sent.
     pub fn note_segment_uploaded(
         &mut self,
         record: &crate::segment_chain::SegmentRecord,
@@ -645,34 +668,48 @@ where
     /// starts right after the floor. `None` while that segment is still
     /// local, so no advance reaches over a segment the store does not hold,
     /// and while offsets this replica removed are not committed as deleted.
+    /// `None` too until this replica is the primary and applied every
+    /// command committed before its view started, as the floor is stale
+    /// until then.
     #[must_use]
     pub fn pending_floor_advance(&self) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
-        let segment = self.log.segments()[self.first_slot_above_floor()..]
-            .iter()
-            .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)?;
+        if !self.state_machines_current() {
+            return None;
+        }
+        let segment = self.oldest_sealed_segment_above_floor()?;
         if segment.location != SegmentLocation::Uploaded {
             return None;
         }
-        let record = self.undisputed_segment_record(segment.start_offset)?;
+        let record = self.undisputed_segment_record(segment)?;
         self.floor_advance_over(&record)
     }
 
-    /// The chain's record of the sealed segment at `start_offset`, unless an
-    /// advance contradicted it.
+    /// The oldest sealed segment above the tiered floor that holds messages:
+    /// the only one the next advance may confirm.
+    fn oldest_sealed_segment_above_floor(&self) -> Option<&Segment> {
+        self.log.segments()[self.first_slot_above_floor()..]
+            .iter()
+            .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)
+    }
+
+    /// The chain's record of the sealed `segment`, unless an advance
+    /// contradicted it or it is outdated and waits for its hash from disk.
     fn undisputed_segment_record(
         &self,
-        start_offset: u64,
+        segment: &Segment,
     ) -> Option<crate::segment_chain::SegmentRecord> {
         let chain = self.segment_chain.as_ref()?;
-        self.sealed_segment_record(start_offset).filter(|record| {
-            // An advance that ends anywhere inside the segment and does
-            // not match it means the store holds other bytes there.
-            chain
-                .diverged()
-                .range(record.start_offset..=record.end_offset)
-                .next()
-                .is_none()
-        })
+        self.sealed_segment_record(segment.start_offset)
+            .filter(|record| {
+                // An advance that ends anywhere inside the segment and does
+                // not match it means the store holds other bytes there.
+                !chain.outdated(record, segment)
+                    && chain
+                        .diverged()
+                        .range(record.start_offset..=record.end_offset)
+                        .next()
+                        .is_none()
+            })
     }
 
     /// The advance that tells every replica the store holds the segment in
@@ -680,28 +717,41 @@ where
     /// requires, so it also covers every offset between the floor and the
     /// segment.
     ///
-    /// The store holds the ones in this replica's earlier segments, since
-    /// uploads go oldest first. It holds none below this replica's first
+    /// `None` unless `record` is the oldest sealed segment above the floor
+    /// that holds messages. The advance carries the hash of that one segment,
+    /// so one that also covered an earlier segment would leave it unconfirmed.
+    ///
+    /// The offsets it covers below the segment hold no message on this
+    /// replica. The store holds none below this replica's first
     /// segment, and only a committed truncation says no other replica holds
     /// them either: each replica expired its own segments before the topic
     /// was tiered. `None` while one of those is above the committed
     /// truncation watermark.
     ///
     /// Below a first segment that starts after a gap, the log held no
-    /// offset, so the last one this replica removed is the chain's trim
-    /// point, not the one before the segment.
+    /// offset, but retention can have removed the segments before the gap,
+    /// and the chain records the gap's last offset as the trim point only
+    /// once an append of it succeeds. So the last offset removed is the
+    /// one before the segment unless the trim point is above it.
     fn floor_advance_over(
         &self,
         record: &crate::segment_chain::SegmentRecord,
     ) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        if self
+            .oldest_sealed_segment_above_floor()
+            .is_none_or(|segment| segment.start_offset != record.start_offset)
+        {
+            return None;
+        }
         let next = self
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
         let front = self.log.segments().first()?;
+        let before_front = front.start_offset.checked_sub(1);
         let last_removed = if front.starts_after_gap {
-            self.chain_trim_point()
+            self.chain_trim_point().max(before_front)
         } else {
-            front.start_offset.checked_sub(1)
+            before_front
         };
         if let Some(last_removed) = last_removed
             && last_removed >= next
@@ -733,9 +783,10 @@ where
     }
 
     /// A checkpoint keeps the floor and lets the WAL drop the advances that
-    /// moved it. One taken before the chain holds them would leave a restarted
-    /// replica unable to evict their segments, or any segment after them. It
-    /// waits only while the I/O lane is about to record them.
+    /// moved it. One taken before the chain holds them leaves a restarted
+    /// replica to find their segments in the store, see
+    /// [`Self::begin_floor_repair`], before it evicts them or any segment
+    /// after them. It waits only while the I/O lane is about to record them.
     ///
     /// A failed append is retried after a delay that keeps growing, and only
     /// checkpoints bound the WAL, so a checkpoint does not wait for a retry.
@@ -751,10 +802,23 @@ where
             && !self.pending_advances.is_empty()
     }
 
+    /// Whether the last step toward a complete chain failed, and the I/O lane
+    /// waits to run it again.
+    pub(crate) fn tiering_retry_pending(&self) -> bool {
+        self.maintenance
+            .tiering
+            .as_ref()
+            .is_some_and(|pending| pending.failures > 0)
+    }
+
     /// Take a floor advance this replica applied. The store holds the
     /// segment, so this replica may evict its own copy, but only once it has
     /// recorded the advance and its own sealed record carries the same hash.
+    ///
+    /// The next upload of a primary waits for this advance, so it asks for a
+    /// pass rather than leave that upload to the timer.
     pub(crate) fn note_tiered_advance(&mut self, advance: crate::tiered_floor::AdvanceTieredFloor) {
+        self.want_upload();
         self.pending_advances.push_back(advance);
         if let Some(prefix) = self.object_prefix() {
             self.request_tiering(prefix);
@@ -766,6 +830,13 @@ where
     /// that this replica's segments contradict, and stage the eviction of the
     /// segments an advance confirmed.
     pub(super) fn chain_settled(&mut self, diverged: &[u64]) {
+        self.report_divergences(diverged);
+        self.stage_eviction(IggyTimestamp::now());
+    }
+
+    /// Report the advances, by the last offset they cover, that this
+    /// replica's segments contradict.
+    pub(crate) fn report_divergences(&self, diverged: &[u64]) {
         for up_to in diverged {
             error!(
                 target: "partitions::iggy_partition",
@@ -774,7 +845,6 @@ where
                 "a tiered floor advance does not match this replica's segment, which stays on disk"
             );
         }
-        self.stage_eviction(IggyTimestamp::now());
     }
 
     /// The last offsets of the floor advances that this replica's own
@@ -785,7 +855,7 @@ where
     pub fn tiered_divergences(&self) -> Vec<u64> {
         self.segment_chain
             .as_ref()
-            .map_or_default(|chain| chain.diverged().iter().copied().collect())
+            .map_or_default(|chain| chain.diverged().keys().copied().collect())
     }
 
     /// Keep what the topic says stays on local disk, for the evictions that a
@@ -876,6 +946,7 @@ where
             return Some(crate::segment_chain::TieringJob::Open {
                 directory: self.partition_dir.clone()?,
                 prefix: pending.prefix,
+                trim_point: self.front_trim_point(),
             });
         };
         let segments = self.log.segments();
@@ -905,6 +976,12 @@ where
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
         })
+    }
+
+    /// The trim point of the first segment: the last offset retention
+    /// removed before it, `None` for a front at zero.
+    pub(crate) fn front_trim_point(&self) -> Option<u64> {
+        self.log.segments().first()?.start_offset.checked_sub(1)
     }
 
     /// A step that fails leaves the chain as it was and runs again after a

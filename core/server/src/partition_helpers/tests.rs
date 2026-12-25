@@ -53,6 +53,7 @@ use std::process::Stdio;
 
 mod disk_records;
 mod frontier_rebuilds;
+mod lost_chains;
 mod placement;
 mod retention_recovery;
 mod superblocks;

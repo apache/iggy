@@ -325,6 +325,23 @@ fn given_a_log_with_the_recorded_crc32c_when_its_metadata_is_missing_or_another_
     }
 }
 
+/// Boot does not always recover the largest timestamp of a segment exactly,
+/// so another replica's record of the same bytes can carry another one.
+#[test]
+fn given_a_log_whose_metadata_has_another_largest_timestamp_when_comparing_should_find_nothing() {
+    let record = record(0);
+    let other = SegmentRecord {
+        max_timestamp: record.max_timestamp + 1,
+        ..record
+    };
+    let heads = SegmentHeads {
+        log: ObjectHead::Found(meta(record.size, Some(record.crc32c), metadata_of(&other))),
+        ..held(record)
+    };
+
+    assert_eq!(finding(&heads), None);
+}
+
 #[test]
 fn given_an_index_that_is_not_whole_entries_when_comparing_should_find_it_diverged() {
     for size in [0, INDEX_BYTES - 1] {

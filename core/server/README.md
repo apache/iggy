@@ -686,11 +686,15 @@ what is left on disk:
   acknowledged, so it never stands in for a lost log.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
-  tiering on.
+  tiering on. Its segments at or below the tiered floor stay on disk until the
+  floor repair described below finds them in the store.
 - The first `.log` starts later, and the partition has no tiered floor and no
-  `.index` or `.anchor` left below it, so nothing left the disk: retention
-  that ran before tiering took effect commits no truncation and leaves such a
-  front. The partition starts a new chain that records that front.
+  `.index` or `.anchor` left below it, so nothing was evicted. Retention that
+  ran before tiering took effect commits no truncation and leaves such a
+  front, and so does a front that left the disk with the chain. A partition
+  with one replica starts a new chain that records that front. A replicated
+  one is refused and rejoins by state transfer, since a truncation up to that
+  front would reach every replica.
 - Otherwise the node rebuilds the chain from the store before the partition
   serves. It lists the partition's objects, reads the metadata of each segment
   from the first offset retention kept up to the first local `.log`, and
@@ -698,7 +702,9 @@ what is left on disk:
   the one before it ended, or past a gap that a local `.anchor` names, end at or
   below the tiered floor and below the first local `.log` and the segment the
   WAL checkpoint names, hold bytes, have an index, and agree with the manifest
-  when the manifest lists it. The manifest is only a check: it can trail the
+  when the manifest lists it. The largest timestamp is the one exception: two
+  replicas can recover other ones for the same bytes, so the rebuilt chain
+  keeps the larger of the two. The manifest is only a check: it can trail the
   store by a minute, so a segment it does not list yet is taken from the
   store. The trim point of the rebuilt chain is the truncation that metadata
   committed, so the rebuild drives no truncation and no delete. When
@@ -722,6 +728,16 @@ files aside and rejoins by state transfer. Each shard exports
 `partition_chain_rebuilds_total`, `partition_chain_rebuild_refusals_total` and
 `partitions_awaiting_chain_rebuild`, the partitions that wait for the store.
 
+A node that finds the chain file refuses the partition the same way when the
+first `.log` starts more than one offset above the chain's trim point, or
+above a segment that the chain records as sealed. Retention raises the trim
+point, and an eviction records the segment as remote, before either unlinks a
+`.log`, so such a front left the disk some other way. A new chain file holds
+the trim point of the front from its first write, so a replicated partition
+whose chain file records no trim point is refused too when its first `.log`
+starts above the first offset that the committed truncation kept. A partition
+with one replica serves that front, as it does when its chain file is lost.
+
 The primary of each partition of a tiered topic checks once a day that the
 store still holds the segments its chain records as stored, and once more each
 time it becomes the primary, as after a restart. A pass checks the segments
@@ -740,9 +756,12 @@ store computed when it took the upload, or with metadata that does not decode
 or describes another segment than the chain records, counts as diverged, and
 so does an `.index` that is not a whole number of entries. The metadata is
 compared even when the CRC32C matches, as rebuilding a lost chain from the
-store reads it. The node logs each such segment once as an error when it finds
-it, and once more when a later check finds it as recorded again. It repairs,
-deletes and fences nothing.
+store reads it. The largest timestamp in it is not, since a replica that
+restarted can recover another one for the same bytes. A `.log` that differs
+only there counts as verified, and the node logs a warning for it. The node
+logs each diverged segment once as an error when it finds it, and once
+more when a later check finds it as recorded again. It repairs, deletes and
+fences nothing.
 
 A store error is no finding, and the segment counts as neither missing nor
 verified, unless the HEAD of the `.log` already showed a finding, which counts.
@@ -774,6 +793,30 @@ from the same request that starts its object deletes. A node with
 `cleaner_enabled = false` in `[data_maintenance.messages]` checks no segment,
 and its `partition_stored_segments_missing` and
 `partition_stored_segments_diverged` stay at 0 whatever the store lost.
+
+A replica evicts a segment only once its chain records a floor advance that
+matches the segment, and it evicts in offset order. A segment at or below the
+tiered floor can still lack that record: when a WAL checkpoint passed the
+advance while the chain file failed its append, as on a full disk, and a
+restart or a graceful stop followed, or under a new chain for a lost one. No
+later advance covers it, so neither it nor any later segment would leave the
+disk, and as the primary the replica would store no new manifest. So each
+replica of a partition of a tiered topic checks such segments against the
+store on each run of the message cleaner, once its chain records every
+advance it applied and takes appends again. The check sends one HEAD for the
+`.log` and one for the `.index` of at most 64 such segments a job, in the same
+housekeeping jobs as the check above and under its limit of 4 jobs a shard. A
+job of the check above goes first. A `.log` that the check above counts as
+verified, beside an `.index` of a whole number of entries, proves the
+segment stored: the replica records the advance in its chain, and the segment
+leaves the disk as the topic's local retention says. Only the largest timestamp
+in the metadata may differ. A segment that the store lacks, or holds
+otherwise, is logged as a warning and stays on disk. It is checked again once
+the floor moves, or else after two runs, a wait that doubles with each such
+answer up to 64 runs, so a segment the primary stores again later still
+leaves the disk of an idle partition. A store that does not answer is asked
+again at the next run.
+Boot never waits for the store for this.
 
 A committed delete of a partition, or of the topic or stream that holds it,
 queues the delete of the partition's objects in the memory of the metadata

@@ -1825,8 +1825,8 @@ pub enum LifecycleFrame {
     /// The result of a publish that a [`Self::PublishManifest`] pass started,
     /// sent by the task that ran it.
     ManifestPublishFinished(Box<FinishedManifestPublish>),
-    /// The result of a verify job that a [`Self::DeleteObjects`] pass
-    /// started, sent by the task that ran it.
+    /// The result of a verify or floor repair job that a
+    /// [`Self::DeleteObjects`] pass started, sent by the task that ran it.
     SegmentVerifyFinished(Box<FinishedSegmentVerify>),
     /// The result of an attempt at the upload of a fresh object, sent by the
     /// task that ran it.

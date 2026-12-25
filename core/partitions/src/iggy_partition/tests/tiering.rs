@@ -195,6 +195,26 @@ async fn given_a_front_that_retention_moved_when_tiering_is_enabled_should_recor
     );
 }
 
+/// Boot refuses a copy with peers whose chain records no trim point under
+/// a front above zero, so a crash right after the chain's first write must
+/// not leave one.
+#[compio::test]
+async fn given_a_front_that_retention_moved_when_the_chain_is_created_should_hold_the_trim_point_from_its_first_write()
+ {
+    let (directory, mut partition) = Box::pin(untiered_partition()).await;
+    let first_end = partition.log.segments()[0].end_offset;
+    Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+
+    partition.enable_tiering(PREFIX);
+    let _created = Box::pin(run_tiering_job(&mut partition)).await;
+
+    assert_eq!(
+        chain_records(directory.path()).await,
+        [ChainRecord::TrimPoint(first_end)]
+    );
+}
+
 #[compio::test]
 async fn given_a_complete_chain_when_tiering_is_enabled_again_should_append_nothing() {
     let (directory, mut partition) = Box::pin(untiered_partition()).await;

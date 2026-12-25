@@ -71,7 +71,7 @@ async fn given_three_nodes_sharing_an_fs_store_when_each_evicts_tiered_segments_
     send_every_message(&client, &stream, &topic).await;
 
     let evicted = wait_for_eviction_on_every_node(&harness, store.path()).await;
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
     assert_manifest_lists_stored_segments(store.path()).await;
     let uploaded = segment_logs(store.path());
 
@@ -208,7 +208,7 @@ async fn given_stored_segments_kept_on_the_primary_when_a_member_rebuilds_its_pa
     harness.kill_node(primary).expect("kill the primary");
     let client = wait_for_partition_primary(&harness, &stream, &topic, rebuilt).await;
     let deadline = Instant::now() + ELECTION_DEADLINE;
-    while let Err(error) = read_every_message(&client, &stream, &topic).await {
+    while let Err(error) = read_every_message(&client, &stream, &topic, MESSAGES).await {
         assert!(
             Instant::now() < deadline,
             "within {ELECTION_DEADLINE:?} node {rebuilt} led the partition but did not serve \
@@ -324,7 +324,7 @@ async fn given_a_member_that_lost_its_chain_file_when_it_returns_should_serve_ev
     harness.kill_node(primary).expect("kill the primary");
     let client = wait_for_partition_primary(&harness, &stream, &topic, member).await;
     let deadline = Instant::now() + ELECTION_DEADLINE;
-    while let Err(error) = read_every_message(&client, &stream, &topic).await {
+    while let Err(error) = read_every_message(&client, &stream, &topic, MESSAGES).await {
         assert!(
             Instant::now() < deadline,
             "within {ELECTION_DEADLINE:?} node {member} led the partition but did not serve \
@@ -473,7 +473,7 @@ async fn read_back_after_restart(harness: &TestHarness, stream: &Identifier, top
     let deadline = Instant::now() + RESTART_DEADLINE;
     loop {
         let read = match harness.tcp_root_client().await {
-            Ok(client) => read_every_message(&client, stream, topic).await,
+            Ok(client) => read_every_message(&client, stream, topic, MESSAGES).await,
             Err(error) => Err(format!("connect: {error}")),
         };
         match read {

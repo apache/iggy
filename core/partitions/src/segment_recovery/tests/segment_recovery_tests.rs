@@ -19,7 +19,8 @@ use super::*;
 use bytes::Bytes;
 use server_common::disk_io::{BLOCK_SIZE, direct_test_supported};
 use server_common::send_messages::{
-    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned, calculate_batch_checksum,
+    BatchHeader, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+    calculate_batch_checksum,
 };
 use std::fs;
 use std::sync::Arc;
@@ -181,6 +182,17 @@ fn encoded_batch_stamped(
     let mut record = vec![0u8; header.total_size()];
     header.encode_into(&mut record[..COMMAND_HEADER_SIZE]);
     record[COMMAND_HEADER_SIZE..].copy_from_slice(&blob);
+    record
+}
+
+/// [`encoded_batch`] of one message, stamped `base_timestamp`.
+fn encoded_batch_at(base_offset: u64, base_timestamp: u64) -> Vec<u8> {
+    let mut record = encoded_batch(base_offset, 1);
+    let (header_bytes, blob) = record.split_at_mut(COMMAND_HEADER_SIZE);
+    let mut header = BatchHeader::decode(header_bytes).expect("decode fixture header");
+    header.base_timestamp = base_timestamp;
+    header.batch_checksum = calculate_batch_checksum(&header, blob);
+    header.encode_into(header_bytes);
     record
 }
 
@@ -500,4 +512,53 @@ async fn given_exhausted_probe_budget_with_no_walked_batch_when_classifying_shou
         "expected a budget-exhausted refusal, got {error:?}"
     );
     assert_eq!(bytes_of(&messages_path.to_string_lossy()), log);
+}
+
+/// A segment whose last batch is not its newest one, as after an import
+/// from a source whose clock ran ahead. Wherever recovery reads every batch,
+/// from byte 0, from the first entry of an index it keeps, or from the only
+/// entry of a durable segment's index when that entry is at byte 0, it
+/// recovers the largest timestamp as the running replica kept it.
+#[compio::test]
+async fn given_a_last_batch_older_than_an_earlier_one_when_recovering_every_batch_should_keep_the_largest_timestamp()
+ {
+    let newest = FIXTURE_TIMESTAMP + 1_000_000;
+    let mut log = encoded_batch_at(0, newest);
+    let second_at = log.len() as u64;
+    log.extend_from_slice(&encoded_batch_at(1, FIXTURE_TIMESTAMP));
+    let mut index = Vec::new();
+    for entry in [[0, newest, 0], [1, FIXTURE_TIMESTAMP, second_at]] {
+        for field in entry {
+            index.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    let first_entry = index[..IGGY_INDEX_SIZE].to_vec();
+
+    for (walk, index, durable_segments) in [
+        ("byte 0", Vec::new(), false),
+        ("full", index, false),
+        ("only entry at byte 0", first_entry, true),
+    ] {
+        let tmp = tempdir().expect("tempdir");
+        let config = test_config(&tmp);
+        prepare_partition_dir(&config);
+        let (_messages_path, index_path) = write_segment(&config, 0, &log, &index);
+
+        let recovered = recover_under_fsync(&config, durable_segments)
+            .await
+            .unwrap();
+
+        let segment = &recovered[0].segment;
+        assert_eq!(
+            (
+                segment.end_offset,
+                segment.end_timestamp,
+                segment.max_timestamp
+            ),
+            (1, FIXTURE_TIMESTAMP, newest),
+            "{walk} walk"
+        );
+        let rebuilt = bytes_of(&index_path) != index;
+        assert_eq!(rebuilt, index.is_empty(), "{walk} walk");
+    }
 }
