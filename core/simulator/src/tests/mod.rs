@@ -51,12 +51,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod bootstrap;
 mod checkpoint_jobs;
 mod checkpoints;
+mod dvc_suffixes;
 mod fixtures;
 mod metadata_views;
+mod partition_view_changes;
+mod prepare_timer;
 mod recovery;
 mod restarts;
 mod sessions;
 mod shell_workloads;
+mod stale_start_views;
 
 const DISCONNECT_STREAM: &str = "sim-stream-0";
 

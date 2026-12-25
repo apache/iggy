@@ -265,6 +265,9 @@ struct Link {
     /// Optional predicate to drop specific packets. Checked after the link filter
     /// but before the random loss check.
     drop_packet_fn: Option<fn(&Packet) -> bool>,
+    /// Optional predicate to hold specific packets back instead of delivering
+    /// them. Checked after the link filter, before `drop_packet_fn`.
+    capture_packet_fn: Option<fn(&Packet) -> bool>,
     /// Ticks added to the drawn one-way delay of every packet submitted on this
     /// link, replays included. Zero by default.
     extra_delay: u64,
@@ -277,6 +280,7 @@ impl std::fmt::Debug for Link {
             .field("clogged_till", &self.clogged_till)
             .field("filter", &self.filter)
             .field("drop_packet_fn", &self.drop_packet_fn.map(|_| "<fn>"))
+            .field("capture_packet_fn", &self.capture_packet_fn.map(|_| "<fn>"))
             .field("extra_delay", &self.extra_delay)
             .finish()
     }
@@ -289,6 +293,7 @@ impl Link {
             clogged_till: 0,
             filter: ALLOW_ALL,
             drop_packet_fn: None,
+            capture_packet_fn: None,
             extra_delay: 0,
         }
     }
@@ -359,6 +364,8 @@ pub struct PacketSimulator {
     auto_partition_nodes: Vec<usize>,
     /// Reusable buffer for delivered packets.
     delivered: Vec<Packet>,
+    /// Packets that a capture predicate held back, in delivery order.
+    captured: Vec<Packet>,
     /// Packets actually delivered, per [`Command`] discriminant.
     ///
     /// Counted at delivery, past every drop path, so a command appears only if a
@@ -507,6 +514,7 @@ impl PacketSimulator {
             auto_partition_stability: initial_stability,
             auto_partition_nodes: (0..node_count).collect(),
             delivered: Vec::new(),
+            captured: Vec::new(),
             command_counts: [0; COMMAND_COUNT_MAX],
             next_seq: 0,
         }
@@ -676,6 +684,35 @@ impl PacketSimulator {
         &mut self.links[idx].drop_packet_fn
     }
 
+    /// Returns a mutable reference to the link's optional capture predicate.
+    ///
+    /// When set, the predicate is called for each packet that passes the link
+    /// filter. If it returns `true`, the packet is held back instead of
+    /// delivered, and [`Self::take_captured`] hands it out. Clear the predicate
+    /// before a packet it accepts goes to [`Self::resubmit`], or the packet is
+    /// held back again. [`Self::heal`] leaves it in place, like
+    /// [`Self::link_drop_packet_fn`].
+    pub fn link_capture_packet_fn(
+        &mut self,
+        from: ProcessId,
+        to: ProcessId,
+    ) -> &mut Option<fn(&Packet) -> bool> {
+        let idx = self.link_index(from, to);
+        &mut self.links[idx].capture_packet_fn
+    }
+
+    /// The packets that capture predicates held back since the last call, in
+    /// delivery order.
+    pub fn take_captured(&mut self) -> Vec<Packet> {
+        std::mem::take(&mut self.captured)
+    }
+
+    /// Send a held packet again on its own path. It draws a new delay, so it
+    /// arrives as a late delivery of the frame it copies.
+    pub fn resubmit(&mut self, packet: Packet) {
+        self.submit_link(packet.from, packet.to, packet.message, packet.link);
+    }
+
     /// Returns a mutable reference to the link's extra one-way delay, in ticks.
     ///
     /// Directed: only packets from `from` to `to` wait longer. The extra delay
@@ -741,10 +778,11 @@ impl PacketSimulator {
     /// 1. If link is clogged -> skip (don't dequeue, clogging delays delivery)
     /// 2. Remove a random ready packet via reservoir sampling
     /// 3. If packet's command is not in the link filter -> drop
-    /// 4. If `drop_packet_fn` returns true -> drop
-    /// 5. Random packet loss -> drop
-    /// 6. Random replay -> clone and re-enqueue with new delay
-    /// 7. If survived -> include in delivered vec
+    /// 4. If `capture_packet_fn` returns true -> hold for [`Self::take_captured`]
+    /// 5. If `drop_packet_fn` returns true -> drop
+    /// 6. Random packet loss -> drop
+    /// 7. Random replay -> clone and re-enqueue with new delay
+    /// 8. If survived -> include in delivered vec
     pub fn step(&mut self) -> Vec<Packet> {
         self.delivered.clear();
 
@@ -755,6 +793,7 @@ impl PacketSimulator {
             options,
             current_tick,
             delivered,
+            captured,
             max_processes,
             next_index,
             command_counts,
@@ -795,6 +834,14 @@ impl PacketSimulator {
                     let command = packet.message.header().command;
                     if !link.filter.contains(command) {
                         tracing::trace!(?command, "packet dropped (command filtered)");
+                        continue;
+                    }
+
+                    if let Some(should_capture) = link.capture_packet_fn
+                        && should_capture(&packet)
+                    {
+                        tracing::trace!(?command, "packet held back (capture_packet_fn)");
+                        captured.push(packet);
                         continue;
                     }
 
@@ -1301,6 +1348,49 @@ mod tests {
             fast <= EXTRA,
             "the reverse link delivered at tick {fast}, so it was delayed too"
         );
+    }
+
+    /// A held packet reaches nobody until a test sends it again, and then it
+    /// arrives once.
+    #[test]
+    fn given_a_capture_predicate_when_delivering_should_hold_matches_until_resubmitted() {
+        let options = PacketSimulatorOptions {
+            one_way_delay_min: 1,
+            one_way_delay_mean: 1,
+            node_count: 2,
+            client_count: 0,
+            seed: 42,
+            ..Default::default()
+        };
+        let delivered = |sim: &mut PacketSimulator| {
+            let mut commands = Vec::new();
+            for _ in 0..30 {
+                commands.extend(
+                    sim.step()
+                        .iter()
+                        .map(|packet| packet.message.header().command),
+                );
+                sim.tick();
+            }
+            commands
+        };
+        let (from, to) = (ProcessId::Replica(0), ProcessId::Replica(1));
+        let mut sim = PacketSimulator::new(options);
+        *sim.link_capture_packet_fn(from, to) =
+            Some(|packet| packet.message.header().command == Command::StartView);
+        for command in [Command::StartView, Command::Commit] {
+            sim.submit(from, to, create_test_message_with_command(command));
+        }
+        assert_eq!(delivered(&mut sim), [Command::Commit]);
+
+        let held = sim.take_captured();
+        assert_eq!(held.len(), 1);
+        *sim.link_capture_packet_fn(from, to) = None;
+        for packet in held {
+            sim.resubmit(packet);
+        }
+        assert_eq!(delivered(&mut sim), [Command::StartView]);
+        assert!(sim.take_captured().is_empty());
     }
 
     /// A partition standing when a process crashes still stands when it restarts.

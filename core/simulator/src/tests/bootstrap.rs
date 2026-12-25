@@ -211,6 +211,36 @@ fn rootless_cluster(
     })
 }
 
+/// Make the current metadata primary lose its heartbeats to the other
+/// replicas until replica 0 leads.
+fn rotate_metadata_leadership_to_replica_0(sim: &mut Simulator) {
+    const ROTATION_STEPS: usize = 5_000;
+    for _ in 0..sim.replica_count {
+        let leader = (0..ROTATION_STEPS)
+            .find_map(|_| {
+                sim.step();
+                sim.metadata_leader()
+            })
+            .expect("the group never elected a metadata primary");
+        if leader == 0 {
+            return;
+        }
+        for peer in (0..sim.replica_count).filter(|&peer| peer != leader) {
+            sim.network
+                .link_filter_mut(ProcessId::Replica(leader), ProcessId::Replica(peer))
+                .remove(Command::Commit);
+        }
+        let moved = (0..ROTATION_STEPS).any(|_| {
+            sim.step();
+            sim.metadata_leader()
+                .is_some_and(|primary| primary != leader)
+        });
+        assert!(moved, "replica {leader} kept leading");
+        sim.network.heal();
+    }
+    panic!("leadership never reached replica 0");
+}
+
 fn has_no_users(node: &SimReplica) -> bool {
     node.shards[0]
         .plane
@@ -280,6 +310,63 @@ fn step_until_initialized(
             break;
         }
     }
+}
+
+/// Replica 0 journals the root prepare alone and dies with it in its WAL. It
+/// restarts with its recovery barrier at op 1, and the group starts a view
+/// without the op. That view commits nothing, so once replica 0 leads again
+/// the barrier must not keep it from admitting the root user.
+#[test]
+fn given_a_recovery_barrier_when_an_empty_view_is_adopted_and_the_replica_leads_again_should_initialize_root()
+ {
+    let mut sim = rootless_cluster(1, 9_140, None);
+    let led = (0..5_000).any(|_| {
+        sim.step();
+        sim.metadata_leader() == Some(0)
+    });
+    assert!(led, "replica 0 never led the fresh cluster");
+    withhold_root_quorum(&mut sim, false);
+    let _lost = start_root_initialization(&mut sim, 0, true);
+    step_until_root_journaled(&mut sim, false);
+    assert_eq!(sim.replicas[0].metadata_journal.last_op(), Some(1));
+    sim.replica_kill(0);
+    release_root_quorum(&mut sim, false);
+    sim.replica_restart(0);
+    assert_eq!(
+        sim.metadata_consensus(0)
+            .map(consensus::VsrConsensus::recovery_barrier),
+        Some(1),
+        "the restart must arm the barrier at the recovered op"
+    );
+    // A group that committed nothing waits for its whole roster. The two
+    // replicas that never got op 1 outvote the copy of replica 0.
+    let empty_view = (0..5_000).any(|_| {
+        sim.step();
+        (0..3).all(|replica| {
+            sim.metadata_consensus(replica).is_some_and(|consensus| {
+                consensus.status() == Status::Normal
+                    && consensus.sequencer().current_sequence() == 0
+            })
+        })
+    });
+    assert!(
+        empty_view,
+        "the group never started a view without op 1: {:?}",
+        [0, 1, 2].map(|replica| sim.metadata_consensus(replica).map(|consensus| (
+            consensus.status(),
+            consensus.view(),
+            consensus.sequencer().current_sequence()
+        )))
+    );
+    rotate_metadata_leadership_to_replica_0(&mut sim);
+    let restarted = start_root_initialization(&mut sim, 0, true);
+    step_until_initialized(&mut sim, 5_000, std::slice::from_ref(&restarted));
+    assert!(
+        matches!(*restarted.result.borrow(), Some(Ok(()))),
+        "the primary never admitted the root user, recovery barrier {:?}",
+        sim.metadata_consensus(0)
+            .map(consensus::VsrConsensus::recovery_barrier)
+    );
 }
 
 #[test]

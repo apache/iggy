@@ -417,6 +417,8 @@ pub struct Simulator {
     /// Replicas whose pumps run on only some steps, see
     /// [`Self::throttle_replica`].
     throttles: BTreeMap<u8, PumpThrottle>,
+    /// See [`Self::hold_simulated_transfers`].
+    simulated_transfers: SimulatedTransfers,
     /// Steps taken, the clock of the throttles.
     steps: u64,
     // The liveness fence directory survives replica restarts and is removed last.
@@ -428,6 +430,14 @@ pub struct Simulator {
 struct PumpThrottle {
     run: u64,
     every: u64,
+}
+
+/// Whether [`Simulator::install_simulated_transfers`] stands in for the
+/// partition state transfer, see [`Simulator::hold_simulated_transfers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimulatedTransfers {
+    Install,
+    Hold,
 }
 
 /// What [`Simulator::build_inner`] builds a cluster from.
@@ -641,6 +651,7 @@ impl Simulator {
             geo: None,
             static_disk_voters: 0,
             throttles: BTreeMap::new(),
+            simulated_transfers: SimulatedTransfers::Install,
             steps: 0,
             system_directory,
         };
@@ -1531,6 +1542,9 @@ impl Simulator {
     /// serve: a member missing its materialization installs op 0 once its
     /// group's primary still journals op 1, and journal repair carries the rest.
     fn install_simulated_transfers(&self) {
+        if self.simulated_transfers == SimulatedTransfers::Hold {
+            return;
+        }
         for (index, replica) in self.replicas.iter().enumerate() {
             let member = u8::try_from(index).expect("replica id fits u8");
             if self.crashed.contains(&member) {
@@ -2340,6 +2354,17 @@ impl Simulator {
     pub fn throttle_replica(&mut self, replica: u8, run: u64, every: u64) {
         assert!(run > 0 && run <= every, "throttle {run} of {every}");
         let _: Option<PumpThrottle> = self.throttles.insert(replica, PumpThrottle { run, every });
+    }
+
+    /// Hold or release the stand-in for the partition state transfer. While
+    /// it is held, a copy that restarted without its log stays barred from
+    /// election, as a server's copy does until a real transfer lands.
+    pub const fn hold_simulated_transfers(&mut self, held: bool) {
+        self.simulated_transfers = if held {
+            SimulatedTransfers::Hold
+        } else {
+            SimulatedTransfers::Install
+        };
     }
 
     /// End the throttle of `replica`.

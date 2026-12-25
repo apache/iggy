@@ -169,6 +169,26 @@ impl Network {
         self.simulator.link_drop_packet_fn(from, to)
     }
 
+    /// Returns a mutable reference to the link's optional capture predicate.
+    /// See [`PacketSimulator::link_capture_packet_fn`].
+    pub fn link_capture_packet_fn(
+        &mut self,
+        from: ProcessId,
+        to: ProcessId,
+    ) -> &mut Option<fn(&Packet) -> bool> {
+        self.simulator.link_capture_packet_fn(from, to)
+    }
+
+    /// The packets held back so far. See [`PacketSimulator::take_captured`].
+    pub fn take_captured(&mut self) -> Vec<Packet> {
+        self.simulator.take_captured()
+    }
+
+    /// Deliver a held packet late. See [`PacketSimulator::resubmit`].
+    pub fn resubmit(&mut self, packet: Packet) {
+        self.simulator.resubmit(packet);
+    }
+
     /// Returns a mutable reference to the link's extra one-way delay, in ticks.
     /// See [`PacketSimulator::link_extra_delay`].
     pub fn link_extra_delay(&mut self, from: ProcessId, to: ProcessId) -> &mut u64 {
