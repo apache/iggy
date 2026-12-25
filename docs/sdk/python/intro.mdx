@@ -45,6 +45,12 @@ The environment variables make the server reachable through the published port (
 
 ### Producer
 
+The published Python SDK (`apache-iggy` 0.10.0) uses `reconnection_retries` for TCP.
+With `reconnection_retries=0`, `connect()` returns an error if the initial TCP connection attempt fails.
+The default allows unlimited retries.
+The canonical name in the current source is `reconnection_max_retries`.
+See [Connection Strings](/docs/sdk/connection-strings) for details.
+
 ```python
 import asyncio
 
@@ -58,7 +64,7 @@ PARTITION_ID = 0
 
 async def main():
     client = IggyClient.from_connection_string(
-        "iggy+tcp://iggy:iggy@127.0.0.1:8090"
+        "iggy+tcp://iggy:iggy@127.0.0.1:8090?reconnection_retries=0"
     )
     await client.connect()
 
