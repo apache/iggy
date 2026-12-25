@@ -283,7 +283,7 @@ async fn node_1_votes(shard: &TestShard, namespace: IggyNamespace, view: u32, ne
 
 /// Peers that the pass in progress takes for nodes that leave, as a node mask.
 fn peers_taken_for_leaving(shard: &TestShard) -> u32 {
-    match &*shard.primary_handoff.borrow() {
+    match &*shard.primary_handoff.pass.borrow() {
         PrimaryHandoff::Walking { leaving, .. } => *leaving,
         other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
             panic!("no pass in progress: {other:?}")
@@ -300,7 +300,7 @@ fn given_a_sleeping_backup_when_counting_handoffs_should_leave_it_asleep() {
     insert_led_partition(&shard, primary);
     shard.begin_primary_handoff();
     assert!(matches!(
-        &*shard.primary_handoff.borrow(),
+        &*shard.primary_handoff.pass.borrow(),
         PrimaryHandoff::Walking { remaining, .. } if remaining == &[primary]
     ));
     answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
@@ -420,6 +420,13 @@ async fn given_a_burst_of_grants_when_the_shard_ticks_should_start_them_at_the_p
     };
 
     sweep_partitions(&shard).await;
+    // A grant starts once answers to heartbeats sent since the capture of its
+    // move confirm the target and a view change quorum.
+    for namespace in &namespaces {
+        let partition = partitions.get_by_ns(namespace).unwrap();
+        shard.expect_grant(*namespace, partition.consensus());
+    }
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
     for &namespace in &namespaces {
         let request = transfer_to_target(&shard, namespace);
         shard
@@ -432,7 +439,10 @@ async fn given_a_burst_of_grants_when_the_shard_ticks_should_start_them_at_the_p
         "grants that one tick starts"
     );
 
-    sweep_partitions(&shard).await;
+    // A sweep here would send the heartbeats that the grants asked for over a
+    // bus that reaches no peer, and the backups would then count as
+    // unreachable. So each tick runs only the step that starts transfers.
+    shard.tick_primary_handoff();
     assert_eq!(
         deferred(),
         2 * crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX,
@@ -440,7 +450,7 @@ async fn given_a_burst_of_grants_when_the_shard_ticks_should_start_them_at_the_p
     );
 
     for _ in 0..namespaces.len() {
-        sweep_partitions(&shard).await;
+        shard.tick_primary_handoff();
     }
     assert_eq!(
         deferred(),
@@ -578,7 +588,7 @@ async fn sweep_partitions(shard: &TestShard) {
 
 /// Partitions each node took from the pass in progress.
 fn handoffs_given(shard: &TestShard) -> [u32; HANDOFF_NODES] {
-    match &*shard.primary_handoff.borrow() {
+    match &*shard.primary_handoff.pass.borrow() {
         PrimaryHandoff::Walking { given, .. } => **given,
         other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
             panic!("no pass in progress: {other:?}")
@@ -590,12 +600,19 @@ fn handoffs_given(shard: &TestShard) -> [u32; HANDOFF_NODES] {
 /// `nodes` answers it with the reply `flags`, as a backup in normal status
 /// does.
 pub(super) fn answer_heartbeats(shard: &TestShard, nodes: &[u8], flags: u8) {
-    static HEARTBEAT: AtomicU64 = AtomicU64::new(1);
-    let heartbeat = HEARTBEAT.fetch_add(1, Ordering::Relaxed);
-    shard.note_heartbeats_sent(&heartbeats(shard, heartbeat));
     for &node in nodes {
+        let heartbeat = send_heartbeats(shard, node);
         reply_to_heartbeat(shard, node, heartbeat, flags);
     }
+}
+
+/// Every partition on this shard sends `node` its next heartbeat, whose
+/// number this returns.
+pub(super) fn send_heartbeats(shard: &TestShard, node: u8) -> u64 {
+    static HEARTBEAT: AtomicU64 = AtomicU64::new(1);
+    let heartbeat = HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+    shard.note_heartbeats_sent(node, &heartbeats(shard, heartbeat));
+    heartbeat
 }
 
 /// The heartbeat numbered `heartbeat` of every partition on this shard.
@@ -625,7 +642,7 @@ fn heartbeats(shard: &TestShard, heartbeat: u64) -> Vec<QueuedCommit> {
 
 /// The reply of `node` to the heartbeat `heartbeat` of every partition on this
 /// shard arrives.
-fn reply_to_heartbeat(shard: &TestShard, node: u8, heartbeat: u64, flags: u8) {
+pub(super) fn reply_to_heartbeat(shard: &TestShard, node: u8, heartbeat: u64, flags: u8) {
     let partitions = shard.plane.partitions();
     let entries: Vec<_> = partitions
         .namespaces()
@@ -709,7 +726,8 @@ fn given_one_member_that_takes_and_one_that_declines_when_handing_off_should_not
     answer_heartbeats(&shard, &[TARGET], 0);
     answer_heartbeats(&shard, &[SOURCE], CommitReplyEntry::LEAVING);
     let partitions = shard.plane.partitions();
-    let PrimaryHandoff::Walking { answers_due_at, .. } = *shard.primary_handoff.borrow() else {
+    let PrimaryHandoff::Walking { answers_due_at, .. } = *shard.primary_handoff.pass.borrow()
+    else {
         panic!("no pass in progress");
     };
     assert!(partitions.tick_clock().now() < answers_due_at);
@@ -1043,7 +1061,7 @@ async fn given_a_transfer_that_ends_in_its_drain_when_it_is_cancelled_should_log
 
 /// The transfer that the pass in progress asked for first.
 fn handed_off_transfer(shard: &TestShard) -> PreparedPrimaryTransfer {
-    match &*shard.primary_handoff.borrow() {
+    match &*shard.primary_handoff.pass.borrow() {
         PrimaryHandoff::Walking { handed_off, .. } => handed_off[0].1,
         other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
             panic!("no pass in progress: {other:?}")
@@ -1084,6 +1102,12 @@ fn given_a_member_without_a_clean_heartbeat_answer_when_handing_off_should_never
             &[SOURCE, TARGET],
             &[TARGET],
             CommitReplyEntry::STORAGE_RECOVERING,
+        ),
+        (
+            "a fenced voter",
+            &[SOURCE, TARGET],
+            &[TARGET],
+            CommitReplyEntry::ACKS_FENCED,
         ),
     ] {
         let (shard, _inbox) = owner();
@@ -1463,7 +1487,7 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
     assert_eq!(consensus.status(), consensus::Status::ViewChange);
     let now = shard.bus.monotonic_now();
     shard.bus.now.set(Some(now));
-    *shard.primary_handoff.borrow_mut() = PrimaryHandoff::Walking {
+    *shard.primary_handoff.pass.borrow_mut() = PrimaryHandoff::Walking {
         shedding: false,
         remaining: VecDeque::new(),
         handed_off: vec![(namespace, transfer_to_target(&shard, namespace))],

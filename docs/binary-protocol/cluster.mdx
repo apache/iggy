@@ -230,7 +230,7 @@ Each batched `CommitReplyEntry` is 40 bytes. Offsets are relative to the start o
 | 30 | 2 | Reserved, zero |
 | 32 | 8 | Configuration epoch |
 
-Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) declines a primary handoff, including during overload or primary probation. Bit 3 (`COPY_UNAVAILABLE`) excludes a partition copy from in-sync reports while it lacks known commits, needs repair or transfer, or its node is shutting down. Bits 2 and 3 allow the reply to count toward write quorum unless bit 1 is set. Receivers reject unknown bits.
+Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum of the partition in the reply, and a leaving or overloaded primary does not hand that partition to it. The sender can still take other partitions. Bit 2 (`LEAVING`) declines a primary handoff, including during overload or primary probation. Bit 3 (`COPY_UNAVAILABLE`) excludes a partition copy from in-sync reports while it lacks known commits, needs repair or transfer, or its node is shutting down. Bits 2 and 3 allow the reply to count toward write quorum unless bit 1 is set. Receivers reject unknown bits.
 
 ### PrepareProgressHeader
 

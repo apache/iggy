@@ -524,6 +524,9 @@ pub struct PreparedPrimaryTransfer {
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
     /// What asked for this transfer, so two that coincide otherwise differ.
+    /// The source rechecks a handoff of an overloaded primary by the
+    /// heartbeat answers of the shedding pass that made it, and keeps the
+    /// partition once that pass ended or the node recovered.
     pub origin: PrimaryTransferOrigin,
 }
 

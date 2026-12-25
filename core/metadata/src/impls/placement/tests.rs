@@ -327,7 +327,8 @@ fn given_more_removals_than_the_tree_keeps_when_counting_should_equal_the_full_w
 #[test]
 fn given_unchanged_inputs_when_selecting_again_should_reuse_the_last_scan() {
     let (streams, mut placement) = observed_topics(&[0, 0, 0]);
-    let first = placement.primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES);
+    let first =
+        placement.primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None);
     assert!(first.is_some());
     // A tree at the same revision cannot differ from the scanned one, so a
     // changed tree that kept its revision exposes a skipped scan.
@@ -346,12 +347,12 @@ fn given_unchanged_inputs_when_selecting_again_should_reuse_the_last_scan() {
     let same_revision = Streams::from(inner);
 
     assert_eq!(
-        placement.primary_rebalance_candidate(&same_revision, 3, &[true; 3], None, &NO_MOVES),
+        placement.primary_rebalance_candidate(&same_revision, 3, &[true; 3], None, &NO_MOVES, None),
         first
     );
     assert!(
         PlacementState::default()
-            .primary_rebalance_candidate(&same_revision, 3, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&same_revision, 3, &[true; 3], None, &NO_MOVES, None)
             .is_none()
     );
 }
@@ -367,7 +368,7 @@ fn given_a_last_scan_when_a_report_moves_only_the_readiness_expiry_should_keep_i
     placement.observe_replicas(0, &[true; 3], 0, 0, Some(expiry));
     assert!(
         placement
-            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
             .is_some()
     );
 
@@ -387,7 +388,7 @@ fn given_a_new_lifecycle_intent_when_selecting_again_should_scan_again() {
     let (streams, mut placement) = observed_topics(&[0, 0, 1, 2]);
     assert!(
         placement
-            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
             .is_none()
     );
     let mut inner = streams.read(Clone::clone);
@@ -409,7 +410,7 @@ fn given_a_new_lifecycle_intent_when_selecting_again_should_scan_again() {
     let deleting = Streams::from(inner);
 
     let transfer = placement
-        .primary_rebalance_candidate(&deleting, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&deleting, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
 
     assert_eq!(transfer.target, 1);
@@ -420,7 +421,7 @@ fn given_unchanged_inputs_when_picking_within_a_round_should_reuse_the_hidden_co
     let (streams, mut placement) = observed_topics(&HIDDEN_LAYOUT);
     let deleting = begin_topic_delete(&streams, HIDDEN_TOPIC);
     let first = placement
-        .primary_rebalance_candidate(&deleting, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&deleting, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
     let inflight = MovesInflight {
         moves: BTreeMap::from([(first.namespace, first)]),
@@ -447,6 +448,7 @@ fn given_unchanged_inputs_when_picking_within_a_round_should_reuse_the_hidden_co
             &[true; 3],
             Some(first.namespace),
             &inflight,
+            None,
         )
         .unwrap();
     let recounted = observed_topics(&HIDDEN_LAYOUT)
@@ -457,6 +459,7 @@ fn given_unchanged_inputs_when_picking_within_a_round_should_reuse_the_hidden_co
             &[true; 3],
             Some(first.namespace),
             &inflight,
+            None,
         )
         .unwrap();
 
@@ -477,7 +480,7 @@ fn given_unchanged_inputs_when_picking_within_a_round_should_reuse_the_hidden_co
 fn given_a_new_lifecycle_intent_when_picking_within_a_round_should_count_again() {
     let (streams, mut placement) = observed_topics(&HIDDEN_LAYOUT);
     let first = placement
-        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
     let inflight = MovesInflight {
         moves: BTreeMap::from([(first.namespace, first)]),
@@ -486,7 +489,14 @@ fn given_a_new_lifecycle_intent_when_picking_within_a_round_should_count_again()
     let deleting = begin_topic_delete(&streams, HIDDEN_TOPIC);
 
     let second = placement
-        .primary_rebalance_candidate(&deleting, 3, &[true; 3], Some(first.namespace), &inflight)
+        .primary_rebalance_candidate(
+            &deleting,
+            3,
+            &[true; 3],
+            Some(first.namespace),
+            &inflight,
+            None,
+        )
         .unwrap();
 
     assert_eq!(
@@ -512,7 +522,7 @@ fn given_a_partition_whose_replicas_move_when_picking_should_skip_it() {
     let streams = Streams::from(inner);
 
     let transfer = placement
-        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
 
     assert_ne!(transfer.namespace, moving);
@@ -526,7 +536,7 @@ fn given_a_replica_move_after_a_cached_scan_when_selecting_again_should_skip_the
 {
     let (streams, mut placement) = observed_topics(&[0, 0, 0]);
     let first = placement
-        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
     let mut inner = streams.read(Clone::clone);
     let created_revision = inner
@@ -538,7 +548,7 @@ fn given_a_replica_move_after_a_cached_scan_when_selecting_again_should_skip_the
     let moving = Streams::from(inner);
 
     let next = placement
-        .primary_rebalance_candidate(&moving, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&moving, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
 
     assert_ne!(
@@ -558,13 +568,13 @@ fn given_a_zero_move_budget_when_selecting_should_return_none_without_touching_t
     };
     assert!(
         placement
-            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &zero)
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &zero, None)
             .is_none(),
         "a zero budget moves no primary"
     );
     assert!(
         placement
-            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
             .is_some(),
         "the zero budget must not poison the memo of a positive one"
     );
@@ -597,7 +607,7 @@ fn given_failed_and_returned_replica_when_rebalancing_should_restore_even_owners
         let mut moves = 0;
         let mut after = None;
         while let Some(transfer) =
-            placement.primary_rebalance_candidate(&streams, 5, &eligible, after, &NO_MOVES)
+            placement.primary_rebalance_candidate(&streams, 5, &eligible, after, &NO_MOVES, None)
         {
             assert!(moves < 100, "each completed transfer must reduce imbalance");
             assert!(eligible[usize::from(transfer.target)]);
@@ -673,6 +683,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
             .last()
             .map(|last: &PartitionPrimaryTransfer| last.namespace),
         &NO_MOVES,
+        None,
     ) {
         assert!(
             single.len() < views.len(),
@@ -693,6 +704,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
             .last()
             .map(|last: &PartitionPrimaryTransfer| last.namespace),
         &inflight,
+        None,
     ) {
         assert!(
             round.len() < views.len(),
@@ -711,7 +723,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
         [20; 5]
     );
     assert_eq!(
-        placement.primary_rebalance_candidate(&streams, NODES, &ELIGIBLE, None, &NO_MOVES),
+        placement.primary_rebalance_candidate(&streams, NODES, &ELIGIBLE, None, &NO_MOVES, None),
         None
     );
     // A plan whose view ended counts for nothing. Here node 2 took the
@@ -729,7 +741,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
         [19, 20, 21, 20, 20]
     );
     let after_the_round = placement
-        .primary_rebalance_candidate(&streams, NODES, &ELIGIBLE, None, &inflight)
+        .primary_rebalance_candidate(&streams, NODES, &ELIGIBLE, None, &inflight, None)
         .expect("node 2 owes node 0 a move");
     assert_eq!(after_the_round.target, 0);
     assert!(!inflight.moves.contains_key(&after_the_round.namespace));
@@ -741,7 +753,7 @@ fn given_balanced_or_almost_balanced_primaries_when_selecting_should_not_transfe
         let (streams, mut placement) = observed_topics(views);
         assert!(
             placement
-                .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+                .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
                 .is_none()
         );
     }
@@ -752,10 +764,40 @@ fn given_four_voters_when_a_non_source_is_only_reachable_should_wait_for_a_ready
     let (streams, mut placement) = observed_topics(&[0, 0, 0, 0]);
     let candidate = |placement: &mut PlacementState, ready: &[bool], followers| {
         placement.observe_replicas(0, ready, followers, 0, None);
-        placement.primary_rebalance_candidate(&streams, 4, ready, None, &NO_MOVES)
+        placement.primary_rebalance_candidate(&streams, 4, ready, None, &NO_MOVES, None)
     };
     assert!(candidate(&mut placement, &[true, true, false, false], node_mask(&[2])).is_none());
     assert!(candidate(&mut placement, &[false, true, true, false], node_mask(&[0])).is_some());
+}
+
+/// A node that used up its move allowance stays a ready voter: it counts toward
+/// the quorum a move needs and may still give primaries away. Only the choice
+/// of target leaves it out, so a round does not stall when it runs out.
+#[test]
+fn given_a_node_out_of_move_allowance_when_rebalancing_should_still_count_it_and_move_to_one_that_may_receive()
+ {
+    let (streams, mut placement) = observed_topics(&[0, 0, 0, 0]);
+    // Node 0 leads every partition. Nodes 1 and 3 used up their allowance, so
+    // only node 2 may receive a primary this round.
+    let ready = [true; 4];
+    let receivable = [true, false, true, false];
+    // Folding the allowance into the ready list counts two nodes where three
+    // are required, so the round stalls.
+    assert!(
+        placement
+            .primary_rebalance_candidate(&streams, 4, &receivable, None, &NO_MOVES, None)
+            .is_none(),
+        "a used-up allowance must not drop a node from the ready count"
+    );
+    // Keeping the allowance out of the ready list rebalances to the one node
+    // that may receive, while the full quorum still backs the move.
+    let transfer = placement
+        .primary_rebalance_candidate(&streams, 4, &ready, None, &NO_MOVES, Some(&receivable))
+        .expect("a ready majority still rebalances");
+    assert_eq!(
+        transfer.target, 2,
+        "the only node that may receive a primary"
+    );
 }
 
 #[test]
@@ -769,18 +811,18 @@ fn given_unsettled_failover_or_no_quorum_when_selecting_should_wait() {
     ] {
         assert!(
             placement
-                .primary_rebalance_candidate(&streams, 5, eligible, None, &NO_MOVES)
+                .primary_rebalance_candidate(&streams, 5, eligible, None, &NO_MOVES, None)
                 .is_none()
         );
     }
     assert!(
         placement
-            .primary_rebalance_candidate(&streams, 0, &[], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, 0, &[], None, &NO_MOVES, None)
             .is_none()
     );
     assert!(
         placement
-            .primary_rebalance_candidate(&streams, 1, &[true], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, 1, &[true], None, &NO_MOVES, None)
             .is_none()
     );
 }
@@ -796,6 +838,7 @@ fn given_tied_load_and_recovering_target_when_selecting_should_rotate_candidates
                 &[true; 5],
                 after.map(|topic| IggyNamespace::new(0, topic, 0)),
                 &NO_MOVES,
+                None,
             )
             .unwrap();
         assert_eq!(transfer.namespace, IggyNamespace::new(0, expected_topic, 0));
@@ -818,7 +861,7 @@ fn given_missing_observation_when_selecting_should_require_a_matching_normal_vie
     ] {
         placement.observe(&streams, &[stale]);
         let transfer = placement
-            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
             .unwrap();
         assert_eq!(transfer.namespace, IggyNamespace::new(0, 1, 0));
         assert_eq!(transfer.target, 0);
@@ -831,7 +874,7 @@ fn given_missing_observation_when_selecting_should_require_a_matching_normal_vie
     placement.observe(&streams, &[report]);
     assert!(
         placement
-            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES, None)
             .is_some()
     );
 }
@@ -854,7 +897,7 @@ fn given_pending_parent_deletion_when_selecting_should_exclude_its_partitions() 
     );
     let deleting_topic = Streams::from(inner);
     let transfer = placement
-        .primary_rebalance_candidate(&deleting_topic, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&deleting_topic, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
     assert_eq!(transfer.namespace, IggyNamespace::new(0, 1, 0));
     assert!(
@@ -878,7 +921,7 @@ fn given_pending_parent_deletion_when_selecting_should_exclude_its_partitions() 
     let deleting_stream = Streams::from(inner);
     assert!(
         placement
-            .primary_rebalance_candidate(&deleting_stream, 3, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&deleting_stream, 3, &[true; 3], None, &NO_MOVES, None)
             .is_none()
     );
     assert!(
@@ -923,7 +966,7 @@ fn given_recreated_namespace_when_selecting_should_wait_for_its_own_observation(
         }],
     );
     let transfer = placement
-        .primary_rebalance_candidate(&recreated, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&recreated, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
     assert_eq!(transfer.namespace, IggyNamespace::new(0, 1, 0));
     assert!(
@@ -941,7 +984,7 @@ fn given_recreated_namespace_when_selecting_should_wait_for_its_own_observation(
         }],
     );
     let transfer = placement
-        .primary_rebalance_candidate(&recreated, 3, &[true; 3], None, &NO_MOVES)
+        .primary_rebalance_candidate(&recreated, 3, &[true; 3], None, &NO_MOVES, None)
         .unwrap();
     assert_eq!(transfer.namespace, namespace);
     assert_eq!(transfer.created_revision, new_revision);
@@ -956,7 +999,7 @@ fn given_recreated_namespace_when_selecting_should_wait_for_its_own_observation(
 fn given_an_unavailable_primary_when_other_partitions_are_imbalanced_should_move_a_ready_one() {
     let (streams, mut placement) = observed_topics(&[0, 1, 1, 1]);
     let transfer = placement
-        .primary_rebalance_candidate(&streams, 3, &[false, true, true], None, &NO_MOVES)
+        .primary_rebalance_candidate(&streams, 3, &[false, true, true], None, &NO_MOVES, None)
         .unwrap();
     assert_eq!(transfer.namespace, IggyNamespace::new(0, 1, 0));
     assert_eq!(transfer.target, 2);
@@ -1217,7 +1260,7 @@ fn given_imbalance_outside_a_group_when_rebalancing_should_move_only_to_a_member
     );
 
     let transfer = placement
-        .primary_rebalance_candidate(&streams, NODES, &[true; 5], None, &NO_MOVES)
+        .primary_rebalance_candidate(&streams, NODES, &[true; 5], None, &NO_MOVES, None)
         .unwrap();
     assert_eq!(
         transfer.target, 1,
@@ -1228,7 +1271,7 @@ fn given_imbalance_outside_a_group_when_rebalancing_should_move_only_to_a_member
     group_down[1] = false;
     group_down[2] = false;
     assert_eq!(
-        placement.primary_rebalance_candidate(&streams, NODES, &group_down, None, &NO_MOVES),
+        placement.primary_rebalance_candidate(&streams, NODES, &group_down, None, &NO_MOVES, None),
         None,
         "one of three members cannot elect"
     );
@@ -1274,7 +1317,7 @@ fn given_the_busiest_node_has_no_lighter_member_when_rebalancing_should_move_ano
     );
 
     let transfer = placement
-        .primary_rebalance_candidate(&streams, NODES, &[true; 5], None, &NO_MOVES)
+        .primary_rebalance_candidate(&streams, NODES, &[true; 5], None, &NO_MOVES, None)
         .expect("node 1 can hand a partition to node 3");
     assert_eq!(transfer.target, 3);
     assert_eq!(
@@ -1313,7 +1356,7 @@ fn given_a_maintained_node_when_rebalancing_should_hand_off_its_primary_whatever
         placement.observe_replicas(0, eligible, followers, 0, None);
         let draining = placement.committed_counts(&streams, 3).draining;
         let transfer =
-            placement.primary_rebalance_candidate(&streams, 3, eligible, None, &NO_MOVES);
+            placement.primary_rebalance_candidate(&streams, 3, eligible, None, &NO_MOVES, None);
         (
             draining,
             transfer.map(|transfer| (transfer.namespace, transfer.target)),
@@ -1458,7 +1501,14 @@ fn given_ready_members_without_a_cluster_majority_when_rebalancing_should_not_mo
     );
 
     let transfer = placement
-        .primary_rebalance_candidate(&streams, NODES, &[true, true, true, false], None, &NO_MOVES)
+        .primary_rebalance_candidate(
+            &streams,
+            NODES,
+            &[true, true, true, false],
+            None,
+            &NO_MOVES,
+            None,
+        )
         .expect("three of four nodes may move a primary of node 0 to node 1");
     assert_eq!(
         (transfer.namespace, transfer.target),
@@ -1470,7 +1520,8 @@ fn given_ready_members_without_a_cluster_majority_when_rebalancing_should_not_mo
             NODES,
             &[true, true, false, false],
             None,
-            &NO_MOVES
+            &NO_MOVES,
+            None
         ),
         None,
         "two of four nodes are no majority, though both members of each group are ready"
@@ -1480,7 +1531,7 @@ fn given_ready_members_without_a_cluster_majority_when_rebalancing_should_not_mo
         placement.observe_replicas(0, &ready, followers, unconfirmed, None);
         assert!(
             placement
-                .primary_rebalance_candidate(&streams, NODES, &ready, None, &NO_MOVES)
+                .primary_rebalance_candidate(&streams, NODES, &ready, None, &NO_MOVES, None)
                 .is_none(),
             "an unrelated voter cannot complete the majority"
         );
@@ -1498,6 +1549,7 @@ fn given_another_node_count_when_rebalancing_should_find_primaries_for_that_coun
             &vec![true; usize::from(nodes)],
             None,
             &NO_MOVES,
+            None,
         );
         assert_eq!(
             transfer.map(|transfer| (transfer.namespace, transfer.target)),
@@ -1522,7 +1574,7 @@ fn given_a_tree_handed_back_after_an_observation_was_dropped_when_rebalancing_sh
     let mut placement = PlacementState::default();
     let transfer = |placement: &mut PlacementState| {
         placement
-            .primary_rebalance_candidate(&streams, NODES, &[true; 3], None, &NO_MOVES)
+            .primary_rebalance_candidate(&streams, NODES, &[true; 3], None, &NO_MOVES, None)
             .map(|transfer| (transfer.namespace, transfer.target))
     };
 
@@ -1856,8 +1908,8 @@ fn assert_pick_matches_scan(
         };
         let mut after = after;
         for _ in 0..ROUND_PICKS {
-            let picked =
-                placement.primary_rebalance_candidate(streams, nodes, eligible, after, &inflight);
+            let picked = placement
+                .primary_rebalance_candidate(streams, nodes, eligible, after, &inflight, None);
             let scanned =
                 streams.read(|inner| placement.scan(inner, nodes, eligible, after, &inflight));
             assert_eq!(

@@ -109,7 +109,7 @@ where
     /// keeps its own pass.
     pub(crate) fn tick_primary_shedding(&self) {
         let overloaded = self.node_overloaded();
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let now = self.bus.monotonic_now();
         let pass_due = match &mut *handoff {
             PrimaryHandoff::Off => overloaded,
@@ -189,7 +189,7 @@ where
         namespace: IggyNamespace,
         request: &PreparedPrimaryTransfer,
     ) -> &'static str {
-        match &*self.primary_handoff.borrow() {
+        match &*self.primary_handoff.pass.borrow() {
             PrimaryHandoff::Walking {
                 shedding,
                 handed_off,
@@ -260,7 +260,7 @@ where
     /// limits on heartbeat votes pace the pass.
     pub(crate) fn tick_primary_handoff(&self) {
         self.begin_primary_transfer_tick();
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let PrimaryHandoff::Walking {
             shedding,
             remaining,
@@ -323,12 +323,14 @@ where
             }
             let consensus = partition.consensus();
             let candidates = self.handoff_candidates(consensus, *leaving);
-            let takers = answers.takers(namespace);
+            let link = |node| self.bus.replica_link_epoch(node);
+            let takers = answers.takers(namespace, link);
             // A member that declines answered, but one may still take the
             // partition while none does.
             if waiting_for_answers
                 && candidates != 0
-                && (candidates & !answers.answered(namespace) != 0 || candidates & takers == 0)
+                && (candidates & !answers.answered(namespace, link) != 0
+                    || candidates & takers == 0)
             {
                 remaining.push_front(namespace);
                 continue;
@@ -436,7 +438,7 @@ where
 
     /// The in-sync members of `consensus` that frames reach, except this node
     /// and the nodes of `leaving`.
-    fn handoff_candidates(&self, consensus: &VsrConsensus<B>, leaving: u32) -> u32 {
+    pub(super) fn handoff_candidates(&self, consensus: &VsrConsensus<B>, leaving: u32) -> u32 {
         let own = 1_u32
             .checked_shl(u32::from(consensus.node_id()))
             .unwrap_or(0);

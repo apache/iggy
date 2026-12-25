@@ -135,8 +135,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// Process one shard tick. A heartbeat leaves only when `grid_tick` is
-    /// true, and its timer then restarts from that tick. Eager Commits leave on
-    /// any tick.
+    /// true, and its timer then restarts from that tick. Eager Commits and a
+    /// heartbeat that [`Self::request_heartbeat`] asked for leave on any tick.
     ///
     /// With `heartbeat_vote_held`, a backup whose heartbeat timer fired casts no
     /// vote on this tick. The timer stays fired, so the vote leaves on the first
@@ -193,6 +193,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // The heartbeat carries `commit_min` too, so it also answers a pending
         // eager request.
         let eager_commit = self.eager_commit.take();
+        let heartbeat_requested = self.heartbeat_requested.take();
         if timeouts.fired(TimeoutKind::CommitMessage) {
             timeouts.stop(TimeoutKind::CommitMessage);
             self.heartbeat_due.set(true);
@@ -200,6 +201,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if grid_tick && self.heartbeat_due.get() {
             drop(timeouts);
             actions.extend(self.handle_commit_message_timeout(plane));
+            timeouts = self.timeouts.borrow_mut();
+        } else if heartbeat_requested && self.is_primary() && self.status.get() == Status::Normal {
+            let state = if self.group_idle.get() {
+                HeartbeatState::Idle
+            } else {
+                HeartbeatState::Busy
+            };
+            drop(timeouts);
+            actions.push(self.commit_heartbeat(state));
             timeouts = self.timeouts.borrow_mut();
         } else if eager_commit {
             drop(timeouts);
@@ -974,6 +984,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.timeouts.borrow_mut().stop(TimeoutKind::CommitMessage);
     }
 
+    /// Send a heartbeat on the next tick, for a caller that waits for the
+    /// answers of the backups. It leaves off the grid, so the heartbeats of
+    /// the partitions that a caller asks at different times do not answer
+    /// together, and the heartbeat timer keeps its schedule.
+    pub fn request_heartbeat(&self) {
+        if self.is_primary() && self.status.get() == Status::Normal {
+            self.heartbeat_requested.set(true);
+        }
+    }
+
     /// The state of the heartbeat that the expired timer sends. A partition
     /// group turns idle when its `view` and `commit_min` did not change for
     /// the busy timeout. Its first idle heartbeat goes on this grid tick.
@@ -1014,14 +1034,18 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// earliest timeout deadline, `u64::MAX` for learners or when every timeout is stopped.
     ///
     /// `None` while the next tick can have work that no timeout announces: a
-    /// heartbeat that waits for its grid tick, an eager Commit, or an idle
-    /// group whose `view` or `commit_min` moved.
+    /// heartbeat that waits for its grid tick or that a caller asked for, an
+    /// eager Commit, or an idle group whose `view` or `commit_min` moved.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<u64> {
         if self.is_learner() {
             return Some(u64::MAX);
         }
-        if self.heartbeat_due.get() || self.eager_commit.get() || self.idle_group_moved() {
+        if self.heartbeat_due.get()
+            || self.heartbeat_requested.get()
+            || self.eager_commit.get()
+            || self.idle_group_moved()
+        {
             return None;
         }
         Some(self.timeouts.borrow().earliest_deadline())

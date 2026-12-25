@@ -16,7 +16,8 @@
 // under the License.
 
 use super::handoffs::{
-    answer_heartbeats, insert_led_partition, insert_partition, transfer_to_target,
+    answer_heartbeats, insert_led_partition, insert_partition, reply_to_heartbeat, send_heartbeats,
+    transfer_to_target,
 };
 use super::*;
 use crate::primary_rebalance::shedding::SHED_GRANT_TIMEOUT;
@@ -43,7 +44,7 @@ fn transfers_pending(shard: &TestShard, namespaces: &[IggyNamespace]) -> usize {
 
 fn shedding(shard: &TestShard) -> bool {
     matches!(
-        *shard.primary_handoff.borrow(),
+        *shard.primary_handoff.pass.borrow(),
         PrimaryHandoff::Walking { shedding: true, .. }
     )
 }
@@ -122,6 +123,8 @@ fn given_a_granted_transfer_when_its_partition_starts_a_replica_move_should_not_
 
     let request = transfer_to_target(&shard, namespace);
     shard.on_granted_transfer(namespace, request);
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_granted_transfers();
 
     assert_eq!(
         transfers_pending(&shard, &[namespace]),
@@ -150,6 +153,427 @@ fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
             transfers_pending(&shard, &[namespace]),
             expected,
             "backups {backups:?}"
+        );
+    }
+}
+
+/// The voters a handoff needs can fall while its grant waits for pending work
+/// to drain. The source rechecks the view change quorum and the target before
+/// it hands leadership away, so it keeps a partition no remaining voter could
+/// take over, instead of leaving it without a primary. A node that leaves
+/// gives its partitions away regardless.
+#[compio::test]
+async fn given_a_grant_when_a_voter_falls_before_it_applies_should_keep_the_partition() {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    for (offline, target, shedding, leaving, hands_off, case) in [
+        (
+            1 << LAST,
+            SOURCE,
+            true,
+            false,
+            true,
+            "a view change quorum still answers",
+        ),
+        (
+            (1 << LAST) | (1 << TARGET),
+            SOURCE,
+            true,
+            false,
+            false,
+            "too few voters remain to finish the view change",
+        ),
+        (1 << LAST, LAST, true, false, false, "the target went away"),
+        (
+            1 << LAST,
+            SOURCE,
+            false,
+            false,
+            true,
+            "a grant of the coordinator with a view change quorum",
+        ),
+        (
+            (1 << LAST) | (1 << TARGET),
+            SOURCE,
+            false,
+            false,
+            false,
+            "a grant of the coordinator with too few voters",
+        ),
+        (
+            1 << LAST,
+            LAST,
+            false,
+            false,
+            false,
+            "a grant of the coordinator whose target went away",
+        ),
+        (
+            (1 << LAST) | (1 << TARGET),
+            SOURCE,
+            false,
+            true,
+            true,
+            "a grant of a node that leaves",
+        ),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        if shedding {
+            set_overloaded(&shard, true);
+            shard.tick_primary_shedding();
+        }
+        if leaving {
+            shard.begin_primary_handoff();
+        }
+        let request = grant(&shard, namespace, target, shedding);
+        answer_heartbeats(&shard, &[SOURCE, TARGET, LAST], 0);
+        shard.bus.links_down.set(offline);
+
+        let status = apply(&shard, namespace, request).await;
+
+        let expected = if hands_off {
+            Status::ViewChange
+        } else {
+            Status::Normal
+        };
+        assert_eq!(status, expected, "{case}");
+    }
+}
+
+/// While its pass walks, an overloaded primary rechecks the voters the pass
+/// counts on: those whose latest heartbeat answer takes the partition. Voters
+/// that turned it down since, or a target that did, make it keep the partition.
+#[compio::test]
+async fn given_a_shedding_pass_when_voters_turn_the_handoff_down_before_the_grant_applies_should_keep_the_partition()
+ {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    for (refusing, hands_off) in [
+        (&[][..], true),
+        (&[TARGET, LAST][..], false),
+        (&[SOURCE][..], false),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        set_overloaded(&shard, true);
+        shard.tick_primary_shedding();
+        let request = grant(&shard, namespace, SOURCE, true);
+        answer_heartbeats(&shard, &[SOURCE, TARGET, LAST], 0);
+        answer_heartbeats(&shard, refusing, CommitReplyEntry::LEAVING);
+
+        let status = apply(&shard, namespace, request).await;
+
+        let expected = if hands_off {
+            Status::ViewChange
+        } else {
+            Status::Normal
+        };
+        assert_eq!(status, expected, "refusing {refusing:?}");
+    }
+}
+
+/// A voter that restarts reconnects before the partition registers its new
+/// life, and that life cannot vote until then. Each heartbeat notes the link
+/// it left over, so a reply of the old life does not count the new one as a
+/// voter, whether it arrived before the restart or was still on its way, and
+/// whether or not the pass saw the link down. The next reply of the new life
+/// counts.
+#[compio::test]
+async fn given_a_handoff_when_a_voter_restarts_before_the_grant_applies_should_count_only_its_new_answers()
+ {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    for (shed, in_flight) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("shedding {shed}, reply in flight {in_flight}");
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        if shed {
+            set_overloaded(&shard, true);
+            shard.tick_primary_shedding();
+        }
+        // A grant of the coordinator counts the answers since it arrived. The
+        // pass makes its grant once the answers it waits for arrived.
+        let granted = (!shed).then(|| grant(&shard, namespace, SOURCE, false));
+        shard.bus.links_down.set(1 << LAST);
+        answer_heartbeats(&shard, &[SOURCE], 0);
+        if in_flight {
+            let heartbeat = send_heartbeats(&shard, TARGET);
+            shard.bus.restart_link(TARGET);
+            reply_to_heartbeat(&shard, TARGET, heartbeat, 0);
+        } else {
+            answer_heartbeats(&shard, &[TARGET], 0);
+            shard.bus.restart_link(TARGET);
+        }
+        if shed {
+            shard.tick_primary_handoff();
+            assert_eq!(
+                transfers_pending(&shard, &[namespace]),
+                0,
+                "the pass waits for a voter: {case}"
+            );
+        }
+        let request = granted.unwrap_or_else(|| grant(&shard, namespace, SOURCE, true));
+        assert_eq!(
+            apply(&shard, namespace, request).await,
+            Status::Normal,
+            "the restarted voter answered nothing since: {case}"
+        );
+
+        answer_heartbeats(&shard, &[TARGET], 0);
+        assert_eq!(
+            apply(&shard, namespace, request).await,
+            Status::ViewChange,
+            "the new life of the voter takes the partition: {case}"
+        );
+    }
+}
+
+/// A node that recovers while a shed grant drains ends its pass, and with it
+/// the answers that grant was chosen by. It can lead the partition again, so
+/// it keeps it, whatever its target answered last, also when the grant
+/// applies before the next tick of this shard ends the pass. A grant of the
+/// coordinator still moves the partition.
+#[compio::test]
+async fn given_a_shed_grant_when_the_node_recovers_before_it_applies_should_keep_the_partition() {
+    for (refusing, target, shed, recovery_seen, hands_off, case) in [
+        (
+            &[SOURCE][..],
+            SOURCE,
+            true,
+            true,
+            false,
+            "the target turned it down",
+        ),
+        (
+            &[][..],
+            SOURCE,
+            true,
+            true,
+            false,
+            "every voter still takes it",
+        ),
+        (
+            &[][..],
+            SOURCE,
+            true,
+            false,
+            false,
+            "another shard recovered before the next tick of this one",
+        ),
+        (
+            &[SOURCE][..],
+            TARGET,
+            false,
+            true,
+            true,
+            "a grant of the coordinator",
+        ),
+    ] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        set_overloaded(&shard, true);
+        shard.tick_primary_shedding();
+        let request = grant(&shard, namespace, target, shed);
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        answer_heartbeats(&shard, refusing, CommitReplyEntry::LEAVING);
+
+        set_overloaded(&shard, false);
+        if !recovery_seen {
+            assert!(shedding(&shard), "{case}");
+        }
+        if recovery_seen {
+            shard.tick_primary_shedding();
+            assert!(!shedding(&shard), "{case}");
+        }
+
+        let status = apply(&shard, namespace, request).await;
+
+        let expected = if hands_off {
+            Status::ViewChange
+        } else {
+            Status::Normal
+        };
+        assert_eq!(status, expected, "{case}");
+    }
+}
+
+/// A grant to hand the partition of `namespace` to `target`: one that the
+/// shedding pass in progress made, or one of the coordinator that just
+/// arrived.
+fn grant(
+    shard: &TestShard,
+    namespace: IggyNamespace,
+    target: u8,
+    shedding: bool,
+) -> PreparedPrimaryTransfer {
+    let now = shard.bus.monotonic_now();
+    shard.bus.now.set(Some(now));
+    let created_revision = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision();
+    let request = PreparedPrimaryTransfer {
+        created_revision,
+        configuration_epoch: 0,
+        expected_view: 0,
+        target,
+        expires_at: now + GRANT_TIMEOUT,
+        origin: if shedding {
+            PrimaryTransferOrigin::Overload
+        } else {
+            PrimaryTransferOrigin::Coordinator
+        },
+    };
+    if !shedding {
+        shard.on_granted_transfer(namespace, request);
+    } else if let PrimaryHandoff::Walking {
+        shedding: true,
+        handed_off,
+        ..
+    } = &mut *shard.primary_handoff.pass.borrow_mut()
+    {
+        handed_off.push((namespace, request));
+    }
+    request
+}
+
+/// Apply `request` to the partition of `namespace`, and return the status of
+/// its group after.
+async fn apply(
+    shard: &TestShard,
+    namespace: IggyNamespace,
+    request: PreparedPrimaryTransfer,
+) -> Status {
+    // The view change a granted transfer starts sends frames this bus does not
+    // record. The reachability of each voter is read from `links_down`, not the
+    // connection, so the recheck still sees each loss.
+    shard.bus.disconnected.set(true);
+    shard.apply_primary_transfer(namespace, request).await;
+    shard.bus.disconnected.set(false);
+    shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .status()
+}
+
+/// A shed grant belongs to the pass that made it. After the node recovered
+/// and a second overload began another pass, the answers of that pass do not
+/// move the partition by the old grant.
+#[compio::test]
+async fn given_a_shed_grant_of_an_ended_pass_when_a_new_pass_walks_should_keep_the_partition() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    set_overloaded(&shard, true);
+    shard.tick_primary_shedding();
+    let old = grant(&shard, namespace, SOURCE, true);
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+    set_overloaded(&shard, false);
+    shard.tick_primary_shedding();
+    set_overloaded(&shard, true);
+    shard.tick_primary_shedding();
+    assert!(shedding(&shard));
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+    assert_eq!(apply(&shard, namespace, old).await, Status::Normal);
+    let current = grant(&shard, namespace, SOURCE, true);
+    assert_eq!(apply(&shard, namespace, current).await, Status::ViewChange);
+}
+
+/// A grant of the coordinator starts its drain only once answers to a
+/// heartbeat sent since it arrived show the target and a view change quorum.
+/// Answers from before do not count, and a grant that expires waiting starts
+/// nothing.
+#[test]
+fn given_a_grant_of_the_coordinator_when_fresh_answers_confirm_it_should_start_the_drain() {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    for (answering, expired, drains, case) in [
+        (&[SOURCE, TARGET][..], false, true, "a view change quorum"),
+        (&[SOURCE][..], false, false, "the target alone"),
+        (&[TARGET][..], false, false, "too few voters"),
+        (
+            &[SOURCE, TARGET][..],
+            true,
+            false,
+            "after the grant expired",
+        ),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        shard.bus.links_down.set(1 << LAST);
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        let request = grant(&shard, namespace, SOURCE, false);
+        shard.tick_granted_transfers();
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            0,
+            "answers from before the grant: {case}"
+        );
+
+        if expired {
+            shard.bus.now.set(Some(request.expires_at));
+        }
+        answer_heartbeats(&shard, answering, 0);
+        shard.tick_granted_transfers();
+
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            usize::from(drains),
+            "{case}"
+        );
+    }
+}
+
+/// The capture of a move comes before its grant, so the answers to the
+/// heartbeats sent since then let the grant start its drain on arrival. A
+/// voter that restarted after its answer counts only by a newer one.
+#[test]
+fn given_a_captured_move_when_answers_came_before_its_grant_should_start_the_drain_on_arrival() {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    for (captured, restarted, drains, case) in [
+        (true, false, true, "answers since the capture"),
+        (false, false, false, "answers from before the capture"),
+        (true, true, false, "the target restarted since"),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        shard.bus.links_down.set(1 << LAST);
+        if captured {
+            let partitions = shard.plane.partitions();
+            let partition = partitions.get_by_ns(&namespace).unwrap();
+            shard.expect_grant(namespace, partition.consensus());
+        }
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        if !captured {
+            let partitions = shard.plane.partitions();
+            let partition = partitions.get_by_ns(&namespace).unwrap();
+            shard.expect_grant(namespace, partition.consensus());
+        }
+        if restarted {
+            shard.bus.restart_link(SOURCE);
+        }
+
+        let _ = grant(&shard, namespace, SOURCE, false);
+
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            usize::from(drains),
+            "{case}"
         );
     }
 }
@@ -333,7 +757,7 @@ fn given_a_shedding_pass_when_the_node_recovers_should_stop_it_and_lead_again() 
     shard.tick_primary_shedding();
 
     assert!(matches!(
-        *shard.primary_handoff.borrow(),
+        *shard.primary_handoff.pass.borrow(),
         PrimaryHandoff::Off
     ));
     assert!(shard.may_lead_partitions());
@@ -355,7 +779,7 @@ fn given_a_shedding_pass_when_the_node_begins_to_leave_should_turn_into_the_pass
 
     assert!(shard.is_leaving());
     assert!(shard.primary_handoff_pending());
-    let handoff = shard.primary_handoff.borrow();
+    let handoff = shard.primary_handoff.pass.borrow();
     let PrimaryHandoff::Walking {
         shedding: false,
         handed_off,
@@ -420,6 +844,8 @@ async fn given_a_grant_after_a_handoff_ended_when_the_node_recovers_should_keep_
     shard
         .on_local_rebalance(LocalRebalance::Transfer { namespace, request })
         .await;
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_granted_transfers();
     assert_eq!(transfers_pending(&shard, &[namespace]), 1);
 
     set_overloaded(&shard, false);
@@ -437,7 +863,7 @@ fn given_an_overloaded_node_when_an_election_gives_it_a_partition_should_hand_it
     set_overloaded(&shard, true);
     shard.tick_primary_shedding();
     assert!(matches!(
-        *shard.primary_handoff.borrow(),
+        *shard.primary_handoff.pass.borrow(),
         PrimaryHandoff::Shed { .. }
     ));
 

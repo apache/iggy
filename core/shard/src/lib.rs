@@ -3031,14 +3031,14 @@ where
     /// plane would alias; one sweep stale at worst.
     partition_repairs_inflight: Cell<usize>,
 
-    /// The pace of the view changes of this shard, in three parts. The first
+    /// The pace of the view changes of this shard, in two parts. The first
     /// counts the partitions whose view change runs or whose primary transfer
     /// waits for its drain, whoever started it, for
     /// [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`]. Every partition sweep
     /// republishes it, and a handoff or a coordinator grant that starts a
     /// transfer adds one. The second counts the transfers started since the
-    /// last tick, for [`PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`]. The third
-    /// queues the grants that wait for a later tick.
+    /// last tick, for [`PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`]. A grant
+    /// over these limits waits in `primary_handoff` for a later tick.
     partition_view_moves: RefCell<primary_rebalance::ViewMoves>,
 
     /// Live gap debounce in consensus ticks: how long a group holds a hole
@@ -3057,7 +3057,7 @@ where
     /// Slot that the check for missed wake-ups tested last.
     partition_sleep_check_cursor: Cell<usize>,
     partition_missed_wakeup_warn: Cell<WarnPace>,
-    primary_handoff: RefCell<primary_rebalance::PrimaryHandoff>,
+    primary_handoff: primary_rebalance::Handoffs,
     pump_overload: overload::PumpOverload,
     replication_replay_cursor: Cell<Option<(u64, u8)>>,
     /// Namespaces whose report to shard 0 changed, oldest first, each once:

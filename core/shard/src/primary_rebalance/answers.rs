@@ -15,12 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The members that a handoff pass may give each partition to, by their
-//! replies to the heartbeats that the partition sent during the pass.
+//! The members that a primary may give each partition to, by their replies to
+//! the heartbeats that the partition sent since it began to look.
 //!
 //! A reply names its heartbeat and not when it left, so an old one can arrive
-//! at any time. Only a reply to a heartbeat of the pass counts, and of those
-//! the one to the latest heartbeat.
+//! at any time. Only a reply to a heartbeat sent since then counts, and of
+//! those the one to the latest heartbeat. A node that restarts reconnects
+//! before its partitions register the new life, and until then a reply of the
+//! old one would count a voter that cannot vote yet. So each heartbeat notes
+//! the link that it left over, and a reply counts only while that link is the
+//! node's current one.
 
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
@@ -30,33 +34,44 @@ pub struct HeartbeatAnswers {
     partitions: BTreeMap<IggyNamespace, PartitionAnswers>,
 }
 
-/// The heartbeats that a partition sent during the pass as primary of `view`,
-/// which numbers them upwards, and the replies to them.
+/// The heartbeats that a partition sent as primary of `view`, which numbers
+/// them upwards, and the replies to them.
 #[derive(Debug)]
 struct PartitionAnswers {
     view: u32,
-    first_sent: u64,
     last_sent: u64,
-    replies: BTreeMap<u8, Reply>,
+    peers: BTreeMap<u8, PeerAnswers>,
 }
 
-/// What a node said last about taking the partition, and to which heartbeat.
+/// The heartbeats that left for one node over one link, and what the node
+/// replied to them.
 #[derive(Debug, Clone, Copy)]
-struct Reply {
-    heartbeat: u64,
-    verdict: Verdict,
+struct PeerAnswers {
+    /// The epoch of the link, see `MessageBus::replica_link_epoch`.
+    link: u32,
+    /// The first heartbeat that left over the link.
+    first_sent: u64,
+    /// What the node said last about taking the partition.
+    verdict: Option<Verdict>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    /// The partition registered another life of the node since it replied.
-    Forgotten,
-    Declined,
-    Accepted,
+#[derive(Debug, Clone, Copy)]
+struct Verdict {
+    heartbeat: u64,
+    takes_handoff: bool,
 }
 
 impl HeartbeatAnswers {
-    pub(super) fn note_sent(&mut self, namespace: IggyNamespace, view: u32, heartbeat: u64) {
+    /// The heartbeat `heartbeat` of `namespace` left for `node` over the link
+    /// of epoch `link`.
+    pub(super) fn note_sent(
+        &mut self,
+        namespace: IggyNamespace,
+        view: u32,
+        heartbeat: u64,
+        node: u8,
+        link: u32,
+    ) {
         let answers = self
             .partitions
             .entry(namespace)
@@ -64,70 +79,98 @@ impl HeartbeatAnswers {
         if answers.view != view {
             *answers = PartitionAnswers::new(view, heartbeat);
         }
-        answers.first_sent = answers.first_sent.min(heartbeat);
         answers.last_sent = answers.last_sent.max(heartbeat);
+        let peer = answers.peers.entry(node).or_insert(PeerAnswers {
+            link,
+            first_sent: heartbeat,
+            verdict: None,
+        });
+        if peer.link != link {
+            *peer = PeerAnswers {
+                link,
+                first_sent: heartbeat,
+                verdict: None,
+            };
+        }
+        peer.first_sent = peer.first_sent.min(heartbeat);
     }
 
+    /// The reply of `node` to the heartbeat `heartbeat` arrived while its link
+    /// had the epoch `link`.
     pub(super) fn note_answer(
         &mut self,
         namespace: IggyNamespace,
         node: u8,
         view: u32,
         heartbeat: u64,
+        link: u32,
         takes_handoff: bool,
     ) {
-        let Some(answers) = self
+        let Some(peer) = self
             .partitions
             .get_mut(&namespace)
-            .filter(|answers| answers.view == view && answers.first_sent <= heartbeat)
+            .filter(|answers| answers.view == view)
+            .and_then(|answers| answers.peers.get_mut(&node))
+            .filter(|peer| peer.link == link && peer.first_sent <= heartbeat)
         else {
             return;
         };
-        let reply = Reply {
-            heartbeat,
-            verdict: if takes_handoff {
-                Verdict::Accepted
-            } else {
-                Verdict::Declined
-            },
-        };
-        let latest = answers.replies.entry(node).or_insert(reply);
-        if latest.heartbeat <= heartbeat {
-            *latest = reply;
+        if peer
+            .verdict
+            .is_none_or(|latest| latest.heartbeat <= heartbeat)
+        {
+            peer.verdict = Some(Verdict {
+                heartbeat,
+                takes_handoff,
+            });
         }
     }
 
     /// The partition registered another life of `node`: no reply to a
     /// heartbeat sent so far speaks for it.
     pub(super) fn forget(&mut self, namespace: IggyNamespace, node: u8) {
-        if let Some(answers) = self.partitions.get_mut(&namespace) {
-            let _: Option<Reply> = answers.replies.insert(
-                node,
-                Reply {
-                    heartbeat: answers.last_sent.saturating_add(1),
-                    verdict: Verdict::Forgotten,
-                },
-            );
+        if let Some(answers) = self.partitions.get_mut(&namespace)
+            && let Some(peer) = answers.peers.get_mut(&node)
+        {
+            peer.first_sent = answers.last_sent.saturating_add(1);
+            peer.verdict = None;
         }
     }
 
-    /// The nodes that take a handoff of `namespace`, one bit per node.
-    pub(super) fn takers(&self, namespace: IggyNamespace) -> u32 {
-        self.nodes(namespace, |verdict| verdict == Verdict::Accepted)
+    /// Stop looking at the replies for `namespace`.
+    pub(super) fn remove(&mut self, namespace: IggyNamespace) {
+        let _: Option<PartitionAnswers> = self.partitions.remove(&namespace);
+    }
+
+    /// The nodes that take a handoff of `namespace`, one bit per node, by the
+    /// epoch of the link of each node now, `None` while it is down.
+    pub(super) fn takers(&self, namespace: IggyNamespace, link: impl Fn(u8) -> Option<u32>) -> u32 {
+        self.nodes(namespace, link, |verdict| verdict.takes_handoff)
     }
 
     /// The nodes that said whether they take a handoff of `namespace`, one
-    /// bit per node.
-    pub(super) fn answered(&self, namespace: IggyNamespace) -> u32 {
-        self.nodes(namespace, |verdict| verdict != Verdict::Forgotten)
+    /// bit per node, by the epoch of the link of each node now.
+    pub(super) fn answered(
+        &self,
+        namespace: IggyNamespace,
+        link: impl Fn(u8) -> Option<u32>,
+    ) -> u32 {
+        self.nodes(namespace, link, |_verdict| true)
     }
 
-    fn nodes(&self, namespace: IggyNamespace, counts: impl Fn(Verdict) -> bool) -> u32 {
+    fn nodes(
+        &self,
+        namespace: IggyNamespace,
+        link: impl Fn(u8) -> Option<u32>,
+        counts: impl Fn(Verdict) -> bool,
+    ) -> u32 {
         self.partitions.get(&namespace).map_or(0, |answers| {
             answers
-                .replies
+                .peers
                 .iter()
-                .filter(|(_, reply)| counts(reply.verdict))
+                .filter(|(node, peer)| {
+                    peer.verdict.is_some_and(&counts) && link(**node) == Some(peer.link)
+                })
                 .filter_map(|(node, _)| 1_u32.checked_shl(u32::from(*node)))
                 .fold(0, |nodes, node| nodes | node)
         })
@@ -138,9 +181,8 @@ impl PartitionAnswers {
     const fn new(view: u32, heartbeat: u64) -> Self {
         Self {
             view,
-            first_sent: heartbeat,
             last_sent: heartbeat,
-            replies: BTreeMap::new(),
+            peers: BTreeMap::new(),
         }
     }
 }
@@ -151,81 +193,127 @@ mod tests {
 
     const NODE: u8 = 2;
     const VIEW: u32 = 4;
+    const LINK: u32 = 1;
 
     fn partition() -> IggyNamespace {
         IggyNamespace::new(1, 1, 0)
     }
 
-    /// The answers after heartbeats 7 and 8 left during the pass.
+    const UP: fn(u8) -> Option<u32> = |_node| Some(LINK);
+
+    /// The answers after heartbeats 7 and 8 left for `NODE`.
     fn pass_answers() -> HeartbeatAnswers {
         let mut answers = HeartbeatAnswers::default();
-        answers.note_sent(partition(), VIEW, 7);
-        answers.note_sent(partition(), VIEW, 8);
+        answers.note_sent(partition(), VIEW, 7, NODE, LINK);
+        answers.note_sent(partition(), VIEW, 8, NODE, LINK);
         answers
     }
 
     #[test]
     fn given_a_reply_to_a_heartbeat_from_before_the_pass_when_noted_should_not_count() {
         let mut none_sent = HeartbeatAnswers::default();
-        none_sent.note_answer(partition(), NODE, VIEW, 6, true);
-        assert_eq!(none_sent.takers(partition()), 0);
+        none_sent.note_answer(partition(), NODE, VIEW, 6, LINK, true);
+        assert_eq!(none_sent.takers(partition(), UP), 0);
 
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 6, true);
-        assert_eq!(answers.takers(partition()), 0);
+        answers.note_answer(partition(), NODE, VIEW, 6, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 0);
 
-        answers.note_answer(partition(), NODE, VIEW, 7, true);
-        assert_eq!(answers.takers(partition()), 1 << NODE);
+        answers.note_answer(partition(), NODE, VIEW, 7, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 1 << NODE);
     }
 
     #[test]
     fn given_replies_out_of_order_when_noted_should_keep_the_one_to_the_latest_heartbeat() {
         for latest in [false, true] {
             let mut answers = pass_answers();
-            answers.note_answer(partition(), NODE, VIEW, 8, latest);
-            answers.note_answer(partition(), NODE, VIEW, 7, !latest);
+            answers.note_answer(partition(), NODE, VIEW, 8, LINK, latest);
+            answers.note_answer(partition(), NODE, VIEW, 7, LINK, !latest);
 
-            assert_eq!(answers.takers(partition()) != 0, latest);
+            assert_eq!(answers.takers(partition(), UP) != 0, latest);
         }
     }
 
     #[test]
     fn given_another_life_of_a_node_when_a_reply_of_the_earlier_one_arrives_should_not_count_it() {
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 7, true);
+        answers.note_answer(partition(), NODE, VIEW, 7, LINK, true);
         answers.forget(partition(), NODE);
-        answers.note_answer(partition(), NODE, VIEW, 8, true);
-        assert_eq!(answers.takers(partition()), 0);
+        answers.note_answer(partition(), NODE, VIEW, 8, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 0);
 
-        answers.note_sent(partition(), VIEW, 9);
-        answers.note_answer(partition(), NODE, VIEW, 9, true);
-        assert_eq!(answers.takers(partition()), 1 << NODE);
+        answers.note_sent(partition(), VIEW, 9, NODE, LINK);
+        answers.note_answer(partition(), NODE, VIEW, 9, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 1 << NODE);
     }
 
     #[test]
     fn given_a_decline_when_noted_should_answer_without_taking_until_another_life() {
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 7, false);
-        assert_eq!(answers.answered(partition()), 1 << NODE);
-        assert_eq!(answers.takers(partition()), 0);
+        answers.note_answer(partition(), NODE, VIEW, 7, LINK, false);
+        assert_eq!(answers.answered(partition(), UP), 1 << NODE);
+        assert_eq!(answers.takers(partition(), UP), 0);
 
         answers.forget(partition(), NODE);
-        assert_eq!(answers.answered(partition()), 0);
+        assert_eq!(answers.answered(partition(), UP), 0);
     }
 
     /// A new view numbers its heartbeats on its own.
     #[test]
     fn given_a_new_view_when_it_sends_a_heartbeat_should_start_over() {
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 8, true);
+        answers.note_answer(partition(), NODE, VIEW, 8, LINK, true);
 
-        answers.note_sent(partition(), VIEW + 1, 1);
-        assert_eq!(answers.takers(partition()), 0);
+        answers.note_sent(partition(), VIEW + 1, 1, NODE, LINK);
+        assert_eq!(answers.takers(partition(), UP), 0);
 
-        answers.note_answer(partition(), NODE, VIEW, 8, true);
-        assert_eq!(answers.takers(partition()), 0);
+        answers.note_answer(partition(), NODE, VIEW, 8, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 0);
 
-        answers.note_answer(partition(), NODE, VIEW + 1, 1, true);
-        assert_eq!(answers.takers(partition()), 1 << NODE);
+        answers.note_answer(partition(), NODE, VIEW + 1, 1, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 1 << NODE);
+    }
+
+    /// The link of a node went down and came back as the next epoch, whether
+    /// or not anything looked while it was down. A reply counts only while
+    /// the link that its heartbeat left over is the current one, so one that
+    /// arrives over the new link speaks for it only when it answers a
+    /// heartbeat sent over that link.
+    #[test]
+    fn given_a_node_whose_link_changed_when_its_replies_arrive_should_count_only_those_over_the_new_link()
+     {
+        const NEXT: u32 = LINK + 1;
+        let next = |_node| Some(NEXT);
+        let mut answers = pass_answers();
+        answers.note_answer(partition(), NODE, VIEW, 8, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 1 << NODE);
+        assert_eq!(answers.takers(partition(), |_| None), 0, "the link is down");
+        assert_eq!(answers.takers(partition(), next), 0, "the link came back");
+
+        answers.note_answer(partition(), NODE, VIEW, 8, NEXT, true);
+        assert_eq!(answers.takers(partition(), next), 0, "a queued reply");
+
+        answers.note_sent(partition(), VIEW, 9, NODE, NEXT);
+        answers.note_answer(partition(), NODE, VIEW, 8, NEXT, true);
+        assert_eq!(
+            answers.takers(partition(), next),
+            0,
+            "a reply to the old link"
+        );
+        answers.note_answer(partition(), NODE, VIEW, 9, NEXT, true);
+        assert_eq!(answers.takers(partition(), next), 1 << NODE);
+    }
+
+    #[test]
+    fn given_a_heartbeat_that_left_for_another_node_when_a_node_replies_should_not_count_it() {
+        const OTHER: u8 = NODE + 1;
+        let mut answers = pass_answers();
+
+        answers.note_answer(partition(), OTHER, VIEW, 8, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 0);
+
+        answers.note_sent(partition(), VIEW, 9, OTHER, LINK);
+        answers.note_answer(partition(), OTHER, VIEW, 9, LINK, true);
+        assert_eq!(answers.takers(partition(), UP), 1 << OTHER);
     }
 }
