@@ -104,8 +104,10 @@ impl ProduceSession {
 /// limit share.
 ///
 /// Each request of the producer holds a clone, taken under the pool lock. A send that outlives a
-/// request keeps it, and so does one in doubt, until Iggy proves how it ended. So a count of 1
-/// means that nothing of the producer runs or can still land.
+/// request keeps it, and so does one in doubt, until its replay ends (see [`replayed`]). So a count
+/// of 1 means that nothing of the producer runs. A send can then still land only when its replay
+/// ended without a proof: a new Iggy session replaced the one that sent it, or Iggy refused it for
+/// good.
 struct Seat {
     session: Arc<ProduceSession>,
     own: bool,
@@ -450,7 +452,10 @@ impl IggyBridge {
     /// off there, it keeps `send_turn` until its connection is closed.
     ///
     /// The gateway replays a send in doubt until Iggy proves how it ended. Until then, the producer
-    /// keeps its session, so its later batches wait behind that send.
+    /// keeps its session, so its later batches wait behind that send. The replay also ends when it
+    /// can prove nothing any more: once a new Iggy session replaced the one that sent it
+    /// (`OperationNotRetained`), or once Iggy refuses it for good. The producer is then free, and
+    /// the send can still land.
     ///
     /// # Errors
     ///
@@ -540,8 +545,8 @@ impl IggyBridge {
             if let (Err(BridgeError::Iggy(IggyError::OperationUncertain(operation))), _) = &ended {
                 let operation = *operation;
                 keep_until(producer_seat, async move {
-                    let proved = replayed(&client, operation).await;
-                    tracing::debug!(operation, ?proved, "settled a send that ended in doubt");
+                    let settled = replayed(&client, operation).await;
+                    tracing::debug!(operation, ?settled, "settled a send that ended in doubt");
                 });
             }
             ended

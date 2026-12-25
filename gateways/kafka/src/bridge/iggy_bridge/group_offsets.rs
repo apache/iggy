@@ -29,7 +29,7 @@ use futures::future::join_all;
 use futures::stream::{self, Stream, StreamExt};
 use iggy::prelude::{
     Checkpoint, Client, Consumer, ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient,
-    Identifier, IggyClient, IggyError, PartitionContext, StreamClient, TopicClient,
+    Identifier, IggyClient, IggyError, PartitionContext, ReplayError, StreamClient, TopicClient,
 };
 use iggy_common::{binary_operation_deadline, with_binary_deadline};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -714,16 +714,17 @@ impl IggyBridge {
     }
 
     /// [`Self::write_in_slot`] for a commit, which answers once it ends. A commit that ended in
-    /// doubt keeps what `calls` keep after that, and `held`, until a replay proves its outcome or
-    /// the SDK forgets it. `held` goes first.
+    /// doubt keeps what `calls` keep after that, and `held`, until its replay ends (see
+    /// [`replayed`]). `held` goes first.
     ///
-    /// The SDK forgets a write once a replay proved it, or once a new session replaced the one that
-    /// sent it. The latter can still land, when its partition took it before the old session ended.
-    /// That does no harm. A partition runs its requests in order, and an offset deletion of the
-    /// next session waits there for each store of its group that is not committed yet, so it lands
-    /// after the write. Only a partition that owes the retirement of ended sessions takes no
-    /// request of any session until it retired them. And Iggy gives the id of a group to no other
-    /// group of the topic, so after `DeleteGroups` nothing reads what the write stores.
+    /// That replay can end without a proof, once a new session replaced the one that sent the
+    /// write, or once Iggy refuses each replay. The write can then still land, when its partition
+    /// took it before. That does no harm. A partition runs its requests in order, and an offset
+    /// deletion of the next session waits there for each store of its group that is not committed
+    /// yet, so it lands after the write. Only a partition that owes the retirement of ended
+    /// sessions takes no request of any session until it retired them. And Iggy gives the id of a
+    /// group to no other group of the topic, so after `DeleteGroups` nothing reads what the write
+    /// stores.
     async fn commit_in_slot<F>(
         &self,
         slot: usize,
@@ -745,10 +746,10 @@ impl IggyBridge {
             // answer.
             let _: Option<()> = answer.send(written).ok();
             if let Some(operation) = in_doubt {
-                let proved = replayed(&client, operation).await;
+                let ended = replayed(&client, operation).await;
                 debug!(
                     operation,
-                    ?proved,
+                    ?ended,
                     "settled an offset write that ended in doubt"
                 );
             }
@@ -1157,8 +1158,8 @@ async fn partitions_of(client: &IggyClient, topic: &TopicTarget, name: &str) -> 
 /// Waits until the delete of the Iggy group `id`, `name`, which Iggy answered with `reply`, can
 /// no longer land. `Ok` once Iggy took it, or the group or its topic is gone.
 ///
-/// A delete that ended in doubt replays until Iggy proves its outcome. When the SDK no longer
-/// holds it, the outcome stays unknown, so the group is deleted again until Iggy answers.
+/// A delete that ended in doubt replays until Iggy proves its outcome. When the outcome stays
+/// unknown (see [`replayed`]), the group is deleted again until Iggy answers.
 async fn group_deleted(
     client: &IggyClient,
     topic: &TopicTarget,
@@ -1261,14 +1262,27 @@ async fn until_unlisted(
 
 /// Replays `operation`, a write that ended in doubt, until Iggy proves its outcome: `Ok`, or the
 /// error that Iggy committed for it. Each replay is the same request, so a copy that lands late
-/// changes nothing. `OperationNotRetained` once the SDK no longer holds it.
+/// changes nothing.
+///
+/// `OperationNotRetained` when the outcome stays unknown. The SDK no longer holds the operation
+/// once a new session replaced the one that sent it. Or Iggy refuses each replay, for example
+/// because the topic is gone. The SDK would hold such an operation and its lane without end, so
+/// this abandons it.
 pub(super) async fn replayed(client: &IggyClient, operation: u64) -> Result<(), IggyError> {
     let mut pause = SETTLE_PAUSE_FIRST;
     loop {
         let deadline = (Instant::now() + REQUEST_TIMEOUT).into_std();
-        match client.resolve_operation(operation, deadline).await {
-            Err(IggyError::OperationUncertain(_)) => {}
-            proved => return proved,
+        match client.replay_operation(operation, deadline).await {
+            Ok(()) => return Ok(()),
+            Err(ReplayError::Failed(IggyError::OperationUncertain(_))) => {}
+            Err(ReplayError::Failed(proved)) => return Err(proved),
+            Err(ReplayError::Refused(refusal)) => {
+                debug!(operation, %refusal, "gave up a write in doubt that Iggy refuses to replay");
+                if let Err(error) = client.abandon_operation(operation).await {
+                    debug!(%error, operation, "the lane of the refused write was free");
+                }
+                return Err(IggyError::OperationNotRetained(operation));
+            }
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(SETTLE_PAUSE_MAX);

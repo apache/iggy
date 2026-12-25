@@ -1135,6 +1135,9 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   same request, until Iggy proves how it ended. Until then, the client of the producer is not free
   and the producer does not move. So its later batches for the partition wait behind that send, and
   answer 7 past their deadline.
+- Two things end that wait without a proof. Iggy can refuse the send for good, for example because
+  the topic is gone. Or a new Iggy session replaced the one that sent it, and the SDK can no longer
+  repeat it (`OperationNotRetained`). The producer then goes on, and the old send can still land.
 - `IGGY_KAFKA_MAX_CONNECTIONS` (1024) allows more producers than sessions, so raise the session
   limit to give each its own.
 - Each client costs Iggy a connection, a slot of `metadata.clients_table_max` (8192), and a slot

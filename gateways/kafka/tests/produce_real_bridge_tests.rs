@@ -1149,6 +1149,61 @@ async fn given_a_send_in_doubt_on_the_shared_session_when_room_comes_should_keep
     }
 }
 
+/// Once the topic of a send in doubt is created again, Iggy refuses each replay of that send, so
+/// nothing can prove how it ended. The producer does not wait for it then, and its session closes.
+#[tokio::test]
+#[serial]
+async fn given_a_send_in_doubt_when_its_topic_is_created_again_should_free_the_producer() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let mut config = relay.config(&server);
+    config.produce_sessions.max = 1;
+    config.produce_sessions.idle = Duration::from_secs(1);
+    let state = gateway_on(config, 1).await;
+    let bridge = state.bridge.as_deref().expect("a bridge");
+    let (waiting, other) = (Producer::Connection(1), Producer::Connection(2));
+    send_each(bridge, waiting.clone(), "first", 1).await;
+
+    relay.stall_sends(true);
+    let late = send(bridge, waiting, "late", Duration::from_millis(500)).await;
+    assert!(
+        matches!(
+            late,
+            Err(BridgeError::Iggy(IggyError::OperationUncertain(_)))
+        ),
+        "{late:?}"
+    );
+    raw_client(&server)
+        .await
+        .delete_topic(
+            &Identifier::named(STREAM).expect("stream name"),
+            &Identifier::named(TOPIC).expect("topic name"),
+        )
+        .await
+        .expect("delete the topic");
+    bridge
+        .ensure_stream_and_topic(TOPIC, 1)
+        .await
+        .expect("create it again");
+    relay.stall_sends(false);
+
+    let freed = async {
+        loop {
+            // It gets the only session once the first producer is free. A send can still name the
+            // older topic, so its result does not count.
+            drop(send(bridge, other.clone(), "other", STEP).await);
+            if bridge.produce_sessions().shared == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(STEP, freed)
+        .await
+        .expect("nothing holds the first producer");
+}
+
 #[tokio::test]
 #[serial]
 async fn given_open_produce_sessions_when_a_connection_or_the_bridge_ends_should_close_them() {
