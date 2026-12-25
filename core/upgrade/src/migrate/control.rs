@@ -1604,7 +1604,7 @@ async fn execute_intent(
             Err(MigrationError::CaptureRejected(error))
         }
         Err(error) if error.should_abort(intent.effect) => {
-            tracing::warn!(%error, effect = ?intent.effect, "The migration cannot continue. Requesting a source abort");
+            tracing::error!(%error, effect = ?intent.effect, "The migration cannot continue. Requesting a source abort");
             Ok(Some(MigrationOutcome::Withheld))
         }
         other => other.map(Some),
