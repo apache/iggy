@@ -138,7 +138,7 @@ mod shedding;
 #[cfg(test)]
 pub mod tests;
 
-use answers::{HeartbeatAnswers, HeartbeatTerm};
+use answers::{HandoffAnswer, HeartbeatAnswers, HeartbeatTerm};
 use declines::ADMISSION_LAPSE_HANDOFF_AFTER;
 pub use declines::PrimaryDeclines;
 use grants::{CededView, GrantLog};
@@ -150,6 +150,7 @@ use pacing::MEMBER_MOVES_PER_SHARD_MAX;
 #[cfg(test)]
 use pacing::VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX;
 pub use pacing::ViewMoves;
+pub use shedding::ForcedHandoffs;
 pub use shedding::NodeHandoffState;
 pub use shedding::SHED_PASS_INTERVAL;
 #[cfg(test)]
@@ -1035,6 +1036,7 @@ where
         else {
             return;
         };
+        let now = self.plane.partitions().tick_clock().now();
         // The `Commit` of a learner is no heartbeat of the group.
         for queued in queue.iter().filter(|queued| queued.member != u8::MAX) {
             let entry = &queued.entry;
@@ -1042,6 +1044,7 @@ where
                 IggyNamespace::from_raw(entry.group),
                 HeartbeatTerm::from(entry),
                 entry.timestamp_monotonic,
+                now,
             );
         }
     }
@@ -1054,7 +1057,7 @@ where
                 node,
                 HeartbeatTerm::from(entry),
                 entry.timestamp_monotonic,
-                !entry.storage_recovering() && !entry.leaving() && !entry.copy_unavailable(),
+                HandoffAnswer::from(entry),
             );
         }
     }
@@ -1960,7 +1963,7 @@ where
             self.plane
                 .metadata()
                 .applied_frontier()
-                .clear_partition_freshness();
+                .clear_partition_freshness(self.bus.monotonic_now());
         }
     }
 
@@ -2139,6 +2142,12 @@ where
             );
             return;
         }
+        // The shards of a node whose credit stayed out hand their partitions
+        // off, and the coordinator counts a loss as asked for only after an
+        // answer as not ready. This probe can bring the credit back while
+        // those handoffs still end, so the lapse is read before it does.
+        let handing_off = header.kind == PrimaryRebalanceKind::MetadataProbe
+            && self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER);
         if header.kind == PrimaryRebalanceKind::MetadataProbe {
             self.credit_backup_freshness(consensus, &header, now);
             self.record_partition_statuses(probe_statuses);
@@ -2161,7 +2170,8 @@ where
         reply.ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
                 && self.metadata_ready()
-                && self.accepts_primary_placement(),
+                && self.accepts_primary_placement()
+                && !handing_off,
         );
         reply.tiered_storage_ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
@@ -2522,8 +2532,11 @@ where
                                 && partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
+                            // A drained voter still counts toward the quorum
+                            // of the move. The coordinator and the source
+                            // refuse a drained target on their own.
                             self.accepts_primary_placement()
-                                && !self.declines_partition_primaries()
+                                && self.partition_admission_open()
                                 && partition_ready(partition, &header, self.primary_probation())
                         }
                 }));
@@ -2584,7 +2597,7 @@ where
             previous_view = request.expected_view,
             view = consensus.view(),
             target = request.target,
-            origin = self.primary_transfer_origin(namespace, &request),
+            origin = %request.origin,
             "moving a partition primary to its target"
         );
         partition
