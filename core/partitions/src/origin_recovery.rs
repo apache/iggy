@@ -510,11 +510,12 @@ impl ProvenRows {
             named: HashSet::new(),
             invalid: Vec::new(),
         };
-        // How far a valid proof that starts at or below the floor reaches
+        // Whether a valid proof starts at or below the floor and reaches
         // above it. Its published part came back from the manifest, so it
-        // installs no batch, but the offsets above the floor it binds still
-        // conflict with a later proof that binds one of them differently.
-        let mut floor_reach: Option<u64> = None;
+        // installs no batch, but the published segments end at the floor,
+        // inside the batch it proves, so the offsets above the floor that it
+        // binds are disputed whether or not another proof binds them.
+        let mut crosses_floor = false;
         for (index, row) in scan.rows_of(namespace, created_revision) {
             for proof in index.proofs_of(row) {
                 let _: bool = proven.named.insert((proof.object_id, proof.position));
@@ -522,16 +523,13 @@ impl ProvenRows {
                 // that starts below the floor installs nothing above it, but
                 // one that crosses the floor still binds the offsets above it.
                 if proof.base_offset < published_end {
-                    if let Some(end) = proof.end_offset().filter(|end| *end > published_end) {
-                        let valid = scan
+                    if !crosses_floor && proof.end_offset().is_some_and(|end| end > published_end) {
+                        crosses_floor = scan
                             .indexes
                             .get(&proof.object_id)
                             .and_then(|source| ProvenBatch::find(proof, row, source).ok())
                             .and_then(|found| PlacedBatch::try_from(found).ok())
                             .is_some();
-                        if valid {
-                            floor_reach = Some(floor_reach.map_or(end, |reach| reach.max(end)));
-                        }
                     }
                     continue;
                 }
@@ -563,12 +561,16 @@ impl ProvenRows {
                 }
             }
         }
+        // The walk from the floor then stops at once, and adoption is
+        // blocked, even where no proof starts above the floor.
+        if crosses_floor {
+            let _: bool = proven.conflicts.insert(published_end);
+        }
         // Two valid proofs can also bind one offset to different batches
         // without sharing a base offset: an earlier proof reaches above the
         // base offset of a later one. Record that base offset, the first the
-        // two bind in common, so the walk stops below it. A proof that crosses
-        // the floor reaches above every row, so it seeds the earliest reach.
-        let mut reach: Option<u64> = floor_reach;
+        // two bind in common, so the walk stops below it.
+        let mut reach: Option<u64> = None;
         let mut overlaps = Vec::new();
         for (&base_offset, (proof, _)) in &proven.rows {
             if reach.is_some_and(|reach| reach > base_offset) {
