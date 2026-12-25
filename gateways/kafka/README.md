@@ -1019,6 +1019,7 @@ read-only shadow. The operator guide tells how to use them with Kafka clients
 - A shadow takes its name from a local topic or an override. Other local topics stay listed.
 - A write resolves a name that may name a shadow by asking Iggy first. Other requests use the
   shadows the change log shows, and answer `NOT_LEADER_OR_FOLLOWER` (6) until it was read once.
+  OffsetCommit and OffsetFetch answer `COORDINATOR_LOAD_IN_PROGRESS` (14) until then.
 
 ### Provisioning and idempotency
 

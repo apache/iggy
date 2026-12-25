@@ -32,6 +32,7 @@ use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use futures::future::join_all;
+use iggy::prelude::IggyError;
 use kafka_protocol::messages::offset_fetch_response::{
     OffsetFetchResponseGroup, OffsetFetchResponsePartition, OffsetFetchResponsePartitions,
     OffsetFetchResponseTopic, OffsetFetchResponseTopics,
@@ -558,11 +559,14 @@ async fn read_topics(
     topics: &[(TopicName, Vec<i32>)],
     calls: &OffsetCalls,
 ) -> core::result::Result<Vec<TopicAnswer>, BridgeError> {
-    // A name that cannot map to Iggy names no topic, so nothing is committed under it.
+    // Without a partition to read, a name decides nothing. The log can answer them all.
     let targets: Vec<Option<TopicTarget>> = topics
         .iter()
-        .map(|(name, _)| bridge.topic_target(name.0.as_str()).ok())
-        .collect();
+        .map(|(name, indexes)| match indexes.as_slice() {
+            [] => Ok(None),
+            _ => target_of(bridge, name.0.as_str()),
+        })
+        .collect::<core::result::Result<_, _>>()?;
     let mut answers: Vec<TopicAnswer> = topics
         .iter()
         .map(|(name, indexes)| TopicAnswer {
@@ -592,6 +596,22 @@ async fn read_topics(
         answers[topic_at].partitions[partition_at].offset = committed(read)?;
     }
     Ok(answers)
+}
+
+/// The Iggy topic of `name`. `None` for a name that no topic can have, so nothing is committed
+/// under it. After any other error an offset can be committed there, so the read fails.
+fn target_of(
+    bridge: &IggyBridge,
+    name: &str,
+) -> core::result::Result<Option<TopicTarget>, BridgeError> {
+    match bridge.topic_target(name) {
+        Ok(target) => Ok(Some(target)),
+        Err(
+            BridgeError::InvalidKafkaTopicName { .. }
+            | BridgeError::Iggy(IggyError::InvalidIdentifier),
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A null topic list, as the Java `Admin.listConsumerGroupOffsets` sends for a whole group: only
