@@ -581,7 +581,11 @@ How the copy works:
   follows it. A segment leaves the copy's manifest only once the shadow partition committed the
   manifest that trims it, not when the primary reads that manifest, so the copy never drops a
   segment that the shadow topic still serves. Its objects are deleted an hour later, so polls
-  that planned to read them still can.
+  that planned to read them still can. After an origin recovery, the shadow partition's rewind to
+  the rebuilt cluster drops the lost cluster's segments past what the rebuilt cluster took, and
+  the copy drops them from its manifest once the rewind commits, so it copies the rebuilt
+  cluster's segments at those offsets. Their objects wait until the rebuilt cluster's manifests
+  pass them.
 - The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
   and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
   sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default, and its

@@ -31,12 +31,13 @@
 //! once while it copied a segment. It copies the segments of the newest
 //! manifest from the peer's store into the copy root of this cluster's
 //! store, and drops and deletes the ones that left. A segment leaves the
-//! copy only with a trim of the peer's manifest, so the copy holds every
-//! segment the shadow partition lists, also while the origin is down. The
-//! first pass reads the copy manifest, so a new primary, or a node rebuilt on
-//! empty disks, finds the copy without the peer. Writes run only while the
-//! node passes the identity check of its own store: losing it cancels the
-//! passes in flight.
+//! copy only with a trim of the peer's manifest, or once the rewind to the
+//! successor of an origin recovery drops it from the shadow partition, so
+//! the copy holds every segment the shadow partition lists, also while the
+//! origin is down. The first pass reads the copy manifest, so a new primary,
+//! or a node rebuilt on empty disks, finds the copy without the peer. Writes
+//! run only while the node passes the identity check of its own store:
+//! losing it cancels the passes in flight.
 //!
 //! The partition serves what the copy manifest lists, see
 //! [`partitions::PeerCopyReads`], and a segment that waited for its copy
