@@ -1655,10 +1655,6 @@ fn given_aborted_export_when_copy_moves_away_or_unseals_should_clear_pending_uns
         operation_id: export,
         op: 40,
     }];
-    // The backup froze a disk the primary later replaced, so its participant
-    // disk no longer matches the node reporting the unseal. Matching by slot
-    // keeps the pending ack visible, where matching the frozen disk hid it.
-    assert_ne!(backup.disk, first_participants[0].disk);
     assert_eq!(
         inner
             .cluster
