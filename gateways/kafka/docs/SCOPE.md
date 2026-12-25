@@ -491,14 +491,15 @@ below it are still open for the issues that build on top of it.
       flexible all-topics Metadata requests while preserving strict bounds validation and
       exhaustive decoding everywhere else.
 - [x] Real ListOffsets ([#3537](https://github.com/apache/iggy/issues/3537)): with
-      `IGGY_KAFKA_BRIDGE_ENABLED=true`, `LATEST` answers from `IggyBridge::partition_probes`, and
-      in a cluster also from the node that takes the partition's writes
-      (`IggyBridge::partition_end`). `EARLIEST` answers `0`.
-      A timestamp answers the first record Iggy appended at or after it,
-      and `MAX_TIMESTAMP` (v7) the last record ([#4516](https://github.com/apache/iggy/issues/4516));
-      `BRIDGE_MAPPING.md` has the difference from Kafka on `CreateTime` topics.
-      `src/protocol/handlers/list_offsets.rs`, `tests/list_offsets_real_bridge_tests.rs`. With the
-      bridge off, the stub from #3421 answers `NOT_LEADER_OR_FOLLOWER` (6) as before.
+      `IGGY_KAFKA_BRIDGE_ENABLED=true`, `LATEST` answers from `IggyBridge::partition_probes`, and in
+      a cluster also from the node that takes the partition's writes (`IggyBridge::partition_end`).
+      A partition that reads as empty gets one read of offset 0, because its only record can be
+      expired (`IggyBridge::written_end`). `EARLIEST` answers `0`. A timestamp answers the first
+      record Iggy appended at or after it, and `MAX_TIMESTAMP` (v7) the last record
+      ([#4516](https://github.com/apache/iggy/issues/4516)); `BRIDGE_MAPPING.md` has the difference
+      from Kafka on `CreateTime` topics. `src/protocol/handlers/list_offsets.rs`,
+      `tests/list_offsets_real_bridge_tests.rs`. With the bridge off, the stub from #3421 answers
+      `NOT_LEADER_OR_FOLLOWER` (6) as before.
   - `EARLIEST = 0` is real *only* for a partition this bridge has never had retention trim: Iggy
     tracks no rolling low-watermark distinct from partition creation, so once a partition is
     old enough for retention to purge its first segment, `0` names a log-start offset that no
