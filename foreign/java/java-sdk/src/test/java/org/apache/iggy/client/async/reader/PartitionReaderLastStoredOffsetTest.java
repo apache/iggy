@@ -27,12 +27,16 @@ import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigInteger;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
@@ -46,6 +50,13 @@ class PartitionReaderLastStoredOffsetTest {
     /** Counts each batch at its delivery, and stores only at the close. */
     private static final PollOptions AUTO = MANUAL.withCommit(CommitPolicy.auto(
             new AutoCommit(Optional.of(Duration.ofHours(24)), Optional.empty(), CommitAfter.DELIVERY)));
+
+    static Stream<Arguments> policiesAndTheirOffsetAfterASeekToOffsetZero() {
+        return Stream.of(
+                Arguments.of(MANUAL, Optional.of(BigInteger.ONE)),
+                Arguments.of(AUTO, Optional.of(BigInteger.ONE)),
+                Arguments.of(ON_READ, Optional.empty()));
+    }
 
     @Test
     void shouldReportNothingStoredAfterTheCloseUnderManual() throws Exception {
@@ -112,42 +123,25 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /** A seek to offset 0 deletes the offset on the server, so nothing is stored any more. */
-    @Test
-    void shouldResetTheStoredOffsetOnASeekToOffsetZeroUnderOnRead() throws Exception {
+    @ParameterizedTest
+    @MethodSource("policiesAndTheirOffsetAfterASeekToOffsetZero")
+    void shouldReportTheStoredOffsetAfterASeekToOffsetZero(PollOptions options, Optional<BigInteger> expected)
+            throws Exception {
         FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        PartitionReader reader = standalone(transport, options, 1L);
         try {
             CompletableFuture<PolledMessages> polled = reader.next();
             transport.nextRead().answer(section(1, 0, 1, 2));
-            polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+            PolledMessages batch = polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            if (!options.commitsOnRead()) {
+                reader.commit(batch.checkpointAt(1).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
 
             reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-            assertThat(transport.deleted).containsExactly(1L);
-            assertThat(transport.offsets).doesNotContainKey(1L);
-            assertThat(reader.lastStoredOffset(1L)).isEmpty();
-        } finally {
-            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        }
-    }
-
-    @Test
-    void shouldKeepTheCommittedOffsetOnASeekToOffsetZeroUnderManual() throws Exception {
-        FakeTransport transport = new FakeTransport(false);
-        PartitionReader reader = standalone(transport, MANUAL, 1L);
-        try {
-            transport.nextRead().answer(section(1, 0, 1, 2));
-            PolledMessages batch = next(reader);
-            reader.commit(batch.checkpointAt(2).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
-
-            reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-            assertThat(transport.deleted).isEmpty();
-            assertThat(transport.offsets).containsEntry(1L, 2L);
-            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+            assertThat(reader.lastStoredOffset(1L)).isEqualTo(expected);
+            assertThat(Optional.ofNullable(transport.offsets.get(1L)).map(BigInteger::valueOf))
+                    .isEqualTo(expected);
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }

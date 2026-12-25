@@ -109,6 +109,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<PollingStrategy> startsOtherThanNext() {
@@ -136,6 +137,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A failed lookup of the stored offset fails as a read does, and the lookup runs again after the retry interval. */
@@ -168,6 +170,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A member looks the stored offset up at each assignment, so it resumes instead of reading from its start again. */
@@ -195,6 +198,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -216,6 +220,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.offsets).isEqualTo(first == 0 ? Map.of() : Map.of(1L, first - 1));
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<Arguments> startsAndTheirFirstBatch() {
@@ -247,6 +252,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.offsets).isEqualTo(rewound);
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -273,6 +279,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.stores).isEmpty();
         assertThat(transport.offsets).isEmpty();
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<Arguments> startsAndTheirRewind() {
@@ -303,6 +310,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.offsets).isEqualTo(Map.of(1L, POLLED_AT - 1));
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<PollingStrategy> startsWithoutAnOffset() {
@@ -321,6 +329,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.lookups).containsExactly(1L);
         assertThat(transport.deleted).isEmpty();
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -355,6 +364,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -383,6 +393,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /** The partition reads nothing until the probe of a seek ends, so the probe answers at once. */
@@ -401,6 +412,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     @Test
@@ -420,6 +432,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -460,6 +473,7 @@ class PartitionReaderStoredOffsetTest {
             transport.storeReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<PollingStrategy> seeksToTen() {
@@ -504,6 +518,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<PollingStrategy> seeksThatWrite() {
@@ -537,6 +552,7 @@ class PartitionReaderStoredOffsetTest {
             transport.storeReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -563,6 +579,7 @@ class PartitionReaderStoredOffsetTest {
         closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         toTen.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.stores).containsExactly(new Store(1, 9));
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A seek that its caller cancelled while it waited stops at its turn, before its probe or lookup. */
@@ -584,6 +601,7 @@ class PartitionReaderStoredOffsetTest {
         // The rewind of the read in flight looks the offset up, and the seek adds no lookup.
         assertThat(transport.lookups).containsExactly(1L);
         assertThat(transport.events).isEmpty();
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<PollingStrategy> seeksThatReadBeforeTheirWrite() {
@@ -609,6 +627,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.events).containsExactly("store 1 19");
         assertThat(transport.offsets).containsEntry(1L, 19L);
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -643,6 +662,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<Arguments> startsThatAFetchDoesNotTake() {
@@ -676,6 +696,7 @@ class PartitionReaderStoredOffsetTest {
             transport.abandonReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A seek that the caller cancels before its first write stops and changes nothing. */
@@ -701,6 +722,7 @@ class PartitionReaderStoredOffsetTest {
             transport.lookupReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A seek that its caller cancelled after the first write ends in the background, and a failed write is logged. */
@@ -736,6 +758,7 @@ class PartitionReaderStoredOffsetTest {
             transport.storeReply.complete(null);
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -769,6 +792,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -794,6 +818,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -825,6 +850,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -859,6 +885,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -897,6 +924,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -945,6 +973,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<Arguments> refusalsThatStopAGap() {
@@ -989,6 +1018,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1009,6 +1039,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.offsets).doesNotContainKey(1L);
         assertThat(transport.events).containsExactly("delete 1");
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1037,6 +1068,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.events).containsExactly(closeWrite);
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<Arguments> startsWithoutAStoredOffsetAndSeeks() {
@@ -1074,6 +1106,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.events).containsExactly("store 1 4");
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1105,6 +1138,7 @@ class PartitionReaderStoredOffsetTest {
         reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.events).containsExactly(closeWrite);
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<Arguments> storedOffsetsAndPollTimings() {
@@ -1144,6 +1178,7 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1183,6 +1218,8 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.abandoned).containsExactly(42L);
         assertThat(transport.events).isEmpty();
+        // The only store of this reader had an unknown outcome, so it tracks nothing.
+        assertThat(reader.lastStoredOffset(1L)).isEmpty();
     }
 
     /**
@@ -1225,6 +1262,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.events).isEqualTo(handedOver ? List.of("store 1 29") : List.of());
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1264,6 +1302,7 @@ class PartitionReaderStoredOffsetTest {
         assertThat(transport.written)
                 .extracting(PartitionContext::ownerGeneration)
                 .containsExactly(newOwnerRead ? BigInteger.TWO : BigInteger.ZERO);
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A commit, and the final store of an automatic commit, after a lost membership name owner generation 0. */
@@ -1298,6 +1337,7 @@ class PartitionReaderStoredOffsetTest {
         assertThat(transport.written)
                 .extracting(PartitionContext::ownerGeneration)
                 .containsExactly(BigInteger.ZERO);
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A seek write after a new session names owner generation 0 and the op that the client saw committed. */
@@ -1324,6 +1364,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.events).containsExactly("store 1 4");
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1359,6 +1400,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(transport.events).containsExactly("store 1 9");
         assertThat(transport.written).extracting(PartitionContext::metadataOp).containsExactly(BigInteger.TWO);
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1387,6 +1429,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.written).containsExactly(FakeTransport.CONTEXT);
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1439,6 +1482,7 @@ class PartitionReaderStoredOffsetTest {
                 .containsExactly(
                         sent,
                         new PartitionContext(sent.incarnation(), installed.ownerGeneration(), installed.metadataOp()));
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1476,6 +1520,7 @@ class PartitionReaderStoredOffsetTest {
                     .hasCauseInstanceOf(IggyServerException.class);
         }
         assertThat(transport.events).isEqualTo(moves ? List.of("store 1 11") : List.of());
+        assertLastStoredOffset(reader, transport);
     }
 
     static List<Arguments> ownerReads() {
@@ -1529,6 +1574,7 @@ class PartitionReaderStoredOffsetTest {
                         .isEqualTo(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode()));
         assertThat(transport.reads).isEmpty();
         assertThat(transport.events).isEmpty();
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1562,6 +1608,7 @@ class PartitionReaderStoredOffsetTest {
             transport.assignments.forEach(
                     sync -> sync.complete(Optional.of(new ConsumerGroupAssignment(1, List.of(1L)))));
             closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertLastStoredOffset(reader, transport);
         } finally {
             logger.detachAppender(appender);
         }
@@ -1624,6 +1671,7 @@ class PartitionReaderStoredOffsetTest {
         closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.reads).noneMatch(Read::poll);
         assertThat(transport.sent).containsExactly(new Store(1, 11));
+        assertLastStoredOffset(reader, transport);
     }
 
     /** A write of a partition that left the assignment keeps the refusal of the server, and reads nothing for it. */
@@ -1654,6 +1702,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.written).containsExactly(FakeTransport.CONTEXT);
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1680,6 +1729,7 @@ class PartitionReaderStoredOffsetTest {
         }
 
         assertThat(transport.events).isEmpty();
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1706,6 +1756,7 @@ class PartitionReaderStoredOffsetTest {
 
         assertThat(seek).isCompletedExceptionally();
         assertThat(transport.events).containsExactly("store 1 7");
+        assertLastStoredOffset(reader, transport);
     }
 
     /**
@@ -1727,6 +1778,8 @@ class PartitionReaderStoredOffsetTest {
         transport
                 .store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT)
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        // The only store of this reader had an unknown outcome, so it tracks nothing.
+        assertThat(reader.lastStoredOffset(1L)).isEmpty();
     }
 
     /**
@@ -1766,6 +1819,12 @@ class PartitionReaderStoredOffsetTest {
         } finally {
             closeGroupReader(reader, transport);
         }
+        assertLastStoredOffset(reader, transport);
+    }
+
+    private static void assertLastStoredOffset(PartitionReader reader, FakeTransport transport) {
+        assertThat(reader.lastStoredOffset(1L))
+                .isEqualTo(Optional.ofNullable(transport.offsets.get(1L)).map(BigInteger::valueOf));
     }
 
     private static void failSeekWithUnknownStore(FakeTransport transport, PartitionReader reader) {
