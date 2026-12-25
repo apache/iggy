@@ -492,6 +492,151 @@ async fn given_a_send_staged_in_an_earlier_view_when_a_send_of_the_new_view_arri
     assert_eq!(prepared(&owner, stuck), 1);
 }
 
+/// A send waits in the open window while its partition leads view 0, and
+/// the partition leads view 2 before the window is sealed. The send never
+/// goes to its partition, so the object must not hold it: sealed under view
+/// 2, its batch would claim offsets of that view, which an origin recovery
+/// adopts. It is answered as not accepted when the window is sealed.
+#[compio::test]
+async fn given_a_send_in_the_window_from_an_earlier_view_when_the_window_is_sealed_should_leave_it_out()
+ {
+    const RETURN_VIEW: u32 = 2;
+    let large = usize::try_from(FRESH_OBJECT_BYTES).unwrap() + 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    let earlier = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        // It holds the only upload slot, so the next send waits in the window.
+        let _first = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        let earlier = submit_send_to(&owner, stuck, 2, 100);
+        until(&owner, |owner| owner.metrics().fresh_load_value().3 == 2).await;
+
+        lead_again(&owner, stuck, RETURN_VIEW).await;
+        assert!(earlier.is_empty(), "nothing answered the send in between");
+        // A send that does not fit beside it seals the window, handed over
+        // as the pump hands over the frame of a send.
+        let request = sized_send_request(namespace(), 3, large);
+        assert_eq!(owner.route_send(request.header()), SendRoute::Place);
+        let (reply, _large) = channel(1);
+        assert!(!owner.offer_routed_fresh_send(request, reply, None));
+        assert!(
+            !earlier.is_empty(),
+            "the window was sealed with the send of view 0 in it"
+        );
+
+        uploader.settle(0, true);
+        until(&owner, |_| uploader.started() == 2).await;
+        uploader.settle(1, true);
+        until(&owner, |owner| committed_sends(owner) == 2).await;
+        earlier
+    })
+    .await;
+
+    assert!(not_accepted(&earlier));
+    for key in uploader.store().keys() {
+        let Some(id) = layout().parse_fresh_key(&key) else {
+            continue;
+        };
+        let size = uploader.store().head(&key).await.unwrap().size;
+        let bytes = uploader
+            .store()
+            .get_range(&key, 0..size)
+            .await
+            .unwrap()
+            .bytes;
+        let index = FreshIndex::decode(&bytes, FreshObjectId::from_raw(id)).unwrap();
+        assert!(
+            index.partition(stuck.inner()).is_none(),
+            "an object holds the send of view 0"
+        );
+    }
+}
+
+/// A send waits for its upload while its partition leads view 0. The
+/// partition leads view 2, a send of that view answers the earlier one and
+/// waits for an upload of its own, and then the store fails the first
+/// upload for good. That object no longer holds a send of the partition, so
+/// the send of view 2 is not answered with it, and goes to its partition
+/// once its own upload is stored.
+#[compio::test]
+async fn given_an_upload_of_an_earlier_view_when_it_fails_after_a_send_of_the_new_view_should_keep_that_send()
+ {
+    const RETURN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 2);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    let later = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let earlier = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+
+        lead_again(&owner, stuck, RETURN_VIEW).await;
+        // Handed over as the pump hands over the frame of a send.
+        let request = sized_send_request(stuck, 2, 100);
+        assert_eq!(owner.route_send(request.header()), SendRoute::Place);
+        let (reply, later) = channel(1);
+        assert!(!owner.offer_routed_fresh_send(request, reply, None));
+        assert!(not_accepted(&earlier));
+        until(&owner, |_| uploader.started() == 2).await;
+
+        // Every attempt at the first object fails, the retries included.
+        uploader.settle(0, false);
+        until(&owner, |_| uploader.started() == 3).await;
+        uploader.settle(2, false);
+        until(&owner, |_| uploader.started() == 4).await;
+        uploader.settle(3, false);
+        until(&owner, |owner| owner.metrics().fresh_uploads_value().1 == 1).await;
+        assert!(
+            later.is_empty(),
+            "the failed object took the send of view {RETURN_VIEW} with it"
+        );
+
+        uploader.settle(1, true);
+        until(&owner, |owner| {
+            prepared(owner, stuck) == 1 || !later.is_empty()
+        })
+        .await;
+        later
+    })
+    .await;
+
+    assert!(
+        later.is_empty(),
+        "the send of view {RETURN_VIEW} was refused"
+    );
+    assert_eq!(prepared(&owner, stuck), 1);
+}
+
 /// A send waits for its upload while its partition leads view 0, and the
 /// partition stops placing its batches and leads view 2. A send of that
 /// view goes to the partition at once, with its messages: the send of view

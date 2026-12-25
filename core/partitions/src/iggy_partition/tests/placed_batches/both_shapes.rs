@@ -332,6 +332,41 @@ async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refu
     assert_eq!(partition.long_term_floor(), Some(1));
 }
 
+/// A partition that drains for a history transition refuses every send but
+/// the transition, and one whose history is deleted refuses every send. The
+/// node's upload path asks before it stores the messages of a send, or holds
+/// one behind unpublished whole batches, and hears that the partition takes
+/// none: nothing would ever commit where those messages sit.
+#[compio::test]
+async fn given_a_history_transition_when_it_is_latched_or_committed_should_take_and_hold_no_placed_send()
+ {
+    let (_directory, mut partition, store, _whole) =
+        Box::pin(long_term_primary_of(&[true, false])).await;
+    let transition = TransitionPartitionHistoryRequest {
+        incarnation: partition.created_revision(),
+        metadata_op: partition.required_metadata_frontier + 1,
+    };
+    assert!(partition.waits_for_whole_tail_publish());
+    partition.pending_history_transition.set(Some(transition));
+    assert!(!partition.waits_for_whole_tail_publish());
+    partition.pending_history_transition.set(None);
+    Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
+        .await
+        .unwrap();
+    store_manifest(&mut partition, later_than_the_store_interval()).unwrap();
+    assert!(partition.takes_placed_sends());
+
+    partition.pending_history_transition.set(Some(transition));
+    assert!(!partition.takes_placed_sends(), "the transition is latched");
+    let fence_op = partition.consensus().commit_min() + 1;
+    partition
+        .apply_history_transition(transition, fence_op)
+        .unwrap();
+    assert!(partition.history_deleted());
+    assert!(!partition.takes_placed_sends(), "the history is deleted");
+    assert!(!partition.waits_for_whole_tail_publish());
+}
+
 /// A whole batch above the floor that a view change took back with the
 /// uncommitted tail no longer holds placed sends back.
 #[compio::test]

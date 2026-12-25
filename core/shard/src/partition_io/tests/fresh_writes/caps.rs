@@ -342,6 +342,51 @@ async fn given_a_source_that_its_move_sealed_when_a_send_arrives_should_answer_i
     assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
 }
 
+/// A send that names another incarnation of its partition, or that needs
+/// metadata the node has not applied, is refused by its partition before it
+/// looks at anything else. Stored first, its batch would sit in an object of
+/// the incarnation there is now, which an origin recovery adopts after the
+/// refusal. It is answered as its partition answers it, and nothing uploads.
+#[compio::test]
+async fn given_a_send_its_partition_refuses_for_its_history_when_offered_should_answer_it_and_upload_nothing()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let incarnation = owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace())
+        .unwrap()
+        .created_revision();
+    let of_another_incarnation = sized_send_request(namespace(), 1, 100).transmute_header(
+        |mut header, routed: &mut RoutedRequestHeader| {
+            header.partition_incarnation = incarnation + 1;
+            *routed = header;
+        },
+    );
+    let ahead_of_the_metadata = sized_send_request(namespace(), 2, 100).transmute_header(
+        |mut header, routed: &mut RoutedRequestHeader| {
+            header.minimum_metadata_op = header.metadata_watermark + 1;
+            *routed = header;
+        },
+    );
+
+    for (request, refusal) in [
+        (of_another_incarnation, IggyError::HistoryUnavailable),
+        (ahead_of_the_metadata, IggyError::TransientNotAccepted),
+    ] {
+        let (reply, answer) = channel(1);
+        assert!(owner.offer_fresh_send(request, reply, None), "{refusal}");
+        assert_eq!(status(&answer), refusal.as_code());
+    }
+
+    assert_eq!(uploader.started(), 0);
+    assert_eq!(owner.fresh_pending_bytes_total(), 0);
+}
+
 /// A send staged while the partition still took placed sends is not sealed
 /// once it opens a cut: the object would claim its offsets under a view the
 /// cut moved past. Another partition's send shares the window and closes it,

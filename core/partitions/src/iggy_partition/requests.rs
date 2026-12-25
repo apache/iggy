@@ -206,6 +206,8 @@ where
     /// A group with an [open cut](Self::open_cut), or one draining for one,
     /// takes none: the object of a send staged before the cut would keep a
     /// claim on offsets of the partition under a view the cut moved past.
+    /// Neither does a group that drains for a history transition or whose
+    /// history is deleted, as admission refuses every send of those.
     ///
     /// It does not ask whether the partition places its next send: a send
     /// that was uploading when the partition stopped placing still commits
@@ -218,6 +220,7 @@ where
             && !self.holds_whole_batches_above_the_stored_floor()
             && self.handover_drain.is_none()
             && !self.has_open_cut()
+            && self.keeps_its_history()
     }
 
     /// Whether a send would go to the object store for this partition but
@@ -232,6 +235,27 @@ where
             && self.holds_whole_batches_above_the_stored_floor()
             && self.handover_drain.is_none()
             && !self.has_open_cut()
+            && self.keeps_its_history()
+    }
+
+    /// The refusal that admission gives `header`, a send that the node's
+    /// upload path takes, for the metadata it needs or the history it names.
+    /// The upload path asks before it stores the messages, so no object
+    /// holds a batch that the partition refuses for that. `None` while this
+    /// replica refuses every request, as admission checks that first, and
+    /// [`Self::takes_placed_sends`] says so.
+    #[must_use]
+    pub fn history_refusal(&self, header: &RoutedRequestHeader) -> Option<IggyError> {
+        if self.refuses_requests() {
+            return None;
+        }
+        self.unready_history(header).map(|(error, _)| error)
+    }
+
+    /// Whether the history of this incarnation goes on: no transition of it
+    /// is latched or committed.
+    const fn keeps_its_history(&self) -> bool {
+        self.pending_history_transition.get().is_none() && !self.history_deleted()
     }
 
     /// Whether this replica proves the placed batches its partition
@@ -759,33 +783,39 @@ where
         message: &Message<RoutedRequestHeader>,
         reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
     ) -> ControlFlow<()> {
-        let consensus = self.consensus();
-        // A caller context from a node ahead of the dispatching one can name
-        // an incarnation this replica has not materialized yet, so only a
-        // dispatch that applied the caller's metadata may refuse its history.
-        if message.header().minimum_metadata_op > message.header().metadata_watermark {
+        if let Some((error, refusal)) = self.unready_history(message.header()) {
             Self::send_partition_deny_or_log(
-                consensus,
+                self.consensus(),
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
-                "request requires newer metadata",
-                reply.take(),
-            )
-            .await;
-            return ControlFlow::Break(());
-        }
-        if !self.request_history_available(message.header()) {
-            Self::send_partition_deny_or_log(
-                consensus,
-                message.header(),
-                IggyError::HistoryUnavailable.as_code(),
-                "request history is no longer available",
+                error.as_code(),
+                refusal,
                 reply.take(),
             )
             .await;
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
+    }
+
+    /// Why a request that needs newer metadata or names a history this
+    /// replica no longer holds is refused, and with what.
+    fn unready_history(&self, header: &RoutedRequestHeader) -> Option<(IggyError, &'static str)> {
+        // A caller context from a node ahead of the dispatching one can name
+        // an incarnation this replica has not materialized yet, so only a
+        // dispatch that applied the caller's metadata may refuse its history.
+        if header.minimum_metadata_op > header.metadata_watermark {
+            return Some((
+                IggyError::TransientNotAccepted,
+                "request requires newer metadata",
+            ));
+        }
+        if !self.request_history_available(header) {
+            return Some((
+                IggyError::HistoryUnavailable,
+                "request history is no longer available",
+            ));
+        }
+        None
     }
 
     /// Deny an owner retirement catalog that is invalid, or that would retire

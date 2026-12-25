@@ -1019,12 +1019,14 @@ where
         let namespace = IggyNamespace::from_raw(header.group);
         // Asked before any work on the messages: the partition would refuse
         // the request after the upload, and the producer would have waited
-        // for an object that nothing names.
-        let partitions = self.plane.partitions();
-        if !partitions
-            .get_by_ns(&namespace)
-            .is_some_and(IggyPartition::takes_placed_sends)
-        {
+        // for an object that nothing names. A send that names an earlier
+        // incarnation would also leave a batch that an origin recovery adopts
+        // into the one that took its place.
+        let partition = self.plane.partitions().get_by_ns(&namespace);
+        if let Some(error) = partition.and_then(|partition| partition.history_refusal(&header)) {
+            return deny(&error);
+        }
+        if !partition.is_some_and(IggyPartition::takes_placed_sends) {
             if let Some((due_at, deadline)) =
                 self.whole_tail_hold(namespace, u64::from(header.size), whole_tail_deadline)
             {
@@ -1316,10 +1318,14 @@ where
         // A send staged while the partition still took placed sends must not
         // be sealed once it stopped (it opened a cut or began a handover
         // drain): the object would claim its offsets under a view the cut
-        // moved past. Its producer is answered as not accepted and sends
-        // again where the partition is now, while proofs of the batches it
-        // already committed still go out.
-        let takes_placed_sends = partition.takes_placed_sends();
+        // moved past. Neither must one that arrived in an earlier tenure,
+        // which never goes to the partition: sealed under the view or the
+        // incarnation of the tenure that goes on now, its batch would claim
+        // offsets there for an origin recovery to adopt. Its producer is
+        // answered as not accepted and sends again where the partition is
+        // now, while proofs of the batches it already committed still go out.
+        let takes_placed_sends =
+            partition.takes_placed_sends() && fresh.staged_in(namespace, SendTenure::of(partition));
         if sending.contains(&namespace) && !takes_placed_sends {
             self.deny_sends_of(namespace, sequence);
         }
@@ -2153,6 +2159,12 @@ where
     /// with them the later sends of the same partitions. A later send that
     /// committed would sit ahead of the earlier one its producer sends
     /// again.
+    ///
+    /// The sends of a partition that the object no longer holds were
+    /// answered already, as when the partition led again in another tenure.
+    /// Each such answer took every later send of the partition with it, so
+    /// the sends of the partition that wait now came after, and none of them
+    /// is refused for this object.
     fn fail_fresh_object(&self, sequence: u64) -> Option<ClosedObject> {
         let object = self.take_settled_fresh_object(sequence, false)?;
         let since = object
@@ -2167,9 +2179,12 @@ where
                 .staged
                 .borrow_mut()
                 .get_mut(namespace)
-                .map(|queue| {
+                .and_then(|queue| {
                     let first = queue.partition_point(|send| send.object < sequence);
-                    queue.split_off(first)
+                    queue
+                        .get(first)
+                        .is_some_and(|send| send.object == sequence)
+                        .then(|| queue.split_off(first))
                 });
             for send in denied.into_iter().flatten() {
                 self.deny_staged_send(*namespace, send);
