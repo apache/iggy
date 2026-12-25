@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 and 23. Check the build identity if you used an earlier development build of one of these versions.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 and 23. Server 0.10.1-edge.19 uses revision 26. Check the build identity if you used an earlier development build of one of these versions.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -89,7 +89,7 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":2,"server":"0.10.1-edge.16","replica_wire_revision":23,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
+{"format":2,"server":"0.10.1-edge.19","replica_wire_revision":26,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12295`, is `client_protocol=0.12.7` in the log.
@@ -248,7 +248,7 @@ To roll back, stop every replica and restore all replica directories and object 
 
 ## Upgrade from replica wire revision 18 to 21
 
-Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-23) with the build for your target revision.
+Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-26) with the build for your target revision.
 
 Revision 19 adds the replicated records that move a cluster's data to an independent cluster. These include new `ManageCluster` actions, cluster transitions and a partition seal command. Each voter handles the `AttestMigration` read locally. Revision 19 keeps the maximum client protocol at 0.12.6 and still accepts clients from 0.12.3. A client that negotiated an older protocol cannot read a migration operation.
 
@@ -266,7 +266,7 @@ Revision 20 writes a cancelled metadata transition record in `metadata.bootstrap
 
 ## Upgrade from replica wire revision 21 to 22
 
-Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-23) with the [revision 22 image](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-22) if you are targeting the earlier 0.10.1-edge.16 build.
+Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-26) with the [revision 22 image](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-22) if you are targeting the earlier 0.10.1-edge.16 build.
 
 Revision 22 changes how the cluster cleans up its membership records. The metadata primary proposes four new steps, and every replica applies them from the log.
 
@@ -291,13 +291,17 @@ A learner that restarted on its disk now marks its answer to the readiness probe
 
 Revision 23 flags new `ShadowTopic` follow operations to reject updates after an origin retires. It replays earlier entries under their original rules. Revision 22 rejects the new flag, so replicas on the two revisions cannot share a cluster. The client protocol, snapshots, partition checkpoints and `IGGYTOP3` topic object format stay the same.
 
-Revision 22 changes how a shadow partition follows its origin's manifests. Each command names the cluster that wrote the manifest. After an origin recovery, a command can also drop the segments that the successor replaced from the end of the shadow's log. Earlier builds refuse both, so their copy of the shadow partition would stop at the first such command. The stored formats and the client protocols stay the same as in revision 21.
+Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-26) with the revision 23 build. **Perform the restart manually** from a revision 22 development build or a revision 20 or 21 cluster already at activation level 2. The catalog has no step for those sources.
 
-A shadow partition whose last committed manifest came from revision 21 names no writer for it. It records the writer when it commits the next manifest that its origin stores, as after the origin's next segment of that partition reaches the object store. Until then it cannot drop the lost cluster's segments at an origin recovery. If the lost cluster stored segments past what its successor took, the shadow refuses the successor's manifests, keeps serving the lost cluster's messages, and `geo_peer_manifests_refused_total` grows for its origin. A partition that its origin no longer writes to keeps this gap.
+## Upgrade from replica wire revision 23 to 26
 
-Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-23) with the revision 23 build. **Perform the restart manually** from a revision 22 development build or a revision 20 or 21 cluster already at activation level 2. The catalog has no step for those sources.
+Revision 26 changes how a shadow partition follows its origin's manifests. Each command names the cluster that wrote the manifest. After an origin recovery, a command can also drop the segments that the successor replaced from the end of the shadow's log. Earlier builds refuse both, so their copy of the shadow partition would stop at the first such command. The stored formats and the client protocols stay the same as in revision 23.
 
-At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.16 on revision 23 from these builds.
+A shadow partition that last committed a manifest on revision 23 or earlier names no writer for it. It records the writer when it commits the next manifest that its origin stores, as after the origin's next segment of that partition reaches the object store. Until then it cannot drop the lost cluster's segments at an origin recovery. If the lost cluster stored segments past what its successor took, the shadow refuses the successor's manifests, keeps serving the lost cluster's messages, and `geo_peer_manifests_refused_total` grows for its origin. A partition that its origin no longer writes to keeps this gap.
+
+Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-26) with the revision 26 build. **Perform the restart manually** from a revision 23 development build or a revision 20, 21 or 22 cluster already at activation level 2. The catalog has no step for those sources.
+
+At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.19 on revision 26 from these builds.
 
 | Source version | Replica wire revision | Maximum client protocol |
 | --- | --- | --- |
@@ -309,12 +313,13 @@ At activation level 1, the `iggy-upgrade` catalog lists direct coordinated resta
 | 0.10.1-edge.13 | 19 | 0.12.6 |
 | 0.10.1-edge.14 | 20 | 0.12.7 |
 | 0.10.1-edge.15 | 21 | 0.12.7 |
+| 0.10.1-edge.16 | 22 | 0.12.7 |
 
 The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
 
-## Coordinated restart for replica wire revisions 19 through 23
+## Coordinated restart for replica wire revisions 19 through 26
 
-Check the [storage preflight scope](#storage-preflight) for your target release. Revision 23 refuses replica links from revisions 17 through 22.
+Check the [storage preflight scope](#storage-preflight) for your target release. Revision 26 refuses replica links from revisions 17 through 23.
 
 1. Finish membership changes, pause clients and stop all voters and learners.
 2. Back up the complete data directory of each replica and all object-store roots at the same recovery point.
@@ -536,7 +541,7 @@ If a coordinated controller is still running, stop it before using `cancel`. The
 
 ## Move to an independent cluster
 
-Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run revision 23 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
+Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run revision 26 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
 
 Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).
 
