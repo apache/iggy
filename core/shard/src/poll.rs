@@ -38,7 +38,9 @@ use crate::{
     PartitionReadReply, ReadHold, Sender, ShardFrame,
 };
 use consensus::client_table::SessionAttachment;
-use consensus::{Consensus, MetadataHandle, PartitionsHandle, is_partition_receipt_operation};
+use consensus::{
+    Consensus, MetadataHandle, PartitionsHandle, Pipeline, is_partition_receipt_operation,
+};
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::system::SessionIdentity;
@@ -804,14 +806,28 @@ where
     /// ones that wait for a slot there in its request queue. The other
     /// operations of a partition, such as a store of a consumer offset, append no
     /// message, so consumers of the partition do not hold the answer back.
+    ///
+    /// A primary that took over rebuilds its pipeline past the commit of its
+    /// group and applies the committed ops below it from its journal, so its
+    /// reads end below batches that commit with no entry in the pipeline. It
+    /// counts as pending until it applied them, whatever their operation:
+    /// it refuses requests meanwhile, so consumers do not prolong that.
     fn uncommitted_reply(&self, namespace: IggyNamespace) -> PartitionReadReply {
         self.plane
             .partitions()
-            .with_partition(&namespace, |partition| PartitionReadReply::Uncommitted {
-                pending: partition
-                    .consensus()
-                    .with_pipeline(|pipeline| pipeline.holds_operation(Operation::SendMessages)),
-                created_revision: partition.created_revision(),
+            .with_partition(&namespace, |partition| {
+                let consensus = partition.consensus();
+                let (commit_min, commit_max) = (consensus.commit_min(), consensus.commit_max());
+                let pending = consensus.with_pipeline(|pipeline| {
+                    pipeline.holds_operation(Operation::SendMessages)
+                        || (commit_min < commit_max
+                            && (pipeline.entry_by_op(commit_min + 1).is_none()
+                                || pipeline.entry_by_op(commit_max).is_none()))
+                });
+                PartitionReadReply::Uncommitted {
+                    pending,
+                    created_revision: partition.created_revision(),
+                }
             })
             .unwrap_or(PartitionReadReply::NotFound)
     }

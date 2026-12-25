@@ -116,6 +116,60 @@ async fn given_a_primary_with_a_batch_it_did_not_commit_when_asked_should_report
 }
 
 #[compio::test]
+async fn given_a_primary_with_commits_it_did_not_apply_outside_its_pipeline_when_asked_should_report_them_until_applied()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let (op, _reply) = prepare_messages(&mut partition, namespace, &["recovered"], (2, 0)).await;
+    // A primary that took over rebuilds its pipeline past the commit of its
+    // group, and the batch that committed below waits in its journal alone.
+    partition
+        .consensus()
+        .with_pipeline_mut(LocalPipeline::pop_message);
+    partition.consensus().advance_commit_max(op);
+    let created_revision = partition.created_revision();
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+    let ask = || {
+        let owner = &owner;
+        async move {
+            let (reply, replies) = channel(1);
+            owner
+                .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+                .await;
+            replies.try_recv().expect("the owner answers at once")
+        }
+    };
+
+    let pending = ask().await;
+    assert!(
+        matches!(
+            pending,
+            PartitionReadReply::Uncommitted { pending: true, created_revision: revision }
+                if revision == created_revision
+        ),
+        "the committed batch is not applied yet, got {pending:?}"
+    );
+    let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    partition.commit_journal(&config).await;
+    assert_eq!(partition.consensus().commit_min(), op);
+    let applied = ask().await;
+    assert!(
+        matches!(
+            applied,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the committed batch is applied, got {applied:?}"
+    );
+}
+
+#[compio::test]
 async fn given_a_primary_with_a_prepare_that_appends_no_message_when_asked_should_report_no_uncommitted_batch()
  {
     let namespace = IggyNamespace::new(0, 0, 0);

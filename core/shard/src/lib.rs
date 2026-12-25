@@ -852,10 +852,12 @@ pub enum PartitionRead {
         count: u32,
     },
     /// Whether the replica holds a batch of messages that it prepared and
-    /// has not committed yet, or one queued for its pipeline. Only a primary
-    /// fills its pipeline, so a backup answers that it holds none, whatever
-    /// its journal holds past its commit. The owner answers at once, and one
-    /// that holds no built copy of the partition answers `NotFound`.
+    /// has not committed yet, or one queued for its pipeline, or committed
+    /// ops outside its pipeline that it has not applied yet, as a primary
+    /// that just took over does. Only a primary fills its pipeline, so a
+    /// backup counts only what it has to apply, whatever its journal holds
+    /// past its commit. The owner answers at once, and one that holds no
+    /// built copy of the partition answers `NotFound`.
     Uncommitted,
 }
 
@@ -996,7 +998,8 @@ pub enum PartitionReadReply {
     /// Reply to [`PartitionRead::Uncommitted`].
     Uncommitted {
         /// Whether the primary holds a batch of messages that it prepared
-        /// and has not committed, or one queued for its pipeline.
+        /// and has not committed, or one queued for its pipeline, or
+        /// committed ops outside its pipeline that it has not applied.
         pending: bool,
         /// The incarnation that answered.
         created_revision: u64,
