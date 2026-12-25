@@ -192,6 +192,16 @@ pub enum MigrationError {
         "migration {0} granted ownership to the destination. The source stays sealed permanently"
     )]
     SourceGranted(MigrationId),
+    /// A file next to a source data directory records a permanent grant.
+    #[error(
+        "migration {id} granted ownership to the destination, as {marker} records. The source stays sealed permanently. Delete that file only to start a new cluster on the same path, after retire archived the source data directory or after the directory and every backup of it were destroyed"
+    )]
+    GrantRecorded {
+        /// Migration identity.
+        id: MigrationId,
+        /// The marker next to the source data directory.
+        marker: PathBuf,
+    },
     /// A controller already has an accepted plan for this deployment.
     #[error("the {kind} plan for {generation} is still open")]
     PlanOpen {
@@ -522,7 +532,7 @@ pub fn ensure_available(deployment: &Deployment) -> Result<()> {
     if pending(deployment)? {
         return Err(MigrationError::Reserved);
     }
-    check_grant_markers(deployment, false)
+    check_grant_markers(deployment, None)
 }
 
 /// Check whether a voter can restart on its original disk during a transfer.
@@ -535,15 +545,18 @@ pub fn ensure_voter_start(deployment: &Deployment, slot: NodeSlot) -> Result<()>
         return Err(MigrationError::Reserved);
     }
     check_available(&deployment.journal, Some((deployment, slot)))?;
-    check_grant_markers(deployment, true)
+    check_grant_markers(deployment, Some(slot))
 }
 
 /// Record a committed grant next to every source data directory, outside both
 /// the journal and the disks, so neither an older journal copy nor a restored
-/// backup can hide it.
+/// backup can hide it. One durable marker refuses the whole deployment, so a
+/// source disk that cannot take its copy does not keep both clusters without
+/// writes.
 ///
 /// # Errors
-/// Returns the first encoding or file failure.
+/// Returns the encoding failure, or the first file failure when no marker is
+/// durable.
 fn record_grant(directory: &Path, plan: &Plan, data_directories: &[PathBuf]) -> Result<()> {
     let bytes = serde_json::to_vec(&Guard {
         journal: directory.to_path_buf(),
@@ -551,33 +564,93 @@ fn record_grant(directory: &Path, plan: &Plan, data_directories: &[PathBuf]) -> 
         uid: plan.plan.source.uid,
         id: plan.plan.id,
     })?;
+    let mut durable = false;
+    let mut failures = Vec::new();
     for data_directory in data_directories {
-        let path = grant_marker(data_directory);
-        if read_if_present(&path)?.as_ref() != Some(&bytes) {
-            archive(&path, &bytes)?;
+        match write_grant_marker(&grant_marker(data_directory), &bytes) {
+            Ok(()) => durable = true,
+            Err(error) => failures.push(error),
         }
+    }
+    if !durable {
+        return failures.into_iter().next().map_or(Ok(()), Err);
+    }
+    for error in failures {
+        tracing::warn!(
+            %error,
+            "Cannot record the grant next to this source data directory. A marker next to another source data directory still refuses the source"
+        );
+    }
+    Ok(())
+}
+
+fn write_grant_marker(path: &Path, bytes: &[u8]) -> Result<()> {
+    if read_if_present(path)?.as_deref() != Some(bytes) {
+        return archive(path, bytes);
+    }
+    // A crash between the rename and the directory sync leaves a marker with
+    // the right bytes that is not durable yet.
+    let parent = path
+        .parent()
+        .ok_or_else(|| MigrationError::InputChanged(path.to_owned()))?;
+    sync_directory(parent)
+}
+
+/// Write and remove a file at every grant marker path while the source still
+/// takes writes, so a path that cannot hold a marker stops the transfer before
+/// the seal rather than after the grant.
+///
+/// # Errors
+/// Returns the first file failure.
+fn probe_grant_markers(data_directories: &[PathBuf]) -> Result<()> {
+    for data_directory in data_directories {
+        let probe = grant_marker(data_directory).with_added_extension("probe");
+        archive(&probe, &[])?;
+        fs::remove_file(&probe).map_err(io_at(&probe))?;
+        let parent = probe
+            .parent()
+            .ok_or_else(|| MigrationError::InputChanged(probe.clone()))?;
+        sync_directory(parent)?;
     }
     Ok(())
 }
 
 /// Refuse a deployment whose source voters recorded a grant, unless `start`
-/// asks for a voter of the same transfer while the journal still holds it open.
-fn check_grant_markers(deployment: &Deployment, start: bool) -> Result<()> {
+/// names a voter of the same transfer while the journal still holds it open.
+/// A starting voter reads its own marker strictly, but only warns about a
+/// marker of another slot that cannot be read, since that disk may have failed.
+fn check_grant_markers(deployment: &Deployment, start: Option<NodeSlot>) -> Result<()> {
     for launch in &deployment.slots {
         let path = grant_marker(&launch.data_directory);
-        let Some(bytes) = read_if_present(&path)? else {
-            continue;
+        let bytes = match read_if_present(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(error) if start.is_some_and(|slot| slot.0 != launch.slot) => {
+                tracing::warn!(
+                    %error,
+                    slot = launch.slot,
+                    "Cannot read the grant marker of another source voter"
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let marker: Guard = serde_json::from_slice(&bytes)
             .map_err(|error| io_at(&path)(io::Error::new(io::ErrorKind::InvalidData, error)))?;
-        if start && transfer_open(deployment, &bytes, &marker)? {
+        if start.is_some() && transfer_open(deployment, &bytes, &marker)? {
             continue;
         }
-        return Err(MigrationError::SourceGranted(marker.id));
+        return Err(MigrationError::GrantRecorded {
+            id: marker.id,
+            marker: path,
+        });
     }
     Ok(())
 }
 
+/// Whether the journal still holds open the granted transfer a marker names.
+/// The journal records the grant before the first marker, so a journal copy
+/// from before the grant does not count as the open transfer.
 fn transfer_open(deployment: &Deployment, bytes: &[u8], marker: &Guard) -> Result<bool> {
     let pointer = deployment.journal.join(POINTER);
     if read_if_present(&pointer)?.as_deref() != Some(bytes) {
@@ -589,6 +662,7 @@ fn transfer_open(deployment: &Deployment, bytes: &[u8], marker: &Guard) -> Resul
             plan.generation == marker.generation
                 && plan.plan.id == marker.id
                 && plan.plan.retire.is_none()
+                && plan.granted()
         }))
 }
 
@@ -1672,6 +1746,7 @@ async fn next_intent(
         None
     };
     let deadline_us = if effect == MigrationEffect::Seal {
+        probe_grant_markers(&world.source_directories())?;
         let initial = seal_deadline(now()?, world.source_clock(plan).await?)?;
         let deadline = if *copy_checked {
             initial

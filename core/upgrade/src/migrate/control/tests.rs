@@ -30,6 +30,7 @@ use tempfile::tempdir;
 use tokio::task::yield_now;
 
 mod decision;
+mod grant;
 mod keys;
 
 #[tokio::test]
@@ -274,13 +275,15 @@ async fn given_a_granted_source_when_its_journal_is_replaced_by_a_pre_reservatio
     drop(journal);
     fs::remove_dir_all(&source.journal).expect("damaged journal");
     fs::rename(&copy, &source.journal).expect("older copy");
+    let marker = grant_marker(&source.slots[0].data_directory);
     assert!(matches!(
         ensure_available(&source),
-        Err(MigrationError::SourceGranted(granted)) if granted == id
+        Err(MigrationError::GrantRecorded { id: granted, marker: ref path })
+            if granted == id && *path == marker
     ));
     assert!(matches!(
         ensure_voter_start(&source, NodeSlot(0)),
-        Err(MigrationError::SourceGranted(granted)) if granted == id
+        Err(MigrationError::GrantRecorded { id: granted, .. }) if granted == id
     ));
     fs::write(grant_marker(&source.slots[0].data_directory), b"torn").expect("damaged marker");
     assert!(matches!(

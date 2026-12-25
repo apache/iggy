@@ -374,6 +374,7 @@ impl CommandError {
                 | MigrationError::Occupied
                 | MigrationError::InputChanged(_)
                 | MigrationError::SourceGranted(_)
+                | MigrationError::GrantRecorded { .. }
                 | MigrationError::PlanOpen { .. }
                 | MigrationError::Configuration { .. }
                 | MigrationError::InvalidProfile(_)
@@ -1124,7 +1125,7 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let held = match migrate::ensure_available(deployment) {
         Ok(()) => false,
-        Err(error @ MigrationError::SourceGranted(_)) => {
+        Err(error @ (MigrationError::SourceGranted(_) | MigrationError::GrantRecorded { .. })) => {
             print(&error.to_string())?;
             return Ok(ExitCode::from(REFUSED));
         }
@@ -1578,7 +1579,7 @@ fn print(text: &str) -> Result<(), CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy::prelude::IggyError;
+    use iggy::prelude::{IggyError, MigrationId};
     use std::collections::BTreeSet;
     use tempfile::tempdir;
     use upgrade::cluster_control::{ReleaseState, RequestKey};
@@ -1717,6 +1718,13 @@ http="http://127.0.0.1:3000"
                 REFUSED,
             ),
             (MigrationError::GrantRequested, REFUSED),
+            (
+                MigrationError::GrantRecorded {
+                    id: MigrationId::try_from(1).expect("migration id"),
+                    marker: PathBuf::from("data.migration-granted"),
+                },
+                REFUSED,
+            ),
             (MigrationError::Occupied, REFUSED),
             (
                 MigrationError::Certificate {
