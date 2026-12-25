@@ -487,21 +487,24 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
             let _outcome = migrate::execute(&cli.deployment, Action::Retire).await?;
             status(&deployment, &StatusArguments::default())
         }
-        Command::Resume
+        Command::Resume => {
+            let pending = migrate::pending(&deployment)?;
             if resume_reconciles_migration(
-                migrate::pending(&deployment)?,
+                pending,
                 migrate::stale_signing_key(&deployment)?,
                 plans_open(&deployment)?,
-            ) =>
-        {
-            let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
-            let _reported = status(&deployment, &StatusArguments::default())?;
-            Ok(migration_exit(outcome))
+            ) {
+                let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
+                if !resume_continues_roll(pending, roll_completed(&deployment)?) {
+                    let _reported = status(&deployment, &StatusArguments::default())?;
+                    return Ok(migration_exit(outcome));
+                }
+            }
+            resume(&deployment).await
         }
         Command::Assess(arguments) => assess_target(&deployment, &arguments).await,
         Command::Roll(arguments) => roll(&deployment, arguments).await,
         Command::Status(arguments) => status(&deployment, &arguments),
-        Command::Resume => resume(&deployment).await,
         Command::Cancel { orphan: None } => cancel(&deployment).await,
         Command::Cancel {
             orphan: Some(fingerprint),
@@ -1327,6 +1330,20 @@ const fn resume_reconciles_migration(
     pending || (stale_signing_key && !plan_open)
 }
 
+/// Whether a resume that only removed a cancelled migration's leftover signing
+/// key goes on with the normal resume, so a completed roll that did not record
+/// its selection yet still records it.
+const fn resume_continues_roll(pending: bool, roll_completed: bool) -> bool {
+    !pending && roll_completed
+}
+
+/// Whether the latest rolling plan of this deployment completed.
+fn roll_completed(deployment: &Deployment) -> Result<bool, CommandError> {
+    Ok(ControlJournal::<RollingPlan>::inspect(&deployment.journal)?
+        .latest_plan()
+        .is_some_and(|plan| plan.terminal == Some(Terminal::Completed)))
+}
+
 /// Whether a rolling or coordinated plan is open on this deployment.
 fn plans_open(deployment: &Deployment) -> Result<bool, CommandError> {
     if ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?
@@ -1680,6 +1697,18 @@ http="http://127.0.0.1:3000"
         // Nothing left to reconcile: a resume handles the open plan instead.
         assert!(!resume_reconciles_migration(false, false, false));
         assert!(!resume_reconciles_migration(false, false, true));
+    }
+
+    #[test]
+    fn given_a_leftover_signing_key_when_the_latest_roll_completed_resume_should_continue_the_roll()
+    {
+        // After the key cleanup, a completed roll still records its selection.
+        assert!(resume_continues_roll(false, true));
+        // A cleanup without a completed roll reports the migration alone.
+        assert!(!resume_continues_roll(false, false));
+        // A pending migration is the whole resume, whatever the roll did.
+        assert!(!resume_continues_roll(true, true));
+        assert!(!resume_continues_roll(true, false));
     }
 
     #[test]
