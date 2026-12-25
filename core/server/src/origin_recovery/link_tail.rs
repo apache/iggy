@@ -359,11 +359,11 @@ where
                 pages.next_offset()
             )));
         }
-        Ok(())
+        pages.finish(store, layout).await.map_err(PullError::Store)
     }
     .await;
     match taken {
-        Ok(()) => pages.finish(store, layout).await.map_err(PullError::Store),
+        Ok(tail) => Ok(tail),
         Err(error) => {
             if let Err(failed) = pages.discard(store, layout).await {
                 warn!(
@@ -486,11 +486,16 @@ mod tests {
     };
     use iggy_binary_protocol::primitives::partition_history::PartitionContext;
     use iggy_common::calculate_checksum;
-    use iggy_object_store::{MemoryStore, ObjectPrefix};
+    use iggy_object_store::{
+        DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
+        PutBody, PutOptions, PutOutcome,
+    };
+    use partitions::LINK_RECOVERY_TAIL_PAGE_BYTES;
     use peer_link::FetchedBatch;
     use server_common::iobuf::Owned;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::ops::Range;
 
     const STORE_END: u64 = 100;
     const SHADOW: ShadowPartition = ShadowPartition {
@@ -533,12 +538,13 @@ mod tests {
         }
     }
 
-    /// Pull the tail up to `end` into `store`, each read answered by the
-    /// next of `replies`. Also returns where each read started.
-    fn pull_from(
+    /// Pull the tail up to `end` into `store`, in pages of at most
+    /// `page_bytes`, each read answered by the next of `replies`. Also
+    /// returns where each read started.
+    fn pull_from<S: ObjectStore>(
         replies: Vec<FetchedPartition>,
         end: u64,
-        store: &MemoryStore,
+        (store, page_bytes): (&S, usize),
     ) -> (Result<Vec<TailPage>, PullError>, Vec<u64>) {
         let replies = RefCell::new(VecDeque::from(replies));
         let starts = RefCell::new(Vec::new());
@@ -554,7 +560,8 @@ mod tests {
             }
         };
         let layout = KeyLayout::new("iggy").unwrap();
-        let pages = TailPageWriter::new((0x0b0b, 0x0c0c), PREFIX, STORE_END);
+        let pages =
+            TailPageWriter::new((0x0b0b, 0x0c0c), PREFIX, STORE_END).with_page_bytes(page_bytes);
         let pulled = block_on(take_tail(
             fetch,
             (&target(), end, SHADOW),
@@ -562,6 +569,70 @@ mod tests {
             pages,
         ));
         (pulled, starts.into_inner())
+    }
+
+    /// A [`MemoryStore`] that counts its puts. From the put numbered
+    /// `lost_from` on, it stores the object and answers an error, as a put
+    /// whose answer the connection lost.
+    struct LostPutAnswers {
+        store: MemoryStore,
+        puts: Cell<usize>,
+        lost_from: usize,
+    }
+
+    impl LostPutAnswers {
+        fn from_put(lost_from: usize) -> Self {
+            Self {
+                store: MemoryStore::new(),
+                puts: Cell::new(0),
+                lost_from,
+            }
+        }
+    }
+
+    impl ObjectStore for LostPutAnswers {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            let put = self.puts.get();
+            self.puts.set(put + 1);
+            let outcome = self.store.put(key, body, options).await?;
+            if put >= self.lost_from {
+                return Err(ObjectStoreError::Transport(
+                    "the answer of the put was lost".to_owned(),
+                ));
+            }
+            Ok(outcome)
+        }
+
+        fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> impl Future<Output = Result<ObjectRange, ObjectStoreError>> {
+            self.store.get_range(key, range)
+        }
+
+        fn head(&self, key: &str) -> impl Future<Output = Result<ObjectMeta, ObjectStoreError>> {
+            self.store.head(key)
+        }
+
+        fn delete(
+            &self,
+            keys: &[String],
+        ) -> impl Future<Output = Result<DeleteOutcome, ObjectStoreError>> {
+            self.store.delete(keys)
+        }
+
+        fn list(
+            &self,
+            request: &ListRequest<'_>,
+        ) -> impl Future<Output = Result<ListPage, ObjectStoreError>> {
+            self.store.list(request)
+        }
     }
 
     /// A read reply that holds `batches` and goes on at `next_offset`, of a
@@ -892,10 +963,16 @@ mod tests {
     #[test]
     fn given_a_copy_that_breaks_past_the_first_read_when_pulling_should_hand_back_the_break() {
         // The probe reads only the first 100..120 of the shadow, which go on
-        // from the store's end, so it judges the shadow whole up to 140.
+        // from the store's end, so it judges the shadow whole up to 140. The
+        // read stops before the last committed offset, so the pull holds its
+        // last batch back until the next read.
         let first_read = || {
             reply(
-                vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 10, 10)],
+                vec![
+                    whole_batch(STORE_END, 10),
+                    whole_batch(STORE_END + 10, 5),
+                    whole_batch(STORE_END + 15, 5),
+                ],
                 STORE_END + 39,
                 STORE_END + 20,
             )
@@ -917,15 +994,17 @@ mod tests {
                 ],
             ),
         ] {
-            let store = MemoryStore::new();
+            let store = LostPutAnswers::from_put(usize::MAX);
 
+            // Pages of one batch each, so the pull stores pages before the
+            // break.
             let (pulled, starts) = pull_from(
                 vec![
                     first_read(),
                     reply(second_read, STORE_END + 39, STORE_END + 40),
                 ],
                 STORE_END + 40,
-                &store,
+                (&store, 1),
             );
 
             assert!(
@@ -933,8 +1012,34 @@ mod tests {
                 "{case}: {pulled:?}"
             );
             assert_eq!(starts, [STORE_END, STORE_END + 20], "{case}");
-            assert!(store.is_empty(), "{case}: a pull that broke keeps no page");
+            assert!(store.puts.get() > 0, "{case}: the pull stored pages");
+            assert!(
+                store.store.is_empty(),
+                "{case}: a pull that broke keeps no page: {:?}",
+                store.store.keys()
+            );
         }
+    }
+
+    #[test]
+    fn given_a_last_page_whose_put_fails_when_pulling_should_delete_every_page_it_stored() {
+        // Pages of one batch each: the first put stores 100..110, and the put
+        // of the last page, 110..120, stores it but answers an error.
+        let store = LostPutAnswers::from_put(1);
+
+        let (pulled, _) = pull_from(
+            vec![reply(
+                vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 10, 10)],
+                STORE_END + 19,
+                STORE_END + 20,
+            )],
+            STORE_END + 20,
+            (&store, 1),
+        );
+
+        assert!(matches!(pulled, Err(PullError::Store(_))), "{pulled:?}");
+        assert_eq!(store.puts.get(), 2);
+        assert!(store.store.is_empty(), "{:?}", store.store.keys());
     }
 
     #[test]
@@ -951,7 +1056,7 @@ mod tests {
                 STORE_END + 20,
             )],
             STORE_END + 20,
-            &store,
+            (&store, LINK_RECOVERY_TAIL_PAGE_BYTES),
         );
 
         assert!(
@@ -978,7 +1083,7 @@ mod tests {
                 ),
             ],
             STORE_END + 20,
-            &store,
+            (&store, LINK_RECOVERY_TAIL_PAGE_BYTES),
         );
 
         let pages = pulled.expect("a whole copy gives the tail");
