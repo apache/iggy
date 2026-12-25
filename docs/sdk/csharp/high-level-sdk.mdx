@@ -214,7 +214,7 @@ Use `Consumer.Group("my-group")` and `WithConsumerGroup("my-group", createIfNotE
 
 ### Consumer builder options
 
-Use `WithPollOptions` for count, wait, minimum count, byte budget and commit policy. Use `WithPartitions` for standalone partition selection, and `WithPollingStrategy` for the initial position. The previous `WithBatchSize`, `WithPollingInterval`, `WithPartitionId` and `WithAutoCommitMode` consumer methods are replaced.
+Use `WithPollOptions` for count, wait, minimum count, byte budget and commit policy. Use `WithPartitions` for standalone partition selection, and `WithPollingStrategy` for the initial position. Use `WithClientRack` to set the `ClientRack` of the client the builder creates (see [Client configuration](/docs/sdk/csharp/guide#client-configuration)). For an existing client, set `ClientRack` on its configurator instead. The previous `WithBatchSize`, `WithPollingInterval`, `WithPartitionId` and `WithAutoCommitMode` consumer methods are replaced.
 
 A read error that stops a partition ends enumeration with `ReadException`. Inspect `StopsPartition`, `IsResumable` and `Skip` before selecting a new start with `SeekAsync`. Automatic retries do not discard an undecodable record without an application decision.
 

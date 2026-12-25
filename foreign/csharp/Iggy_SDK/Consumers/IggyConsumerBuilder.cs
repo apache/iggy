@@ -168,6 +168,20 @@ public class IggyConsumerBuilder
     }
 
     /// <summary>
+    ///     Sets the rack, or zone, of the client this builder creates. See <see cref="IggyConsumerConfig.ClientRack" />.
+    ///     Only used when the builder creates its own client. Configure
+    ///     <see cref="Configuration.IggyClientConfigurator.ClientRack" /> on a supplied client instead.
+    /// </summary>
+    /// <param name="clientRack">The rack of the client. Must not be empty or blank.</param>
+    /// <returns>The current instance of <see cref="IggyConsumerBuilder" /> to allow method chaining.</returns>
+    public IggyConsumerBuilder WithClientRack(string clientRack)
+    {
+        Config.ClientRack = clientRack;
+
+        return this;
+    }
+
+    /// <summary>
     ///     The partitions of a standalone consumer. A consumer group reads the assignment of its member.
     /// </summary>
     /// <param name="partitions">The partitions to consume from.</param>
@@ -410,9 +424,9 @@ public class IggyConsumerBuilder
             throw new InvalidOperationException("SendBufferSize must be greater than 0 when set.");
         }
 
-        if (Config.ClientRack is { Length: 0 })
+        if (Config.ClientRack is not null && string.IsNullOrWhiteSpace(Config.ClientRack))
         {
-            throw new InvalidOperationException("ClientRack must not be empty when set.");
+            throw new InvalidOperationException("ClientRack must not be empty or blank when set.");
         }
 
         if (Config.PollOptions is null)

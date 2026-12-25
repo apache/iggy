@@ -104,7 +104,9 @@ public sealed partial class TcpMessageStream
     ///     the primary did not move. Null when the whole read failed, so the caller reads from the primary, and
     ///     <see cref="PausesReplica" /> decides whether the replica is paused. A refusal of the topic or of the user
     ///     pauses only the partitions of <paramref name="targets" /> instead. A stopped or disconnected client and a
-    ///     canceled read end the fetch instead.
+    ///     canceled read end the fetch instead, as does a sign-in or sign-out by the caller since
+    ///     <paramref name="generation" />. A session recovery and a lost connection drop every link, which says
+    ///     nothing of the replica, so the primary path meets them and the replica is not paused.
     /// </summary>
     private async Task<FetchedMessages?> FetchFromReplicaAsync(byte replica, TopicKey key,
         IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, byte[] body, long deadline,
@@ -116,6 +118,17 @@ public sealed partial class TcpMessageStream
             ObjectDisposedException.ThrowIf(_disposed, this);
             connection = _replicaLinks.TryGetValue(replica, out var slot) ? slot.Connection : null;
         }
+        // Resolved before the session is checked, so a sign-in after the check never carries this read.
+        var frame = _consensusSession.Resolve(VsrOperations.ForCode(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        if (_consensusSession.Ended(generation) is { } ended)
+        {
+            throw ended;
+        }
+        if (State == ConnectionState.Disconnected || !_consensusSession.IsBound
+            || generation != _consensusSession.Generation)
+        {
+            return null;
+        }
         // The primary serves the read at once, so a replica whose link is not up is not awaited.
         if (connection is not { IsReady: true })
         {
@@ -123,11 +136,10 @@ public sealed partial class TcpMessageStream
             return null;
         }
 
-        var startedUnder = _consensusSession.Generation;
         var started = Environment.TickCount64;
         var attempt = await connection.SendAttemptAsync(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE, body,
             deadline, deadline, false, token, retryTransient: false,
-            context: new PartitionContext(0, 0, _metadataWatermark));
+            context: new PartitionContext(0, 0, _metadataWatermark), retainedFrame: frame);
         if (attempt.Error is { } failure)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -138,9 +150,9 @@ public sealed partial class TcpMessageStream
             }
             if (IsSessionFailure(failure))
             {
-                ScheduleSessionRecovery(startedUnder);
+                ScheduleSessionRecovery(generation);
             }
-            if (!PausesReplica(failure, startedUnder != _consensusSession.Generation,
+            if (!PausesReplica(failure, generation != _consensusSession.Generation,
                     started >= deadline - ReplyMarginMs))
             {
                 return null;
@@ -176,6 +188,11 @@ public sealed partial class TcpMessageStream
         if (refused.Length > 0)
         {
             _racks.PausePartitions(key, refused, Environment.TickCount64);
+        }
+        if (_consensusSession.Ended(generation) is { } replyEnded)
+        {
+            fetched.Dispose();
+            throw replyEnded;
         }
         return fetched;
     }

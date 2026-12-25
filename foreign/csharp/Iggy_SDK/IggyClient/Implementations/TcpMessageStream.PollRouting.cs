@@ -1016,6 +1016,11 @@ public sealed partial class TcpMessageStream
             if (await ReplicaForAsync(streamId, topicId, fenced, consumer, autoCommit, deadline, token) is { } replica)
             {
                 var replicaLeft = Left();
+                // The replica refuses a fetch without the reply margin, as the primary path refuses to send it.
+                if (replicaLeft.RequestTimeoutUs < DeferredPollOptions.REPLY_MARGIN_US)
+                {
+                    throw PollNotAccepted();
+                }
                 if (await FetchFromReplicaAsync(replica, new TopicKey(streamId, topicId), fenced,
                         TcpContracts.FetchMessages(consumer, streamId, topicId, replicaLeft, count, autoCommit,
                             replicaLeft.MaxBytes, fenced), deadline, generation, token) is { } served)

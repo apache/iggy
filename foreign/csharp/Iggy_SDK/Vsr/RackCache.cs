@@ -273,10 +273,36 @@ internal sealed class RackCache
         {
             return primary;
         }
-        var local = members.Where(node => node != primary && InRack(node, rack)
-            && !(_pausedNodes.TryGetValue(node, out var paused) && now < paused)).ToArray();
-        return local.Length == 0 ? primary : local[partition % (uint)local.Length];
+        var count = 0u;
+        for (var index = 0; index < members.Count; index++)
+        {
+            if (IsLocalReplica(members[index], primary, rack, now))
+            {
+                count++;
+            }
+        }
+        if (count == 0)
+        {
+            return primary;
+        }
+        var pick = partition % count;
+        for (var index = 0; index < members.Count; index++)
+        {
+            if (!IsLocalReplica(members[index], primary, rack, now))
+            {
+                continue;
+            }
+            if (pick == 0)
+            {
+                return members[index];
+            }
+            pick--;
+        }
+        return primary;
     }
+
+    private bool IsLocalReplica(byte node, byte primary, string rack, long now) =>
+        node != primary && InRack(node, rack) && !(_pausedNodes.TryGetValue(node, out var paused) && now < paused);
 
     private bool InRack(byte node, string rack) => _nodes.TryGetValue(node, out var nodeRack) && nodeRack == rack;
 

@@ -540,8 +540,7 @@ public sealed class RackAwareTests
         using var client = await cluster.ConnectAsync();
         var token = TestContext.Current.CancellationToken;
         await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
-        var slots = (SemaphoreSlim)typeof(TcpMessageStream)
-            .GetField("_deferredRequests", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        var slots = DeferredSlots(client);
         for (var held = 1; held < DeferredPollOptions.MAX_PARKED_REQUESTS; held++)
         {
             await slots.WaitAsync(token);
@@ -559,6 +558,107 @@ public sealed class RackAwareTests
         Assert.Equal(2, reply.Sections.Count);
         Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
         Assert.False(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A fetch made before the caller signed out and in again ends once it gets its deferred slot, also when the
+    ///     new session already reads the topic from the replica, so it never reads under the session of the new
+    ///     sign-in.
+    /// </summary>
+    [Fact]
+    public async Task given_a_sign_in_while_a_fetch_waits_for_its_slot_when_admitted_should_end_it_without_reading()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        var slots = DeferredSlots(client);
+        for (var held = 0; held < DeferredPollOptions.MAX_PARKED_REQUESTS; held++)
+        {
+            await slots.WaitAsync(token);
+        }
+
+        var fetch = client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false, NoWait,
+            token);
+        await client.LogoutUserAsync(token);
+        await client.LoginUserAsync("user", "secret", token);
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        Assert.NotNull(await ReplicaLinkAsync(client, 1, token));
+        slots.Release(DeferredPollOptions.MAX_PARKED_REQUESTS);
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => fetch);
+
+        Assert.Equal(VsrError.UNAUTHENTICATED, error.StatusCode);
+        Assert.False(error.FromServer);
+        Assert.Equal(0, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(0, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.True(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A disconnect and a session recovery drop the link of every replica, which says nothing of the replica in
+    ///     the rack, so a read that finds its link gone for either does not pause the replica. The disconnect ends
+    ///     the read, and the recovery leaves it to the primary path.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task given_a_disconnect_or_a_session_recovery_when_reading_from_a_replica_should_not_pause_it(
+        bool recovers)
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        var generation = ((ISessionGenerationProvider)client).SessionGeneration;
+        if (recovers)
+        {
+            await (ValueTask)typeof(TcpMessageStream)
+                .GetMethod("ResetConsensusSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(client, [null, false, null, true, false])!;
+        }
+        else
+        {
+            await client.DisconnectAsync();
+        }
+
+        var targets = Targets(0, 1);
+        var body = TcpContracts.FetchMessages(Consumer.New(4), Stream, Topic, NoWait, 10, false, NoWait.MaxBytes,
+            targets);
+        var fetchFromReplica = typeof(TcpMessageStream)
+            .GetMethod("FetchFromReplicaAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        FetchedMessages? read = null;
+        var error = await Record.ExceptionAsync(async () => read = await (Task<FetchedMessages?>)fetchFromReplica
+            .Invoke(client, [(byte)1, Key, targets, body, Environment.TickCount64 + 5_000, generation, token])!);
+
+        Assert.Null(read);
+        Assert.Equal(recovers ? null : typeof(NotConnectedException), error?.GetType());
+        Assert.Equal(0, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.True(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A fetch left with less than the reply margin once its rack lookups are done ends in the client as the
+    ///     primary path ends it, so the replica neither refuses the read nor gets paused for it.
+    /// </summary>
+    [Fact]
+    public async Task given_a_fetch_left_with_less_than_the_reply_margin_when_reading_from_a_replica_should_not_send_it()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        RacksOf(client).ReleaseNodes();
+        cluster.Lookups = (_, _) => null;
+
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(async () => (await client
+            .FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+                NoWait with { RequestTimeout = TimeSpan.FromMilliseconds(1_200) }, token)).Dispose());
+
+        Assert.Equal(VsrError.TRANSIENT_NOT_ACCEPTED, error.StatusCode);
+        Assert.False(error.FromServer);
+        Assert.Equal(0, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(0, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.True(ReadsFromReplica(client));
     }
 
     /// <summary>
@@ -709,6 +809,15 @@ public sealed class RackAwareTests
 
     private static RackCache RacksOf(TcpMessageStream client) => (RackCache)typeof(TcpMessageStream)
         .GetField("_racks", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+
+    private static SemaphoreSlim DeferredSlots(TcpMessageStream client) => (SemaphoreSlim)typeof(TcpMessageStream)
+        .GetField("_deferredRequests", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+
+    /// <summary>The link to <paramref name="replica" /> once it is up, or null when it failed.</summary>
+    private static Task<VsrConnection?> ReplicaLinkAsync(TcpMessageStream client, byte replica,
+        CancellationToken token) => (Task<VsrConnection?>)typeof(TcpMessageStream)
+        .GetMethod("FindReadyReplicaAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .Invoke(client, [replica, token])!;
 
     /// <summary>
     ///     Makes every cached route of the client look as if its primary was last confirmed that long ago.
