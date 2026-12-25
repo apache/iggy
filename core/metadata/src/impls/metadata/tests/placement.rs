@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::admission::primary_with_clients;
+use super::admission::{FIRST_CLIENT, primary_with_clients};
 use super::topic_options::update_resource_request;
 use super::*;
 use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_request};
@@ -392,6 +392,66 @@ fn given_maintenance_when_extending_should_only_refuse_an_existing_legacy_topic(
     };
     assert!(matches!(extend(0), Err(IggyError::ClusterOperationActive)));
     assert!(extend(9).is_ok());
+}
+
+/// A window lets its node stop, which the next voter group of an open
+/// metadata voter change may not survive, cut or not.
+#[test]
+fn given_an_open_voter_change_when_opening_a_window_on_its_next_group_should_refuse_it() {
+    let mut open = learner_fixture();
+    for partition in 0..2 {
+        partition_mut(&mut open, partition).members = Some(ReplicaSet::new(&[0, 1]).unwrap());
+    }
+    open.placement_index = PlacementIndex::build(&open.items);
+    let removal = resolved_request(
+        20,
+        open.cluster.revision,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 2,
+            primary_node: 0,
+        },
+    );
+    assert_eq!(apply_at(&mut open, &removal, client(20)).code, 0);
+    let mut cancelled = open.clone();
+    let cancel = resolved_request(
+        21,
+        cancelled.cluster.revision,
+        WireClusterAction::CancelOperation { operation_id: 20 },
+    );
+    assert_eq!(apply_at(&mut cancelled, &cancel, client(21)).code, 0);
+    for (streams, node, expected) in [
+        (open.clone(), 0, Err(IggyError::ClusterOperationActive)),
+        (open.clone(), 1, Err(IggyError::ClusterOperationActive)),
+        (open, 2, Ok(Operation::ManageClusterResolved)),
+        (cancelled, 1, Ok(Operation::ManageClusterResolved)),
+    ] {
+        let window = ManageClusterRequest {
+            request_id: 40,
+            expected_revision: streams.cluster.revision,
+            action: WireClusterAction::MaintainNode { node },
+        }
+        .to_bytes();
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+
+        let admitted = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &window,
+            ))
+            .map(|prepare| prepare.header().operation);
+
+        assert_eq!(admitted, expected, "node {node}");
+    }
 }
 
 #[compio::test]

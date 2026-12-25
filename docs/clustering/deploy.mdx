@@ -232,6 +232,8 @@ If the operation stalls, read its [placement status](/docs/sdk/cluster-placement
 
 Make sure the intended first primary can participate. Both the write quorum and the election quorum must remain available. A quorum is the minimum number of voters needed to decide. A replacement can add a spare before removing the old voter. Check the intermediate group too.
 
+A voter in a maintenance window, or one that shuts down, does not count toward the next group, because it could stop right after the cut, so the change waits with `unavailable_voter`. Once the node is back in service, close its window with `iggy cluster cancel <id>` and the change continues.
+
 A spare that has restarted on its disk must hear from every other voter in the new group before it can vote. The primary waits for every target voter to confirm readiness unless the current voters that stay can both commit and elect without the spare. A connected voter that is still catching up cannot count toward that quorum.
 
 For example, voter 2 is down and spare 3 has restarted. A direct promotion of 3 fails with `ClusterMetadataQuorumUnavailable` (15047) even when 3 is online. `iggy cluster replace 2 3` and `iggy cluster redistribute 3` are accepted, but they wait before the voter change and no copy moves. Their placement status reports the blocker `unavailable_voter` with the voter to restore, the metadata primary logs the voters that did not confirm, and the learner logs the voters it needs.

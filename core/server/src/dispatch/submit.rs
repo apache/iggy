@@ -513,7 +513,10 @@ where
             })
         });
         if let Some((target_members, primary_node)) = target {
-            let reachable = shard.probe_metadata_target_voters(&target_members).await;
+            let reachable = shard
+                .probe_metadata_target_voters(&target_members)
+                .await
+                .unwrap_or_default();
             // A view change or a commit during the probe leaves the answer to
             // the ordinary submit, which refuses a backup and replays a commit.
             let still_new = primary_view() == view

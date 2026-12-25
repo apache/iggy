@@ -971,14 +971,14 @@ async fn given_a_target_probe_when_a_heartbeat_or_old_nonce_arrives_should_count
     shard.on_primary_rebalance(stale, Vec::new()).await;
     assert_eq!(futures::poll!(&mut probe), Poll::Pending);
     shard.on_primary_rebalance(answer, Vec::new()).await;
-    assert_eq!(probe.await.confirmed, 0b11);
+    assert_eq!(probe.await.unwrap().confirmed, 0b11);
     let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1]));
     assert_eq!(futures::poll!(&mut next), Poll::Pending);
     shard.on_primary_rebalance(answer, Vec::new()).await;
     shard.bus.now.set(Some(
         shard.bus.monotonic_now() + FRESH_TARGET_PROBE_WAIT + Duration::from_secs(1),
     ));
-    assert_eq!(next.await.confirmed, 0b01);
+    assert_eq!(next.await.unwrap().confirmed, 0b01);
 }
 
 #[compio::test]
@@ -999,8 +999,8 @@ async fn given_a_target_probe_when_the_metadata_view_changes_before_the_replies_
     answer.ready = 1;
     shard.on_primary_rebalance(answer, Vec::new()).await;
     assert_eq!(
-        probe.await.confirmed,
-        0,
+        probe.await,
+        None,
         "evidence gathered across a view change confirms nobody, the primary included"
     );
 }
@@ -1021,7 +1021,7 @@ async fn given_a_target_voter_whose_link_flaps_down_after_answering_ready_should
         }
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
-    assert_eq!(probe.await.confirmed, 0b011);
+    assert_eq!(probe.await.unwrap().confirmed, 0b011);
     shard.bus.links_down.set(0);
     let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
     assert_eq!(futures::poll!(&mut next), Poll::Pending);
@@ -1034,7 +1034,7 @@ async fn given_a_target_voter_whose_link_flaps_down_after_answering_ready_should
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
     assert_eq!(
-        next.await.confirmed,
+        next.await.unwrap().confirmed,
         0b111,
         "a fresh round after the link returns confirms it again"
     );
@@ -1076,7 +1076,7 @@ async fn given_a_fenced_learner_when_a_source_voter_disconnects_after_its_answer
         fenced.nonce |= super::super::metadata_target::FENCED_ENTRY;
         shard.on_primary_rebalance(fenced, Vec::new()).await;
 
-        let voters = probe.await;
+        let voters = probe.await.unwrap();
 
         assert_eq!(voters.confirmed, expected, "down {links_down:#b}");
         assert_eq!(
@@ -1098,7 +1098,7 @@ async fn given_two_targets_when_both_were_probed_should_keep_a_result_for_each()
         answer.kind = PrimaryRebalanceKind::MetadataReply;
         answer.ready = 1;
         shard.on_primary_rebalance(answer, Vec::new()).await;
-        assert_eq!(probe.await.confirmed, 1 | 1 << target[1]);
+        assert_eq!(probe.await.unwrap().confirmed, 1 | 1 << target[1]);
     }
     let kept: Vec<(u32, u32)> = shard
         .metadata_target_probes()
@@ -1121,7 +1121,85 @@ async fn given_a_two_voter_target_when_the_backup_cannot_contact_its_peer_should
     let reply = backup.bus.sent.borrow().last().unwrap().1;
     assert_eq!(reply.ready, 0);
     primary.on_primary_rebalance(reply, Vec::new()).await;
-    assert_eq!(round.await.confirmed, 1);
+    assert_eq!(round.await.unwrap().confirmed, 1);
+}
+
+/// A backup that has not applied the newest maintenance window answers
+/// ready, so the primary drops the voters in a window, itself included, by
+/// its own commits. One that shuts down drops itself.
+#[compio::test]
+async fn given_a_target_voter_that_may_stop_when_probing_should_confirm_only_the_others() {
+    for (maintained, primary_leaving, expected) in [
+        (None, false, 0b011),
+        (Some(1), false, 0b001),
+        (Some(0), false, 0b010),
+        (None, true, 0b010),
+    ] {
+        let (primary, _inbox) = owner();
+        if let Some(node) = maintained {
+            primary
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .seed_maintenance(node, 0b111, 100);
+        }
+        if primary_leaving {
+            primary.begin_primary_handoff();
+        }
+        let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1]));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let mut answer = primary.bus.sent.borrow().last().unwrap().1;
+        answer.replica = 1;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        primary.on_primary_rebalance(answer, Vec::new()).await;
+
+        assert_eq!(
+            round.await.map(|voters| voters.confirmed),
+            Some(expected),
+            "maintained {maintained:?}, primary leaving {primary_leaving}"
+        );
+    }
+}
+
+/// Only the primary reads the maintenance windows. A backup refuses a target
+/// only while it shuts down.
+#[compio::test]
+async fn given_a_backup_in_a_maintenance_window_when_probed_should_refuse_only_while_it_shuts_down()
+{
+    for (maintained, leaving, ready) in [
+        (false, false, 1),
+        (true, false, 1),
+        (false, true, 0),
+        (true, true, 0),
+    ] {
+        let (primary, _inbox) = owner();
+        let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1]));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let probe = primary.bus.sent.borrow().last().unwrap().1;
+        let (backup, _backup_inbox) =
+            owner_at::<PingPongSuperblock>(None, 1, REPLICAS, METADATA_VIEW);
+        if maintained {
+            backup
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .seed_maintenance(1, 0b111, 100);
+        }
+        if leaving {
+            backup.begin_primary_handoff();
+        }
+
+        backup.on_primary_rebalance(probe, Vec::new()).await;
+
+        let reply = backup.bus.sent.borrow().last().unwrap().1;
+        assert_eq!(
+            reply.ready, ready,
+            "maintained {maintained}, leaving {leaving}"
+        );
+    }
 }
 
 #[compio::test]
@@ -1227,7 +1305,7 @@ async fn given_a_fenced_learner_when_a_connected_source_voter_is_behind_should_n
             primary.on_primary_rebalance(answer, Vec::new()).await;
         }
         assert_eq!(
-            round.await.confirmed,
+            round.await.unwrap().confirmed,
             expected,
             "source voter 2 caught up: {caught_up}"
         );
@@ -1255,7 +1333,7 @@ async fn given_overlapping_target_probes_when_running_should_serialize_and_prese
         answer.ready = 1;
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
-    assert_eq!(first.await.confirmed, 0b111);
+    assert_eq!(first.await.unwrap().confirmed, 0b111);
 
     assert_eq!(futures::poll!(&mut second), Poll::Pending);
     assert!(shard.bus.sent.borrow().len() > first_sent);
@@ -1268,7 +1346,7 @@ async fn given_overlapping_target_probes_when_running_should_serialize_and_prese
         answer.ready = 1;
         shard.on_primary_rebalance(answer, Vec::new()).await;
     }
-    assert_eq!(second.await.confirmed, 0b111);
+    assert_eq!(second.await.unwrap().confirmed, 0b111);
 }
 
 #[compio::test]

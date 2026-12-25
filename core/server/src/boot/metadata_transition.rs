@@ -96,6 +96,9 @@ pub struct MetadataTransitionDriver {
     cut_wait: Cell<Option<(u64, Instant)>>,
     /// The target voters this removed node waits for before it stops.
     target_wait: RefCell<Option<TargetWait>>,
+    /// The transition whose cut this primary holds, and the target voters it
+    /// last logged as missing.
+    held_cut: Cell<Option<(u64, u32)>>,
 }
 
 /// A removed voter that keeps running until enough target voters entered.
@@ -187,6 +190,7 @@ impl MetadataTransitionDriver {
             occupants: RefCell::new(None),
             cut_wait: Cell::new(None),
             target_wait: RefCell::new(None),
+            held_cut: Cell::new(None),
         }
     }
 
@@ -281,8 +285,13 @@ impl MetadataTransitionDriver {
                 BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op
             ) && record.target.members.contains(&self.node);
             let step = self.next_step(cluster, record, &local);
-            let target_check = matches!(step, MetadataStep::Cut(_))
-                .then(|| (record.target.members.clone(), record.primary_node));
+            let target_check = matches!(step, MetadataStep::Cut(_)).then(|| {
+                (
+                    record.target.members.clone(),
+                    record.primary_node,
+                    cluster.maintained_nodes(),
+                )
+            });
             self.trace_step(record, &local, &step);
             Some((record.operation_id, recover_storage, target_check, step))
         });
@@ -306,18 +315,10 @@ impl MetadataTransitionDriver {
                 if !self.report_due(operation_id, &report, now) {
                     return false;
                 }
-                if let Some((target_members, primary_node)) = target_check {
-                    let voters = shard.probe_metadata_target_voters(&target_members).await;
-                    if let Err(error) =
-                        metadata_target_quorum_check(&target_members, primary_node, voters)
-                    {
-                        warn!(
-                            operation_id,
-                            %error,
-                            "holding metadata cut for transition {operation_id}: target quorum unavailable"
-                        );
-                        return false;
-                    }
+                if let Some(target) = target_check
+                    && !self.cut_target_ready(shard, operation_id, target).await
+                {
+                    return false;
                 }
                 submit_cut(metadata, &report, operation_id).await;
                 false
@@ -359,6 +360,54 @@ impl MetadataTransitionDriver {
                 true
             }
         }
+    }
+
+    /// Whether the next voter group of `operation_id` can take its cut now:
+    /// `members` with first primary `primary_node`, of which `maintained` are
+    /// in a maintenance window. Logs each new set of missing voters once.
+    async fn cut_target_ready<B, J, S, M, T, SB>(
+        &self,
+        shard: &IggyShard<B, J, S, M, T, SB>,
+        operation_id: u64,
+        (members, primary_node, maintained): (Vec<u8>, u8, u32),
+    ) -> bool
+    where
+        B: MessageBus + Clone + 'static,
+        J: JournalHandle,
+        J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        T: ShardsTable,
+        SB: SuperblockStore,
+    {
+        let Some(voters) = shard.probe_metadata_target_voters(&members).await else {
+            return false;
+        };
+        let Err(error) = metadata_target_quorum_check(&members, primary_node, voters) else {
+            self.held_cut.set(None);
+            return true;
+        };
+        if self.should_log_held_cut(operation_id, error.unavailable_nodes()) {
+            let maintained_members: Vec<u8> = error
+                .missing_members
+                .iter()
+                .copied()
+                .filter(|node| maintained & node_mask(&[*node]) != 0)
+                .collect();
+            warn!(
+                operation_id,
+                %error,
+                ?maintained_members,
+                "holding metadata cut for transition {operation_id}: target quorum unavailable. Missing voters in a maintenance window: {maintained_members:?}"
+            );
+        }
+        false
+    }
+
+    /// Whether the cut of `operation_id` misses other voters than those last
+    /// logged, so the primary names a lasting shortfall once and not on
+    /// every report.
+    fn should_log_held_cut(&self, operation_id: u64, missing: u32) -> bool {
+        self.held_cut.replace(Some((operation_id, missing))) != Some((operation_id, missing))
     }
 
     /// Whether to ask the awaited target voters for their epoch now. Logs the
@@ -1848,6 +1897,26 @@ mod tests {
                 "{label}: reauthorized at the same next epoch"
             );
         }
+    }
+
+    #[test]
+    fn given_a_held_cut_when_the_same_voters_stay_missing_should_log_them_once() {
+        let node = driver(0, None);
+        assert!(node.should_log_held_cut(20, 1 << 7));
+        assert!(!node.should_log_held_cut(20, 1 << 7), "the same voters");
+        assert!(
+            node.should_log_held_cut(20, 1 << 7 | 1 << 31),
+            "another voter"
+        );
+        assert!(
+            node.should_log_held_cut(21, 1 << 7 | 1 << 31),
+            "another transition"
+        );
+        node.held_cut.set(None);
+        assert!(
+            node.should_log_held_cut(21, 1 << 7 | 1 << 31),
+            "missing again after a cut check passed"
+        );
     }
 
     fn driver(node: u8, recorded: Option<MetadataBootstrap>) -> MetadataTransitionDriver {

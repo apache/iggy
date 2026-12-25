@@ -562,20 +562,24 @@ fn given_a_stopping_voter_when_another_voter_is_removed_should_hold_the_cut_unti
                 primary_node: 0,
             },
         );
-        for shard in &sim.replicas[2].shards {
-            shard.begin_primary_handoff();
+        if !maintained {
+            for shard in &sim.replicas[2].shards {
+                shard.begin_primary_handoff();
+            }
         }
         for _ in 0..1000 {
             sim.step();
         }
+        let phase =
+            |sim: &Simulator| streams(sim, 0).cluster_state().metadata_transitions[&removal].phase;
         assert_eq!(
-            streams(&sim, 0).cluster_state().metadata_transitions[&removal].phase,
+            phase(&sim),
             consensus::BootstrapPhase::Authorized,
             "seed {seed}"
         );
 
         sim.replica_crash(2);
-        let _created = commit_write(
+        let created = commit_write(
             &mut sim,
             client.client_id(),
             0,
@@ -584,6 +588,18 @@ fn given_a_stopping_voter_when_another_voter_is_removed_should_hold_the_cut_unti
         sim.replica_restart(2);
         drive_membership(&sim, 2);
         if let Some(operation_id) = window {
+            wait(&mut sim, |sim| {
+                sim.metadata_consensus(2)
+                    .is_some_and(|group| group.commit_min() >= created)
+            });
+            for _ in 0..2000 {
+                sim.step();
+            }
+            assert_eq!(
+                phase(&sim),
+                consensus::BootstrapPhase::Authorized,
+                "a voter back in its window still holds the cut, seed {seed}"
+            );
             let _closed = manage(
                 &mut sim,
                 &client,
@@ -650,10 +666,10 @@ fn given_an_evacuation_waiting_for_its_voter_change_when_cancelled_should_keep_t
     }
 }
 
-/// A metadata primary in maintenance hands its lead past a voter whose
-/// removal is under way, which would have to hand it on again.
+/// A metadata primary that leaves hands its lead past a voter whose removal
+/// is under way, which would have to hand it on again.
 #[test]
-fn given_a_voter_being_removed_when_a_maintained_primary_hands_off_should_pass_it_over() {
+fn given_a_voter_being_removed_when_a_leaving_primary_hands_off_should_pass_it_over() {
     let (mut sim, client) = undriven_voters(24608);
     assert_eq!(sim.metadata_primary_index(), Some(0));
     let removal = manage(
@@ -665,11 +681,11 @@ fn given_a_voter_being_removed_when_a_maintained_primary_hands_off_should_pass_i
             primary_node: 2,
         },
     );
-    let _window = manage(
+    let _evacuation = manage(
         &mut sim,
         &client,
         101,
-        WireClusterAction::MaintainNode { node: 0 },
+        WireClusterAction::EvacuateNode { node: 0 },
     );
 
     wait(&mut sim, |sim| {

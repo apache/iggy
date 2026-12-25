@@ -1544,6 +1544,29 @@ impl ClusterState {
         Ok(())
     }
 
+    /// Refuse a maintenance window on a voter of the next group of the open
+    /// metadata voter change. The cut probe counts no node in a window, but a
+    /// window opened after that probe lets a voter stop that the next group
+    /// needs, and once the cut commits the change cannot be cancelled.
+    pub(crate) fn admit_maintenance(
+        &self,
+        request: &ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        let WireClusterAction::MaintainNode { node } = request.action else {
+            return Ok(());
+        };
+        if request.expected_revision != self.revision || self.has_request(request.request_id) {
+            return Ok(());
+        }
+        if self
+            .metadata_transition()
+            .is_some_and(|transition| transition.target.members.contains(&node))
+        {
+            return Err(IggyError::ClusterOperationActive);
+        }
+        Ok(())
+    }
+
     /// Check that `spare` can replace `node`.
     fn admit_spare(
         &self,

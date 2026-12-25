@@ -195,6 +195,10 @@ where
         Ok(prepare)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one flat sequence of admission checks, each for one kind of cluster change"
+    )]
     fn project_manage_cluster(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -243,6 +247,9 @@ where
         let mut request = request;
         self.upgrade_legacy_manage_action(&mut request);
         self.refuse_during_origin_recovery(&request)?;
+        self.mux_stm
+            .streams()
+            .read(|inner| inner.cluster.admit_maintenance(&request))?;
         self.redirect_placement_cancel(&mut request)?;
         let roster = self
             .static_roster

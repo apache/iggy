@@ -305,12 +305,12 @@ where
             }) else {
                 return false;
             };
-            let live = self.probe_metadata_target_voters(&members).await;
+            let Some(live) = self.probe_metadata_target_voters(&members).await else {
+                self.discard_placement_step(report);
+                return false;
+            };
             if let Err(shortfall) = metadata_target_quorum_check(&members, next, live) {
-                // The primary confirms itself unless the probe was cut short.
-                if live.confirmed != 0 {
-                    self.log_target_shortfall(*operation_id, &shortfall);
-                }
+                self.log_target_shortfall(*operation_id, &shortfall);
                 self.discard_placement_step(report);
                 return false;
             }
@@ -749,6 +749,44 @@ mod tests {
         shard.on_primary_rebalance(answer, Vec::new()).await;
         assert!(probed.await);
         assert_eq!(logged(&shard), BTreeMap::new());
+    }
+
+    /// A primary in a maintenance window does not confirm itself, so a probe
+    /// that no target voter answers ends with nothing confirmed. That is a
+    /// shortfall too, not a probe that was cut short.
+    #[compio::test]
+    async fn given_a_maintained_primary_when_no_target_voter_answers_should_log_the_shortfall() {
+        const WINDOW: u64 = 53;
+        let (mut shard, _inbox) = owner();
+        let mut inner = leaving_voter(false);
+        let _: Option<PlacementRecord> = inner.cluster.placements.insert(
+            WINDOW,
+            PlacementRecord {
+                operation_id: WINDOW,
+                request_id: 3,
+                static_roster: 0b111,
+                kind: PlacementKind::Maintain { node: 0 },
+                phase: PlacementPhase::Maintaining,
+                revision: WINDOW,
+                inflight: BTreeSet::new(),
+                moves_started: 0,
+                moves_completed: 0,
+                moves_abandoned: 0,
+                created_at_us: 0,
+            },
+        );
+        install(&mut shard, inner);
+
+        let lost = voter_step();
+        let mut probed = pin!(shard.placement_step_current(&lost));
+        assert_eq!(futures::poll!(&mut probed), Poll::Pending);
+        advance(&shard, PROBE_TIMEOUT);
+
+        assert!(!probed.await);
+        assert_eq!(
+            shard.placement_coordinator.borrow().missing_voters,
+            BTreeMap::from([(OPERATION, vec![0, SOURCE])])
+        );
     }
 
     /// Node 2 leaves the metadata voters 0 to 2, after a cancelled voter
