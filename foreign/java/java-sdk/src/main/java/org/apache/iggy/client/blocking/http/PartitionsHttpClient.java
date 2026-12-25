@@ -21,6 +21,7 @@ package org.apache.iggy.client.blocking.http;
 
 import org.apache.hc.core5.http.message.BasicNameValuePair;
 import org.apache.iggy.client.blocking.PartitionsClient;
+import org.apache.iggy.client.internal.SegmentDeletion;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.Partition;
@@ -59,6 +60,16 @@ class PartitionsHttpClient implements PartitionsClient {
                 new BasicNameValuePair("partitions_count", partitionsCount.toString()));
         httpClient.execute(request);
         sendContexts.clear();
+    }
+
+    @Override
+    public void deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        SegmentDeletion.validate(partitionId, segmentsCount);
+        var request = httpClient.prepareDeleteRequest(
+                STREAMS + "/" + PathSegment.encode(streamId, "Stream id") + TOPICS + "/"
+                        + PathSegment.encode(topicId, "Topic id") + PARTITIONS + "/" + partitionId,
+                new BasicNameValuePair("segments_count", segmentsCount.toString()));
+        httpClient.executeUnrepeatable(request, InternalHttpClient.WriteRetry.NEVER);
     }
 
     @Override

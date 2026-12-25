@@ -33,7 +33,6 @@
 //! tiered partition, and stays behind its group until then.
 
 pub use crate::free_space::TransferSlot;
-
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::{PartitionIoQuiescence, ReadWindow};
 use crate::journal::RepairTailLease;
@@ -42,7 +41,6 @@ use crate::partition_storage::{read_revision_record, write_revision_record};
 #[cfg(test)]
 use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
-
 use crate::segment_anchor::ANCHOR_SUFFIX;
 use crate::segment_chain::{
     CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentHasher, SegmentHashes, SegmentRecord,
@@ -54,7 +52,6 @@ use crate::types::OFFSETS_DIR;
 use compio::io::AsyncWriteAtExt;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
-
 use consensus::{
     ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
 };
@@ -71,15 +68,12 @@ use iggy_binary_protocol::{
     batch::BatchProducer, requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::ConsumerKind;
-
+use server_common::DISK_USAGE;
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
-
 use server_common::send_messages::decode_batch_slice;
-
-use server_common::DISK_USAGE;
 use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -113,8 +107,12 @@ pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
 pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
+/// Unactivated partition checkpoint carrying extended handover decisions.
+pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 /// Version written once the release level has been activated.
-pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
+pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
+/// Transfer of an empty tail with a reserved append position.
+pub const CONSUMER_OFFSETS_RESERVATION_VERSION: u8 = 13;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -679,13 +677,15 @@ pub(crate) struct ConsumerOffsetsWire {
     /// Checksum of the prepare at the offer's committed operation.
     pub prepare_checksum: Option<u128>,
     pub checkpoint_prepare: Vec<u8>,
-    /// The origin group's message-offset frontier: the offset the NEXT
-    /// append will mint, `0` for a partition that never appended. Segments
+    /// The origin group's committed message-offset frontier, `0` for a
+    /// partition that never committed a message. Segments
     /// alone cannot carry this -- retention can GC every sealed segment
     /// while the counter stands at N, and installing such an offer without
     /// this field would restart the receiver's offset space at 0, forking
     /// every future batch stamp from the rest of the group.
     pub next_offset: u64,
+    /// A durable append position above the committed frontier of an empty tail.
+    pub reserved_append_offset: Option<u64>,
     /// The op of the committed delete that left every offset kind empty, `0`
     /// when the origin knows of none. It lets a receiver that applied less
     /// than that op accept an empty table that a delete emptied. A donor whose
@@ -794,6 +794,8 @@ pub enum ConsumerOffsetsWireError {
     InvalidStateMachines(SnapshotDecodeError),
     /// The release floor disagrees with the artifact version or exceeds its metadata frontier.
     InvalidActivationFloor,
+    /// The reservation does not name the next append of an empty history.
+    InvalidAppendReservation,
 }
 
 impl From<Truncated> for ConsumerOffsetsWireError {
@@ -874,6 +876,12 @@ impl fmt::Display for ConsumerOffsetsWireError {
                 write!(
                     f,
                     "consumer offset artifact release version differs from its activation floor"
+                )
+            }
+            Self::InvalidAppendReservation => {
+                write!(
+                    f,
+                    "invalid reserved append position in consumer-offsets artifact"
                 )
             }
         }
@@ -2247,6 +2255,14 @@ pub(crate) struct PendingInstall {
     disposition: InstallDisposition,
 }
 
+impl PendingInstall {
+    fn append_start(&self) -> u64 {
+        self.offsets_wire
+            .reserved_append_offset
+            .unwrap_or(self.next_offset)
+    }
+}
+
 enum InstallDisposition {
     Prepared,
     Backup,
@@ -3178,7 +3194,7 @@ fn retry_checkpoint_bytes(
     bytes.extend_from_slice(&group.to_le_bytes());
     bytes.extend_from_slice(&incarnation.to_le_bytes());
     bytes.extend_from_slice(&through_op.to_le_bytes());
-    bytes.extend_from_slice(&wire.encode());
+    bytes.extend_from_slice(&wire.encode_for_checkpoint());
     bytes.extend_from_slice(&state_artifact_checksum(&bytes).to_le_bytes());
     bytes
 }

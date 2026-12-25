@@ -21,6 +21,7 @@ import { deserializeToStream } from './stream.utils.js';
 import { serializeOptions, type OptionEntry } from '../options.utils.js';
 import { HeaderValue } from '../message/header.utils.js';
 import { EncryptionKeySource } from './stream-options.js';
+import { DeserializeError } from '../error.utils.js';
 
 /** The fixed part of a stream record, before the two options blocks. */
 type StreamFields = {
@@ -155,6 +156,21 @@ describe('deserializeToStream', () => {
     assert.equal(stream.encryptionKeyFingerprint, 'ee55');
   });
 
+  it('takes the explicit value when both blocks carry the same key', () => {
+    // The server writes each key into one block only, so no real response looks
+    // like this. The case is here to pin the tie-break the two decoders share,
+    // which they resolved in opposite directions before.
+    const record = streamRecord(
+      ORDERS,
+      [{ key: 'encryption_key_source', value: HeaderValue.String(EncryptionKeySource.Stream) }],
+      [{ key: 'encryption_key_source', value: HeaderValue.String(EncryptionKeySource.Server) }]
+    );
+
+    const { data: stream } = deserializeToStream(record);
+
+    assert.equal(stream.encryptionKeySource, EncryptionKeySource.Stream);
+  });
+
   it('counts the name in bytes, not characters', () => {
     const record = streamRecord({ ...ORDERS, name: 'caf\u00e9' });
 
@@ -163,5 +179,51 @@ describe('deserializeToStream', () => {
     assert.equal(stream.name, 'caf\u00e9');
     // Four characters, five UTF-8 bytes
     assert.equal(bytesRead, 33 + 5 + 4 + 4);
+  });
+
+  it('rejects a record cut anywhere before its last byte', () => {
+    const record = streamRecord(ORDERS);
+
+    // From 1: a zero-length buffer takes the "does not exist" branch instead.
+    for (let length = 1; length < record.length; length++)
+      assert.throws(
+        () => deserializeToStream(record.subarray(0, length)),
+        DeserializeError,
+        `accepted a ${length}-byte prefix`
+      );
+  });
+
+  it('rejects a pos that starts past the end of the buffer', () => {
+    const record = streamRecord(ORDERS);
+
+    assert.throws(
+      () => deserializeToStream(record, record.length + 1),
+      DeserializeError
+    );
+  });
+
+  it('rejects a record carrying real options, cut anywhere before its last byte', () => {
+    // A record with empty blocks can only be cut inside a 4-byte length prefix,
+    // so it never reaches the cut-inside-the-block path.
+    const record = streamRecord(ORDERS, [], [
+      { key: 'encryption_key_source', value: HeaderValue.String(EncryptionKeySource.Server) }
+    ]);
+
+    for (let length = 1; length < record.length; length++)
+      assert.throws(
+        () => deserializeToStream(record.subarray(0, length)),
+        DeserializeError,
+        `accepted a ${length}-byte prefix`
+      );
+  });
+
+  it('names the stream, not its options, when the cut lands inside the name', () => {
+    const record = streamRecord(ORDERS);
+
+    // 35 clears the 33-byte fixed part but falls short of the 6-byte name.
+    assert.throws(
+      () => deserializeToStream(record.subarray(0, 35)),
+      /cannot deserialize stream/
+    );
   });
 });

@@ -41,9 +41,9 @@ use crate::error::ObjectStoreError;
 #[cfg(unix)]
 use crate::store::FilesystemRevision;
 use crate::store::{
-    DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN, ObjectMeta,
-    ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome, validate_delete,
-    validate_key, validate_metadata, validate_prefix, validate_range,
+    DeleteFailure, DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN,
+    ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome,
+    validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
 };
 
 use header::{Etag, Header, HeaderError, MAX_HEADER_LEN, PendingHeader};
@@ -513,6 +513,48 @@ impl ObjectStore for FsStore {
         Duration::from_secs(size.div_ceil(VERIFICATION_BYTES_PER_SECOND))
     }
 
+    async fn head_verified_indexed(
+        &self,
+        log_key: &str,
+        index_key: &str,
+        size: u64,
+        check: &dyn IndexedLogCheck,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        validate_key(log_key)?;
+        validate_key(index_key)?;
+        let result = async {
+            let (log, index) =
+                futures::try_join!(self.open_object(log_key), self.open_object(index_key))?;
+            if log.header.body_len != size {
+                return Err(ObjectStoreError::Malformed(format!(
+                    "{log_key:?}: unexpected body length"
+                )));
+            }
+            let mut walk = IndexWalk::new(index_key, &index, check, size)?;
+            log.verify_body_chunks(log_key, async |offset, bytes| {
+                walk.accept(offset, bytes).await
+            })
+            .await?;
+            // Resolve both names again, holding both original files open.
+            let (current_log, current_index) =
+                futures::try_join!(self.open_object(log_key), self.open_object(index_key))?;
+            for (key, original, current) in [
+                (log_key, &log, &current_log),
+                (index_key, &index, &current_index),
+            ] {
+                if !original.same_version(current) {
+                    return Err(ObjectStoreError::Contended {
+                        key: key.to_owned(),
+                    });
+                }
+            }
+            Ok(Some((current_log.into_meta(), current_index.into_meta())))
+        }
+        .await;
+        self.clean_up();
+        result
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         validate_delete(keys)?;
         self.clean_up();
@@ -573,13 +615,124 @@ impl ObjectStore for FsStore {
     }
 }
 
+struct IndexWalk<'a, 'store> {
+    key: &'a str,
+    index: &'a OpenObject<'store>,
+    check: &'a dyn IndexedLogCheck,
+    log_size: u64,
+    entries: Bytes,
+    next_entry: usize,
+    read_through: u64,
+    previous: Vec<u8>,
+    tail: Vec<u8>,
+    split_header: Vec<u8>,
+}
+
+impl<'a, 'store> IndexWalk<'a, 'store> {
+    fn new(
+        key: &'a str,
+        index: &'a OpenObject<'store>,
+        check: &'a dyn IndexedLogCheck,
+        log_size: u64,
+    ) -> Result<Self, ObjectStoreError> {
+        let size = index.header.body_len;
+        let entry_len = check.entry_len();
+        if !(1..=WRITE_LEN).contains(&entry_len)
+            || !(1..=WRITE_LEN).contains(&check.header_len())
+            || size == 0
+            || !size.is_multiple_of(entry_len as u64)
+            || size > check.index_read_bound(log_size)
+        {
+            return Err(invalid_pair(key));
+        }
+        Ok(Self {
+            key,
+            index,
+            check,
+            log_size,
+            entries: Bytes::new(),
+            next_entry: 0,
+            read_through: 0,
+            previous: Vec::new(),
+            tail: Vec::new(),
+            split_header: Vec::new(),
+        })
+    }
+
+    async fn accept(&mut self, offset: u64, log: &[u8]) -> Result<(), ObjectStoreError> {
+        let entry_len = self.check.entry_len();
+        let header_len = self.check.header_len();
+        let through = offset + log.len() as u64;
+        loop {
+            if self.next_entry == self.entries.len() {
+                if self.read_through == self.index.header.body_len {
+                    return Ok(());
+                }
+                let chunk = (WRITE_LEN / entry_len * entry_len) as u64;
+                let end = self
+                    .read_through
+                    .saturating_add(chunk)
+                    .min(self.index.header.body_len);
+                self.entries = self.index.read(self.key, self.read_through..end).await?;
+                self.read_through = end;
+                self.next_entry = 0;
+            }
+            let entry = &self.entries[self.next_entry..self.next_entry + entry_len];
+            let previous = (!self.previous.is_empty()).then_some(self.previous.as_slice());
+            let position = self
+                .check
+                .position(previous, entry)
+                .ok_or_else(|| invalid_pair(self.key))?;
+            let end = position
+                .checked_add(header_len as u64)
+                .filter(|end| *end <= self.log_size)
+                .ok_or_else(|| invalid_pair(self.key))?;
+            if end > through {
+                break;
+            }
+            let header_end = end
+                .checked_sub(offset)
+                .and_then(|len| usize::try_from(len).ok())
+                .filter(|len| *len != 0)
+                .ok_or_else(|| invalid_pair(self.key))?;
+            let header = if position < offset {
+                // The preceding checksum chunk ended inside this header.
+                let start = usize::try_from(offset - position)
+                    .ok()
+                    .and_then(|len| self.tail.len().checked_sub(len))
+                    .ok_or_else(|| invalid_pair(self.key))?;
+                self.split_header.clear();
+                self.split_header.extend_from_slice(&self.tail[start..]);
+                self.split_header.extend_from_slice(&log[..header_end]);
+                &self.split_header
+            } else {
+                &log[header_end - header_len..header_end]
+            };
+            if !self.check.matches(entry, header) {
+                return Err(invalid_pair(self.key));
+            }
+            self.previous.clear();
+            self.previous.extend_from_slice(entry);
+            self.next_entry += entry_len;
+        }
+        self.tail.clear();
+        self.tail
+            .extend_from_slice(&log[log.len().saturating_sub(header_len - 1)..]);
+        Ok(())
+    }
+}
+
+fn invalid_pair(key: &str) -> ObjectStoreError {
+    ObjectStoreError::Malformed(format!("{key:?}: index does not describe its log"))
+}
+
 impl OpenObject<'_> {
     fn same_version(&self, other: &Self) -> bool {
         #[cfg(unix)]
         if self.revision != other.revision {
             return false;
         }
-        self.header.etag == other.header.etag && self.last_modified == other.last_modified
+        self.header == other.header && self.last_modified == other.last_modified
     }
 
     fn into_meta(self) -> ObjectMeta {
@@ -599,6 +752,14 @@ impl OpenObject<'_> {
     /// The checksum in the header describes the upload. Verify the body of
     /// this same file, in bounded reads, before a caller relies on it.
     async fn verify_body(&self, key: &str) -> Result<(), ObjectStoreError> {
+        self.verify_body_chunks(key, async |_, _| Ok(())).await
+    }
+
+    async fn verify_body_chunks(
+        &self,
+        key: &str,
+        mut accept: impl AsyncFnMut(u64, &[u8]) -> Result<(), ObjectStoreError>,
+    ) -> Result<(), ObjectStoreError> {
         let mut checksum = 0;
         let body_len = self.header.body_len;
         let cached = usize::try_from(self.header.len)
@@ -608,6 +769,7 @@ impl OpenObject<'_> {
             && bytes.len() as u64 == body_len
         {
             checksum = crc32c::crc32c(bytes);
+            accept(0, bytes).await?;
         } else {
             let capacity = usize::try_from(body_len)
                 .unwrap_or(WRITE_LEN)
@@ -625,6 +787,7 @@ impl OpenObject<'_> {
                     .into();
                 read.map_err(|error| io_error(key, "reading", &error))?;
                 checksum = crc32c::crc32c_append(checksum, &bytes);
+                accept(offset, &bytes).await?;
                 buffer = bytes.into_inner();
                 buffer.clear();
                 offset += len as u64;

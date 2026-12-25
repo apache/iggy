@@ -24,12 +24,14 @@ declare(strict_types=1);
 namespace Iggy\Conformance;
 
 use Iggy\AutoCommit;
+use Iggy\Checkpoint;
 use Iggy\CommitAfter;
 use Iggy\CommitEvery;
 use Iggy\CommitPolicy;
 use Iggy\MetadataChangeCursor;
 use Iggy\MetadataChangeStart;
 use Iggy\MetadataCurrentPageToken;
+use Iggy\PolledMessages;
 use Iggy\PollingStrategy;
 use Iggy\SendMessage;
 use Iggy\UserHeader;
@@ -74,6 +76,20 @@ function consumer_identity(array $value): array
         'group' => [$id, true],
         default => throw new Failure("unknown consumer kind {$kind}"),
     };
+}
+
+/**
+ * The checkpoint of a message by its index in the last poll of the client. The SDK makes a
+ * checkpoint only for a message that it polled.
+ */
+function checkpoint(?PolledMessages $lastPoll, int $message): Checkpoint
+{
+    if ($lastPoll === null) {
+        throw new Failure('the client has no poll_messages answer to take a checkpoint from');
+    }
+
+    return $lastPoll->checkpointAt($message)
+        ?? throw new Failure("the last poll_messages answer of the client has no message {$message}");
 }
 
 function strategy(array|string $value): PollingStrategy

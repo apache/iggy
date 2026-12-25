@@ -15,13 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::checkpoint_policy::reboot_into;
 use super::linked_append::{hand_over, origin_batch};
 use super::peer_log::polled;
 use super::*;
 use crate::inspection::{builtin_state_machines, recovered_import_end};
 use crate::migration_import::{ImportFenceTarget, StoredOffsets};
+use crate::migration_seal::{MIGRATION_SEAL, MigrationSealTarget};
 use crate::partition_storage::clamp_consumer_offsets;
+use crate::producer_state::{PRODUCERS_MAX, ProducerAdmission, ProducerBatch, ProducerEntry};
 use crate::{LinkedAppendError, LinkedGap};
+use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS;
 use iggy_common::PollingStrategy;
 
@@ -543,6 +547,166 @@ async fn given_an_empty_import_when_transferring_should_keep_offsets_before_and_
     }
 }
 
+/// An import that ends on an emptied source inherits its next offset with no
+/// message to carry it. A reboot from the WAL suffix or from a checkpoint
+/// keeps that floor for the first client append.
+#[compio::test]
+async fn given_an_empty_import_fenced_at_a_nonzero_floor_when_the_partition_reboots_should_append_at_the_floor()
+ {
+    for checkpointed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut partition) = wal_import_partition(root.path(), 0, 1).await;
+        let created_revision = partition.created_revision();
+        let target = fence_durably(&mut partition, 41).await;
+        if checkpointed {
+            Rc::clone(partition.persistence.as_ref().unwrap()).request_checkpoint();
+            assert!(run_checkpoint(&mut partition, &config).await.is_some());
+            assert_eq!(
+                partition.durable_import_fence().map(|record| record.target),
+                Some(target)
+            );
+        }
+        drop(partition);
+
+        let (rebooted, _) = recording_partition_at(0, 1);
+        let mut rebooted = import_partition(rebooted);
+        rebooted.register_builtin_state_machines().unwrap();
+        let mut rebooted = Box::pin(reboot_into(&config, created_revision, rebooted)).await;
+        commit_all(&mut rebooted).await;
+        assert_eq!(
+            rebooted.import_fence().map(|record| record.target),
+            Some(target),
+            "checkpointed {checkpointed}"
+        );
+        assert_eq!(
+            rebooted.migration_start_offset(),
+            41,
+            "checkpointed {checkpointed}"
+        );
+        assert_eq!(
+            rebooted.migration_end_offset(),
+            41,
+            "checkpointed {checkpointed}"
+        );
+        let send = client_send(rebooted.namespace());
+        commit_durably(&mut rebooted, send).await;
+        assert_eq!(
+            rebooted.offsets().commit_offset,
+            41,
+            "checkpointed {checkpointed}"
+        );
+        assert_eq!(
+            rebooted.migration_start_offset(),
+            41,
+            "checkpointed {checkpointed}"
+        );
+    }
+}
+
+/// The partition restarts while the migration seal over its empty imported
+/// range waits for its checkpoint, and again once the checkpoint holds the
+/// seal. Each time it comes back sealed at the inherited floor.
+#[compio::test]
+async fn given_a_seal_over_an_empty_import_at_a_nonzero_floor_when_the_partition_restarts_should_keep_the_seal_and_the_floor()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = wal_import_partition(root.path(), 0, 1).await;
+    let created_revision = partition.created_revision();
+    let fence = fence_durably(&mut partition, 41).await;
+    let target = MigrationSealTarget {
+        operation_id: 18,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+    };
+    let request = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 18)
+        .unwrap();
+    commit_durably(&mut partition, request).await;
+    let sealed = partition.migration_seal().expect("sealed");
+    assert!(
+        partition.durable_migration_seal().is_none(),
+        "the seal waits for its checkpoint"
+    );
+    drop(partition);
+
+    for checkpointed in [false, true] {
+        let (rebooted, _) = recording_partition_at(0, 1);
+        let mut rebooted = import_partition(rebooted);
+        rebooted.register_builtin_state_machines().unwrap();
+        let mut rebooted = Box::pin(reboot_into(&config, created_revision, rebooted)).await;
+        commit_all(&mut rebooted).await;
+        assert_eq!(
+            rebooted.migration_seal(),
+            Some(sealed),
+            "checkpointed {checkpointed}"
+        );
+        assert_eq!(
+            rebooted.import_fence().map(|record| record.target),
+            Some(fence),
+            "checkpointed {checkpointed}"
+        );
+        assert_eq!(
+            (
+                rebooted.migration_start_offset(),
+                rebooted.migration_end_offset()
+            ),
+            (41, 41),
+            "checkpointed {checkpointed}"
+        );
+        if !checkpointed {
+            Rc::clone(rebooted.persistence.as_ref().unwrap()).request_checkpoint();
+            assert!(run_checkpoint(&mut rebooted, &config).await.is_some());
+            assert!(rebooted.durable_migration_seal().is_some());
+        }
+    }
+}
+
+/// A backup that takes the empty fenced import by state transfer inherits
+/// the floor and keeps it across a reboot.
+#[compio::test]
+async fn given_an_empty_import_transferred_at_a_nonzero_floor_when_the_receiver_reboots_should_keep_the_floor()
+ {
+    let origin_directory = tempfile::tempdir().unwrap();
+    let (origin, _) = recording_partition_at(0, 3);
+    let mut origin = Box::new(import_partition(origin));
+    origin.register_builtin_state_machines().unwrap();
+    origin.set_partition_dir(origin_directory.path().to_string_lossy().into_owned());
+    fence_import(&mut origin, 41).await;
+    let target = origin.import_fence().expect("fenced").target;
+    let offer = origin.state_transfer_offer(&repair_config()).await.unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = wal_import_partition(root.path(), 1, 3).await;
+    let created_revision = receiver.created_revision();
+    receiver
+        .install_state_transfer(&config, offer.commit_op, Vec::new(), &offer.offsets.1)
+        .await
+        .unwrap();
+    assert_eq!(
+        receiver.import_fence().map(|record| record.target),
+        Some(target)
+    );
+    assert_eq!(receiver.migration_end_offset(), 41);
+    drop(receiver);
+
+    let (rebooted, _) = recording_partition_at(1, 3);
+    let mut rebooted = import_partition(rebooted);
+    rebooted.register_builtin_state_machines().unwrap();
+    let rebooted = Box::pin(reboot_into(&config, created_revision, rebooted)).await;
+    assert_eq!(
+        rebooted.import_fence().map(|record| record.target),
+        Some(target)
+    );
+    assert_eq!(rebooted.migration_start_offset(), 41);
+    assert_eq!(rebooted.migration_end_offset(), 41);
+    assert_eq!(
+        rebooted.offset_frontier(),
+        0,
+        "no message carries the floor"
+    );
+}
+
 #[compio::test]
 async fn given_an_import_fence_when_preflighting_should_use_only_committed_fences() {
     let mut origin = import_partition(test_partition_with_replicas(3));
@@ -600,4 +764,253 @@ async fn given_a_missing_import_prefix_when_fencing_should_refuse_even_if_the_en
         );
         assert_eq!(partition.import_fence(), None);
     }
+}
+
+#[compio::test]
+async fn given_a_retained_producer_when_importing_should_keep_wrapped_sequences_and_original_offsets()
+ {
+    let mut source = test_partition();
+    let batches = [
+        ProducerBatch {
+            first_sequence: BatchProducer::SEQUENCE_MAX,
+            last_sequence: 0,
+            base_offset: 4,
+        },
+        ProducerBatch {
+            first_sequence: 1,
+            last_sequence: 1,
+            base_offset: 6,
+        },
+    ];
+    let entry = ProducerEntry::restored(2, 4500, &batches).unwrap();
+    source.restore_producers(vec![(44, entry)]);
+    let encoded = source.migration_producers().expect("bounded table");
+    let mut target = import_partition(test_partition());
+    target.register_builtin_state_machines().unwrap();
+    let fence = ImportFenceTarget {
+        operation_id: 17,
+        namespace: target.namespace().inner(),
+        incarnation: target.created_revision(),
+        configuration_epoch: target.consensus.configuration_epoch(),
+        start_offset: 7,
+        next_offset: 7,
+    };
+    for malformed in [&encoded[..encoded.len() - 1], &[0; 4][..]] {
+        assert!(
+            target
+                .import_fence_with_producers(fence, 17, malformed)
+                .is_none()
+        );
+    }
+    let request = target
+        .import_fence_with_producers(fence, 17, &encoded)
+        .unwrap();
+    target.on_request(request, None).await;
+    assert!(!target.holds_producers());
+    commit_all(&mut target).await;
+    assert_eq!(target.producer_entries(), source.producer_entries());
+    assert_eq!(target.migration_producers(), Some(encoded));
+    let restored = target.producer_entries()[0].1;
+    assert_eq!(
+        restored.check(
+            BatchProducer::new(44, 2, BatchProducer::SEQUENCE_MAX).unwrap(),
+            2
+        ),
+        ProducerAdmission::Duplicate { base_offset: 4 }
+    );
+    assert_eq!(
+        restored.check(BatchProducer::new(44, 1, 0).unwrap(), 1),
+        ProducerAdmission::StaleEpoch
+    );
+    assert_eq!(
+        restored.check(BatchProducer::new(44, 2, 2).unwrap(), 1),
+        ProducerAdmission::Append
+    );
+    assert!(target.import_fence_request(fence, 18).is_none());
+}
+
+#[compio::test]
+async fn given_a_full_producer_table_when_exporting_should_refuse_an_oversized_section_without_mutation()
+ {
+    let mut partition = test_partition();
+    let entry = ProducerEntry::restored(3, 7000, &[ProducerBatch::default()]).unwrap();
+    let table = (0..PRODUCERS_MAX)
+        .map(|id| (u64::try_from(id).unwrap(), entry))
+        .collect::<Vec<_>>();
+    partition.restore_producers(table.clone());
+    assert!(partition.migration_producers().is_none());
+    assert_eq!(partition.producer_entries(), table);
+}
+
+/// Imported producer entries stay keyed by their producer id on the
+/// destination, so destination producers using distinct random ids on the same
+/// session number write fresh batches while retries of imported producers keep
+/// their original offsets and epoch fences.
+#[compio::test]
+async fn given_imported_producers_when_destination_uses_distinct_ids_on_same_session_should_write_and_keep_imported_state()
+ {
+    const SESSION: u64 = 4711;
+    const IMPORTED_ZERO: u64 = 0x1000_0000_0000_0001;
+    const IMPORTED_FENCED: u64 = 0x1000_0000_0000_0002;
+    const DEST_FIRST: u64 = 0x2000_0000_0000_0001;
+    const DEST_SECOND: u64 = 0x2000_0000_0000_0002;
+    let now = IggyTimestamp::now().as_micros();
+    let written = |base_offset| ProducerBatch {
+        first_sequence: 0,
+        last_sequence: 0,
+        base_offset,
+    };
+    let mut source = test_partition();
+    source.restore_producers(vec![
+        (
+            IMPORTED_ZERO,
+            ProducerEntry::restored(0, now, &[written(5)]).unwrap(),
+        ),
+        (
+            IMPORTED_FENCED,
+            ProducerEntry::restored(2, now, &[written(6)]).unwrap(),
+        ),
+    ]);
+    let encoded = source.migration_producers().expect("bounded table");
+
+    assert_eq!(
+        Box::pin(first_batches_after_import(
+            &encoded,
+            SESSION,
+            &[DEST_FIRST, DEST_SECOND]
+        ))
+        .await,
+        [(0, Some(7)), (0, Some(8))],
+        "distinct destination ids on the same session number write fresh batches"
+    );
+    assert_eq!(
+        Box::pin(first_batches_after_import(
+            &encoded,
+            SESSION,
+            &[IMPORTED_ZERO, IMPORTED_FENCED]
+        ))
+        .await,
+        [(0, Some(5)), (93, None)],
+        "imported producers retain their duplicate offsets and epoch fences"
+    );
+}
+
+/// Fences an import of the producer table `encoded` at offset 7, then sends
+/// one batch `(id, epoch 0, sequence 0)` for each id under `session`.
+async fn first_batches_after_import(
+    encoded: &[u8],
+    session: u64,
+    producer_ids: &[u64],
+) -> Vec<(u32, Option<u64>)> {
+    let mut target = import_partition(test_partition());
+    target.register_builtin_state_machines().unwrap();
+    let fence = ImportFenceTarget {
+        operation_id: 17,
+        namespace: target.namespace().inner(),
+        incarnation: target.created_revision(),
+        configuration_epoch: target.consensus.configuration_epoch(),
+        start_offset: 7,
+        next_offset: 7,
+    };
+    let request = target
+        .import_fence_with_producers(fence, 17, encoded)
+        .unwrap();
+    target.on_request(request, None).await;
+    commit_all(&mut target).await;
+    assert!(target.holds_producers());
+
+    let mut outcomes = Vec::new();
+    for (request, &producer_id) in (1..).zip(producer_ids) {
+        let producer = BatchProducer::new(producer_id, 0, 0).unwrap();
+        let send = producer_send(target.namespace(), session, request, producer);
+        let (sender, reply) = consensus::oneshot_channel();
+        target.on_request(send, Some(sender)).await;
+        commit_all(&mut target).await;
+        let reply = reply.await.unwrap();
+        let base_offset = SendMessagesResponse::decode(reply.body())
+            .ok()
+            .and_then(|(response, _)| response.confirmations.into_iter().next())
+            .map(|confirmation| confirmation.base_offset);
+        outcomes.push((reply.header().status, base_offset));
+    }
+    outcomes
+}
+
+/// A one-message send of `producer` as request `request` of the client
+/// session `session`.
+fn producer_send(
+    namespace: IggyNamespace,
+    session: u64,
+    request: u64,
+    producer: BatchProducer,
+) -> Message<RoutedRequestHeader> {
+    let mut send =
+        client_send(namespace).transmute_header(|header, next: &mut RoutedRequestHeader| {
+            *next = header;
+            next.session = session;
+            next.request = request;
+        });
+    let body = &mut send.as_mut_slice()[size_of::<RoutedRequestHeader>()..];
+    let mut batch = BatchHeader::decode(&body[..COMMAND_HEADER_SIZE]).unwrap();
+    batch.producer = Some(producer);
+    batch.batch_checksum = batch.checksum_for_blob(&body[COMMAND_HEADER_SIZE..]);
+    batch.encode_into(&mut body[..COMMAND_HEADER_SIZE]);
+    send
+}
+
+/// Replica `replica` of an import partition with a WAL and an empty first segment.
+async fn wal_import_partition(
+    root: &Path,
+    replica: u8,
+    replicas: u8,
+) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (partition, _) = recording_partition_at(replica, replicas);
+    let mut partition = import_partition(partition);
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_partition_dir(directory.clone());
+    set_offset_dirs_under(&mut partition, Path::new(&directory));
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.open_persistence().await.unwrap();
+    (config, partition)
+}
+
+/// Fences an import that holds no batch at `next_offset`.
+async fn fence_durably(
+    partition: &mut IggyPartition<RecordingBus>,
+    next_offset: u64,
+) -> ImportFenceTarget {
+    let target = ImportFenceTarget {
+        operation_id: 17,
+        namespace: partition.namespace().inner(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
+        start_offset: next_offset,
+        next_offset,
+    };
+    let request = partition.import_fence_request(target, 17).unwrap();
+    commit_durably(partition, request).await;
+    assert_eq!(
+        partition.import_fence().map(|record| record.target),
+        Some(target)
+    );
+    target
+}
+
+async fn commit_durably(
+    partition: &mut IggyPartition<RecordingBus>,
+    request: Message<RoutedRequestHeader>,
+) {
+    partition.on_request(request, None).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    partition.drive_persistence().await;
+    commit_all(partition).await;
 }

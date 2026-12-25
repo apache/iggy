@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::server_error::RefusalReason;
+use partitions::SegmentInspectionError;
 use partitions::segment_chain::{self, ChainRecord, HashSource, SegmentRecord};
 use partitions::tiered_floor::AdvanceTieredFloor;
 use std::os::unix::fs::FileExt;
@@ -204,6 +206,175 @@ async fn loading_a_trimmed_empty_partition_twice_recovers_the_reserved_segment()
 }
 
 #[compio::test]
+async fn transferring_a_reserved_empty_tail_preserves_both_frontiers_after_reopen() {
+    let source_root = tempfile::tempdir().unwrap();
+    let source_config = solo_config(&source_root);
+    prepare_trimmed_empty_partition(&source_config, false).await;
+    let mut source = Box::new(
+        Box::pin(load_trimmed_empty_partition(&source_config))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(source.offset_frontier(), OLD_EMPTY_START);
+    assert_eq!(source.mint_frontier(), RESERVED_START);
+    let offer = Box::pin(source.state_transfer_offer(&solo_partitions_config(&source_config)))
+        .await
+        .unwrap();
+    assert!(offer.segments.is_empty());
+
+    let destination_root = tempfile::tempdir().unwrap();
+    let destination_config = solo_config(&destination_root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let incoming = 1;
+    let dates = StorageDates {
+        incarnation: Some(StorageIncarnation::from(100_u128)),
+        ..StorageDates::default()
+    };
+    let placement = GroupPlacement {
+        transition: Some((
+            AuthorizedTransition {
+                target: GroupConfiguration::new(
+                    ConfigurationEpoch::from(1),
+                    ReplicaSet::new(&[incoming]).unwrap(),
+                    &[dates.incarnation.unwrap()],
+                )
+                .unwrap(),
+                cut_committed: false,
+            },
+            None,
+        )),
+        ..GroupPlacement::from(ReplicaSet::all(1))
+    };
+    let mut destination = Box::new(
+        Box::pin(build_partition_fresh(
+            &destination_config,
+            dates,
+            &solo_partitions_config(&destination_config),
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: trimmed_empty_runtime(&destination_config).into(),
+                cluster_id: CLUSTER,
+                self_replica_id: incoming,
+            },
+            placement,
+            0,
+            Rc::new(IggyMessageBus::new(0)),
+        ))
+        .await
+        .unwrap(),
+    );
+    assert!(destination.consensus().is_learner());
+    Box::pin(destination.install_state_transfer_with_chain(
+        &solo_partitions_config(&destination_config),
+        offer.commit_op,
+        Vec::new(),
+        &offer.offsets.1,
+        Some(&offer.chain.as_ref().unwrap().1),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(destination.offset_frontier(), OLD_EMPTY_START);
+    assert_eq!(destination.mint_frontier(), RESERVED_START);
+    assert_eq!(
+        destination.log.active_segment().start_offset,
+        RESERVED_START
+    );
+    drop(destination);
+
+    let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
+    let mut reopened = Box::pin(load_partition(
+        PartitionLoad {
+            dates,
+            self_replica_id: incoming,
+            ..trimmed_empty_load(&destination_config, &metadata).await
+        },
+        &solo_partitions_config(&destination_config),
+        placement,
+        Rc::new(IggyMessageBus::new(0)),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert!(reopened.consensus().is_learner());
+    assert_eq!(reopened.offset_frontier(), OLD_EMPTY_START);
+    assert_eq!(reopened.mint_frontier(), RESERVED_START);
+    assert_eq!(reopened.log.active_segment().start_offset, RESERVED_START);
+    assert_eq!(reopened.handover_append_reservation(), Some(RESERVED_START));
+
+    // A lease extension writes no prepare. The source can restart with a new
+    // append position at the same committed op while the learner still holds
+    // the old position.
+    drop(source);
+    let extended = RESERVED_START * 2;
+    let source_dir = source_config.get_partition_path(1, 1, 0);
+    let (store, state) = open_partition_superblock(&source_dir, solo_identity(), 0)
+        .await
+        .unwrap();
+    let mut state = state.unwrap();
+    state.offset_reserved = extended;
+    store.write(&state.to_bytes()).await.unwrap();
+    drop(store);
+    let mut source = Box::pin(load_trimmed_empty_partition(&source_config))
+        .await
+        .unwrap();
+    assert_eq!(source.handover_append_reservation(), Some(extended));
+    let refreshed = Box::pin(source.state_transfer_offer(&solo_partitions_config(&source_config)))
+        .await
+        .unwrap();
+    assert_eq!(refreshed.commit_op, offer.commit_op);
+    Box::pin(reopened.install_state_transfer_with_chain(
+        &solo_partitions_config(&destination_config),
+        refreshed.commit_op,
+        Vec::new(),
+        &refreshed.offsets.1,
+        Some(&refreshed.chain.as_ref().unwrap().1),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(reopened.offset_frontier(), OLD_EMPTY_START);
+    assert_eq!(reopened.handover_append_reservation(), Some(extended));
+
+    let stale = Box::pin(reopened.install_state_transfer_with_chain(
+        &solo_partitions_config(&destination_config),
+        offer.commit_op,
+        Vec::new(),
+        &offer.offsets.1,
+        Some(&offer.chain.as_ref().unwrap().1),
+    ))
+    .await;
+    assert!(matches!(
+        stale,
+        Err(partitions::state_transfer::PartitionInstallError::Offsets(
+            partitions::state_transfer::ConsumerOffsetsWireError::InvalidAppendReservation
+        ))
+    ));
+    drop(reopened);
+    let dir = destination_config.get_partition_path(1, 1, 0);
+    let wal = Path::new(&dir).join("prepares-0");
+    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_checkpoint().unwrap().next_offset, extended);
+    assert!(journal.segment_checkpoint_is_reserved());
+    let prepare = send_prepare(
+        &destination_config,
+        refreshed.commit_op + 1,
+        journal.checkpoint_checksum().unwrap(),
+        extended,
+    );
+    journal.append(prepare.into_frozen()).await.unwrap();
+    drop(journal);
+    let journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_tail().unwrap().next_offset, extended + 1);
+}
+
+#[compio::test]
 async fn loading_after_reanchor_trim_can_sweep_the_old_empty_wal_segment() {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
@@ -385,6 +556,33 @@ async fn loading_with_live_chain_evidence_refuses_to_move_the_empty_front() {
             .unwrap();
         let before = std::fs::read(&path).unwrap();
 
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
+        let inspection = crate::boot::inspect_fixture_wal(
+            &trimmed_empty_load(&config, &metadata).await,
+            1,
+            false,
+        )
+        .await;
+        assert!(
+            matches!(
+                inspection,
+                Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
+                    PartitionRecoveryError::Refused {
+                        reason: PartitionRecoveryRefusal::EmptyReanchorConflict {
+                            old_start: OLD_EMPTY_START,
+                            new_start: RESERVED_START,
+                            ..
+                        },
+                        ..
+                    }
+                )))
+            ),
+            "preflight must refuse the same re-anchor as startup for {live:?}: {inspection:?}"
+        );
+        assert_eq!(published_checkpoint(&dir), Some(checkpoint));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
         let result = load_trimmed_empty_partition(&config).await;
         assert!(
             matches!(
@@ -402,8 +600,6 @@ async fn loading_with_live_chain_evidence_refuses_to_move_the_empty_front() {
             ),
             "reanchor must refuse {live:?}"
         );
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
         let partitions = solo_partitions(&config);
         let (loaded, _) = Box::pin(load_partition_or_fence(
             trimmed_empty_load(&config, &metadata).await,
@@ -676,4 +872,100 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
     .unwrap();
     assert_eq!(reloaded.log.segments()[0].start_offset, 2);
     assert_eq!(reloaded.log.active_segment().start_offset, 4);
+}
+
+#[compio::test]
+async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_chain_is_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let mut parent = 0;
+    let prepares = [0, 1].map(|offset| {
+        let prepare = send_prepare(&config, offset + 1, parent, offset);
+        parent = prepare.header().checksum;
+        prepare
+    });
+    let tail_body = prepares[1].as_slice()[size_of::<PrepareHeader>()..].to_vec();
+    // One batch fills a segment, so the second batch starts the next one.
+    let segment_size = IggyByteSize::from(tail_body.len() as u64);
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Persisted,
+        segment_size: Some(segment_size),
+        preallocate_segments: Some(false),
+        ..Default::default()
+    };
+    drop(
+        build_partition_fresh(
+            &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            &solo_partitions_config(&config),
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: runtime.into(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
+            ReplicaSet::all(REPLICAS),
+            0,
+            Rc::new(IggyMessageBus::new(0)),
+        )
+        .await
+        .unwrap(),
+    );
+    let wal = Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0");
+    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
+        .await
+        .unwrap();
+    for prepare in prepares {
+        journal.append(prepare.into_frozen()).await.unwrap();
+    }
+    write_receipt_checkpoint(&wal, &config, namespace, 1, 1);
+    journal.checkpoint(1).await.unwrap();
+    drop(journal);
+    let partitions_config = solo_partitions_config(&config);
+    std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
+    std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
+    let partitions = solo_partitions(&config);
+    let partition = Box::pin(load_partition(
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: runtime.into(),
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
+        partitions.config(),
+        ReplicaSet::all(REPLICAS),
+        Rc::new(IggyMessageBus::new(0)),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(partition.log.active_segment().start_offset, 1);
+    assert_eq!(partition.log.active_segment().size.as_bytes_u64(), 0);
+    assert!(partition.log.messages_writers().last().unwrap().is_none());
+    assert_eq!(
+        std::fs::read(partitions_config.get_messages_path(1, 1, 0, 1)).unwrap(),
+        tail_body
+    );
+    drop(partition);
+    let recovered = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(recovered.head(), 2);
+    assert_eq!(
+        recovered.prepares().await.unwrap()[1].as_slice()[size_of::<PrepareHeader>()..],
+        tail_body
+    );
 }

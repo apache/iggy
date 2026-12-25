@@ -57,6 +57,10 @@ struct NoopBus;
     reason = "the stub accepts every send at once and never waits"
 )]
 impl MessageBus for NoopBus {
+    fn monotonic_micros(&self) -> u64 {
+        0
+    }
+
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
     async fn send_to_client(
@@ -398,7 +402,9 @@ fn given_a_primary_when_replicating_should_enqueue_every_backup_independently() 
                     VsrConsensus::new(1, primary, count, 0, SpyBus::new(), LocalPipeline::new());
                 consensus.set_view(u32::from(primary));
                 consensus.set_log_view(u32::from(primary));
+                consensus.mark_superblock_durable(u32::from(primary), u32::from(primary));
                 consensus.init();
+                consensus.mark_superblock_durable(u32::from(primary), u32::from(primary));
                 let message = prepare_message(1, 0, 42).transmute_header(
                     |old, header: &mut PrepareHeader| {
                         *header = old;
@@ -483,6 +489,35 @@ fn given_a_backup_or_singleton_when_replicating_should_enqueue_nothing() {
 }
 
 #[test]
+fn given_a_view_that_is_not_durable_when_replicating_should_send_no_prepare_until_it_is() {
+    const VIEW: u32 = 3;
+    let mut consensus = VsrConsensus::new(1, 0, 3, 0, SpyBus::new(), LocalPipeline::new());
+    consensus.set_view(VIEW);
+    consensus.set_log_view(VIEW);
+    consensus.init();
+    assert!(consensus.needs_superblock_persist());
+    let message = prepare_message(1, 0, 42).transmute_header(|old, header: &mut PrepareHeader| {
+        *header = old;
+        header.view = VIEW;
+    });
+    let size = u64::from(message.header().size);
+
+    futures::executor::block_on(replicate_prepare(&consensus, &message)).unwrap();
+    assert!(consensus.message_bus().attempts.borrow().is_empty());
+    for send in [
+        ReplicationSend::Live,
+        ReplicationSend::Replay,
+        ReplicationSend::Retransmit,
+    ] {
+        assert!(!consensus.admit_replication(1, 1, size, send), "{send:?}");
+    }
+
+    consensus.mark_superblock_durable(VIEW, VIEW);
+    futures::executor::block_on(replicate_prepare(&consensus, &message)).unwrap();
+    assert_eq!(*consensus.message_bus().attempts.borrow(), [1, 2]);
+}
+
+#[test]
 fn given_an_enqueue_error_when_replicating_should_attempt_every_other_backup() {
     for error in [
         SendError::ReplicaNotConnected(1),
@@ -521,6 +556,33 @@ fn given_committed_prepare_when_selecting_replication_target_should_reject() {
             op: 0,
             commit_min: 0
         })
+    ));
+}
+
+/// A crash of the primary would forget the view, and its peers must not hold a
+/// prepare of a view that never started.
+#[test]
+fn given_a_primary_whose_view_is_not_durable_when_replicating_should_send_only_after_the_write() {
+    const VIEW: u32 = 3;
+    let mut consensus = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+    consensus.set_view(VIEW);
+    consensus.set_log_view(VIEW);
+    consensus.init();
+    let prepare =
+        prepare_message(1, 0, 42).transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.view = VIEW;
+        });
+    assert!(matches!(
+        primary_sends_prepare(&consensus, prepare.header()),
+        Ok(false)
+    ));
+
+    consensus.mark_superblock_durable(VIEW, VIEW);
+
+    assert!(matches!(
+        primary_sends_prepare(&consensus, prepare.header()),
+        Ok(true)
     ));
 }
 
@@ -1629,6 +1691,10 @@ impl SpyBus {
     reason = "the spy records sends in memory and never waits"
 )]
 impl MessageBus for SpyBus {
+    fn monotonic_micros(&self) -> u64 {
+        0
+    }
+
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
     async fn send_to_client(

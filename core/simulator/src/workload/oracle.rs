@@ -257,15 +257,7 @@ pub fn quiesce_failure_report(sim: &Simulator, workload: &Workload) -> String {
             }
         }
         for &ns in &workload.options.namespaces {
-            let view = sim.consensus_view(usize::from(replica_idx), ns);
-            let commit = sim
-                .offsets(usize::from(replica_idx), ns)
-                .map(|offsets| offsets.commit_offset);
-            let primary = sim.primary_index(ns);
-            let _ = write!(
-                report,
-                " | ns {ns:?} view={view:?} commit_offset={commit:?} primary={primary:?}",
-            );
+            write_partition_state(&mut report, sim, replica_idx, ns);
         }
         report.push('\n');
         write_pending_lifecycles(&mut report, sim, replica_idx);
@@ -291,6 +283,46 @@ pub fn quiesce_failure_report(sim: &Simulator, workload: &Workload) -> String {
         }
     }
     report
+}
+
+fn write_partition_state(report: &mut String, sim: &Simulator, replica_idx: u8, ns: IggyNamespace) {
+    let view = sim.consensus_view(usize::from(replica_idx), ns);
+    let commit = sim
+        .offsets(usize::from(replica_idx), ns)
+        .map(|offsets| offsets.commit_offset);
+    let primary = sim.primary_index(ns);
+    let _ = write!(
+        report,
+        " | ns {ns:?} view={view:?} commit_offset={commit:?} primary={primary:?}",
+    );
+    let replica = &sim.replicas[usize::from(replica_idx)];
+    if let Some(copy) = replica
+        .partition_shard(ns)
+        .plane
+        .partitions()
+        .peek_by_ns(&ns)
+    {
+        let group = copy.consensus();
+        let _ = write!(
+            report,
+            " history={} epoch={} voters={:?} status={:?} transfer={:?} recovery={} commit={}..{} cut={:?} movement={:?}",
+            copy.created_revision(),
+            group.configuration_epoch(),
+            group.members().nodes(),
+            group.status(),
+            group.state_transfer_stage(),
+            copy.requires_state_transfer(),
+            group.commit_min(),
+            group.commit_max(),
+            copy.committed_cut(),
+            replica.shards[0]
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .partition_move(ns)
+        );
+    }
 }
 
 /// Write each lifecycle intent that is pending on shard 0 of `replica_idx`, with
@@ -431,11 +463,59 @@ fn views_are_settled(sim: &Simulator, workload: &Workload) -> bool {
     if !metadata_view_is_settled(sim) {
         return false;
     }
+    if workload
+        .options
+        .weights
+        .weight(super::Action::ManageCluster)
+        > 0
+        && !assignments_are_settled(sim, workload)
+    {
+        return false;
+    }
     workload
         .options
         .namespaces
         .iter()
         .all(|&ns| partition_view_is_settled(sim, ns))
+}
+
+fn assignments_are_settled(sim: &Simulator, workload: &Workload) -> bool {
+    let Some(leader) = sim.metadata_leader() else {
+        return false;
+    };
+    let streams = sim.replicas[usize::from(leader)].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams();
+    streams.read(|state| {
+        workload.options.namespaces.iter().all(|&namespace| {
+            let Some(assignment) = state.committed_partition(namespace) else {
+                return false;
+            };
+            assignment
+                .replica_set(sim.initial_voters)
+                .nodes()
+                .iter()
+                .all(|&node| {
+                    if sim.is_crashed(node) {
+                        return true;
+                    }
+                    let replica = sim.replicas[usize::from(node)].partition_shard(namespace);
+                    let Some(copy) = replica.plane.partitions().peek_by_ns(&namespace) else {
+                        return false;
+                    };
+                    let group = copy.consensus();
+                    copy.created_revision() == assignment.created_revision
+                        && group.configuration_epoch() == assignment.configuration_epoch
+                        && !group.is_learner()
+                        && !copy.requires_state_transfer()
+                        && !group.is_storage_recovering()
+                        && !group.is_transferring()
+                        && group.commit_min() == group.commit_max()
+                })
+        })
+    })
 }
 
 /// True when every live replica's metadata consensus is `Normal` in the same
@@ -461,9 +541,11 @@ fn metadata_view_is_settled(sim: &Simulator) -> bool {
             return false;
         }
         match view {
-            Some(agreed) if agreed != consensus.view() => return false,
+            Some(agreed) if agreed != (consensus.configuration_epoch(), consensus.view()) => {
+                return false;
+            }
             Some(_) => {}
-            None => view = Some(consensus.view()),
+            None => view = Some((consensus.configuration_epoch(), consensus.view())),
         }
         if consensus.is_primary() {
             primaries += 1;
@@ -494,9 +576,9 @@ fn partition_view_is_settled(sim: &Simulator, ns: server_common::sharding::IggyN
             return false;
         }
         match view {
-            Some(agreed) if agreed != state.view => return false,
+            Some(agreed) if agreed != (state.epoch, state.view) => return false,
             Some(_) => {}
-            None => view = Some(state.view),
+            None => view = Some((state.epoch, state.view)),
         }
         if state.is_primary {
             primaries += 1;
@@ -546,6 +628,9 @@ pub fn assert_converged(sim: &Simulator, workload: &mut Workload) -> Convergence
     let Some(leader) = sim.metadata_leader().map(usize::from) else {
         panic!("no metadata leader live at quiesce (seed={seed:#x})");
     };
+    if let Err(violation) = workload.shadow.cluster.verify_at_primary(sim) {
+        panic!("cluster model contradicted at quiesce: {violation} (seed={seed:#x})");
+    }
 
     // Settlement treats "no live replica hosts this group" as settled, so losing
     // every instance of a LIVE partition reads as converged. The metadata read

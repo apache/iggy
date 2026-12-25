@@ -697,7 +697,10 @@ async fn given_stored_segments_above_a_floor_that_trails_when_asking_for_the_nex
     partition.note_segment_uploaded(&first.record);
 
     assert_eq!(partition.tiered_floor(), None);
-    assert_eq!(partition.upload_cursor, Some(first.record.end_offset + 1));
+    assert_eq!(
+        partition.upload_cursor.map(u64::from),
+        Some(first.record.end_offset + 1)
+    );
     assert_eq!(partition.slot_after_uploaded(), 1);
     let second = partition.next_segment_upload().unwrap();
     assert_eq!(second.record.start_offset, 2);

@@ -133,7 +133,10 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = MIGRATION_PROTOCOL;
+/// Version 0.12.7 carries signed preparation, expiry and producer history.
+pub const IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL;
+/// First client protocol with signed preparation and per-replica range checks.
+pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
@@ -258,7 +261,42 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// client batches afterwards. Partition checkpoints preserve both machines.
 /// Migration records require metadata snapshot format 27. Revisions 18 and
 /// 19 refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 19;
+///
+/// Revision 20 adds move abandonment, deadline aborts, producer state in import fences
+/// and signed preparation. Metadata formats 28 through 30 and partition formats
+/// 11 and 12 carry the corresponding recovery state.
+///
+/// Revision 21 counts a partition learner as staged only once the learner
+/// confirms its durable applied prefix in a `PrepareProgress` of kind 1 with
+/// `replica = 255`. An earlier learner never sends that frame, so a move to one
+/// would stay in staging, and an earlier source drops it. A
+/// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
+/// move it replaces is one of them, which an earlier build applies.
+///
+/// Revision 22 adds transition kind 35, which releases the donors of an abandoned
+/// move whose partition is gone, and kind 36, which drops a closed metadata voter
+/// change from a full history. Kind 37 records a disk that its slot released for
+/// good, and kind 38 drops a store duty release that a cancelled evacuation left
+/// behind. The metadata primary proposes all four, and older operations replay
+/// with their original results. The recorded disks extend the metadata snapshot
+/// under format 31 only once there is one. A member of the directory can ask a
+/// seed for the current voters with a join request of operation 0, and a seed
+/// refuses a released disk with code 9. A learner that restarted on its disk sets bit 126
+/// of the nonce in its answer to a voter readiness probe, which a revision 21
+/// primary discards. Revisions 21 and 22 refuse replica links in both directions.
+///
+/// Revision 23 sets bit 7 on the kind byte of `ShadowTopic` follow operations
+/// (`CreateStream`, `RenameStream`, `AdoptTopic`, `DetachTopic`,
+/// `FollowSuccessor`, `ProveTopics` and `FollowProvenSuccessor`) so they are
+/// refused once their origin is retired. Legacy journal entries without bit 7
+/// replay under the original rules so replicas with different checkpoints
+/// converge to the same state. Earlier builds reject the flagged kinds and
+/// apply unflagged operations after retirement.
+///
+/// Revision 24 adds partition transfer offsets artifact version 13. An offer
+/// can carry a reserved append position separately from its committed frontier.
+/// Learner-only `PrepareProgress` kinds prove that position before a singleton cut.
+pub const REPLICA_WIRE_REVISION: u32 = 24;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
@@ -452,7 +490,8 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 7)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 7)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 8)));
     }
 
     #[test]

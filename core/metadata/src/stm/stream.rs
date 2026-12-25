@@ -21,7 +21,6 @@
 
 use crate::stm::cluster::{ClusterState, node_mask};
 use crate::stm::cluster::{MoveRecord, MoveSubject, StoredConfiguration, group_configuration};
-
 use crate::stm::consumer_group::{
     CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
     ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
@@ -33,7 +32,6 @@ use crate::stm::lifecycle::{
     CompleteLifecycleRequest, LifecycleIntent, LifecycleIntentsEncoder, LifecycleScope,
 };
 use crate::stm::partition_directory::PartitionDirectory;
-
 use crate::stm::result::{
     ApplyReply, CreateTopicResult, ManageClusterResult, TruncatePartitionResult,
 };
@@ -53,9 +51,7 @@ use ahash::{AHashMap, AHashSet};
 use bytes::{BufMut, Bytes, BytesMut};
 use consensus::{ConfigurationError, GroupConfiguration, ReplicaSet, ReplicaSetError};
 use iggy_binary_protocol::codec::{WireDecode, WireEncode, read_u32_le, read_u64_le};
-
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
@@ -72,24 +68,20 @@ use iggy_binary_protocol::requests::partitions::{
 use iggy_binary_protocol::requests::streams::{
     CreateStreamRequest, DeleteStreamRequest, RewrapStreamKeysRequest, UpdateStreamResolvedRequest,
 };
-
 use iggy_binary_protocol::requests::system::{RetireGeoOriginRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest, UpdateTopicResolvedRequest,
 };
 use iggy_binary_protocol::responses::consumer_groups::consumer_group_response::ConsumerGroupResponse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
 use iggy_binary_protocol::{WireIdentifier, WireName};
-
 use iggy_common::{
     IggyTimestamp, NodeStats, NodeStatsSample, PartitionStats, ResourceOptions, StorageIncarnation,
     StreamStats, TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType,
     fix_options_by_mode,
 };
-
 use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
@@ -338,15 +330,17 @@ pub struct PartitionReplication {
     pub below_write_quorum: usize,
 }
 
-/// When each committed partition, by namespace and incarnation, was first
-/// found without a report, kept by the metadata primary from one
-/// [`Streams::partition_replication`] pass to the next.
+/// When each committed partition, by namespace, incarnation and configuration
+/// epoch, was first found without a report, kept by the metadata primary from
+/// one [`Streams::partition_replication`] pass to the next. The epoch keeps a
+/// partition that moved from inheriting the timestamp of its prior epoch, which
+/// would raise a false alarm before its new primary reports.
 #[derive(Debug, Default)]
 struct UnreportedPartitions {
-    since: AHashMap<(u64, u64), Instant>,
+    since: AHashMap<(u64, u64, u64), Instant>,
     /// The last pass's entries this pass has not found without a report yet.
     /// The end of the pass drops the rest, of partitions deleted or reported.
-    previous: AHashMap<(u64, u64), Instant>,
+    previous: AHashMap<(u64, u64, u64), Instant>,
 }
 
 /// A [`Streams::partition_replication`] pass, kept by the metadata primary
@@ -1512,6 +1506,17 @@ define_state! {
 }
 
 impl StreamsInner {
+    /// Highest metadata op applied to this state machine directly or via a
+    /// restored snapshot.
+    #[must_use]
+    pub const fn last_applied_op(&self) -> u64 {
+        if self.apply_context.metadata_op >= self.installed_snapshot_op {
+            self.apply_context.metadata_op
+        } else {
+            self.installed_snapshot_op
+        }
+    }
+
     /// The streams after `after` in creation order, newest first when
     /// `descending`. The key of a stream is `(created_at micros, stream id)`.
     pub fn streams_by_created(
@@ -1956,14 +1961,18 @@ impl StreamsInner {
     ) {
         for partition in partitions {
             self.placement_index.remove(partition);
+            let namespace = IggyNamespace::new(stream_id, topic_id, partition.id);
             if let Some(operation_id) = partition.transition {
                 self.cluster
                     .abandon_move(operation_id, self.apply_context.metadata_op);
             }
+            self.cluster
+                .migration
+                .retire_partition(namespace.inner(), partition.created_revision);
             self.recent_partition_changes.push(
                 self.revision,
                 PartitionChange {
-                    namespace: IggyNamespace::new(stream_id, topic_id, partition.id),
+                    namespace,
                     created_revision: partition.created_revision,
                     kind: PartitionChangeKind::Removed,
                     skips_object_deletes,
@@ -3368,10 +3377,14 @@ impl FillSnapshot<MetadataCapture> for Streams {
                 inner.items.len(),
             )
         });
-        if !root.cluster.migration.is_empty() {
+        if !root.cluster.released_disks.is_empty() {
+            capture.version = super::snapshot::RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION;
+        } else if !root.cluster.migration.is_empty() {
             capture.version = super::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION;
         } else if root.cluster.activation.requires_activated_snapshot() {
             capture.version = super::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+        } else if !root.cluster.moves.is_empty() || !root.cluster.metadata_transitions.is_empty() {
+            capture.version = super::snapshot::MOVEMENT_SNAPSHOT_FORMAT_VERSION;
         }
         capture.streams = Some(root);
         capture.changes = changes;

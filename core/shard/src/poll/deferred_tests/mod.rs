@@ -24,18 +24,34 @@
               and drops the values that it does not check with `let _`"
 )]
 
-use std::time::Duration;
-
 use super::*;
-use consensus::{ClientTable, PartitionsHandle, build_reply_message_with};
+use crate::poll::completion::PollCompletionLane;
+use crate::poll::test_support::{
+    PollTestMetadata, commit_messages, delete_history, grant_quorum_lease, install_group_owner,
+    partition_with_messages, partition_with_messages_at_revision, primary_with_pending_view_write,
+    store_consumer_offset,
+};
+use crate::poll::timeout_tests::{PollTestBus, evict_messages_for_disk_dispatch};
+use crate::shards_table::PapayaShardsTable;
+use crate::vsr_dispatch::dispatch_partition_wire_actions;
+use crate::{
+    ConsumerOffsetRead, LifecycleFrame, OffsetReadDeadlines, PARTITION_READ_TIMEOUT,
+    PartitionConsensusConfig, PartitionRead, Receiver, ReconcileOp, ReplicaTopology, ShardFrame,
+    ShardIdentity, channel, shard_channel,
+};
+use consensus::{
+    ClientTable, ConfigurationEpoch, GroupConfiguration, PartitionsHandle, PlaneKind, ReplicaSet,
+    Sequencer, build_reply_message_with,
+};
 use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
 use iggy_binary_protocol::{
-    AckLevel, Command, Operation, PrepareHeader, WireEncode, WireIdentifier,
+    AckLevel, Command, Operation, PrepareHeader, StartViewChangeHeader, WireEncode, WireIdentifier,
 };
 use iggy_common::{
     ConsumerGroupId, ConsumerKind, ConsumerOffset, DEFAULT_POLL_MAX_BYTES, IggyByteSize,
-    IggyTimestamp,
+    IggyTimestamp, StorageIncarnation,
 };
+use journal::prepare_journal::PrepareJournal;
 use metadata::IggyMetadata;
 use metadata::stm::StateMachine;
 use metadata::stm::consumer_group::{ConsumerGroup, ConsumerGroupMember};
@@ -44,24 +60,12 @@ use metadata::stm::stream::{Partition as MetadataPartition, Stream, StreamsInner
 use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
 };
+use partitions::handover::GroupCut;
 use partitions::{Fragment, IggyPartitions};
 use server_common::Message;
 use server_common::send_messages::decode_batch_slice;
 use server_common::sharding::{PartitionLocation, ShardId};
-
-use crate::poll::completion::PollCompletionLane;
-use crate::poll::test_support::{
-    PollTestMetadata, commit_messages, delete_history, install_group_owner,
-    partition_with_messages, partition_with_messages_at_revision, primary_with_pending_view_write,
-    store_consumer_offset,
-};
-use crate::poll::timeout_tests::{PollTestBus, evict_messages_for_disk_dispatch};
-use crate::shards_table::PapayaShardsTable;
-use crate::{
-    ConsumerOffsetRead, LifecycleFrame, OffsetReadDeadlines, PARTITION_READ_TIMEOUT,
-    PartitionConsensusConfig, PartitionRead, Receiver, ReplicaTopology, ShardFrame, ShardIdentity,
-    channel, shard_channel,
-};
+use std::time::{Duration, Instant};
 
 mod fetch_sections;
 mod mirrors;
@@ -408,6 +412,115 @@ fn begin_state_transfer(owner: &TestShard, partition: usize) {
             partition.consensus().begin_state_transfer_await();
         })
         .unwrap();
+}
+
+/// A vote of replica 1 for a view two ahead takes the fixture primary into a
+/// view change, and the shard sends its answer as the vote handler does.
+async fn lose_primary_role(owner: &TestShard) {
+    let partitions = owner.plane.partitions();
+    let partition = partitions
+        .get_by_ns(&namespace())
+        .expect("fixture partition");
+    let consensus = partition.consensus();
+    let vote = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.cluster = 1;
+            header.view = consensus.view() + 2;
+            header.replica = 1;
+            header.group = namespace().inner();
+            header.partition_incarnation = partition.created_revision();
+            header.size =
+                u32::try_from(size_of::<StartViewChangeHeader>()).expect("header fits u32");
+        });
+    let actions = consensus.handle_start_view_change(PlaneKind::Partitions, vote.header());
+    assert!(!consensus.is_normal(), "the vote starts a view change");
+    dispatch_partition_wire_actions::<_, _, PrepareJournal, _>(consensus, partition, actions).await;
+}
+
+/// Commits a cut of the fixture group to a new configuration, which seals
+/// this copy as its source.
+async fn seal_source(owner: &TestShard) {
+    let partitions = owner.plane.partitions();
+    let config = partitions.config().clone();
+    let partition = partitions
+        .get_mut_by_ns(&namespace())
+        .expect("fixture partition");
+    partition
+        .register_builtin_state_machines()
+        .expect("registers the handover");
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let target = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::new(&[0, 1, 3]).expect("members"),
+        &[100, 101, 103].map(StorageIncarnation::from),
+    )
+    .expect("target");
+    let cut = GroupCut {
+        authorized_op: METADATA_OP,
+        source_epoch: ConfigurationEpoch::STATIC,
+        target,
+        designated: 0,
+    };
+    let request = partition.cut_request(&cut, 2).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    let op = partition.consensus().sequencer().current_sequence();
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(&config).await;
+    partition.end_handover_drain();
+    assert!(
+        partition.sealed_source(),
+        "the committed cut seals the source"
+    );
+}
+
+/// Commits the delete fence of the fixture group, so this copy no longer
+/// owns the incarnation it served.
+async fn delete_fixture_history(owner: &TestShard) {
+    let partitions = owner.plane.partitions();
+    let config = partitions.config().clone();
+    let partition = partitions
+        .get_mut_by_ns(&namespace())
+        .expect("fixture partition");
+    partition
+        .register_builtin_state_machines()
+        .expect("registers the history transition");
+    delete_history(partition, &config, METADATA_OP + 1).await;
+    assert!(
+        partition.history_deleted(),
+        "the committed fence deletes the history"
+    );
+}
+
+/// A failed install retires the partition for a rebuild, as the transfer
+/// path does, which tombstones it and drops its route.
+fn fence_for_rebuild(owner: &TestShard) {
+    let partition = owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace())
+        .expect("fixture partition");
+    owner.fence_partition_for_rebuild(namespace(), partition, 1);
+}
+
+/// A delete reaches the shard: the reconciler tombstones the partition and
+/// drops its route, then the pump drops the partition.
+fn confirm_removal(owner: &TestShard) {
+    owner.plane.partitions().tombstone(namespace());
+    let _: Option<PartitionLocation> = owner.shards_table.remove(&namespace());
+    apply_reconcile_op(
+        owner,
+        ReconcileOp::ConfirmRemove {
+            namespace: namespace(),
+        },
+    );
+}
+
+/// Runs `op` as the pump drains the reconcile queue, without the wake frame
+/// that a queued op sends to the shard inbox.
+fn apply_reconcile_op(shard: &TestShard, op: ReconcileOp<PollTestBus>) {
+    shard.reconcile_queue.borrow_mut().push_back(op);
+    shard.apply_reconcile_ops();
 }
 
 struct Inbox {

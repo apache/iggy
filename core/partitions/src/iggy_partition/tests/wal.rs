@@ -734,6 +734,7 @@ async fn transfer_establishes_wal_body_ownership_without_losing_the_active_index
                 prepare_checksum: Some(prepare.header().checksum),
                 checkpoint_prepare: prepare.as_slice().to_vec(),
                 next_offset: 1,
+                reserved_append_offset: None,
                 emptied_at: 0,
                 consumers: Vec::new(),
                 groups: Vec::new(),

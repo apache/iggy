@@ -29,7 +29,7 @@
 //! magic | stream_id | topic_id | partition_id | created_revision |
 //! published_at                                                      6 x u64
 //! writer cluster_uid                                                u128
-//! writer view u32 | 4 zero bytes                                    8 bytes
+//! writer view u32 | low 32 bits of configuration epoch              8 bytes
 //! flags | floor | trim_point | segment_count                        4 x u64
 //! per segment:
 //!   start_offset | end_offset | start_timestamp | end_timestamp |
@@ -45,7 +45,10 @@
 //! `flags` holds one bit for each of: the floor is present, the trim point
 //! is present, the segments are keyed by both their offsets, and the
 //! partition may hold whole batches that no listed segment holds. A reader
-//! ignores the bits it does not know.
+//! ignores the bits it does not know. Bit 4 marks an epoch-aware writer.
+//! When set, bits 32 through 63 hold the high half of the epoch. This keeps
+//! all offsets unchanged for shadow readers that ignore the writer padding
+//! and the flag bits they do not recognize.
 
 use crate::layout::ObjectPrefix;
 use crate::segment_metadata::SEGMENT_HASH_LEN;
@@ -59,6 +62,8 @@ const HEADER_LEN: usize = HEADER_WITHOUT_WRITER_LEN + WRITER_LEN;
 const SEGMENT_LEN: usize = 6 * size_of::<u64>() + 2 * size_of::<u32>() + SEGMENT_HASH_LEN;
 const CHECKSUM_LEN: usize = size_of::<u32>();
 
+const HAS_WRITER_EPOCH: u64 = 1 << 4;
+const EPOCH_HIGH: u64 = u64::MAX << 32;
 const HAS_FLOOR: u64 = 1;
 const HAS_TRIM_POINT: u64 = 1 << 1;
 const SEGMENTS_KEYED_BY_BOTH_OFFSETS: u64 = 1 << 2;
@@ -93,16 +98,19 @@ pub struct ManifestSegment {
 /// or stored, with a conditional put. A put that fails its condition reads
 /// the writer of the manifest that the store holds: a later view of the same
 /// cluster lifetime deposed this primary, which stops. A writer of an earlier
-/// view, or of another cluster lifetime, which only the cluster that took
-/// the store over in an origin recovery meets, is replaced. Views restart
-/// with a cluster lifetime, so they compare only within one. A manifest of a
-/// build that wrote no writer reads as the default, view 0, which deposes no
-/// writer.
+/// view is replaced. Views restart with a cluster lifetime, so they compare
+/// only within one: a writer of another cluster lifetime is replaced only
+/// while the store identity object names the cluster of this primary, as it
+/// does once that cluster took the store over in an origin recovery. A
+/// manifest of a build that wrote no writer reads as the default, view 0,
+/// which deposes no writer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ManifestWriter {
     /// The `cluster_uid` of the cluster lifetime, as the store identity
     /// object names it.
     pub cluster_uid: u128,
+    /// The configuration epoch of the partition's consensus group.
+    pub configuration_epoch: u64,
     /// The view of the partition's consensus group in which the primary
     /// built the manifest.
     pub view: u32,
@@ -110,10 +118,13 @@ pub struct ManifestWriter {
 
 impl ManifestWriter {
     /// Whether a manifest stored by `stored` deposes this writer: a later
-    /// view of the same cluster lifetime wrote it.
+    /// `(configuration_epoch, view)` of the same cluster lifetime wrote it.
     #[must_use]
     pub const fn deposed_by(&self, stored: &Self) -> bool {
-        stored.cluster_uid == self.cluster_uid && stored.view > self.view
+        stored.cluster_uid == self.cluster_uid
+            && (stored.configuration_epoch > self.configuration_epoch
+                || (stored.configuration_epoch == self.configuration_epoch
+                    && stored.view > self.view))
     }
 }
 
@@ -207,6 +218,12 @@ impl PartitionManifest {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.encoded_size());
+        let epoch = self.writer.configuration_epoch;
+        let writer_flags = if epoch == 0 {
+            0
+        } else {
+            HAS_WRITER_EPOCH | (epoch & EPOCH_HIGH)
+        };
         let flags = if self.floor.is_some() { HAS_FLOOR } else { 0 }
             | if self.trim_point.is_some() {
                 HAS_TRIM_POINT
@@ -235,9 +252,9 @@ impl PartitionManifest {
         }
         bytes.extend_from_slice(&self.writer.cluster_uid.to_le_bytes());
         bytes.extend_from_slice(&self.writer.view.to_le_bytes());
-        bytes.extend_from_slice(&[0; size_of::<u32>()]);
+        bytes.extend_from_slice(&epoch.to_le_bytes()[..4]);
         for field in [
-            flags,
+            flags | writer_flags,
             self.floor.unwrap_or_default(),
             self.trim_point.unwrap_or_default(),
             self.segments.len() as u64,
@@ -287,17 +304,23 @@ impl PartitionManifest {
             created_revision: reader.u64(),
         };
         let published_at = reader.u64();
-        let writer = if magic == MAGIC {
-            let writer = ManifestWriter {
-                cluster_uid: u128::from_le_bytes(reader.take()),
-                view: reader.u32(),
-            };
-            let _: u32 = reader.u32();
-            writer
+        let mut writer = if magic == MAGIC {
+            let cluster_uid = u128::from_le_bytes(reader.take());
+            let view = reader.u32();
+            ManifestWriter {
+                cluster_uid,
+                configuration_epoch: u64::from(reader.u32()),
+                view,
+            }
         } else {
             ManifestWriter::default()
         };
         let flags = reader.u64();
+        writer.configuration_epoch = if magic == MAGIC && flags & HAS_WRITER_EPOCH != 0 {
+            writer.configuration_epoch | (flags & EPOCH_HIGH)
+        } else {
+            0
+        };
         let floor = reader.u64();
         let trim_point = reader.u64();
         let count = reader.u64();
@@ -422,6 +445,7 @@ mod tests {
 
     const WRITER: ManifestWriter = ManifestWriter {
         cluster_uid: 0x0123_4567_89ab_cdef_0011_2233_4455_6677,
+        configuration_epoch: 0,
         view: 7,
     };
 
@@ -493,7 +517,7 @@ mod tests {
     fn given_a_flag_bit_this_build_does_not_know_when_decoding_should_ignore_it() {
         let encoded = manifest().encode();
 
-        let later = with_flags(&encoded, flags_of(&encoded) | 1 << 4);
+        let later = with_flags(&encoded, flags_of(&encoded) | 1 << 5);
 
         assert_eq!(PartitionManifest::decode(&later), Ok(manifest()));
     }
@@ -513,28 +537,49 @@ mod tests {
         assert_eq!(encoded[at + 16..at + 20], WRITER.view.to_le_bytes());
         assert_eq!(encoded[at + 20..at + 24], [0; 4]);
         assert_eq!(PartitionManifest::decode(&encoded).unwrap().writer, WRITER);
-        let other = PartitionManifest {
-            writer: ManifestWriter {
-                cluster_uid: 9,
-                view: u32::MAX,
-            },
-            ..manifest()
-        };
-        assert_eq!(PartitionManifest::decode(&other.encode()), Ok(other));
     }
 
-    /// Only a later view of the same cluster lifetime deposes a writer.
-    /// Views restart with a lifetime, so a writer of another one is replaced
-    /// whatever its view.
+    #[test]
+    fn given_a_configuration_epoch_when_publishing_should_keep_the_previous_manifest_layout() {
+        let original = manifest().encode();
+        for epoch in [1, u64::from(u32::MAX), 1 << 32, u64::MAX] {
+            let moved = PartitionManifest {
+                writer: ManifestWriter {
+                    configuration_epoch: epoch,
+                    ..WRITER
+                },
+                ..manifest()
+            };
+            let encoded = moved.encode();
+            assert_eq!(encoded.len(), original.len());
+            assert_eq!(&encoded[..8], b"IGGYMAN2");
+            assert_eq!(flags_of(&encoded) & 0b1111, flags_of(&original));
+            let payload = FLAGS_AT + 8..encoded.len() - CHECKSUM_LEN;
+            assert_eq!(encoded[payload.clone()], original[payload]);
+            assert_eq!(PartitionManifest::decode(&encoded), Ok(moved));
+        }
+    }
+
+    /// Only a later `(configuration_epoch, view)` of the same cluster lifetime
+    /// deposes a writer. Views restart with a lifetime or a newer epoch.
     #[test]
     fn given_stored_writers_when_comparing_should_be_deposed_only_by_a_later_view_of_the_same_cluster()
      {
-        let of = |cluster_uid, view| ManifestWriter { cluster_uid, view };
+        let of = |cluster_uid, configuration_epoch, view| ManifestWriter {
+            cluster_uid,
+            configuration_epoch,
+            view,
+        };
 
-        assert!(WRITER.deposed_by(&of(WRITER.cluster_uid, 8)));
+        assert!(WRITER.deposed_by(&of(WRITER.cluster_uid, 0, 8)));
         assert!(!WRITER.deposed_by(&WRITER));
-        assert!(!WRITER.deposed_by(&of(WRITER.cluster_uid, 6)));
-        assert!(!WRITER.deposed_by(&of(5, u32::MAX)));
+        assert!(!WRITER.deposed_by(&of(WRITER.cluster_uid, 0, 6)));
+        assert!(!WRITER.deposed_by(&of(5, 0, u32::MAX)));
+        let epoch_one_low_view = of(WRITER.cluster_uid, 1, 1);
+        assert!(WRITER.deposed_by(&epoch_one_low_view));
+        assert!(!epoch_one_low_view.deposed_by(&WRITER));
+        assert!(epoch_one_low_view.deposed_by(&of(WRITER.cluster_uid, 1, 2)));
+        assert!(!epoch_one_low_view.deposed_by(&of(WRITER.cluster_uid, 1, 1)));
     }
 
     #[test]
@@ -680,12 +725,12 @@ mod tests {
     #[test]
     fn given_another_magic_when_decoding_should_report_an_unsupported_version() {
         let mut encoded = manifest().encode();
-        encoded[..8].copy_from_slice(b"IGGYMAN3");
+        encoded[..8].copy_from_slice(b"IGGYMAN4");
 
         assert_eq!(
             PartitionManifest::decode(&encoded),
             Err(ManifestError::UnsupportedVersion(u64::from_le_bytes(
-                *b"IGGYMAN3"
+                *b"IGGYMAN4"
             )))
         );
     }

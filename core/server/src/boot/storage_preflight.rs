@@ -71,7 +71,7 @@ async fn inspect_stopped_replica(
         metadata_bootstrap::load(&path, topology.cluster_id, topology.self_replica_id).await?;
     let transition_source = bootstrap.as_ref().map(|record| record.source);
     let recovery_identity = metadata_recovery_identity(&topology, disk, bootstrap)?;
-    let inspection = inspect_recovery::<ServerMuxStateMachine>(
+    let inspection = Box::pin(inspect_recovery::<ServerMuxStateMachine>(
         &path,
         recovery_identity,
         config.metadata.journal_slots,
@@ -80,7 +80,7 @@ async fn inspect_stopped_replica(
             resource: config.metadata.change_log_resource_capacity,
             activity: config.metadata.change_log_activity_capacity,
         },
-    )
+    ))
     .await
     .map_err(ServerError::MetadataRecovery)?;
     check_recovered_roster(&inspection.mux_stm, topology.replica_count)?;
@@ -106,24 +106,7 @@ async fn inspect_stopped_replica(
             path: path.clone(),
             source,
         })?;
-    let external = match config.tiered_storage.backend {
-        TieredStorageBackend::Fs => {
-            let cluster = inspection
-                .log_id
-                .ok_or(ServerError::StoragePreflightStoreCheckpoint)?;
-            inspect_fs_claim(&config.tiered_storage, cluster).await?;
-            "filesystem claim verified"
-        }
-        TieredStorageBackend::None
-            if config.geo.peers.is_empty() && config.geo.origin.is_empty() =>
-        {
-            "not configured"
-        }
-        TieredStorageBackend::None
-        | TieredStorageBackend::S3
-        | TieredStorageBackend::Gcs
-        | TieredStorageBackend::MockS3 => "unverified",
-    };
+    let external = inspect_external_store(&config, inspection.log_id).await?;
     let streams = inspection.mux_stm.streams();
     let hints = metadata_report(
         streams.read(|inner| unproven_report(inspection.unproven, inner)),
@@ -148,11 +131,38 @@ async fn inspect_stopped_replica(
         .map_or(0, Snapshot::sequence_number);
     let applied = inspection.applied_op;
     let unproven = unproven_range(inspection.last_journaled_op, applied);
+    let evidence = serde_json::json!({
+        "schema":1,"slot":topology.self_replica_id,"disk":u128::from(disk).to_string(),
+        "wire":iggy_binary_protocol::REPLICA_WIRE_REVISION,"build":env!("CARGO_PKG_VERSION"),
+        "checkpoint":checkpoint,"applied":applied,"copies":partitions.copies
+    });
     Ok(format!(
-        "Local storage preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.{hints}\n{partitions}",
+        "Local storage preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.{hints}\n{partitions}\nIGGY_PREFLIGHT {evidence}",
         topology.self_replica_id,
         String::from_utf8_lossy(marker).trim_end(),
     ))
+}
+
+async fn inspect_external_store(
+    config: &ServerConfig,
+    log_id: Option<u128>,
+) -> Result<&'static str, ServerError> {
+    Ok(match config.tiered_storage.backend {
+        TieredStorageBackend::Fs => {
+            let cluster = log_id.ok_or(ServerError::StoragePreflightStoreCheckpoint)?;
+            inspect_fs_claim(&config.tiered_storage, cluster).await?;
+            "filesystem claim verified"
+        }
+        TieredStorageBackend::None
+            if config.geo.peers.is_empty() && config.geo.origin.is_empty() =>
+        {
+            "not configured"
+        }
+        TieredStorageBackend::None
+        | TieredStorageBackend::S3
+        | TieredStorageBackend::Gcs
+        | TieredStorageBackend::MockS3 => "unverified",
+    })
 }
 
 fn inspection_revision(recorded: Option<u64>, voters: Option<u8>, applied: u64) -> Option<u64> {
@@ -255,8 +265,9 @@ fn check_disk_binding(
     Ok(())
 }
 
-/// A retained placement names its operation. After pruning, only the
-/// released admission and the metadata position of its release remain.
+/// A retained placement names its operation. After pruning, the released
+/// admission and the metadata position of its release remain, and after that
+/// only the record that the slot released the disk.
 fn retirement(
     cluster: &ClusterState,
     node: u8,
@@ -317,6 +328,15 @@ fn retirement(
             disk,
             retired_at: admission.updated_op,
             admission_id: admission.operation_id,
+        })
+        .or_else(|| {
+            (cluster.node_disk(node).is_none() && cluster.is_released_disk(node, disk)).then(|| {
+                ServerError::StoragePreflightReleasedDisk {
+                    path: path.to_owned(),
+                    node,
+                    disk,
+                }
+            })
         })
 }
 
@@ -546,6 +566,14 @@ mod tests {
                 .to_string()
                 .contains("retired at metadata op 9, admitted by operation 5")
         );
+
+        let _: Option<AdmissionRecord> = cluster.admissions.remove(&5);
+        assert!(check_disk_binding(&cluster, 3, disk, None, path).is_ok());
+        let _: bool = cluster.released_disks.insert((3, disk));
+        assert!(matches!(
+            check_disk_binding(&cluster, 3, disk, None, path),
+            Err(ServerError::StoragePreflightReleasedDisk { node: 3, .. })
+        ));
     }
 
     #[test]
@@ -906,6 +934,7 @@ mod tests {
         )
         .await
         .unwrap()
+        .identity
         .storage_incarnation;
         (directory, config, disk)
     }

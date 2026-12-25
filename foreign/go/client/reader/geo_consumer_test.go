@@ -806,3 +806,79 @@ type nilStreamClient struct{ iggcon.Client }
 func (nilStreamClient) GetStream(context.Context, iggcon.Identifier) (*iggcon.StreamDetails, error) {
 	return nil, nil
 }
+
+func TestClientCatalog_FailsForAMissingTopic(t *testing.T) {
+	client := &nilTopicClient{stream: iggcon.Stream{Id: 1, Name: "orders"}}
+	catalog := &clientCatalog{client: client, stream: identifier(t, 1), topic: identifier(t, 2)}
+	_, err := catalog.findNames(context.Background())
+	require.ErrorIs(t, err, ierror.ErrTopicIdNotFound)
+	_, err = catalog.findLocal(context.Background())
+	require.ErrorIs(t, err, ierror.ErrTopicIdNotFound)
+}
+
+func TestClientCatalog_FindsNoMissingShadowTopic(t *testing.T) {
+	origin := iggcon.HeaderValue{Kind: iggcon.String, Value: []byte("dc-b")}
+	shadow := shadowStream{id: 7, name: "__shadow_dc-b_orders", origin: "dc-b"}
+	client := &nilTopicClient{stream: iggcon.Stream{
+		Id:             shadow.id,
+		Name:           shadow.name,
+		TopicsCount:    1,
+		DerivedOptions: map[string]iggcon.HeaderValue{string(iggcon.StreamOptionShadowOrigin): origin},
+	}}
+	catalog := &clientCatalog{client: client}
+
+	_, holds, err := catalog.findTopic(context.Background(), shadow, "events")
+
+	require.NoError(t, err)
+	assert.False(t, holds)
+	assert.Equal(t, 1, client.topicReads)
+}
+
+func TestClientCatalog_CreatesAMissingGroup(t *testing.T) {
+	client := &nilTopicClient{}
+	name, err := iggcon.NewIdentifier("readers")
+	require.NoError(t, err)
+	catalog := &clientCatalog{client: client, consumer: iggcon.NewGroupConsumer(name), group: "readers"}
+
+	err = catalog.createGroup(context.Background(), identifier(t, 1), identifier(t, 2))
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"readers"}, client.groupReads)
+	assert.Equal(t, []string{"readers"}, client.createdGroups)
+}
+
+// nilTopicClient holds one stream and answers a missing topic or group as the TCP client does.
+type nilTopicClient struct {
+	iggcon.Client
+	stream        iggcon.Stream
+	topicReads    int
+	groupReads    []string
+	createdGroups []string
+}
+
+func (c *nilTopicClient) GetStream(context.Context, iggcon.Identifier) (*iggcon.StreamDetails, error) {
+	return &iggcon.StreamDetails{Stream: c.stream}, nil
+}
+
+func (c *nilTopicClient) GetTopic(context.Context, iggcon.Identifier, iggcon.Identifier) (*iggcon.TopicDetails, error) {
+	c.topicReads++
+	return nil, nil
+}
+
+func (c *nilTopicClient) GetConsumerGroup(
+	_ context.Context, _, _, groupId iggcon.Identifier,
+) (*iggcon.ConsumerGroupDetails, error) {
+	name, err := groupId.String()
+	if err != nil {
+		return nil, err
+	}
+	c.groupReads = append(c.groupReads, name)
+	return nil, nil
+}
+
+func (c *nilTopicClient) CreateConsumerGroup(
+	_ context.Context, _, _ iggcon.Identifier, name string,
+) (*iggcon.ConsumerGroupDetails, error) {
+	c.createdGroups = append(c.createdGroups, name)
+	return &iggcon.ConsumerGroupDetails{}, nil
+}

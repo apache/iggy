@@ -1,0 +1,171 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  An SDK reads streams, topics, consumer groups, users and partitions one page at a time, with a
+  limit, a cursor, a direction and a name filter.
+initial_data:
+  - name: create_stream
+    arguments: {name: pager-alpha}
+    expect_result: {id: {$$capture: alpha_id}}
+  - name: create_stream
+    arguments: {name: pager-beta}
+  - name: create_stream
+    arguments: {name: other-gamma}
+  - name: create_topic
+    arguments: {stream_id: pager-alpha, name: first, partitions_count: 3, message_expiry: never}
+  - name: create_topic
+    arguments: {stream_id: pager-alpha, name: second, partitions_count: 1, message_expiry: never}
+
+tests:
+  - description: The streams come in pages of the limit, and the cursor of a page leads to the next.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_streams_page
+        arguments: {limit: 2}
+        expect_result:
+          items:
+            - {id: {$$ref: alpha_id}, name: pager-alpha, topics_count: 2}
+            - {name: pager-beta}
+          next: {$$capture: cursor}
+      - object: client0
+        name: get_streams_page
+        arguments: {limit: 2, cursor: {$$ref: cursor}}
+        expect_result:
+          items:
+            - {name: other-gamma}
+          next: null
+
+  - description: A descending page starts at the newest stream.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_streams_page
+        arguments: {descending: true, limit: 1}
+        expect_result:
+          items:
+            - {name: other-gamma}
+          next: {$$type: string}
+
+  - description: A name filter keeps the streams whose name holds the text.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_streams_page
+        arguments: {name: pager}
+        expect_result:
+          items:
+            - {name: pager-alpha}
+            - {name: pager-beta}
+          next: null
+
+  - description: The topics of a stream come in pages.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_topics_page
+        arguments: {stream_id: pager-alpha, limit: 1}
+        expect_result:
+          items:
+            - {name: first, partitions_count: 3}
+          next: {$$capture: cursor}
+      - object: client0
+        name: get_topics_page
+        arguments: {stream_id: pager-alpha, limit: 1, cursor: {$$ref: cursor}}
+        expect_result:
+          items:
+            - {name: second, partitions_count: 1}
+          next: null
+
+  - description: The consumer groups of a topic come in pages, and a name filter keeps one.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_consumer_group
+        arguments: {stream_id: pager-alpha, topic_id: first, name: group-one}
+      - object: admin
+        name: create_consumer_group
+        arguments: {stream_id: pager-alpha, topic_id: first, name: group-two}
+      - object: client0
+        name: get_consumer_groups_page
+        arguments: {stream_id: pager-alpha, topic_id: first, limit: 1}
+        expect_result:
+          items:
+            - {name: group-one, partitions_count: 3, members_count: 0}
+          next: {$$type: string}
+      - object: client0
+        name: get_consumer_groups_page
+        arguments: {stream_id: pager-alpha, topic_id: first, name: two}
+        expect_result:
+          items:
+            - {name: group-two}
+          next: null
+
+  - description: A name filter keeps the users whose name holds the text.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_user
+        arguments: {username: pager-reader, password: reader-password}
+      - object: admin
+        name: create_user
+        arguments: {username: pager-writer, password: writer-password}
+      - object: client0
+        name: get_users_page
+        arguments: {name: pager}
+        expect_result:
+          items:
+            - {username: pager-reader, status: active}
+            - {username: pager-writer, status: active}
+          next: null
+
+  - description: The partitions of a topic come in pages.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_partitions_page
+        arguments: {stream_id: pager-alpha, topic_id: first, limit: 2}
+        expect_result:
+          items:
+            - {id: 0}
+            - {id: 1}
+          next: {$$capture: cursor}
+      - object: client0
+        name: get_partitions_page
+        arguments: {stream_id: pager-alpha, topic_id: first, limit: 2, cursor: {$$ref: cursor}}
+        expect_result:
+          items:
+            - {id: 2}
+          next: null
+
+  - description: A page with a limit of zero fails.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_streams_page
+        arguments: {limit: 0}
+        expect_error: {name: invalid_command}

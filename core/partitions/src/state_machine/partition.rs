@@ -19,14 +19,6 @@
 //! share on the primary, apply at commit on every replica, and the snapshot
 //! that checkpoints and state transfer carry.
 
-use consensus::{Consensus, Pipeline};
-use iggy_binary_protocol::{Command, Operation, PrepareHeader, RoutedRequestHeader};
-use iggy_common::IggyError;
-use journal::superblock::SuperblockStore;
-use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
-use server_common::Message;
-use tracing::{debug, error, warn};
-
 use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
@@ -37,15 +29,20 @@ use crate::geo_positions::GeoPositions;
 use crate::handover::Handover;
 use crate::long_term::LongTermLog;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
-use crate::migration_seal::{
-    MIGRATION_SEAL, MIGRATION_SEAL_MACHINE, MIGRATION_UNSEAL, MigrationSeal,
-};
+use crate::migration_seal::{MIGRATION_SEAL, MIGRATION_UNSEAL, MigrationSeal};
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
 use crate::release_activation::{
     RELEASE_ACTIVATION, RELEASE_ACTIVATION_MACHINE, ReleaseActivation, ReleaseActivationBarrier,
 };
 use crate::tiered_floor::TieredFloor;
 use crate::types::FatalCommit;
+use consensus::{Consensus, Pipeline};
+use iggy_binary_protocol::{Command, Operation, PrepareHeader, RoutedRequestHeader};
+use iggy_common::IggyError;
+use journal::superblock::SuperblockStore;
+use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
+use server_common::Message;
+use tracing::{debug, error, warn};
 
 impl StateMachines {
     pub(crate) fn register_builtins(&mut self) -> Result<(), RegistrationError> {
@@ -75,7 +72,11 @@ where
     ///
     /// # Errors
     /// Returns an error when the machine's id or one of its command kinds is
-    /// taken, or after the partition restored or applied an op.
+    /// taken, the machine lists a kind twice, the partition already restored
+    /// or applied an op, or initial state exceeds [`super::SNAPSHOT_BYTES_MAX`]
+    /// after reserving 79 bytes for the migration seal entry (plus 42 bytes
+    /// for an inherited release floor when release activation is also
+    /// registered) ([`RegistrationError::SnapshotTooLarge`]).
     pub fn register_state_machine(
         &mut self,
         machine: Box<dyn PartitionStateMachine>,
@@ -113,9 +114,14 @@ where
     /// before that view started, and has not stopped on a fatal failure.
     #[must_use]
     pub fn state_machines_current(&self) -> bool {
+        self.consensus().is_primary() && self.local_state_machines_current()
+    }
+
+    /// Whether this replica applied its view and can report local history.
+    #[must_use]
+    pub fn local_state_machines_current(&self) -> bool {
         let consensus = self.consensus();
         self.fatal.is_none()
-            && consensus.is_primary()
             && consensus.is_normal()
             && !consensus.is_transferring()
             && consensus.applied_view_start()
@@ -321,18 +327,8 @@ where
             self.state_machines.advance_applied(header.op);
             return true;
         }
-        let unseal_without_space = command.kind == MIGRATION_UNSEAL
-            && self.migration_seal().is_none()
-            && !self.migration_seal_checkpoint_fits();
         match self.state_machines.apply_prepared(header, command) {
             Ok(Applied::Changed) => {
-                if unseal_without_space
-                    && let Some(machine) = self
-                        .state_machines
-                        .machine_mut::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
-                {
-                    machine.note_unseal_without_space();
-                }
                 if let Some(advance) = advance {
                     self.note_tiered_advance(advance);
                 }
@@ -350,6 +346,12 @@ where
                     self.request_migration_seal_checkpoint();
                 }
                 if command.kind == MIGRATION_IMPORT_FENCE {
+                    if let Some(entries) =
+                        crate::migration_import::ImportFenceTarget::producers(command)
+                        && !entries.is_empty()
+                    {
+                        self.restore_producers(entries);
+                    }
                     self.request_import_fence_checkpoint();
                 }
                 true

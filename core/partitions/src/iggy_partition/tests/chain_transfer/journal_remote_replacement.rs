@@ -364,6 +364,88 @@ async fn drive_install_until(
 }
 
 #[compio::test]
+async fn given_a_waiting_replica_with_unreplayed_wal_when_remote_is_missing_should_keep_wal() {
+    Box::pin(assert_unreplayed_wal_survives_missing_remote(false)).await;
+}
+
+#[compio::test]
+async fn given_a_waiting_replica_with_unreplayed_wal_when_remote_disappears_should_keep_backup() {
+    Box::pin(assert_unreplayed_wal_survives_missing_remote(true)).await;
+}
+
+async fn assert_unreplayed_wal_survives_missing_remote(after_swap: bool) {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, receiver, headers) = Box::pin(receiver_with_wal_prepares(root.path())).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    drop(receiver);
+    crate::state_transfer::mark_materialization_missing(&directory, 0)
+        .await
+        .unwrap();
+    let reopen = async || {
+        let mut replica = Box::new(test_partition_with_replicas(3));
+        set_offset_dirs_under(&mut replica, Path::new(&directory));
+        replica.set_partition_dir(directory.clone());
+        replica.set_io_notifier(
+            Rc::new(|_, _| {}),
+            crate::largest_legal_job_charge().unwrap(),
+        );
+        replica.open_persistence().await.unwrap();
+        replica
+    };
+    let mut receiver = Box::pin(reopen()).await;
+    assert!(receiver.requires_state_transfer());
+    assert!(!receiver.log.journal().inner.holds_op(3));
+    assert_eq!(
+        receiver.persistence.as_ref().unwrap().checksum(3),
+        Some(headers[2].checksum)
+    );
+    if after_swap {
+        let superblock = Rc::new(PingPongSuperblock::open(&directory).await.unwrap());
+        receiver.set_superblock(superblock, None);
+        receiver
+            .consensus()
+            .set_state_transfer_stage(StateTransferStage::Fetching);
+        receiver
+            .consensus()
+            .set_state_transfer_stage(StateTransferStage::Installing);
+    } else {
+        lose(&store, 2, SegmentObject::Log).await;
+    }
+    attach(&mut receiver, Rc::clone(&store) as Rc<dyn RemoteObjects>);
+    Box::pin(queue_offer(&mut receiver, &offer)).await;
+    if after_swap {
+        Box::pin(drive_through_final_frontier(&mut receiver, &config)).await;
+        assert_eq!(
+            receiver.persistence.as_ref().unwrap().checkpoint_op(),
+            offer.commit_op
+        );
+        lose(&store, 2, SegmentObject::Log).await;
+    }
+    let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 2 })
+        ),
+        "{outcome:?}"
+    );
+    drop(receiver);
+    if after_swap {
+        crate::install_backup::recover(Path::new(&directory))
+            .await
+            .unwrap();
+    }
+    let restarted = Box::pin(reopen()).await;
+    assert_eq!(restarted.persistence.as_ref().unwrap().checkpoint_op(), 0);
+    assert_eq!(
+        restarted.persistence.as_ref().unwrap().checksum(3),
+        Some(headers[2].checksum)
+    );
+}
+
+#[compio::test]
 async fn given_start_view_commits_only_in_wal_when_remote_is_missing_should_refuse_install() {
     let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
     let offer = Box::pin(serve_offer(&mut origin)).await;

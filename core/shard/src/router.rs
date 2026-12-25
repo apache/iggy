@@ -20,8 +20,8 @@ use crate::metrics::{frame_drop_reason, frame_drop_variant};
 use crate::poll::PollCompleted;
 use crate::shards_table::ShardsTable;
 use crate::{
-    FrameOrigin, IggyShard, LifecycleFrame, MetadataSubmit, PARTITION_WALKS_PER_TICK_MAX, Receiver,
-    RedispatchedFrame, RestorableMetadataStm, ShardFrame,
+    FrameOrigin, IggyShard, LifecycleFrame, ListedPeerManifests, MetadataSubmit,
+    PARTITION_WALKS_PER_TICK_MAX, Receiver, RedispatchedFrame, RestorableMetadataStm, ShardFrame,
 };
 use consensus::{MetadataHandle, PartitionsHandle, configuration_installs};
 use crossfire::TrySendError;
@@ -729,16 +729,13 @@ where
         self.record_pump_tick(lateness);
         self.tick_metadata().await;
         self.tick_primary_shedding();
-        for request in self.handover_submissions() {
-            let (reply, _unread) = crate::channel(1);
-            self.dispatch_partition_submit(request, reply, None, None)
-                .await;
-        }
+        self.drive_handovers().await;
         if let Some(fault) = self.tick_partitions(namespace_scratch).await {
             return Some(fault);
         }
         self.tick_fresh_writes().await;
         self.tick_fresh_sweeps();
+        self.prune_missing_shadow_objects(started);
         self.tick_geo_positions();
         self.tick_long_term_rewrites().await;
         self.tick_long_term_merges().await;
@@ -1507,8 +1504,8 @@ where
             LifecycleFrame::SegmentRewriteFinished(finished) => {
                 self.on_segment_rewrite_finished(*finished).await;
             }
-            LifecycleFrame::SweepFreshObjects { now } => {
-                self.on_sweep_fresh_objects(now);
+            LifecycleFrame::SweepFreshObjects { now, monotonic_now } => {
+                self.on_sweep_fresh_objects(now, monotonic_now);
             }
             LifecycleFrame::FreshObjectsListed(finished) => {
                 self.on_fresh_objects_listed(*finished);
@@ -1522,18 +1519,22 @@ where
             LifecycleFrame::FreshObjectsDeleted(finished) => {
                 self.on_fresh_objects_deleted(*finished);
             }
-            LifecycleFrame::CheckTopicObjects { now } => {
-                self.on_check_topic_objects(now);
+            LifecycleFrame::CheckTopicObjects { monotonic_now } => {
+                self.on_check_topic_objects(monotonic_now);
             }
             LifecycleFrame::TopicObjectCheckFinished(finished) => {
                 self.on_topic_object_check_finished(&finished);
             }
-            LifecycleFrame::PeerManifestsListed {
-                origin,
-                now,
-                manifests,
-            } => {
-                self.on_peer_manifests_listed(&origin, now, manifests).await;
+            LifecycleFrame::PeerManifestsListed(listed) => {
+                let ListedPeerManifests {
+                    origin,
+                    now,
+                    listed_at,
+                    coverage,
+                    manifests,
+                } = *listed;
+                self.on_peer_manifests_listed(&origin, now, listed_at, &coverage, manifests)
+                    .await;
             }
             LifecycleFrame::PeerManifestRead(finished) => {
                 self.on_peer_manifest_read(*finished).await;
@@ -1544,6 +1545,12 @@ where
             LifecycleFrame::MigrationImport(frame) => {
                 self.on_migration_import(frame.namespace, frame.step, frame.reply)
                     .await;
+            }
+            LifecycleFrame::MigrationReceipt(frame) => {
+                let result = self
+                    .on_migration_receipt(frame.request, frame.attachment)
+                    .await;
+                let _: Option<()> = frame.reply.try_send(result).ok();
             }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
@@ -2539,15 +2546,14 @@ mod tests {
                 streams_root: root.to_string_lossy().into_owned(),
             },
         };
+        let users = Users::default();
+        users.ensure_root_user("iggy", "password-hash");
         let metadata = IggyMetadata::new(
             None,
             None,
             None,
             None,
-            MuxStateMachine::<variadic!(Users, Streams)>::new((
-                Users::default(),
-                (streams.into(), ()),
-            )),
+            MuxStateMachine::<variadic!(Users, Streams)>::new((users, (streams.into(), ()))),
             None,
         );
         let (sender, inbox, replies) = shard_channel(0, SHARD_INBOX_CAPACITY, SHARD_INBOX_CAPACITY);

@@ -19,6 +19,42 @@ use crate::placement_plan::PlacementContext;
 use iggy_binary_protocol::primitives::cluster::{WireObserverRole, WireReachability};
 use iggy_common::StorageIncarnation;
 
+/// Which voters of a target metadata configuration answered a probe.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TargetVoters {
+    /// Voters that can enter the target now.
+    pub confirmed: u32,
+    /// Restarted learners that answered, but count only once other target
+    /// voters answer too.
+    pub waiting: u32,
+}
+
+impl TargetVoters {
+    /// Voters that can all enter the target now.
+    #[must_use]
+    pub const fn ready(confirmed: u32) -> Self {
+        Self {
+            confirmed,
+            waiting: 0,
+        }
+    }
+}
+
+/// Result of a completed metadata target voter probe on shard 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataTargetProbe {
+    /// Active metadata transition operation id when the probe ran, if any.
+    pub operation_id: Option<u64>,
+    /// Bitmask of target voters probed.
+    pub target_mask: u32,
+    /// Cluster membership revision when the probe completed.
+    pub revision: u64,
+    /// Metadata consensus view when the probe completed.
+    pub view: u32,
+    /// Target voters that answered.
+    pub voters: TargetVoters,
+}
+
 /// What shard 0 of a node observes of the metadata group, for the membership
 /// reads. Node local, never replicated, built on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +77,8 @@ pub struct ClusterEvidence {
     pub activation_readiness_blocker: Option<(u64, u8, StorageIncarnation)>,
     /// Placement data from the shard that owns metadata consensus.
     pub placement: Option<Box<PlacementContext>>,
+    /// Last completed probe of each metadata target on shard 0.
+    pub metadata_target_probes: Vec<MetadataTargetProbe>,
 }
 
 /// What the observer saw of one node in `metadata_view`.
@@ -91,6 +129,7 @@ mod tests {
             ],
             activation_readiness_blocker: None,
             placement: None,
+            metadata_target_probes: Vec::new(),
         };
 
         assert_eq!(

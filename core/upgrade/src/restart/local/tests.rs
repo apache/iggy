@@ -1,0 +1,345 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use std::os::unix::fs::symlink;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::TempDir;
+
+#[test]
+fn given_an_implicit_configuration_when_cloning_should_pin_the_live_choice() {
+    let root = TempDir::new().unwrap();
+    let data = root.path().join("node");
+    let rehearsal = root.path().join("rehearsal");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir_all(rehearsal.join("core/server")).unwrap();
+    fs::write(
+        rehearsal.join("core/server/config.toml"),
+        "[tiered_storage]\nbackend='fs'\npath='/production'",
+    )
+    .unwrap();
+    let build = PinnedBuild {
+        executable: root.path().join("server"),
+        digest: Digest::of(b"target"),
+        identity: crate::catalog::candidate_identity().unwrap(),
+        proof: IdentityProof::Reported,
+        configuration: None,
+    };
+    let launch = SlotLaunch {
+        slot: NodeSlot(0),
+        executable: build.executable.clone(),
+        data_directory: data.clone(),
+        working_directory: data,
+        log_file: root.path().join("log"),
+        environment: BTreeMap::from([
+            (DATA_PATH_VARIABLE.into(), ".".into()),
+            ("IGGY_LOGGING_PATH".into(), "/production/logs".into()),
+        ]),
+        configuration: None,
+        arguments: Vec::new(),
+    };
+    let base = [launch];
+    let embedded = clone_launches(&base, &build, &rehearsal).unwrap();
+    assert_eq!(embedded[0].environment[CONFIG_PATH_VARIABLE], "/dev/null");
+    assert_eq!(
+        Path::new(&embedded[0].environment["IGGY_LOGGING_PATH"]),
+        rehearsal.join("logs-0")
+    );
+    fs::create_dir_all(root.path().join("core/server")).unwrap();
+    let live = root.path().join("core/server/config.toml");
+    fs::write(&live, "[tiered_storage]\nbackend='fs'\npath='/planned'").unwrap();
+    let clones = clone_launches(&base, &build, &rehearsal).unwrap();
+    assert_eq!(
+        Path::new(&clones[0].environment[CONFIG_PATH_VARIABLE]),
+        live
+    );
+    assert_eq!(
+        store::configured_store(&clones[0])
+            .unwrap()
+            .unwrap()
+            .directory,
+        PathBuf::from("/planned/iggy")
+    );
+}
+
+#[test]
+fn given_a_new_boot_when_waiting_for_the_wire_revision_should_ignore_the_previous_boot() {
+    let directory = TempDir::new().expect("log directory");
+    let log = directory.path().join("server.log");
+    let previous = format!(
+        "{WIRE_LOG_FIELD}15\n{BOOT_LOG_BOUNDARY}\n{}",
+        ".".repeat(65_536)
+    );
+    fs::write(&log, &previous).expect("old boot");
+    assert_eq!(logged_wire(&log), None);
+    fs::write(&log, format!("{previous}\n{WIRE_LOG_FIELD}1")).expect("unterminated digits");
+    assert_eq!(logged_wire(&log), None);
+    fs::write(&log, format!("{previous}\n{WIRE_LOG_FIELD}16\n")).expect("new boot");
+    assert_eq!(logged_wire(&log), Some(16));
+}
+
+#[test]
+fn given_a_selected_child_when_adopting_should_wait_only_for_a_missing_wire_revision() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("server.log");
+    fs::write(&path, BOOT_LOG_BOUNDARY).unwrap();
+    let log = fs::metadata(&path).unwrap();
+    let other = tempfile::tempfile().unwrap().metadata().unwrap();
+    let check = |state| {
+        verify_boot_identity(NodeSlot(2), &log, &log, logged_wire(&path), 20, || {
+            Ok(state)
+        })
+    };
+    assert!(matches!(
+        check(ProcessState::Running),
+        Err(ExecutorError::Uncertain(_))
+    ));
+    let wrong_stdout = verify_boot_identity(NodeSlot(2), &log, &other, None, 20, || {
+        panic!("a different stdout must refuse adoption before probing the child")
+    });
+    for result in [wrong_stdout, check(ProcessState::Exited)] {
+        assert!(matches!(
+            result,
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::IdentityMismatch,
+                ..
+            })
+        ));
+    }
+    fs::write(&path, format!("{BOOT_LOG_BOUNDARY}\n{WIRE_LOG_FIELD}19\n")).unwrap();
+    assert!(matches!(
+        check(ProcessState::Running),
+        Err(ExecutorError::Refused {
+            kind: ExecutorRefusal::IdentityMismatch,
+            ..
+        })
+    ));
+    fs::write(&path, format!("{BOOT_LOG_BOUNDARY}\n{WIRE_LOG_FIELD}20\n")).unwrap();
+    check(ProcessState::Running).expect("matching boot");
+}
+
+#[test]
+fn given_a_linked_parent_when_validating_a_restore_should_accept_the_original_disk() {
+    let root = TempDir::new().unwrap();
+    let data = root.path().join("data");
+    let alias = root.path().join("alias");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(data.join("node")).unwrap();
+    symlink(&data, &alias).unwrap();
+    let copy = back_up_tree(&alias.join("node"), &root.path().join("backup"), 0).unwrap();
+    let slots = BTreeMap::from([(NodeSlot(0), copy)]);
+    let record = BackupRecord {
+        recovery_point: recovery_point(&slots, &[]),
+        slots,
+        object_stores: Vec::new(),
+    };
+    validate_swaps(&record, 0).unwrap();
+    let link = root.path().join("live");
+    symlink(data.join("node"), &link).unwrap();
+    let mut linked = record;
+    let linked_copy = linked.slots.get_mut(&NodeSlot(0)).unwrap();
+    linked_copy.source.clone_from(&link);
+    assert!(
+        stage_swap(
+            &linked_copy.generation,
+            linked_copy.manifest,
+            &link,
+            PlanGeneration(1),
+            0
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        validate_swaps(&linked, 0),
+        Err(RestartError::InvalidPlan(_))
+    ));
+}
+
+#[test]
+fn given_hostnames_or_geo_peers_when_cloning_should_replace_the_roster_or_refuse() {
+    let root = TempDir::new().unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        "[[cluster.nodes]]\nname='file'\nreplica_id=0\nhostname='node.local'\nrack='rack-a'",
+    )
+    .unwrap();
+    let mut launch = SlotLaunch {
+        slot: NodeSlot(0),
+        executable: root.path().join("server"),
+        data_directory: root.path().to_owned(),
+        working_directory: root.path().to_owned(),
+        log_file: root.path().join("log"),
+        environment: BTreeMap::new(),
+        configuration: Some(config.clone()),
+        arguments: Vec::new(),
+    };
+    let (ports, _listeners) = reserve_ports([NodeSlot(0)].into_iter()).unwrap();
+    isolate_nodes(&mut launch, &ports, None).unwrap();
+    assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_NAME"], "file");
+    assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_RACK"], "rack-a");
+    let _removed = launch.environment.remove("IGGY_CLUSTER_NODES_0_IP");
+    let _hostname = launch.environment.insert(
+        "IGGY_CLUSTER_NODES_0_HOSTNAME".to_owned(),
+        "node.local".to_owned(),
+    );
+    isolate_nodes(&mut launch, &ports, None).unwrap();
+    assert!(
+        !launch
+            .environment
+            .contains_key("IGGY_CLUSTER_NODES_0_HOSTNAME")
+    );
+    assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_IP"], "127.0.0.1");
+    let _peer = launch.environment.insert(
+        "IGGY_GEO_PEERS_0_LINK_ADDRESS".to_owned(),
+        "remote".to_owned(),
+    );
+    assert!(isolate_nodes(&mut launch, &ports, None).is_err());
+    let _removed_peer = launch.environment.remove("IGGY_GEO_PEERS_0_LINK_ADDRESS");
+    fs::write(&config, "[[geo.peers]]\nname='remote'").unwrap();
+    assert!(isolate_nodes(&mut launch, &ports, None).is_err());
+}
+
+#[tokio::test]
+async fn given_a_file_job_failure_when_aborting_should_drain_in_flight_workers() {
+    let completed = Arc::new(AtomicUsize::new(0));
+    let jobs = (0..COPY_WORKERS)
+        .map(|index| (index, Arc::clone(&completed)))
+        .collect();
+    let result = run_file_jobs(jobs, |(index, counter)| {
+        if index == 0 {
+            return Err(unavailable("worker stopped".to_owned()));
+        }
+        let _count = counter.fetch_add(1, Ordering::Relaxed);
+        Ok(index)
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(completed.load(Ordering::Relaxed), COPY_WORKERS - 1);
+}
+
+#[test]
+fn given_changed_backup_bytes_when_staging_a_restore_should_refuse_before_replacing_the_disk() {
+    let root = TempDir::new().unwrap();
+    let data = root.path().join("data");
+    let backup = root.path().join("backup");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("wal"), b"before").unwrap();
+    let copy = back_up_tree(&data, &backup, 0).unwrap();
+    fs::write(backup.join("wal"), b"change").unwrap();
+    let restore = stage_swap(&backup, copy.manifest, &data, PlanGeneration(1), 0);
+    assert!(matches!(restore, Err(ExecutorError::Refused { .. })));
+    assert_eq!(fs::read(data.join("wal")).unwrap(), b"before");
+}
+
+#[test]
+fn given_extra_staged_files_when_resuming_should_refuse_before_a_swap() {
+    let root = TempDir::new().unwrap();
+    let data = root.path().join("data");
+    let backup = root.path().join("backup");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("wal"), b"before").unwrap();
+    let copy = back_up_tree(&data, &backup, 0).unwrap();
+    let prepare = || stage_swap(&backup, copy.manifest, &data, PlanGeneration(1), 0);
+    let swap = prepare().unwrap();
+    fs::write(swap.staged.join("extra"), b"unexpected").unwrap();
+    assert!(prepare().is_err());
+    assert_eq!(fs::read(data.join("wal")).unwrap(), b"before");
+    assert!(!swap.kept.exists());
+}
+
+#[test]
+fn given_a_recreated_target_when_installing_should_preserve_both_directories() {
+    let root = TempDir::new().unwrap();
+    let target = root.path().join("data");
+    let backup = root.path().join("backup");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("wal"), b"cutoff").unwrap();
+    let copy = back_up_tree(&target, &backup, 0).unwrap();
+    fs::write(target.join("wal"), b"later").unwrap();
+    let prepare = || stage_swap(&backup, copy.manifest, &target, PlanGeneration(1), 0);
+    let swap = prepare().unwrap();
+    let kept = swap.kept.clone();
+    let staged = swap.staged.clone();
+    fs::rename(&target, &kept).unwrap();
+    fs::create_dir(&target).unwrap();
+    assert!(swap.install(|| Ok(())).is_err());
+    assert!(prepare().is_err());
+    assert_eq!(fs::read(kept.join("wal")).unwrap(), b"later");
+    assert_eq!(fs::read(staged.join("wal")).unwrap(), b"cutoff");
+    assert!(!target.join("wal").exists());
+    fs::write(target.join("unexpected"), b"foreign").unwrap();
+    assert!(prepare().is_err());
+    fs::remove_dir_all(&target).unwrap();
+    for _ in 0..2 {
+        assert_eq!(prepare().unwrap().install(|| Ok(())).unwrap(), kept);
+    }
+    assert_eq!(fs::read(target.join("wal")).unwrap(), b"cutoff");
+}
+
+#[test]
+fn given_staged_corruption_when_installing_should_keep_the_original() {
+    let root = TempDir::new().unwrap();
+    let target = root.path().join("data");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("wal"), b"cutoff").unwrap();
+    let backup = root.path().join("backup");
+    let copy = back_up_tree(&target, &backup, 0).unwrap();
+    fs::write(target.join("wal"), b"later").unwrap();
+    let swap = stage_swap(&backup, copy.manifest, &target, PlanGeneration(1), 0).unwrap();
+    fs::write(swap.staged.join("wal"), b"change").unwrap();
+    assert!(swap.install(|| Ok(())).is_err());
+    assert_eq!(fs::read(target.join("wal")).unwrap(), b"later");
+}
+
+#[test]
+fn given_conflicting_settings_when_rehearsing_should_honor_the_child_environment() {
+    let root = TempDir::new().unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        "[[cluster.nodes]]\nname='file'\nreplica_id=0\n[tcp.tls]\nenabled=true",
+    )
+    .unwrap();
+    fs::write(root.path().join(".env"), "IGGY_PATH=wrong\nIGGY_TCP_TLS_ENABLED=false\nIGGY_TCP_TLS_ENABLED=true\nIGGY_TELEMETRY_ENABLED=true\n").unwrap();
+    let mut launch = SlotLaunch {
+        slot: NodeSlot(0),
+        executable: root.path().join("server"),
+        data_directory: root.path().to_owned(),
+        working_directory: root.path().to_owned(),
+        log_file: root.path().join("log"),
+        environment: BTreeMap::new(),
+        configuration: Some(config),
+        arguments: Vec::new(),
+    };
+    let (ports, _listeners) = reserve_ports([NodeSlot(0)].into_iter()).unwrap();
+    let mut clone = launch.clone();
+    resolve_environment(&mut clone).unwrap();
+    assert_eq!(clone.environment["IGGY_TCP_TLS_ENABLED"], "false");
+    assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "true");
+    isolate_nodes(&mut clone, &ports, None).unwrap();
+    assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "false");
+    assert!(launch.environment.is_empty());
+    let _explicit = launch
+        .environment
+        .insert("IGGY_TCP_TLS_ENABLED".to_owned(), "true".to_owned());
+    resolve_environment(&mut launch).unwrap();
+    assert!(isolate_nodes(&mut launch, &ports, None).is_err());
+    let _default = launch.environment.remove("IGGY_TCP_TLS_ENABLED");
+    assert!(isolate_nodes(&mut launch, &ports, None).is_err());
+}

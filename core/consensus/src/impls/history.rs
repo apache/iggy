@@ -335,7 +335,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// the durable certificate still names.
     #[must_use]
     pub const fn needs_superblock_persist(&self) -> bool {
-        self.view.get() != self.view_durable.get()
+        self.configuration_epoch.get() != self.configuration_epoch_durable.get()
+            || self.view.get() != self.view_durable.get()
             || self.persisted_log_view() != self.log_view_durable.get()
             || self.history_certificate_needs_persist()
             || self.storage_recovering_needs_persist()
@@ -345,7 +346,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Only the metadata replica records its recovery: a partition copy is fenced
     /// again from its own files on every load, so the record would cost two
     /// superblock writes per restarted copy and change nothing.
-    pub(super) const fn storage_recovering_needs_persist(&self) -> bool {
+    #[must_use]
+    pub const fn storage_recovering_needs_persist(&self) -> bool {
         self.group == METADATA_GROUP
             && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }
@@ -370,6 +372,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.view.get(),
             self.log_view.get(),
         );
+        self.configuration_epoch_durable
+            .set(self.configuration_epoch.get());
         self.view_durable.set(view);
         self.log_view_durable.set(log_view);
     }

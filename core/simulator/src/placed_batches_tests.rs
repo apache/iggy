@@ -61,7 +61,9 @@ use crate::Simulator;
 use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::deps::SimSuperblock;
+use crate::metadata_read_frontier_tests::partition_fresh;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
+use crate::partition_repair_driver_tests::step_until_true;
 
 const REPLICAS: u8 = 3;
 /// Leads view 0.
@@ -71,6 +73,8 @@ const CLIENT_ID: u128 = 1;
 const SEND_TICKS: usize = 2000;
 /// Ticks the replicas get to elect a primary, or to all commit what one did.
 const SETTLE_TICKS: usize = 5000;
+/// Ticks the replicas get to prove that their metadata is fresh.
+const FRESHNESS_TICKS: u32 = 2000;
 
 /// One executor for every shard of every replica, so all reach one store.
 #[derive(Clone)]
@@ -139,6 +143,13 @@ fn placing_cluster_of(
     for replica in 0..REPLICAS {
         wire_store(&sim, replica, &store);
     }
+    // A send goes straight to the shard here, past the dispatch that turns it away until the metadata is fresh.
+    assert!(
+        step_until_true(&mut sim, FRESHNESS_TICKS, |sim| {
+            (0..REPLICAS).all(|replica| partition_fresh(sim, replica))
+        }),
+        "every replica proves that its metadata is fresh"
+    );
     (sim, client, store)
 }
 
@@ -497,24 +508,17 @@ fn store_unnamed_object(store: &Shared, replica: u8) -> u128 {
     object
 }
 
-/// Run a sweep of `replica`'s fresh objects at `now`, and return whether
-/// every shard of the replica answered it.
-fn sweep(sim: &mut Simulator, replica: u8, now: IggyTimestamp) -> bool {
+fn sweep(sim: &mut Simulator, replica: u8, elapsed: Duration) -> bool {
     let first = Rc::clone(&sim.replicas[usize::from(replica)].shards[0]);
     let settled = first.fresh_sweeps_settled();
-    first.request_sweep_fresh_objects(now);
-    let mut answered = false;
+    first.request_sweep_fresh_objects_at(
+        IggyTimestamp::from(sim.realtime_micros()),
+        u64::try_from(elapsed.as_micros()).unwrap(),
+    );
     for _ in 0..SWEEP_TICKS {
         sim.step();
-        answered |= first.fresh_sweeps_settled() > settled;
     }
-    answered
-}
-
-/// A time one grace period and a second after `now`.
-fn past_grace(now: IggyTimestamp) -> IggyTimestamp {
-    let grace = u64::try_from(FRESH_OBJECT_GRACE.as_micros()).expect("the grace fits");
-    IggyTimestamp::from(now.as_micros() + grace + 1_000_000)
+    first.fresh_sweeps_settled() > settled
 }
 
 /// The first shard of a replica sweeps for all of them. The partition here
@@ -545,11 +549,31 @@ fn given_a_partition_on_the_second_shard_when_the_first_sweeps_should_keep_what_
     let named = fresh_objects(&store);
     let unnamed = store_unnamed_object(&store, PRIMARY);
     let other_replica = store_unnamed_object(&store, PRIMARY + 1);
-    let now = IggyTimestamp::from(1_700_000_000_000_000);
-
-    assert!(sweep(&mut sim, PRIMARY, now));
-    assert!(fresh_objects(&store).contains(&unnamed), "the grace runs");
-    assert!(sweep(&mut sim, PRIMARY, past_grace(now)));
+    let first = Rc::clone(&sim.replicas[usize::from(PRIMARY)].shards[0]);
+    sim.replicas[usize::from(PRIMARY + 1)].shards[0]
+        .set_fresh_sweep_pace(NO_CONFIRMATION, partitions::FRESH_OBJECTS_PER_SWEEP);
+    first.set_fresh_sweep_pace(Duration::from_secs(1), partitions::FRESH_OBJECTS_PER_SWEEP);
+    let settled = first.fresh_sweeps_settled();
+    assert!(step_until_true(&mut sim, FRESHNESS_TICKS, |_| {
+        first.fresh_sweeps_settled() > settled
+    }));
+    sim.set_clock_skew_micros(3_600_000_000);
+    assert!(step_until_true(&mut sim, FRESHNESS_TICKS, |_| {
+        first.fresh_sweeps_settled() > settled + 1
+    }));
+    assert!(
+        fresh_objects(&store).contains(&unnamed),
+        "a wall clock jump cannot end grace"
+    );
+    sim.set_clock_skew_micros(0);
+    let grace_ticks =
+        u32::try_from(FRESH_OBJECT_GRACE.as_micros() / shard::CONSENSUS_TICK_INTERVAL.as_micros())
+            .unwrap();
+    assert!(step_until_true(
+        &mut sim,
+        grace_ticks + FRESHNESS_TICKS,
+        |_| { !fresh_objects(&store).contains(&unnamed) }
+    ));
 
     let left = fresh_objects(&store);
     assert!(!left.contains(&unnamed));
@@ -587,11 +611,11 @@ fn given_a_replica_in_a_view_change_when_it_sweeps_should_delete_nothing() {
     let answer = submit_send(&mut sim, &client, PRIMARY, &payload(0));
     assert!(wait_for(&mut sim, &answer) && sent_was_committed(&answer));
     settle_at(&mut sim, 0);
-    let now = IggyTimestamp::from(1_700_000_000_000_000);
+    let now = Duration::ZERO;
 
     let swept = store_unnamed_object(&store, BACKUP);
     assert!(sweep(&mut sim, BACKUP, now));
-    assert!(sweep(&mut sim, BACKUP, past_grace(now)));
+    assert!(sweep(&mut sim, BACKUP, now + FRESH_OBJECT_GRACE));
     assert!(!fresh_objects(&store).contains(&swept));
 
     // The other backup stays up, so this one starts a view change. It
@@ -620,10 +644,10 @@ fn given_a_replica_in_a_view_change_when_it_sweeps_should_delete_nothing() {
     }
 
     let kept = store_unnamed_object(&store, BACKUP);
-    let later = past_grace(now);
+    let later = now + FRESH_OBJECT_GRACE;
     assert!(!sweep(&mut sim, BACKUP, later));
-    assert!(!sweep(&mut sim, BACKUP, past_grace(later)));
-    assert!(!sweep(&mut sim, BACKUP, past_grace(past_grace(later))));
+    assert!(!sweep(&mut sim, BACKUP, later + FRESH_OBJECT_GRACE));
+    assert!(!sweep(&mut sim, BACKUP, later + FRESH_OBJECT_GRACE * 2));
 
     assert!(!in_normal_status(&sim));
     assert!(fresh_objects(&store).contains(&kept));
@@ -1223,13 +1247,13 @@ fn given_a_backup_cut_off_for_longer_than_the_grace_when_the_writer_sweeps_shoul
         };
         assert!(behind(&mut sim), "seed {seed:#x}");
 
-        let unnamed_since = IggyTimestamp::from(1_700_000_000_000_000);
-        let grace = u64::try_from(FRESH_OBJECT_GRACE.as_micros()).expect("the grace fits");
-        assert!(sweep(&mut sim, PRIMARY, unnamed_since));
+        assert!(sweep(&mut sim, PRIMARY, Duration::ZERO));
         assert!(sweep(
             &mut sim,
             PRIMARY,
-            IggyTimestamp::from(unnamed_since.as_micros() + grace - 1)
+            FRESH_OBJECT_GRACE
+                .checked_sub(Duration::from_micros(1))
+                .unwrap()
         ));
         assert_eq!(
             fresh_objects(&store),
@@ -1237,7 +1261,7 @@ fn given_a_backup_cut_off_for_longer_than_the_grace_when_the_writer_sweeps_shoul
             "the backup can read the objects until the grace period ends, seed {seed:#x}"
         );
 
-        assert!(sweep(&mut sim, PRIMARY, past_grace(unnamed_since)));
+        assert!(sweep(&mut sim, PRIMARY, FRESH_OBJECT_GRACE));
         assert_eq!(
             fresh_objects(&store),
             Vec::<u128>::new(),

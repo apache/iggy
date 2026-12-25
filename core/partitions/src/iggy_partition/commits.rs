@@ -868,6 +868,9 @@ where
             {
                 return None;
             }
+            if header.operation == Operation::StateMachineCommand {
+                self.publish_poll_visibility();
+            }
             self.consensus.advance_commit_min(header.op);
             self.log.journal().inner.mark_committed(header.op);
             // A lifecycle completion counts only once the reporter commits the

@@ -28,9 +28,9 @@ use crate::layout::KeyLayout;
 use crate::mock_s3::MockS3Store;
 use crate::s3::S3Store;
 use crate::store::{
-    DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PartsLimits,
-    PartsUpload, PutBody, PutOptions, PutOutcome, StoredPart, SweptUploads, compose_unsupported,
-    copies_unsupported,
+    DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
+    PartsLimits, PartsUpload, PutBody, PutOptions, PutOutcome, StoredPart, SweptUploads,
+    compose_unsupported, copies_unsupported,
 };
 
 /// One of the providers, chosen at boot.
@@ -101,6 +101,19 @@ impl ObjectStore for Backend {
             Self::S3(store) => store.verification_read_budget(size),
             Self::Gcs(store) => store.verification_read_budget(size),
             Self::MockS3(store) => store.verification_read_budget(size),
+        }
+    }
+
+    async fn head_verified_indexed(
+        &self,
+        log: &str,
+        index: &str,
+        size: u64,
+        check: &dyn IndexedLogCheck,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        match self {
+            Self::Fs(store) => store.head_verified_indexed(log, index, size, check).await,
+            Self::S3(_) | Self::Gcs(_) | Self::MockS3(_) => Ok(None),
         }
     }
 

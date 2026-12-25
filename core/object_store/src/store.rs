@@ -178,6 +178,22 @@ pub trait ObjectStore {
         self.head(key)
     }
 
+    /// Validate a fixed-width sparse index during the log's checksum pass
+    /// where verification reads the body locally. `None` means the caller
+    /// must use its ordinary HEAD and range-read verification.
+    ///
+    /// # Errors
+    /// As for [`Self::head_verified`], or for a malformed or replaced pair.
+    fn head_verified_indexed(
+        &self,
+        _log: &str,
+        _index: &str,
+        _size: u64,
+        _check: &dyn IndexedLogCheck,
+    ) -> impl Future<Output = Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
+        std::future::ready(Ok(None))
+    }
+
     /// Extra time to verify `size` bytes when the provider must read the body.
     fn verification_read_budget(&self, _size: u64) -> Duration {
         Duration::ZERO
@@ -812,6 +828,27 @@ impl PutOutcome {
         Self {
             etag: Some(etag.into()),
         }
+    }
+}
+
+/// Format-specific checks for a sparse index over a checksummed log.
+pub trait IndexedLogCheck {
+    /// Encoded length of one index entry.
+    fn entry_len(&self) -> usize;
+
+    /// Encoded length of one log header.
+    fn header_len(&self) -> usize;
+
+    /// Validate entry ordering and return the position of its log header.
+    fn position(&self, previous: Option<&[u8]>, entry: &[u8]) -> Option<u64>;
+
+    /// Whether the header at that position matches the index entry.
+    fn matches(&self, entry: &[u8], header: &[u8]) -> bool;
+
+    /// Upper bound on index bytes: at most one entry per header-sized
+    /// portion of the body. Use this also to budget the combined read.
+    fn index_read_bound(&self, log_size: u64) -> u64 {
+        (log_size / self.header_len().max(1) as u64).saturating_mul(self.entry_len() as u64)
     }
 }
 

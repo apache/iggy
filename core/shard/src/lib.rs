@@ -33,7 +33,6 @@ pub mod coordinator;
 pub mod host;
 pub mod metrics;
 mod partition_io;
-use iggy_binary_protocol::DoViewChangeHeader;
 pub use partition_io::{DEFAULT_PARTITION_IO_CAPACITY, PartitionIoLimits, PartitionIoLimitsError};
 use partitions::state_transfer::TransferPeer;
 mod fresh_writes;
@@ -88,35 +87,16 @@ mod segment_verifies;
 mod sender_binding;
 mod served_reads;
 pub mod shards_table;
+mod store_handoff;
 mod store_view_reads;
 #[cfg(test)]
 mod test_support;
 pub mod tier_service;
 mod topic_object_checks;
-pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
 mod upload_pacing;
 
-pub use config::CoordinatorConfig;
-pub use host::{NoopHost, ShardHost};
-pub use poll::deferred::{
-    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
-    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
-    ServedState, WatchedState,
-};
-
-pub use poll::{ConsumerAttachment, PollCompleted};
-/// How often the replication gauges and partition reports refresh.
-pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
-pub use primary_rebalance::{
-    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
-    SHED_PASS_INTERVAL,
-};
-
-pub use retirement::{RetirementChanges, node_bit, nodes_in};
-pub use router::CONSENSUS_TICK_INTERVAL;
-pub use sender_binding::FrameOrigin;
-
 use bytes::Bytes;
+pub use config::CoordinatorConfig;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
@@ -124,49 +104,60 @@ use consensus::{
 #[cfg(feature = "simulator")]
 use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
+pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+pub use peer_manifest_follows::{
+    FinishedPeerManifestRead, ListedPeerManifest, ListedPeerManifests, PeerManifestCoverage,
+};
+pub use poll::deferred::{
+    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
+    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
+    ServedState, WatchedState,
+};
+pub use poll::{ConsumerAttachment, PollCompleted, authorize_partition_operation};
+/// How often the replication gauges and partition reports refresh.
+pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
+pub use primary_rebalance::{
+    ClusterDiscovery, MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation,
+    PeerReachability, SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
+};
+pub use retirement::{RetirementChanges, node_bit, nodes_in};
+pub use router::CONSENSUS_TICK_INTERVAL;
+pub use sender_binding::FrameOrigin;
 
 #[cfg(test)]
 use iggy_binary_protocol::Command;
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
-    CHECKSUM_UNSEALED, ConsumerSession, ConsumerSessionHeartbeatHeader, ForwardCompletionHeader,
-    ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader, PrepareHeader,
-    RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader, SegmentDeleteHeader,
-    StateChunkHeader,
+    CHECKSUM_UNSEALED, ConsumerSession, ConsumerSessionHeartbeatHeader, DoViewChangeHeader,
+    ForwardCompletionHeader, ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader,
+    PrepareHeader, RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader,
+    SegmentDeleteHeader, StateChunkHeader,
 };
 use iggy_common::variadic;
 use iggy_common::{EncryptorKind, IggyError, IggyExpiry, IggyTimestamp, MetadataChangesQuery};
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use message_bus::replica::listener::MessageHandler;
 use message_bus::{BusMessage, ConnectionPermit, MessageBus, ReplicaLinkId, SharedTlsServerConfig};
-use metadata::IggyMetadata;
 use metadata::impls::metadata::{PartitionPlacementView, StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
-
-use metadata::{BoundSession, MetadataSubmitError};
-
+use metadata::{BoundSession, IggyMetadata, MetadataSubmitError};
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
-
 use server_common::disk_io::BytePermit;
 use server_common::sharding::{IggyNamespace, ShardId};
-
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
-
 use std::time::{Duration, Instant};
 
 mod commits;
@@ -673,6 +664,12 @@ pub enum MetadataSubmit {
         with_placement: bool,
         /// Gets what shard 0 observes, or the refusal.
         reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
+    },
+    /// A home shard asks shard 0 for its metadata consensus state and peer
+    /// observations, so cluster discovery matches shard 0 on every shard.
+    ClusterDiscovery {
+        /// Gets shard 0's current discovery state.
+        reply: Sender<ClusterDiscovery>,
     },
     /// A home shard asks shard 0, which holds the metadata consensus, for
     /// this node's migration attestation. Shard 0 checks `user_id` again.
@@ -1854,8 +1851,10 @@ pub enum LifecycleFrame {
     /// at a `now` of its own. Does nothing on another shard or on one
     /// without a sweeper.
     SweepFreshObjects {
-        /// The time of the sweep.
+        /// The wall-clock time of the sweep, for object-age metrics.
         now: IggyTimestamp,
+        /// The monotonic time of the sweep, for grace periods.
+        monotonic_now: u64,
     },
     /// The listing that a [`Self::SweepFreshObjects`] pass started, sent by
     /// the task that ran it.
@@ -1877,8 +1876,8 @@ pub enum LifecycleFrame {
     /// does not take messages yet. The timer task stamps `now`. Does nothing
     /// on a shard without topic objects.
     CheckTopicObjects {
-        /// The time of the pass.
-        now: IggyTimestamp,
+        /// The monotonic time of the pass, in microseconds.
+        monotonic_now: u64,
     },
     /// The result of a read that a [`Self::CheckTopicObjects`] pass started,
     /// sent by the task that ran it.
@@ -1887,20 +1886,15 @@ pub enum LifecycleFrame {
     /// `origin` found for the shadow partitions the shard owns. The shard
     /// reads each one its partition has not committed, on the partitions
     /// whose primary this replica is.
-    PeerManifestsListed {
-        /// The geo peer whose listing found the manifests.
-        origin: String,
-        /// The time of the pass.
-        now: IggyTimestamp,
-        /// The manifests that the listing found.
-        manifests: Vec<ListedPeerManifest>,
-    },
+    PeerManifestsListed(Box<ListedPeerManifests>),
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),
     /// A migration import step for a partition this shard owns, see
     /// [`IggyShard::migration_import`].
     MigrationImport(migration_frame::PartitionImport),
+    /// Look up a committed partition reply while an export blocks writes.
+    MigrationReceipt(migration_frame::PartitionReceipt),
     /// The pull of a linked shadow partition parked batches for the pump
     /// under `ticket`, see `link_pulls::LinkHandovers`. The pump proposes
     /// them while this replica leads the partition's log.
@@ -2356,36 +2350,6 @@ const STATE_TRANSFER_SERVED_EXPIRY_MULTIPLE: u32 = 3;
 /// that it runs.
 const LOCAL_WORK_WAIT_DIVISOR: u32 = 2;
 
-/// One in-flight metadata state transfer (shard 0 only): a cluster-restart
-/// rejoin replacing its snapshot-shaped state (metadata snapshot + client
-/// table) from the live primary before tail repair.
-#[derive(Debug)]
-struct MetadataTransferSession {
-    nonce: u128,
-    /// Serving primary; also the stall re-request target.
-    peer: u8,
-    /// Serving peer's applied frontier from the accepted descriptor.
-    commit_op: u64,
-    /// Snapshot generation of the ACCEPTED descriptor, the key the decode
-    /// budget is charged against.
-    ///
-    /// Recorded at accept because the install-time scan can fail to find it --
-    /// a manifest whose snapshot entry is absent, or a checksum mismatch on an
-    /// earlier artifact aborting the scan -- and an uncharged failure re-armed
-    /// the same peer forever: an unbounded full-manifest re-pull loop. The
-    /// descriptor cannot be accepted without one, so it is always present here.
-    generation: u64,
-    /// Empty until the `StateTransferTarget` manifest is accepted, then one
-    /// entry per offered artifact, pulled in manifest order.
-    artifacts: Vec<consensus::ArtifactProgress>,
-    /// Whether a descriptor has been accepted (an accepted EMPTY manifest is
-    /// distinguishable from "still waiting").
-    target_accepted: bool,
-    /// Ticks with no frame progress; at the configured repair-retry
-    /// threshold the missing piece is re-requested.
-    idle_ticks: u32,
-}
-
 /// A cached serving-side state-transfer offer (shard 0 of the serving
 /// primary). Keyed by requester replica id so a rebooted requester's fresh
 /// nonce replaces the stale offer; chunks must all come from ONE offer or
@@ -2728,11 +2692,11 @@ where
     /// at `RepairDone`. Metadata never needs a commit floor -- its WAL keeps
     /// the full prefix -- so only the stream identity is tracked.
     metadata_repair: RefCell<Option<MetadataRepairSession>>,
-    metadata_cut_pull: Cell<Option<metadata_cut_repair::CutPull>>,
+    metadata_cut: metadata_cut_repair::CutProgress,
 
     /// In-flight metadata state transfer (cluster-restart rejoin); tail
-    /// repair takes over at install. See [`MetadataTransferSession`].
-    metadata_transfer: RefCell<Option<MetadataTransferSession>>,
+    /// repair takes over at install.
+    metadata_transfer: RefCell<Option<metadata_transfer::MetadataTransferSession>>,
 
     /// Consecutive ticks the metadata group has been seen gap-stopped
     /// (committed ops it cannot walk to, because the op one past its commit
@@ -3067,11 +3031,15 @@ where
     /// plane would alias; one sweep stale at worst.
     partition_repairs_inflight: Cell<usize>,
 
-    /// Partitions of this shard whose view change runs or whose primary
-    /// transfer waits for its drain, whoever started it. Republished by every
-    /// partition sweep, which visits each of them, and incremented as a
-    /// handoff starts one, for [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`].
-    partition_view_moves_inflight: Cell<usize>,
+    /// The pace of the view changes of this shard, in three parts. The first
+    /// counts the partitions whose view change runs or whose primary transfer
+    /// waits for its drain, whoever started it, for
+    /// [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`]. Every partition sweep
+    /// republishes it, and a handoff or a coordinator grant that starts a
+    /// transfer adds one. The second counts the transfers started since the
+    /// last tick, for [`PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`]. The third
+    /// queues the grants that wait for a later tick.
+    partition_view_moves: RefCell<primary_rebalance::ViewMoves>,
 
     /// Live gap debounce in consensus ticks: how long a group holds a hole
     /// before the tick opens a repair session for it. Shared by both planes.
@@ -3098,6 +3066,8 @@ where
     /// Retractions of removed partitions, sent ahead of the queue above.
     partition_retractions: RefCell<VecDeque<PartitionStatusEntry>>,
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
+    /// Serializes fresh metadata target probes so overlapping callers never overwrite each other's challenge.
+    target_probe_lock: futures::lock::Mutex<()>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
@@ -3134,7 +3104,7 @@ where
 
     /// Consecutive metadata state-transfer rounds that made no progress.
     ///
-    /// Deliberately NOT on [`MetadataTransferSession`]: three of the four
+    /// Deliberately NOT on the transfer session: three of the four
     /// arming sites mint a fresh session, so a per-session counter bounded
     /// nothing. Held here it survives the abandon -> repair -> re-arm cycle,
     /// and chunk arrival resets it (see
@@ -3211,6 +3181,7 @@ where
     /// Replies owed to each peer node, sent at the end of the partition tick
     /// and at the start of the metadata tick.
     reply_outbox: commit_batch::ReplyOutbox,
+    pending_metadata_reply: RefCell<Option<VsrAction>>,
 
     /// Decode failures charged against one snapshot generation, as
     /// `(snapshot_seq, failures)`. `None` until a pulled artifact set first
@@ -3751,6 +3722,9 @@ where
     MJ: JournalHandle,
     <MJ as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
 {
+    if let Some(journal) = journal {
+        stop_on_poisoned_journal(journal.handle());
+    }
     if !consensus.local_dvc_suffix_stale() {
         return;
     }
@@ -4115,7 +4089,8 @@ const PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX: usize = 4;
 ///
 /// The concurrency half of the pair: the rate cap above cannot see how fast
 /// the I/O lane finishes view changes. View changes that a peer or a primary
-/// transfer started count too, and nothing here delays them.
+/// transfer started count too. Primary transfers start only below a lower
+/// limit and at the rate above, so failover votes keep room.
 ///
 /// A view change stops counting once this replica votes to leave it
 /// ([`consensus::VsrConsensus::view_change_in_flight`]). A group that lost

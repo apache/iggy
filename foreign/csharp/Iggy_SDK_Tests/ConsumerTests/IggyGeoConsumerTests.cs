@@ -144,7 +144,14 @@ public sealed class IggyGeoConsumerTests
         Assert.Equal(0, shadow.Holds);
 
         Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsShadow);
-        await UntilAsync(() => catalog.Local.Canceled == 1);
+
+        // Wait until both idle readers are blocked before delivering, so local's wait is deterministically canceled.
+        var receive = ReceiveAsync(consumer, 1);
+        await UntilAsync(() => catalog.Local.Waiting == 1 && shadow.Waiting == 1);
+        shadow.Push(1u);
+        Assert.True(Assert.Single(await receive).Origin.IsShadow);
+        await UntilAsync(() => catalog.Local.Canceled >= 1);
+
         catalog.Local.Push(0u);
         await Task.Delay(Discovery * 3, Token);
         Assert.Equal(0, catalog.Local.Holds);
@@ -156,17 +163,22 @@ public sealed class IggyGeoConsumerTests
     public async Task given_reads_that_store_offsets_when_a_loop_gets_a_message_should_stop_the_idle_readers_first()
     {
         var local = new FakeLog { CancelLag = TimeSpan.FromMilliseconds(300) };
-        var catalog = new FakeCatalog { Local = local, Shadows = { ["dc-b"] = new FakeLog(1) } };
+        var shadow = new FakeLog();
+        var catalog = new FakeCatalog { Local = local, Shadows = { ["dc-b"] = shadow } };
         await using var consumer = await StartAsync(catalog, onRead: true);
         await UntilAsync(() => consumer.Origins.Count == 2);
 
-        Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsShadow);
+        var receive = ReceiveAsync(consumer, 1);
+        await UntilAsync(() => local.Waiting == 1 && shadow.Waiting == 1);
+        shadow.Push(1u);
+
+        Assert.True(Assert.Single(await receive).Origin.IsShadow);
         local.Push(0u);
         await Task.Delay(Discovery * 3, Token);
+        await UntilAsync(() => local.Canceled == 1);
 
-        // Under load the pause can come before the wait starts, which then never begins.
         Assert.Equal(0, local.Holds);
-        Assert.InRange(local.Canceled, 0, 1);
+        Assert.Equal(1, local.Canceled);
     }
 
     [Fact]
@@ -576,18 +588,27 @@ public sealed class IggyGeoConsumerTests
             }
         }
 
+        private int _canceled;
+        private int _commits;
+        private int _counted;
+        private int _handed;
+        private int _holds;
+        private int _shutdowns;
+        private int _waiting;
+
         /// <summary>
         ///     Delays the cancel of a wait, as the linked token of a real reader does, whose callback runs after the
         ///     cancel returns.
         /// </summary>
         internal TimeSpan CancelLag { get; init; }
 
-        internal int Canceled { get; private set; }
-        internal int Commits { get; private set; }
-        internal int Counted { get; private set; }
-        internal int Handed { get; private set; }
-        internal int Holds { get; private set; }
-        internal int Shutdowns { get; private set; }
+        internal int Canceled => Volatile.Read(ref _canceled);
+        internal int Commits => Volatile.Read(ref _commits);
+        internal int Counted => Volatile.Read(ref _counted);
+        internal int Handed => Volatile.Read(ref _handed);
+        internal int Holds => Volatile.Read(ref _holds);
+        internal int Shutdowns => Volatile.Read(ref _shutdowns);
+        internal int Waiting => Volatile.Read(ref _waiting);
         internal Exception? ShutdownError { get; init; }
         internal TaskCompletionSource? ShutdownRelease { get; init; }
 
@@ -605,7 +626,7 @@ public sealed class IggyGeoConsumerTests
                             throw error;
                         }
 
-                        Holds++;
+                        Interlocked.Increment(ref _holds);
                         _held = true;
                         return true;
                     }
@@ -619,11 +640,22 @@ public sealed class IggyGeoConsumerTests
                         Thread.Sleep(CancelLag);
                         lagged.Cancel();
                     });
-                    await _arrived.WaitAsync(lagged.Token);
+                    Interlocked.Increment(ref _waiting);
+                    try
+                    {
+                        await _arrived.WaitAsync(lagged.Token);
+                        // SemaphoreSlim removes a canceled waiter only in a continuation, so a push after the cancel
+                        // can still end the wait. Such a wait ends canceled, and the message stays for the next hold.
+                        lagged.Token.ThrowIfCancellationRequested();
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _waiting);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
-                    Canceled++;
+                    Interlocked.Increment(ref _canceled);
                     return false;
                 }
             }
@@ -641,7 +673,7 @@ public sealed class IggyGeoConsumerTests
                 }
 
                 _items.Dequeue();
-                Handed++;
+                Interlocked.Increment(ref _handed);
                 message = new GeoReceivedMessage
                 {
                     Origin = origin,
@@ -656,18 +688,18 @@ public sealed class IggyGeoConsumerTests
 
         public void CountProcessed()
         {
-            Counted = Handed;
+            Volatile.Write(ref _counted, Handed);
         }
 
         public Task CommitAsync(Checkpoint checkpoint, CancellationToken token)
         {
-            Commits++;
+            Interlocked.Increment(ref _commits);
             return Task.CompletedTask;
         }
 
         public void Mark(Checkpoint checkpoint)
         {
-            Commits++;
+            Interlocked.Increment(ref _commits);
         }
 
         /// <summary>Drops the messages, as a seek of the only partition of a topic does.</summary>
@@ -688,7 +720,7 @@ public sealed class IggyGeoConsumerTests
                 await ShutdownRelease.Task;
             }
 
-            Shutdowns++;
+            Interlocked.Increment(ref _shutdowns);
             if (ShutdownError is not null)
             {
                 throw ShutdownError;

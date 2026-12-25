@@ -31,6 +31,7 @@ use crate::types::FatalCommit;
 use consensus::{ClientTable, Consensus, Sequencer, VsrConsensus};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
+use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
@@ -41,8 +42,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-use journal::Journal;
 use tracing::{error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
@@ -67,11 +66,16 @@ where
         self.storage_recovery_seen.replace(recovering) && !recovering
     }
 
+    /// Borrowed iterator over the committed producer table, ascending by
+    /// producer id.
+    pub(crate) fn producer_entries_iter(&self) -> impl Iterator<Item = (u64, &ProducerEntry)> {
+        self.producers.entries()
+    }
+
     /// The committed producer table, ascending by producer id, as a
     /// checkpoint or a transfer offer carries it.
     pub(crate) fn producer_entries(&self) -> Vec<(u64, ProducerEntry)> {
-        self.producers
-            .entries()
+        self.producer_entries_iter()
             .map(|(producer_id, entry)| (producer_id, *entry))
             .collect()
     }
@@ -164,7 +168,7 @@ where
     /// already runs, drops a superblock write that is not final, and retires
     /// the I/O lane.
     pub fn begin_quarantine(&mut self, frontier: u64) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::Quarantine);
         if self
             .superblock_intent
             .get()
@@ -313,7 +317,7 @@ where
         let directory = std::path::Path::new(partition_directory)
             .join(format!("prepares-{}", self.created_revision()));
         if recovered.is_none()
-            && self.consensus.replica_count() > 1
+            && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
             && !self.consensus.recovery_election_allowed()
         {
             PartitionPersistence::fence_missing_history(&directory, self.created_revision())
@@ -380,6 +384,7 @@ where
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
         if self.materialization_missing {
+            persistence.track_unreplayed_messages(&prepares)?;
             self.unreplayed_commit = persistence.prepare_commit(&prepares);
             self.log
                 .journal_mut()
@@ -1509,6 +1514,7 @@ where
     /// actions with [`Self::defer_wire_actions`] until persistence completes.
     #[must_use = "the bool is the durability verdict; dropping it silently ignores a failed write"]
     pub async fn persist_superblock_if_needed(&self) -> bool {
+        self.publish_poll_role_change();
         if !self.materialization_missing
             && !self.consensus.view_log_unproven()
             && !self.ensure_wal_view()
@@ -1549,25 +1555,26 @@ where
     }
 
     /// Holds `actions` until the I/O lane persists the superblock of the
-    /// current view. A held batch of an older view is dropped, and a timer
+    /// current view. A batch from another epoch or view is dropped, and a timer
     /// action replaces its held copy.
     pub fn defer_wire_actions(&self, actions: Vec<consensus::VsrAction>) {
         if actions.is_empty() || !self.has_io_dispatcher() {
             return;
         }
         let mut pending = self.pending_wire_actions.borrow_mut();
-        let view = self.consensus.view();
-        let log_view = self.consensus.log_view();
         if pending
             .as_ref()
-            .is_some_and(|pending| pending.view != view || pending.log_view != log_view)
+            .is_some_and(|pending| !pending.matches(&self.consensus))
         {
             *pending = None;
         }
-        let pending = pending.get_or_insert_with(|| PendingWireActions {
-            view,
-            log_view,
-            actions: Vec::new(),
+        let pending = pending.get_or_insert_with(|| {
+            Box::new(PendingWireActions {
+                configuration_epoch: self.consensus.configuration_epoch(),
+                view: self.consensus.view(),
+                log_view: self.consensus.log_view(),
+                actions: Vec::new(),
+            })
         });
         for action in actions {
             // Timers keep firing during a held write. Retain only their latest snapshot.
@@ -1594,8 +1601,20 @@ where
                 | consensus::VsrAction::RetryLocalWrite { .. }
                 | consensus::VsrAction::RebuildPipeline { .. }
                 | consensus::VsrAction::CommitJournal
-                | consensus::VsrAction::SendCommitReply { .. }
                 | consensus::VsrAction::SendRecoveryChallenge { .. } => None,
+                consensus::VsrAction::SendCommitReply { .. } => {
+                    let held = pending
+                        .actions
+                        .iter_mut()
+                        .find(|held| matches!(held, consensus::VsrAction::SendCommitReply { .. }));
+                    if held
+                        .as_deref()
+                        .is_some_and(|held| !action.supersedes_commit_reply(held))
+                    {
+                        continue;
+                    }
+                    held
+                }
             };
             if let Some(previous) = previous {
                 *previous = action;

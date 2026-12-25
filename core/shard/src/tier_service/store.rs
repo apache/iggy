@@ -35,9 +35,9 @@ use bytes::Bytes;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::{Stream, StreamExt};
 use iggy_object_store::{
-    ComposeSource, CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout,
-    ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody,
-    PutMode, PutOptions, PutOutcome, SweptUploads, validate_metadata,
+    ComposeSource, CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId,
+    IndexedLogCheck, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
+    ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome, SweptUploads, validate_metadata,
 };
 use message_bus::MessageBus;
 use metadata::applied_frontier::{AppliedFrontier, StoreMutation};
@@ -881,6 +881,28 @@ where
 
     fn verification_read_budget(&self, size: u64) -> Duration {
         self.provider.verification_read_budget(size)
+    }
+
+    async fn head_verified_indexed(
+        &self,
+        log: &str,
+        index: &str,
+        size: u64,
+        check: &dyn IndexedLogCheck,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        let read = size.saturating_add(check.index_read_bound(size));
+        let budget = self
+            .policy
+            .request_timeout
+            .saturating_add(self.verification_read_budget(read));
+        self.retried_unbounded("VERIFY", log, || {
+            self.bounded_by(
+                "VERIFY",
+                budget,
+                self.provider.head_verified_indexed(log, index, size, check),
+            )
+        })
+        .await
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {

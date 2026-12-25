@@ -18,12 +18,12 @@
 use super::file_scanner::FileScanner;
 use super::wal::{WalRecoveryEvidence, plan_active_tail};
 use super::{
-    PartitionIdentity, PartitionRecoveryError, PlannedSegment, STAGING_SUFFIX, ScanScratch,
-    SegmentFiles, SegmentLoad, SegmentPlan, WalkedBatches, batch_verifies, file_len, header_at,
-    open_messages_file, plan_segments,
+    PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
+    STAGING_SUFFIX, ScanScratch, SegmentFiles, SegmentLoad, SegmentPlan, WalkedBatches,
+    batch_verifies, file_len, header_at, open_messages_file, plan_segments,
 };
 use crate::segment::SegmentLocation;
-use crate::segment_chain::{SegmentRecord, chain_path};
+use crate::segment_chain::{SegmentChain, SegmentRecord, chain_path};
 use crate::{PartitionPersistence, PartitionsConfig};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, TopicRuntimeOptions};
@@ -231,8 +231,12 @@ pub async fn inspect_segments(
 /// Inspect the segment plan against the same prepare WAL and chain evidence
 /// boot uses. Any WAL repair is applied only to the supplied overlay.
 ///
+/// `empty_reanchor` supplies the projected mint position and applied tiered
+/// floor when boot may move an empty front after WAL replay.
+///
 /// # Errors
-/// As [`inspect_segments`], or when boot cannot move a sealed WAL cursor.
+/// As [`inspect_segments`], or when boot cannot move a sealed WAL cursor or
+/// re-anchor its sole empty front.
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit recovery and overlay inputs"
@@ -246,6 +250,7 @@ pub async fn inspect_wal_segments(
     wal: &mut PartitionPersistence<ReadOnlyStorage>,
     evidence: WalRecoveryEvidence,
     replicated_prepares: Option<&[Message<PrepareHeader>]>,
+    empty_reanchor: Option<(u64, Option<u64>)>,
 ) -> Result<SegmentInspection, SegmentInspectionError> {
     let files = SegmentFiles::for_topic(runtime);
     let directory = config.get_partition_path(
@@ -272,6 +277,34 @@ pub async fn inspect_wal_segments(
         replicated_prepares,
     )
     .await?;
+    if roll.is_none()
+        && let Some((mint_frontier, tiered_floor)) = empty_reanchor
+        && let Some(chain) = &evidence.chain
+    {
+        let old_start = match plan.planned.as_slice() {
+            [front] if front.segment.size.as_bytes_u64() == 0 => Some(front.segment.start_offset),
+            // Boot plants at the checkpoint cursor if recovery swept every log.
+            [] => checkpoint.map(|cursor| cursor.next_offset),
+            _ => None,
+        };
+        if let Some(old_start) = old_start.filter(|&start| start < mint_frontier) {
+            SegmentChain::inspect_empty_front_trim(
+                partition_path,
+                chain,
+                old_start,
+                mint_frontier,
+                tiered_floor,
+            )
+            .map_err(|source| {
+                load.identity
+                    .refusal(PartitionRecoveryRefusal::EmptyReanchorConflict {
+                        old_start,
+                        new_start: mint_frontier,
+                        source,
+                    })
+            })?;
+        }
+    }
     let checkpoint_index = roll.as_ref().and_then(|_| {
         plan.planned
             .last_mut()

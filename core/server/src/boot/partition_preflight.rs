@@ -66,6 +66,7 @@ use std::sync::Arc;
 /// local replica.
 #[derive(Default)]
 pub(super) struct PartitionsReport {
+    pub(super) copies: Vec<serde_json::Value>,
     intact: usize,
     refused: usize,
     repairable: Vec<(IggyNamespace, Vec<String>)>,
@@ -80,6 +81,8 @@ pub(super) struct PartitionsReport {
 /// What one copy adds to the totals.
 #[derive(Default, Clone, Copy)]
 struct CopyFigures {
+    committed: u64,
+    head: u64,
     local_segments: u64,
     batches: u64,
     messages: u64,
@@ -194,7 +197,23 @@ pub(super) async fn inspect_partition_copies(
     for copy in owned_copies(streams, topology) {
         eprintln!("Inspecting {}", PartitionCopy(copy.namespace));
         let mut machines = builtin_state_machines().map_err(ServerError::PartitionStateMachines)?;
-        match preflight.inspect_copy(&copy, &mut machines).await {
+        let verdict = preflight.inspect_copy(&copy, &mut machines).await;
+        let (state, history) = match &verdict {
+            Ok(Verdict::Intact(history)) => ("intact", Some(history)),
+            Ok(Verdict::Repairable(_, history)) => ("repairable", Some(history)),
+            Ok(Verdict::AwaitingHistory(_)) => ("awaiting", None),
+            Ok(Verdict::ChainUnverified(_)) => ("unverified", None),
+            Ok(Verdict::Deferred(_)) => ("deferred", None),
+            Ok(Verdict::Fenced) => ("fenced", None),
+            Ok(Verdict::Unmaterialized) => ("unmaterialized", None),
+            Err(_) => ("refused", None),
+        };
+        report.copies.push(serde_json::json!({
+            "namespace":copy.namespace.inner(),"creation":copy.metadata.created_revision,
+            "epoch":copy.metadata.configuration_epoch,"state":state,
+            "head":history.map(|entry|entry.head),"committed":history.map(|entry|entry.committed)
+        }));
+        match verdict {
             Ok(Verdict::Intact(figures)) => {
                 report.intact += 1;
                 report.add(figures);
@@ -481,14 +500,7 @@ impl Preflight<'_> {
         .map_err(RefusalReason::PrepareWal)?;
         inspect_wal_checkpoint(copy, located, machines, &persistence, missing).await?;
         let checkpoint_op = persistence.checkpoint_op();
-        let required = recovered.map_or(metadata.created_view, |state| state.log_view);
-        if (recovered.is_some() || persistence.head() != 0)
-            && persistence
-                .certified_log_view()
-                .is_none_or(|view| view < required)
-        {
-            return Err(RefusalReason::UncertifiedHistory { required });
-        }
+        inspect_wal_view(metadata.created_view, recovered, &persistence)?;
         if let Some(command) = unowned_commands(&prepares, machines).first() {
             return Err(RefusalReason::UnsupportedCommand {
                 op: command.op,
@@ -510,6 +522,15 @@ impl Preflight<'_> {
         let tiered_floor =
             recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit);
         let import_end = recovered_import_end(machines, &prepares, checkpoint_op, proven_commit);
+        let empty_reanchor = (replicas == 1
+            && !runtime.topic.durability.is_persisted()
+            && data_end.is_none())
+        .then(|| {
+            (
+                projected_singleton_mint(&persistence, recovered, runtime.topic.geo_link_shadow),
+                tiered_floor,
+            )
+        });
         let segments = inspect_wal_segments(
             &self.partitions_config(&runtime.topic),
             *namespace,
@@ -521,6 +542,7 @@ impl Preflight<'_> {
             })?,
             evidence,
             (replicas > 1).then_some(prepares.as_slice()),
+            empty_reanchor,
         )
         .await
         .map_err(RefusalReason::Segments)?;
@@ -602,6 +624,8 @@ impl Preflight<'_> {
             None
         };
         let figures = CopyFigures {
+            committed: wal.proven_commit,
+            head: wal.head,
             local_segments: segments.local_segments,
             batches: segments.batches,
             messages: segments.messages,
@@ -955,6 +979,40 @@ async fn inspect_wal_checkpoint(
         return Err(RefusalReason::MaterializationMissing);
     }
     Ok(())
+}
+
+fn inspect_wal_view(
+    creation_view: u32,
+    recovered: Option<&VsrState>,
+    persistence: &PartitionPersistence<ReadOnlyStorage>,
+) -> Result<(), RefusalReason> {
+    let required = recovered.map_or(creation_view, |state| state.log_view);
+    if (recovered.is_some() || persistence.head() != 0)
+        && persistence
+            .certified_log_view()
+            .is_none_or(|view| view < required)
+    {
+        return Err(RefusalReason::UncertifiedHistory { required });
+    }
+    Ok(())
+}
+
+fn projected_singleton_mint(
+    persistence: &PartitionPersistence<ReadOnlyStorage>,
+    recovered: Option<&VsrState>,
+    geo_link_shadow: bool,
+) -> u64 {
+    // Boot restores the mint counter from the superblock and committed cursor.
+    let recorded = recovered.map_or(0, |state| {
+        if geo_link_shadow {
+            state.offset_frontier
+        } else {
+            state.offset_frontier.max(state.offset_reserved)
+        }
+    });
+    let cursor =
+        committed_segment_checkpoint(persistence, recovered).map_or(0, |cursor| cursor.next_offset);
+    recorded.max(cursor)
 }
 
 fn inspect_recorded_commit(

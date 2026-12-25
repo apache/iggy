@@ -1238,7 +1238,9 @@ where
         {
             return None;
         }
-        let trim_point = self.chain_trim_point()?;
+        let trim_point = self
+            .chain_trim_point()?
+            .min(self.offset_frontier().checked_sub(1)?);
         let above_floor = self.tiered_floor().is_none_or(|floor| trim_point > floor);
         (above_floor && Some(trim_point) > committed_up_to).then_some(trim_point)
     }

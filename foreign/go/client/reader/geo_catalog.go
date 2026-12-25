@@ -96,7 +96,7 @@ func (c *clientCatalog) findLocal(ctx context.Context) (localTopic, error) {
 	if err != nil {
 		return localTopic{}, err
 	}
-	topic, err := c.client.GetTopic(ctx, c.stream, c.topic)
+	topic, err := c.findTopicOfStream(ctx)
 	if err != nil {
 		return localTopic{}, err
 	}
@@ -117,6 +117,15 @@ func (c *clientCatalog) findStream(ctx context.Context) (*iggcon.StreamDetails, 
 	return stream, err
 }
 
+// findTopicOfStream fails for a missing topic, which GetTopic answers with nil.
+func (c *clientCatalog) findTopicOfStream(ctx context.Context) (*iggcon.TopicDetails, error) {
+	topic, err := c.client.GetTopic(ctx, c.stream, c.topic)
+	if err == nil && topic == nil {
+		err = ierror.ErrTopicIdNotFound
+	}
+	return topic, err
+}
+
 func (c *clientCatalog) openLocal(ctx context.Context) (logConsumer, error) {
 	return c.open(ctx, c.stream, c.topic)
 }
@@ -132,7 +141,7 @@ func (c *clientCatalog) findNames(ctx context.Context) (topicNames, error) {
 		names.stream = stream.Name
 	}
 	if names.topic, err = c.topic.String(); err != nil {
-		topic, err := c.client.GetTopic(ctx, c.stream, c.topic)
+		topic, err := c.findTopicOfStream(ctx)
 		if err != nil {
 			return topicNames{}, err
 		}
@@ -200,6 +209,9 @@ func (c *clientCatalog) findTopic(ctx context.Context, shadow shadowStream, topi
 	if err != nil {
 		return shadowTopic{}, false, err
 	}
+	if found == nil {
+		return shadowTopic{}, false, nil
+	}
 	return shadowTopic{id: found.Id, createdAt: found.CreatedAt}, true, nil
 }
 
@@ -242,8 +254,8 @@ func (c *clientCatalog) open(ctx context.Context, streamId, topicId iggcon.Ident
 // with an unknown outcome, which would block the metadata writes of the
 // client, and the next try of the shadow looks the group up again.
 func (c *clientCatalog) createGroup(ctx context.Context, streamId, topicId iggcon.Identifier) error {
-	_, err := c.client.GetConsumerGroup(ctx, streamId, topicId, c.consumer.Id)
-	if !errors.Is(err, ierror.ErrConsumerGroupIdNotFound) && !errors.Is(err, ierror.ErrConsumerGroupNameNotFound) {
+	group, err := c.client.GetConsumerGroup(ctx, streamId, topicId, c.consumer.Id)
+	if err != nil || group != nil {
 		return err
 	}
 	_, err = c.client.CreateConsumerGroup(ctx, streamId, topicId, c.group)

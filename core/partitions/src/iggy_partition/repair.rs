@@ -23,8 +23,8 @@ use crate::segment_chain::EmptyFrontTrim;
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
 use crate::{PartitionRecoveryError, PartitionRecoveryRefusal, PartitionsConfig};
 use consensus::{
-    Consensus, DvcHeaderKind, RepairEvidence, dvc_header_kind, repair_session_live,
-    repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common,
+    Consensus, DvcHeaderKind, RepairEvidence, Sequencer, dvc_header_kind, repair_session_live,
+    repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common, verify_prepare_integrity,
 };
 use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
@@ -658,8 +658,70 @@ where
             self.consensus.note_repaired_view_header(header, evidence);
             return RepairIngest::Handled;
         }
+        if let Some(outcome) = self.check_learner_repair_append(&message, &session, evidence) {
+            if matches!(outcome, RepairIngest::NeedsSnapshot { .. }) {
+                // A slot or the store may not be available yet. The old
+                // repair session must stop even when transfer is deferred.
+                self.set_repair(None);
+            }
+            return outcome;
+        }
         self.journal_repaired_prepare(message, header, evidence)
             .await
+    }
+
+    fn check_learner_repair_append(
+        &self,
+        message: &Message<PrepareHeader>,
+        session: &RepairSession,
+        evidence: RepairEvidence,
+    ) -> Option<RepairIngest> {
+        let header = message.header();
+        let consensus = self.consensus();
+        if header.operation != Operation::SendMessages
+            || !consensus.is_learner()
+            || consensus.replica_count() != 1
+        {
+            return None;
+        }
+        let [tail] = self.log.segments().as_slice() else {
+            return None;
+        };
+        let append = self.mint_frontier();
+        if tail.size.as_bytes_u64() != 0 || tail.start_offset != append {
+            return None;
+        }
+        let batch = self.decode_received_batch(message).ok()?;
+        if batch.linked.is_some()
+            || batch.header.message_count == 0
+            || batch.header.base_offset <= append
+        {
+            return None;
+        }
+        // An out-of-order body may need a preceding data op, not a new
+        // cursor. Neither case can be appended to this empty tail as is.
+        let peer = consensus.primary_index(header.view);
+        if self.transfer_rearm.is_some()
+            || self.history_is_busy()
+            || !consensus.is_normal_backup()
+            || header.cluster != consensus.cluster()
+            || header.configuration_epoch != consensus.configuration_epoch()
+            || header.view != consensus.view()
+            || header.replica != peer
+            || session.peer != peer
+            || header.op > session.commit_to_op
+            || consensus.sequencer().current_sequence().checked_add(1) != Some(header.op)
+        {
+            return Some(RepairIngest::Handled);
+        }
+        if evidence != RepairEvidence::Proven
+            || !header.anchors_chain()
+            || header.parent != consensus.last_prepare_checksum()
+            || verify_prepare_integrity(header, message.as_slice()).is_err()
+        {
+            return Some(RepairIngest::Unvouched);
+        }
+        Some(RepairIngest::NeedsSnapshot { peer })
     }
 
     /// Journal a repaired prepare that its evidence vouches for, unless repair
@@ -912,7 +974,7 @@ where
         // combinations.
         let stand_in = durable_end
             .map(|durable| durable.saturating_add(1))
-            .max(self.installed_frontier);
+            .max(self.installed_frontier.map(u64::from));
         let committed_shape = self
             .log
             .journal()

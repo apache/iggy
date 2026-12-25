@@ -629,14 +629,16 @@ where
         ) {
             return;
         }
-        if partition.history_is_busy() {
-            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
-            return;
-        }
+        // Ahead of the deferral, which cancels a planned primary transfer: a
+        // descriptor of no session changes nothing.
         let session_matches = partition
             .transfer()
             .is_some_and(|session| session.nonce == header.nonce);
         if !session_matches {
+            return;
+        }
+        if partition.history_is_busy() {
+            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
             return;
         }
         // Offers only: a refusal is sent by whoever was asked, primary or not,
@@ -1531,12 +1533,13 @@ where
                 consensus.members(),
             )
         };
-        if let Some((nonce, peer, artifact, offset, len)) = request {
+        if let Some((nonce, peer, artifact, offset, len)) = request
+            && let Some(node) = consensus_ids.2.node(peer)
+        {
             self.send_request_state_chunk(StateChunkRequest {
                 cluster: consensus_ids.0,
                 self_id: consensus_ids.1,
-                members: consensus_ids.2,
-                target: peer,
+                node,
                 nonce,
                 namespace,
                 partition_incarnation: partition.created_revision(),

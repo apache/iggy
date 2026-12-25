@@ -105,18 +105,18 @@ pub use recovery::{
 pub use resolver::ShardResolver;
 pub use segment_metadata::{SEGMENT_HASH_LEN, SegmentMetadata, SegmentMetadataError};
 pub use store::{
-    DeleteFailure, DeleteOutcome, FilesystemRevision, ListPage, ListRequest, ListedObject,
-    MAX_KEY_LEN, MAX_KEY_SEGMENT_LEN, MAX_KEY_SEGMENTS, MAX_KEYS_PER_REQUEST, MAX_METADATA_LEN,
-    ObjectMeta, ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits, PartsUpload, PutBody,
-    PutMode, PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads, UserMetadata,
-    compose_unsupported, copies_unsupported, validate_delete, validate_key, validate_metadata,
-    validate_prefix, validate_range,
+    DeleteFailure, DeleteOutcome, FilesystemRevision, IndexedLogCheck, ListPage, ListRequest,
+    ListedObject, MAX_KEY_LEN, MAX_KEY_SEGMENT_LEN, MAX_KEY_SEGMENTS, MAX_KEYS_PER_REQUEST,
+    MAX_METADATA_LEN, ObjectMeta, ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits,
+    PartsUpload, PutBody, PutMode, PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads,
+    UserMetadata, compose_unsupported, copies_unsupported, validate_delete, validate_key,
+    validate_metadata, validate_prefix, validate_range,
 };
 pub use tier::{
     ScopeCancelled, TierExecutor, TierJobCancelled, TierJobClass, TierJobHandle, TierJobRequest,
     TierScope, TierScopeToken,
 };
 pub use topic::{
-    MAX_TOPIC_OBJECT_LEN, TopicCompression, TopicGeoMode, TopicObject, TopicObjectError, TopicRead,
-    TopicState,
+    MAX_TOPIC_OBJECT_LEN, TOPIC_METADATA_REVISION, TopicCompression, TopicGeoMode, TopicObject,
+    TopicObjectError, TopicRead, TopicState,
 };

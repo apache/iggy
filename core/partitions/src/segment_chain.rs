@@ -1337,6 +1337,35 @@ impl SegmentChain {
         new_start: u64,
         tiered_floor: Option<u64>,
     ) -> io::Result<EmptyFrontTrim> {
+        self.check_empty_front_trim(old_start, new_start, tiered_floor)?;
+        if self.trim_point.is_none() {
+            return Ok(EmptyFrontTrim::Untracked);
+        }
+        Ok(self
+            .trim(new_start - 1)
+            .map_or(EmptyFrontTrim::Covered, EmptyFrontTrim::Append))
+    }
+
+    pub(crate) fn inspect_empty_front_trim(
+        directory: &str,
+        chain: &Chain,
+        old_start: u64,
+        new_start: u64,
+        tiered_floor: Option<u64>,
+    ) -> io::Result<()> {
+        Self::load(chain_path(directory), LiveChain::new(chain), None).check_empty_front_trim(
+            old_start,
+            new_start,
+            tiered_floor,
+        )
+    }
+
+    fn check_empty_front_trim(
+        &self,
+        old_start: u64,
+        new_start: u64,
+        tiered_floor: Option<u64>,
+    ) -> io::Result<()> {
         if !self.sealed.is_empty()
             || !self.advances.is_empty()
             || tiered_floor.is_some_and(|floor| self.trim_point.is_none_or(|trim| floor > trim))
@@ -1346,18 +1375,15 @@ impl SegmentChain {
                 "live segment or tiered floor remains beyond the trim",
             ));
         }
-        let Some(trim_point) = self.trim_point else {
-            return Ok(EmptyFrontTrim::Untracked);
-        };
-        if old_start > trim_point.saturating_add(1) || new_start <= trim_point {
+        if self.trim_point.is_some_and(|trim_point| {
+            old_start > trim_point.saturating_add(1) || new_start <= trim_point
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "empty re-anchor would cross an unverified or retired offset range",
             ));
         }
-        Ok(self
-            .trim(new_start - 1)
-            .map_or(EmptyFrontTrim::Covered, EmptyFrontTrim::Append))
+        Ok(())
     }
 
     pub(crate) async fn sync_file(&self) -> io::Result<()> {

@@ -39,7 +39,9 @@ func (c *IggyTcpClient) GetClient(ctx context.Context, clientId uint32) (*iggcon
 	if err != nil {
 		return nil, err
 	}
-
+	if len(buffer) == 0 {
+		return nil, nil
+	}
 	return binaryserialization.DeserializeClient(buffer), nil
 }
 

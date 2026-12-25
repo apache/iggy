@@ -15,25 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::commit_batch;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm};
 use consensus::{
-    ConfigurationEpoch, Consensus, GroupConfiguration, LearnerSet, MetadataHandle, PartitionsHandle,
+    ConfigurationEpoch, Consensus, GroupConfiguration, LearnerSet, MetadataHandle,
+    PartitionsHandle, quorum_replication, quorum_view_change,
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader};
-use iggy_object_store::TierScope;
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, HEADER_SIZE, PrepareHeader, PrepareProgressHeader,
+    RoutedRequestHeader,
+};
+use iggy_common::StorageIncarnation;
+use iggy_object_store::{TierScope, TierScopeToken};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::stm::cluster::{MovePhase, MoveRecord, node_mask};
-use partitions::handover::{AppliedCut, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover};
+use partitions::handover::{
+    AppliedCut, GroupAbandon, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover, HandoverCutError,
+    HandoverStoreProbe, HandoverVersions,
+};
 use partitions::{IggyPartition, PartitionIncarnation};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -42,9 +49,14 @@ use tracing::{debug, info, trace, warn};
 const HANDOVER_PASS_INTERVAL: Duration = Duration::from_millis(50);
 const DRAIN_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const STEP_RESEND_INTERVAL: Duration = Duration::from_millis(500);
-/// How far a learner may trail the commit point for the drain to begin. The
-/// drain stops new writes while the learners catch up the rest.
+/// How far a learner or a retained target may trail the commit point for the
+/// drain to begin. The drain stops new writes while they catch up the rest.
 const STAGED_LAG_OPS: u64 = 64;
+/// On a busy source they may instead trail by what these last passes committed.
+/// That is 200 ms of writes, so they catch up well before the drain expires.
+const STAGED_LAG_PASSES: usize = 4;
+/// Freshness window for checking retained target voters before a cut.
+const TARGET_READY_LAG_MAX: Duration = Duration::from_secs(5);
 /// A learner that misses the cut can repair from a retained source.
 const LEARNER_CUT_WAIT: Duration = Duration::from_secs(10);
 
@@ -54,24 +66,174 @@ pub struct Handovers {
     next_pass: Option<Instant>,
     requests: u64,
     store_checks: HashMap<u64, StoreCheck>,
+    cut_checks: HashMap<u64, CutStoreCheck>,
     drain_retry_at: HashMap<IggyNamespace, Instant>,
     sent: HashMap<(u64, Step), Instant>,
     blocked: HashSet<u64>,
     staging: HashSet<IggyNamespace>,
     cut_waits: HashMap<u64, Instant>,
+    /// When to warn of a committed cut that no target node holds, `None` once
+    /// that is done.
+    unheld_cuts: HashMap<u64, Option<Instant>>,
+    progress: HashMap<u64, (LearnerProgress, Instant)>,
+    append_probes: HashMap<u64, AppendProbe>,
+    /// Commit points of each moving source at its last passes, oldest first.
+    commits: HashMap<IggyNamespace, [u64; STAGED_LAG_PASSES + 1]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LearnerProgress {
+    copy: PartitionIncarnation,
+    epoch: u64,
+    view: u32,
+    primary: u8,
+    applied: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppendProbeScope {
+    operation: u64,
+    copy: PartitionIncarnation,
+    epoch: u64,
+    view: u32,
+    op: u64,
+    append: u64,
+    target: u8,
+    target_disk: StorageIncarnation,
+    deadline: Instant,
+}
+
+#[derive(Debug)]
+struct AppendProbe {
+    scope: AppendProbeScope,
+    nonce: u64,
+    sent: Instant,
+    proved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendProbeStep {
+    Wait,
+    Send(u64),
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LearnerAppendAction {
+    Wait,
+    Restage,
+    Reply,
+}
+
+fn learner_append_action(
+    applied: Option<u64>,
+    op: u64,
+    reserved: Option<u64>,
+    append: u64,
+) -> LearnerAppendAction {
+    if applied != Some(op) {
+        LearnerAppendAction::Wait
+    } else if reserved == Some(append) {
+        LearnerAppendAction::Reply
+    } else {
+        LearnerAppendAction::Restage
+    }
 }
 
 type StoreCheckResult = Result<(), PartitionStoreBlocker>;
+type StoreCheckReply = Rc<RefCell<Option<(Instant, StoreCheckResult, HandoverVersions)>>>;
+type CutCheckResult = Result<Instant, HandoverCutError>;
+type CutCheckReply = Rc<RefCell<Option<(Instant, CutCheckResult, HandoverVersions)>>>;
 
 #[derive(Debug)]
 struct StoreCheck {
     copy: PartitionIncarnation,
     epoch: u64,
-    result: Rc<Cell<Option<(Instant, StoreCheckResult)>>>,
+    last: Option<StoreCheckResult>,
+    result: StoreCheckReply,
+    _scope: TierScope,
+}
+
+#[derive(Debug)]
+struct CutStoreCheck {
+    copy: PartitionIncarnation,
+    view: u32,
+    cut: GroupCut,
+    probe: HandoverStoreProbe,
+    result: CutCheckReply,
     _scope: TierScope,
 }
 
 impl Handovers {
+    fn append_probe(
+        &mut self,
+        group: u64,
+        scope: AppendProbeScope,
+        now: Instant,
+    ) -> AppendProbeStep {
+        if now >= scope.deadline {
+            return AppendProbeStep::Wait;
+        }
+        if let Some(probe) = self.append_probes.get_mut(&group)
+            && probe.scope == scope
+        {
+            if probe.proved {
+                return AppendProbeStep::Ready;
+            }
+            if now.saturating_duration_since(probe.sent) < STEP_RESEND_INTERVAL {
+                return AppendProbeStep::Wait;
+            }
+            probe.sent = now;
+            return AppendProbeStep::Send(probe.nonce);
+        }
+        let bytes = iggy_common::random_id::get_uuid().to_le_bytes();
+        let (words, _) = bytes.as_chunks::<8>();
+        let nonce = u64::from_le_bytes(words[0]).max(1);
+        let _previous = self.append_probes.insert(
+            group,
+            AppendProbe {
+                scope,
+                nonce,
+                sent: now,
+                proved: false,
+            },
+        );
+        AppendProbeStep::Send(nonce)
+    }
+
+    fn note_append_proof(
+        &mut self,
+        group: u64,
+        target: u8,
+        reply: &PrepareProgressHeader,
+        now: Instant,
+    ) {
+        if let Some(probe) = self.append_probes.get_mut(&group)
+            && now < probe.scope.deadline
+            && (
+                target,
+                reply.configuration_epoch,
+                reply.view,
+                reply.commit_op,
+                reply.observed_op,
+            ) == (
+                probe.scope.target,
+                probe.scope.epoch,
+                probe.scope.view,
+                probe.scope.op,
+                probe.scope.append,
+            )
+            && probe.nonce == reply.nonce
+        {
+            probe.proved = true;
+        }
+    }
+
+    fn drop_store_checks(&mut self, operation: u64) {
+        let _check = self.store_checks.remove(&operation);
+        let _cut = self.cut_checks.remove(&operation);
+    }
+
     fn step_due(&mut self, operation_id: u64, step: Step, now: Instant) -> bool {
         let elapsed = self
             .sent
@@ -92,6 +254,53 @@ impl Handovers {
         due
     }
 
+    fn poll_store_check(
+        &mut self,
+        operation: u64,
+        copy: PartitionIncarnation,
+        epoch: u64,
+        now: Instant,
+        start_probe: impl FnOnce(StoreCheckReply, TierScopeToken, HandoverVersions),
+    ) -> Option<StoreCheckResult> {
+        let mut last = None;
+        let mut versions = HandoverVersions::default();
+        if let Some(check) = self.store_checks.get(&operation)
+            && check.copy == copy
+            && check.epoch == epoch
+        {
+            match check.result.take() {
+                None => return check.last,
+                Some(reply)
+                    if self.cut_checks.contains_key(&operation)
+                        || now.saturating_duration_since(reply.0) < STEP_RESEND_INTERVAL =>
+                {
+                    let ready = reply.1;
+                    let _old = check.result.replace(Some(reply));
+                    return Some(ready);
+                }
+                Some((_, ready, cached)) => {
+                    last = Some(ready);
+                    versions = cached;
+                }
+            }
+        }
+        let result = Rc::new(RefCell::new(None));
+        let scope = TierScope::new();
+        let token = scope.token();
+        let _: Option<StoreCheck> = self.store_checks.insert(
+            operation,
+            StoreCheck {
+                copy,
+                epoch,
+                last,
+                result: Rc::clone(&result),
+                _scope: scope,
+            },
+        );
+        start_probe(result, token, versions);
+        last
+    }
+
     fn store_check<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
         &mut self,
         operation: u64,
@@ -100,37 +309,120 @@ impl Handovers {
     ) -> Option<StoreCheckResult> {
         let copy = partition.incarnation();
         let epoch = partition.consensus().configuration_epoch();
-        if let Some(check) = self.store_checks.get(&operation)
-            && check.copy == copy
-            && check.epoch == epoch
+        self.poll_store_check(
+            operation,
+            copy,
+            epoch,
+            now,
+            |result, token, mut versions| {
+                let probe = partition.handover_store_probe();
+                let bus = partition.consensus().message_bus().clone();
+                partition.consensus().message_bus().spawn(async move {
+                    if let Ok(ready) = token.run_until_cancelled(probe.check(&mut versions)).await {
+                        let _old = result.replace(Some((bus.monotonic_now(), ready, versions)));
+                    }
+                });
+            },
+        )
+    }
+
+    fn store_cut_deadline<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+        &mut self,
+        operation: u64,
+        partition: &IggyPartition<B, SB>,
+        cut: &GroupCut,
+        step: DrainStep,
+        now: Instant,
+    ) -> Option<Instant> {
+        let consensus = partition.consensus();
+        let now = now.max(consensus.message_bus().monotonic_now());
+        if !partition.is_tiered() && !partition.places_batches() {
+            return Some(now + HANDOVER_DRAIN_DEADLINE);
+        }
+        let (copy, view) = (partition.incarnation(), consensus.view());
+        let previous = self
+            .cut_checks
+            .get(&operation)
+            .filter(|check| (check.copy, check.view, &check.cut) == (copy, view, cut));
+        if previous.is_some_and(|check| check.result.borrow().is_none()) {
+            return None;
+        }
+        let current = partition.handover_store_probe();
+        let mut versions = HandoverVersions::default();
+        if let Some(check) = previous
+            && let Some(reply) = check.result.take()
         {
-            match check.result.get() {
-                None => return None,
-                Some((ended, ready))
-                    if now.saturating_duration_since(ended) < STEP_RESEND_INTERVAL =>
-                {
-                    return Some(ready);
+            if check.probe.same_history(&current) {
+                match reply.1 {
+                    Ok(deadline) if now < deadline => {
+                        let _old = check.result.replace(Some(reply));
+                        return Some(deadline);
+                    }
+                    Err(HandoverCutError::Blocked(blocker)) => {
+                        if let Some(readiness) = self.store_checks.get(&operation) {
+                            let _old = readiness.result.replace(Some((
+                                reply.0,
+                                Err(blocker),
+                                HandoverVersions::default(),
+                            )));
+                        }
+                        let _check = self.cut_checks.remove(&operation);
+                        return None;
+                    }
+                    Err(HandoverCutError::Retry)
+                        if now.saturating_duration_since(reply.0) < STEP_RESEND_INTERVAL =>
+                    {
+                        let _old = check.result.replace(Some(reply));
+                        return None;
+                    }
+                    Ok(_) | Err(HandoverCutError::Retry) => versions = reply.2,
                 }
-                _ => {}
+            } else if step == DrainStep::Begin {
+                // This cut attempt already scanned these versions. The next
+                // sweep reuses only unchanged pairs from the same store.
+                versions = reply.2;
+            } else {
+                let _old = check.result.replace(Some(reply));
+                return None;
             }
         }
-        let result = Rc::new(Cell::new(None));
+        if self.cut_checks.remove(&operation).is_some() && step == DrainStep::Cut {
+            return None;
+        }
+        if !current.requires_fresh_check() {
+            return Some(now + HANDOVER_DRAIN_DEADLINE);
+        }
+        if step != DrainStep::Begin {
+            return None;
+        }
+        // Do not queue a fresh checksum pass behind this move's readiness
+        // probe. Nor hold writes while a checksum pass can take seconds.
+        let readiness_finished = self
+            .store_checks
+            .get(&operation)
+            .is_some_and(|check| check.result.borrow().is_some());
+        if !readiness_finished {
+            return None;
+        }
+        let result = Rc::new(RefCell::new(None));
         let scope = TierScope::new();
         let token = scope.token();
-        let _: Option<StoreCheck> = self.store_checks.insert(
+        let _old = self.cut_checks.insert(
             operation,
-            StoreCheck {
+            CutStoreCheck {
                 copy,
-                epoch,
+                view,
+                cut: *cut,
+                probe: current.clone(),
                 result: Rc::clone(&result),
                 _scope: scope,
             },
         );
-        let probe = partition.handover_store_check();
-        let bus = partition.consensus().message_bus().clone();
-        partition.consensus().message_bus().spawn(async move {
-            if let Ok(ready) = token.run_until_cancelled(probe).await {
-                result.set(Some((bus.monotonic_now(), ready)));
+        let bus = consensus.message_bus().clone();
+        consensus.message_bus().spawn(async move {
+            let check = current.check_for_cut(&mut versions, || bus.monotonic_now());
+            if let Ok(ready) = token.run_until_cancelled(check).await {
+                let _reply = result.replace(Some((bus.monotonic_now(), ready, versions)));
             }
         });
         None
@@ -189,11 +481,44 @@ impl Handovers {
                 .iter()
                 .any(|record| record.operation_id == *operation_id && store_gates(&record.phase))
         });
+        self.cut_checks
+            .retain(|operation, _| self.store_checks.contains_key(operation));
         self.blocked.retain(|operation_id| active(*operation_id));
         self.cut_waits
             .retain(|operation_id, _| active(*operation_id));
+        self.unheld_cuts
+            .retain(|operation_id, _| active(*operation_id));
+        self.progress.retain(|group, _| namespaces.contains(group));
+        self.append_probes.retain(|_, probe| {
+            moves.iter().any(|record| {
+                record.operation_id == probe.scope.operation
+                    && matches!(record.phase, MovePhase::Staging)
+            })
+        });
         self.drain_retry_at
             .retain(|namespace, _| namespaces.contains(&namespace.inner()));
+        self.commits
+            .retain(|namespace, _| namespaces.contains(&namespace.inner()));
+    }
+
+    fn note_commit(&mut self, namespace: IggyNamespace, commit: u64) {
+        let commits = self
+            .commits
+            .entry(namespace)
+            .or_insert([commit; STAGED_LAG_PASSES + 1]);
+        commits.rotate_left(1);
+        commits[STAGED_LAG_PASSES] = commit;
+    }
+
+    /// The lag at which a drain may begin. A busy source commits more than
+    /// [`STAGED_LAG_OPS`] before any confirmation arrives, so a fixed number of
+    /// ops would keep its move staging for as long as the writes last.
+    fn drain_lag(&self, namespace: IggyNamespace) -> u64 {
+        self.commits
+            .get(&namespace)
+            .map_or(STAGED_LAG_OPS, |commits| {
+                STAGED_LAG_OPS.max(commits[STAGED_LAG_PASSES].saturating_sub(commits[0]))
+            })
     }
 }
 
@@ -203,6 +528,8 @@ enum Step {
     Staged,
     Cut,
     CutReport,
+    Abandon,
+    AbandonReport,
     Confirm,
     Witness,
 }
@@ -210,8 +537,145 @@ enum Step {
 /// Partition borrows end before dispatch can wake another task.
 enum HandoverAction {
     Idle,
+    Repair(IggyNamespace),
+    ProbeAppend {
+        target: u8,
+        message: Message<PrepareProgressHeader>,
+    },
     Submit(Message<RoutedRequestHeader>),
     Report(ReportClusterTransitionRequest),
+}
+
+impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, SB> {
+    pub(super) async fn confirm_staged_history(&self, partition: &IggyPartition<B, SB>) {
+        let Some(applied) = partition.durable_applied_op() else {
+            return;
+        };
+        let consensus = partition.consensus();
+        let progress = LearnerProgress {
+            copy: partition.incarnation(),
+            epoch: consensus.configuration_epoch(),
+            view: consensus.view(),
+            primary: consensus.primary_node(consensus.view()),
+            applied,
+        };
+        self.send_learner_progress(partition, progress).await;
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a progress header is 256 bytes"
+    )]
+    async fn send_learner_progress(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        progress: LearnerProgress,
+    ) {
+        let consensus = partition.consensus();
+        let group = consensus.group();
+        let now = self.bus.monotonic_now();
+        if self
+            .handovers
+            .borrow()
+            .progress
+            .get(&group)
+            .is_some_and(|(last, at)| {
+                *last == progress && now.saturating_duration_since(*at) < STEP_RESEND_INTERVAL
+            })
+        {
+            return;
+        }
+        let reply = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, reply: &mut PrepareProgressHeader| {
+                reply.command = Command::PrepareProgress;
+                reply.size = HEADER_SIZE as u32;
+                reply.cluster = consensus.cluster();
+                reply.group = group;
+                reply.view = progress.view;
+                reply.replica = u8::MAX;
+                reply.partition_incarnation = consensus.partition_incarnation();
+                reply.configuration_epoch = progress.epoch;
+                reply.kind = PrepareProgressHeader::REPLY;
+                reply.ready = 1;
+                reply.held_op = progress.applied;
+                reply.received_op = progress.applied;
+                reply.seal();
+            },
+        );
+        // The source primary's member index can name a different node after entry.
+        if self
+            .bus
+            .send_to_replica(progress.primary, reply.into_generic().into_frozen())
+            .await
+            .is_ok()
+        {
+            let _previous = self
+                .handovers
+                .borrow_mut()
+                .progress
+                .insert(group, (progress, now));
+        }
+    }
+
+    /// Handle an append check after replica-link sender and source-view binding.
+    pub(super) async fn on_learner_append(&self, header: &PrepareProgressHeader, sender: u8) {
+        if header.kind == PrepareProgressHeader::LEARNER_APPEND_REPLY {
+            self.handovers.borrow_mut().note_append_proof(
+                header.group,
+                sender,
+                header,
+                self.bus.monotonic_now(),
+            );
+            return;
+        }
+        let namespace = IggyNamespace::from_raw(header.group);
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        if partition.history_is_busy()
+            || partition.transfer_rearm.is_some()
+            || header.commit_op < partition.consensus().commit_max()
+        {
+            return;
+        }
+        let action = learner_append_action(
+            partition.durable_applied_op(),
+            header.commit_op,
+            partition.handover_append_reservation(),
+            header.observed_op,
+        );
+        match action {
+            LearnerAppendAction::Wait => {}
+            LearnerAppendAction::Restage => {
+                debug!(
+                    target: "iggy.placement",
+                    namespace_raw = header.group,
+                    op = header.commit_op,
+                    source_append = header.observed_op,
+                    local_append = partition.mint_frontier(),
+                    "learner refreshes its snapshot at the same op to match the source append position"
+                );
+                partition.set_repair(None);
+                partition.require_append_restage();
+                self.arm_partition_transfer(partition, header.replica).await;
+            }
+            LearnerAppendAction::Reply => {
+                let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, reply: &mut PrepareProgressHeader| {
+                        *reply = *header;
+                        reply.kind = PrepareProgressHeader::LEARNER_APPEND_REPLY;
+                        reply.replica = u8::MAX;
+                        reply.ready = 1;
+                        reply.seal();
+                    },
+                );
+                let _sent = self
+                    .bus
+                    .send_to_replica(sender, message.into_generic().into_frozen())
+                    .await;
+            }
+        }
+    }
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -223,57 +687,81 @@ where
     T: ShardsTable,
     SB: SuperblockStore,
 {
-    pub(crate) fn handover_submissions(
-        &self,
-    ) -> impl Iterator<Item = Message<RoutedRequestHeader>> + '_ {
+    pub(crate) async fn drive_handovers(&self) {
         let now = self.bus.monotonic_now();
-        let due = self.handovers.borrow().next_pass.is_none_or(|at| now >= at);
-        let moves = if due {
-            self.handovers.borrow_mut().next_pass = Some(now + HANDOVER_PASS_INTERVAL);
-            let moves = self.plane.metadata().mux_stm.streams().active_moves();
-            self.handovers.borrow_mut().retain(&moves);
-            self.release_finished_learners(&moves);
-            moves
-        } else {
-            Vec::new()
-        };
-        moves.into_iter().filter_map(move |record| {
-            self.stage_learners(&record);
+        if self.handovers.borrow().next_pass.is_some_and(|at| now < at) {
+            return;
+        }
+        self.handovers.borrow_mut().next_pass = Some(now + HANDOVER_PASS_INTERVAL);
+        let moves = self.plane.metadata().mux_stm.streams().active_moves();
+        self.handovers.borrow_mut().retain(&moves);
+        self.release_finished_learners(&moves);
+        for record in moves {
+            self.stage_learners(&record).await;
             let action = self.handover_action(&record, now);
-            self.push_learner_commit(&record);
             match action {
-                HandoverAction::Idle => None,
+                HandoverAction::Idle => {}
+                HandoverAction::Repair(namespace) => {
+                    if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+                        let consensus = partition.consensus();
+                        let primary = consensus.primary_index(consensus.view());
+                        let _: bool = self
+                            .maybe_request_partition_repair(partition, primary)
+                            .await;
+                    }
+                }
+                HandoverAction::ProbeAppend { target, message } => {
+                    let _sent = self
+                        .bus
+                        .send_to_replica(target, message.into_generic().into_frozen())
+                        .await;
+                }
                 HandoverAction::Report(report) => {
                     self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
-                    None
                 }
-                HandoverAction::Submit(request) => Some(request),
+                HandoverAction::Submit(request) => {
+                    let (reply, _unread) = crate::channel(1);
+                    self.dispatch_partition_submit(request, reply, None, None)
+                        .await;
+                }
             }
-        })
-    }
-
-    /// While the source drains, its learners learn each commit at once
-    /// instead of a heartbeat later, so the lag that holds the cut closes.
-    fn push_learner_commit(&self, record: &MoveRecord) {
-        let namespace = IggyNamespace::from_raw(record.namespace);
-        let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
-            return;
-        };
-        if partition.handover_drain_deadline().is_some() {
-            commit_batch::queue_learner_commit(&self.commit_outbox, partition.consensus());
         }
     }
 
-    fn stage_learners(&self, record: &MoveRecord) {
+    async fn stage_learners(&self, record: &MoveRecord) {
         let namespace = IggyNamespace::from_raw(record.namespace);
         let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
             return;
         };
         let consensus = partition.consensus();
-        if partition.created_revision() != record.partition_incarnation
-            || consensus.is_learner()
-            || consensus.configuration_epoch() != record.source.epoch
-        {
+        if partition.created_revision() != record.partition_incarnation {
+            return;
+        }
+        if consensus.configuration_epoch() == record.target.epoch {
+            // A successful send can still be lost. Retry the last source
+            // confirmation until metadata reports target confirmation.
+            if let MovePhase::CutCommitted { cut_op, .. } = record.phase {
+                let last = self
+                    .handovers
+                    .borrow()
+                    .progress
+                    .get(&record.namespace)
+                    .copied();
+                if let Some((progress, _)) = last
+                    && progress.copy == partition.incarnation()
+                    && progress.epoch == record.source.epoch
+                    && progress.applied == cut_op
+                {
+                    self.send_learner_progress(partition, progress).await;
+                }
+            }
+            return;
+        }
+        if consensus.configuration_epoch() != record.source.epoch {
+            return;
+        }
+        if consensus.is_learner() {
+            self.confirm_staged_history(partition).await;
             return;
         }
         let Some(learners) = GroupConfiguration::try_from(&record.target)
@@ -282,12 +770,19 @@ where
         else {
             return;
         };
-        let _: bool = self.handovers.borrow_mut().staging.insert(namespace);
+        {
+            let mut handovers = self.handovers.borrow_mut();
+            let _: bool = handovers.staging.insert(namespace);
+            handovers.note_commit(namespace, consensus.commit_min());
+        }
         if *consensus.learners() == learners {
             return;
         }
         partition.retain_staged(|node| learners.learner(node).is_some());
         let staged = learners.learners().len();
+        if staged > 0 {
+            partition.log.journal().inner.set_repair_retention(true);
+        }
         match consensus.register_learners(learners) {
             Ok(()) => info!(
                 operation_id = record.operation_id,
@@ -336,6 +831,9 @@ where
                 continue;
             }
             partition.retain_staged(|_| false);
+            if consensus.replica_count() == 1 && partition.has_partition_dir() {
+                partition.log.journal().inner.set_repair_retention(false);
+            }
             if let Err(error) = consensus.register_learners(LearnerSet::default()) {
                 warn!(
                     namespace_raw = namespace.inner(),
@@ -349,94 +847,249 @@ where
 
     fn handover_action(&self, record: &MoveRecord, now: Instant) -> HandoverAction {
         let namespace = IggyNamespace::from_raw(record.namespace);
+        let mut handovers = self.handovers.borrow_mut();
         let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            handovers.drop_store_checks(record.operation_id);
             return HandoverAction::Idle;
         };
         if partition.created_revision() != record.partition_incarnation {
+            handovers.drop_store_checks(record.operation_id);
             return HandoverAction::Idle;
         }
-        let mut handovers = self.handovers.borrow_mut();
         let installed = partition.consensus().configuration_epoch();
         trace_handover(record, partition);
-        if store_gates(&record.phase) && (partition.is_tiered() || partition.places_batches()) {
-            let verified = self
-                .plane
-                .metadata()
-                .applied_frontier()
-                .store_identity_verified();
-            if let Some(action) = handovers.check_move_store(record, partition, verified, now) {
+        // A committed or already-journaled cut takes precedence over store,
+        // membership, staging, and cancellation checks so committed decisions
+        // always report and prepared cuts resolve before reopening.
+        if resolves_cut_first(
+            &record.phase,
+            installed == record.source.epoch,
+            partition.consensus().is_learner(),
+        ) {
+            if let Some(report) = cut_report(record, partition) {
+                handovers.drop_store_checks(record.operation_id);
                 partition.end_handover_drain();
-                return action;
+                if !target_keeps_cut(record, partition) {
+                    // Writes wait for the report, so the voters that stay must
+                    // not wait for a heartbeat to learn that the cut committed.
+                    partition.consensus().request_eager_commit();
+                    warn_of_unheld_cut(&mut handovers, record, partition, now);
+                    return HandoverAction::Idle;
+                }
+                return report_once(&mut handovers, record, Step::CutReport, now, report);
             }
+            if partition.open_cut().is_some() {
+                handovers.drop_store_checks(record.operation_id);
+                return HandoverAction::Idle;
+            }
+        }
+        if record.phase == MovePhase::Cancelling {
+            return drive_cancellation(&mut handovers, record, partition, now);
+        }
+        if let Some(action) = self.gate_handover_store(&mut handovers, record, partition, now) {
+            return action;
         }
         match record.phase {
             // A learner copies the source and takes no step until the cut.
-            MovePhase::Staging if partition.consensus().is_learner() => HandoverAction::Idle,
+            MovePhase::Staging if partition.consensus().is_learner() => {
+                let _check = handovers.cut_checks.remove(&record.operation_id);
+                HandoverAction::Idle
+            }
             MovePhase::Staging if installed == record.source.epoch => {
-                if let Some(report) = cut_report(record, partition) {
-                    partition.end_handover_drain();
-                    return report_once(&mut handovers, record, Step::CutReport, now, report);
-                }
-                drive_cut(&mut handovers, record, namespace, partition, now)
+                let target_eligibility = self
+                    .plane
+                    .metadata()
+                    .mux_stm
+                    .streams()
+                    .read(|streams| target_membership_blocker(&streams.cluster, record));
+                drive_cut(
+                    &mut handovers,
+                    record,
+                    namespace,
+                    partition,
+                    target_eligibility,
+                    now,
+                )
             }
             MovePhase::CutCommitted {
                 cut_op,
                 cut_checksum,
                 target_view,
                 ..
-            } => {
-                if installed == record.source.epoch {
-                    if !learners_hold_cut(&mut handovers, record, partition, now) {
-                        return HandoverAction::Idle;
-                    }
-                    enter_target(
-                        record,
-                        namespace,
-                        partition,
-                        cut_op,
-                        cut_checksum,
-                        target_view,
-                    );
-                    return HandoverAction::Idle;
-                }
-                if installed != record.target.epoch {
-                    return HandoverAction::Idle;
-                }
-                if let Some(witness) = witness_report(record, partition) {
-                    return report_once(&mut handovers, record, Step::Witness, now, witness);
-                }
-                confirm(&mut handovers, record, partition, now)
             }
-            MovePhase::Confirmed { .. } if installed == record.target.epoch => {
-                witness_report(record, partition).map_or(HandoverAction::Idle, |witness| {
-                    report_once(&mut handovers, record, Step::Witness, now, witness)
-                })
-            }
-            // A target member that missed the entry before the target
-            // confirmed enters late from the same recorded cut.
-            MovePhase::Confirmed {
+            | MovePhase::Confirmed {
                 cut_op,
                 cut_checksum,
                 target_view,
                 ..
-            } if installed == record.source.epoch => {
-                enter_target(
+            } => {
+                let action = drive_post_cut(
+                    &mut handovers,
                     record,
                     namespace,
                     partition,
-                    cut_op,
-                    cut_checksum,
-                    target_view,
+                    installed,
+                    (cut_op, cut_checksum, target_view),
+                    now,
                 );
-                HandoverAction::Idle
+                if partition.consensus().configuration_epoch() != installed {
+                    self.drop_transfers_for(namespace.inner());
+                }
+                action
             }
             MovePhase::Staging
-            | MovePhase::Confirmed { .. }
+            | MovePhase::Cancelling
             | MovePhase::Completed
             | MovePhase::Abandoned => {
+                let _check = handovers.cut_checks.remove(&record.operation_id);
                 partition.end_handover_drain();
                 HandoverAction::Idle
             }
+        }
+    }
+
+    fn gate_handover_store(
+        &self,
+        handovers: &mut Handovers,
+        record: &MoveRecord,
+        partition: &mut IggyPartition<B, SB>,
+        now: Instant,
+    ) -> Option<HandoverAction> {
+        if !store_gates(&record.phase) || !(partition.is_tiered() || partition.places_batches()) {
+            return None;
+        }
+        let verified = self
+            .plane
+            .metadata()
+            .applied_frontier()
+            .store_identity_verified();
+        if !verified {
+            handovers.drop_store_checks(record.operation_id);
+        }
+        let action = handovers.check_move_store(record, partition, verified, now)?;
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        if partition.handover_drain_deadline().is_some() {
+            partition.end_handover_drain();
+            let namespace = IggyNamespace::from_raw(record.namespace);
+            let _retry = handovers
+                .drain_retry_at
+                .insert(namespace, now + DRAIN_RETRY_BACKOFF);
+        }
+        Some(action)
+    }
+}
+
+fn drive_post_cut<B: MessageBus + Clone, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    namespace: IggyNamespace,
+    partition: &mut IggyPartition<B, SB>,
+    installed: u64,
+    (cut_op, cut_checksum, target_view): (u64, u128, u32),
+    now: Instant,
+) -> HandoverAction {
+    if installed == record.source.epoch {
+        if !record
+            .target
+            .members
+            .contains(&partition.consensus().node_id())
+            || !partition.commit_through_cut(cut_op, cut_checksum)
+        {
+            return HandoverAction::Idle;
+        }
+        if partition.consensus().commit_min() < cut_op {
+            return HandoverAction::Repair(namespace);
+        }
+        if partition.consensus().is_learner() && partition.durable_applied_op() != Some(cut_op) {
+            return HandoverAction::Idle;
+        }
+        if matches!(record.phase, MovePhase::Confirmed { .. })
+            || learners_hold_cut(handovers, record, partition, now)
+        {
+            enter_target(
+                record,
+                namespace,
+                partition,
+                cut_op,
+                cut_checksum,
+                target_view,
+            );
+        }
+        return HandoverAction::Idle;
+    }
+    if installed != record.target.epoch {
+        return HandoverAction::Idle;
+    }
+    if let Some(witness) = witness_report(record, partition) {
+        return report_once(handovers, record, Step::Witness, now, witness);
+    }
+    if matches!(record.phase, MovePhase::CutCommitted { .. }) {
+        return confirm(handovers, record, partition, now);
+    }
+    HandoverAction::Idle
+}
+
+fn drive_cancellation<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &mut IggyPartition<B, SB>,
+    now: Instant,
+) -> HandoverAction {
+    partition.end_handover_drain();
+    if partition.consensus().configuration_epoch() != record.source.epoch
+        || partition.consensus().is_learner()
+    {
+        return HandoverAction::Idle;
+    }
+    let abandon = GroupAbandon {
+        authorized_op: record.operation_id,
+        source_epoch: ConfigurationEpoch::from(record.source.epoch),
+        namespace: record.namespace,
+        incarnation: record.partition_incarnation,
+        target_digest: consensus::metadata_target_digest(
+            record.target.epoch,
+            &record.target.members,
+            &record.target.incarnations,
+            record.primary_node,
+        ),
+    };
+    if let Some(applied) = partition
+        .handover()
+        .and_then(|state| state.abandoned_move(record.operation_id))
+    {
+        if applied.abandon != abandon || applied.checksum == 0 {
+            return HandoverAction::Idle;
+        }
+        let report = ReportClusterTransitionRequest::MoveAbandoned {
+            operation_id: record.operation_id,
+            namespace: record.namespace,
+            partition_incarnation: record.partition_incarnation,
+            source_epoch: record.source.epoch,
+            abandon_op: applied.op,
+            abandon_checksum: applied.checksum,
+        };
+        return report_once(handovers, record, Step::AbandonReport, now, report);
+    }
+    let consensus = partition.consensus();
+    if !consensus.is_primary() || !consensus.is_normal() {
+        return HandoverAction::Idle;
+    }
+    if !handovers.step_due(record.operation_id, Step::Abandon, now) {
+        return HandoverAction::Idle;
+    }
+    let request_id = handovers.next_request();
+    match partition.abandon_request(&abandon, request_id) {
+        Ok(request) => HandoverAction::Submit(request),
+        Err(error) => {
+            warn!(
+                operation_id = record.operation_id,
+                namespace_raw = record.namespace,
+                %error,
+                "Partition {} cannot encode the abandonment of move {}.",
+                record.namespace,
+                record.operation_id
+            );
+            HandoverAction::Idle
         }
     }
 }
@@ -471,22 +1124,22 @@ fn drive_cut<B, SB>(
     record: &MoveRecord,
     namespace: IggyNamespace,
     partition: &mut IggyPartition<B, SB>,
+    membership_blocker: Option<&'static str>,
     now: Instant,
 ) -> HandoverAction
 where
-    B: MessageBus,
+    B: MessageBus + Clone + 'static,
     SB: SuperblockStore,
 {
     let consensus = partition.consensus();
     if !consensus.is_primary() || !consensus.is_normal() {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        let _probe = handovers.append_probes.remove(&record.namespace);
         partition.end_handover_drain();
         return HandoverAction::Idle;
     }
-    // A cut in the journal seals the group already and waits for its commit.
-    if partition.open_cut().is_some() {
-        return HandoverAction::Idle;
-    }
     let Some(cut) = group_cut(record) else {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
         if handovers.blocked.insert(record.operation_id) {
             warn!(
                 operation_id = record.operation_id,
@@ -497,22 +1150,37 @@ where
         }
         return HandoverAction::Idle;
     };
-    let staged = |node| partition.learner_staged(node, STAGED_LAG_OPS);
-    if let Some(report) = staged_report(record, staged) {
+    let drain_lag = handovers.drain_lag(namespace);
+    let staged = |node, lag| {
+        partition.learner_staged(node, lag) && consensus.message_bus().replica_is_up(node)
+    };
+    if let Some(report) = staged_report(record, |node| staged(node, drain_lag)) {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        if partition
+            .handover_drain_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            expire_handover_drain(handovers, record, namespace, partition, now);
+        }
         return report_once(handovers, record, Step::Staged, now, report);
     }
-    let blocker = cut_blocker(record, staged);
+    let (blocker, drained) =
+        retained_cut_readiness(record, partition, membership_blocker, drain_lag, staged);
     if blocker.is_none() {
         let _: bool = handovers.blocked.remove(&record.operation_id);
+    } else if membership_blocker.is_some() && partition.handover_drain_deadline().is_some() {
+        // Structural membership blockers cannot clear by holding writes; reopen
+        // admission with retry backoff while lag blockers keep draining until expiry.
+        partition.end_handover_drain();
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        let _: Option<Instant> = handovers
+            .drain_retry_at
+            .insert(namespace, now + DRAIN_RETRY_BACKOFF);
     }
     let deadline = partition.handover_drain_deadline();
-    match drain_step(
-        blocker.is_none(),
-        deadline,
-        partition.handover_drained(),
-        now,
-    ) {
+    match drain_step(blocker.is_none(), deadline, drained, now) {
         DrainStep::Wait => {
+            let _check = handovers.cut_checks.remove(&record.operation_id);
             if let Some(blocker) = blocker
                 && handovers.blocked.insert(record.operation_id)
             {
@@ -527,50 +1195,223 @@ where
             return HandoverAction::Idle;
         }
         DrainStep::Begin => {
-            if handovers
-                .drain_retry_at
-                .get(&namespace)
-                .is_some_and(|retry_at| now < *retry_at)
-            {
-                return HandoverAction::Idle;
-            }
-            partition.begin_handover_drain(now + HANDOVER_DRAIN_DEADLINE);
-            info!(
-                operation_id = record.operation_id,
-                namespace_raw = namespace.inner(),
-                "Partition {} drains for move {}.",
-                namespace.inner(),
-                record.operation_id
-            );
+            begin_handover_drain(handovers, record, partition, &cut, now);
             return HandoverAction::Idle;
         }
         DrainStep::Expire => {
-            partition.end_handover_drain();
-            let _: Option<Instant> = handovers
-                .drain_retry_at
-                .insert(namespace, now + DRAIN_RETRY_BACKOFF);
-            debug!(
-                operation_id = record.operation_id,
-                namespace_raw = namespace.inner(),
-                "Partition {} did not drain in time for move {}, admission reopens.",
-                namespace.inner(),
-                record.operation_id
-            );
+            expire_handover_drain(handovers, record, namespace, partition, now);
             return HandoverAction::Idle;
         }
         DrainStep::Hold => return HandoverAction::Idle,
-        DrainStep::Cut => {}
+        DrainStep::Cut => {
+            if handovers
+                .store_cut_deadline(record.operation_id, partition, &cut, DrainStep::Cut, now)
+                .is_none()
+            {
+                // If history changed, the next sweep can keep the scans from
+                // this attempt without continuing to hold writes.
+                partition.end_handover_drain();
+                return HandoverAction::Idle;
+            }
+        }
     }
+    if let Some(action) = check_cut_append(handovers, record, partition, &cut, now) {
+        return action;
+    }
+    let action = propose_cut(handovers, record, partition, &cut, now);
+    if matches!(action, HandoverAction::Submit(_)) {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        let _probe = handovers.append_probes.remove(&record.namespace);
+    }
+    action
+}
+
+fn begin_handover_drain<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &mut IggyPartition<B, SB>,
+    cut: &GroupCut,
+    now: Instant,
+) {
+    let namespace = IggyNamespace::from_raw(record.namespace);
+    if handovers
+        .drain_retry_at
+        .get(&namespace)
+        .is_some_and(|retry_at| now < *retry_at)
+    {
+        return;
+    }
+    let Some(deadline) =
+        handovers.store_cut_deadline(record.operation_id, partition, cut, DrainStep::Begin, now)
+    else {
+        return;
+    };
+    // The store may take longer to verify a large history, but request
+    // admission must never pause for more than the usual drain window.
+    let drain_until = partition.consensus().message_bus().monotonic_now() + HANDOVER_DRAIN_DEADLINE;
+    partition.begin_handover_drain(deadline.min(drain_until));
+    info!(
+        operation_id = record.operation_id,
+        namespace_raw = record.namespace,
+        "Partition {} drains for move {}.",
+        record.namespace,
+        record.operation_id
+    );
+}
+
+/// A source can re-anchor on restart without changing its op. For an empty
+/// reserved tail, require exact durable learner proof while admission is drained.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a progress header is 256 bytes"
+)]
+fn check_cut_append<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+    cut: &GroupCut,
+    now: Instant,
+) -> Option<HandoverAction> {
+    let consensus = partition.consensus();
+    let reservation = (consensus.replica_count() == 1)
+        .then(|| partition.handover_append_reservation())
+        .flatten();
+    let Some(append) = reservation else {
+        let _probe = handovers.append_probes.remove(&record.namespace);
+        return None;
+    };
+    let members = cut.target.members();
+    let (Some(target), Some(&target_disk), Some(deadline)) = (
+        members.node(cut.designated),
+        cut.target.incarnations().get(usize::from(cut.designated)),
+        partition.handover_drain_deadline(),
+    ) else {
+        return Some(HandoverAction::Idle);
+    };
+    let op = consensus.commit_min();
+    if partition.durable_applied_op() != Some(op)
+        || consensus
+            .learners()
+            .learner(target)
+            .is_none_or(|learner| learner.incarnation != target_disk)
+    {
+        return Some(HandoverAction::Idle);
+    }
+    let scope = AppendProbeScope {
+        operation: record.operation_id,
+        copy: partition.incarnation(),
+        epoch: consensus.configuration_epoch(),
+        view: consensus.view(),
+        op,
+        append,
+        target,
+        target_disk,
+        deadline,
+    };
+    match handovers.append_probe(record.namespace, scope, now) {
+        AppendProbeStep::Wait => Some(HandoverAction::Idle),
+        AppendProbeStep::Ready => None,
+        AppendProbeStep::Send(nonce) => {
+            let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+                |_, probe: &mut PrepareProgressHeader| {
+                    probe.command = Command::PrepareProgress;
+                    probe.size = HEADER_SIZE as u32;
+                    probe.cluster = consensus.cluster();
+                    probe.group = record.namespace;
+                    probe.partition_incarnation = partition.created_revision();
+                    probe.replica = consensus.replica();
+                    probe.configuration_epoch = scope.epoch;
+                    probe.view = scope.view;
+                    probe.kind = PrepareProgressHeader::LEARNER_APPEND_PROBE;
+                    probe.nonce = nonce;
+                    probe.commit_op = scope.op;
+                    probe.observed_op = scope.append;
+                    probe.seal();
+                },
+            );
+            Some(HandoverAction::ProbeAppend { target, message })
+        }
+    }
+}
+
+fn expire_handover_drain<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    namespace: IggyNamespace,
+    partition: &mut IggyPartition<B, SB>,
+    now: Instant,
+) {
+    partition.end_handover_drain();
+    let _check = handovers.cut_checks.remove(&record.operation_id);
+    let _probe = handovers.append_probes.remove(&record.namespace);
+    let _: Option<Instant> = handovers
+        .drain_retry_at
+        .insert(namespace, now + DRAIN_RETRY_BACKOFF);
+    debug!(
+        operation_id = record.operation_id,
+        namespace_raw = namespace.inner(),
+        "Partition {} did not drain in time for move {}, admission reopens.",
+        namespace.inner(),
+        record.operation_id
+    );
+}
+
+fn retained_cut_readiness<B: MessageBus, SB: SuperblockStore>(
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+    membership_blocker: Option<&'static str>,
+    drain_lag: u64,
+    staged: impl Fn(u8, u64) -> bool,
+) -> (Option<&'static str>, bool) {
+    let consensus = partition.consensus();
+    let blocker = membership_blocker.or_else(|| {
+        let ready_retained = consensus
+            .confirmed_nodes_holding(
+                consensus.commit_min().saturating_sub(drain_lag),
+                TARGET_READY_LAG_MAX,
+            )
+            .unwrap_or(0);
+        cut_blocker_with_readiness(
+            record,
+            |node| staged(node, drain_lag),
+            |node| ready_retained & node_mask(&[node]) != 0,
+        )
+    });
+    // The cut follows the drained commit point, so the designated target
+    // primary and a target quorum must be ready (retained members holding
+    // `commit_min` in this view and incoming members staged); any trailing
+    // retained member catches up or rebuilds in the target.
+    let drained = partition.handover_drained() && {
+        let holding = consensus
+            .confirmed_nodes_holding(consensus.commit_min(), TARGET_READY_LAG_MAX)
+            .unwrap_or(0);
+        cut_blocker_with_readiness(
+            record,
+            |node| staged(node, STAGED_LAG_OPS),
+            |node| holding & node_mask(&[node]) != 0,
+        )
+        .is_none()
+    };
+    (blocker, drained)
+}
+
+fn propose_cut<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+    cut: &GroupCut,
+    now: Instant,
+) -> HandoverAction {
     if !handovers.step_due(record.operation_id, Step::Cut, now) {
         return HandoverAction::Idle;
     }
     let request = handovers.next_request();
-    match partition.cut_request(&cut, request) {
+    match partition.cut_request(cut, request) {
         Ok(request) => HandoverAction::Submit(request),
         Err(error) => {
             warn!(
                 operation_id = record.operation_id,
-                namespace_raw = namespace.inner(),
+                namespace_raw = record.namespace,
                 %error,
                 "The cut of move {} cannot be encoded.",
                 record.operation_id
@@ -593,20 +1434,13 @@ fn enter_target<B, SB>(
     SB: SuperblockStore,
 {
     let node = partition.consensus().node_id();
-    if !record.target.members.contains(&node) {
-        return;
-    }
-    // Metadata proves the committed frontier even after the learner loses its source primary,
-    // but a suffix it journaled must chain to the recorded cut, so a divergent one never applies.
-    if partition.consensus().is_learner() && !partition.commit_through_cut(cut_op, cut_checksum) {
-        return;
-    }
-    let Some((applied, header)) = partition.committed_cut() else {
+    let Some((applied, checksum, _)) = partition.committed_cut() else {
         return;
     };
     if applied.cut.authorized_op != record.operation_id
         || applied.op != cut_op
-        || header.checksum != cut_checksum
+        || checksum != cut_checksum
+        || Some(applied.cut) != group_cut(record)
     {
         return;
     }
@@ -667,18 +1501,69 @@ where
     SB: SuperblockStore,
 {
     let _: AppliedCut = partition.handover().and_then(Handover::open_cut)?;
-    let (applied, header) = partition.committed_cut()?;
-    (applied.cut.authorized_op == record.operation_id).then_some(
+    let (applied, checksum, view) = partition.committed_cut()?;
+    (Some(applied.cut) == group_cut(record)).then_some(
         ReportClusterTransitionRequest::CutCommitted {
             operation_id: record.operation_id,
             namespace: record.namespace,
             partition_incarnation: record.partition_incarnation,
             source_epoch: record.source.epoch,
             cut_op: applied.op,
-            cut_checksum: header.checksum,
-            cut_view: header.view,
+            cut_checksum: checksum,
+            cut_view: view,
         },
     )
+}
+
+/// A recorded cut starts the target, so a target copy must keep it across a
+/// restart. An ack from a voter that stays proves that. When the voters that
+/// leave can commit the cut alone, the report waits until a voter that stays
+/// holds the cut on disk or a learner confirms it to the source primary.
+fn target_keeps_cut<B, SB>(record: &MoveRecord, partition: &IggyPartition<B, SB>) -> bool
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    !record.cut_can_miss_retained_voters()
+        || (record.target.members.contains(&consensus.node_id())
+            && partition.cut_survives_restart())
+        || consensus
+            .learners()
+            .learners()
+            .iter()
+            .any(|learner| partition.learner_staged(learner.node, 0))
+}
+
+/// The source serves nothing during this wait, and metadata shows the move in
+/// staging without a cut. Only this log names the nodes that can end it.
+fn warn_of_unheld_cut<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+    now: Instant,
+) {
+    // Only a primary hears which target nodes hold the cut.
+    let consensus = partition.consensus();
+    if !consensus.is_primary() || !consensus.is_normal() {
+        return;
+    }
+    let warn_at = handovers
+        .unheld_cuts
+        .entry(record.operation_id)
+        .or_insert(Some(now + LEARNER_CUT_WAIT));
+    if warn_at.take_if(|warn_at| now >= *warn_at).is_some() {
+        warn!(
+            operation_id = record.operation_id,
+            namespace_raw = record.namespace,
+            target_nodes = ?record.target.members,
+            "Partition {} serves no reads or writes, because no target node of move {} holds its \
+             cut. Restore one of the nodes {:?}.",
+            record.namespace,
+            record.operation_id,
+            record.target.members
+        );
+    }
 }
 
 /// Each member witnesses only its own copy.
@@ -706,6 +1591,12 @@ where
     })
 }
 
+/// Whether a source copy settles its committed or prepared cut before any
+/// store, membership or cancellation check can hold the pass.
+const fn resolves_cut_first(phase: &MovePhase, source_epoch: bool, learner: bool) -> bool {
+    matches!(phase, MovePhase::Staging | MovePhase::Cancelling) && source_epoch && !learner
+}
+
 /// Only the cut needs the store. After it the source is sealed, so entry never waits on it.
 const fn store_gates(phase: &MovePhase) -> bool {
     matches!(phase, MovePhase::Staging)
@@ -725,7 +1616,7 @@ fn report_once(
     }
 }
 
-fn group_cut(record: &MoveRecord) -> Option<GroupCut> {
+pub fn group_cut(record: &MoveRecord) -> Option<GroupCut> {
     let target = GroupConfiguration::try_from(&record.target).ok()?;
     let designated = record
         .target
@@ -765,8 +1656,34 @@ fn drain_step(staged: bool, deadline: Option<Instant>, drained: bool, now: Insta
     }
 }
 
-/// The designated primary must stage before the target can start.
-fn cut_blocker(record: &MoveRecord, staged: impl Fn(u8) -> bool) -> Option<&'static str> {
+/// Check committed metadata membership and disk identity for every target node.
+fn target_membership_blocker(
+    cluster: &metadata::stm::cluster::ClusterState,
+    record: &MoveRecord,
+) -> Option<&'static str> {
+    if record.target.members.len() != record.target.incarnations.len() {
+        return Some("the target configuration is missing disk identities");
+    }
+    for (&node, &expected) in record
+        .target
+        .members
+        .iter()
+        .zip(&record.target.incarnations)
+    {
+        if let Err(reason) = cluster.target_voter_eligible(node, expected) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// The designated primary must stage before the target can start, and enough
+/// target members must be freshly ready to commit and elect in the target.
+fn cut_blocker_with_readiness(
+    record: &MoveRecord,
+    staged: impl Fn(u8) -> bool,
+    retained_ready: impl Fn(u8) -> bool,
+) -> Option<&'static str> {
     let holds_history = |node: u8| record.source.members.contains(&node) || staged(node);
     if !holds_history(record.primary_node) {
         return Some("the first target primary has not staged the history yet");
@@ -779,7 +1696,35 @@ fn cut_blocker(record: &MoveRecord, staged: impl Fn(u8) -> bool) -> Option<&'sta
     {
         return Some("an incoming target member has not staged the history yet");
     }
+    let target_ready = |node: u8| {
+        if record.source.members.contains(&node) {
+            retained_ready(node)
+        } else {
+            staged(node)
+        }
+    };
+    if !target_ready(record.primary_node) {
+        return Some("the first target primary is not freshly ready in the current view");
+    }
+    let Ok(target_len) = u8::try_from(record.target.members.len()) else {
+        return Some("the target configuration exceeds maximum group size");
+    };
+    let required = quorum_replication(target_len).max(quorum_view_change(target_len));
+    let ready_count = record
+        .target
+        .members
+        .iter()
+        .filter(|member| target_ready(**member))
+        .count();
+    if ready_count < required {
+        return Some("fewer target members are freshly ready than required to commit and elect");
+    }
     None
+}
+
+#[cfg(test)]
+fn cut_blocker(record: &MoveRecord, staged: impl Fn(u8) -> bool) -> Option<&'static str> {
+    cut_blocker_with_readiness(record, staged, |_| true)
 }
 
 fn staged_report(
@@ -811,14 +1756,24 @@ where
     SB: SuperblockStore,
 {
     let consensus = partition.consensus();
-    if !consensus.is_primary() {
-        return true;
-    }
-    let held = consensus
-        .learners()
-        .learners()
-        .iter()
-        .all(|learner| partition.learner_staged(learner.node, 0));
+    let held = if consensus.is_learner() {
+        handovers
+            .progress
+            .get(&record.namespace)
+            .is_some_and(|(progress, _)| {
+                progress.copy == partition.incarnation()
+                    && progress.epoch == record.source.epoch
+                    && progress.view == consensus.view()
+                    && progress.applied == consensus.commit_min()
+            })
+    } else {
+        !consensus.is_primary()
+            || consensus
+                .learners()
+                .learners()
+                .iter()
+                .all(|learner| partition.learner_staged(learner.node, 0))
+    };
     if held {
         return true;
     }
@@ -833,7 +1788,7 @@ where
             namespace_raw = record.namespace,
             node = consensus.node_id(),
             remaining_ms = deadline.saturating_duration_since(now).as_millis(),
-            "Source primary waits for learners to hold the committed cut"
+            "Waiting for learner confirmation of the committed cut"
         );
         return false;
     }
@@ -841,7 +1796,7 @@ where
         warn!(
             operation_id = record.operation_id,
             namespace_raw = record.namespace,
-            "The source primary of move {} enters the target before every learner holds the cut.",
+            "Move {} enters the target before all learner confirmations arrive.",
             record.operation_id
         );
     }
@@ -851,11 +1806,306 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy_common::StorageIncarnation;
-    use metadata::stm::cluster::StoredConfiguration;
+    use crate::partition_placement_tests::{PlacementShard, insert, owner};
+    use crate::sender_binding::{Delivery, FrameOrigin};
+    use consensus::{ConsensusClock, Learner, LocalPipeline, ReplicaSet, VsrConsensus};
+    use iggy_common::{PartitionStats, StorageIncarnation};
+    use metadata::stm::cluster::{
+        BootstrapPhase, ClusterState, MetadataTransitionRecord, StoredConfiguration,
+    };
+    use server_common::MessageBag;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     const OPERATION: u64 = 41;
+
+    #[test]
+    fn given_a_cut_proof_when_admitting_should_spend_only_its_remaining_freshness() {
+        let (shard, _inbox) = owner(0);
+        let namespace = insert(&shard, 0, 1, 0);
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        partition.set_places_batches(true);
+        let cut = group_cut(&move_record(&[0, 1, 2], &[0, 1, 3], 0)).unwrap();
+        let started = shard.bus.monotonic_now();
+        let completed = started + Duration::from_millis(750);
+        let expected = started + HANDOVER_DRAIN_DEADLINE;
+        let mut handovers = Handovers::default();
+        let _old = handovers.cut_checks.insert(
+            OPERATION,
+            CutStoreCheck {
+                copy: partition.incarnation(),
+                view: partition.consensus().view(),
+                cut,
+                probe: partition.handover_store_probe(),
+                result: Rc::new(RefCell::new(Some((
+                    completed,
+                    Ok(expected),
+                    HandoverVersions::default(),
+                )))),
+                _scope: TierScope::new(),
+            },
+        );
+        assert_eq!(
+            handovers.store_cut_deadline(OPERATION, partition, &cut, DrainStep::Begin, completed),
+            Some(expected)
+        );
+        assert_eq!(
+            handovers.store_cut_deadline(OPERATION, partition, &cut, DrainStep::Cut, expected),
+            None
+        );
+    }
+
+    fn append_probe_scope(now: Instant) -> AppendProbeScope {
+        AppendProbeScope {
+            operation: OPERATION,
+            copy: PartitionIncarnation::default(),
+            epoch: 1,
+            view: 2,
+            op: 3,
+            append: 200,
+            target: 1,
+            target_disk: StorageIncarnation::from(1_u128),
+            deadline: now + HANDOVER_DRAIN_DEADLINE,
+        }
+    }
+
+    #[test]
+    fn given_a_drained_source_when_learner_proves_an_old_append_position_should_keep_the_cut_closed()
+     {
+        let now = Instant::now();
+        let scope = append_probe_scope(now);
+        let mut handovers = Handovers::default();
+        let group = 42;
+        let AppendProbeStep::Send(nonce) = handovers.append_probe(group, scope, now) else {
+            panic!("a new cut must challenge the learner");
+        };
+        let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, reply: &mut PrepareProgressHeader| {
+                reply.command = Command::PrepareProgress;
+                reply.size = u32::try_from(HEADER_SIZE).unwrap();
+                reply.replica = u8::MAX;
+                reply.ready = 1;
+                reply.group = group;
+                reply.kind = PrepareProgressHeader::LEARNER_APPEND_REPLY;
+                reply.configuration_epoch = scope.epoch;
+                reply.view = scope.view;
+                reply.commit_op = scope.op;
+                reply.observed_op = 100;
+                reply.nonce = nonce;
+                reply.seal();
+            },
+        );
+        let mut reply = *message.header();
+        handovers.note_append_proof(group, scope.target, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Wait
+        );
+
+        reply.observed_op = scope.append;
+        handovers.note_append_proof(group, scope.target + 1, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Wait
+        );
+
+        reply.nonce = nonce ^ 1;
+        handovers.note_append_proof(group, scope.target, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Wait
+        );
+
+        reply.nonce = nonce;
+        handovers.note_append_proof(group, scope.target, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Ready
+        );
+        assert!(matches!(
+            handovers.append_probe(group, AppendProbeScope { view: 3, ..scope }, now),
+            AppendProbeStep::Send(_)
+        ));
+    }
+
+    #[test]
+    fn given_an_unanswered_append_probe_when_retried_should_keep_its_nonce_until_the_drain_ends() {
+        let now = Instant::now();
+        let scope = append_probe_scope(now);
+        let mut handovers = Handovers::default();
+        let AppendProbeStep::Send(nonce) = handovers.append_probe(42, scope, now) else {
+            panic!("a new cut must challenge the learner");
+        };
+        assert_eq!(
+            handovers.append_probe(42, scope, now),
+            AppendProbeStep::Wait
+        );
+        assert_eq!(
+            handovers.append_probe(42, scope, now + STEP_RESEND_INTERVAL),
+            AppendProbeStep::Send(nonce)
+        );
+        assert_eq!(
+            handovers.append_probe(42, scope, scope.deadline),
+            AppendProbeStep::Wait
+        );
+    }
+
+    #[test]
+    fn given_a_learner_at_the_same_op_when_the_append_position_differs_should_restage() {
+        assert_eq!(
+            learner_append_action(None, 3, Some(100), 200),
+            LearnerAppendAction::Wait
+        );
+        assert_eq!(
+            learner_append_action(Some(2), 3, Some(100), 200),
+            LearnerAppendAction::Wait
+        );
+        assert_eq!(
+            learner_append_action(Some(3), 3, Some(100), 200),
+            LearnerAppendAction::Restage
+        );
+        assert_eq!(
+            learner_append_action(Some(3), 3, None, 200),
+            LearnerAppendAction::Restage
+        );
+        assert_eq!(
+            learner_append_action(Some(3), 3, Some(200), 200),
+            LearnerAppendAction::Reply
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_bound_learner_append_probe_when_the_cursor_is_missing_should_request_transfer()
+    {
+        Box::pin(probe_learner_with_append_mismatch(false)).await;
+    }
+
+    #[compio::test]
+    async fn given_a_learner_append_refresh_when_a_slot_frees_should_retry_without_another_probe() {
+        Box::pin(probe_learner_with_append_mismatch(true)).await;
+    }
+
+    async fn probe_learner_with_append_mismatch(fill_slots: bool) {
+        let (shard, _inbox) = owner(0);
+        shard.set_repair_retry_ticks(1);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let members = ReplicaSet::all(1);
+        let learner = Learner {
+            node: 1,
+            incarnation: StorageIncarnation::from(1_u128),
+        };
+        let consensus = VsrConsensus::learner(
+            1,
+            learner.node,
+            GroupConfiguration::derived(members),
+            LearnerSet::new(&members, &[learner]).unwrap(),
+            namespace.inner(),
+            shard.bus.clone(),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .unwrap();
+        consensus.init();
+        let partitions = shard.plane.partitions();
+        let mut learner_partition = IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            partitions.config().segment_size,
+        );
+        learner_partition.set_created_revision(1);
+        let _inserted = partitions.insert(namespace, learner_partition);
+        let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, probe: &mut PrepareProgressHeader| {
+                probe.command = Command::PrepareProgress;
+                probe.size = u32::try_from(HEADER_SIZE).unwrap();
+                probe.cluster = 1;
+                probe.group = namespace.inner();
+                probe.partition_incarnation = 1;
+                probe.kind = PrepareProgressHeader::LEARNER_APPEND_PROBE;
+                probe.nonce = 1;
+                probe.observed_op = 200;
+                probe.seal();
+            },
+        );
+        let frame = MessageBag::PrepareProgress(message);
+        let origin = |link_node| FrameOrigin {
+            link_node,
+            queued_at: consensus::configuration_installs(),
+            link: None,
+        };
+        assert_eq!(shard.bind_replica_frame(&frame, origin(2)), None);
+        assert_eq!(
+            shard.bind_replica_frame(&frame, origin(0)),
+            Some(Delivery::LearnerAppend)
+        );
+        {
+            let partition = partitions.get_by_ns(&namespace).unwrap();
+            assert_eq!(partition.durable_applied_op(), Some(0));
+            assert!(partition.transfer().is_none());
+        }
+        let slots = if fill_slots {
+            (0..crate::PARTITION_TRANSFERS_INFLIGHT_MAX)
+                .map(|_| {
+                    partitions
+                        .try_transfer_slot(crate::PARTITION_TRANSFERS_INFLIGHT_MAX)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        shard.on_replica_frame(frame, origin(0)).await;
+        if fill_slots {
+            assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+            let waiting = partitions.get_by_ns(&namespace).unwrap();
+            assert!(waiting.holds_known_commits());
+            assert!(waiting.transfer_rearm.is_some());
+            assert!(waiting.transfer().is_none());
+            drop(slots);
+            advance_transfer_retry(&shard).await;
+        }
+        let updated = partitions.get_by_ns(&namespace).unwrap();
+        assert_eq!(updated.transfer().map(|session| session.peer), Some(0));
+        if fill_slots {
+            assert_restage_survives_another_deferral(&shard, namespace).await;
+        }
+    }
+
+    async fn assert_restage_survives_another_deferral(
+        shard: &PlacementShard,
+        namespace: IggyNamespace,
+    ) {
+        let partitions = shard.plane.partitions();
+        // Staging capacity can defer an already-started session too.
+        partitions
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .schedule_transfer_rearm(0, 1);
+        assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+        assert!(
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .transfer_rearm
+                .is_some()
+        );
+        advance_transfer_retry(shard).await;
+        assert!(
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .transfer()
+                .is_some()
+        );
+    }
+
+    async fn advance_transfer_retry(shard: &PlacementShard) {
+        for _ in 0..3 {
+            shard.plane.partitions().tick_clock().advance();
+            assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+    }
 
     #[test]
     fn given_a_kept_primary_when_cutting_should_wait_until_every_incoming_member_staged() {
@@ -969,7 +2219,8 @@ mod tests {
             StoreCheck {
                 copy: PartitionIncarnation::default(),
                 epoch: 0,
-                result: Rc::new(Cell::new(None)),
+                last: None,
+                result: Rc::new(RefCell::new(None)),
                 _scope: scope,
             },
         );
@@ -990,6 +2241,145 @@ mod tests {
         let record = move_record(&[0, 1, 2], &[0, 1, 3], 2);
 
         assert_eq!(group_cut(&record), None);
+    }
+
+    #[test]
+    fn given_a_retained_target_primary_not_ready_when_checking_cut_should_block() {
+        let record = move_record(&[0, 1, 2], &[0, 1, 3], 1);
+
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 3, |node| node == 0),
+            Some("the first target primary is not freshly ready in the current view")
+        );
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 3, |node| node == 0 || node == 1),
+            None
+        );
+    }
+
+    #[test]
+    fn given_four_targets_with_too_few_ready_members_when_checking_cut_should_block() {
+        let record = move_record(&[0, 1, 2, 3], &[0, 1, 2, 4], 4);
+
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 4, |node| node == 0),
+            Some("fewer target members are freshly ready than required to commit and elect")
+        );
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 4, |node| node == 0 || node == 1),
+            None
+        );
+    }
+
+    #[test]
+    fn given_a_cut_committed_while_the_store_is_lost_when_staging_should_report_the_cut_before_the_store_gate()
+     {
+        assert!(store_gates(&MovePhase::Staging));
+        assert!(resolves_cut_first(&MovePhase::Staging, true, false));
+        assert!(resolves_cut_first(&MovePhase::Cancelling, true, false));
+        assert!(!resolves_cut_first(&MovePhase::Staging, false, false));
+        assert!(!resolves_cut_first(&MovePhase::Staging, true, true));
+    }
+
+    #[test]
+    fn given_a_target_member_removed_or_replaced_concurrently_when_checking_the_cut_should_refuse_it()
+     {
+        let record = move_record(&[0, 1, 2], &[0, 1, 3], 0);
+        let mut cluster = ClusterState {
+            static_bindings: [0, 1, 2, 3]
+                .into_iter()
+                .map(|node| (node, StorageIncarnation::from(u128::from(node) + 100)))
+                .collect(),
+            ..ClusterState::default()
+        };
+        assert_eq!(target_membership_blocker(&cluster, &record), None);
+
+        let mut departing = cluster.clone();
+        let _: Option<MetadataTransitionRecord> = departing.metadata_transitions.insert(
+            OPERATION + 1,
+            MetadataTransitionRecord {
+                operation_id: OPERATION + 1,
+                request_id: 9,
+                source: configuration(0, &[0, 1, 2, 3]),
+                target: configuration(1, &[0, 1, 2]),
+                primary_node: 0,
+                staged_nodes: 0,
+                phase: BootstrapPhase::Authorized,
+                created_at_us: 0,
+                updated_op: OPERATION + 1,
+            },
+        );
+        assert_eq!(
+            target_membership_blocker(&departing, &record),
+            Some("a target member is departing in an active metadata transition")
+        );
+
+        let mut removed = departing;
+        removed.metadata_configuration = Some(configuration(1, &[0, 1, 2]));
+        assert_eq!(
+            target_membership_blocker(&removed, &record),
+            Some("a target member is not a metadata voter yet")
+        );
+
+        let _: Option<StorageIncarnation> = cluster
+            .static_bindings
+            .insert(3, StorageIncarnation::from(999));
+        assert_eq!(
+            target_membership_blocker(&cluster, &record),
+            Some("a target member's bound disk identity changed")
+        );
+    }
+
+    #[test]
+    fn given_a_replaced_target_primary_when_checking_the_cut_should_follow_the_new_primary() {
+        let original = move_record(&[0, 1, 2], &[0, 1, 3], 1);
+        let replaced = move_record(&[0, 1, 2], &[0, 1, 3], 0);
+        let staged = |node| node == 3;
+        let only_original_primary_ready = |node| node == 1;
+
+        assert_ne!(group_cut(&original), group_cut(&replaced));
+        assert_eq!(
+            cut_blocker_with_readiness(&original, staged, |node| node == 1 || node == 0),
+            None
+        );
+        assert_eq!(
+            cut_blocker_with_readiness(&replaced, staged, only_original_primary_ready),
+            Some("the first target primary is not freshly ready in the current view")
+        );
+        assert_eq!(
+            cut_blocker_with_readiness(&replaced, staged, |node| node == 0),
+            None
+        );
+    }
+
+    #[test]
+    fn given_some_voters_leaving_when_they_can_commit_a_cut_alone_should_wait_for_a_target_copy() {
+        let mut waiting = Vec::new();
+        for copies in 1..=5 {
+            for leaving in 0..=copies {
+                let source: Vec<u8> = (0..copies).collect();
+                let target: Vec<u8> = (leaving..leaving + copies).collect();
+                if move_record(&source, &target, leaving).cut_can_miss_retained_voters() {
+                    waiting.push((copies, leaving));
+                }
+            }
+        }
+        assert_eq!(
+            waiting,
+            [(3, 2), (4, 2), (4, 3), (5, 3), (5, 4)],
+            "(copies, copies that leave)"
+        );
+    }
+
+    fn configuration(epoch: u64, members: &[u8]) -> StoredConfiguration {
+        StoredConfiguration {
+            epoch,
+            members: members.to_vec(),
+            incarnations: members
+                .iter()
+                .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+                .collect(),
+        }
     }
 
     fn move_record(source: &[u8], target: &[u8], primary_node: u8) -> MoveRecord {
@@ -1016,9 +2406,73 @@ mod tests {
             acked_nodes: 0,
             released_nodes: 0,
             store_checks: BTreeMap::new(),
+            waived_nodes: 0,
+            abandonment: None,
+            retained_donors: BTreeMap::new(),
+            superseded_by: None,
             created_at_us: 0,
             updated_op: 0,
             staged_nodes: 0,
         }
+    }
+
+    #[test]
+    fn given_an_expired_store_probe_when_refresh_is_inflight_should_keep_last_result() {
+        let now = Instant::now();
+        let copy = PartitionIncarnation::default();
+        let mut handovers = Handovers::default();
+        let mut probes = Vec::new();
+
+        // First probe starts with no prior result.
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell, _, _| probes.push(cell)),
+            None
+        );
+        assert_eq!(probes.len(), 1);
+        // While first probe is in flight, no second probe starts.
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell, _, _| probes.push(cell)),
+            None
+        );
+        assert_eq!(probes.len(), 1);
+
+        // First probe finishes healthy.
+        let _previous = probes[0].replace(Some((now, Ok(()), HandoverVersions::default())));
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell, _, _| probes.push(cell)),
+            Some(Ok(()))
+        );
+        assert_eq!(probes.len(), 1);
+
+        // Once the first probe expires, a refresh starts while keeping the last Ok(()).
+        let later = now + STEP_RESEND_INTERVAL;
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell, _, _| probes.push(cell)),
+            Some(Ok(()))
+        );
+        assert_eq!(probes.len(), 2);
+        // Subsequent ticks while the refresh is still in flight keep returning Ok(()).
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell, _, _| probes.push(cell)),
+            Some(Ok(()))
+        );
+        assert_eq!(probes.len(), 2);
+
+        // When the refreshed probe fails, the new error replaces the last result.
+        let _old = probes[1].replace(Some((
+            later,
+            Err(PartitionStoreBlocker::UnverifiedRoot),
+            HandoverVersions::default(),
+        )));
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell, _, _| probes.push(cell)),
+            Some(Err(PartitionStoreBlocker::UnverifiedRoot))
+        );
+        // Changing epoch drops the cached result.
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 1, later, |cell, _, _| probes.push(cell)),
+            None
+        );
+        assert_eq!(probes.len(), 3);
     }
 }

@@ -197,6 +197,13 @@ fn print_operation(operation: &ClusterOperation) {
             metadata.cut_op,
             metadata.confirm_op
         );
+        if let Some(quorum) = &metadata.quorum {
+            event!(target: PRINT_TARGET, Level::INFO,
+                "Metadata target quorum requires {} live voters, missing voters {:?}",
+                quorum.required_voters,
+                quorum.missing_voters
+            );
+        }
     }
     if let Some(activation) = &operation.activation {
         event!(target: PRINT_TARGET, Level::INFO,

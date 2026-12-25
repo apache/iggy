@@ -18,14 +18,16 @@
 use super::{
     BoundSession, IggyMetadata, MetadataSubmitError, StreamsFrontend, build_logout_request_message,
     build_partition_completion_request_message, build_prepare_message,
-    build_register_request_message, resolve_replication_factor, unreplayable_secret_refusal,
-    validate_partitions_limit,
+    build_register_request_message, resolve_replication_factor, static_roster_mask,
+    unreplayable_secret_refusal, validate_partitions_limit,
 };
 use crate::impls::metadata::MetadataCutSeal;
+use crate::impls::metadata::placement_admission::{changes_placement, has_pending};
 use crate::stm::StateMachine;
 use crate::stm::cluster::{BootstrapPhase, NodeBinding};
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::shadow::ShadowTopicRequest;
+use crate::stm::store_duties::new_duty_holder;
 use crate::stm::stream::TruncatePartitionRequest;
 use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
 use consensus::Sequencer;
@@ -35,8 +37,10 @@ use consensus::{
     build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
     register_preflight, request_preflight,
 };
-use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
-
+use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+};
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
 use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
@@ -45,20 +49,18 @@ use iggy_binary_protocol::requests::users::login_register::{CredentialProof, Reg
 use iggy_binary_protocol::{
     GenericHeader, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode, WireName,
 };
+use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     IggyError, OptionsProvenance, OptionsScope, StorageIncarnation, UserId, derived_defaults,
     drop_options_fixed_by_type,
 };
-
-use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::iobuf::Owned;
-
-use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
 use std::mem::size_of;
+use tracing::debug;
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
 where
@@ -113,13 +115,30 @@ where
         if !(consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring()) {
             return Err(MetadataSubmitError::NotPrimary);
         }
+        if !is_settled_primary(consensus) {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        let refusal = |error| {
+            if matches!(
+                error,
+                MetadataSubmitError::Unauthenticated
+                    | MetadataSubmitError::ClientIdOwnedByAnotherUser
+            ) && (!consensus.has_quorum_lease()
+                || consensus.has_observed_newer_view()
+                || consensus.is_transferring())
+            {
+                MetadataSubmitError::NotCaughtUp
+            } else {
+                error
+            }
+        };
         if is_caught_up_primary(consensus) {
             if !self.accepts_registration_proof(
                 user_id,
                 &registration.credential,
                 consensus.clock_realtime_micros(),
             ) {
-                return Err(MetadataSubmitError::Unauthenticated);
+                return Err(refusal(MetadataSubmitError::Unauthenticated));
             }
             let table = self.client_table.borrow();
             match table.registered_session(
@@ -134,7 +153,7 @@ where
                         watermark: table.get_watermark(client_id).unwrap_or(0),
                     });
                 }
-                Err(_) => return Err(MetadataSubmitError::ClientIdOwnedByAnotherUser),
+                Err(_) => return Err(refusal(MetadataSubmitError::ClientIdOwnedByAnotherUser)),
                 Ok(None) => {}
             }
             if !consensus.has_retry_capacity(&table, client_id) {
@@ -172,6 +191,7 @@ where
             registration,
             consensus.clock_realtime_micros(),
         )
+        .map_err(refusal)
     }
 
     pub(super) fn accepts_registration_proof(
@@ -223,7 +243,11 @@ where
         if let PreflightOutcome::Replay(reply) = &outcome
             && let Some(bytes) = reply.as_slice().get(..size_of::<ReplyHeader>())
             && let Ok(header) = bytemuck::checked::try_from_bytes::<ReplyHeader>(bytes)
-            && self.mux_stm.streams().lifecycle_pending(header.op)
+            && self.mux_stm.streams().lifecycle_reply_pending(
+                header.op,
+                request.header().operation,
+                request.body(),
+            )
         {
             return PreflightOutcome::NotReady;
         }
@@ -387,10 +411,7 @@ where
             (consensus.commit_min()..consensus.commit_max())
                 .all(|previous_op| pipeline.entry_by_op(previous_op + 1).is_some())
         });
-        if consensus.has_ceded_primaryship()
-            || consensus.commit_max() < consensus.recovery_barrier()
-            || !committed_in_pipeline
-        {
+        if !is_settled_primary(consensus) || !committed_in_pipeline {
             return Err(MetadataSubmitError::NotCaughtUp);
         }
 
@@ -853,6 +874,21 @@ where
         storage_incarnation: StorageIncarnation,
         certificate: Option<[u8; 32]>,
     ) -> Result<NodeBinding, MetadataSubmitError> {
+        // Apply also refuses disks in `released_disks` and `static_bindings`;
+        // this check covers a `Released` admission that kind 37 has not recorded yet.
+        let released = self.mux_stm.streams().read(|inner| {
+            inner
+                .cluster
+                .admission(operation_id)
+                .is_some_and(|admission| {
+                    inner
+                        .cluster
+                        .is_released_disk(admission.slot.get(), storage_incarnation)
+                })
+        });
+        if released {
+            return Ok(NodeBinding::Refused(IggyError::ClusterAdmissionRefused));
+        }
         let body = BindClusterNodeRequest {
             certificate,
             operation_id,
@@ -896,10 +932,111 @@ where
             self.check_pending_placement_changes()
                 .map_err(|_| MetadataSubmitError::InProgress)?;
         }
+        self.check_departing_duties(request)?;
+        if self
+            .mux_stm
+            .streams()
+            .read(|inner| inner.cluster.closes_release_cycle(request))
+        {
+            return Ok(false);
+        }
+        let mut report = *request;
+        if let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty:
+                WireStoreDuty::FencedOwnerReleased {
+                    incarnation,
+                    successor,
+                },
+        } = report
+        {
+            let Ok(duty) = self.mux_stm.streams().read(|inner| {
+                inner
+                    .cluster
+                    .fenced_owner_release(inner, node, incarnation.into(), successor)
+            }) else {
+                return Ok(false);
+            };
+            // ObjectsSettled omits the disk, so apply cannot check its fence. No
+            // uncommitted operation may move the fence before this one applies.
+            if matches!(duty, WireStoreDuty::ObjectsSettled { .. }) {
+                let consensus = self
+                    .consensus
+                    .as_ref()
+                    .ok_or(MetadataSubmitError::NotPrimary)?;
+                let moves_fence = has_pending(consensus, |header| {
+                    changes_placement(header) || header.operation == Operation::UpdateTopicResolved
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?;
+                if moves_fence {
+                    return Err(MetadataSubmitError::NotCaughtUp);
+                }
+            }
+            report = ReportClusterTransitionRequest::StoreDuty { node, duty };
+        }
         let reply = self
-            .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())
+            .submit_internal_operation(Operation::ReportClusterTransition, &report.to_bytes())
             .await?;
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
+    }
+
+    /// Refuse a report that gives a store duty to a voter that the open
+    /// metadata transition removes, and the cut while such a voter holds one.
+    /// Such a report also waits for each uncommitted cluster change, which can
+    /// remove that voter. A cut waits for each uncommitted op that can start a
+    /// duty.
+    fn check_departing_duties(
+        &self,
+        report: &ReportClusterTransitionRequest,
+    ) -> Result<(), MetadataSubmitError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(MetadataSubmitError::NotPrimary)?;
+        let streams = self.mux_stm.streams();
+        let static_nodes = self.static_roster.get();
+        let roster = static_roster_mask(static_nodes.unwrap_or_else(|| consensus.replica_count()));
+        let holder =
+            streams.read(|inner| inner.cluster.departing_duty_holder(report, roster, inner));
+        let cut = matches!(report, ReportClusterTransitionRequest::MetadataCut { .. });
+        if let Some(node) = holder {
+            if cut {
+                debug!(
+                    node,
+                    "Node {node} still has a store duty, so its removal from the metadata voters waits."
+                );
+            } else {
+                debug!(
+                    node,
+                    kind = ?report.kind(),
+                    "Node {node} is leaving the metadata voters, so it takes over no store duty."
+                );
+            }
+            return Err(MetadataSubmitError::DepartingVoterDuty(node));
+        }
+        let waits = if cut {
+            streams.read(|inner| inner.cluster.departing_voters() != 0)
+                && has_pending(consensus, |header| {
+                    matches!(
+                        header.operation,
+                        Operation::CreateTopicWithAssignments
+                            | Operation::UpdateTopicResolved
+                            | Operation::ShadowTopic
+                            | Operation::ManageClusterResolved
+                    )
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?
+        } else {
+            new_duty_holder(report).is_some()
+                && has_pending(consensus, |header| {
+                    header.operation == Operation::ManageClusterResolved
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?
+        };
+        if waits {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        Ok(())
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
@@ -992,7 +1129,7 @@ where
                     }
                 })
             }
-            BootstrapPhase::Confirmed { .. } => None,
+            BootstrapPhase::Confirmed { .. } | BootstrapPhase::Cancelled => None,
         }
     }
 
@@ -1135,6 +1272,9 @@ where
                 } else {
                     Err(IggyError::InvalidCommand)
                 };
+            }
+            ShadowTopicRequest::LegacyUnchecked(inner) => {
+                return self.assign_shadow_partitions(inner, frame_limit);
             }
         };
         let members = replication_factor.map_or(0, usize::from);

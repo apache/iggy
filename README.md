@@ -116,9 +116,19 @@ The name is an abbreviation for the Italian Greyhound - small yet extremely fast
 - **Single binary deployment** without an external broker or database; dynamically linked builds still require operating-system libraries
 - Running as a single node or as a **cluster**, with data replication based on **[Viewstamped Replication (VSR)](https://github.com/apache/iggy/blob/master/assets/vsr.pdf)**
 
-![server](assets/server.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/server.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/server_light.png">
+  <img alt="Start log of the Apache Iggy server" src="assets/server.png">
+</picture>
 
-![files structure](assets/files_structure.png)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/files_structure.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/files_structure_light.png">
+    <img alt="Data directory of the Apache Iggy server" src="assets/files_structure.png" width="72%">
+  </picture>
+</div>
 
 ---
 
@@ -126,7 +136,11 @@ The name is an abbreviation for the Italian Greyhound - small yet extremely fast
 
 This is the high-level architecture of the Iggy message streaming server, where extremely high performance and ultra low and stable tail latencies are the primary goals. The server is designed to handle high throughput and very low latency (sub-millisecond tail latencies), making it suitable for real-time applications. For more details, please refer to the [documentation](https://iggy.apache.org/docs/introduction/architecture).
 
-![server](assets/iggy_architecture.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/iggy_architecture.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/iggy_architecture_light.png">
+  <img alt="High-level architecture of the Apache Iggy streaming layer" src="assets/iggy_architecture.png">
+</picture>
 
 ---
 
@@ -146,7 +160,9 @@ The server, SDKs and CLI are versioned independently. For example, server 0.9.0 
 
 We also publish edge releases (versions with an `-edge.N` suffix, and `apache/iggy:edge`) for the SDKs and the Docker images. They track the latest changes, but are not guaranteed to be stable and are not recommended for production use.
 
-This checkout uses client protocol 0.12.6, replica wire revision 19 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together. Metadata snapshots use format 25 before the metadata activation barrier and format 26 after it. Once the cluster stores a migration record, it writes format 27. Revisions 17 and 18 cannot read that format. To roll back, restore a consistent backup taken before migration. Never restart the source as a writer after granting the export.
+This checkout uses client protocol 0.12.7, replica wire revision 23 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together. Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, format 30 with a migration record, and format 31 with a released disk.
+
+Revisions 17, 18 and 19 cannot read formats 28 through 30. To roll back, restore a consistent backup taken before the upgrade or migration. Never restart the source as a writer after granting the export.
 
 Moving from storage marker `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` preserves existing data directories, but an older build refuses them afterwards. Upgrades from an older storage marker require fresh storage. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
 
@@ -171,14 +187,24 @@ The interactive CLI is implemented under `core/cli`, to provide the best develop
 
 Iggy CLI can be installed with `cargo install iggy-cli` and then simply accessed by typing `iggy` in your terminal.
 
-![CLI](assets/cli.png)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/cli.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/cli_light.png">
+    <img alt="Help of the Apache Iggy CLI" src="assets/cli.png" width="72%">
+  </picture>
+</div>
 
 ## Web UI
 
 There's a dedicated Web UI for the server, which allows managing the streams, topics, partitions, browsing the messages and so on. This is an ongoing effort to build a comprehensive dashboard for administrative purposes of the Iggy server.
 It is written in Rust with [Dioxus](https://dioxuslabs.com) and lives in `core/web_ui`. Build it with `./scripts/build-web-ui.sh` and the server serves it under `/ui` when `http.web_ui` is enabled. The [docker image for Web UI](https://hub.docker.com/r/apache/iggy-web-ui) runs it on its own, and can be fetched via `docker pull apache/iggy-web-ui`.
 
-![Web UI](assets/web_ui.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/web_ui.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/web_ui_light.png">
+  <img alt="Apache Iggy Web UI" src="assets/web_ui.png">
+</picture>
 
 ---
 
@@ -200,7 +226,13 @@ The [Kafka gateway](https://github.com/apache/iggy/tree/master/gateways/kafka) i
 
 The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) is an open protocol that standardizes how applications provide context to LLMs. The **[Iggy MCP Server](https://github.com/apache/iggy/tree/master/core/ai/mcp)** is an implementation of the MCP protocol for the message streaming infrastructure. It can be used to provide context to LLMs in real-time, allowing for more accurate and relevant responses.
 
-![server](assets/iggy_mcp_server.png)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/iggy_mcp_server.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/iggy_mcp_server_light.png">
+    <img alt="Claude Code reading the streams of an Apache Iggy server through the Iggy MCP server" src="assets/iggy_mcp_server.png" width="72%">
+  </picture>
+</div>
 
 ---
 
@@ -500,11 +532,19 @@ benchmarking](https://iggy.apache.org/blogs/2025/02/17/transparent-benchmarks)**
 
 We've also built the **[benchmarking platform](https://benchmarks.iggy.apache.org)** where anyone can upload the benchmarks and compare the results with others. Source code for the platform is available in the `core/bench/dashboard` directory.
 
-![server](assets/benchmarking_platform.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarking_platform.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/benchmarking_platform_light.png">
+  <img alt="Apache Iggy benchmarking platform" src="assets/benchmarking_platform.png">
+</picture>
 
 For the benchmarking purposes, we've developed the dedicated **iggy-bench** tool, which is a part of the **iggy** project. It is a command-line tool that allows you to run the variety of fully customizable benchmarks.
 
-![server](assets/bench.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/bench_light.png">
+  <img alt="Help of the iggy-bench tool" src="assets/bench.png">
+</picture>
 
 To benchmark the project, first build the project in release mode:
 

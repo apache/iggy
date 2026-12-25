@@ -467,7 +467,7 @@ impl GroupAuthority {
 impl GroupConfiguration {
     /// Whether a record of this configuration's epoch holds exactly it.
     /// `None` is a record of the static epoch.
-    fn matches(&self, recorded: Option<&Self>) -> Result<(), ConfigurationMismatch> {
+    pub(crate) fn matches(&self, recorded: Option<&Self>) -> Result<(), ConfigurationMismatch> {
         let Some(recorded) = recorded else {
             return Ok(());
         };
@@ -498,7 +498,11 @@ impl GroupConfiguration {
 
     /// Whether this configuration binds `node` to the disk `storage`. A
     /// static configuration binds no disk.
-    pub(crate) fn binds(
+    ///
+    /// # Errors
+    /// Returns [`ConfigurationMismatch::ForeignDisk`] when the configuration
+    /// binds `node` to a different disk incarnation.
+    pub fn binds(
         &self,
         node: u8,
         storage: StorageIncarnation,

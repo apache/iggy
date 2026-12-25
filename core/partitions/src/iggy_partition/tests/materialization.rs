@@ -47,6 +47,7 @@ async fn given_transfer_above_cap_when_file_write_fails_should_refuse_until_retr
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 10,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(7, 1), (8, 2)],
         groups: vec![(9, 3)],

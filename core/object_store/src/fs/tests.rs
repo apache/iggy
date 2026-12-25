@@ -576,6 +576,80 @@ fn given_a_body_with_a_short_final_chunk_when_verifying_should_check_its_exact_b
 
 #[cfg(unix)]
 #[test]
+fn given_a_split_indexed_header_when_verifying_should_recheck_the_index_file() {
+    struct Check {
+        replace: std::cell::Cell<Option<(PathBuf, PathBuf)>>,
+    }
+
+    impl IndexedLogCheck for Check {
+        fn entry_len(&self) -> usize {
+            size_of::<u64>()
+        }
+
+        fn header_len(&self) -> usize {
+            2
+        }
+
+        fn position(&self, _previous: Option<&[u8]>, entry: &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(entry.try_into().ok()?))
+        }
+
+        fn matches(&self, _entry: &[u8], header: &[u8]) -> bool {
+            if let Some((replacement, original)) = self.replace.take() {
+                std::fs::rename(replacement, original).unwrap();
+            }
+            header == b"AB"
+        }
+    }
+
+    let (directory, store) = store();
+    let (log, index) = ("a/log", "a/index");
+    let mut body = vec![0; WRITE_LEN + 1];
+    body[WRITE_LEN - 1..].copy_from_slice(b"AB");
+    let size = body.len() as u64;
+    let position = (WRITE_LEN - 1) as u64;
+    let check = Check {
+        replace: std::cell::Cell::new(None),
+    };
+    shard_runtime().block_on(async {
+        store
+            .put(log, PutBody::from_bytes(body), &PutOptions::default())
+            .await
+            .unwrap();
+        store
+            .put(
+                index,
+                PutBody::from_bytes(position.to_le_bytes().to_vec()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .head_verified_indexed(log, index, size, &check)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let path = directory.path().join(index);
+        let replacement = directory.path().join("a/replacement");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        check.replace.set(Some((replacement, path)));
+        assert!(matches!(
+            store.head_verified_indexed(log, index, size, &check).await,
+            Err(ObjectStoreError::Contended { key }) if key == index
+        ));
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn given_a_replaced_file_with_preserved_header_and_mtime_should_refuse_the_old_revision() {
     let (directory, store) = store();
     let path = directory.path().join("a/object");

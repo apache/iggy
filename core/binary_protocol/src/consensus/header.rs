@@ -1912,8 +1912,9 @@ impl ConsensusHeader for PrepareProgressHeader {
         if self.release != 0 {
             return Err(ConsensusError::InvalidField("release != 0".to_string()));
         }
-        let recovery = self.kind >= Self::RECOVERY_PROBE;
-        if self.kind > Self::RECOVERY_REPLY
+        let recovery = matches!(self.kind, Self::RECOVERY_PROBE | Self::RECOVERY_REPLY);
+        let learner_append = self.is_learner_append();
+        if self.kind > Self::LEARNER_APPEND_REPLY
             || self.ready > 1
             || (recovery
                 && ((self.nonce == 0 && self.observed_op == 0)
@@ -1927,6 +1928,14 @@ impl ConsensusHeader for PrepareProgressHeader {
                         && self.recovery_flags & Self::STORAGE_EMPTY != 0)))
             || (!recovery
                 && (self.incarnation != 0 || self.recovery_flags != 0 || self.retired_nodes != 0))
+            || (learner_append
+                && (self.group == crate::namespace::METADATA_GROUP
+                    || self.nonce == 0
+                    || self.observed_op == 0
+                    || self.received_op != 0
+                    || self.held_op != 0
+                    || (self.kind == Self::LEARNER_APPEND_REPLY) != (self.replica == u8::MAX)
+                    || self.ready != u8::from(self.kind == Self::LEARNER_APPEND_REPLY)))
             || self.recovery_flags
                 & !(Self::NO_HISTORY_RECORD
                     | Self::HISTORY_MISSING
@@ -1945,12 +1954,21 @@ impl ConsensusHeader for PrepareProgressHeader {
 impl PrepareProgressHeader {
     /// [`Self::kind`] of a replication progress probe, from the primary.
     pub const PROBE: u8 = 0;
-    /// [`Self::kind`] of the backup's answer to a [`Self::PROBE`].
+    /// A backup's answer to a [`Self::PROBE`] or a partition learner's
+    /// unsolicited confirmation of its durable applied prefix (`replica = 255`).
     pub const REPLY: u8 = 1;
     /// [`Self::kind`] of a storage recovery probe, which carries a 128-bit challenge.
     pub const RECOVERY_PROBE: u8 = 2;
     /// [`Self::kind`] of the answer to a [`Self::RECOVERY_PROBE`], which echoes its challenge.
     pub const RECOVERY_REPLY: u8 = 3;
+    /// Challenge from a singleton source primary to its partition learner.
+    /// `commit_op` is the exact durable applied op to prove, and `observed_op`
+    /// is the source's reserved append position, not an op. `nonce` binds the
+    /// reply to this cut attempt. Both prefix fields stay zero.
+    pub const LEARNER_APPEND_PROBE: u8 = 4;
+    /// A learner (`replica = 255`) proved the challenged op and append position
+    /// on its own disk. Echoes the probe's witness and nonce with `ready = 1`.
+    pub const LEARNER_APPEND_REPLY: u8 = 5;
     /// [`Self::recovery_flags`] bit: the sender's copy can have acknowledged nothing.
     pub const NO_HISTORY_RECORD: u8 = 1;
     /// [`Self::recovery_flags`] bit: the sender's copy cannot serve its history yet.
@@ -1961,6 +1979,15 @@ impl PrepareProgressHeader {
     /// [`Self::recovery_flags`] bit of a metadata probe: the sender's metadata
     /// store held nothing when it booted.
     pub const STORAGE_EMPTY: u8 = 1 << 3;
+
+    /// Whether this frame is a singleton partition handover append check.
+    #[must_use]
+    pub const fn is_learner_append(&self) -> bool {
+        matches!(
+            self.kind,
+            Self::LEARNER_APPEND_PROBE | Self::LEARNER_APPEND_REPLY
+        )
+    }
 
     /// Store a 128-bit recovery challenge: the low 64 bits in `nonce`, the high 64 bits in
     /// `observed_op`. The inverse of [`Self::recovery_challenge`].

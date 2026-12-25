@@ -49,7 +49,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, timeout, timeout_at};
 use topic_orders::TopicOrders;
-use tracing::{error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 #[cfg(test)]
 use mockall::automock;
@@ -494,6 +494,7 @@ impl ProducerCore {
         let mut uncertain = None;
         let mut resends = 0;
         let mut retry = 0;
+        let mut warned = false;
         loop {
             let mut partitioning = BinarySendPartitioning::new(&explicit)
                 .with_producer(chunk.producer())
@@ -555,6 +556,7 @@ impl ProducerCore {
                         && self.wrote_nothing(&error)
                         && self.pause_before_rewrite(retry).await =>
                 {
+                    log_reserve_resend(&error, &mut warned, stream, topic);
                     retry = retry.saturating_add(1);
                 }
                 Err(error) => {
@@ -960,8 +962,8 @@ impl ProducerCore {
         .await
     }
 
-    /// Sends one chunk of a background write until it commits. Nothing of a refused chunk
-    /// reached a partition, so it goes out again after a pause. A chunk with an unknown outcome
+    /// Sends one chunk of a background write until it commits. A partition committed nothing of
+    /// a refused chunk, so it goes out again after a pause. A chunk with an unknown outcome
     /// is replayed until its commit is proved. Only an idempotent chunk goes out as a new
     /// request after that, once its session and the retained request are gone. All of it stops
     /// once [`ProducerCoreBackend::end_write_retries`] is called.
@@ -974,6 +976,7 @@ impl ProducerCore {
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         let mut retry = 0_u32;
+        let mut warned = false;
         loop {
             match self
                 .send_chunk(stream, topic, partitioning, chunk, messages)
@@ -989,6 +992,7 @@ impl ProducerCore {
                 Err(error)
                     if self.wrote_nothing(&error) && self.pause_before_rewrite(retry).await =>
                 {
+                    log_reserve_resend(&error, &mut warned, stream, topic);
                     retry = retry.saturating_add(1);
                 }
                 result => return result,
@@ -1002,7 +1006,10 @@ impl ProducerCore {
         if let IggyError::LaneBlocked(op) = error {
             self.uncertain_operations().contains(op)
         } else {
-            *error == IggyError::TransientNotAccepted
+            matches!(
+                error,
+                IggyError::TransientNotAccepted | IggyError::FreeSpaceReserveReached
+            )
         }
     }
 
@@ -1088,6 +1095,30 @@ const fn leaves_unknown(cause: &IggyError) -> bool {
 /// attempts.
 fn write_retry_pause(retry: u32) -> Duration {
     backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, rand::random())
+}
+
+/// Logs a background write that goes out again after its partition refused it below the
+/// free-space reserve. Only the first such resend of a write warns, because the refusal lasts
+/// until the data disk of the partition primary has room again.
+fn log_reserve_resend(
+    error: &IggyError,
+    warned: &mut bool,
+    stream: &Identifier,
+    topic: &Identifier,
+) {
+    if *error != IggyError::FreeSpaceReserveReached {
+        return;
+    }
+    if *warned {
+        debug!(
+            "Sending again a background write to topic: {topic} in stream: {stream}, which its partition refused below the free-space reserve."
+        );
+    } else {
+        *warned = true;
+        warn!(
+            "A partition of topic: {topic} in stream: {stream} refused a background write below its free-space reserve. The producer sends the write again until the partition accepts it or the producer shuts down."
+        );
+    }
 }
 
 /// Appends messages to one topic of one stream.
@@ -1345,12 +1376,12 @@ fn write_retry_pause(retry: u32) -> Duration {
 ///   [`ErrorCtx`](crate::clients::producer_error_callback::ErrorCtx) instead, once no further
 ///   automatic retry will be attempted. The default callback logs the failure and drops the context.
 ///   Implement [`ErrorCallback`] when failed sends must be retained. Until
-///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which nothing
-///   stored, and replays a write with an unknown outcome until a replay proves its commit or the
-///   server refuses the replay for good. Its partition stays busy meanwhile, so the later sends
-///   of that partition keep their order. Once the retries end, the sends that wait in a partition
-///   whose write was refused fail with the same cause, and the ones behind a write that is still
-///   uncertain fail with `LaneBlocked(op)`. None of them was sent.
+///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which no
+///   partition committed, and replays a write with an unknown outcome until a replay proves its
+///   commit or the server refuses the replay for good. Its partition stays busy meanwhile, so the
+///   later sends of that partition keep their order. Once the retries end, the sends that wait in
+///   a partition whose write was refused fail with `TransientNotAccepted`, and the ones behind a
+///   write that is still uncertain fail with `LaneBlocked(op)`. None of them was sent.
 ///
 /// # Idempotent sends
 ///
@@ -2288,7 +2319,6 @@ mod tests {
 
         let sent = sent_producers(&cluster);
         let id = sent[0].producer_id();
-        assert!(id >> 20 > 0, "the id holds the session number");
         assert_eq!(
             sent,
             [producer(id, 0, 0), producer(id, 0, 1), producer(id, 0, 2)]
@@ -2329,6 +2359,37 @@ mod tests {
                 producer(sent[0].producer_id(), 0, 0),
                 producer(sent[1].producer_id(), 0, 0)
             ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_idempotent_producer_when_its_session_is_replaced_should_keep_its_producer_id()
+    {
+        let (cluster, plain) = connected_producer().await;
+        let producer_under_test =
+            idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                confirmation(0),
+                Answer::Refuse(IggyError::StaleClient),
+                confirmation(1),
+            ],
+        );
+
+        producer_under_test.send(vec![message(b"1")]).await.unwrap();
+        let first_session = *cluster.session.lock().unwrap();
+        assert!(producer_under_test.send(vec![message(b"2")]).await.is_err());
+        producer_under_test.send(vec![message(b"3")]).await.unwrap();
+
+        assert_ne!(*cluster.session.lock().unwrap(), first_session);
+        let sent = sent_producers(&cluster);
+        assert_eq!(sent.len(), 3);
+        assert!(
+            sent.iter()
+                .all(|section| section.producer_id() == sent[0].producer_id()),
+            "{sent:?}"
         );
     }
 

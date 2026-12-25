@@ -46,6 +46,7 @@ async fn given_offer_below_local_counter_when_installed_should_refuse_rewind() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 50,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -103,6 +104,7 @@ async fn given_an_empty_chain_installed_at_a_frontier_when_a_stale_offer_arrives
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 1_000,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -614,6 +616,9 @@ fn primary_of_two() -> (tempfile::TempDir, IggyPartition<RecordingBus>) {
     let (mut primary, _) = recording_partition_at(0, 2);
     primary.consensus.set_view(GROUP_OF_TWO_VIEW);
     primary.consensus.set_log_view(GROUP_OF_TWO_VIEW);
+    primary
+        .consensus
+        .mark_superblock_durable(GROUP_OF_TWO_VIEW, GROUP_OF_TWO_VIEW);
     primary.set_partition_dir(directory.path().to_string_lossy().into_owned());
     set_offset_dirs_under(&mut primary, directory.path());
     (directory, primary)

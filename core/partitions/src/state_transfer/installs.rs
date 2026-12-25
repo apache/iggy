@@ -46,6 +46,7 @@ use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::mem::size_of;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -54,6 +55,78 @@ use std::time::Duration;
 // After rechecking, do not wait indefinitely for a file worker to retire the
 // backup. This handoff is separate from the time budget of the HEAD pass.
 const REMOTE_RETIREMENT_HANDOFF: Duration = Duration::from_secs(5);
+
+fn remote_replacement_indices(
+    remote: &[SegmentRecord],
+    local: impl Iterator<Item = (u64, u64)>,
+    resident: impl Iterator<Item = (u64, u64)>,
+    wal: impl Iterator<Item = (u64, u64)>,
+) -> Vec<usize> {
+    let (mut local, mut resident, mut wal) =
+        (local.peekable(), resident.peekable(), wal.peekable());
+    let Some(first) = [local.peek(), resident.peek(), wal.peek()]
+        .into_iter()
+        .flatten()
+        .map(|&(start, _)| start)
+        .min()
+    else {
+        return Vec::new();
+    };
+    let first_index = remote.partition_point(|record| record.end_offset < first);
+    let mut replacements = Vec::new();
+    // The three ordered sources can have different batch and segment boundaries.
+    for (index, record) in remote.iter().enumerate().skip(first_index) {
+        while local
+            .next_if(|&(_, end)| end < record.start_offset)
+            .is_some()
+        {}
+        while resident
+            .next_if(|&(_, end)| end < record.start_offset)
+            .is_some()
+        {}
+        while wal.next_if(|&(_, end)| end < record.start_offset).is_some() {}
+        let candidates = [local.peek(), resident.peek(), wal.peek()];
+        if candidates.iter().all(Option::is_none) {
+            break;
+        }
+        if candidates
+            .into_iter()
+            .flatten()
+            .any(|&(start, _)| start <= record.end_offset)
+        {
+            replacements.push(index);
+        }
+    }
+    replacements
+}
+
+fn reserve_transferred_tail(
+    offsets: &ConsumerOffsetsWire,
+    staged: &[StagedSegmentMeta],
+    chain: Option<&mut TransferredChain>,
+) -> Result<(), PartitionInstallError> {
+    let Some(reserved) = offsets.reserved_append_offset else {
+        return Ok(());
+    };
+    if !staged.is_empty() {
+        return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+    }
+    if let Some(chain) = chain {
+        let next_offset = offsets.next_offset;
+        if chain.chain.records.iter().any(|record| {
+            !matches!(record, ChainRecord::TrimPoint(trim)
+                if trim.checked_add(1) == Some(next_offset))
+        }) || (next_offset > 0 && chain.live.trim_point().is_none())
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+        }
+        // Recovery needs the physical tail; the wire trim covers only the offered cut.
+        chain.chain.records = vec![ChainRecord::TrimPoint(reserved - 1)];
+        chain.chain.valid_len = chain.chain.encoded_len() as u64;
+        chain.live = LiveChain::new(&chain.chain);
+    }
+    Ok(())
+}
 
 impl RemoteReplacementProof {
     fn is_fresh(&self) -> bool {
@@ -141,7 +214,7 @@ where
             chain_bytes,
             peer,
         )?;
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
         ));
@@ -244,12 +317,20 @@ where
         if let Some(PendingPartitionTransition::Install(install)) = &self.transition {
             if matches!(install.phase, InstallPhase::Frontier) {
                 return self
-                    .drive_install_frontier(install.offsets_wire.next_offset, false)
+                    .drive_install_frontier(
+                        install.next_offset,
+                        install.offsets_wire.reserved_append_offset,
+                        false,
+                    )
                     .await;
             }
             if matches!(install.phase, InstallPhase::FinalFrontier) {
                 return self
-                    .drive_install_frontier(self.offset_frontier(), true)
+                    .drive_install_frontier(
+                        self.offset_frontier(),
+                        install.offsets_wire.reserved_append_offset,
+                        true,
+                    )
                     .await;
             }
         }
@@ -542,11 +623,10 @@ where
         let segments = self.log.segments();
         let first_local =
             segments.partition_point(|segment| segment.location == SegmentLocation::Remote);
-        let mut local = segments[first_local..]
+        let local = segments[first_local..]
             .iter()
             .filter(|segment| segment.size.as_bytes_u64() != 0)
-            .map(|segment| (segment.start_offset, segment.end_offset))
-            .peekable();
+            .map(|segment| (segment.start_offset, segment.end_offset));
 
         let journal = &self.log.journal().inner;
         let floor = self.fence_floor();
@@ -559,67 +639,51 @@ where
         } else {
             Vec::new()
         };
-        let offer_history = if resident.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.offer_history(install, floor)
-        };
+        let unreplayed = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.unreplayed_messages());
+        let offer_history =
+            if resident.is_empty() && unreplayed.as_deref().is_none_or(<[_]>::is_empty) {
+                BTreeMap::new()
+            } else {
+                self.offer_history(install, floor)
+            };
         // The snapshot commits its own prefix. Missing identity evidence does
         // not rule out an old batch, and actual ranges keep gaps out of the set.
-        let mut retained = resident
-            .iter()
-            .filter_map(|entry| {
-                let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
-                    entry.as_slice().get(..size_of::<PrepareHeader>())?,
-                )
-                .ok()?;
-                if header.op > install.commit_op
-                    || (header.op > floor
-                        && header.checksum != 0
-                        && offer_history
-                            .get(&header.op)
-                            .is_some_and(|&canonical| canonical != header.checksum))
-                {
-                    return None;
-                }
-                let batch = materialization_batch_meta(entry, None).ok()??;
-                let end = batch.base_offset + (u64::from(batch.message_count) - 1);
-                Some((batch.base_offset, end))
-            })
-            .peekable();
-        let Some(first) = local
-            .peek()
-            .map(|range| range.0)
-            .into_iter()
-            .chain(retained.peek().map(|range| range.0))
-            .min()
-        else {
-            return Vec::new();
+        let belongs_to_offer = |op, checksum| {
+            op <= install.commit_op
+                && (op <= floor
+                    || checksum == 0
+                    || offer_history
+                        .get(&op)
+                        .is_none_or(|&canonical| canonical == checksum))
         };
-        let first_index = remote.partition_point(|record| record.end_offset < first);
-        let mut replacements = Vec::new();
-        // Each cursor moves forward only; local files, resident batches and
-        // remote records can all have different boundaries.
-        for (i, record) in remote.iter().enumerate().skip(first_index) {
-            while local
-                .next_if(|&(_, end)| end < record.start_offset)
-                .is_some()
-            {}
-            while retained
-                .next_if(|&(_, end)| end < record.start_offset)
-                .is_some()
-            {}
-            let (file, batch) = (local.peek(), retained.peek());
-            if file.is_none() && batch.is_none() {
-                break;
+        let resident_ranges = resident.iter().filter_map(|entry| {
+            let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
+                entry.as_slice().get(..size_of::<PrepareHeader>())?,
+            )
+            .ok()?;
+            if !belongs_to_offer(header.op, header.checksum) {
+                return None;
             }
-            if file.is_some_and(|&(start, _)| start <= record.end_offset)
-                || batch.is_some_and(|&(start, _)| start <= record.end_offset)
-            {
-                replacements.push(i);
-            }
+            let batch = materialization_batch_meta(entry, None).ok()??;
+            let end = batch.base_offset + (u64::from(batch.message_count) - 1);
+            Some((batch.base_offset, end))
+        });
+        let mut wal_ranges = Vec::new();
+        if let Some((persistence, unreplayed)) = self.persistence.as_ref().zip(unreplayed) {
+            // Compute one envelope for both the preflight and the recheck
+            // after the install swaps out the original WAL.
+            wal_ranges.extend(unreplayed.iter().filter_map(|batch| {
+                (batch.start <= last_remote.end_offset
+                    && belongs_to_offer(batch.op, batch.checksum)
+                    && persistence.checksum(batch.op) == Some(batch.checksum))
+                .then_some((batch.start, batch.end))
+            }));
+            wal_ranges.sort_unstable();
         }
-        replacements
+        remote_replacement_indices(remote, local, resident_ranges, wal_ranges.into_iter())
     }
 
     fn offer_history(&self, install: &PendingInstall, floor: u64) -> BTreeMap<u64, u128> {
@@ -688,14 +752,16 @@ where
     async fn drive_install_frontier(
         &mut self,
         frontier: u64,
+        reserved: Option<u64>,
         final_write: bool,
     ) -> crate::PartitionIoStep {
         if !final_write && self.materialization_missing {
             self.consensus().begin_storage_recovery();
         }
-        let verdict = self
-            .transition_superblock(SuperblockIntent::Install(frontier))
-            .await;
+        let intent = reserved.map_or(SuperblockIntent::Install(frontier), |reserved| {
+            SuperblockIntent::InstallReserved { frontier, reserved }
+        });
+        let verdict = self.transition_superblock(intent).await;
         if verdict == crate::PartitionIoVerdict::Pending {
             return crate::PartitionIoStep::Pending;
         }
@@ -799,10 +865,10 @@ where
             let position = journal::partition_journal::SegmentPosition {
                 start_offset: segment.start_offset,
                 length: segment.size.as_bytes_u64(),
-                next_offset: install.next_offset,
+                next_offset: install.append_start(),
                 first_timestamp: segment.start_timestamp,
             };
-            persistence.reset_with_segments(
+            persistence.reset_with_segments_at(
                 install.commit_op,
                 install.offsets_wire.prepare_checksum,
                 prepare,
@@ -812,6 +878,7 @@ where
                     self.effective_segment_max_age(),
                     self.segment_bodies(),
                 )),
+                install.offsets_wire.reserved_append_offset.is_some(),
             );
             self.start_persistence();
             install.drain = Some(persistence.begin_drain());
@@ -1140,7 +1207,7 @@ where
     ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
         let job = if cursor == install.staged.len() {
             crate::PartitionIoJob::EmptySegment(
-                self.prepare_empty_segment(config, install.next_offset),
+                self.prepare_empty_segment(config, install.append_start()),
             )
         } else {
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment {
@@ -1685,10 +1752,14 @@ where
             .clone_from(&install.offsets_wire.owner_retirement);
         let end = install.next_offset.saturating_sub(1);
         self.offset.store(end, Ordering::Release);
-        self.dirty_offset.store(end, Ordering::Relaxed);
+        self.dirty_offset
+            .store(install.append_start().saturating_sub(1), Ordering::Relaxed);
         self.set_offset_space_used(install.next_offset > 0);
+        if install.offsets_wire.reserved_append_offset.is_some() {
+            self.note_append_live();
+        }
         self.recovered_durable_offset = install.staged.last().map(|meta| meta.end_offset);
-        self.installed_frontier = (install.next_offset > 0).then_some(install.next_offset);
+        self.installed_frontier = NonZeroU64::new(install.next_offset);
         // Each staged log matched its manifest checksum, so a later offer or
         // reuse scan can trust these stamps without reading the files.
         let mut memos: std::collections::HashMap<u64, SegmentChecksumMemo> = install
@@ -1848,9 +1919,11 @@ where
         self.dirty_offset.store(end, Ordering::Relaxed);
         self.set_offset_space_used(install.offsets_wire.next_offset > 0);
         self.recovered_durable_offset = None;
-        self.installed_frontier = (install.staged.is_empty()
-            && install.offsets_wire.next_offset > 0)
-            .then_some(install.offsets_wire.next_offset);
+        self.installed_frontier = if install.staged.is_empty() {
+            NonZeroU64::new(install.offsets_wire.next_offset)
+        } else {
+            None
+        };
         self.stats.zero_out_all();
         self.forget_evicted_copies();
         self.stats.increment_segments_count(1);
@@ -1926,13 +1999,7 @@ where
         // rewind the counter under data this replica already claimed. The append
         // point is not usable either -- it can stand a lease block high -- but
         // only on a solo group, which never receives an offer.
-        let local_next_offset = self.offset_frontier();
-        if local_next_offset > 0 && offsets_wire.next_offset < local_next_offset {
-            return Err(PartitionInstallError::OfferRewindsDurableData {
-                offer_next_offset: offsets_wire.next_offset,
-                local_next_offset,
-            });
-        }
+        self.check_transfer_frontiers(&offsets_wire)?;
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
         Self::check_staged_segments(&mut staged)?;
 
@@ -1945,9 +2012,10 @@ where
                 next_offset,
             });
         }
-        let chain = chain_bytes
+        let mut chain = chain_bytes
             .map(|bytes| self.check_transferred_chain(bytes, &staged, next_offset))
             .transpose()?;
+        reserve_transferred_tail(&offsets_wire, &staged, chain.as_mut())?;
         let plant_empty_tail = Self::check_transferred_seals(&staged, chain.as_ref())?;
         let size_bytes = Self::checked_install_size(&staged, chain.as_ref())?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
@@ -1997,6 +2065,29 @@ where
             failure: None,
             disposition: InstallDisposition::Prepared,
         })
+    }
+
+    fn check_transfer_frontiers(
+        &self,
+        offsets: &ConsumerOffsetsWire,
+    ) -> Result<(), PartitionInstallError> {
+        let local_next_offset = self.offset_frontier();
+        if local_next_offset > 0 && offsets.next_offset < local_next_offset {
+            return Err(PartitionInstallError::OfferRewindsDurableData {
+                offer_next_offset: offsets.next_offset,
+                local_next_offset,
+            });
+        }
+        if self.consensus().is_learner()
+            && let Some(local_append) = self.handover_append_reservation()
+            && offsets
+                .reserved_append_offset
+                .unwrap_or(offsets.next_offset)
+                < local_append
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+        }
+        Ok(())
     }
 
     /// The install wipes the journal. The primary may have counted this
@@ -2362,7 +2453,7 @@ where
             chain_bytes,
             peer,
         )?;
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
         ));

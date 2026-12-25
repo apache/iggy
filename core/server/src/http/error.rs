@@ -19,8 +19,7 @@
 //! read / partition-write error enums, their `IntoResponse` renderings, the
 //! `?consistency=` and `?ack=` query DTOs, and the primary-redirect helpers.
 
-use std::net::IpAddr;
-
+use crate::cluster_meta::ClusterRoster;
 use axum::Json;
 use axum::http::header::{LOCATION, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
@@ -30,10 +29,9 @@ use iggy_binary_protocol::Operation;
 use iggy_common::{IggyError, ReplicaEndpoint};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use thiserror::Error;
 use tracing::error;
-
-use crate::cluster_meta::ClusterRoster;
 
 #[derive(Debug, Error)]
 pub(in crate::http) enum CustomError {
@@ -118,7 +116,10 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterActivationLevelMismatch
                     | IggyError::ClusterActivationCancellationClosed
                     | IggyError::ClusterStoreAuthorityUnknown
-                    | IggyError::ClusterVoterCertificateUnpinned => StatusCode::CONFLICT,
+                    | IggyError::ClusterVoterCertificateUnpinned
+                    | IggyError::ClusterMetadataQuorumUnavailable
+                    | IggyError::ClusterCutCommitted
+                    | IggyError::ClusterMetadataVoterRemoved => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     // The write path ran out of replays of a request id whose
@@ -131,6 +132,9 @@ impl IntoResponse for CustomError {
                     // would make HTTP clients resend a read that no resend
                     // changes, so this is a 4xx that names the dependency.
                     IggyError::TieredReadFailed => StatusCode::FAILED_DEPENDENCY,
+                    // The partition committed nothing, and the node takes the
+                    // write again once its data disk has room.
+                    IggyError::FreeSpaceReserveReached => StatusCode::INSUFFICIENT_STORAGE,
                     IggyError::TransientNotAccepted
                     | IggyError::DeferredPollCapacityExceeded
                     | IggyError::NotPrimary => StatusCode::SERVICE_UNAVAILABLE,
@@ -138,14 +142,12 @@ impl IntoResponse for CustomError {
                 };
                 let response =
                     (status_code, Json(ErrorResponse::from_error(&error))).into_response();
-                // Transient 503s are retryable, so the advisory Retry-After hint
-                // rides along, matching the other transient 503 bodies
-                // (`service_unavailable`, `server_busy`).
+                // Transient 503s and the 507 are retryable, so the advisory
+                // Retry-After hint rides along, matching the other transient 503
+                // bodies (`service_unavailable`, `server_busy`).
                 if matches!(
-                    error,
-                    IggyError::TransientNotAccepted
-                        | IggyError::DeferredPollCapacityExceeded
-                        | IggyError::NotPrimary
+                    status_code,
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::INSUFFICIENT_STORAGE
                 ) {
                     with_retry_after(response)
                 } else {
@@ -608,6 +610,7 @@ pub(in crate::http) enum ReadError {
     /// not resolvable from the roster. Fail-closed 503, retryable against the
     /// leader (see [`not_primary_response`]).
     NotPrimary,
+    AwaitingQuorum,
     /// A linearizable read reached a follower and the current VSR primary's HTTP
     /// address resolved: 307 to that address carrying the original path and
     /// query, so the caller re-issues the read against the leader (see
@@ -650,6 +653,10 @@ impl IntoResponse for ReadError {
             // the legacy server's `CustomError::ResourceNotFound` does.
             Self::NotFound => CustomError::ResourceNotFound.into_response(),
             Self::NotPrimary => not_primary_response(),
+            Self::AwaitingQuorum => not_accepted_response(
+                "not_primary",
+                "the metadata primary is waiting for a quorum before serving linearizable reads",
+            ),
             Self::RedirectToPrimary(location) => primary_redirect_response(&location),
             Self::RecoveryIncomplete | Self::MetadataFrontierUnreached => service_unavailable(),
             Self::RelayRefused => relay_refused(),
@@ -770,7 +777,6 @@ fn primary_node(roster: &ClusterRoster, primary_index: u8) -> Option<(&ResolvedC
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use axum::body::to_bytes;
     use configs::cluster::{ClusterNodeConfig, TransportPorts};
     use serde_json::Value;
@@ -989,6 +995,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn free_space_reserve_refusal_renders_507_with_its_code_and_retry_hint() {
+        let response =
+            PartitionWriteError::Rejected(IggyError::FreeSpaceReserveReached).into_response();
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert!(response.headers().contains_key(RETRY_AFTER));
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["id"], IggyError::FreeSpaceReserveReached.as_code());
+        assert_eq!(error["code"], "free_space_reserve_reached");
+    }
+
+    #[tokio::test]
     async fn tiered_read_failed_renders_424_without_retry_after() {
         let response = CustomError::from(IggyError::TieredReadFailed).into_response();
         assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
@@ -1161,6 +1179,12 @@ mod tests {
                 IggyError::ClusterVoterCertificateUnpinned,
                 StatusCode::CONFLICT,
             ),
+            (
+                IggyError::ClusterMetadataQuorumUnavailable,
+                StatusCode::CONFLICT,
+            ),
+            (IggyError::ClusterCutCommitted, StatusCode::CONFLICT),
+            (IggyError::ClusterMetadataVoterRemoved, StatusCode::CONFLICT),
         ] {
             let response = WriteError::Rejected(error.clone()).into_response();
             assert_eq!(response.status(), status, "{error:?}");

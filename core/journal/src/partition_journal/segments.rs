@@ -1040,8 +1040,37 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         max_age: Option<u64>,
         bodies: SegmentBodies,
     ) -> io::Result<()> {
+        self.reset_with_segment_checkpoint_at(
+            op, checksum, prepare, initial, max_size, max_age, bodies, false,
+        )
+        .await
+    }
+
+    /// Install a checkpoint whose empty cursor may be a reserved append position.
+    ///
+    /// # Errors
+    /// As [`Self::reset_with_segment_checkpoint`], or if a reservation names data.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the checkpoint and the installed segment layout are independent inputs"
+    )]
+    pub async fn reset_with_segment_checkpoint_at(
+        &mut self,
+        op: u64,
+        checksum: Option<u128>,
+        prepare: Option<Frozen<4096>>,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+        bodies: SegmentBodies,
+        reserved: bool,
+    ) -> io::Result<()> {
         self.ensure_healthy()?;
-        if !initial.valid() || !valid_segment_size(max_size) || !valid_segment_age(max_age) {
+        if !initial.valid()
+            || (reserved && initial.length != 0)
+            || !valid_segment_size(max_size)
+            || !valid_segment_age(max_age)
+        {
             return Err(invalid("invalid installed segment boundary"));
         }
         // What a partition's segments hold changes only by widening to either
@@ -1078,21 +1107,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .ok_or_else(|| invalid("segment generation exhausted"))?,
             tail: cursor,
             checkpoint: cursor,
-            reserved_generation: None,
+            reserved_generation: reserved.then_some(generation),
         };
-        let public = self
-            .segment_directory()?
-            .join(format!("{:020}.log", initial.start_offset));
-        match self.storage.open_data(&public, OpenMode::Read).await {
-            Ok(file) if file.length().await? != initial.length => {
-                return Err(invalid(
-                    "installed segment size differs from its checkpoint",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound && initial.length == 0 => {}
-            Err(error) => return Err(error),
-        }
+        self.verify_installed_segment_file(initial).await?;
         self.poisoned = true;
         self.truncated_tail_name = None;
         self.open_segment_file(generation, initial.start_offset, initial.length, None)
@@ -1140,6 +1157,20 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.state.certified_log_view = None;
         self.rewrite(op, checksum.unwrap_or(0), Some(0), checkpoint_prepare)
             .await
+    }
+
+    async fn verify_installed_segment_file(&self, initial: SegmentPosition) -> io::Result<()> {
+        let path = self
+            .segment_directory()?
+            .join(format!("{:020}.log", initial.start_offset));
+        match self.storage.open_data(&path, OpenMode::Read).await {
+            Ok(file) if file.length().await? != initial.length => Err(invalid(
+                "installed segment size differs from its checkpoint",
+            )),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && initial.length == 0 => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Where the body of a message prepare installed as the checkpoint lives:

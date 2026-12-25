@@ -21,10 +21,12 @@
 //! allowed. Lists match in order and in length. A one-key object whose key
 //! starts with `$$` is an operator.
 
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{Cursor, Read};
+use zip::ZipArchive;
 
 const TYPE_NAMES: [&str; 7] = [
     "null", "boolean", "number", "integer", "string", "array", "object",
@@ -32,12 +34,13 @@ const TYPE_NAMES: [&str; 7] = [
 
 /// The captures that the run makes before each test. A test reads them and
 /// never captures them.
-pub const RUN_CAPTURES: [&str; 5] = [
+pub const RUN_CAPTURES: [&str; 6] = [
     "root_username",
     "root_password",
     "server_address",
     "leader_address",
     "follower_address",
+    "transport",
 ];
 
 /// Values that `$$capture` stored for the rest of a test.
@@ -304,9 +307,12 @@ fn validate_operator(
             items.iter().try_for_each(|item| validate_at(item, false))
         }
         ("$$not" | "$$len", inner) => validate_at(inner, false),
+        ("$$zip", Value::Object(members)) => members
+            .values()
+            .try_for_each(|member| validate_at(member, true)),
         (
             "$$exists" | "$$capture" | "$$ref" | "$$gte" | "$$lte" | "$$type" | "$$any"
-            | "$$unordered" | "$$contains",
+            | "$$unordered" | "$$contains" | "$$zip",
             _,
         ) => Err(invalid()),
         _ => Err(ExpectationError::UnknownOperator(operator.to_owned())),
@@ -454,6 +460,10 @@ fn match_operator(
             )
         }
         ("$$gte" | "$$lte", bound) => match_bound(operator, bound, actual, captures, path),
+        ("$$zip", members @ Value::Object(_)) => match zip_members(actual) {
+            Ok(archive) => match_at(members, &archive, captures, &format!("{path}.$$zip")),
+            Err(message) => fail(message),
+        },
         ("$$unordered" | "$$contains", Value::Array(items)) => {
             match_items(operator, operand, items, actual, captures, path)
         }
@@ -477,6 +487,30 @@ fn match_operator(
         },
         _ => fail(format!("invalid operator {operator}")),
     }
+}
+
+/// The members of the ZIP archive in the hex text `actual`, as an object of
+/// each member name and the text of the member.
+fn zip_members(actual: &Value) -> Result<Value, String> {
+    let Value::String(text) = actual else {
+        return Err(format!("$$zip needs hex text, got {}", compact(actual)));
+    };
+    let bytes = hex::decode(text).map_err(|error| format!("$$zip needs hex text: {error}"))?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| format!("not a ZIP archive: {error}"))?;
+    let mut members = Map::new();
+    for index in 0..archive.len() {
+        let failed = |error: &dyn fmt::Display| format!("member {index} of the archive: {error}");
+        let mut member = archive.by_index(index).map_err(|error| failed(&error))?;
+        let name = member.name().map_err(|error| failed(&error))?.into_owned();
+        let mut content = Vec::new();
+        let _length = member
+            .read_to_end(&mut content)
+            .map_err(|error| failed(&error))?;
+        let content = String::from_utf8_lossy(&content).into_owned();
+        let _previous = members.insert(name, Value::String(content));
+    }
+    Ok(Value::Object(members))
 }
 
 /// `$$gte` and `$$lte`: the bound is a number, or a `$$ref` to a captured
@@ -735,6 +769,38 @@ mod tests {
     #[test]
     fn given_lists_of_other_lengths_when_matching_should_fail() {
         assert!(mismatched(&check(&json!([1, 2]), &json!([1, 2, 3]))));
+    }
+
+    /// The hex text of a stored ZIP archive with `members`.
+    fn zip_hex(members: &[(&str, &str)]) -> Value {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in members {
+            writer.start_file(*name, options).unwrap();
+            std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
+        }
+        Value::from(hex::encode(writer.finish().unwrap().into_inner()))
+    }
+
+    #[test]
+    fn given_a_zip_archive_when_matching_its_members_should_compare_their_text() {
+        let expected = json!({"$$zip": {"test.txt": "test\n"}});
+        assert!(check(&expected, &zip_hex(&[("test.txt", "test\n")])).is_ok());
+        assert!(mismatched(&check(
+            &expected,
+            &zip_hex(&[("test.txt", "other\n")])
+        )));
+        assert!(mismatched(&check(&expected, &zip_hex(&[]))));
+        assert!(mismatched(&check(&expected, &json!("not hex"))));
+        assert!(mismatched(&check(&expected, &json!("504b0304"))));
+    }
+
+    #[test]
+    fn given_a_zip_operator_without_members_when_validating_should_refuse_it() {
+        let members = json!({"payload_hex": {"$$zip": {"test.txt": {"$$type": "string"}}}});
+        assert!(validate_expectation(&members).is_ok());
+        assert!(validate_expectation(&json!({"payload_hex": {"$$zip": "test.txt"}})).is_err());
     }
 
     #[test]

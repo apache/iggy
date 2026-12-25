@@ -245,6 +245,19 @@ where
     pub const fn note_transfer_installed(&mut self) {
         self.transfer_failures = 0;
         self.transfer_refusals = 0;
+        self.append_restage = false;
+    }
+
+    /// A source probe found a different append position. Keep this reason
+    /// across slot waits, staging waits and in-flight transfer attempts.
+    pub const fn require_append_restage(&mut self) {
+        self.append_restage = true;
+    }
+
+    /// Having every committed op does not resolve an append-position mismatch.
+    #[must_use]
+    pub const fn needs_append_restage(&self) -> bool {
+        self.append_restage && self.consensus.is_learner()
     }
 
     /// Count a transient peer refusal or a local rejection of a stale offer.

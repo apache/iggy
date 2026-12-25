@@ -17,18 +17,19 @@
 
 //! Migration seals that close a partition to application writes while an export transfers it.
 
-use consensus::le_cursor::LeCursor;
-use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
-use journal::superblock::SuperblockStore;
-use message_bus::MessageBus;
-use server_common::Message;
-use server_common::sharding::METADATA_GROUP;
-
 use crate::IggyPartition;
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
     SNAPSHOT_BYTES_MAX,
 };
+use crate::state_transfer::ConsumerOffsetsWire;
+use consensus::le_cursor::LeCursor;
+use iggy_binary_protocol::requests::cluster::import_partition::MAX_MIGRATION_PRODUCER_BYTES;
+use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use server_common::Message;
+use server_common::sharding::METADATA_GROUP;
 
 /// Command kind that seals a partition for a migration export.
 pub const MIGRATION_SEAL: CommandKind = CommandKind(13);
@@ -38,7 +39,7 @@ pub(crate) const MIGRATION_SEAL_MACHINE: MachineId = MachineId(7);
 const TARGET_BYTES: usize = 4 * size_of::<u64>();
 const SEAL_BYTES: usize = TARGET_BYTES + size_of::<u64>() + size_of::<u128>();
 const UNSEAL_BYTES: usize = 2 * size_of::<u64>();
-const STATE_BYTES: usize = 1 + SEAL_BYTES + UNSEAL_BYTES;
+pub(crate) const STATE_BYTES: usize = 1 + SEAL_BYTES + UNSEAL_BYTES;
 const SEALED_FLAG: u8 = 1;
 const UNSEALED_FLAG: u8 = 2;
 
@@ -134,16 +135,9 @@ pub struct MigrationSealReceipt {
 pub(crate) struct MigrationSeal {
     sealed: Option<MigrationSealRecord>,
     unsealed: Option<MigrationUnsealRecord>,
-    unseal_without_space: bool,
 }
 
 impl MigrationSeal {
-    pub(crate) const fn note_unseal_without_space(&mut self) {
-        // No seal ever fit on this copy. The ordered unseal can still acknowledge the abort.
-        // If the process exits first, the aborting metadata asks the recovered copy to unseal again.
-        self.unseal_without_space = true;
-    }
-
     fn floor(&self) -> u64 {
         self.unsealed.map_or(0, |unsealed| unsealed.operation_id)
     }
@@ -179,11 +173,7 @@ impl MigrationSeal {
             };
             (record.operation_id != 0 && record.op != 0).then_some(Some(record))?
         };
-        let state = Self {
-            sealed,
-            unsealed,
-            unseal_without_space: false,
-        };
+        let state = Self { sealed, unsealed };
         state
             .sealed
             .is_none_or(|record| record.target.operation_id > state.floor())
@@ -220,7 +210,6 @@ impl PartitionStateMachine for MigrationSeal {
             if self.sealed.is_some() {
                 return Applied::Refused;
             }
-            self.unseal_without_space = false;
             self.sealed = Some(MigrationSealRecord {
                 target,
                 op: header.op,
@@ -235,7 +224,6 @@ impl PartitionStateMachine for MigrationSeal {
             return Applied::Refused;
         }
         self.sealed = None;
-        self.unseal_without_space = false;
         self.unsealed = Some(MigrationUnsealRecord {
             operation_id: target.operation_id,
             op: header.op,
@@ -277,7 +265,7 @@ impl PartitionStateMachine for MigrationSeal {
     }
 
     fn holds_state(&self) -> bool {
-        self.sealed.is_some() || (self.unsealed.is_some() && !self.unseal_without_space)
+        self.sealed.is_some() || self.unsealed.is_some()
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), MachineRestoreError> {
@@ -334,6 +322,27 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         self.migration_seal_machine()?.unsealed
     }
 
+    /// Whether the current producer retry table fits within the migration fence limit.
+    #[must_use]
+    pub fn migration_producers_fit(&self) -> bool {
+        !self.holds_producers()
+            || ConsumerOffsetsWire::producer_section_encoded_size(self.producer_entries_iter())
+                <= MAX_MIGRATION_PRODUCER_BYTES
+    }
+
+    /// Canonical retry windows for the sealed source, or no payload for an empty table.
+    #[must_use]
+    pub fn migration_producers(&self) -> Option<Vec<u8>> {
+        if !self.migration_producers_fit() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if self.holds_producers() {
+            ConsumerOffsetsWire::encode_producer_section(&self.producer_entries(), &mut bytes);
+        }
+        Some(bytes)
+    }
+
     /// Whether this copy of the frozen group still holds producer history.
     #[must_use]
     pub fn migration_has_producers(&self, target: MigrationSealTarget) -> bool {
@@ -347,7 +356,8 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     /// producer state remains to transfer.
     #[must_use]
     pub fn durable_migration_seal(&self) -> Option<MigrationSealReceipt> {
-        if self.fatal.is_some() || self.requires_state_transfer() || self.holds_producers() {
+        if self.fatal.is_some() || self.requires_state_transfer() || !self.migration_producers_fit()
+        {
             return None;
         }
         let record = self.migration_seal()?;
@@ -412,6 +422,17 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         physical.max(inherited).min(end)
     }
 
+    /// The logical start this replica can serve, including inherited gaps.
+    #[must_use]
+    pub fn migration_coverage(&self, deleted_floor: u64) -> Option<u64> {
+        let inherited = self
+            .import_fence()
+            .map_or(0, |fence| fence.target.start_offset);
+        let promised = deleted_floor.max(inherited);
+        (self.migration_start_offset() <= promised && promised <= self.migration_end_offset())
+            .then_some(promised)
+    }
+
     /// The next client offset, including a gap inherited from an earlier import.
     #[must_use]
     pub fn migration_end_offset(&self) -> u64 {
@@ -447,15 +468,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     }
 
     pub(crate) fn migration_seal_checkpoint_fits(&self) -> bool {
-        let additional = if self
-            .migration_seal_machine()
-            .is_some_and(PartitionStateMachine::holds_state)
-        {
-            0
-        } else {
-            STATE_BYTES + size_of::<u16>() + size_of::<u32>()
-        };
-        self.state_machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
+        self.state_machines.snapshot_size_with_seal() <= SNAPSHOT_BYTES_MAX
     }
 
     fn migration_command_request(

@@ -31,8 +31,8 @@ use futures::future::LocalBoxFuture;
 use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
-    DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody,
-    PutOptions, PutOutcome,
+    DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
+    PutBody, PutOptions, PutOutcome,
 };
 
 /// An [`ObjectStore`] that passes reads to its provider and refuses every
@@ -87,6 +87,18 @@ impl ObjectStore for ReadOnlyStore {
 
     async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
         self.reader.head_verified(key, size).await
+    }
+
+    async fn head_verified_indexed(
+        &self,
+        log: &str,
+        index: &str,
+        size: u64,
+        check: &dyn IndexedLogCheck,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        self.reader
+            .head_verified_indexed(log, index, size, check)
+            .await
     }
 
     fn verification_read_budget(&self, size: u64) -> Duration {
@@ -152,6 +164,14 @@ trait ObjectReader {
         size: u64,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>>;
 
+    fn head_verified_indexed<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        size: u64,
+        check: &'a dyn IndexedLogCheck,
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>>;
+
     fn verification_read_budget(&self, size: u64) -> Duration;
 
     fn list<'a>(
@@ -185,6 +205,18 @@ impl<S: ObjectStore> ObjectReader for Reads<S> {
         size: u64,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
         self.0.head_verified(key, size).boxed_local()
+    }
+
+    fn head_verified_indexed<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        size: u64,
+        check: &'a dyn IndexedLogCheck,
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
+        self.0
+            .head_verified_indexed(log, index, size, check)
+            .boxed_local()
     }
 
     fn verification_read_budget(&self, size: u64) -> Duration {

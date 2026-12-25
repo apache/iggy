@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use server_common::send_messages::decode_prepare_slice;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-
+use crate::client::SimClient;
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
+use crate::seeds::SimSeeds;
+use crate::stale_prepare_commit_tests::{isolate, polled};
+use crate::storage::StorageOperation;
+use crate::workload::TransientRejection;
+use crate::{ClusterMode, Simulator, setup_reply_is_transient};
 use bytes::Bytes;
 use consensus::{
     Consensus, GroupRole, MEMBER_LAG_MAX, MetadataHandle, PartitionsHandle, Status, VsrConsensus,
@@ -45,20 +48,18 @@ use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
 use server_common::Message;
+use server_common::send_messages::decode_prepare_slice;
 use server_common::sharding::IggyNamespace;
 use shard::{PROBE_TIMEOUT, PeerReachability};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use upgrade::catalog::candidate_identity;
 use upgrade::release::{LinkRefusal, LinkVerdict, ReleaseIdentity};
 
-use crate::client::SimClient;
-use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
-use crate::seeds::SimSeeds;
-use crate::stale_prepare_commit_tests::{isolate, polled};
-use crate::storage::StorageOperation;
-use crate::workload::TransientRejection;
-use crate::{Simulator, setup_reply_is_transient};
-
+mod controller;
 mod evidence;
+mod journal_store;
+mod restart;
 mod transfer;
 mod trim;
 
@@ -845,6 +846,7 @@ enum Topology {
     Checkpointing,
     /// [`SHELL_SHARDS`] shards each behind the server's dispatch shell.
     Shell,
+    ClusterShell,
 }
 
 /// How long a wait for a guard runs before it reports a violation.
@@ -1352,13 +1354,26 @@ impl Cluster {
         };
         let clients = std::iter::once(CLIENT);
         let mut sim = match topology {
-            Topology::Checkpointing => {
-                let sim = Simulator::with_checkpoints(
-                    usize::from(NODES),
-                    clients,
-                    network,
-                    false,
-                    data.path(),
+            Topology::Checkpointing | Topology::ClusterShell => {
+                let shell = topology == Topology::ClusterShell;
+                let sim = Simulator::build_configured(
+                    crate::BuildParams {
+                        replica_count: usize::from(NODES),
+                        shards_per_replica: if shell { SHELL_SHARDS } else { 1 },
+                        clients,
+                        network_options: network,
+                        shell,
+                        data_dir_root: Some(data.path()),
+                        seed_root: true,
+                        repair_ring_bytes_max: None,
+                        disk_io: server_common::disk_io::DiskIo::Buffered,
+                        fenced_bootstrap: false,
+                    },
+                    if shell {
+                        ClusterMode::Authenticated
+                    } else {
+                        ClusterMode::Default
+                    },
                 );
                 sim.set_metadata_journal_slots(METADATA_JOURNAL_SLOTS);
                 sim
@@ -1374,7 +1389,7 @@ impl Cluster {
         let client = SimClient::new(CLIENT);
         match topology {
             Topology::Checkpointing => sim.register_client_with_primary(&client),
-            Topology::Shell => sim.shell_login(&client),
+            Topology::Shell | Topology::ClusterShell => sim.shell_login(&client),
         }
         Self {
             sim,
@@ -1387,7 +1402,7 @@ impl Cluster {
             seed,
             patience,
             topology,
-            connected: (topology == Topology::Shell).then_some(0),
+            connected: (topology != Topology::Checkpointing).then_some(0),
             offset_kinds: RAW_OFFSET_KINDS.to_vec(),
             next_request_id: 0,
             payloads: 0,
@@ -1607,6 +1622,24 @@ impl Cluster {
         self.disconnect(node);
         self.counts.planned_stops += 1;
         self.trace(format!("node {node} stopped"));
+        self.check_single_planned_stop()
+    }
+
+    /// A forced stop of `node`: its machine keeps only what its WAL synced.
+    fn force_stop(&mut self, node: u8) -> Result<(), Violation> {
+        self.sim.replica_crash(node);
+        self.disconnect(node);
+        self.counts.planned_stops += 1;
+        self.trace(format!("node {node} stopped by force"));
+        self.check_single_planned_stop()
+    }
+
+    /// Restart `node` after a stop that may have taken its unsynced WAL tail.
+    fn restart_after_forced_stop(&mut self, node: u8) -> Result<(), Violation> {
+        self.note_restart_floor(node);
+        self.sim.replica_restart_losing_unsynced_messages(node);
+        self.counts.restarts += 1;
+        self.trace(format!("node {node} restarted after a forced stop"));
         self.check_single_planned_stop()
     }
 
@@ -2373,7 +2406,7 @@ impl Cluster {
     /// the SDK reconnects to the voter it sends to. Returns whether the
     /// connection is bound.
     fn connect(&mut self, target: u8) -> bool {
-        if self.topology != Topology::Shell {
+        if self.topology == Topology::Checkpointing {
             return true;
         }
         for (client, node) in self.sim.take_evictions() {
@@ -2565,10 +2598,14 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
         };
         (observation.node, reachability, observation.ready)
     });
-    let context = metadata.placement_context(peers, shard.partition_report_cutoff())?;
+    let context = metadata.placement_context(
+        peers,
+        shard.sustained_unreachable_nodes_mask(),
+        shard.partition_report_cutoff(),
+    )?;
     metadata.mux_stm.streams().read(|inner| {
         let record = inner.cluster.placement(operation)?;
-        let (status, blocker) = placement_status(inner, record, Some(&context));
+        let (status, blocker) = placement_status(inner, record, Some(&context), &[]);
         Some((status.stop, blocker))
     })
 }
@@ -2609,6 +2646,7 @@ fn metadata_settled(sim: &Simulator, down: &[u8]) -> bool {
                         && consensus.commit_min() >= lead.commit_min()
                         && !consensus.is_transferring()
                         && !consensus.has_untrusted_log()
+                        && !consensus.needs_superblock_persist()
                 })
     })
 }
@@ -2644,6 +2682,7 @@ fn group_settled(sim: &Simulator, namespace: IggyNamespace, down: &[u8]) -> bool
                         && consensus.view() == lead.view
                         && consensus.commit_min() >= lead.commit_min
                         && !consensus.has_untrusted_log()
+                        && !consensus.needs_superblock_persist()
                 })
     })
 }

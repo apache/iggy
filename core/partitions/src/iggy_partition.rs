@@ -68,6 +68,7 @@ use server_common::{
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map};
 use std::fmt;
+use std::num::NonZeroU64;
 
 use std::ops::{Deref, DerefMut};
 
@@ -97,6 +98,8 @@ mod poll_plans;
 mod polls;
 mod settings;
 mod whole_tail;
+
+pub use io_work::TransferCancel;
 
 const PREPARE_GAP_LOG_INTERVAL_MICROS: u64 = 1_000_000;
 
@@ -218,7 +221,7 @@ where
     /// The offset after the last segment this primary stored, when uploads
     /// have run oldest first up to it. Only where the search for the next
     /// upload starts: see [`Self::slot_after_uploaded`].
-    upload_cursor: Option<u64>,
+    upload_cursor: Option<NonZeroU64>,
     /// Set when a sealed segment became uploadable, for the shard to turn into
     /// an upload pass: the partition cannot send itself a frame.
     upload_wanted: Cell<bool>,
@@ -379,7 +382,7 @@ where
     /// Deliberately separate from [`Self::recovered_durable_offset`], which
     /// also gates repaired-batch persistence -- overstating THAT field would
     /// silently drop the `(commit_op, commit_max]` replay window.
-    pub installed_frontier: Option<u64>,
+    pub installed_frontier: Option<NonZeroU64>,
     /// Set once a local commit fails for an op the cluster already committed.
     /// Fences the partition: every path that would advance or serve it turns
     /// into a no-op, so the shard's tick can observe the fault and shut the
@@ -401,7 +404,7 @@ where
     deferred_views: Vec<server_common::MessageBag>,
     /// Monotonic deadline of the drain before this source's cut.
     pub(crate) handover_drain: Option<std::time::Instant>,
-    /// Per staged learner node, the op through which the primary served it.
+    /// The last applied op confirmed by each staged learner.
     #[expect(
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"
@@ -498,7 +501,7 @@ where
     superblock_intent: Cell<Option<SuperblockIntent>>,
     superblock_running: Cell<Option<(SuperblockIntent, bool)>>,
     superblock_completed: Cell<Option<(SuperblockIntent, bool)>>,
-    pending_wire_actions: RefCell<Option<PendingWireActions>>,
+    pending_wire_actions: RefCell<Option<Box<PendingWireActions>>>,
     /// Consecutive failed superblock writes, and the clock reading after which
     /// the next attempt may run. A persistent `ENOSPC` / `EIO` would otherwise
     /// re-run a full `atomic_replace` on every 10 ms consensus tick. Reset on
@@ -583,6 +586,8 @@ where
     /// The last transfer arm found this node unable to read its object store,
     /// so it did not request. Kept so each wait logs once.
     transfer_waits_for_store: bool,
+    /// The current learner needs a snapshot even when it holds every known op.
+    append_restage: bool,
     /// A scheduled transfer re-arm. Owned by the shard tick sweep. While one is
     /// pending, the repair-refusal trigger must not arm concurrently.
     pub transfer_rearm: Option<PendingTransferRearm>,
@@ -1066,9 +1071,18 @@ const TIERING_RETRY_BACKOFF_BASE_MICROS: u64 = 1_000_000;
 const TIERING_RETRY_BACKOFF_MAX_SHIFT: u32 = 6;
 
 struct PendingWireActions {
+    configuration_epoch: u64,
     view: u32,
     log_view: u32,
     actions: Vec<consensus::VsrAction>,
+}
+
+impl PendingWireActions {
+    fn matches<B: MessageBus>(&self, consensus: &VsrConsensus<B>) -> bool {
+        self.configuration_epoch == consensus.configuration_epoch()
+            && self.view == consensus.view()
+            && self.log_view == consensus.log_view()
+    }
 }
 
 /// What a partition did with a flush that the shard budget asked for.
@@ -1120,6 +1134,8 @@ pub enum SuperblockIntent {
     Advance { frontier: u64, reserved: u64 },
     /// Drop a local reservation to the installed group's committed frontier.
     Install(u64),
+    /// Install a committed frontier and the separate append position of its empty tail.
+    InstallReserved { frontier: u64, reserved: u64 },
     /// Bypass retry backoff before moving the frontier's corroborating files.
     Quarantine(u64),
     /// After a successful shutdown flush, retain only the consumed reservation.

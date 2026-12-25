@@ -1231,6 +1231,7 @@ async fn given_an_installed_aged_segment_when_replicating_on_should_roll_where_t
         prepare_checksum: Some(second.header().checksum),
         checkpoint_prepare: second.as_slice().to_vec(),
         next_offset: 2,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),

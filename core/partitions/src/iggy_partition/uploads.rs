@@ -19,6 +19,7 @@ use super::{
     IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
     TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
 };
+use crate::long_term_rewrite::LongTermRewrites;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_chain::SegmentRecord;
 use crate::{PartitionsConfig, RemoteSegments};
@@ -30,6 +31,7 @@ use message_bus::MessageBus;
 use server_common::SegmentStorage;
 use server_common::poll::PollHistoryId;
 use std::cell::Cell;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
@@ -268,7 +270,7 @@ where
     /// is still marked as stored: a segment list rebuilt from disk marks
     /// every segment local again, and those have to be offered again.
     pub(super) fn slot_after_uploaded(&self) -> usize {
-        let Some(cursor) = self.upload_cursor else {
+        let Some(cursor) = self.upload_cursor.map(NonZeroU64::get) else {
             return 0;
         };
         let segments = self.log.segments();
@@ -415,6 +417,19 @@ where
             };
         }
         &mut self.object_deletes
+    }
+
+    /// Drop what this replica began against the object store as the primary
+    /// of its view, and cancel those jobs, as a view change does. The job
+    /// numbers keep counting, so a late result never matches a later job.
+    pub(crate) fn drop_tier_work_of_view(&mut self) {
+        self.object_deletes = ObjectDeletes::default();
+        self.long_term_deletes.clear();
+        self.manifest_publishes = None;
+        *self.long_term_rewrites = LongTermRewrites::default();
+        self.reset_topic_object_check(None);
+        self.long_term_merges.clear();
+        self.segment_verifies = None;
     }
 
     /// Queue the objects of the segment from `start_offset` to `end_offset`
@@ -645,7 +660,7 @@ where
             // A segment stored out of turn leaves an older one local, which
             // the cursor must not step over.
             if oldest == Some(slot) {
-                self.upload_cursor = record.end_offset.checked_add(1);
+                self.upload_cursor = record.end_offset.checked_add(1).and_then(NonZeroU64::new);
             }
         }
         self.floor_advance_over(record)

@@ -32,15 +32,18 @@
 //! `CreateTopic` / `CreatePartitions` event has no matching local
 //! partition yet.
 
+mod placement;
+
+use placement::durable_view_for_epoch;
+pub use placement::{GroupPlacement, ResolvedGroup, validate_recorded_group};
+
 use crate::server_error::ServerError;
 use crate::shell::consensus_timers;
 use compio::fs::create_dir_all;
 use configs::server::ServerConfig;
 use consensus::{
-    AuthorizedTransition, ConfigurationEpoch, ConfigurationError, ConfigurationMismatch,
-    FreshGroupStart, GroupAuthority, GroupConfiguration, JoinMode, LearnerSet, LocalPipeline,
-    RecordedConfiguration, ReplicaSet, RestoredRole, VsrConsensus, VsrRestore, VsrState,
-    fresh_group_start,
+    ConfigurationEpoch, FreshGroupStart, JoinMode, LearnerSet, LocalPipeline, VsrConsensus,
+    VsrRestore, VsrState, fresh_group_start,
 };
 use iggy_common::{
     IggyByteSize, IggyError, IggyTimestamp, PartitionStats, StorageIncarnation,
@@ -50,12 +53,8 @@ use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMod
 use journal::partition_journal::SegmentPosition;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::IggyMessageBus;
-use metadata::impls::recovery::IdentityMismatch;
-
-use metadata::stm::cluster::{MovePhase, MoveRecord};
 use metadata::stm::stream::Partition;
 use metadata::{IdentityField, ReplicaIdentity};
-use partitions::handover::Handover;
 use partitions::segment_anchor::{SegmentAnchor, read_anchor};
 use partitions::segment_chain::{Chain, HEADER_SIZE, ObjectPrefix, RECORD_SIZE, write_chain};
 use partitions::{
@@ -202,288 +201,6 @@ pub fn decode_partition_superblock(
         }
     }
     Ok(recovered_state)
-}
-
-/// The voters a partition copy runs with, as committed metadata names them:
-/// the committed assignment and the move metadata authorized for the group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupPlacement {
-    /// The configuration of the committed assignment.
-    pub committed: GroupConfiguration,
-    /// The first view of `committed` past epoch 0. `None` at epoch 0, where
-    /// the creation view seeds the group.
-    pub committed_view: Option<u32>,
-    /// The open move, with the first view of its target once its cut committed.
-    pub transition: Option<(AuthorizedTransition, Option<u32>)>,
-    singleton_cut: Option<SingletonCut>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SingletonCut {
-    operation: u64,
-    op: u64,
-    checksum: u128,
-}
-
-impl SingletonCut {
-    fn confirmed_by(self, handover: &Handover, target: &GroupConfiguration) -> bool {
-        handover.epoch() == target.epoch()
-            && handover.confirmed_cut().is_some_and(|confirmed| {
-                confirmed.op == self.op
-                    && confirmed.cut.authorized_op == self.operation
-                    && confirmed.cut.target == *target
-            })
-    }
-}
-
-impl From<ReplicaSet> for GroupPlacement {
-    fn from(members: ReplicaSet) -> Self {
-        Self {
-            committed: GroupConfiguration::derived(members),
-            committed_view: None,
-            transition: None,
-            singleton_cut: None,
-        }
-    }
-}
-
-impl GroupPlacement {
-    /// The placement metadata holds for `partition` in a cluster of `nodes`
-    /// static nodes, with `transition` its move in progress.
-    ///
-    /// # Errors
-    /// A stored configuration no group can run.
-    pub fn committed(
-        partition: &Partition,
-        transition: Option<&MoveRecord>,
-        nodes: u8,
-    ) -> Result<Self, ConfigurationError> {
-        let committed = if partition.configuration_epoch == 0 {
-            GroupConfiguration::derived(partition.replica_set(nodes))
-        } else {
-            partition.configuration(nodes)?
-        };
-        let (singleton_cut, transition) = match transition.map(|record| (record, record.phase)) {
-            Some((record, MovePhase::Staging)) => (
-                None,
-                Some((
-                    AuthorizedTransition {
-                        target: GroupConfiguration::try_from(&record.target)?,
-                        cut_committed: false,
-                    },
-                    None,
-                )),
-            ),
-            Some((
-                record,
-                MovePhase::CutCommitted {
-                    target_view,
-                    cut_op,
-                    cut_checksum,
-                    ..
-                },
-            )) => (
-                (record.target.members.len() == 1).then_some(SingletonCut {
-                    operation: record.operation_id,
-                    op: cut_op,
-                    checksum: cut_checksum,
-                }),
-                Some((
-                    AuthorizedTransition {
-                        target: GroupConfiguration::try_from(&record.target)?,
-                        cut_committed: true,
-                    },
-                    Some(target_view),
-                )),
-            ),
-            _ => (None, None),
-        };
-        Ok(Self {
-            committed,
-            singleton_cut,
-            committed_view: (partition.configuration_epoch != 0).then_some(partition.epoch_view),
-            transition,
-        })
-    }
-
-    /// Whether `node` copies the group as a learner of its open move, which
-    /// adds `node` to a committed configuration that does not hold it.
-    /// A singleton target keeps its source-epoch learner after the cut until it confirms the new configuration. It has no other target voter to copy from.
-    #[must_use]
-    pub fn stages(&self, node: u8) -> bool {
-        self.committed.members().member(node).is_none()
-            && self.transition.is_some_and(|(transition, _)| {
-                (!transition.cut_committed || self.singleton_cut.is_some())
-                    && transition.target.members().member(node).is_some()
-            })
-    }
-
-    /// The number of voters of the committed configuration.
-    #[must_use]
-    pub const fn replica_count(&self) -> u8 {
-        self.committed.members().len()
-    }
-
-    /// The configuration this node runs, the first view it starts from,
-    /// `None` for the creation view, and the learners of the group when this
-    /// node stages it, judged against the record it holds.
-    ///
-    /// A static group's record must hold exactly the derived configuration.
-    /// Past epoch 0 or during a move, the record is judged against committed
-    /// metadata only, see [`GroupAuthority::restore`].
-    ///
-    /// # Errors
-    /// A record that committed metadata does not name for this node.
-    pub fn resolve(
-        &self,
-        namespace: IggyNamespace,
-        partition_incarnation: u64,
-        node: u8,
-        storage: StorageIncarnation,
-        recorded: Option<&RecordedConfiguration>,
-    ) -> Result<ResolvedGroup, ConfigurationMismatch> {
-        if self.committed.epoch() == ConfigurationEpoch::STATIC && self.transition.is_none() {
-            RecordedConfiguration {
-                group: namespace.inner(),
-                partition_incarnation,
-                configuration: self.committed,
-            }
-            .check_restored(node, recorded)?;
-            return Ok(ResolvedGroup::voter(&self.committed, None));
-        }
-        let authority = GroupAuthority {
-            group: namespace.inner(),
-            partition_incarnation,
-            committed: self.committed,
-            transition: self.transition.map(|(transition, _)| transition),
-        };
-        let restored = authority.restore(node, storage, recorded)?;
-        let role = if self.singleton_cut.is_some() && self.stages(node) {
-            RestoredRole::Learner(self.committed)
-        } else {
-            restored
-        };
-        match role {
-            RestoredRole::Voter(configuration) if configuration == self.committed => {
-                Ok(ResolvedGroup::voter(&configuration, self.committed_view))
-            }
-            RestoredRole::Voter(configuration) => Ok(ResolvedGroup::voter(
-                &configuration,
-                self.transition.and_then(|(_, target_view)| target_view),
-            )),
-            RestoredRole::Learner(configuration) => {
-                let learners = self
-                    .transition
-                    .and_then(|(transition, _)| {
-                        LearnerSet::incoming(&configuration.members(), &transition.target).ok()
-                    })
-                    .ok_or(ConfigurationMismatch::LocalNodeMissing { node })?;
-                Ok(ResolvedGroup {
-                    configuration,
-                    view_floor: self.committed_view,
-                    learners: Some(learners),
-                })
-            }
-            RestoredRole::Retiring => Err(ConfigurationMismatch::LocalNodeMissing { node }),
-        }
-    }
-
-    /// Resolve a singleton move after the local WAL reopens.
-    #[must_use]
-    pub fn recover_group(
-        &self,
-        resolved: ResolvedGroup,
-        persistence: &PartitionPersistence,
-    ) -> ResolvedGroup {
-        if let Some(cut) = self.singleton_cut
-            && let Some((transition, view)) = self.transition
-            && resolved.learners.is_some()
-            && (persistence.checksum(cut.op) == Some(cut.checksum)
-                || persistence.checkpoint_op() > cut.op)
-        {
-            ResolvedGroup::voter(&transition.target, view)
-        } else {
-            resolved
-        }
-    }
-
-    pub(crate) fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {
-        self.replica_count() == 1
-            && !self.stages(node)
-            && (!first_initialization
-                || self.committed.epoch() != ConfigurationEpoch::STATIC
-                || self
-                    .transition
-                    .is_some_and(|(transition, _)| transition.cut_committed))
-    }
-}
-
-/// What a partition copy runs as, resolved from committed metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedGroup {
-    /// The configuration that this copy votes in, or copies without a vote
-    /// when `learners` is set: the committed one, or the target of the open
-    /// move.
-    pub configuration: GroupConfiguration,
-    /// The first view of `configuration`, `None` for the creation view.
-    pub view_floor: Option<u32>,
-    /// The learners of the group when this copy stages it as one of them.
-    pub learners: Option<LearnerSet>,
-}
-
-impl ResolvedGroup {
-    const fn voter(configuration: &GroupConfiguration, view_floor: Option<u32>) -> Self {
-        Self {
-            configuration: *configuration,
-            view_floor,
-            learners: None,
-        }
-    }
-}
-
-/// Refuse a durable record of another group, or of a configuration the
-/// committed assignment does not name, before consensus is built from it.
-/// The committed assignment is the independent source: the record cannot
-/// vouch for its own member order. Returns the configuration this node runs
-/// and the first view it starts from, `None` for the creation view.
-pub fn validate_recorded_group(
-    partition_dir: &str,
-    state: Option<&VsrState>,
-    namespace: IggyNamespace,
-    created_revision: u64,
-    self_replica_id: u8,
-    storage: Option<StorageIncarnation>,
-    placement: &GroupPlacement,
-) -> Result<ResolvedGroup, ServerError> {
-    if let Some(state) = state {
-        state
-            .validate_group(namespace.inner(), created_revision)
-            .map_err(|source| ServerError::PartitionSuperblockUndecodable {
-                dir: PathBuf::from(partition_dir),
-                source,
-            })?;
-    }
-    placement
-        .resolve(
-            namespace,
-            created_revision,
-            self_replica_id,
-            storage.unwrap_or_default(),
-            state.and_then(|state| state.configuration.as_deref()),
-        )
-        .map_err(|mismatch| {
-            let IdentityMismatch {
-                field,
-                expected,
-                found,
-            } = mismatch.into();
-            ServerError::PartitionSuperblockIdentityMismatch {
-                dir: PathBuf::from(partition_dir),
-                field,
-                expected,
-                found,
-            }
-        })
 }
 
 /// The consensus of a partition copy that runs `resolved`. A static voter
@@ -1616,14 +1333,7 @@ async fn restore_loaded_checkpoint(
     checkpoint_op: u64,
 ) -> std::io::Result<()> {
     partition.restore_retry_checkpoint(checkpoint_op).await?;
-    if let Some(cut) = placement.singleton_cut
-        && let Some((transition, _)) = placement.transition
-        && transition.target.members().member(node).is_some()
-        && checkpoint_op > cut.op
-        && !partition
-            .handover()
-            .is_some_and(|handover| cut.confirmed_by(handover, &transition.target))
-    {
+    if placement.singleton_checkpoint_missing_cut(node, checkpoint_op, partition.handover()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "singleton checkpoint does not confirm the committed partition move",
@@ -1748,6 +1458,8 @@ async fn load_consensus(
     let resolved = placement.recover_group(resolved, &recovered.persistence.0);
     let staging_learner = resolved.learners.is_some();
     let view_floor = resolved.view_floor;
+    let durable_view =
+        durable_view_for_epoch(recovered_state.as_ref(), resolved.configuration.epoch());
 
     // WAL replay can restore local prepares, but a clustered replica still needs to learn the current view.
     let join = if replica_count > 1 {
@@ -1770,9 +1482,7 @@ async fn load_consensus(
         LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
         VsrRestore {
             timers: &timers,
-            durable_view: recovered_state
-                .as_ref()
-                .map(|state| (state.view, state.log_view)),
+            durable_view,
             view_fallback: Some(view_floor.unwrap_or(partition_metadata.created_view)),
             seed_view: None,
             incarnation: Some(rand::random::<u128>() | 1),
@@ -2021,6 +1731,16 @@ async fn recover_loaded_log(
     partition.created_at = partition_metadata.created_at;
     let committed_checkpoint = committed_segment_checkpoint(&persistence.0, recovered_state);
     restore_partition_offsets(partition, recovered_state, committed_checkpoint);
+    if let Some(cursor) = persistence.0.segment_checkpoint()
+        && persistence.0.recovered_checkpoint_is_reserved()
+        && cursor.length == 0
+        && recovered_state.is_some_and(|state| {
+            state.offset_frontier < cursor.next_offset
+                && cursor.next_offset <= state.offset_reserved
+        })
+    {
+        partition.restore_reserved_append_position(cursor.next_offset);
+    }
 
     recover_consumer_offsets(partition, partitions_config, namespace).await?;
     if !partition.log.has_segments() {
@@ -2459,9 +2179,8 @@ pub async fn build_partition_fresh(
     // The external initialization record, including after directory loss,
     // distinguishes a prior participant from a fresh group member. Prior
     // participants probe before counting toward quorums.
-    let durable_view = recovered_state
-        .as_ref()
-        .map(|state| (state.view, state.log_view));
+    let durable_view =
+        durable_view_for_epoch(recovered_state.as_ref(), resolved.configuration.epoch());
     // Shared with the simulator's `init_partition`, which cannot call this
     // builder; see `fresh_group_start`.
     let FreshGroupStart {
@@ -2519,7 +2238,7 @@ pub async fn build_partition_fresh(
         "fresh partition must not carry recovered segments"
     );
 
-    finish_fresh_partition(
+    Box::pin(finish_fresh_partition(
         &mut partition,
         config,
         partitions_config,
@@ -2527,7 +2246,7 @@ pub async fn build_partition_fresh(
         created_revision,
         recovered_state.as_ref(),
         &history,
-    )
+    ))
     .await?;
     Ok(partition)
 }

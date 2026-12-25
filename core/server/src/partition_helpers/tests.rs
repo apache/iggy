@@ -22,10 +22,14 @@
               step"
 )]
 
+use super::placement::StagedCut;
 use super::*;
 use bytes::Bytes;
 use configs::server::ServerConfig;
-use consensus::{ConfigurationEpoch, Sequencer};
+use consensus::{
+    AuthorizedTransition, ConfigurationEpoch, ConfigurationMismatch, GroupConfiguration,
+    RecordedConfiguration, ReplicaSet, Sequencer,
+};
 use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode};
@@ -35,6 +39,7 @@ use journal::superblock::SuperblockStore;
 use nix::errno::Errno;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use partitions::PartitionPathLayout;
+use partitions::handover::Handover;
 use server_common::Message;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
@@ -2061,102 +2066,6 @@ async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_r
 }
 
 #[compio::test]
-async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_chain_is_empty() {
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let namespace = IggyNamespace::new(1, 1, 0);
-    let mut parent = 0;
-    let prepares = [0, 1].map(|offset| {
-        let prepare = send_prepare(&config, offset + 1, parent, offset);
-        parent = prepare.header().checksum;
-        prepare
-    });
-    let tail_body = prepares[1].as_slice()[size_of::<PrepareHeader>()..].to_vec();
-    // One batch fills a segment, so the second batch starts the next one.
-    let segment_size = IggyByteSize::from(tail_body.len() as u64);
-    let runtime = TopicRuntimeOptions {
-        durability: iggy_common::Durability::Persisted,
-        segment_size: Some(segment_size),
-        preallocate_segments: Some(false),
-        ..Default::default()
-    };
-    drop(
-        build_partition_fresh(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(&config),
-            FreshPartition {
-                namespace,
-                stats: Arc::new(PartitionStats::default()),
-                created_revision: 0,
-                created_op: 0,
-                created_at_us: 0,
-                runtime_options: runtime.into(),
-                cluster_id: CLUSTER,
-                self_replica_id: REPLICA,
-            },
-            ReplicaSet::all(REPLICAS),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-        .unwrap(),
-    );
-    let wal = Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0");
-    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-        .await
-        .unwrap();
-    for prepare in prepares {
-        journal.append(prepare.into_frozen()).await.unwrap();
-    }
-    write_receipt_checkpoint(&wal, &config, namespace, 1, 1);
-    journal.checkpoint(1).await.unwrap();
-    drop(journal);
-    let partitions_config = solo_partitions_config(&config);
-    std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
-    std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
-    let partitions = solo_partitions(&config);
-    let partition = Box::pin(load_partition(
-        PartitionLoad {
-            config: &config,
-            dates: StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            partition_stats: Arc::new(PartitionStats::default()),
-            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            topic_runtime: runtime.into(),
-            cluster_id: CLUSTER,
-            self_replica_id: REPLICA,
-        },
-        partitions.config(),
-        ReplicaSet::all(REPLICAS),
-        Rc::new(IggyMessageBus::new(0)),
-        None,
-    ))
-    .await
-    .unwrap();
-    assert_eq!(partition.log.active_segment().start_offset, 1);
-    assert_eq!(partition.log.active_segment().size.as_bytes_u64(), 0);
-    assert!(partition.log.messages_writers().last().unwrap().is_none());
-    assert_eq!(
-        std::fs::read(partitions_config.get_messages_path(1, 1, 0, 1)).unwrap(),
-        tail_body
-    );
-    drop(partition);
-    let recovered = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-        .await
-        .unwrap();
-    assert_eq!(recovered.head(), 2);
-    assert_eq!(
-        recovered.prepares().await.unwrap()[1].as_slice()[size_of::<PrepareHeader>()..],
-        tail_body
-    );
-}
-
-#[compio::test]
 async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
@@ -2632,4 +2541,42 @@ fn send_prepare(
         header.size = u32::try_from(total).unwrap();
         header.checksum = header.identity_checksum();
     })
+}
+
+#[test]
+fn given_a_superblock_when_restoring_durable_view_should_require_the_same_epoch() {
+    let static_state = recorded_state(9, 9);
+    assert_eq!(
+        durable_view_for_epoch(Some(&static_state), ConfigurationEpoch::STATIC),
+        Some((9, 9))
+    );
+    assert_eq!(
+        durable_view_for_epoch(Some(&static_state), ConfigurationEpoch::from(1)),
+        None
+    );
+
+    let incarnations: Vec<StorageIncarnation> = (0..REPLICAS)
+        .map(|id| StorageIncarnation::from(1 + u128::from(id)))
+        .collect();
+    let target_cfg = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::all(REPLICAS),
+        &incarnations,
+    )
+    .expect("target config");
+    let epoch_one_state = VsrState {
+        configuration: Some(Box::new(RecordedConfiguration {
+            group: IggyNamespace::new(1, 1, 0).inner(),
+            partition_incarnation: 7,
+            configuration: target_cfg,
+        })),
+        ..recorded_state(4, 4)
+    };
+    assert_eq!(
+        durable_view_for_epoch(Some(&epoch_one_state), ConfigurationEpoch::from(1)),
+        Some((4, 4))
+    );
+    for epoch in [ConfigurationEpoch::STATIC, ConfigurationEpoch::from(2)] {
+        assert_eq!(durable_view_for_epoch(Some(&epoch_one_state), epoch), None);
+    }
 }

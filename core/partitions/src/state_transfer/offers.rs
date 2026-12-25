@@ -26,7 +26,7 @@ use crate::IggyPartition;
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
 use crate::segment::{Segment, SegmentLocation};
-use crate::segment_chain::SegmentRecord;
+use crate::segment_chain::{ChainRecord, SegmentRecord};
 use crate::state_transfer::TransferPeer;
 use crate::types::PartitionsConfig;
 use consensus::state_manifest::artifact_kind;
@@ -169,6 +169,14 @@ where
             .borrow()
             .values()
             .any(|tail| tail.lease.is_some())
+    }
+
+    /// End the transfers that this replica serves: drop its cached offer and
+    /// the lease of each served repair tail. Each tail names its peer by a
+    /// member index or a learner of the current configuration.
+    pub(crate) fn drop_served_transfers(&self) {
+        self.served_repair_tails.borrow_mut().clear();
+        self.clear_state_transfer_offer_cache();
     }
 
     /// Ends the lease of every served repair tail that is idle for
@@ -561,13 +569,29 @@ where
                 ),
             });
         }
-        let offsets = self.offsets_wire_snapshot()?;
+        let mut offsets = self.offsets_wire_snapshot()?;
+        offsets.reserved_append_offset = self.handover_append_reservation();
+        let mut chain = self.segment_chain_snapshot(&without_log, offsets.next_offset);
+        if offsets.reserved_append_offset.is_some()
+            && let Some(chain) = &mut chain
+        {
+            chain.records.retain_mut(|record| {
+                let ChainRecord::TrimPoint(trim) = record else {
+                    return true;
+                };
+                let Some(last_committed) = offsets.next_offset.checked_sub(1) else {
+                    return false;
+                };
+                *trim = (*trim).min(last_committed);
+                true
+            });
+        }
         Ok(TransferPlan {
             commit_op: self.consensus().commit_min(),
             segments,
             // The same pass decides which segments send bytes and which the
             // chain marks remote, so the two never name one segment twice.
-            chain: self.segment_chain_snapshot(&without_log, offsets.next_offset),
+            chain,
             offsets,
         })
     }
@@ -895,6 +919,7 @@ where
             checkpoint_prepare,
             prepare_checksum,
             next_offset,
+            reserved_append_offset: None,
             emptied_at: self.durable_consumer_offsets.emptied_at(),
             consumers,
             groups,

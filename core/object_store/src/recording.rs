@@ -190,6 +190,24 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         self.inner.verification_read_budget(size)
     }
 
+    async fn head_verified_indexed(
+        &self,
+        log: &str,
+        index: &str,
+        size: u64,
+        check: &dyn crate::store::IndexedLogCheck,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        self.calls.push(StoreCall::Head {
+            key: log.to_owned(),
+        });
+        self.calls.push(StoreCall::Head {
+            key: index.to_owned(),
+        });
+        self.inner
+            .head_verified_indexed(log, index, size, check)
+            .await
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         self.calls.push(StoreCall::Delete {
             keys: keys.to_vec(),

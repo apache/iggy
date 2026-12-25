@@ -23,7 +23,7 @@ use crate::segment_recovery::WalRecoveryEvidence;
 use futures::future::Either;
 use futures::{FutureExt, TryStreamExt};
 use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::ConsumerKind;
+use iggy_common::{ConsumerKind, IggyError};
 use journal::PartitionPrepareJournal;
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::partition_journal::{
@@ -32,8 +32,9 @@ use journal::partition_journal::{
 };
 use server_common::Message;
 use server_common::iobuf::Frozen;
+use server_common::send_messages::decode_prepare_batch_trusted;
 use smallvec::SmallVec;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -366,6 +367,13 @@ impl Drop for PendingBytes {
     }
 }
 
+pub struct UnreplayedWalBatch {
+    pub(crate) op: u64,
+    pub(crate) checksum: u128,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
 /// The WAL of one partition and its single writer: the caller queues
 /// appends, checkpoints, truncations and resets, and the writer applies them
 /// in order and publishes the written and durable heads.
@@ -387,6 +395,9 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     queue: RefCell<VecDeque<Mutation<S>>>,
     offset_files: RetainedOffsetFiles<S::File>,
     accepted: RefCell<AcceptedPrepares>,
+    // A waiting copy keeps the recovered WAL but skips loading its messages
+    // into the live journal. Retain only the ranges needed to protect it.
+    unreplayed_messages: RefCell<Vec<UnreplayedWalBatch>>,
     // Published with written_head so readers never borrow the journal across writer I/O.
     segment_references: RefCell<BTreeMap<u64, SegmentReference>>,
     accepted_head: Cell<u64>,
@@ -767,6 +778,7 @@ enum Mutation<S: DurableStorage> {
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
         segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
+        reserved: bool,
     },
 }
 
@@ -952,6 +964,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             retained_bytes: Cell::new(retained_bytes),
             reload_bytes: Cell::new(reload_bytes),
             replay_floor: OnceCell::new(),
+            unreplayed_messages: RefCell::new(Vec::new()),
             segment_checkpoint: Cell::new(Self::checkpoint_cursor(journal)),
             segment_references: RefCell::new(segment_references),
             holds_commands: Cell::new(logs.commands.is_some()),
@@ -1402,6 +1415,38 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         })
     }
 
+    pub(crate) fn track_unreplayed_messages(
+        &self,
+        prepares: &[Message<PrepareHeader>],
+    ) -> Result<(), IggyError> {
+        let mut messages = self.unreplayed_messages.borrow_mut();
+        for prepare in prepares {
+            let header = prepare.header();
+            if header.operation != Operation::SendMessages {
+                continue;
+            }
+            let batch = decode_prepare_batch_trusted(prepare.as_slice())?.header;
+            let Some(last) = u64::from(batch.message_count).checked_sub(1) else {
+                continue;
+            };
+            let end = batch
+                .base_offset
+                .checked_add(last)
+                .ok_or(IggyError::CannotReadFile)?;
+            messages.push(UnreplayedWalBatch {
+                op: header.op,
+                checksum: header.checksum,
+                start: batch.base_offset,
+                end,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unreplayed_messages(&self) -> Ref<'_, [UnreplayedWalBatch]> {
+        Ref::map(self.unreplayed_messages.borrow(), Vec::as_slice)
+    }
+
     pub(crate) fn return_offset_file(
         &self,
         path: &str,
@@ -1629,6 +1674,18 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         prepare: Option<Frozen<4096>>,
         segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
     ) {
+        self.reset_with_segments_at(op, checksum, prepare, segments, false);
+    }
+
+    pub(crate) fn reset_with_segments_at(
+        &self,
+        op: u64,
+        checksum: Option<u128>,
+        prepare: Option<Frozen<4096>>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
+        reserved: bool,
+    ) {
+        *self.unreplayed_messages.borrow_mut() = Vec::new();
         self.offset_files.clear();
         self.certified_log_view.set(None);
         self.requested_log_view.set(None);
@@ -1655,6 +1712,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             checksum,
             prepare,
             segments,
+            reserved,
         });
     }
 
@@ -2236,8 +2294,12 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 checksum,
                 prepare,
                 segments,
+                reserved,
                 ..
-            } => self.reset_logs(logs, op, checksum, prepare, segments).await,
+            } => {
+                self.reset_logs(logs, op, checksum, prepare, segments, reserved)
+                    .await
+            }
         }
     }
 
@@ -2307,6 +2369,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         checksum: Option<u128>,
         reset_prepare: Option<Frozen<4096>>,
         segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
+        reserved: bool,
     ) -> io::Result<()> {
         let (data_prepare, command_prepare) = match reset_prepare {
             Some(prepare)
@@ -2318,7 +2381,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         };
         if let Some((position, max_size, max_age, bodies)) = segments {
             logs.data
-                .reset_with_segment_checkpoint(
+                .reset_with_segment_checkpoint_at(
                     op,
                     checksum,
                     data_prepare,
@@ -2326,6 +2389,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                     max_size,
                     max_age,
                     bodies,
+                    reserved,
                 )
                 .await?;
         } else if let Some(prepare) = data_prepare {

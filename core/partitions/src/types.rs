@@ -388,6 +388,11 @@ pub enum RepairIngest {
     /// nothing this replica holds vouches for it while its log is proven. The
     /// view's primary serves the log that does.
     Unvouched,
+    /// A singleton learner needs a freshly staged append position.
+    NeedsSnapshot {
+        /// The source primary's member index in the current partition view.
+        peer: u8,
+    },
 }
 
 /// Where partition directories live on disk, mirroring the server's
