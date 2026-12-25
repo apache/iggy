@@ -43,7 +43,9 @@ use crate::bridge::{
     TopicConfigSnapshot, TopicConfigUpdate,
 };
 use crate::protocol::api::{
-    ERROR_INVALID_CONFIG, ERROR_NONE, ERROR_REQUEST_TIMED_OUT, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERROR_CLUSTER_AUTHORIZATION_FAILED, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_INVALID_CONFIG,
+    ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_REQUEST_TIMED_OUT, ERROR_TOPIC_AUTHORIZATION_FAILED,
+    ERROR_UNKNOWN_TOPIC_OR_PARTITION,
 };
 use keys::{
     CLEANUP_POLICY, ConfigContext, ConfigType, ConfigValue, Refusal, TOPIC_KEYS, TOPIC_TYPE,
@@ -55,6 +57,15 @@ pub const RESOURCE_TYPE_TOPIC: i8 = 2;
 
 /// Kafka `ConfigResource.Type.BROKER`.
 pub const RESOURCE_TYPE_BROKER: i8 = 4;
+
+/// Kafka `ConfigResource.Type.BROKER_LOGGER`.
+const RESOURCE_TYPE_BROKER_LOGGER: i8 = 8;
+
+/// Kafka `ConfigResource.Type.CLIENT_METRICS`.
+const RESOURCE_TYPE_CLIENT_METRICS: i8 = 16;
+
+/// Kafka `ConfigResource.Type.GROUP`.
+const RESOURCE_TYPE_GROUP: i8 = 32;
 
 /// Kafka `ConfigSource.DYNAMIC_TOPIC_CONFIG`: the value was stored on the topic.
 pub const CONFIG_SOURCE_TOPIC: i8 = 1;
@@ -80,8 +91,11 @@ pub const ONLY_TOPIC_RESOURCES: &str = "only topic resources are supported";
 /// batch is `POLICY_VIOLATION` on every resource.
 pub const DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST: usize = 100;
 
-const NOT_AUTHORIZED_TO_ALTER: &str =
+const NOT_AUTHORIZED_TO_ALTER_TOPICS: &str =
     "the authenticated principal is not authorized to alter topic configuration";
+
+const NOT_AUTHORIZED_TO_ALTER: &str =
+    "the authenticated principal is not authorized to alter the configuration of this resource";
 
 /// Why the configuration of one topic cannot be created or stored. Every variant is
 /// `INVALID_CONFIG` (40).
@@ -362,21 +376,20 @@ pub fn describe_cap_message(cap: usize) -> String {
     )
 }
 
-/// The denial every resource gets when `principal` may not alter topic configuration, or
-/// `None` when the alter may run.
+/// Whether an alter request is refused as a whole, because `principal` may not alter topic
+/// configuration. [`alter_denial`] is the answer for each of its resources.
 ///
 /// No principal means no listener of this gateway names principals, so there is nothing to
 /// enforce against. Once one does, a connection that proved no identity carries
 /// [`AuthenticatedPrincipal::anonymous`] instead and is denied here. Permissions that were never
 /// read deny: granting would authorize a write off a value nothing read.
 #[must_use]
-pub fn alter_denial(
-    principal: Option<&AuthenticatedPrincipal>,
-    api_name: &str,
-) -> Option<StrBytes> {
-    let principal = principal?;
+pub fn is_alter_denied(principal: Option<&AuthenticatedPrincipal>, api_name: &str) -> bool {
+    let Some(principal) = principal else {
+        return false;
+    };
     if principal.permissions_known && principal.permissions.manage_topics {
-        return None;
+        return false;
     }
     if !principal.permissions_known {
         tracing::warn!(
@@ -384,7 +397,27 @@ pub fn alter_denial(
             "{api_name} asked on a connection whose permissions were never read; denying"
         );
     }
-    Some(StrBytes::from_static_str(NOT_AUTHORIZED_TO_ALTER))
+    true
+}
+
+/// The code and the message for a resource of `resource_type` in a request that
+/// [`is_alter_denied`] refuses.
+///
+/// The code follows the type, as in Kafka's `ControllerApis.authorizeAlterResource`: a client
+/// reports the kind of permission that is missing by it.
+#[must_use]
+pub const fn alter_denial(resource_type: i8) -> (i16, &'static str) {
+    match resource_type {
+        RESOURCE_TYPE_TOPIC => (
+            ERROR_TOPIC_AUTHORIZATION_FAILED,
+            NOT_AUTHORIZED_TO_ALTER_TOPICS,
+        ),
+        RESOURCE_TYPE_GROUP => (ERROR_GROUP_AUTHORIZATION_FAILED, NOT_AUTHORIZED_TO_ALTER),
+        RESOURCE_TYPE_BROKER | RESOURCE_TYPE_BROKER_LOGGER | RESOURCE_TYPE_CLIENT_METRICS => {
+            (ERROR_CLUSTER_AUTHORIZATION_FAILED, NOT_AUTHORIZED_TO_ALTER)
+        }
+        _ => (ERROR_INVALID_REQUEST, ONLY_TOPIC_RESOURCES),
+    }
 }
 
 /// The reason a topic name failed Kafka's own naming rules, or a fixed fallback.

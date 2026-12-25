@@ -41,15 +41,15 @@ use crate::bridge::{IggyBridge, StreamTopicCache, TopicLoad};
 use crate::protocol::api::{
     API_KEY_INCREMENTAL_ALTER_CONFIGS, ApiVersionRange, ERROR_INVALID_CONFIG,
     ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_NOT_CONTROLLER,
-    ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT, ERROR_TOPIC_AUTHORIZATION_FAILED,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, HandleOutcome, REQUEST_DEADLINE,
+    ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    GatewayState, HandleOutcome, REQUEST_DEADLINE,
 };
 use crate::protocol::bounds_guard::validate_incremental_alter_configs_shape;
 use crate::protocol::handlers::topic_config::keys::ConfigContext;
 use crate::protocol::handlers::topic_config::{
     ONLY_TOPIC_RESOURCES, RESOURCE_TYPE_TOPIC, alter_denial, bridge_failure, incremental_ops,
-    is_duplicate, name_reason, plan_incremental, topic_cap_and_duplicates, topic_cap_message,
-    write_alter,
+    is_alter_denied, is_duplicate, name_reason, plan_incremental, topic_cap_and_duplicates,
+    topic_cap_message, write_alter,
 };
 use crate::protocol::handlers::{
     decode_guarded, encode_message, is_supported_version, log_undecoded_admin_request,
@@ -164,14 +164,16 @@ pub async fn handle(
     )
 }
 
-/// Denies every resource when [`alter_denial`] says `principal` may not alter topic
+/// Denies every resource when [`is_alter_denied`] says `principal` may not alter topic
 /// configuration. A topic in `duplicate_names` gets `INVALID_REQUEST`, as for a principal that may.
 fn authorize(
     principal: Option<&AuthenticatedPrincipal>,
     resources: &[AlterConfigsResource],
     duplicate_names: &HashSet<&str>,
 ) -> Option<Vec<AlterConfigsResourceResponse>> {
-    let message = alter_denial(principal, API_NAME)?;
+    if !is_alter_denied(principal, API_NAME) {
+        return None;
+    }
     Some(
         resources
             .iter()
@@ -179,10 +181,11 @@ fn authorize(
                 if is_duplicate(resource, duplicate_names) {
                     return duplicate_error(resource);
                 }
+                let (error_code, message) = alter_denial(resource.resource_type);
                 resource_error(
                     resource,
-                    ERROR_TOPIC_AUTHORIZATION_FAILED,
-                    Some(message.clone()),
+                    error_code,
+                    Some(StrBytes::from_static_str(message)),
                 )
             })
             .collect(),
@@ -367,6 +370,10 @@ mod tests {
 
     use super::*;
     use crate::protocol::acl::PrincipalPermissions;
+    use crate::protocol::api::{
+        ERROR_CLUSTER_AUTHORIZATION_FAILED, ERROR_GROUP_AUTHORIZATION_FAILED,
+        ERROR_TOPIC_AUTHORIZATION_FAILED,
+    };
 
     fn principal(manage_topics: bool, permissions_known: bool) -> AuthenticatedPrincipal {
         AuthenticatedPrincipal {
@@ -413,6 +420,41 @@ mod tests {
             responses
                 .iter()
                 .all(|r| r.error_code == ERROR_TOPIC_AUTHORIZATION_FAILED)
+        );
+    }
+
+    /// The code names the kind of resource, as in Kafka (`ControllerApis.authorizeAlterResource`).
+    #[test]
+    fn given_a_denied_principal_should_answer_the_code_of_each_resource_type() {
+        const BROKER: i8 = 4;
+        const BROKER_LOGGER: i8 = 8;
+        const CLIENT_METRICS: i8 = 16;
+        const GROUP: i8 = 32;
+        const UNKNOWN: i8 = 99;
+        let principal = principal(false, true);
+        let resources: Vec<_> = [
+            RESOURCE_TYPE_TOPIC,
+            BROKER,
+            BROKER_LOGGER,
+            CLIENT_METRICS,
+            GROUP,
+            UNKNOWN,
+        ]
+        .into_iter()
+        .map(|resource_type| resource("1").with_resource_type(resource_type))
+        .collect();
+
+        let responses = authorize(Some(&principal), &resources, &HashSet::new()).expect("denied");
+        assert_eq!(
+            responses.iter().map(|r| r.error_code).collect::<Vec<_>>(),
+            [
+                ERROR_TOPIC_AUTHORIZATION_FAILED,
+                ERROR_CLUSTER_AUTHORIZATION_FAILED,
+                ERROR_CLUSTER_AUTHORIZATION_FAILED,
+                ERROR_CLUSTER_AUTHORIZATION_FAILED,
+                ERROR_GROUP_AUTHORIZATION_FAILED,
+                ERROR_INVALID_REQUEST
+            ]
         );
     }
 
