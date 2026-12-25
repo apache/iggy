@@ -27,6 +27,8 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongFunction;
 import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -114,23 +116,25 @@ class RackCacheTest {
                 .isEqualTo(new RackCache.Preferred(List.of(), true));
     }
 
+    /** A choice that is still fresh asks the router for no primary. */
     @Test
     void shouldKeepABalancedChoiceOfKnownPrimariesForItsTtl() {
         RackCache cache = cache();
         int[] primaries = {1, 0};
+        AtomicInteger lookups = new AtomicInteger();
+        LongFunction<int[]> primariesOf = count -> {
+            lookups.incrementAndGet();
+            return primaries;
+        };
 
-        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW, partition -> primaries[(int) partition]))
-                .containsExactly(0L);
+        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW, primariesOf)).containsExactly(0L);
         primaries[1] = 2;
-        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW + 1, partition -> primaries[(int) partition]))
+        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW + 1, primariesOf))
                 .containsExactly(0L);
-        assertThat(cache.balancedPartitions(
-                        RACK,
-                        TOPIC,
-                        2,
-                        NOW + RackCache.BALANCED_PARTITIONS_TTL_NANOS,
-                        partition -> primaries[(int) partition]))
+        assertThat(lookups).hasValue(1);
+        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW + RackCache.BALANCED_PARTITIONS_TTL_NANOS, primariesOf))
                 .containsExactly(0L, 1L);
+        assertThat(lookups).hasValue(2);
     }
 
     @Test
@@ -138,10 +142,10 @@ class RackCacheTest {
         RackCache cache = cache();
         int[] primaries = {1, -1};
 
-        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW, partition -> primaries[(int) partition]))
+        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW, count -> primaries))
                 .containsExactly(0L, 1L);
         primaries[1] = 0;
-        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW, partition -> primaries[(int) partition]))
+        assertThat(cache.balancedPartitions(RACK, TOPIC, 2, NOW, count -> primaries))
                 .containsExactly(0L);
     }
 

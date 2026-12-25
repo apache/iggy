@@ -136,7 +136,7 @@ final class RackRouting {
                     TargetKey.of(topic),
                     count,
                     now,
-                    partition -> router.confirmedPrimary(topic, partition, RackCache.RACKS_TTL_NANOS, now));
+                    partitions -> router.confirmedPrimaries(topic, partitions, RackCache.RACKS_TTL_NANOS, now));
         });
     }
 
@@ -167,9 +167,18 @@ final class RackRouting {
     /**
      * Sends the fetch whose body is {@code payload} once to {@code replica} as FetchMessagesFromReplica, which takes
      * the same body and gives the same reply. Unlike the primary path, it never tries again and never waits for the
-     * link of the replica to dial, because the primary can serve what the replica could not.
+     * link of the replica to dial, because the primary can serve what the replica could not. Before anything is sent,
+     * a sign-in or a sign-out of the caller since {@code state} started ends it with 40, and a {@link
+     * #sessionGeneration} other than {@code generation} with code 58.
+     *
+     * @param state the state of this read alone, in the lineage of the call
      */
-    CompletableFuture<ByteBuf> fetch(int replica, ByteBuf payload, long deadline) {
+    CompletableFuture<ByteBuf> fetch(
+            int replica,
+            ByteBuf payload,
+            long deadline,
+            long generation,
+            AsyncTcpConnection.TransientFailoverState state) {
         CompletableFuture<ByteBuf> result = new CompletableFuture<>();
         CompletableFuture<AsyncTcpConnection> link;
         try {
@@ -193,21 +202,52 @@ final class RackRouting {
                 }
                 return;
             }
-            CompletableFuture<ByteBuf> reply = connection.sendRouted(
-                    FETCH_FROM_REPLICA, payload, 0, deadline, new AsyncTcpConnection.TransientFailoverState());
-            step.set(reply);
-            if (result.isDone()) {
-                reply.cancel(false);
-            }
-            reply.whenComplete((body, failed) -> {
-                if (failed != null) {
-                    result.completeExceptionally(PollRouter.unwrap(failed));
-                } else if (!result.complete(body)) {
-                    body.release();
-                }
-            });
+            send(connection, payload, deadline, generation, state, result, step);
         });
         return result;
+    }
+
+    /** Sends the read of {@link #fetch} on the link of its replica, unless {@link #sessionChanged} ends it first. */
+    private void send(
+            AsyncTcpConnection connection,
+            ByteBuf payload,
+            long deadline,
+            long generation,
+            AsyncTcpConnection.TransientFailoverState state,
+            CompletableFuture<ByteBuf> result,
+            AtomicReference<CompletableFuture<?>> step) {
+        RuntimeException changed = sessionChanged(generation, state);
+        if (changed != null) {
+            payload.release();
+            result.completeExceptionally(changed);
+            return;
+        }
+        CompletableFuture<ByteBuf> reply = connection.sendRouted(FETCH_FROM_REPLICA, payload, 0, deadline, state);
+        step.set(reply);
+        if (result.isDone()) {
+            reply.cancel(false);
+        }
+        reply.whenComplete((body, failed) -> {
+            if (failed != null) {
+                result.completeExceptionally(PollRouter.unwrap(failed));
+            } else if (!result.complete(body)) {
+                body.release();
+            }
+        });
+    }
+
+    /**
+     * The failure of a read whose caller signed in or out since {@code state} started, or whose session is no longer
+     * the one of {@code generation}, else null.
+     */
+    private RuntimeException sessionChanged(long generation, AsyncTcpConnection.TransientFailoverState state) {
+        if (state.signedOut()) {
+            return state.lineageEnded(null);
+        }
+        // sendRouted compares its generation with the one of the link, which a link that follows the session of the
+        // client counts on its own, so the generation of the caller is compared here, as cacheRoute in the router
+        // does. The lineage of state also stops the frame under the monitors of the session.
+        return sessionGeneration() != generation ? PollRouter.notAccepted() : null;
     }
 
     /** Makes the reads of {@code replica} go to their primaries for a while, after it failed one or never answered. */

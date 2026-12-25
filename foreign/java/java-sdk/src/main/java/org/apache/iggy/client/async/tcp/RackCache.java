@@ -31,14 +31,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.function.LongToIntFunction;
+import java.util.function.LongFunction;
 
 /**
  * What a client with a rack knows about the racks of a cluster: the rack of each node, the in-sync replicas of each
  * partition that it reads, and the nodes and partitions that read from their primary for a while. Mirrors RackCache in
- * core/sdk/src/driver/racks.rs. Times are {@link System#nanoTime()} values. A thread that holds this monitor takes
- * the monitor of the router after it, as {@link #balancedPartitions} does through its {@code primaryOf} callback into
- * {@link PollRouter#confirmedPrimary}, never the reverse.
+ * core/sdk/src/driver/racks.rs. Times are {@link System#nanoTime()} values. A thread that holds this monitor takes no
+ * other, and {@link #balancedPartitions} asks the router for its primaries between two holds of it, so this monitor
+ * can come after the monitor of the router, never before it.
  */
 final class RackCache {
     /** How long the racks of the nodes and the in-sync replicas of a topic stay cached. */
@@ -141,25 +141,33 @@ final class RackCache {
 
     /**
      * The partitions of a topic of {@code count} that a balanced send prefers, as {@link #preferredPartitions} picks
-     * them from the primaries that {@code primaryOf} names, or -1 for one it does not know. Recomputed at most every
-     * {@link #BALANCED_PARTITIONS_TTL_NANOS}.
+     * them from the primaries that {@code primariesOf} gives for the partitions below the count, -1 for one that it
+     * does not know. Recomputed at most every {@link #BALANCED_PARTITIONS_TTL_NANOS}, and only then does {@code
+     * primariesOf} run, without this monitor.
      */
-    synchronized List<Long> balancedPartitions(
-            String rack, TargetKey topic, long count, long now, LongToIntFunction primaryOf) {
-        TopicRacks racks = topics.get(topic);
-        if (racks != null && racks.balanced != null && racks.balanced.count == count && now - racks.balanced.due < 0) {
-            return racks.balanced.partitions;
+    List<Long> balancedPartitions(String rack, TargetKey topic, long count, long now, LongFunction<int[]> primariesOf) {
+        synchronized (this) {
+            TopicRacks racks = topics.get(topic);
+            if (racks != null
+                    && racks.balanced != null
+                    && racks.balanced.count == count
+                    && now - racks.balanced.due < 0) {
+                return racks.balanced.partitions;
+            }
         }
-        Preferred preferred = preferredPartitions(count, partition -> {
-            int primary = primaryOf.applyAsInt(partition);
-            return primary < 0 ? null : inRack(primary, rack);
-        });
-        // While the sends still learn primaries, each one changes the choice.
-        if (preferred.everyPrimaryKnown()) {
-            topic(topic).balanced =
-                    new BalancedPartitions(count, now + BALANCED_PARTITIONS_TTL_NANOS, preferred.partitions());
+        int[] primaries = primariesOf.apply(count);
+        synchronized (this) {
+            Preferred preferred = preferredPartitions(count, partition -> {
+                int primary = primaries[(int) partition];
+                return primary < 0 ? null : inRack(primary, rack);
+            });
+            // While the sends still learn primaries, each one changes the choice.
+            if (preferred.everyPrimaryKnown()) {
+                topic(topic).balanced =
+                        new BalancedPartitions(count, now + BALANCED_PARTITIONS_TTL_NANOS, preferred.partitions());
+            }
+            return preferred.partitions();
         }
-        return preferred.partitions();
     }
 
     /**

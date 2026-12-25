@@ -68,14 +68,12 @@ class RoutePrimaryAgeTest {
             send(coordinator, router, 0);
             long later = start + RackCache.RACKS_TTL_NANOS + RENEWAL_GAP.toNanos() / 2;
 
-            int primaryId = router.confirmedPrimary(topic, 1, RackCache.RACKS_TTL_NANOS, System.nanoTime());
+            int primaryId = router.cachedPrimaries(topic, List.of(1L))[0];
             assertThat(primaryId).isNotNegative();
-            assertThat(router.confirmedPrimary(topic, 0, RackCache.RACKS_TTL_NANOS, later))
-                    .isEqualTo(primaryId);
-            assertThat(router.confirmedPrimary(topic, 1, RackCache.RACKS_TTL_NANOS, later))
-                    .isEqualTo(-1);
-            assertThat(router.confirmedPrimary(topic, 2, RackCache.RACKS_TTL_NANOS, System.nanoTime()))
-                    .isEqualTo(-1);
+            assertThat(router.confirmedPrimaries(topic, 3, RackCache.RACKS_TTL_NANOS, System.nanoTime()))
+                    .containsExactly(primaryId, primaryId, -1);
+            assertThat(router.confirmedPrimaries(topic, 3, RackCache.RACKS_TTL_NANOS, later))
+                    .containsExactly(primaryId, -1, -1);
             assertThat(router.cachedPrimaries(topic, List.of(1L, 2L, 0L))).containsExactly(primaryId, -1, primaryId);
         } finally {
             PollRouterTest.shutdown(router, timers, group);

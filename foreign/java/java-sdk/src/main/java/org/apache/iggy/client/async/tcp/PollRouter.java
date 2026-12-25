@@ -541,15 +541,24 @@ final class PollRouter {
     }
 
     /**
-     * The primary of the cached route of a partition, or -1 without one or once {@code maxAgeNanos} passed since its
-     * lookup and since its primary last answered a request of that partition. A reply for another partition of the
-     * same node renews nothing, so a partition that moved is not taken for one that stayed.
+     * The primary of the cached route of each partition below {@code count}, or -1 without one or once {@code
+     * maxAgeNanos} passed since its lookup and since its primary last answered a request of that partition. A reply
+     * for another partition of the same node renews nothing, so a partition that moved is not taken for one that
+     * stayed. Read under one monitor.
      *
      * @param topic the encoded stream and topic identifiers
      */
-    synchronized int confirmedPrimary(byte[] topic, long partition, long maxAgeNanos, long now) {
-        Route route = routes.get(TargetKey.of(PartitionTargets.of(topic, partition)));
-        return route == null || now - route.confirmed.at() > maxAgeNanos ? -1 : route.primaryReplica;
+    synchronized int[] confirmedPrimaries(byte[] topic, long count, long maxAgeNanos, long now) {
+        // As in cachedPrimaries, one probe array serves every partition.
+        byte[] probe = Arrays.copyOf(topic, topic.length + Integer.BYTES);
+        int[] primaries = new int[Math.toIntExact(count)];
+        for (int partition = 0; partition < primaries.length; partition++) {
+            PartitionTargets.writePartition(probe, topic.length, partition);
+            Route route = routes.get(TargetKey.of(probe));
+            primaries[partition] =
+                    route == null || now - route.confirmed.at() > maxAgeNanos ? -1 : route.primaryReplica;
+        }
+        return primaries;
     }
 
     private static List<List<Long>> groupByPrimary(List<Long> partitions, Map<Long, Route> routes) {

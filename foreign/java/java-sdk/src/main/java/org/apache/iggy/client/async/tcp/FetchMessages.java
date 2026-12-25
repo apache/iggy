@@ -608,6 +608,10 @@ final class FetchMessages {
             if (result.isDone()) {
                 return;
             }
+            if (state.signedOut()) {
+                result.completeExceptionally(state.lineageEnded(null));
+                return;
+            }
             int replica = racks.replicaFor(topic, partitions);
             // A sign-in that the client owes is for the primary path to wait for, and says nothing of the replica.
             if (replica < 0 || !racks.signedIn()) {
@@ -624,7 +628,7 @@ final class FetchMessages {
                 return;
             }
             started = System.nanoTime();
-            CompletableFuture<ByteBuf> nearby = racks.fetch(replica, copy, deadline);
+            CompletableFuture<ByteBuf> nearby = racks.fetch(replica, copy, deadline, generation, state.nextHistory());
             step.set(nearby);
             if (result.isDone()) {
                 nearby.cancel(false);
@@ -633,16 +637,19 @@ final class FetchMessages {
         }
 
         private void afterReplica(int replica, ByteBuf body, Throwable failed) {
+            if (state.signedOut()) {
+                if (body != null) {
+                    body.release();
+                }
+                result.completeExceptionally(state.lineageEnded(failed));
+                return;
+            }
             Throwable failure = failed == null ? pauseRefused(body) : failed;
             if (failure == null) {
                 fromReplica.set(true);
                 if (!result.complete(body)) {
                     body.release();
                 }
-                return;
-            }
-            if (state.signedOut()) {
-                result.completeExceptionally(state.lineageEnded(failure));
                 return;
             }
             if (blamesReplica(failure)) {

@@ -28,8 +28,10 @@ import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Request;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.RequestHandler;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Response;
+import org.apache.iggy.client.async.tcp.vsr.VsrOperation;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
@@ -89,6 +91,7 @@ class AsyncIggyTcpClientRackAwareTest {
     private static final int GET_NODE_RACKS_CODE = CommandCode.System.GET_NODE_RACKS.getValue();
     private static final int GET_PARTITIONS_CODE = CommandCode.Partition.GET_ALL.getValue();
     private static final int CANCEL_CODE = CommandCode.Messages.CANCEL_DEFERRED_REQUEST.getValue();
+    private static final int GET_STATS_CODE = CommandCode.System.GET_STATS.getValue();
     private static final int OPERATION_SEND_MESSAGES = 160;
     // The partition id of a send to a numeric stream and topic, after the metadata length and both identifiers.
     private static final int SEND_PARTITION_OFFSET = 18;
@@ -524,6 +527,39 @@ class AsyncIggyTcpClientRackAwareTest {
         }
     }
 
+    /**
+     * A read whose call started before the caller signed out and in as another user reaches its replica after the
+     * sign-in ended the pending calls. It ends with 40, and no fetch goes out under the session of that user.
+     */
+    @Test
+    void shouldEndARackReadWith40WhenTheCallerSignedInAgainAfterItStarted() throws Exception {
+        try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)), 2)) {
+            cluster.replica = request -> Response.success(OPERATION_NON_REPLICATED, emptySections(request));
+            AsyncIggyTcpClient client = cluster.signedIn(RACK);
+            var started = messages(client).startCall();
+            client.users().logout().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            client.users().login("bob", "bob-password").get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            // The link of the new session to the replica is open, and the racks and the route are known, so only the
+            // call itself keeps the read off the replica.
+            client.sendBinaryRequestToReplica(GET_STATS_CODE, new byte[0], 1)
+                    .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            messages(client).readinessGroups(STREAM, TOPIC, List.of(1L)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            var read = messages(client)
+                    .fetchMessages(STREAM, TOPIC, offsetsOf(1L), CONSUMER, COUNT, false, FETCH, started);
+
+            assertThatThrownBy(() -> read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .cause()
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(UNAUTHENTICATED));
+            assertThat(cluster.replicaFetches).isEmpty();
+            assertThat(cluster.primaryFetches).isEmpty();
+            fetch(client, offsetsOf(1L), false);
+            assertThat(cluster.replicaFetches).hasSize(1);
+        }
+    }
+
     private static List<FetchedMessages> fetch(
             AsyncIggyTcpClient client, Map<Long, PollingStrategy> targets, boolean autoCommit) throws Exception {
         return fetch(client, CONSUMER, targets, autoCommit);
@@ -676,6 +712,11 @@ class AsyncIggyTcpClientRackAwareTest {
         private AsyncIggyTcpClient client;
 
         Cluster(Map<Integer, List<Integer>> inSync) throws Exception {
+            this(inSync, 1);
+        }
+
+        /** A cluster whose node 1 serves {@code replicaLinks} links one after another, a new one after a sign-in. */
+        Cluster(Map<Integer, List<Integer>> inSync, int replicaLinks) throws Exception {
             InetAddress loopback = InetAddress.getLoopbackAddress();
             leader = new ServerSocket(0, 4, loopback);
             first = new ServerSocket(0, 4, loopback);
@@ -687,6 +728,7 @@ class AsyncIggyTcpClientRackAwareTest {
                     node(leader, metadata, this::leader),
                     node(
                             first,
+                            replicaLinks,
                             metadata,
                             request -> request.is(FETCH_FROM_REPLICA_CODE, OPERATION_NON_REPLICATED)
                                     ? replicaFetch(request)
@@ -709,6 +751,9 @@ class AsyncIggyTcpClientRackAwareTest {
         }
 
         private Response leader(Request request) {
+            if (request.operation() == VsrOperation.LOGOUT) {
+                return Response.success(VsrOperation.LOGOUT, Unpooled.EMPTY_BUFFER);
+            }
             if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
                 int partition = lastInt(request.body());
                 routeLookups.add(partition);
@@ -738,6 +783,9 @@ class AsyncIggyTcpClientRackAwareTest {
             // A read that its caller or its deadline gave up cancels on the node that holds it.
             if (request.is(CANCEL_CODE, OPERATION_NON_REPLICATED)) {
                 return Response.noReply();
+            }
+            if (request.is(GET_STATS_CODE, OPERATION_NON_REPLICATED)) {
+                return Response.success(OPERATION_NON_REPLICATED, Unpooled.EMPTY_BUFFER);
             }
             if (request.operation() != OPERATION_SEND_MESSAGES) {
                 return unexpected(request);
