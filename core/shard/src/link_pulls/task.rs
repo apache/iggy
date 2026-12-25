@@ -925,10 +925,6 @@ impl<L: LinkedLogs> TopicPull<L> {
                 return self.after(partition_id, NextRead::Now);
             }
         };
-        if !bucket_gives(&*self.logs, &self.key) {
-            pulled.catch_up.pause(now, self.settings.bucket_pause);
-            return self.after(partition_id, NextRead::Now);
-        }
         let end = chunk
             .batches
             .last()
@@ -1192,13 +1188,12 @@ impl<L: LinkedLogs> TopicPull<L> {
     /// read of the bucket that waited for room goes only while the bucket
     /// still gives batches, see [`bucket_gives`].
     fn hand_over(&mut self, partition_id: u32) {
-        let bucket_still_gives = bucket_gives(&*self.logs, &self.key);
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
         if pulled.pending_source == Source::Bucket
-            && !bucket_still_gives
             && !pulled.pending.is_empty()
+            && !bucket_gives(&*self.logs, &self.key)
         {
             pulled.pending.clear();
             pulled
