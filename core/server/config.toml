@@ -2072,8 +2072,9 @@ handshake_grace = "10 s"
 # How much longer than a geo_link topic's message_expiry the position of a
 # peer keeps the messages that the peer did not pull yet. Past it, retention
 # removes them whatever the peer's position, and the peer skips them when it
-# returns. Only the primary of each partition reads it. No effect on a topic
-# that never expires. "0 s" keeps nothing past the expiry.
+# returns. Every replica reads it and link_hold_max_size, so give both the
+# same values on every node. No effect on a topic that never expires. "0 s"
+# keeps nothing past the expiry.
 #link_hold_max_age = "7 days"
 # How many bytes more than its share of max_topic_size each partition of a
 # geo_link topic keeps for a peer that did not pull them yet. "unlimited", the
