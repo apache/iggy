@@ -1381,9 +1381,10 @@ pub enum IggyError {
     /// Migration attestation does not match the requested operation or challenge.
     #[error("Migration attestation does not match the requested operation or challenge")]
     ClusterAttestationMismatch = 15060,
-    /// Export requires supported streams and persisted three-copy topics with at most 1000 partitions.
+    /// Export requires supported streams and persisted three-copy topics with at
+    /// most 1000 partitions and no message expiry or size limit.
     #[error(
-        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
     )]
     ClusterMigrationUnsupportedProfile = 15061,
     /// Import requires an empty destination with no previous migration.
