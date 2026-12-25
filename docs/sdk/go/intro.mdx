@@ -216,7 +216,7 @@ func main() {
 
 The consumer reads partition `0` independently and keeps its offset only in memory. Restarting reads from offset `0` again, or the earliest retained message if older messages were removed.
 
-Uncompressed payloads and user headers alias the reply buffer, so retaining their slices pins the whole reply. Copy those bytes to retain only the message you need. S2 decompression allocates a separate payload buffer.
+Payloads and user headers alias the reply buffer, so retaining their slices pins the whole reply. Copy those bytes to retain only the message you need.
 
 ## TLS
 
@@ -254,7 +254,13 @@ if err != nil {
 }
 ```
 
-The output is the 12-byte nonce, then the ciphertext with its 16-byte tag, the format of the Rust SDK's `Aes256GcmEncryptor`. With the same key and without S2 compression, both SDKs read each other's messages. With S2, the Go client compresses the encrypted payload, and the Rust SDK cannot decrypt it. A message that does not decrypt fails the poll with `ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `ErrInvalidConfiguration`, because the server would store the offset before the client decrypts. `reader.NewPartitionReader` and `reader.NewIggyConsumer` refuse such a client with `ErrFeatureUnavailable`.
+The output is the 12-byte nonce, then the ciphertext with its 16-byte tag, the format of the Rust SDK's `Aes256GcmEncryptor`. With the same key, both SDKs read each other's messages. A message that does not decrypt fails the poll with `ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `ErrInvalidConfiguration`, because the server would store the offset before the client decrypts. `reader.NewPartitionReader` and `reader.NewIggyConsumer` refuse such a client with `ErrFeatureUnavailable`.
+
+## Messages sent with S2 compression
+
+Up to `v0.10.1-edge.6`, `IggyTcpClient.MessageCompression` let the Go client compress payloads with S2. Nothing on the wire marked a payload as compressed, so a reader with a different setting, or any other SDK, got the compressed bytes. The option is removed, and the client sends and returns payloads as they are.
+
+Messages that were sent with S2 stay compressed, and a poll returns their payloads as stored. To read them, decode each payload with `s2.Decode(nil, payload)` from `github.com/klauspost/compress/s2`. Those versions sent empty payloads and payloads shorter than 32 bytes uncompressed, so a stored payload of 32 bytes or more is compressed. A shorter one can be either, and its bytes do not tell which: raw bytes can be valid S2 data that decodes without an error to different content. To read a short payload, you need independent knowledge of what the producer sent, for example the format or the length of its messages. Builds of `master` after `v0.10.1-edge.6` compressed every nonempty payload. With `client.WithEncryptor`, they compressed the encrypted payload, so poll without the encryptor, decode the payload, and then decrypt it with the encryptor. User headers were never compressed, so decrypt them as they are.
 
 ## Username and password limits
 

@@ -20,11 +20,9 @@ package tests_test
 import (
 	"bytes"
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/apache/iggy/foreign/go/client"
-	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -70,29 +68,4 @@ func TestE2E_EncryptorStoresCiphertextAndPollsPlaintext(t *testing.T) {
 	entries, err := iggcon.DeserializeHeaders(polled.Messages[0].UserHeaders)
 	require.NoError(t, err)
 	assert.Equal(t, headers, entries)
-}
-
-func TestE2E_EncryptorRoundTripsWithS2(t *testing.T) {
-	encryptor, err := iggcon.NewAes256GcmEncryptor(bytes.Repeat([]byte{7}, 32))
-	require.NoError(t, err)
-	ctx := context.Background()
-	streamId, topicId := scratchTopic(t, connect(t), 1)
-	encrypting := connectWith(t, []client.Option{client.WithEncryptor(encryptor)})
-	encrypting.(*client.IggyClient).Client.(*tcp.IggyTcpClient).MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
-	payloads := []string{"", "abc", strings.Repeat("a longer payload ", 1000)}
-	messages := make([]iggcon.IggyMessage, len(payloads))
-	for i, payload := range payloads {
-		messages[i] = iggcon.IggyMessage{Payload: []byte(payload)}
-	}
-
-	_, err = encrypting.SendMessages(ctx, streamId, topicId, iggcon.PartitionId(0), messages)
-	require.NoError(t, err)
-
-	polled, err := encrypting.PollMessages(ctx, streamId, topicId, 0, iggcon.DefaultConsumer(),
-		iggcon.OffsetPollingStrategy(0), countOptions(uint32(len(payloads)), false))
-	require.NoError(t, err)
-	require.Len(t, polled.Messages, len(payloads))
-	for i, payload := range payloads {
-		assert.Equal(t, payload, string(polled.Messages[i].Payload))
-	}
 }

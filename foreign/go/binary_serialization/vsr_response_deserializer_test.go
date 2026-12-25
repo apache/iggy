@@ -26,7 +26,6 @@ import (
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/batch"
-	"github.com/klauspost/compress/s2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -230,7 +229,7 @@ func pollReply(partitionId uint32, frames ...batchFrame) []byte {
 func TestDeserializeFetchMessagesResponse_DecodesABatch(t *testing.T) {
 	payload := pollPayload(t, 3, []byte("first"), []byte("second"))
 
-	polled, err := DeserializeFetchMessagesResponse(payload, iggcon.MESSAGE_COMPRESSION_NONE)
+	polled, err := DeserializeFetchMessagesResponse(payload)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(3), polled.PartitionId)
 	assert.Equal(t, uint64(42), polled.CurrentOffset)
@@ -240,57 +239,46 @@ func TestDeserializeFetchMessagesResponse_DecodesABatch(t *testing.T) {
 }
 
 func TestDeserializeFetchMessagesResponse_TreatsAnEmptyPayloadAsAnEmptyBatch(t *testing.T) {
-	polled, err := DeserializeFetchMessagesResponse(nil, iggcon.MESSAGE_COMPRESSION_NONE)
+	polled, err := DeserializeFetchMessagesResponse(nil)
 	require.NoError(t, err)
 	assert.Empty(t, polled.Messages)
 }
 
 func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *testing.T) {
-	tests := []struct {
-		compression iggcon.IggyMessageCompression
-		encode      func(dst, src []byte) []byte
-	}{
-		{iggcon.MESSAGE_COMPRESSION_NONE, func(_, src []byte) []byte { return src }},
-		{iggcon.MESSAGE_COMPRESSION_S2, s2.Encode},
-		{iggcon.MESSAGE_COMPRESSION_S2_BETTER, s2.EncodeBetter},
-		{iggcon.MESSAGE_COMPRESSION_S2_BEST, s2.EncodeBest},
-	}
 	following := []byte("payload after the empty one")
-	for _, tt := range tests {
-		t.Run(string(tt.compression), func(t *testing.T) {
-			payload := pollPayload(t, 1, []byte{}, tt.encode(nil, following))
+	payload := pollPayload(t, 1, []byte{}, following)
 
-			polled, err := DeserializeFetchMessagesResponse(payload, tt.compression)
-
-			require.NoError(t, err)
-			require.Len(t, polled.Messages, 2)
-			assert.Empty(t, polled.Messages[0].Payload)
-			assert.Equal(t, uint32(0), polled.Messages[0].Header.PayloadLength)
-			assert.Equal(t, following, polled.Messages[1].Payload)
-			assert.Equal(t, uint32(len(following)), polled.Messages[1].Header.PayloadLength)
-		})
-	}
-}
-
-func TestDeserializeFetchMessagesResponse_KeepsAnEmptyS2PayloadApartFromTheReply(t *testing.T) {
-	userHeaders := []byte{1, 2, 3, 4}
-	payload := pollReply(1, batchFrame{payload: []byte{}, userHeaders: userHeaders})
-
-	polled, err := DeserializeFetchMessagesResponse(payload, iggcon.MESSAGE_COMPRESSION_S2)
+	polled, err := DeserializeFetchMessagesResponse(payload)
 
 	require.NoError(t, err)
-	require.Len(t, polled.Messages, 1)
-	message := polled.Messages[0]
-	_ = append(message.Payload, 0xFF)
-	assert.Equal(t, userHeaders, message.UserHeaders)
+	require.Len(t, polled.Messages, 2)
+	assert.Empty(t, polled.Messages[0].Payload)
+	assert.Equal(t, uint32(0), polled.Messages[0].Header.PayloadLength)
+	assert.Equal(t, following, polled.Messages[1].Payload)
+	assert.Equal(t, uint32(len(following)), polled.Messages[1].Header.PayloadLength)
+}
+
+func TestDeserializeFetchMessagesResponse_KeepsAnAppendWithinItsSlice(t *testing.T) {
+	userHeaders := []byte{1, 2, 3, 4}
+	payload := pollReply(1,
+		batchFrame{payload: []byte("first"), userHeaders: userHeaders},
+		batchFrame{payload: []byte("second")})
+
+	polled, err := DeserializeFetchMessagesResponse(payload)
+
+	require.NoError(t, err)
+	require.Len(t, polled.Messages, 2)
+	_ = append(polled.Messages[0].Payload, 0xFF)
+	_ = append(polled.Messages[0].UserHeaders, 0xFF)
+	assert.Equal(t, userHeaders, polled.Messages[0].UserHeaders)
+	assert.Equal(t, []byte("second"), polled.Messages[1].Payload)
 }
 
 func TestDeserializeFetchMessagesResponse_RejectsEveryTruncation(t *testing.T) {
 	payload := pollPayload(t, 1, []byte("first"), []byte("second"))
 
 	for length := 1; length < len(payload); length++ {
-		_, err := DeserializeFetchMessagesResponse(
-			payload[:length], iggcon.MESSAGE_COMPRESSION_NONE)
+		_, err := DeserializeFetchMessagesResponse(payload[:length])
 		assert.Error(t, err,
 			"a reply truncated to %d bytes must not decode as a shorter batch", length)
 	}
@@ -300,7 +288,7 @@ func TestDeserializeFetchMessagesResponse_RejectsACountAboveTheDecodedMessages(t
 	payload := pollPayload(t, 1, []byte("only"))
 	binary.LittleEndian.PutUint32(payload[12:16], 5)
 
-	_, err := DeserializeFetchMessagesResponse(payload, iggcon.MESSAGE_COMPRESSION_NONE)
+	_, err := DeserializeFetchMessagesResponse(payload)
 	assert.Error(t, err,
 		"a declared count the body does not satisfy must surface, not silently shrink")
 }
@@ -310,7 +298,7 @@ func TestDeserializeFetchMessagesResponse_RejectsOverrunningUserHeaders(t *testi
 	// Claim 64 user-header bytes the batch record does not carry.
 	binary.LittleEndian.PutUint32(body[pollPrefixLength+batch.HeaderSize+32:], 64)
 
-	_, err := DeserializeFetchMessagesResponse(body, iggcon.MESSAGE_COMPRESSION_NONE)
+	_, err := DeserializeFetchMessagesResponse(body)
 	assert.Error(t, err, "user headers past the batch record must not panic or pass")
 }
 
@@ -318,7 +306,7 @@ func TestDeserializeFetchMessagesResponse_RejectsNonzeroReservedFrameBytes(t *te
 	body := pollPayload(t, 1, []byte("payload"))
 	body[pollPrefixLength+batch.HeaderSize+40] = 1
 
-	_, err := DeserializeFetchMessagesResponse(body, iggcon.MESSAGE_COMPRESSION_NONE)
+	_, err := DeserializeFetchMessagesResponse(body)
 	assert.Error(t, err, "a frame with nonzero reserved bytes must not decode")
 }
 
@@ -332,7 +320,7 @@ func TestDeserializeFetchMessagesResponse_ResolvesASlicedRecordsLeadingDelta(t *
 	body = appendBatchRecord(body, 50, 9000, 0,
 		batchFrame{offsetDelta: 3, payload: []byte("tail")})
 
-	polled, err := DeserializeFetchMessagesResponse(body, iggcon.MESSAGE_COMPRESSION_NONE)
+	polled, err := DeserializeFetchMessagesResponse(body)
 	require.NoError(t, err)
 	require.Len(t, polled.Messages, 1)
 	assert.Equal(t, uint64(53), polled.Messages[0].Header.Offset)
@@ -348,7 +336,7 @@ func TestDeserializeFetchMessagesResponse_DecodesTheGoldenVector(t *testing.T) {
 	body, err := hex.DecodeString(goldenPollBody)
 	require.NoError(t, err)
 
-	polled, err := DeserializeFetchMessagesResponse(body, iggcon.MESSAGE_COMPRESSION_NONE)
+	polled, err := DeserializeFetchMessagesResponse(body)
 	require.NoError(t, err)
 
 	assert.Equal(t, uint32(3), polled.PartitionId)
@@ -387,7 +375,7 @@ func TestDeserializeFetchSections_DecodesTheGoldenVector(t *testing.T) {
 	body, err := hex.DecodeString(goldenFetchReply)
 	require.NoError(t, err)
 
-	sections, err := DeserializeFetchSections(body, iggcon.MESSAGE_COMPRESSION_NONE)
+	sections, err := DeserializeFetchSections(body)
 	require.NoError(t, err)
 
 	require.Len(t, sections, 2)
@@ -440,7 +428,7 @@ func fetchReply(headers [][]byte, records []byte) []byte {
 }
 
 func TestDeserializeFetchSections_AnEmptyTableHasNoSections(t *testing.T) {
-	sections, err := DeserializeFetchSections(fetchReply(nil, nil), iggcon.MESSAGE_COMPRESSION_NONE)
+	sections, err := DeserializeFetchSections(fetchReply(nil, nil))
 
 	require.NoError(t, err)
 	assert.Empty(t, sections)
@@ -462,7 +450,7 @@ func TestDeserializeFetchSections_RejectsATableThatDisagreesWithItsBody(t *testi
 		{"bytes after the last section", fetchReply([][]byte{served}, make([]byte, 5))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := DeserializeFetchSections(tc.reply, iggcon.MESSAGE_COMPRESSION_NONE)
+			_, err := DeserializeFetchSections(tc.reply)
 
 			require.Error(t, err)
 		})
@@ -474,7 +462,7 @@ func TestDeserializeFetchSections_SplitsTheRecordsInTableOrder(t *testing.T) {
 		[][]byte{fetchSectionHeader(4, 0, 2), fetchSectionHeader(7, uint32(ierror.HistoryUnavailableCode), 0), fetchSectionHeader(9, 0, 3)},
 		[]byte{1, 2, 3, 4, 5})
 
-	sections, err := DeserializeFetchSections(reply, iggcon.MESSAGE_COMPRESSION_NONE)
+	sections, err := DeserializeFetchSections(reply)
 
 	require.NoError(t, err)
 	require.Len(t, sections, 3)
@@ -482,23 +470,6 @@ func TestDeserializeFetchSections_SplitsTheRecordsInTableOrder(t *testing.T) {
 	require.ErrorIs(t, sections[1].Err, ierror.ErrHistoryUnavailable)
 	assert.Empty(t, sections[1].Records)
 	assert.Equal(t, []byte{3, 4, 5}, sections[2].Records)
-}
-
-func TestDeserializeSectionMessages_UndoesTheCompressionOfTheFetch(t *testing.T) {
-	payload := []byte("compressed-payload")
-	records := appendBatchRecord(nil, 7, 0, 0, batchFrame{payload: s2.Encode(nil, payload)})
-	header := fetchSectionHeader(1, 0, uint32(len(records)))
-	binary.LittleEndian.PutUint32(header[sectionMessageCountAt:], 1)
-	sections, err := DeserializeFetchSections(fetchReply([][]byte{header}, records), iggcon.MESSAGE_COMPRESSION_S2)
-	require.NoError(t, err)
-	require.Len(t, sections, 1)
-
-	polled, err := DeserializeSectionMessages(sections[0])
-
-	require.NoError(t, err)
-	require.Len(t, polled.Messages, 1)
-	assert.Equal(t, uint64(7), polled.Messages[0].Header.Offset)
-	assert.Equal(t, payload, polled.Messages[0].Payload)
 }
 
 func TestDeserializeToTopic_PinsTheFieldOrderOfTheWireLayout(t *testing.T) {

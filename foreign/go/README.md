@@ -544,7 +544,7 @@ for message, err := range consumer.Messages(ctx) {
 
 `client.WithEncryptor` encrypts the payload and the user headers of each message before `SendMessages` sends it, and decrypts them after `PollMessages` returns them. The server stores only ciphertext.
 
-`iggcon.NewAes256GcmEncryptor` takes a 32-byte key, and `iggcon.NewAes256GcmEncryptorFromBase64` takes it in standard base64. Its output is the 12-byte nonce, then the ciphertext with its 16-byte tag, as the Rust SDK writes it. With the same key and without S2 compression, each SDK reads what the other encrypts. With S2, the Go client compresses the encrypted payload, and the Rust SDK cannot decrypt it.
+`iggcon.NewAes256GcmEncryptor` takes a 32-byte key, and `iggcon.NewAes256GcmEncryptorFromBase64` takes it in standard base64. Its output is the 12-byte nonce, then the ciphertext with its 16-byte tag, as the Rust SDK writes it. With the same key, each SDK reads what the other encrypts.
 
 ```go
 encryptor, err := iggcon.NewAes256GcmEncryptor(key)

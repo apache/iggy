@@ -18,7 +18,6 @@
 package tcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -925,7 +924,6 @@ func TestSendMessages_RoundRobinsBalancedPartitioning(t *testing.T) {
 // the same frame under a fresh context cannot write the batch twice.
 func TestSendMessages_CachesTheContextAndRefreshesItOnceAfterARefusal(t *testing.T) {
 	client, serverConn := newPipeClient(t)
-	client.MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
 	var served, accepted atomic.Uint64
 	server := serve(serverConn, func(_ int, read request) []byte {
 		switch {
@@ -940,8 +938,6 @@ func TestSendMessages_CachesTheContextAndRefreshesItOnceAfterARefusal(t *testing
 			return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
 		}
 	})
-	// The encoder compresses payloads in place, so a second encode of this
-	// batch changes the frame.
 	message, err := iggcon.NewIggyMessage([]byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"))
 	require.NoError(t, err)
 	send := func(servedIncarnation, acceptedIncarnation uint64) error {
@@ -967,7 +963,6 @@ func TestSendMessages_CachesTheContextAndRefreshesItOnceAfterARefusal(t *testing
 	}
 	require.Len(t, sends, 6)
 	assert.Equal(t, uint64(2), sends[3].incarnation())
-	assert.Equal(t, sends[2].payload, sends[3].payload, "the resend must not encode the batch again")
 }
 
 func TestSendMessages_RejectsAnEmptyBatch(t *testing.T) {
@@ -1165,42 +1160,4 @@ func TestCheckSendSize_CountsThePartitionIdOfEachKind(t *testing.T) {
 		require.NoError(t, check(longest))
 		require.ErrorIs(t, check(longest+1), ierror.ErrInvalidSizeBytes)
 	}
-}
-
-// The caller passes the compressed length, so compression changes no size.
-func TestCheckSendSize_CountsCompressedPayloads(t *testing.T) {
-	const longest = vsr.MaxFrameSize - vsr.HeaderSize - 26 - batch.HeaderSize - batch.MessageHeaderSize
-	for _, compression := range []iggcon.IggyMessageCompression{
-		iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST,
-	} {
-		client, _ := newPipeClient(t)
-		client.MessageCompression = compression
-		require.Equal(t, compression, client.PayloadCompression())
-		check := func(messagesCount int, payloads, userHeaders uint64) error {
-			return client.CheckSendSize(numericIdentifier(t, 3), numericIdentifier(t, 2), iggcon.PartitionId(1),
-				messagesCount, payloads, userHeaders)
-		}
-		require.NoError(t, check(1, longest, 0))
-		require.ErrorIs(t, check(1, longest+1, 0), ierror.ErrInvalidSizeBytes)
-		require.NoError(t, check(1, 0, longest))
-		require.ErrorIs(t, check(1, 0, longest+1), ierror.ErrInvalidSizeBytes)
-		require.ErrorIs(t, check(1, longest, 1), ierror.ErrInvalidSizeBytes)
-		require.ErrorIs(t, check(vsr.MaxFrameSize/batch.MessageHeaderSize, 0, 0), ierror.ErrInvalidSizeBytes)
-	}
-}
-
-func TestSendCompressedMessages_SendsThePayloadAsItIs(t *testing.T) {
-	client, serverConn := newPipeClient(t)
-	client.MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
-	var sent []byte
-	servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
-		sent = read.payload
-		return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
-	})
-	payload := bytes.Repeat([]byte("compressed"), 10)
-
-	_, err := client.SendCompressedMessages(context.Background(), numericIdentifier(t, 3), numericIdentifier(t, 2),
-		iggcon.PartitionId(1), []iggcon.IggyMessage{{Payload: payload}})
-	require.NoError(t, err)
-	require.True(t, bytes.HasSuffix(sent, payload), "the payload was compressed again")
 }

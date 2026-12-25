@@ -1345,7 +1345,7 @@ func TestFetchMessages_PartialUnknownKeepsHealthyRecordsAndRawBytes(t *testing.T
 				reply, fetchErr = client.SendBinaryRequest(context.Background(), uint32(command.FetchMessagesCode), requestBody)
 				require.NoError(t, fetchErr)
 				assert.Equal(t, body, reply)
-				sections, fetchErr = binaryserialization.DeserializeFetchSections(reply, iggcon.MESSAGE_COMPRESSION_NONE)
+				sections, fetchErr = binaryserialization.DeserializeFetchSections(reply)
 			} else {
 				outcome := receive(t, startFetch(context.Background(), client, calls, iggcon.NextPollingStrategy(), true, 1, 2, 3, 4), "the partial fetch")
 				sections, fetchErr = outcome.sections, outcome.err
