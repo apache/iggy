@@ -408,7 +408,10 @@ fn resolve_one_partition(
     };
 
     let answer = match requested.timestamp {
-        LATEST_TIMESTAMP if newest_ends => end_response(index, probe.high_watermark),
+        // An end of 0 is that of an empty partition, or of one whose only record expired.
+        LATEST_TIMESTAMP if newest_ends && probe.high_watermark > 0 => {
+            end_response(index, probe.high_watermark)
+        }
         LATEST_TIMESTAMP => {
             return PartitionAnswer::Pending(Pending::End(PendingEnd {
                 partition_index: index,
@@ -909,14 +912,20 @@ mod tests {
 
     use super::*;
 
-    /// The answer [`resolve_one_partition`] gives without a lookup, on a single-node Iggy.
+    /// The answer [`resolve_one_partition`] gives without a lookup by time, on a single-node Iggy.
+    /// A poll for the end finds the one in the probe.
     fn resolved(
         requested: &ListOffsetsPartition,
         lookup: &TopicLookup,
     ) -> ListOffsetsPartitionResponse {
         match resolve_one_partition(requested, lookup, true) {
             PartitionAnswer::Answered(answer) => answer,
-            PartitionAnswer::Pending(pending) => panic!("left for a lookup: {pending:?}"),
+            PartitionAnswer::Pending(Pending::End(end)) => {
+                end_response(end.partition_index, end.probed.offset)
+            }
+            PartitionAnswer::Pending(Pending::Record(lookup)) => {
+                panic!("left for a lookup: {lookup:?}")
+            }
         }
     }
 
@@ -1005,6 +1014,17 @@ mod tests {
             };
             assert_eq!(resp.error_code, code);
         }
+    }
+
+    /// A partition whose only record expired reads a high watermark of 0 too.
+    #[test]
+    fn latest_on_a_partition_with_a_high_watermark_of_zero_is_left_for_a_poll() {
+        let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(3, 0)])));
+        let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &lookup, true);
+        let PartitionAnswer::Pending(pending) = answer else {
+            panic!("answered from the probe: {answer:?}");
+        };
+        assert_eq!(pending, latest(0, 0));
     }
 
     #[test]

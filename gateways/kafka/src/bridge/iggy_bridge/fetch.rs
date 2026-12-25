@@ -23,13 +23,15 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures::future::join_all;
+use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::{
-    Client, Consumer, IggyClient, IggyError, MIN_DEFERRED_POLL_MAX_BYTES, MessageClient, Partition,
-    PollOptions, PolledMessages, PollingStrategy, TopicClient,
+    Client, Consumer, IggyClient, IggyDuration, IggyError, MIN_DEFERRED_POLL_MAX_BYTES,
+    MessageClient, Partition, PollOptions, PolledMessages, PollingStrategy, TopicClient,
 };
-use iggy_common::with_binary_deadline;
+use iggy_common::{DeferredPollOptions, FetchedSection, with_binary_deadline};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout_at};
 
@@ -534,11 +536,7 @@ impl IggyBridge {
     ) -> Result<PolledMessages, BridgeError> {
         let target = self.topic_target(kafka_topic)?;
         let consumer = Consumer::default();
-        let sdk_deadline = deadline
-            .checked_sub(SDK_STOP_ROOM)
-            .filter(|stop| *stop > Instant::now())
-            .unwrap_or(deadline);
-        let poll = async {
+        ended_in_sdk(deadline, async {
             let connected = client.0.connected(&self.config).await?;
             connected
                 .poll_messages(
@@ -551,13 +549,74 @@ impl IggyBridge {
                 )
                 .await
                 .map_err(BridgeError::Iggy)
+        })
+        .await
+    }
+
+    /// Reads at most one message of `partition` from `offset` on, with `client` and without a
+    /// wait. `None` if the partition committed nothing at `offset` or past it.
+    ///
+    /// Unlike a poll, the answer tells a partition that committed a message there and lost it to
+    /// retention from one that never did: only the first gets a section, one without messages.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::poll_in`]. A section that Iggy refuses is [`BridgeError::Iggy`].
+    pub(super) async fn read_committed(
+        &self,
+        client: &FetchClient,
+        kafka_topic: &str,
+        partition: u32,
+        offset: u64,
+        deadline: Instant,
+    ) -> Result<Option<FetchedSection>, BridgeError> {
+        let target = self.topic_target(kafka_topic)?;
+        let options = DeferredPollOptions {
+            max_wait: IggyDuration::new(Duration::ZERO),
+            max_bytes: ONE_MESSAGE_MAX_BYTES,
+            ..DeferredPollOptions::default()
         };
-        match timeout_at(deadline, with_binary_deadline(sdk_deadline, poll)).await {
-            // The SDK ends a poll with no answer as a lost link or a refusal, at its deadline.
-            Ok(Err(_)) if Instant::now() >= sdk_deadline => Err(BridgeError::Timeout),
-            Ok(polled) => polled,
-            Err(_elapsed) => Err(BridgeError::Timeout),
-        }
+        let sections = ended_in_sdk(deadline, async {
+            let connected = client.0.connected(&self.config).await?;
+            let transport = connected.client();
+            let transport = transport.read().await;
+            transport
+                .fetch_messages(
+                    &target.stream_id,
+                    &target.topic_id,
+                    &[(partition, PollingStrategy::offset(offset))],
+                    &Consumer::default(),
+                    1,
+                    false,
+                    options,
+                )
+                .await
+                .map_err(BridgeError::Iggy)
+        })
+        .await?;
+        let Some(mut section) = sections.into_iter().next() else {
+            return Ok(None);
+        };
+        std::mem::replace(&mut section.status, Ok(()))?;
+        Ok(Some(section))
+    }
+}
+
+/// Runs `call`, which reads through the SDK, until `deadline`. The SDK gets a deadline a little
+/// sooner, so it ends a call that gets no answer. See [`IggyBridge::poll_in`].
+async fn ended_in_sdk<T>(
+    deadline: Instant,
+    call: impl Future<Output = Result<T, BridgeError>>,
+) -> Result<T, BridgeError> {
+    let sdk_deadline = deadline
+        .checked_sub(SDK_STOP_ROOM)
+        .filter(|stop| *stop > Instant::now())
+        .unwrap_or(deadline);
+    match timeout_at(deadline, with_binary_deadline(sdk_deadline, call)).await {
+        // The SDK ends a call with no answer as a lost link or a refusal, at its deadline.
+        Ok(Err(_)) if Instant::now() >= sdk_deadline => Err(BridgeError::Timeout),
+        Ok(answered) => answered,
+        Err(_elapsed) => Err(BridgeError::Timeout),
     }
 }
 
@@ -584,8 +643,6 @@ impl IggyBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use iggy::prelude::{IggyByteSize, IggyClientBuilder, IggyTimestamp};
 
     use super::*;

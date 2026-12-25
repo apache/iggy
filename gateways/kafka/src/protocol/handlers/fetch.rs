@@ -1455,7 +1455,8 @@ impl<'a> Reader<'a> {
     /// Reads a partition the probe cannot place, with a poll at `offset`.
     ///
     /// - Records: serve them. The probe missed them.
-    /// - Nothing, and Iggy's commit ends just before `offset`: caught up.
+    /// - Nothing, and Iggy's commit ends just before `offset`: caught up. See
+    ///   [`Self::written_end`] for a commit that ends at 0.
     /// - Nothing else: a probe taken after the poll decides. See [`Self::decide`].
     ///
     /// No poll when nothing that fits could come back and no record is owed. `first` stands in
@@ -1503,16 +1504,55 @@ impl<'a> Reader<'a> {
                 polled.add(page);
                 self.read(want, at, offset, probe, polled, None).await
             }
-            Page::Polled(Ok(page)) if caught_up(offset, page.current_offset) => {
+            Page::Polled(Ok(page)) => {
+                let end = if caught_up(offset, page.current_offset) {
+                    Some(offset)
+                } else if offset == 1 && page.current_offset == 0 {
+                    self.written_end(want.topic, at.index, probe).await
+                } else {
+                    None
+                };
+                let Some(end) = end else {
+                    return Read::Empty(EmptyRead {
+                        at,
+                        offset,
+                        before: probe,
+                        asked,
+                    });
+                };
                 self.placed(want, at);
-                Read::Done(served(want.partition, offset, Bytes::new()))
+                Read::Done(served(want.partition, end, Bytes::new()))
             }
-            Page::Polled(Ok(_)) => Read::Empty(EmptyRead {
-                at,
-                offset,
-                before: probe,
-                asked,
-            }),
+        }
+    }
+
+    /// The end of partition `index` of `topic`, for a consumer at offset 1 whose poll found the
+    /// counters of an empty partition. `None` unless Iggy shows that the partition of `probe` held
+    /// a record.
+    ///
+    /// The counters read so once the only record expired. The consumer that read it is at the end
+    /// then, not past it.
+    async fn written_end(&mut self, topic: &str, index: u32, probe: PartitionProbe) -> Option<u64> {
+        let client = self.client().await?;
+        let deadline = self.polls_until.min(self.fetch.give_up_at);
+        let written = self
+            .fetch
+            .bridge
+            .written_end(&client, topic, index, deadline)
+            .await;
+        match written {
+            Ok(end) => end
+                .filter(|end| !other_history(end.incarnation, probe))
+                .map(|end| end.offset),
+            Err(error) => {
+                tracing::debug!(
+                    kafka_topic = topic,
+                    partition = index,
+                    %error,
+                    "Fetch could not read whether the partition held a record"
+                );
+                None
+            }
         }
     }
 
