@@ -996,11 +996,12 @@ fn migration_exit(outcome: Terminal) -> ExitCode {
 }
 
 /// The exit of `migrate`. A started transfer that ends cancelled was aborted by
-/// the supervisor and exits refused. An abort or a discarded revocation ends
-/// cancelled as requested and exits with the status report's code.
+/// the supervisor and exits refused. Every other run, including an abort or a
+/// discarded revocation that ends cancelled as requested, exits with the status
+/// report's code, so journal damage still refuses a completed transfer.
 fn migrate_exit(start: bool, outcome: Terminal, reported: ExitCode) -> ExitCode {
-    if start {
-        migration_exit(outcome)
+    if start && outcome == Terminal::Cancelled {
+        ExitCode::from(REFUSED)
     } else {
         reported
     }
@@ -1685,6 +1686,7 @@ http="http://127.0.0.1:3000"
             migrate_exit(true, Terminal::Completed, ExitCode::SUCCESS),
             ExitCode::SUCCESS
         );
+        assert_eq!(migrate_exit(true, Terminal::Completed, refused), refused);
         assert_eq!(
             migrate_exit(false, Terminal::Cancelled, ExitCode::SUCCESS),
             ExitCode::SUCCESS

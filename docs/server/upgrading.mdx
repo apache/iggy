@@ -399,7 +399,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `restore_failed` | For `fix_then_resume`, keep the backup, staged and superseded directories intact. Correct the reported problem and run `restore --resume`. |
 | `cluster_unreachable` | `restore_connectivity_then_resume` means restore access to the primary and local HTTP endpoints. |
 
-A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4, and so does a `migrate` run that ends with an abort.
+A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4, and so does a `migrate --config` transfer that the supervisor aborts.
 
 | Command | What it does |
 | --- | --- |
