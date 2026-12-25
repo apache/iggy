@@ -104,6 +104,7 @@ impl CliCommand for EditPermissionsCmd {
             "unchanged"
         } else {
             // The name could belong to another user by now, so send the ID that was read.
+            // The ID can be reused too if the user is deleted in between.
             client
                 .update_permissions(&Identifier::numeric(user.id)?, permissions)
                 .await

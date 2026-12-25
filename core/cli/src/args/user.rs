@@ -114,6 +114,11 @@ pub enum UserAction {
     /// reads the current permissions of the user, adds the given ones and sends
     /// the full set back. All other permissions of the user are kept.
     ///
+    /// The read and the write are two requests. Do not delete the user, or
+    /// streams and topics the user has permissions for, while the command runs.
+    /// IDs are reused, so the full set that is sent back can end up on a new
+    /// user, stream or topic that took the ID.
+    ///
     /// Examples:
     ///  iggy user grant reader -g r_str,r_top
     ///  iggy user grant 2 -s 1:p_msg,s_msg
@@ -129,6 +134,11 @@ pub enum UserAction {
     /// A stream ID on its own (-s 1) removes all permissions of the user for the
     /// stream and its topics, and a topic ID without permissions (-s 1#2) removes
     /// only those for the topic.
+    ///
+    /// The read and the write are two requests. Do not delete the user, or
+    /// streams and topics the user has permissions for, while the command runs.
+    /// IDs are reused, so the full set that is sent back can end up on a new
+    /// user, stream or topic that took the ID.
     ///
     /// Examples:
     ///  iggy user revoke reader -g r_str

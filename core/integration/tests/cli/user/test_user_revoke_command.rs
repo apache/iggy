@@ -389,6 +389,11 @@ A stream ID on its own (-s 1) removes all permissions of the user for the
 stream and its topics, and a topic ID without permissions (-s 1#2) removes
 only those for the topic.
 
+The read and the write are two requests. Do not delete the user, or
+streams and topics the user has permissions for, while the command runs.
+IDs are reused, so the full set that is sent back can end up on a new
+user, stream or topic that took the ID.
+
 Examples:
  iggy user revoke reader -g r_str
  iggy user revoke 2 -s 1:s_msg
