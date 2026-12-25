@@ -37,8 +37,8 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use iggy::prelude::{
-    Consumer, HeaderKey, Identifier, IggyClient, IggyMessage, MessageClient, PollOptions,
-    PollingStrategy, SystemClient, TopicClient,
+    Consumer, HeaderKey, Identifier, IggyClient, IggyError, IggyMessage, MessageClient,
+    PollOptions, PollingStrategy, SystemClient, TopicClient,
 };
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::protocol::StrBytes;
@@ -52,7 +52,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::bridge::{
-    IggyBridge, IggyBridgeConfig, PartitionBatch, Producer, kafka_producer_id,
+    BridgeError, IggyBridge, IggyBridgeConfig, PartitionBatch, Producer, kafka_producer_id,
 };
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
@@ -66,9 +66,12 @@ use iggy_gateway_kafka::records::{KEY_HEADER, MAPPING_VERSION, VERSION_HEADER, f
 mod codec;
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/poll_relay.rs"]
+mod poll_relay;
 
 use codec::{Decoder, Encoder};
 use iggy_server::{TestServer, raw_client};
+use poll_relay::PollRelay;
 
 /// The stream every unmapped Kafka topic resolves to, per `TopicMapping`'s default rule.
 const STREAM: &str = "kafka";
@@ -694,6 +697,59 @@ async fn given_a_stopped_server_when_handled_should_answer_retriable() {
     );
 }
 
+/// Two producers on one Iggy session. The send of the second one waits behind that of the first,
+/// which Iggy did not answer. It is not in doubt itself, because it never went out.
+#[tokio::test]
+#[serial]
+async fn given_a_send_behind_one_in_doubt_when_it_gives_up_should_not_count_it_in_doubt() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let mut config = relay.config(&server);
+    config.produce_sessions.max = 0;
+    let state = gateway_on(config, 1).await;
+    let bridge = state.bridge.as_deref().expect("a bridge");
+    let (first, second) = (Producer::Connection(1), Producer::Connection(2));
+    send_each(bridge, first.clone(), "a", 1).await;
+    relay.stall_sends(true);
+
+    let patience = Duration::from_millis(500);
+    let in_doubt = send(bridge, first, "kept back", patience).await;
+    let blocked = send(bridge, second.clone(), "behind it", patience).await;
+
+    let answers = [(&in_doubt, "went out"), (&blocked, "never left")].map(|(sent, case)| {
+        let error = sent.as_ref().expect_err(case);
+        assert_eq!(
+            error.to_produce_error_code(),
+            ERROR_REQUEST_TIMED_OUT,
+            "{case}: {error}"
+        );
+        error
+    });
+    assert!(
+        matches!(
+            answers,
+            [
+                BridgeError::Iggy(IggyError::OperationUncertain(earlier)),
+                BridgeError::Iggy(IggyError::LaneBlocked(blocker)),
+            ] if earlier == blocker
+        ),
+        "{answers:?}"
+    );
+    assert_eq!(bridge.sends_in_doubt(), 1, "only the first send went out");
+
+    relay.stall_sends(false);
+    send(bridge, second, "behind it", STEP)
+        .await
+        .expect("the retry lands");
+    let payloads: Vec<Bytes> = stored(&server, 0, 10)
+        .await
+        .into_iter()
+        .map(|message| message.payload)
+        .collect();
+    assert_eq!(payloads, [&b"a-0"[..], b"kept back", b"behind it"]);
+}
+
 /// The SDK stops a send that cannot reach Iggy by its request's deadline. Otherwise the send lands
 /// once Iggy is back, after the client got its answer, and the client's retry writes the batch a
 /// second time.
@@ -921,31 +977,43 @@ async fn given_a_producers_request_still_running_when_handled_should_hold_back_o
 
 /// Sends `count` one-message batches of `producer` to partition 0, one request after the other.
 async fn send_each(bridge: &IggyBridge, producer: Producer, name: &str, count: usize) {
-    let target = bridge.topic_target(TOPIC).expect("a valid topic");
     for index in 0..count {
-        let message = IggyMessage::builder()
-            .payload(Bytes::from(format!("{name}-{index}")))
-            .build()
-            .expect("a message");
-        let (sent, held) = bridge
-            .send_records(
-                bridge
-                    .produce_turn(producer.clone(), soon_enough())
-                    .await
-                    .expect("the producer's own turn"),
-                (),
-                &target,
-                PartitionBatch {
-                    partition: 0,
-                    producer: None,
-                    messages: vec![message],
-                },
-                soon_enough(),
-            )
-            .await;
-        sent.expect("the send lands");
-        assert!(held.is_some(), "a send that ends hands its turn back");
+        send(bridge, producer.clone(), &format!("{name}-{index}"), STEP)
+            .await
+            .expect("the send lands");
     }
+}
+
+/// Sends one message of `producer` to partition 0, and gives up on it after `patience`.
+async fn send(
+    bridge: &IggyBridge,
+    producer: Producer,
+    payload: &str,
+    patience: Duration,
+) -> Result<Option<u64>, BridgeError> {
+    let target = bridge.topic_target(TOPIC).expect("a valid topic");
+    let message = IggyMessage::builder()
+        .payload(Bytes::from(payload.to_string()))
+        .build()
+        .expect("a message");
+    let (sent, held) = bridge
+        .send_records(
+            bridge
+                .produce_turn(producer, soon_enough())
+                .await
+                .expect("the producer's own turn"),
+            (),
+            &target,
+            PartitionBatch {
+                partition: 0,
+                producer: None,
+                messages: vec![message],
+            },
+            tokio::time::Instant::now() + patience,
+        )
+        .await;
+    assert!(held.is_some(), "a send that ends hands its turn back");
+    sent
 }
 
 /// How many clients Iggy counts as connected, `raw` among them.

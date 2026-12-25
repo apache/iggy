@@ -780,8 +780,8 @@ One partition, one Iggy send. Each partition answers for itself.
 | 10 | Record, send or partition too large, even alone | Java splits multi-record batches. Else fails. |
 | 87 | Record the gateway cannot map. Reason in `error_message` from v8. | Fails. |
 | 35 | Transactional or control batch | Fails. |
-| 6 | Request budget ran out. Or the send did not reach Iggy by the deadline, or Iggy refused it: no primary, partition busy or recreated, client shut down. Nothing written. | Retries. |
-| 7 | Deadline passed: after the send went out, waiting for decode memory, or behind the producer's own earlier send. Or connection lost mid-send. Possibly written. | Retries. Can duplicate. |
+| 6 | Request budget ran out. Or the gateway has no connection to Iggy, the send did not reach Iggy by the deadline, or Iggy refused it: no primary, partition busy or recreated, client shut down. Nothing written. | Retries. |
+| 7 | Deadline passed: after the send went out, also when its connection broke meanwhile. Possibly written. Or while it waited for decode memory, or behind an earlier send that still runs or is in doubt. Nothing written then. | Retries. Can duplicate. |
 | 56 | Until the deadline, the batch would take the free space on the data disk of the partition primary below `node.free_space_reserve`. The partition committed nothing of the batch. A geo topic stores it in the object store first, so an origin recovery with `geo.recover_unproven` can take it back. Produce v3 gets 6 instead, because it predates 56. | Retries. |
 
 Partition cap: `max_frame_size` decompressed bytes, `max_frame_size / 64` record slots, 3 headers
@@ -1189,15 +1189,15 @@ end of the partition and its records to the Fetches that it wakes.
   `UNKNOWN_SERVER_ERROR` (-1), deliberately **not** 29 - the Kafka client can't fix a bridge-side
   credential misconfiguration, and blaming its own ACLs for one is worse than an unexplained
   fatal error
-- Connection-shaped failures → `NOT_LEADER_OR_FOLLOWER` (6). On a send, `Disconnected`,
-  `EmptyResponse` and `TcpError` → 7 instead: the write may have landed. `StaleClient` stays 6:
-  the SDK returns it only for a send that Iggy rejected
+- Connection-shaped failures → `NOT_LEADER_OR_FOLLOWER` (6). A write that ends with one never went
+  out. The SDK ends one that went out and got no answer as `OperationUncertain` →
+  `REQUEST_TIMED_OUT` (7), because it can still land
 - An Iggy commit whose outcome is genuinely unknown (`TransientNotCommitted`) →
   `REQUEST_TIMED_OUT` (7) - retriable in real Kafka too, chosen because it's what a real broker
   sends for the same shape of failure, not to make a client stop retrying
-- A call behind an earlier operation whose outcome the SDK no longer keeps
-  (`OperationNotRetained`) → `REQUEST_TIMED_OUT` (7), not -1. The call itself was not sent, so a
-  retry cannot write it twice.
+- A call behind an earlier operation whose outcome is unknown (`LaneBlocked`), or whose outcome the
+  SDK no longer keeps (`OperationNotRetained`) → `REQUEST_TIMED_OUT` (7), not -1. The call itself
+  was not sent, so a retry cannot write it twice.
 - A bridge-side call timeout (`BridgeError::Timeout`) → `REQUEST_TIMED_OUT` (7), the same code and
   the same reasoning as `TransientNotCommitted` above - the SDK's write/read run on a task this
   timeout cannot abort, so the outcome is unknown, not known-safe-to-retry (see Connection config's
