@@ -17,7 +17,7 @@
 
 //! Fetch (API key 1).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
@@ -591,8 +591,8 @@ impl<'a> Fetch<'a> {
     /// waits in Iggy cover the Fetch there (see [`WaitGuard::covered`]). Such a write stays open
     /// until the waits see records of its topic after it, and it probes when they stop covering the
     /// Fetch first. A record that the record watch of a topic sees past a partition that waits
-    /// wakes it with no probe, and a write to another partition wakes nothing. A topic not probed
-    /// keeps its last probe.
+    /// wakes it with no probe, also while it waits for one, and a write to another partition wakes
+    /// nothing. A topic not probed keeps its last probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
@@ -644,7 +644,10 @@ impl<'a> Fetch<'a> {
         }
         let mut missed = writes_since(&writes, probed_since);
         let mut left = LeftWrites::default();
-        let mut turn = 0;
+        // The topics to probe, each with the oldest start that a probe of it can have. A record
+        // that a watch sees cuts the probes short, and the rest stay here.
+        let mut due: VecDeque<(usize, Instant)> = VecDeque::new();
+        let (mut turn, mut in_round) = (0, false);
         // Kept across write wakes, so steady writes to one topic do not stop the rounds.
         let mut round_at = (Instant::now() + board.interval()).min(wait_until);
         // A record that a watch saw before the waits were on the board marked its end there.
@@ -653,6 +656,8 @@ impl<'a> Fetch<'a> {
             let cause = if seen_first {
                 seen_first = false;
                 Woke::Missed
+            } else if !due.is_empty() {
+                Woke::CutShort
             } else if missed.is_empty() {
                 tokio::select! {
                     () = sleep_until(round_at) => Woke::Round,
@@ -662,33 +667,39 @@ impl<'a> Fetch<'a> {
             } else {
                 Woke::Written(std::mem::take(&mut missed))
             };
-            let timed = matches!(cause, Woke::Round);
             // A write needs a probe that started after it, unless the record waits cover the Fetch
             // there: they read the records of the write and wake it with them. A round needs a
             // probe newer than the last.
-            let due = match cause {
-                Woke::Missed | Woke::Seen => Vec::new(),
-                Woke::Written(written) => left.leave_covered(written, &waits),
+            match cause {
+                Woke::Missed | Woke::CutShort | Woke::Seen => {}
+                Woke::Written(written) => due.extend(left.leave_covered(written, &waits)),
                 Woke::Round => {
-                    turn += 1;
                     let since = board.recent(Instant::now());
-                    round(turn - 1, self.topics.len())
-                        .map(|topic| (topic, since))
-                        .collect()
+                    due.extend(round(turn, self.topics.len()).map(|topic| (topic, since)));
+                    turn += 1;
+                    in_round = true;
                 }
-            };
+            }
             // Whether a probe or a record wait brought news.
             let mut fresh = false;
-            for (topic, since) in due {
-                // A probe late for the round still lands on the board for the next Fetch.
+            while let Some(&(topic, since)) = due.front() {
                 let probe = self.probe_topic(self.topics[topic], since, wait_until);
-                if let Some(snapshot) = probe.await {
+                // A probe that is cut short or late still lands on the board for the next one.
+                let snapshot = tokio::select! {
+                    biased;
+                    snapshot = probe => snapshot,
+                    // The records that the watch read are in the mailbox already.
+                    () = wake.notified() => break,
+                };
+                let _: Option<(usize, Instant)> = due.pop_front();
+                if let Some(snapshot) = snapshot {
                     left.probed(topic, snapshot.started);
                     probes[topic] = readable(&snapshot, Instant::now());
                     fresh = true;
                 }
             }
-            if timed {
+            if in_round && due.is_empty() {
+                in_round = false;
                 round_at = (Instant::now() + board.interval()).min(wait_until);
             }
             let now = Instant::now();
@@ -788,6 +799,8 @@ impl LeftWrites {
 enum Woke {
     /// Nothing: the first look, for records that a watch saw before the Fetch waited.
     Missed,
+    /// Nothing: a record cut the probes short, and some are left.
+    CutShort,
     /// A record watch saw a record past a partition that the Fetch waits on.
     Seen,
     /// Gateway writes to these topics, each with the time that it ended.

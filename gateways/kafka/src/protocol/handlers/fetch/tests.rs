@@ -34,8 +34,12 @@ use kafka_protocol::records::{
     TimestampType,
 };
 
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+
 use super::*;
 use crate::bridge::iggy_bridge::{WaitPage, test_pages};
+use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
 use crate::protocol::probe_board::{Good, ProbeBoard, TopicWatch};
 use crate::records::{MAPPING_VERSION, TimestampWindow, VERSION_HEADER, to_iggy};
 
@@ -1741,6 +1745,123 @@ async fn watch_of(board: &ProbeBoard, topic: &str) -> TopicWatch {
     });
     assert!(started);
     watch.await.expect("the watch starts")
+}
+
+/// A gateway whose bridge never dialed. The test plays Iggy and the record watch.
+fn offline_gateway() -> (Arc<IggyBridge>, GatewayState) {
+    let bridge = Arc::new(IggyBridge::offline());
+    let state = GatewayState::new(
+        Some(Arc::clone(&bridge)),
+        8 * 1024 * 1024,
+        0,
+        GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+    );
+    (bridge, state)
+}
+
+/// Starts a probe of topic `a` that takes `takes` and then shows `found`, for another Fetch.
+async fn hold_probe(board: &ProbeBoard, takes: Duration, found: (u32, PartitionProbe)) {
+    let load = move || async move {
+        sleep(takes).await;
+        Ok(Arc::new(std::iter::once(found).collect()))
+    };
+    let now = Instant::now();
+    let probe = board.probe("a", now, now + Duration::from_millis(1), load);
+    assert!(probe.await.is_none(), "the probe still runs");
+}
+
+/// Reads partition 0 of topic `a` from offset 5, once `min_bytes` wait there.
+fn reads_from_5(min_bytes: i32) -> FetchRequest {
+    let mut request = request(&[("a", &[0])])
+        .with_max_wait_ms(5_000)
+        .with_min_bytes(min_bytes)
+        .with_max_bytes(1024 * 1024);
+    let partition = &mut request.topics[0].partitions[0];
+    partition.fetch_offset = 5;
+    partition.partition_max_bytes = 1024 * 1024;
+    request
+}
+
+/// The record watch reads the record at offset 5 of partition 0, and wakes the Fetches.
+fn see_record_5(watch: &TopicWatch) {
+    watch.deliver(&[test_pages::page(0, 0, 5, &[b"a record"])]);
+    watch.observe(&[SeenEnd {
+        partition: 0,
+        end: 6,
+        incarnation: 0,
+        record_size: 10,
+    }]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_slow_probe_when_a_watch_sees_a_record_should_end_the_wait_at_once() {
+    let (bridge, state) = offline_gateway();
+    let watch = watch_of(&state.probe_board, "a").await;
+    let (connection, request) = (ConnectionState::default(), reads_from_5(1));
+    let started = Instant::now();
+    let give_up_at = started + REQUEST_DEADLINE;
+    let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+    let at_end = (0, probe(5, 10));
+    let wait = fetch.wait(
+        probes(&[at_end]),
+        &[false],
+        request.min_bytes,
+        started,
+        started + fetch.max_wait,
+    );
+    let record = async {
+        sleep(PROBE_INTERVAL / 2).await;
+        hold_probe(&state.probe_board, Duration::from_secs(10), at_end).await;
+        // The first round waits for that probe by then.
+        sleep(PROBE_INTERVAL).await;
+        see_record_5(&watch);
+    };
+    let ((probes, runs), ()) = tokio::join!(wait, record);
+    let took = started.elapsed();
+    assert!(
+        took < 2 * PROBE_INTERVAL,
+        "the record waited for the probe: {took:?}"
+    );
+    assert!(runs.contains_key(&(0, 0)), "the record that the watch read");
+    assert!(
+        matches!(position(&fetch.wanted[0], &probes), Position::Behind { .. }),
+        "the end that the watch saw"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_record_below_min_bytes_when_it_cuts_a_probe_short_should_go_on_with_the_probe() {
+    let (bridge, state) = offline_gateway();
+    let watch = watch_of(&state.probe_board, "a").await;
+    let (connection, request) = (ConnectionState::default(), reads_from_5(1000));
+    let started = Instant::now();
+    let give_up_at = started + REQUEST_DEADLINE;
+    let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+    let wait = fetch.wait(
+        probes(&[(0, probe(5, 10))]),
+        &[false],
+        request.min_bytes,
+        started,
+        started + fetch.max_wait,
+    );
+    let takes = Duration::from_secs(2);
+    let record = async {
+        sleep(PROBE_INTERVAL / 2).await;
+        hold_probe(&state.probe_board, takes, (0, probe(105, 10))).await;
+        sleep(PROBE_INTERVAL).await;
+        see_record_5(&watch);
+    };
+    let ((probes, _), ()) = tokio::join!(wait, record);
+    let took = started.elapsed();
+    assert!(
+        took >= takes && took < takes + PROBE_INTERVAL,
+        "the probe shows enough bytes and ends the wait: {took:?}"
+    );
+    let shown = probes[0].as_ref().expect("the probe that was cut short");
+    assert_eq!(
+        shown.probe.get(0).map(|probe| probe.high_watermark),
+        Some(105)
+    );
 }
 
 /// A Fetch that waits on partition 0 of topic `a` from offset 5, as the first topic.
