@@ -1131,6 +1131,10 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   least recently used free client for a new producer, if that client sat unused for 30 s.
   Otherwise the producer shares 1 more client, one request at a time, and moves to its own at a
   later request, once there is room and none of its requests runs.
+- A send is in doubt when it went out and got no answer in time. The gateway sends it again, as the
+  same request, until Iggy proves how it ended. Until then, the client of the producer is not free
+  and the producer does not move. So its later batches for the partition wait behind that send, and
+  answer 7 past their deadline.
 - `IGGY_KAFKA_MAX_CONNECTIONS` (1024) allows more producers than sessions, so raise the session
   limit to give each its own.
 - Each client costs Iggy a connection, a slot of `metadata.clients_table_max` (8192), and a slot

@@ -1262,7 +1262,7 @@ async fn until_unlisted(
 /// Replays `operation`, a write that ended in doubt, until Iggy proves its outcome: `Ok`, or the
 /// error that Iggy committed for it. Each replay is the same request, so a copy that lands late
 /// changes nothing. `OperationNotRetained` once the SDK no longer holds it.
-async fn replayed(client: &IggyClient, operation: u64) -> Result<(), IggyError> {
+pub(super) async fn replayed(client: &IggyClient, operation: u64) -> Result<(), IggyError> {
     let mut pause = SETTLE_PAUSE_FIRST;
     loop {
         let deadline = (Instant::now() + REQUEST_TIMEOUT).into_std();

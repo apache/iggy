@@ -56,9 +56,10 @@ use iggy_gateway_kafka::bridge::{
 };
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_INIT_PRODUCER_ID, API_KEY_PRODUCE, ERROR_INVALID_PRODUCER_EPOCH, ERROR_NONE,
-    ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_OUT_OF_ORDER_SEQUENCE_NUMBER, ERROR_UNKNOWN_PRODUCER_ID,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, HandleOutcome, handle_request_bounded,
+    API_KEY_INIT_PRODUCER_ID, API_KEY_PRODUCE, ConnectionState, ERROR_INVALID_PRODUCER_EPOCH,
+    ERROR_NONE, ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_OUT_OF_ORDER_SEQUENCE_NUMBER,
+    ERROR_UNKNOWN_PRODUCER_ID, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, HandleOutcome,
+    handle_connection_request, handle_request_bounded,
 };
 use iggy_gateway_kafka::records::{KEY_HEADER, MAPPING_VERSION, VERSION_HEADER, from_iggy};
 
@@ -1061,6 +1062,90 @@ async fn given_two_producers_when_they_send_at_once_should_keep_the_order_of_eac
             .cloned()
             .collect();
         assert_eq!(stored, sent, "producer {name} keeps its order");
+    }
+}
+
+/// One producer has the only session of its own, so the others share one. A batch "a" of such a
+/// producer is late, and then the first producer leaves. On a session of its own, "b" would land
+/// ahead of "a", and Iggy would not know the idempotent producer yet.
+#[tokio::test]
+#[serial]
+async fn given_a_send_in_doubt_on_the_shared_session_when_room_comes_should_keep_the_order() {
+    const VERSION: i16 = 3;
+    for idempotent in [false, true] {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let server = TestServer::spawn(data_dir.path()).await;
+        let relay = PollRelay::start(&server, &[]).await;
+        let mut config = relay.config(&server);
+        config.produce_sessions.max = 1;
+        let state = gateway_on(config, 1).await;
+        let bridge = state.bridge.as_deref().expect("a bridge");
+        let id = issued_producer_id(&state).await;
+        let connection = ConnectionState::default();
+        let send = |value: &'static [u8], sequence, timeout_ms| {
+            let records = if idempotent {
+                producer_batch(id, 0, sequence, &[value])
+            } else {
+                batch(&[record(0, None, value, &[])], Compression::None)
+            };
+            let body = encode_timed_request(VERSION, -1, timeout_ms, TOPIC, &[(0, records)]);
+            let (state, connection) = (&state, &connection);
+            async move {
+                let answer = handle_connection_request(
+                    state,
+                    connection,
+                    None,
+                    API_KEY_PRODUCE,
+                    VERSION,
+                    body,
+                )
+                .await
+                .expect_response("acks=-1 is answered");
+                partition_results(VERSION, answer)
+            }
+        };
+        let (own, sharing) = (
+            Producer::Connection(u64::MAX),
+            Producer::Connection(u64::MAX - 1),
+        );
+        send_each(bridge, own, "own", 1).await;
+        send_each(bridge, sharing, "sharing", 1).await;
+
+        relay.stall_open_sends();
+        let late = vec![(0, ERROR_REQUEST_TIMED_OUT, -1)];
+        assert_eq!(
+            send(b"a", 0, 500).await,
+            late,
+            "it never reached Iggy in time"
+        );
+        bridge.end_connection(u64::MAX);
+        assert_eq!(
+            send(b"b", 1, 500).await,
+            late,
+            "it waits behind the late batch (idempotent: {idempotent})"
+        );
+        assert_eq!(
+            send(b"a", 0, 500).await,
+            late,
+            "a retry waits behind it too"
+        );
+
+        relay.stall_sends(false);
+        let (retried, next) = if idempotent { (2, 3) } else { (3, 4) };
+        assert_eq!(send(b"a", 0, 5_000).await, vec![(0, ERROR_NONE, retried)]);
+        assert_eq!(send(b"b", 1, 5_000).await, vec![(0, ERROR_NONE, next)]);
+        let payloads: Vec<Bytes> = stored(&server, 0, 10)
+            .await
+            .into_iter()
+            .skip(2)
+            .map(|message| message.payload)
+            .collect();
+        let expected: &[&[u8]] = if idempotent {
+            &[b"a", b"b"]
+        } else {
+            &[b"a", b"a", b"b"]
+        };
+        assert_eq!(payloads, expected, "idempotent: {idempotent}");
     }
 }
 

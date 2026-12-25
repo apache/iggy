@@ -35,6 +35,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout, timeout_at};
 
 use super::fetch::LazyClient;
+use super::group_offsets::replayed;
 use super::{
     IggyBridge, SDK_STOP_ROOM, SLOT_LIMIT, TopicTarget, in_slot, permit_by, resolve_blocker,
 };
@@ -102,8 +103,9 @@ impl ProduceSession {
 /// A producer's place in the pool: a session of its own, or the one that the producers past the
 /// limit share.
 ///
-/// Each request of the producer holds a clone, taken under the pool lock, and a send that
-/// outlives a request keeps it. So a count of 1 means that nothing of the producer runs.
+/// Each request of the producer holds a clone, taken under the pool lock. A send that outlives a
+/// request keeps it, and so does one in doubt, until Iggy proves how it ended. So a count of 1
+/// means that nothing of the producer runs or can still land.
 struct Seat {
     session: Arc<ProduceSession>,
     own: bool,
@@ -185,15 +187,15 @@ impl ProducePool {
     /// A producer without a session of its own gets one while the pool has room. A full pool
     /// first closes its least recently used free session, if that one sat unused for
     /// [`MAKE_ROOM_AFTER`]. Failing that, the producer shares the overflow session, and asks again
-    /// at each request that finds none of its earlier ones running.
+    /// at each request that finds none of its earlier ones running and none of its sends in doubt.
     fn take(&self, producer: Producer) -> Arc<Seat> {
         let now = Instant::now();
         let mut guard = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
         let seats = &mut *guard;
         if let Some(held) = seats.held.get_mut(&producer) {
             held.used = now;
-            // A request of the producer still runs on the shared session. A send on another
-            // session could land ahead of it.
+            // Something of the producer still runs on the shared session, or can still land from
+            // there. A send on another session could land ahead of it.
             if held.seat.own || !held.is_free() {
                 return Arc::clone(&held.seat);
             }
@@ -345,10 +347,22 @@ impl Seats {
 }
 
 impl Held {
-    /// None of the producer's requests runs, and no send that outlived one.
+    /// None of the producer's requests runs, no send that outlived one, and no send is in doubt.
     fn is_free(&self) -> bool {
         Arc::strong_count(&self.seat) == 1
     }
+}
+
+/// Keeps `seat` in a task of its own until `settled` ends.
+///
+/// The SDK holds back the producer's later batches while a send of the partition is in doubt, but
+/// only on the client that sent it. On another client they could land ahead of it, and Iggy could
+/// refuse them, because it does not know the producer yet.
+fn keep_until(seat: Arc<Seat>, settled: impl Future<Output = ()> + Send + 'static) {
+    drop(tokio::spawn(async move {
+        settled.await;
+        drop(seat);
+    }));
 }
 
 /// Closes a session the pool forgot, in a task of its own, once no send runs on it.
@@ -435,6 +449,9 @@ impl IggyBridge {
     /// Such a send drops the messages and `held` when it ends, at `SLOT_LIMIT` at the latest. Cut
     /// off there, it keeps `send_turn` until its connection is closed.
     ///
+    /// The gateway replays a send in doubt until Iggy proves how it ended. Until then, the producer
+    /// keeps its session, so its later batches wait behind that send.
+    ///
     /// # Errors
     ///
     /// [`BridgeError::Timeout`] if `deadline` passes. The send may have landed.
@@ -455,8 +472,10 @@ impl IggyBridge {
             producer,
             mut messages,
         } = batch;
-        let session = Arc::clone(&send_turn.seat.session);
-        let connect = self.produce_pool.client_of(&session, &self.config);
+        let producer_seat = Arc::clone(&send_turn.seat);
+        let connect = self
+            .produce_pool
+            .client_of(&producer_seat.session, &self.config);
         let client = match timeout_at(deadline, connect).await {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => return (Err(error), Some((send_turn, held))),
@@ -516,7 +535,16 @@ impl IggyBridge {
                 }
             };
             let send = with_binary_deadline(sdk_deadline, send);
-            within_slot_limit(&session, &client, held, send).await
+            let ended = within_slot_limit(&producer_seat.session, &client, held, send).await;
+            // Before the turn frees, so the producer never looks idle in between.
+            if let (Err(BridgeError::Iggy(IggyError::OperationUncertain(operation))), _) = &ended {
+                let operation = *operation;
+                keep_until(producer_seat, async move {
+                    let proved = replayed(&client, operation).await;
+                    tracing::debug!(operation, ?proved, "settled a send that ended in doubt");
+                });
+            }
+            ended
         };
         // The SDK cannot cancel a send. One that outlives this call keeps the turn in its task,
         // so the next one waits for it here instead of queueing its batch inside the SDK.
@@ -911,6 +939,29 @@ mod tests {
             "its earlier request still runs there, and must not be overtaken"
         );
         drop(running);
+        assert!(!shares(&pool, &pool.take(id(2))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_send_in_doubt_when_its_seat_is_free_otherwise_should_keep_the_producer_there()
+    {
+        let pool = pool_of(1);
+        drop(pool.take(Producer::Connection(1)));
+        let (prove, proved) = oneshot::channel::<()>();
+        keep_until(pool.take(id(2)), async move {
+            let _ = proved.await;
+        });
+        pool.forget(&Producer::Connection(1));
+
+        tokio::time::advance(IDLE).await;
+        pool.sweep();
+        assert!(
+            shares(&pool, &pool.take(id(2))),
+            "a batch on another session could land ahead of the send in doubt"
+        );
+
+        prove.send(()).unwrap();
+        tokio::time::sleep(WAIT).await;
         assert!(!shares(&pool, &pool.take(id(2))));
     }
 
