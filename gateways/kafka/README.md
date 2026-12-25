@@ -621,12 +621,12 @@ protocol: SASL names the principal there.
 With `requested`, a client that presents no certificate is Kafka's `ANONYMOUS` principal, which
 holds no permissions. Once any listener names principals (a SASL listener, or an `SSL` listener
 with client authentication), every connection that proved no identity is `ANONYMOUS`, on a
-`PLAINTEXT` listener beside it too. The requests the gateway checks against a principal are
-`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs`,
-`DeleteGroups`, `OffsetDelete` and the auto-creation a `Metadata`
-request asks for. Each needs a global `manage_topics` or `manage_streams`, so the gateway refuses
-them for `ANONYMOUS`. Everything else is served as the bridge's user. A gateway whose listeners
-name nobody serves every request as the bridge's user.
+`PLAINTEXT` listener beside it too. The gateway refuses it each request that needs a global
+`manage_topics` or `manage_streams`: `CreateTopics`, `DeleteTopics`, `CreatePartitions`,
+`AlterConfigs`, `IncrementalAlterConfigs`, `DeleteGroups`, `OffsetDelete` and the auto-creation a
+`Metadata` request asks for. `ANONYMOUS` can use every consumer group and commit its offsets, which
+a user that signed in needs a read permission for. A gateway whose listeners name nobody checks no
+request. [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#permission-checks) lists the checks.
 
 The rules are Kafka's syntax, tried in order: `RULE:pattern/replacement/[LU]` applies when the
 pattern matches the whole subject, `DEFAULT` keeps the subject as is. Iggy accepts any username of
@@ -721,10 +721,10 @@ Four things to know before switching it on:
   log, every connection costs a login, and connection churn is server load.
   `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` bounds the checks the gateway runs at once, and a peer
   whose login was rejected is refused for a delay that doubles per rejection, from 0.5s up to 30s.
-- **Authentication and an ACL view, not enforcement.** The gateway verifies the credentials and
-  can describe what Iggy grants the principal, but no operation checks those grants. Produce and
-  Fetch act as the bridge's Iggy user for every client, so any client that signs in reads and
-  writes what that user can.
+- **Produce and Fetch do not check the grants of the user.** They act as the bridge's Iggy user for
+  every client, so any client that signs in reads and writes what that user can. The gateway checks
+  what Iggy grants the principal before admin requests, the requests of a consumer group and
+  `OffsetCommit`. [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#permission-checks) lists them.
 
 ### ACLs
 
