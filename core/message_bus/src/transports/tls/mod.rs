@@ -17,11 +17,12 @@
 
 //! Shared TLS plumbing for the in-process TCP-TLS and WSS transports.
 //!
-//! Hosts the credentials newtypes, PEM loaders, and the idempotent
-//! rustls/aws-lc-rs crypto provider initializer. The hand-rolled
-//! `UnbufferedConnection` driver was retired in favour of `compio-tls`;
-//! the per-transport handshake + steady-state pump now lives directly
-//! in `transports/tcp_tls.rs` and `transports/wss.rs`.
+//! Hosts the credentials newtypes, PEM loaders, the idempotent
+//! rustls/aws-lc-rs crypto provider initializer, and the read and write
+//! buffers of a TLS stream. The hand-rolled `UnbufferedConnection` driver
+//! was retired in favour of `compio-tls`; the per-transport handshake +
+//! steady-state pump now lives directly in `transports/tcp_tls.rs` and
+//! `transports/wss.rs`.
 //!
 //! # Why an explicit `install_default_crypto_provider`
 //!
@@ -34,6 +35,8 @@
 //! here is idempotent and safe under races between concurrent
 //! first-use sites.
 
+use compio::io::compat::AsyncStream;
+use compio::net::TcpStream;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -319,6 +322,21 @@ pub fn client_config_builder()
 -> Result<ConfigBuilder<rustls::ClientConfig, WantsVerifier>, rustls::Error> {
     rustls::ClientConfig::builder_with_provider(default_crypto_provider())
         .with_safe_default_protocol_versions()
+}
+
+/// Size of the read buffer and of the write buffer between a TLS stream and
+/// its socket.
+///
+/// A full TLS record has 16 KiB. With the 8 KiB default of compio, every
+/// record costs one socket write and two reads. Every TCP-TLS and WSS client
+/// connection and every replica link with TLS allocates both buffers before
+/// its handshake and keeps them until it closes, so it holds up to 128 KiB
+/// after a burst.
+const TLS_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Put the read and write buffers of a TLS stream around its socket.
+pub(crate) fn with_tls_buffers(stream: TcpStream) -> AsyncStream<TcpStream> {
+    AsyncStream::with_capacity(TLS_BUFFER_SIZE, stream)
 }
 
 #[cfg(test)]

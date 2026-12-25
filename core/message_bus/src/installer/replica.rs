@@ -28,10 +28,10 @@ use crate::replica::preamble::{Preamble, write_preamble};
 use crate::socket_opts::apply_replica_socket_options;
 use crate::transports::tcp::TcpTransportConn;
 use crate::transports::tcp_tls::TcpTlsTransportConn;
+use crate::transports::tls::with_tls_buffers;
 use crate::transports::{ActorContext, TransportConn};
 use crate::{IggyMessageBus, ReplicaHandshakeDoneFn, ReplicaLinkId};
 use async_channel::Receiver;
-use compio::io::compat::AsyncStream;
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::net::TcpStream;
 use compio::runtime::JoinHandle;
@@ -168,7 +168,7 @@ pub fn install_replica_inbound(
                         // then convert into the compio TlsStream the pump runs
                         // on via compio-tls's public From impls.
                         let tls_stream = futures_rustls::TlsAcceptor::from(Arc::clone(&tls.server))
-                            .accept(Box::pin(AsyncStream::new(stream)))
+                            .accept(Box::pin(with_tls_buffers(stream)))
                             .await
                             .map_err(|e| warn!(peer = %peer, "replica TLS accept failed: {e}"))?;
                         if !tls.certificate_matches_slot(
@@ -354,7 +354,7 @@ pub fn install_replica_outbound(
                         // see the inbound twin for the rationale.
                         let tls_stream =
                             futures_rustls::TlsConnector::from(Arc::clone(&tls.client))
-                                .connect(peer_name, Box::pin(AsyncStream::new(stream)))
+                                .connect(peer_name, Box::pin(with_tls_buffers(stream)))
                                 .await
                                 .map_err(
                                     |e| warn!(peer = %peer, "replica TLS connect failed: {e}"),
