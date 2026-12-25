@@ -547,6 +547,8 @@ Finish scaling before you start. A transfer uses the original membership and dis
 
 The source can have local partitions with three replicas and persisted durability for both messages and consumer offsets. Set `enabled = false` under `[encryption]` on both deployments. The supervisor rejects server-side encryption, tiered storage, geo replication and topics with a finite size or message expiry. Keep retention disabled throughout the transfer so neither cluster can trim the copied prefix.
 
+Keep `cleaner_enabled = true` under `[data_maintenance.messages]` on every source voter. Retention that ran before you disabled it can have removed a prefix on every voter, and each cleaner pass reports where the retained messages start. The deletion floor moves past that prefix only after every voter has reported. If the transfer reports `HistoryUnavailable` after retention trimmed the same prefix on every voter, wait one `interval` of `[data_maintenance.messages]` and start the transfer again.
+
 Enable `partition.validate_checksum` on every source voter. Keep the saved launch settings consistent with the running configuration. The supervisor cannot transfer stored user options. If any account has them, the source refuses capture.
 
 The supervisor transfers retained producer IDs, epochs, sequence windows, original offsets and expiry timestamps. Each partition can transfer up to 60 KiB of encoded producer state. Waiting for an idle producer does not remove its retry history. Keep each producer ID with its original writer. Stop connectors and gateways and arrange the client switch separately. Allow room for the entire retained history, new writes during the copy, the manifests and the journal.
@@ -586,7 +588,7 @@ The supervisor copies up to four partitions together. It checkpoints each partit
 
 Set `max_copy_lag_messages` to the largest total backlog you will accept before sealing. The supervisor sums the remaining messages across all partitions. The default is 1,000. Zero requires the copy to catch up completely. New writes between this check and the seal join the remaining suffix. After four passes above this limit the supervisor reports the remaining message count and exits with code 3. Reduce the producer rate and run `resume`.
 
-The supervisor compares the retained ranges on every source replica before the copy and again before sealing. If one replica lost part of the promised range, repair the replica before trying again. A `RangeConflict` during sealing triggers an abort.
+The supervisor compares the retained ranges on every source replica before the copy and again before sealing. If one replica lost part of the promised range, repair the replica before trying again. A range that every replica lost to earlier retention needs only the cleaner wait described above. A `RangeConflict` during sealing triggers an abort.
 
 Sealing pauses writes. The supervisor records a single 60-second deadline for sealing, copying the last messages, preparing the import, fencing, reading back the data and requesting the decision. A restart keeps the original deadline. At expiry the supervisor or the source primary requests an abort. A missing quorum can delay the decision or unsealing beyond the deadline.
 
