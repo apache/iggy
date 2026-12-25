@@ -1079,8 +1079,9 @@ The gauge `geo_link_pull_state` shows each partition in one state:
 An empty shadow partition starts at the first offset that the origin still holds, so a shadow of
 a topic whose retention already removed its first messages starts above zero. When the origin
 removes messages that the shadow did not pull yet, the shadow skips them: it continues at the
-first offset that the origin holds, logs the range, and counts the offsets in
-`geo_link_skipped_offsets_total`. Those offsets never hold a message in the shadow. The first
+first offset that the origin holds and, once the first batch there commits, logs the range and
+counts the offsets in `geo_link_skipped_offsets_total`, once however often the link reads them
+again. Those offsets never hold a message in the shadow. The first
 batch after the skip starts a new segment and records, under its checksum, the offset where the
 skip starts. A restart, a state transfer and a rebuild of the segment chain take the skip only
 from a segment that ends just below that offset, so a lost segment or a segment that lost its

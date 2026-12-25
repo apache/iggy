@@ -89,6 +89,11 @@ pub struct Handover {
     pub batch: FetchedBatch,
     /// Whether the shadow must skip missing offsets before this batch.
     pub gap: HandoverGap,
+    /// The ranges of the gap before the batch, to report once the batch
+    /// commits: only then does the shadow skip them. A batch that does not
+    /// commit reports none, and the read that brings it again carries them
+    /// again. Empty for a batch of the origin's bucket.
+    pub skips: Vec<Skip>,
 }
 
 /// When the partition is read next.
@@ -141,12 +146,23 @@ pub struct Probed {
 /// Offsets the shadow will never hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Skip {
+    /// The first skipped offset.
     pub from: u64,
     /// The offset after the last skipped one.
     pub to: u64,
+    /// Why the origin does not hand them over.
     pub reason: SkipReason,
 }
 
+impl Skip {
+    /// How many offsets it skips.
+    #[must_use]
+    pub const fn offsets(&self) -> u64 {
+        self.to - self.from
+    }
+}
+
+/// Why the shadow skips offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     /// The origin no longer holds them: a read from `from` came back
@@ -160,9 +176,8 @@ pub enum SkipReason {
 /// What [`PartitionFollow::on_fetched`] decided.
 #[derive(Debug)]
 pub struct Step {
+    /// The batches to append, each with the skips before it.
     pub handovers: Vec<Handover>,
-    /// Ranges skipped in the middle of the shadow's log, to report.
-    pub skips: Vec<Skip>,
     /// The offset an empty shadow starts at, when the origin no longer holds
     /// its first offsets. Not a skip: the shadow never held anything.
     pub starts_at: Option<u64>,
@@ -173,25 +188,31 @@ impl Step {
     const fn without_batches(next: NextRead) -> Self {
         Self {
             handovers: Vec::new(),
-            skips: Vec::new(),
             starts_at: None,
             next,
         }
     }
 
-    /// The offsets of [`Self::skips`].
+    /// The offsets that the handovers skip once they commit.
+    #[cfg(test)]
     #[must_use]
     pub fn skipped(&self) -> u64 {
-        self.skips.iter().map(|skip| skip.to - skip.from).sum()
+        self.handovers
+            .iter()
+            .flat_map(|handover| &handover.skips)
+            .map(Skip::offsets)
+            .sum()
     }
 }
 
 /// Offsets from `from` that the origin proved it no longer holds, up to
 /// `to`. It stands while the shadow's next offset is `from`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProvenGap {
     from: u64,
     to: u64,
+    /// Its ranges, which the batch after the gap carries.
+    skips: Vec<Skip>,
 }
 
 /// The pull of one linked shadow partition.
@@ -470,15 +491,14 @@ impl PartitionFollow {
         NextRead::AfterPause
     }
 
-    const fn resume_at(&mut self, shadow_next: u64) -> u64 {
-        match self.gap {
-            Some(gap) if gap.from == shadow_next => gap.to,
-            Some(_) => {
-                self.gap = None;
-                shadow_next
+    fn resume_at(&mut self, shadow_next: u64) -> u64 {
+        if let Some(gap) = &self.gap {
+            if gap.from == shadow_next {
+                return gap.to;
             }
-            None => shadow_next,
+            self.gap = None;
         }
+        shadow_next
     }
 
     /// Turn the records of `fetched` into the whole batches that continue
@@ -510,14 +530,15 @@ impl PartitionFollow {
         let mut skips = Skips {
             reported_to,
             empty_log: shadow_next == 0,
+            pending: self
+                .gap
+                .as_ref()
+                .map_or_else(Vec::new, |gap| gap.skips.clone()),
             step: Step::without_batches(NextRead::Now),
         };
         let mut log_next = shadow_next;
         let mut cursor = shadow_next;
         let mut broke = false;
-        // The skip before the first handover, which stands while that
-        // handover does not commit.
-        let mut leading = None;
         for batch in whole {
             let (first, end) = (batch.first_offset(), batch.end_offset());
             if end <= cursor {
@@ -550,18 +571,11 @@ impl PartitionFollow {
                 continue;
             }
             let gap = if cursor > log_next {
-                if log_next == shadow_next {
-                    leading = Some(ProvenGap {
-                        from: shadow_next,
-                        to: cursor,
-                    });
-                }
                 HandoverGap::AfterGap { from: log_next }
             } else {
                 HandoverGap::Next
             };
-            skips.step.handovers.push(Handover { batch, gap });
-            skips.empty_log = false;
+            skips.hand_over(batch, gap);
             log_next = end;
             cursor = end;
         }
@@ -572,28 +586,31 @@ impl PartitionFollow {
         }
         // A gap that the origin proved stays remembered while the shadow's
         // next offset is its `from`, see `resume_at`, so the next read starts
-        // past it and does not count its skip a second time. Of the gaps of
-        // this step that is the one after the last handover, which stands
-        // once the handovers commit, or else the one before the first, which
-        // stands while it does not commit.
+        // past it and the batch after it carries its skips. A gap after the
+        // last handover replaces the one this step resumed past, which
+        // otherwise stays while its batch does not commit.
         if cursor > log_next {
             self.gap = Some(ProvenGap {
                 from: log_next,
                 to: cursor,
+                skips: skips.pending,
             });
-        } else if leading.is_some() {
-            self.gap = leading;
         }
         skips.step
     }
 }
 
-/// The skips of one step, each offset reported once across steps.
+/// The skips of one step. Each range is proven once while its gap stands,
+/// and goes with the batch after it.
 struct Skips {
-    /// Offsets below it were reported by an earlier step.
+    /// Offsets below it need no report: the shadow holds them, `pending`
+    /// has them, or an empty shadow starts past them.
     reported_to: u64,
     /// The shadow holds nothing and no batch was handed over yet.
     empty_log: bool,
+    /// The skips since the last handover, starting with those of the gap
+    /// the step resumed past.
+    pending: Vec<Skip>,
     step: Step,
 }
 
@@ -607,8 +624,17 @@ impl Skips {
         if self.empty_log {
             self.step.starts_at = Some(to);
         } else {
-            self.step.skips.push(Skip { from, to, reason });
+            self.pending.push(Skip { from, to, reason });
         }
+    }
+
+    fn hand_over(&mut self, batch: FetchedBatch, gap: HandoverGap) {
+        self.step.handovers.push(Handover {
+            batch,
+            gap,
+            skips: std::mem::take(&mut self.pending),
+        });
+        self.empty_log = false;
     }
 }
 

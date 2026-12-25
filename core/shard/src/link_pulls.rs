@@ -80,7 +80,7 @@ use iggy_binary_protocol::PrepareHeader;
 
 pub use bucket::PeerBucket;
 pub(crate) use follow::PullState;
-pub use follow::{Handover, HandoverGap};
+pub use follow::{Handover, HandoverGap, Skip, SkipReason};
 
 // A fetched batch becomes a linked request in place: the request header
 // goes into the room in front of the batch.
@@ -200,6 +200,8 @@ pub struct Proposed {
     pub origin_timestamp: u64,
     /// Encoded length of the batch in bytes.
     pub bytes: u64,
+    /// The skips of the batch's handover, which count once it commits.
+    pub skips: Vec<Skip>,
     /// Resolves when the partition answers the proposed append.
     pub reply: consensus::Receiver<Message<ReplyHeader>>,
 }
@@ -508,14 +510,15 @@ where
                     HandoverGap::AfterGap { .. } | HandoverGap::Next => LinkedGap::Refuse,
                 }
             };
-            let end_offset = handover.batch.end_offset();
-            let origin_timestamp = handover.batch.header().base_timestamp;
-            let bytes = handover.batch.bytes().len() as u64;
+            let Handover { batch, skips, .. } = handover;
+            let end_offset = batch.end_offset();
+            let origin_timestamp = batch.header().base_timestamp;
+            let bytes = batch.bytes().len() as u64;
             let Ok(request) = linked_request_in(
                 namespace,
                 created_revision,
                 metadata_op,
-                handover.batch.into_buffer(),
+                batch.into_buffer(),
             ) else {
                 break Some(HandoverStop::Malformed);
             };
@@ -532,6 +535,7 @@ where
                 end_offset,
                 origin_timestamp,
                 bytes,
+                skips,
                 reply,
             });
         };

@@ -271,7 +271,8 @@ impl CatchUp {
 
 impl SegmentRead {
     /// The batches of `taken` as handovers: the first after the gap the
-    /// read names, the others each at the end of the one before.
+    /// read names, the others each at the end of the one before. A gap that
+    /// the origin's segment marks is not reported as a skip.
     #[must_use]
     pub fn handovers(&self, taken: Vec<FetchedBatch>) -> Vec<Handover> {
         taken
@@ -283,6 +284,7 @@ impl SegmentRead {
                     Some(from) if position == 0 => HandoverGap::AfterGap { from },
                     _ => HandoverGap::Next,
                 },
+                skips: Vec::new(),
             })
             .collect()
     }
