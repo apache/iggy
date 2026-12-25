@@ -443,7 +443,7 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 25 adds the `geo_link` trim point, partition command kind 17 of machine 9, and the link generation of an external group's offset, which partition checkpoint format 13 carries. Revision 23 refuses that command and reads no format 13. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-25).
+Revision 25 adds the `geo_link` trim point, partition command kind 17 of machine 9, and the link generation of an external group's offset, which partition checkpoint format 13 carries. Revision 23 refuses that command and reads no format 13. A server on client protocol 0.12.8 or later commits `HistoryUnavailable` for the `CreateConsumerGroup` of a link group that names another revision of its topic, where an earlier server creates the group. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-25).
 
 Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
 

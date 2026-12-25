@@ -318,7 +318,9 @@ pub enum IggyError {
     /// the request: they drop the captured context and any position read
     /// under it, route again for the current context, and send new work. A
     /// `DeleteSegments` that meets a recreated partition answers
-    /// [`Self::PartitionHistoryChanged`] instead.
+    /// [`Self::PartitionHistoryChanged`] instead. A `CreateConsumerGroup`
+    /// that names a topic revision commits this when the topic of its id is
+    /// another incarnation.
     #[error("The partition history is no longer available; this request cannot execute again")]
     HistoryUnavailable = 87,
     /// A committed lifecycle operation on the same stream or topic is still in

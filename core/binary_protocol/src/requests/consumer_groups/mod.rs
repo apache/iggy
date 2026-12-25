@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-/// `CreateConsumerGroup`, code 602.
+/// `CreateConsumerGroup`, code 602, also in the form that a peer cluster's
+/// link sends for its link group.
 pub mod create_consumer_group;
 /// `DeleteConsumerGroup`, code 603.
 pub mod delete_consumer_group;
@@ -30,7 +31,7 @@ pub mod leave_consumer_group;
 /// `SyncConsumerGroup`, code 606: a member reads its partition assignment.
 pub mod sync_consumer_group;
 
-pub use create_consumer_group::CreateConsumerGroupRequest;
+pub use create_consumer_group::{CreateConsumerGroupRequest, CreateLinkGroupRequest};
 pub use delete_consumer_group::DeleteConsumerGroupRequest;
 pub use get_consumer_group::GetConsumerGroupRequest;
 pub use get_consumer_groups::GetConsumerGroupsRequest;

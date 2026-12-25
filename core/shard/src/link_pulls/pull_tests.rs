@@ -31,7 +31,15 @@ use iggy_binary_protocol::codes::{
     GET_PARTITION_EPOCH_ROUTE_CODE, POLL_MESSAGES_CODE,
 };
 use iggy_binary_protocol::consensus::Operation;
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::consumer_groups::{
+    CreateConsumerGroupRequest, CreateLinkGroupRequest,
+};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
+use iggy_binary_protocol::requests::streams::CreateStreamRequest;
+use iggy_binary_protocol::requests::topics::{
+    CreateTopicRequest, CreateTopicWithAssignmentsRequest, DeleteTopicRequest,
+};
 use iggy_binary_protocol::responses::messages::fetch_messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
 };
@@ -44,13 +52,20 @@ use iggy_binary_protocol::responses::system::get_cluster_identity::{
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
 use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, pack_protocol_version};
 use iggy_binary_protocol::{
-    PartitionContext, RequestHeader, STATUS_OK, WireDecode, WireEncode, WireName,
+    Command, HEADER_SIZE, PartitionContext, PrepareHeader, RequestHeader, STATUS_OK, WireDecode,
+    WireEncode, WireIdentifier, WireName, WireOptions,
 };
-use iggy_common::{Credentials, Identifier, IggyError};
+use iggy_common::{
+    Credentials, Either, GeoMode, Identifier, IggyError, TopicCreateOptions, TopicType,
+    link_group_name,
+};
 use message_bus::Shutdown;
-use metadata::stm::stream::LinkedShadowSource;
+use metadata::stm::State;
+use metadata::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
+use metadata::stm::stream::{LinkedShadowSource, Streams, StreamsInner};
 use peer_link::testing::{Answer, FakePeer, Request, TEST_USER};
 use secrecy::SecretString;
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
 use super::task::{FencedKey, TopicKey, TopicMembers, TopicPull};
@@ -596,6 +611,322 @@ async fn given_an_origin_that_refuses_to_create_the_link_group_when_storing_the_
         LinkState::Connected,
         "the pulls go on, so the link is not refused"
     );
+}
+
+#[compio::test]
+async fn given_an_origin_whose_topic_is_another_incarnation_when_creating_the_link_group_should_store_the_position_less_often_and_count_the_refusals()
+ {
+    let refused = refused_group_creations(IggyError::HistoryUnavailable).await;
+
+    refused.assert_backed_off();
+    assert!(
+        refused
+            .shadow
+            .metrics
+            .geo_link_refused_position_stores_value(&label_of(&refused.shadow.partition))
+            >= (REFUSED_STORES - 1) as u64,
+        "every store that waited for a refused group counts"
+    );
+}
+
+#[compio::test]
+async fn given_a_topic_replaced_before_the_link_group_is_created_when_storing_the_position_should_create_no_group_on_the_new_topic()
+ {
+    let (name, groups) = link_group_after_missing_store(true).await;
+
+    assert_eq!(name, "unrelated", "the scripted origin replaced the topic");
+    assert!(
+        !groups.contains(&link_group_name("dc-b")),
+        "the origin created the link group on a topic that only got the number of the followed \
+         one: {groups:?}"
+    );
+}
+
+#[compio::test]
+async fn given_the_followed_topic_when_the_store_finds_the_link_group_missing_should_create_it_there()
+ {
+    let (name, groups) = link_group_after_missing_store(false).await;
+
+    assert_eq!(name, "linked");
+    assert_eq!(groups, [link_group_name("dc-b")]);
+}
+
+/// Pull the linked topic of an [`OriginCatalog`] whose origin answers the
+/// first store of the position that the link group is missing, after it
+/// replaced the topic when `replace`, until the link asked it to create the
+/// group. Returns the name and the group names of the topic of that id.
+async fn link_group_after_missing_store(replace: bool) -> (String, Vec<String>) {
+    let catalog = Rc::new(OriginCatalog::with_linked_topic());
+    let incarnation = catalog.linked_incarnation();
+    let answered = Rc::new(Cell::new(false));
+    let peer = {
+        let catalog = Rc::clone(&catalog);
+        let answered = Rc::clone(&answered);
+        FakePeer::start(move |request: &Request| match request.code {
+            GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+            GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+            FETCH_MESSAGES_CODE => Some(Answer::Silent),
+            _ if request.header.operation == Operation::StoreConsumerOffset => {
+                if replace {
+                    catalog.replace_linked_topic();
+                }
+                Some(Answer::Status(IggyError::ConsumerGroupNameNotFound(
+                    link_group_name("dc-b"),
+                    Identifier::numeric(LINKED_TOPIC).unwrap(),
+                )))
+            }
+            _ if request.header.operation == Operation::CreateConsumerGroup => {
+                let answer = catalog.apply(Operation::CreateConsumerGroup, &request.payload);
+                answered.set(true);
+                Some(answer)
+            }
+            _ => None,
+        })
+        .await
+    };
+    let mut shadow = shadow_of(&peer);
+    shadow.partition.source.incarnation = incarnation;
+    shadow.next.set(15);
+    shadow.committed.set(15);
+    let shadow = Rc::new(shadow);
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    let pull = TopicPull::new(
+        Rc::clone(&shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    let waited = async {
+        while !answered.get() {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    futures::pin_mut!(running);
+    let asked = compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(waited)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
+    assert!(asked, "the link never asked the origin to create its group");
+    catalog.linked_topic_groups()
+}
+
+/// The ids of the stream and the topic that the shadow of [`shadow_of`]
+/// pulls on the origin.
+const LINKED_STREAM: u32 = 1;
+const LINKED_TOPIC: u32 = 1;
+
+/// The catalog of the origin, which applies each request as the origin's
+/// replicas apply the committed op.
+struct OriginCatalog {
+    streams: Streams,
+    op: Cell<u64>,
+    replaced: Cell<bool>,
+}
+
+impl OriginCatalog {
+    /// A catalog whose stream [`LINKED_STREAM`] holds the `geo_link` topic
+    /// [`LINKED_TOPIC`] beside a normal one.
+    fn with_linked_topic() -> Self {
+        let catalog = Self {
+            streams: StreamsInner::new().into(),
+            op: Cell::new(0),
+            replaced: Cell::new(false),
+        };
+        for name in ["other", "orders"] {
+            let _: u64 = catalog.commit(
+                Operation::CreateStream,
+                &CreateStreamRequest {
+                    name: WireName::new(name).unwrap(),
+                    options: WireOptions::empty(),
+                },
+            );
+        }
+        let geo_link = TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            geo_mode: Some(GeoMode::GeoLink),
+            ..TopicCreateOptions::default()
+        };
+        catalog.create_topic("first", WireOptions::empty());
+        catalog.create_topic("linked", geo_link.to_wire().unwrap());
+        catalog
+    }
+
+    /// The revision that every partition of the linked topic carries.
+    fn linked_incarnation(&self) -> u64 {
+        self.streams.read(|inner| {
+            inner.items[LINKED_STREAM as usize].topics[LINKED_TOPIC as usize].partitions[0]
+                .created_revision
+        })
+    }
+
+    /// Delete the linked topic, then create a normal topic that takes its
+    /// number. Only the first call replaces it.
+    fn replace_linked_topic(&self) {
+        if self.replaced.replace(true) {
+            return;
+        }
+        let deleted = self.commit(
+            Operation::DeleteTopic,
+            &DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(LINKED_STREAM),
+                topic_id: WireIdentifier::numeric(LINKED_TOPIC),
+            },
+        );
+        let completion = LifecycleCompletion {
+            topic_id: LINKED_TOPIC,
+            partition_id: 0,
+            partition_op: 1,
+        };
+        let _: u64 = self.commit(
+            Operation::CompleteLifecycle,
+            &CompleteLifecycleRequest::new(deleted, LINKED_STREAM, vec![completion]).unwrap(),
+        );
+        self.create_topic("unrelated", WireOptions::empty());
+    }
+
+    /// The name and the group names of the topic [`LINKED_TOPIC`].
+    fn linked_topic_groups(&self) -> (String, Vec<String>) {
+        self.streams.read(|inner| {
+            let topic = &inner.items[LINKED_STREAM as usize].topics[LINKED_TOPIC as usize];
+            let groups = topic
+                .consumer_groups
+                .values()
+                .map(|group| group.name.to_string())
+                .collect();
+            (topic.name.to_string(), groups)
+        })
+    }
+
+    fn create_topic(&self, name: &str, options: WireOptions) {
+        let _: u64 = self.commit(
+            Operation::CreateTopicWithAssignments,
+            &CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(LINKED_STREAM),
+                    partitions_count: 1,
+                    name: WireName::new(name).unwrap(),
+                    options,
+                },
+                derived_options: WireOptions::empty(),
+                partitions: vec![CreatedPartitionAssignment {
+                    partition_id: 0,
+                    consensus_group_id: 100 + self.op.get(),
+                    initial_view: 0,
+                    members: Vec::new(),
+                }],
+                initial_segments_count: 1,
+            },
+        );
+    }
+
+    /// Apply `request` as the op after the last one, which must commit, and
+    /// return its op.
+    fn commit(&self, operation: Operation, request: &impl WireEncode) -> u64 {
+        let answer = self.apply(operation, &request.to_bytes());
+        assert!(
+            matches!(answer, Answer::Committed(..)),
+            "{operation:?} did not commit"
+        );
+        self.op.get()
+    }
+
+    /// Apply the body `body` of `operation` as the op after the last one,
+    /// and answer as the origin answers its client.
+    fn apply(&self, operation: Operation, body: &[u8]) -> Answer {
+        let op = self.op.get() + 1;
+        self.op.set(op);
+        let size = HEADER_SIZE + body.len();
+        let mut prepare = Message::<PrepareHeader>::new(size).transmute_header(
+            |_, header: &mut PrepareHeader| {
+                header.command = Command::Prepare;
+                header.operation = operation;
+                header.op = op;
+                header.timestamp = 100;
+                header.size = u32::try_from(size).unwrap();
+            },
+        );
+        prepare.as_mut_slice()[HEADER_SIZE..].copy_from_slice(body);
+        let Ok(Either::Left(reply)) = State::apply(&self.streams, prepare) else {
+            panic!("the catalog did not apply {operation:?}");
+        };
+        if reply.code == 0 {
+            Answer::Committed(op, Vec::new())
+        } else {
+            Answer::Rejected(IggyError::from_code(reply.code))
+        }
+    }
+}
+
+#[compio::test]
+async fn given_an_origin_on_the_link_generation_protocol_when_the_link_creates_its_group_should_name_the_topic_revision()
+ {
+    let body = link_group_body(LINK_GENERATION_PROTOCOL).await;
+
+    let (request, consumed) = CreateLinkGroupRequest::decode(&body).unwrap();
+    assert_eq!(consumed, body.len());
+    assert_eq!(request.group.name.as_str(), link_group_name("dc-b"));
+    assert_eq!(request.created_revision, INCARNATION);
+}
+
+#[compio::test]
+async fn given_an_origin_on_protocol_0_12_7_when_the_link_creates_its_group_should_name_no_topic_revision()
+ {
+    let body = link_group_body(pack_protocol_version(0, 12, 7)).await;
+
+    let (request, consumed) = CreateConsumerGroupRequest::decode(&body).unwrap();
+    assert_eq!(
+        consumed,
+        body.len(),
+        "a node on 0.12.7 commits a revision unchecked, and the origin checks it when it \
+         replays the op after an upgrade"
+    );
+    assert_eq!(request.name.as_str(), link_group_name("dc-b"));
+}
+
+/// The body of the `CreateConsumerGroup` that the link sends to an origin
+/// that signs it in at `protocol` and lacks the link group.
+async fn link_group_body(protocol: u32) -> Vec<u8> {
+    let peer = FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ if request.header.operation == Operation::Register => {
+            Some(Answer::Payload(signed_in_at(protocol)))
+        }
+        _ if request.header.operation == Operation::StoreConsumerOffset => {
+            Some(Answer::Status(IggyError::ConsumerGroupNameNotFound(
+                link_group_name("dc-b"),
+                Identifier::numeric(LINKED_TOPIC).unwrap(),
+            )))
+        }
+        _ if request.header.operation == Operation::CreateConsumerGroup => {
+            Some(Answer::Committed(1, Vec::new()))
+        }
+        _ => None,
+    })
+    .await;
+    let shadow = Rc::new(shadow_of(&peer));
+    shadow.next.set(15);
+    shadow.committed.set(15);
+    let asked = pull_while(&shadow, async {
+        while peer
+            .with_operation(Operation::CreateConsumerGroup)
+            .is_empty()
+        {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(asked, "the link never asked the origin to create its group");
+    peer.with_operation(Operation::CreateConsumerGroup)[0]
+        .payload
+        .clone()
 }
 
 #[compio::test]

@@ -21,7 +21,9 @@
 )]
 
 use super::*;
-use crate::stm::consumer_group::JoinConsumerGroupRequest;
+use crate::stm::consumer_group::{
+    CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest, JoinConsumerGroupRequest,
+};
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
 use crate::stm::result::{
     CreatePartitionsResult, CreateStreamResult, CreateTopicResult, DeletePartitionsResult,
@@ -1831,10 +1833,13 @@ fn given_a_retired_origin_when_cleanup_remove_ops_apply_should_allow_them() {
 #[test]
 fn given_a_shadow_topic_when_a_client_creates_a_group_should_accept_it() {
     let (mut inner, stream_id) = shadowed();
-    let create = CreateConsumerGroupRequest {
-        stream_id: wire_id(stream_id),
-        topic_id: wire_id(PEER_TOPIC),
-        name: name("readers"),
+    let create = ReplicatedCreateConsumerGroupRequest {
+        request: CreateConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            name: name("readers"),
+        },
+        created_revision: None,
     };
     assert_eq!(apply(&mut inner, 4, &create).code, 0);
     let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
@@ -2286,10 +2291,13 @@ fn given_a_retired_detached_or_stale_target_when_growing_should_change_nothing()
 #[test]
 fn given_a_pending_group_deletion_when_the_peer_grows_should_defer_the_growth() {
     let (mut inner, stream_id) = shadowed();
-    let create = CreateConsumerGroupRequest {
-        stream_id: wire_id(stream_id),
-        topic_id: wire_id(PEER_TOPIC),
-        name: name("readers"),
+    let create = ReplicatedCreateConsumerGroupRequest {
+        request: CreateConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            name: name("readers"),
+        },
+        created_revision: None,
     };
     assert_eq!(apply(&mut inner, 4, &create).code, 0);
     let delete = DeleteConsumerGroupRequest {
@@ -2310,10 +2318,13 @@ fn given_a_pending_group_deletion_when_the_peer_grows_should_defer_the_growth() 
 #[test]
 fn given_a_group_on_a_shadow_topic_when_its_peer_grows_should_assign_the_new_partitions() {
     let (mut inner, stream_id) = shadowed();
-    let create = CreateConsumerGroupRequest {
-        stream_id: wire_id(stream_id),
-        topic_id: wire_id(PEER_TOPIC),
-        name: name("readers"),
+    let create = ReplicatedCreateConsumerGroupRequest {
+        request: CreateConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            name: name("readers"),
+        },
+        created_revision: None,
     };
     assert_eq!(apply(&mut inner, 4, &create).code, 0);
     let join = JoinConsumerGroupRequest {

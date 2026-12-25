@@ -49,10 +49,11 @@ use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use iggy_binary_protocol::codes::{
-    CREATE_CONSUMER_GROUP_CODE, GET_PARTITION_END_CODE, POLL_MESSAGES_CODE,
-    STORE_CONSUMER_OFFSET_CODE,
+    GET_PARTITION_END_CODE, POLL_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
-use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
+use iggy_binary_protocol::requests::consumer_groups::{
+    CreateConsumerGroupRequest, CreateLinkGroupRequest,
+};
 use iggy_binary_protocol::requests::consumer_offsets::store_consumer_offset::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::requests::messages::poll_messages::PollMessagesRequest;
 use iggy_binary_protocol::requests::partitions::GetPartitionEndRequest;
@@ -1735,7 +1736,21 @@ impl<L: LinkedLogs> TopicPull<L> {
                 if !pulled.pacer.on_refused(Instant::now()) {
                     return;
                 }
-                if is_refused_generation(&error) {
+                if matches!(error, LinkError::Fenced) {
+                    warn!(
+                        target: "shard",
+                        origin = %self.key.origin,
+                        group = %self.group,
+                        namespace_raw = pulled.member.namespace.inner(),
+                        offset,
+                        %error,
+                        "the origin refuses to store the position of the linked shadow partition: \
+                         its partition is another incarnation than the one that the link pulls, \
+                         as after the topic was deleted and created again there. The link \
+                         stores the position less often, and the read that the origin fences \
+                         next ends the pull of the partition"
+                    );
+                } else if is_refused_generation(&error) {
                     warn!(
                         target: "shard",
                         origin = %self.key.origin,
@@ -1776,8 +1791,8 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    /// Create this cluster's link group on the origin's topic. The next
-    /// store goes after it.
+    /// Create this cluster's link group on the origin's topic of the
+    /// incarnation that the pull follows. The next store goes after it.
     fn create_group(&mut self) {
         if self.creating_group {
             return;
@@ -1789,19 +1804,18 @@ impl<L: LinkedLogs> TopicPull<L> {
         let links = self.logs.peer_links();
         let origin = self.key.origin.clone();
         let cluster_uid = self.cluster_uid;
-        let request = CreateConsumerGroupRequest {
-            stream_id: self.peer_stream_id(),
-            topic_id: self.peer_topic_id(),
-            name,
+        let request = CreateLinkGroupRequest {
+            group: CreateConsumerGroupRequest {
+                stream_id: self.peer_stream_id(),
+                topic_id: self.peer_topic_id(),
+                name,
+            },
+            created_revision: self.key.incarnation,
         };
         self.events.push(Box::pin(async move {
             let result = match links.verified(&origin).await {
                 Ok(link) if link.cluster_uid() == cluster_uid => {
-                    match link
-                        .checked_link()
-                        .send(CREATE_CONSUMER_GROUP_CODE, &request)
-                        .await
-                    {
+                    match link.checked_link().create_link_group(&request).await {
                         Err(LinkError::Rejected(IggyError::ConsumerGroupNameAlreadyExists(..))) => {
                             Ok(())
                         }
@@ -1843,16 +1857,30 @@ impl<L: LinkedLogs> TopicPull<L> {
                 "the link could not create its group on the origin"
             );
         } else if self.group_refusals.due(Instant::now()) {
-            warn!(
-                target: "shard",
-                origin = %self.key.origin,
-                group = %self.group,
-                %error,
-                "the origin refuses to create the link group, so it stores no position of the \
-                 linked shadow topic and its retention does not hold what this cluster did not \
-                 pull yet. The pulls go on, and the link stores the positions less often until \
-                 the origin takes them: the error names what to change on the origin"
-            );
+            if matches!(error, LinkError::Fenced) {
+                warn!(
+                    target: "shard",
+                    origin = %self.key.origin,
+                    group = %self.group,
+                    %error,
+                    "the origin refuses to create the link group: its topic of that id is another \
+                     incarnation than the one that the link pulls, as after the topic was \
+                     deleted and created again there. The link stores the positions less often, \
+                     and the read that the origin fences next ends the pull of the topic"
+                );
+            } else {
+                warn!(
+                    target: "shard",
+                    origin = %self.key.origin,
+                    group = %self.group,
+                    %error,
+                    "the origin refuses to create the link group, so it stores no position of \
+                     the linked shadow topic and its retention does not hold what this cluster \
+                     did not pull yet. The pulls go on, and the link stores the positions less \
+                     often until the origin takes them: the error names what to change on the \
+                     origin"
+                );
+            }
         }
     }
 
@@ -1947,13 +1975,14 @@ const fn is_refused_generation(error: &LinkError) -> bool {
 }
 
 /// Whether the origin refused a store of the position, or the creation of
-/// the link group, for the request itself, as at its limit of offsets or
-/// for a grant that the link's user lacks, and would refuse it again. The
-/// answers on which the link starts a new session are no such refusal.
+/// the link group, for the request itself, as at its limit of offsets, for
+/// a grant that the link's user lacks or for a topic of another incarnation
+/// than the one that the link pulls, and would refuse it again. The answers
+/// on which the link starts a new session are no such refusal.
 pub(super) const fn is_refused_store(error: &LinkError) -> bool {
     matches!(
         error,
-        LinkError::Rejected(_) | LinkError::Permission(IggyError::Unauthorized)
+        LinkError::Rejected(_) | LinkError::Permission(IggyError::Unauthorized) | LinkError::Fenced
     ) && !matches!(
         error,
         LinkError::Rejected(IggyError::InvalidSession(_) | IggyError::EpochRoutesRequired)

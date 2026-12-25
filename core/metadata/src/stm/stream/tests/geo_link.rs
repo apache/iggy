@@ -19,9 +19,12 @@
 //! peer's topic keeps, and the peers' positions hold the origin's topic.
 
 use super::*;
+use crate::stm::result::CreateConsumerGroupResult;
 use crate::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name};
 use crate::stm::stream::{GeoLinkHolder, LinkedShadowSource};
-use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
+use iggy_binary_protocol::requests::consumer_groups::{
+    CreateConsumerGroupRequest, CreateLinkGroupRequest,
+};
 use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_common::{TopicCreateOptions, TopicType, link_group_name};
 
@@ -202,10 +205,13 @@ fn link_origin_topics(groups: &[&str]) -> StreamsInner {
     }
     for topic in ["linked", "plain"] {
         for group in groups {
-            let create = CreateConsumerGroupRequest {
-                stream_id: WireIdentifier::numeric(0),
-                topic_id: WireIdentifier::named(topic).unwrap(),
-                name: WireName::new(*group).unwrap(),
+            let create = ReplicatedCreateConsumerGroupRequest {
+                request: CreateConsumerGroupRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::named(topic).unwrap(),
+                    name: WireName::new(*group).unwrap(),
+                },
+                created_revision: None,
             };
             assert_eq!(apply_at(&mut inner, 3, &create), 0);
         }
@@ -443,4 +449,80 @@ fn given_a_linked_shadow_when_its_peer_grows_should_pull_the_added_partitions_un
             .expect("the link pulls every partition");
         assert_eq!(source.incarnation, 41, "partition {partition_id}");
     }
+}
+
+/// The id of the topic `name` of stream 0.
+fn topic_named(inner: &StreamsInner, name: &str) -> usize {
+    inner.items[0]
+        .topics
+        .iter()
+        .find(|(_, topic)| &*topic.name == name)
+        .unwrap()
+        .0
+}
+
+fn group_names(inner: &StreamsInner, topic_id: usize) -> Vec<String> {
+    inner.items[0].topics[topic_id]
+        .consumer_groups
+        .values()
+        .map(|group| group.name.to_string())
+        .collect()
+}
+
+/// The request of `PEER`'s link that creates its group on the topic
+/// `topic_id` of the revision `created_revision`, as the origin's replicas
+/// decode it from the link's bytes.
+fn link_group_request(
+    topic_id: usize,
+    created_revision: u64,
+) -> ReplicatedCreateConsumerGroupRequest {
+    let request = CreateLinkGroupRequest {
+        group: CreateConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(u32::try_from(topic_id).unwrap()),
+            name: WireName::new(link_group_name(PEER)).unwrap(),
+        },
+        created_revision,
+    };
+    ReplicatedCreateConsumerGroupRequest::decode_from(&request.to_bytes()).unwrap()
+}
+
+#[test]
+fn given_a_link_group_request_of_another_topic_revision_when_applied_should_refuse_it_and_create_no_group()
+ {
+    let mut inner = link_origin_topics(&[]);
+    let linked = topic_named(&inner, "linked");
+    let plain = topic_named(&inner, "plain");
+    let incarnation = inner.items[0].topics[linked].partitions[0].created_revision;
+    let plain_revision = inner.items[0].topics[plain].partitions[0].created_revision;
+    let refused = u32::from(CreateConsumerGroupResult::HistoryUnavailable);
+
+    assert_eq!(
+        apply_at(&mut inner, 4, &link_group_request(linked, incarnation + 1)),
+        refused,
+        "a geo_link topic created again under the id has another incarnation"
+    );
+    assert_eq!(
+        apply_at(&mut inner, 5, &link_group_request(plain, plain_revision)),
+        refused,
+        "a normal topic that took the id of a geo_link topic has no incarnation"
+    );
+
+    assert_eq!(group_names(&inner, linked), Vec::<String>::new());
+    assert_eq!(group_names(&inner, plain), Vec::<String>::new());
+    assert_eq!(inner.catalog_counts.consumer_groups, 0);
+}
+
+#[test]
+fn given_a_link_group_request_of_the_topic_revision_when_applied_should_create_the_group() {
+    let mut inner = link_origin_topics(&[]);
+    let linked = topic_named(&inner, "linked");
+    let incarnation = inner.items[0].topics[linked].partitions[0].created_revision;
+
+    assert_eq!(
+        apply_at(&mut inner, 4, &link_group_request(linked, incarnation)),
+        0
+    );
+
+    assert_eq!(group_names(&inner, linked), vec![link_group_name(PEER)]);
 }

@@ -47,7 +47,7 @@ use iggy_binary_protocol::primitives::metadata_changes::{
 };
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::consumer_groups::{
-    CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
+    CreateConsumerGroupRequest as WireCreateConsumerGroupRequest, DeleteConsumerGroupRequest,
 };
 use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
 use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CONSUMER_GROUP_OWNERS_MAX;
@@ -578,6 +578,41 @@ const fn admits_consumer_group(live_groups: usize) -> bool {
     live_groups < CONSUMER_GROUP_OWNERS_MAX as usize
 }
 
+/// Replicated `CreateConsumerGroup`.
+///
+/// A client names the stream, the topic and the group. A peer cluster's link
+/// also names the revision of the topic, see
+/// [`iggy_binary_protocol::requests::consumer_groups::CreateLinkGroupRequest`],
+/// and the apply creates no group on a topic of another revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateConsumerGroupRequest {
+    /// The request without the revision.
+    pub request: WireCreateConsumerGroupRequest,
+    /// The incarnation of the topic, which every partition of a geo topic
+    /// carries. `None` creates the group on the topic that has the id now.
+    pub created_revision: Option<u64>,
+}
+
+impl WireDecode for CreateConsumerGroupRequest {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), iggy_binary_protocol::WireError> {
+        let (request, mut pos) = WireCreateConsumerGroupRequest::decode(buf)?;
+        // A committed op that fails to decode stops the replica, and a build
+        // without the revision ignores every byte after the name, so a part
+        // of a revision names none.
+        let created_revision = read_u64_le(buf, pos).ok();
+        if created_revision.is_some() {
+            pos += size_of::<u64>();
+        }
+        Ok((
+            Self {
+                request,
+                created_revision,
+            },
+            pos,
+        ))
+    }
+}
+
 impl StateHandler for CreateConsumerGroupRequest {
     type State = StreamsInner;
     #[expect(
@@ -589,19 +624,16 @@ impl StateHandler for CreateConsumerGroupRequest {
         state: &mut StreamsInner,
         _timestamp: iggy_common::IggyTimestamp,
     ) -> ApplyReply {
+        let request = &self.request;
         // A missing parent is a committed rejection, mirroring `CreateTopic`
         // on a missing stream. Resolve level by level so the error names the
         // level that missed.
-        let Some(stream_id) = state.resolve_stream_id(&self.stream_id) else {
+        let Some(stream_id) = state.resolve_stream_id(&request.stream_id) else {
             return ApplyReply::err(CreateConsumerGroupResult::StreamNotFound);
         };
-        let Some(topic_id) = state.resolve_topic_id(stream_id, &self.topic_id) else {
+        let Some(topic_id) = state.resolve_topic_id(stream_id, &request.topic_id) else {
             return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
         };
-        if state.lifecycle_blocks_consumer(stream_id, topic_id, None) {
-            return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
-        }
-
         let Some(committed_topic) = state
             .items
             .get(stream_id)
@@ -609,7 +641,18 @@ impl StateHandler for CreateConsumerGroupRequest {
         else {
             return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
         };
-        let name: Arc<str> = Arc::from(self.name.as_str());
+        // A link names the topic by its id, which a delete and a create can
+        // give to another topic before this applies.
+        if self
+            .created_revision
+            .is_some_and(|revision| committed_topic.incarnation() != Some(revision))
+        {
+            return ApplyReply::err(CreateConsumerGroupResult::HistoryUnavailable);
+        }
+        if state.lifecycle_blocks_consumer(stream_id, topic_id, None) {
+            return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
+        }
+        let name: Arc<str> = Arc::from(request.name.as_str());
         // Per-(stream,topic) name uniqueness. A same-name group already exists:
         // do NOT supersede it -- removing it would drop a live group along with
         // its members and their assignments, and the ejected members would
@@ -649,7 +692,7 @@ impl StateHandler for CreateConsumerGroupRequest {
                     &WireMetadataChange::ConsumerGroupCreated(WireConsumerGroupCreatedBody {
                         topic,
                         group_id,
-                        name: self.name.clone(),
+                        name: request.name.clone(),
                         consumer_groups_count,
                     }),
                     change_actor(&state.apply_context),
@@ -666,7 +709,7 @@ impl StateHandler for CreateConsumerGroupRequest {
                         id: group_id,
                         partitions_count,
                         members_count: 0,
-                        name: self.name.clone(),
+                        name: request.name.clone(),
                     },
                     members: Vec::new(),
                 }
