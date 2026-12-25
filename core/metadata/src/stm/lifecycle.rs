@@ -383,31 +383,34 @@ impl Streams {
         self.read(|state| state.lifecycle_blocks(stream_id, topic_id))
     }
 
-    /// Whether a delete of the consumer group itself still waits for fences.
-    /// A pending delete of its topic or stream does not count.
-    pub fn group_deletion_pending(
+    /// The id of the consumer group, and whether a delete of the group itself
+    /// still waits for fences. A pending delete of its topic or stream does not
+    /// count. One read tells both, so no delete can begin between them. `None`
+    /// if the stream, the topic or the group does not resolve.
+    pub fn resolve_group_and_deletion(
         &self,
         stream_id: &WireIdentifier,
         topic_id: &WireIdentifier,
         group_id: &WireIdentifier,
-    ) -> bool {
+    ) -> Option<(u64, bool)> {
         self.read(|state| {
             let stream_id = state.resolve_stream_id(stream_id)?;
             let topic_id = state.resolve_topic_id(stream_id, topic_id)?;
             let topic = state.items.get(stream_id)?.topics.get(topic_id)?;
             let group_id = topic.resolve_group_id(group_id)?;
-            let deleted = state
-                .lifecycle_blockers(stream_id, Some(topic_id))
-                .any(|intent| {
-                    matches!(
-                        intent.action,
-                        LifecycleAction::DeleteConsumerGroup { group_id: deleted }
-                            if u64::from(deleted) == group_id
-                    )
-                });
-            Some(deleted)
+            // Every offset write asks this, and deletes seldom wait.
+            let deleting = !state.lifecycle_intents.is_empty()
+                && state
+                    .lifecycle_blockers(stream_id, Some(topic_id))
+                    .any(|intent| {
+                        matches!(
+                            intent.action,
+                            LifecycleAction::DeleteConsumerGroup { group_id: deleted }
+                                if u64::from(deleted) == group_id
+                        )
+                    });
+            Some((group_id, deleting))
         })
-        .unwrap_or(false)
     }
 
     #[expect(
@@ -1940,11 +1943,34 @@ mod tests {
     fn given_a_pending_delete_when_asked_for_a_group_should_tell_only_the_deletion_of_that_group() {
         let streams = pending_owned_group_deletion(INTENT_OP - 1);
         let zero = WireIdentifier::numeric(0);
-        let pending = |group: &WireIdentifier| streams.group_deletion_pending(&zero, &zero, group);
+        let at = |metadata_op| ApplyContext {
+            metadata_op,
+            ..context()
+        };
+        let created = apply(
+            &streams,
+            Operation::CreateConsumerGroup,
+            &CreateConsumerGroupRequest {
+                stream_id: zero.clone(),
+                topic_id: zero.clone(),
+                name: WireName::new("another-group").unwrap(),
+            },
+            at(INTENT_OP + 1),
+        );
+        assert_eq!(created.code, 0);
+        let resolve =
+            |group: &WireIdentifier| streams.resolve_group_and_deletion(&zero, &zero, group);
 
-        assert!(pending(&WireIdentifier::named("group").unwrap()));
-        assert!(pending(&zero));
-        assert!(!pending(&WireIdentifier::named("another-group").unwrap()));
+        assert_eq!(
+            resolve(&WireIdentifier::named("group").unwrap()),
+            Some((0, true))
+        );
+        assert_eq!(resolve(&zero), Some((0, true)));
+        assert_eq!(
+            resolve(&WireIdentifier::named("another-group").unwrap()),
+            Some((1, false))
+        );
+        assert_eq!(resolve(&WireIdentifier::numeric(2)), None);
 
         let taken_over = apply(
             &streams,
@@ -1953,15 +1979,13 @@ mod tests {
                 stream_id: zero.clone(),
                 topic_id: zero.clone(),
             },
-            ApplyContext {
-                metadata_op: INTENT_OP + 1,
-                ..context()
-            },
+            at(INTENT_OP + 2),
         );
         assert_eq!(taken_over.code, 0);
-        assert!(streams.lifecycle_pending(INTENT_OP + 1));
-        assert!(
-            !pending(&zero),
+        assert!(streams.lifecycle_pending(INTENT_OP + 2));
+        assert_eq!(
+            resolve(&zero),
+            Some((0, false)),
             "the offsets of the group go with the topic, whose delete does not count"
         );
     }

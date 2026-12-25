@@ -203,8 +203,14 @@ ends in doubt, and Iggy can still run it. So the gateway sends it again until Ig
 did. When the SDK lost such a delete, the gateway deletes the group again, by numeric id, until Iggy
 answers. Each call holds its lane for at most 45 seconds. A later write on the same client first
 waits up to 45 seconds for the write in doubt to settle. A delete that still waits then is not sent,
-and its deletion answers 14. While Iggy deletes a group, an offset stored there is deleted with the
-group. That happens even after the gateway acknowledged the commit.
+and its deletion answers 14.
+
+Iggy deletes the offsets of a group with the group. An acknowledged commit goes with them in three
+cases:
+
+- A partition took the commit before the deletion reached that partition.
+- `DeleteGroups` answered 14 with its delete in doubt, and Iggy ran the delete after the commit.
+- The Iggy server is older, and does not refuse the offsets of a group that it deletes.
 
 When Iggy ends the session of the gateway, the SDK loses the commits in doubt of that session, and
 they no longer count. A partition that took such a commit before still stores it. That does no harm,

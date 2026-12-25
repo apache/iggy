@@ -118,9 +118,14 @@ fuzz_seeds! {
 
 fuzz_seeds! {
     CONSUMER_ARGS,
-    given_seed_4_when_consumers_poll_should_pass_every_floor => 4,
     // Polls below the prefix that its partition flushed out of the journal.
     given_seed_17_when_consumers_poll_should_pass_every_floor => 17,
+}
+
+fuzz_seeds! {
+    // At higher crash rates seed 4 serves one group poll or none.
+    &consumer_args("0.002", "40000"),
+    given_seed_4_when_consumers_poll_with_fewer_crashes_should_pass_every_floor => 4,
 }
 
 fuzz_seeds! {
