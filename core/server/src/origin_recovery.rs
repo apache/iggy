@@ -56,8 +56,9 @@
 //! on: a plan is the same plan of the same store, the record names this
 //! cluster, and a restore commits as a no-op.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
@@ -94,7 +95,7 @@ use shard::peer_links::PeerLinks;
 use tracing::{info, warn};
 
 use crate::shell::ServerShard;
-use link_tail::{PeerAnswer, PullError, TailChoice, TailTarget};
+use link_tail::{BrokenCopies, PeerAnswer, PullError, TailChoice, TailTarget};
 
 #[cfg(test)]
 mod leftover_tests;
@@ -112,6 +113,8 @@ pub struct OriginRecovery {
     accept_link_loss: bool,
     /// `[geo] origin`, which the retired cluster's topic objects must name.
     origin: String,
+    /// Where the pulls of earlier attempts found a peer's copy broken.
+    broken_copies: RefCell<BrokenCopies>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -323,6 +326,7 @@ impl OriginRecovery {
             adopt_unproven: geo.recover_unproven,
             accept_link_loss: geo.recover_accept_link_loss,
             origin: geo.origin.clone(),
+            broken_copies: RefCell::default(),
         })
     }
 
@@ -577,7 +581,8 @@ impl OriginRecovery {
     /// Walk the store's segments of the `geo_link` partition `prefix` of
     /// `topic` above the trim point of its manifest, and ask every linked
     /// peer what its shadow holds past them, or past the trim point when
-    /// retention removed every segment.
+    /// retention removed every segment. A peer whose copy the pull of an
+    /// earlier attempt found broken holds a gap, see [`BrokenCopies`].
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
@@ -618,6 +623,12 @@ impl OriginRecovery {
         let mut peers = Vec::new();
         for origin in links.origins() {
             let answer = link_tail::probe(links, origin, &target).await;
+            let answer = self.broken_copies.borrow_mut().judge(
+                (prefix, origin),
+                store_end,
+                answer,
+                Instant::now(),
+            );
             peers.push((origin.to_owned(), answer));
         }
         let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
@@ -643,7 +654,8 @@ impl OriginRecovery {
     /// already. The pages of a plan this one replaces are deleted. A peer
     /// whose copy breaks past what its probe read is judged again as one
     /// that holds a gap, and the tail is chosen again, or the recovery
-    /// waits with [`OriginRecoveryError::LinkTailUnavailable`].
+    /// waits with [`OriginRecoveryError::LinkTailUnavailable`]. The break
+    /// stays known to the attempts after this one, see [`BrokenCopies`].
     async fn take_linked<S: ObjectStore>(
         &self,
         (store, layout): (&S, &KeyLayout),
@@ -700,6 +712,7 @@ impl OriginRecovery {
                     {
                         Ok(tail) => tail,
                         Err(PullError::Break { first }) => {
+                            self.note_break(prefix, &peers[peer], (target.store_end, first));
                             choice = link_tail::choose_after_break(
                                 &mut peers,
                                 (peer, first, end),
@@ -745,6 +758,28 @@ impl OriginRecovery {
                 tail_from,
                 link_loss_accepted,
             });
+        }
+    }
+
+    /// The pull of the tail of `prefix` from `store_end` found the copy of
+    /// `peer`, an origin and the answer of its probe, broken at `first`.
+    fn note_break(
+        &self,
+        prefix: ObjectPrefix,
+        (origin, answer): &(String, PeerAnswer),
+        (store_end, first): (u64, u64),
+    ) {
+        if let PeerAnswer::Holds {
+            shadow: Some(shadow),
+            ..
+        } = answer
+        {
+            self.broken_copies.borrow_mut().note(
+                (prefix, origin),
+                *shadow,
+                (store_end, first),
+                Instant::now(),
+            );
         }
     }
 }
@@ -1771,6 +1806,7 @@ mod tests {
             adopt_unproven: false,
             accept_link_loss: false,
             origin: "dc-a".to_owned(),
+            broken_copies: RefCell::default(),
         };
         let cases = [
             (3, TopicGeoMode::Geo, Some(false)),

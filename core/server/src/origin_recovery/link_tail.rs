@@ -33,7 +33,8 @@
 //! then the recovery waits, unless the operator accepts the loss of what the
 //! unknown peers hold.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use iggy_binary_protocol::codes::GET_SHADOW_PARTITION_CODE;
 use iggy_binary_protocol::linked::carries_linked_flags;
@@ -41,7 +42,7 @@ use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
 use iggy_binary_protocol::responses::partitions::ShadowPartitionResponse;
 use iggy_binary_protocol::{WireConsumer, WireIdentifier};
 use iggy_common::IggyError;
-use iggy_object_store::{KeyLayout, ObjectStore, ObjectStoreError};
+use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError};
 use partitions::{TailPage, TailPageWriter};
 use peer_link::{
     AssembleError, BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedPartition,
@@ -56,6 +57,11 @@ const READ_BYTES: u32 = 4 * 1024 * 1024;
 const READ_COUNT: u32 = 100_000;
 /// The consumer the reads name. They store no offset.
 const READ_CONSUMER: u32 = 1;
+/// How long a recovery takes a peer's copy as broken where a pull found it
+/// broken, see [`BrokenCopies`]. A copy can come back whole without another
+/// sign, as when a replica of the peer whose copy is whole takes over the
+/// shadow partition, so the attempt after this long pulls again.
+const BREAK_MEMORY: Duration = Duration::from_mins(5);
 
 /// The partition of a retired `geo_link` topic whose tail a recovery reads.
 #[derive(Debug, Clone)]
@@ -185,6 +191,84 @@ pub(super) fn choose_after_break(
     peers[peer].1 = PeerAnswer::Gap { first, end };
     let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
     choose(&answers, store_end, accept_link_loss)
+}
+
+/// Where the pulls of earlier attempts found the copy of a peer's shadow
+/// broken, see [`PullError::Break`]. The probe reads only the start of a
+/// shadow, so it judges such a copy whole again, and a recovery that waits
+/// runs again at every check. Without it each attempt would read the shadow
+/// up to the same break and store it in pages, only to delete them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct BrokenCopies {
+    breaks: HashMap<(ObjectPrefix, String), KnownBreak>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KnownBreak {
+    shadow: ShadowPartition,
+    store_end: u64,
+    first: u64,
+    found_at: Instant,
+}
+
+impl BrokenCopies {
+    /// The pull of `shadow`, the shadow of `prefix` in the peer `origin`,
+    /// from `store_end` found its copy broken at `first`, at `now`.
+    pub(super) fn note(
+        &mut self,
+        (prefix, origin): (ObjectPrefix, &str),
+        shadow: ShadowPartition,
+        (store_end, first): (u64, u64),
+        now: Instant,
+    ) {
+        let _: Option<KnownBreak> = self.breaks.insert(
+            (prefix, origin.to_owned()),
+            KnownBreak {
+                shadow,
+                store_end,
+                first,
+                found_at: now,
+            },
+        );
+    }
+
+    /// `answer`, what the peer `origin` answered at `now` of its shadow of
+    /// `prefix` past `store_end`, as a gap where a pull found that copy
+    /// broken less than [`BREAK_MEMORY`] before. A break is forgotten once
+    /// the peer answers for another shadow or incarnation, once the shadow
+    /// ends at or below it, and once the store ends elsewhere, since the
+    /// copy a pull reads may be whole then.
+    pub(super) fn judge(
+        &mut self,
+        (prefix, origin): (ObjectPrefix, &str),
+        store_end: u64,
+        answer: PeerAnswer,
+        now: Instant,
+    ) -> PeerAnswer {
+        let PeerAnswer::Holds {
+            end,
+            shadow: Some(shadow),
+        } = answer
+        else {
+            return answer;
+        };
+        let key = (prefix, origin.to_owned());
+        let Some(known) = self.breaks.get(&key).copied() else {
+            return answer;
+        };
+        if known.shadow == shadow
+            && known.store_end == store_end
+            && known.first < end
+            && now.saturating_duration_since(known.found_at) < BREAK_MEMORY
+        {
+            return PeerAnswer::Gap {
+                first: known.first,
+                end,
+            };
+        }
+        let _: Option<KnownBreak> = self.breaks.remove(&key);
+        answer
+    }
 }
 
 /// Ask the peer `origin` where it holds the shadow of `target`, and where
@@ -1195,6 +1279,115 @@ mod tests {
                     end: STORE_END + 50
                 },
                 "the report names the break"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_break_an_earlier_pull_found_when_probing_again_should_judge_a_gap_and_pull_nothing()
+    {
+        let found_at = Instant::now();
+        let mut broken = BrokenCopies::default();
+        broken.note(
+            (PREFIX, "dc-b"),
+            SHADOW,
+            (STORE_END, STORE_END + 30),
+            found_at,
+        );
+        let later = found_at + Duration::from_mins(4);
+
+        let answer = broken.judge((PREFIX, "dc-b"), STORE_END, holds(STORE_END + 50), later);
+
+        assert_eq!(
+            answer,
+            PeerAnswer::Gap {
+                first: STORE_END + 30,
+                end: STORE_END + 50
+            }
+        );
+        for (accept_link_loss, expected) in
+            [(false, TailChoice::Wait), (true, TailChoice::AcceptLoss)]
+        {
+            assert_eq!(
+                choose(std::slice::from_ref(&answer), STORE_END, accept_link_loss),
+                expected,
+                "the attempt pulls no tail from a copy it knows to break"
+            );
+        }
+        assert_eq!(
+            broken.judge((PREFIX, "dc-b"), STORE_END, no_answer(), later),
+            no_answer()
+        );
+        assert_eq!(
+            broken.judge((PREFIX, "dc-b"), STORE_END, holds(STORE_END + 50), later),
+            answer,
+            "an answer that does not hold the shadow keeps the break known"
+        );
+        assert_eq!(
+            broken.judge((PREFIX, "dc-c"), STORE_END, holds(STORE_END + 50), later),
+            holds(STORE_END + 50),
+            "a break is known for the peer whose copy broke only"
+        );
+    }
+
+    #[test]
+    fn given_a_known_break_when_the_copy_may_be_whole_again_should_forget_it_and_pull_again() {
+        let found_at = Instant::now();
+        let soon = found_at + Duration::from_secs(1);
+        let recreated = ShadowPartition {
+            incarnation: SHADOW.incarnation + 1,
+            ..SHADOW
+        };
+        for (case, (store_end, answer), now) in [
+            (
+                "the break is old",
+                (STORE_END, holds(STORE_END + 50)),
+                found_at + BREAK_MEMORY,
+            ),
+            (
+                "another incarnation",
+                (
+                    STORE_END,
+                    PeerAnswer::Holds {
+                        end: STORE_END + 50,
+                        shadow: Some(recreated),
+                    },
+                ),
+                soon,
+            ),
+            (
+                "the shadow ends at the break",
+                (STORE_END, holds(STORE_END + 30)),
+                soon,
+            ),
+            (
+                "the store ends elsewhere",
+                (STORE_END + 10, holds(STORE_END + 50)),
+                soon,
+            ),
+        ] {
+            let mut broken = BrokenCopies::default();
+            broken.note(
+                (PREFIX, "dc-b"),
+                SHADOW,
+                (STORE_END, STORE_END + 30),
+                found_at,
+            );
+
+            let judged = broken.judge((PREFIX, "dc-b"), store_end, answer.clone(), now);
+
+            assert_eq!(judged, answer, "{case}");
+            assert!(
+                matches!(
+                    choose(&[judged], store_end, false),
+                    TailChoice::Pull { peer: 0, .. }
+                ),
+                "{case}: the attempt pulls the tail again"
+            );
+            assert_eq!(
+                broken.judge((PREFIX, "dc-b"), STORE_END, holds(STORE_END + 50), soon),
+                holds(STORE_END + 50),
+                "{case}: the break is forgotten"
             );
         }
     }
