@@ -219,10 +219,11 @@ class TestQuicConfig:
         assert config.validate_certificate is True
         assert config.client_rack == "zone-a"
 
-    def test_empty_client_rack_is_refused(self):
-        """Test that an empty rack fails as it does in a connection string."""
+    @pytest.mark.parametrize("client_rack", ["", " ", "\t\n"])
+    def test_blank_client_rack_is_refused(self, client_rack):
+        """Test that a blank rack fails as it does in a connection string."""
         with pytest.raises(ValueError, match="client_rack"):
-            QuicConfig(client_rack="")
+            QuicConfig(client_rack=client_rack)
 
     def test_arguments_are_keyword_only(self):
         """Test that the address cannot be passed positionally."""

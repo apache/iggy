@@ -400,7 +400,7 @@ impl TcpConfig {
             inner.nodelay = nodelay;
         }
         if let Some(client_rack) = client_rack {
-            inner.client_rack = Some(non_empty(client_rack, "client_rack")?);
+            inner.client_rack = Some(non_blank(client_rack, "client_rack")?);
         }
 
         Ok(Self {
@@ -811,7 +811,7 @@ impl QuicConfig {
             inner.validate_certificate = validate_certificate;
         }
         if let Some(client_rack) = client_rack {
-            inner.client_rack = Some(non_empty(client_rack, "client_rack")?);
+            inner.client_rack = Some(non_blank(client_rack, "client_rack")?);
         }
 
         Ok(Self {
@@ -1480,7 +1480,7 @@ impl WebSocketConfig {
             inner.tls_validate_certificate = tls_validate_certificate;
         }
         if let Some(client_rack) = client_rack {
-            inner.client_rack = Some(non_empty(client_rack, "client_rack")?);
+            inner.client_rack = Some(non_blank(client_rack, "client_rack")?);
         }
 
         Ok(Self {
@@ -1583,12 +1583,13 @@ fn optional_str_repr(value: Option<&str>) -> String {
     value.map_or_else(|| "None".to_owned(), |value| format!("{value:?}"))
 }
 
-/// The SDK refuses an empty rack in a connection string, so the keyword
-/// refuses it too rather than reading every partition from its primary.
-fn non_empty(value: String, parameter: &str) -> PyResult<String> {
-    if value.is_empty() {
+/// The SDK refuses a blank rack in a connection string and in the client, so
+/// the keyword refuses it too, as a `ValueError` here rather than an
+/// `IggyError` once the client is built.
+fn non_blank(value: String, parameter: &str) -> PyResult<String> {
+    if value.trim().is_empty() {
         return Err(PyValueError::new_err(format!(
-            "'{parameter}' must not be empty"
+            "'{parameter}' must not be empty or whitespace-only"
         )));
     }
     Ok(value)

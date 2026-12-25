@@ -38,6 +38,7 @@ from apache_iggy import (
     CommitEvery,
     CommitPolicy,
     IggyClient,
+    IggyError,
     IggyExpiry,
     PendingOperationsConfig,
     PollOptions,
@@ -225,10 +226,11 @@ class TestTcpConfig:
         assert config.nodelay is True
         assert config.client_rack == "zone-a"
 
-    def test_empty_client_rack_is_refused(self):
-        """Test that an empty rack fails as it does in a connection string."""
+    @pytest.mark.parametrize("client_rack", ["", " ", "\t\n"])
+    def test_blank_client_rack_is_refused(self, client_rack):
+        """Test that a blank rack fails as it does in a connection string."""
         with pytest.raises(ValueError, match="client_rack"):
-            TcpConfig(client_rack="")
+            TcpConfig(client_rack=client_rack)
 
     def test_arguments_are_keyword_only(self):
         """Test that the address cannot be passed positionally."""
@@ -312,6 +314,16 @@ class TestClientConstruction:
         """Test that a malformed address is rejected."""
         with pytest.raises(RuntimeError):
             IggyClient("nonsense")
+
+    @pytest.mark.parametrize("client_rack", ["", "   "])
+    def test_connection_string_with_a_blank_client_rack_raises_iggy_error(
+        self, client_rack
+    ):
+        """Test that a blank rack in a connection string fails as an IggyError."""
+        with pytest.raises(IggyError):
+            IggyClient.from_connection_string(
+                f"iggy+tcp://iggy:iggy@127.0.0.1:8090?client_rack={client_rack}"
+            )
 
     def test_negative_message_expiry_is_rejected(self):
         """Test that the negative-duration rule reaches create_topic.
