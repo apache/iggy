@@ -356,7 +356,19 @@ where
             return;
         };
         let members = built_consensus.members();
-        let durable_view = recovered_state.map(|state| (state.view, state.log_view));
+        // As the server boot restores it: views count within one configuration
+        // epoch, and a crash entering the target of a move leaves the record of
+        // the source, whose views can lie above the first view of the target.
+        let installed_epoch = built_consensus.configuration_epoch();
+        let durable_view = recovered_state
+            .filter(|state| {
+                state
+                    .configuration
+                    .as_ref()
+                    .map_or(0, |record| u64::from(record.configuration.epoch()))
+                    == installed_epoch
+            })
+            .map(|state| (state.view, state.log_view));
         // The harness's incarnation-qualified store is its initialization ledger.
         // Recovered metadata can precede the group's first materialization;
         // missing retained history alone cannot distinguish that from data loss.

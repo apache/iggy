@@ -1099,7 +1099,11 @@ mod tests {
     use metadata::ReplicaIdentity;
     use metadata::stm::cluster::{MovePhase, MoveRecord, StoredConfiguration};
     use metadata::stm::stream::Partition;
-    use partitions::{CREATED_REVISION_FILE, IggyPartitions, write_revision_record};
+    use partitions::state_machine::StateMachines;
+    use partitions::{
+        CREATED_REVISION_FILE, IggyPartition, IggyPartitions, PartitionPersistence,
+        write_revision_record,
+    };
     use server_common::Message;
     use server_common::sharding::{IggyNamespace, ShardId};
     use std::collections::BTreeMap;
@@ -1110,6 +1114,7 @@ mod tests {
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[compio::test]
     async fn given_a_copy_older_than_the_disk_when_its_initialization_is_gone_should_require_history()
@@ -1409,6 +1414,8 @@ mod tests {
     const SOURCE_VIEW: u32 = 4;
     /// The nodes of the cluster of [`retained_voter`].
     const NODES: u8 = 4;
+    /// Rounds a booted copy gets to certify its WAL and write its superblock.
+    const PERSIST_ATTEMPTS: usize = 1_000;
 
     /// A retained voter of a move writes the first view of the target group
     /// into its WAL before its superblock, which still holds the higher view
@@ -1427,7 +1434,7 @@ mod tests {
         };
         let path = preflight.partition_directory(copy.namespace);
         let source = source_superblock(topology.cluster_id);
-        crash_entering_target(&path, &copy, &source).await;
+        crash_entering_target(&path, &copy, &source, TARGET_VIEW).await;
         let mut machines = builtin_state_machines().unwrap();
         match preflight.inspect_copy(&copy, &mut machines).await {
             Ok(Verdict::Intact(_) | Verdict::Repairable(..)) => {}
@@ -1481,63 +1488,23 @@ mod tests {
             store: None,
         };
         let namespace = copy.namespace;
-        let created_revision = copy.metadata.created_revision;
-        let initialized = partition_initialization_path(&config.get_system_path(), namespace);
-        fs::create_dir_all(&initialized).unwrap();
-        write_revision_record(&initialized, CREATED_REVISION_FILE, created_revision)
-            .await
-            .unwrap();
         let path = preflight.partition_directory(namespace);
         let source = VsrState {
             adopted_view: Some(AdoptedView {
                 view: SOURCE_VIEW,
                 group: namespace.inner(),
-                partition_incarnation: created_revision,
+                partition_incarnation: copy.metadata.created_revision,
                 op_head: 0,
                 commit_max: 0,
                 headers: Vec::new(),
             }),
             ..source_superblock(topology.cluster_id)
         };
-        crash_entering_target(&path, &copy, &source).await;
-        let directory = path.to_string_lossy();
-        write_revision_record(&directory, CREATED_REVISION_FILE, created_revision)
-            .await
-            .unwrap();
-        let placement =
-            GroupPlacement::committed(&copy.metadata, copy.movement.as_ref(), NODES).unwrap();
+        crash_entering_target(&path, &copy, &source, TARGET_VIEW).await;
+        mark_initialized(&preflight, &copy).await;
         let mut machines = builtin_state_machines().unwrap();
         for boot in 1..=2 {
-            match preflight.inspect_copy(&copy, &mut machines).await {
-                Ok(Verdict::Intact(_) | Verdict::Repairable(..)) => {}
-                Ok(Verdict::AwaitingHistory(reason)) | Err(reason) => {
-                    panic!("boot {boot}: the preflight refused the copy: {reason}")
-                }
-                Ok(_) => panic!("boot {boot}: the copy was not judged on its files"),
-            }
-            let partitions = IggyPartitions::new(
-                ShardId::new(0),
-                preflight.partitions_config(&copy.runtime.topic),
-            );
-            let (loaded, _) = load_partition_or_fence(
-                PartitionLoad {
-                    config: &config,
-                    dates,
-                    namespace,
-                    partition_stats: Arc::default(),
-                    partition_metadata: &copy.metadata,
-                    topic_runtime: copy.runtime,
-                    cluster_id: topology.cluster_id,
-                    self_replica_id: 0,
-                },
-                placement,
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .unwrap_or_else(|error| panic!("boot {boot} refused the copy: {error}"));
-            let loaded = loaded.unwrap_or_else(|| panic!("boot {boot} fenced the copy"));
+            let loaded = boot_retained_voter(&preflight, &copy, &mut machines, boot).await;
             assert_eq!(loaded.consensus().adopted_view_head(), None, "boot {boot}");
             assert!(loaded.persist_superblock_if_needed().await, "boot {boot}");
         }
@@ -1546,7 +1513,7 @@ mod tests {
             replica_id: 0,
             replica_count: 3,
         };
-        let (_, recorded) = open_partition_superblock(&directory, identity, 0)
+        let (_, recorded) = open_partition_superblock(&path.to_string_lossy(), identity, 0)
             .await
             .unwrap();
         let recorded = recorded.unwrap();
@@ -1561,6 +1528,55 @@ mod tests {
                 .map(|record| record.configuration.epoch()),
             Some(ConfigurationEpoch::from(1))
         );
+    }
+
+    /// A retained voter that crashed entering the target before its WAL
+    /// certified the target view keeps the certificate of a source view above
+    /// it. Restored there, the copy would ignore the primary of the target
+    /// view and rank the source log above the target's in a view change.
+    #[compio::test]
+    async fn given_a_retained_voter_whose_wal_certifies_a_source_view_above_the_target_when_booting_should_restore_the_target_view()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (config, copy, dates) = retained_voter(root.path()).await;
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            store: None,
+        };
+        let path = preflight.partition_directory(copy.namespace);
+        let source = source_superblock(topology.cluster_id);
+        crash_entering_target(&path, &copy, &source, SOURCE_VIEW).await;
+        mark_initialized(&preflight, &copy).await;
+        let mut machines = builtin_state_machines().unwrap();
+        for boot in 1..=2 {
+            let loaded = boot_retained_voter(&preflight, &copy, &mut machines, boot).await;
+            let consensus = loaded.consensus();
+            assert_eq!(
+                (consensus.view(), consensus.log_view()),
+                (TARGET_VIEW, TARGET_VIEW),
+                "boot {boot}"
+            );
+            let mut persisted = false;
+            for _ in 0..PERSIST_ATTEMPTS {
+                persisted = loaded.persist_superblock_if_needed().await;
+                if persisted {
+                    break;
+                }
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(persisted, "boot {boot}");
+        }
+        let (wal, _) = PartitionPersistence::open(
+            &path.join(format!("prepares-{}", copy.metadata.created_revision)),
+            copy.namespace.inner(),
+            copy.metadata.created_revision,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wal.certified_log_view(), Some(TARGET_VIEW));
     }
 
     /// Node 0 of a cluster of [`NODES`], the copy of 1/1/0 that it keeps as a
@@ -1647,9 +1663,15 @@ mod tests {
     }
 
     /// Leave in `path` what a crash leaves of `copy` in node 0 of
-    /// [`retained_voter`] after it certified [`TARGET_VIEW`] in its WAL and
-    /// before its superblock replaced `source`.
-    async fn crash_entering_target(path: &Path, copy: &OwnedCopy, source: &VsrState) {
+    /// [`retained_voter`] while it entered the target: its superblock still
+    /// holds `source`, and its WAL certifies `wal_view`, [`TARGET_VIEW`] once
+    /// it certified the target and a view of the source before.
+    async fn crash_entering_target(
+        path: &Path,
+        copy: &OwnedCopy,
+        source: &VsrState,
+        wal_view: u32,
+    ) {
         let created_revision = copy.metadata.created_revision;
         fs::create_dir_all(path).unwrap();
         PingPongSuperblock::open(path)
@@ -1665,9 +1687,65 @@ mod tests {
         )
         .await
         .unwrap()
-        .certify_log_view(TARGET_VIEW, 0, 0)
+        .certify_log_view(wal_view, 0, 0)
         .await
         .unwrap();
+    }
+
+    /// Record `copy` as initialized, outside its directory and in it, as the
+    /// boot that built it did.
+    async fn mark_initialized(preflight: &Preflight<'_>, copy: &OwnedCopy) {
+        let created_revision = copy.metadata.created_revision;
+        let initialized =
+            partition_initialization_path(&preflight.config.get_system_path(), copy.namespace);
+        let path = preflight.partition_directory(copy.namespace);
+        for directory in [initialized, path.to_string_lossy().into_owned()] {
+            fs::create_dir_all(&directory).unwrap();
+            write_revision_record(&directory, CREATED_REVISION_FILE, created_revision)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Check `copy` of node 0 of [`retained_voter`] as the storage preflight
+    /// does, then load it as `boot` of the server does. Either refusing the
+    /// copy fails the test.
+    async fn boot_retained_voter(
+        preflight: &Preflight<'_>,
+        copy: &OwnedCopy,
+        machines: &mut StateMachines,
+        boot: u8,
+    ) -> IggyPartition<Rc<IggyMessageBus>> {
+        match preflight.inspect_copy(copy, machines).await {
+            Ok(Verdict::Intact(_) | Verdict::Repairable(..)) => {}
+            Ok(Verdict::AwaitingHistory(reason)) | Err(reason) => {
+                panic!("boot {boot}: the preflight refused the copy: {reason}")
+            }
+            Ok(_) => panic!("boot {boot}: the copy was not judged on its files"),
+        }
+        let partitions = IggyPartitions::new(
+            ShardId::new(0),
+            preflight.partitions_config(&copy.runtime.topic),
+        );
+        let (loaded, _) = load_partition_or_fence(
+            PartitionLoad {
+                config: preflight.config,
+                dates: preflight.dates,
+                namespace: copy.namespace,
+                partition_stats: Arc::default(),
+                partition_metadata: &copy.metadata,
+                topic_runtime: copy.runtime,
+                cluster_id: preflight.topology.cluster_id,
+                self_replica_id: 0,
+            },
+            GroupPlacement::committed(&copy.metadata, copy.movement.as_ref(), NODES).unwrap(),
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("boot {boot} refused the copy: {error}"));
+        loaded.unwrap_or_else(|| panic!("boot {boot} fenced the copy"))
     }
 
     #[compio::test]

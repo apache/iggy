@@ -530,7 +530,10 @@ where
         restore_certificate: bool,
     ) {
         if restore_certificate {
-            match persistence.certified_log_view() {
+            let certified = persistence
+                .certified_log_view()
+                .map(|view| self.certified_view_cap.map_or(view, |cap| view.min(cap)));
+            match certified {
                 Some(view) if view >= self.consensus.log_view() => {
                     if view > self.consensus.view() {
                         self.consensus.set_view(view);
@@ -1429,26 +1432,29 @@ where
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
     ///
-    /// The adopted view comes back only from a record of the configuration
-    /// epoch that consensus runs. Views count within one epoch, and a crash
-    /// while entering the target of a move leaves the record of the source,
-    /// whose adopted view can lie above the first view of the target. Kept,
-    /// it would reach the first record of the target, which then does not
-    /// decode.
+    /// Views count within one configuration epoch, and a crash while
+    /// entering the target of a move leaves the record of the source, and
+    /// possibly a WAL certificate of a source view, both of which can lie
+    /// above the first view of the target. So the adopted view comes back
+    /// only from a record of the epoch that consensus runs. Past a record of
+    /// another epoch, the WAL certificate restores no view above the one
+    /// consensus was restored at. A source view kept in the target would
+    /// reach its first record, which then does not decode, or rank the
+    /// source log above the target's in a view change.
     pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
         self.recovered_log_view = recovered.map(|state| state.log_view);
         let installed_epoch = self.consensus.configuration_epoch();
-        self.consensus.restore_adopted_view(
-            recovered
-                .filter(|state| {
-                    state
-                        .configuration
-                        .as_ref()
-                        .map_or(0, |record| u64::from(record.configuration.epoch()))
-                        == installed_epoch
-                })
-                .and_then(|state| state.adopted_view.as_ref()),
-        );
+        let installed = recovered.filter(|state| {
+            state
+                .configuration
+                .as_ref()
+                .map_or(0, |record| u64::from(record.configuration.epoch()))
+                == installed_epoch
+        });
+        self.consensus
+            .restore_adopted_view(installed.and_then(|state| state.adopted_view.as_ref()));
+        self.certified_view_cap =
+            (recovered.is_some() && installed.is_none()).then(|| self.consensus.view());
         self.superblock = Some(superblock);
         self.durable_offset_frontier
             .set(recovered.map_or(0, |state| state.offset_frontier));

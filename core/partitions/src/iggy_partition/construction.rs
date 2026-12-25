@@ -137,6 +137,7 @@ where
             pending_retry_checkpoint: None,
             materialization_missing: false,
             recovered_log_view: None,
+            certified_view_cap: None,
             pending_persisted_acks: RefCell::new(BTreeMap::new()),
             acknowledged_op: Cell::new(0),
             repair: None,
