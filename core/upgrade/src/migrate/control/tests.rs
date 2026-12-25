@@ -30,6 +30,7 @@ use tempfile::tempdir;
 use tokio::task::yield_now;
 
 mod decision;
+mod grant;
 mod keys;
 
 #[tokio::test]
@@ -274,13 +275,15 @@ async fn given_a_granted_source_when_its_journal_is_replaced_by_a_pre_reservatio
     drop(journal);
     fs::remove_dir_all(&source.journal).expect("damaged journal");
     fs::rename(&copy, &source.journal).expect("older copy");
+    let marker = grant_marker(&source.slots[0].data_directory);
     assert!(matches!(
         ensure_available(&source),
-        Err(MigrationError::SourceGranted(granted)) if granted == id
+        Err(MigrationError::GrantRecorded { id: granted, marker: ref path })
+            if granted == id && *path == marker
     ));
     assert!(matches!(
         ensure_voter_start(&source, NodeSlot(0)),
-        Err(MigrationError::SourceGranted(granted)) if granted == id
+        Err(MigrationError::GrantRecorded { id: granted, .. }) if granted == id
     ));
     fs::write(grant_marker(&source.slots[0].data_directory), b"torn").expect("damaged marker");
     assert!(matches!(
@@ -403,14 +406,28 @@ async fn given_a_denied_capture_when_aborting_should_release_both_guards_without
         IggyError::InvalidCommand,
         IggyError::ClusterHistoryFull,
         IggyError::ClusterRevisionChanged,
-        IggyError::ClusterMigrated,
     ] {
-        assert_capture_refusal_releases_guards(refusal).await;
+        let code = refusal.as_code();
+        assert!(matches!(
+            refuse_capture_and_release_guards(refusal).await,
+            MigrationError::CaptureRejected(error) if error.as_code() == code
+        ));
     }
 }
 
-async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
-    let code = refusal.as_code();
+#[tokio::test]
+async fn given_a_source_that_granted_an_earlier_migration_when_capturing_should_say_it_stays_sealed()
+ {
+    let error = refuse_capture_and_release_guards(IggyError::ClusterMigrated).await;
+    assert!(matches!(error, MigrationError::SourceMigrated));
+    let text = error.to_string();
+    assert!(text.contains("never be restored"));
+    assert!(!text.contains("start a new migration"));
+}
+
+/// Refuse the first capture with `refusal`, check that the plan closed and
+/// released both reservations, and return the error the drive reported.
+async fn refuse_capture_and_release_guards(refusal: IggyError) -> MigrationError {
     let directory = tempdir().expect("directory");
     let source = deployment(directory.path(), "source");
     let target = deployment(directory.path(), "target");
@@ -434,10 +451,9 @@ async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
         capture_failure: Some(refusal),
         ..Fake::default()
     };
-    assert!(matches!(
-        drive(&mut journal, &mut world, false).await,
-        Err(MigrationError::CaptureRejected(error)) if error.as_code() == code
-    ));
+    let error = drive(&mut journal, &mut world, false)
+        .await
+        .expect_err("refused capture");
     drop(journal);
     let (reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).unwrap();
     assert!(reopened.state().open_plan().is_none());
@@ -452,6 +468,7 @@ async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
     assert_eq!(world.captures, 1);
     ensure_available(&source).expect("source");
     ensure_available(&target).expect("target");
+    error
 }
 
 #[tokio::test]
@@ -495,15 +512,33 @@ async fn given_a_resent_capture_when_refused_by_a_catalog_change_should_keep_the
     };
     assert!(matches!(
         drive(&mut reopened, &mut resent, false).await,
-        Err(MigrationError::Client(error))
+        Err(MigrationError::CaptureHeld(error))
             if error.as_code() == IggyError::ClusterMigrationUnsupportedProfile.as_code()
     ));
     assert_eq!(resent.captures, 1);
     // Keep the plan open and both deployments reserved: releasing now could
     // strand a first copy that still commits.
     assert!(reopened.state().open_plan().is_some());
+    assert!(
+        summary(&source)
+            .unwrap()
+            .unwrap()
+            .contains("Both reservations stay held until the capture settles")
+    );
     assert!(ensure_available(&source).is_err());
     assert!(ensure_available(&target).is_err());
+    // Once the source cluster revision moves, the re-sent request can never
+    // commit, so an abort settles the capture and releases both reservations.
+    resent.capture_failure = Some(IggyError::ClusterRevisionChanged);
+    assert!(matches!(
+        drive(&mut reopened, &mut resent, true).await,
+        Err(MigrationError::CaptureRejected(
+            IggyError::ClusterRevisionChanged
+        ))
+    ));
+    assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
+    ensure_available(&source).expect("source");
+    ensure_available(&target).expect("target");
 }
 
 #[tokio::test]
@@ -645,6 +680,74 @@ async fn given_a_delivered_revocation_with_a_leftover_key_when_resuming_should_r
         !key.exists(),
         "resume should remove the leftover signing key"
     );
+}
+
+#[tokio::test]
+async fn given_an_unreachable_destination_when_closing_should_abort_without_a_revocation() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let mut world = Fake {
+        unreachable_destination: true,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Unreachable { .. })
+    ));
+    let plan = journal.state().open_plan().expect("plan");
+    assert_eq!(
+        plan.outstanding_migration().map(|intent| intent.effect),
+        Some(Effect::Close)
+    );
+    assert!(plan.dispatched_close_request().is_none());
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    let cancelled = journal.state().latest_plan().expect("plan");
+    assert_eq!(cancelled.terminal, Some(Terminal::Cancelled));
+    assert!(
+        read_revocation(journal.directory(), cancelled)
+            .expect("read")
+            .is_none()
+    );
+    assert!(!pending(&source).expect("pending"));
+}
+
+#[tokio::test]
+async fn given_a_pending_revocation_when_checking_either_deployment_should_name_it_and_resume() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    for (deployment, uid) in [
+        (&source, plan.plan.source.uid),
+        (&target, plan.plan.target.uid),
+    ] {
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).expect("lock"),
+            uid,
+        )
+        .expect("reserve");
+    }
+    // The Close is dispatched but its reply is lost, so the abort leaves a
+    // revocation pending on the destination.
+    let mut world = Fake {
+        fail: Some(Effect::Close),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    let id = journal.state().latest_plan().expect("plan").plan.id;
+    for deployment in [&source, &target] {
+        let error = ensure_available(deployment).expect_err("revocation pending");
+        assert!(matches!(
+            error,
+            MigrationError::RevocationPending { id: pending, .. } if pending == id
+        ));
+        assert!(error.to_string().contains("Run resume"));
+    }
 }
 
 #[tokio::test]
@@ -805,6 +908,7 @@ struct Fake {
     hang: Option<Effect>,
     source_only: bool,
     source_directories: Vec<PathBuf>,
+    unreachable_destination: bool,
 }
 
 impl Fake {
@@ -837,6 +941,17 @@ impl World for Fake {
     async fn capture_revision(&mut self, _plan: &Plan) -> Result<u64> {
         yield_now().await;
         Ok(self.revision)
+    }
+
+    async fn connect_destination(&mut self, _plan: &Plan) -> Result<()> {
+        yield_now().await;
+        if self.unreachable_destination {
+            return Err(MigrationError::Unreachable {
+                deployment: PathBuf::from("destination"),
+                reason: "connection refused".into(),
+            });
+        }
+        Ok(())
     }
 
     async fn prepare_seal(&mut self, _plan: &Plan) -> Result<()> {
