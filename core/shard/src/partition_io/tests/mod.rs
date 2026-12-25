@@ -884,6 +884,8 @@ mod fresh_proofs;
 
 mod fresh_writes;
 
+mod geo_commit_rounds;
+
 mod geo_commits;
 
 mod geo_link_positions;

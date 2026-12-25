@@ -24,17 +24,18 @@
 //! Each partition keeps its consumers' positions in a state machine, see
 //! [`partitions::geo_positions`]. This module moves them:
 //!
-//! - **Fold and publish.** Shard 0 starts a round every publish interval: it
-//!   asks every shard for the positions of the partitions whose primary is
-//!   here. Before it answers, a shard has those primaries fold what their
-//!   consumers committed, see [`IggyPartition::geo_notes`]. Shard 0 then stores
-//!   one object per log in the node's store, [`PositionsObject`], when the
-//!   positions of a partition it leads changed since the last one it stored.
-//!   The backups commit the same positions after their primary, so only the
-//!   primary publishes them, as only the primary uploads the messages.
-//!   Between those rounds, shard 0 runs rounds of the topics whose consumers
-//!   stored offsets themselves, whose replies wait for them, see
-//!   [`crate::geo_commits`].
+//! - **Fold and publish.** The round shard, see [`IggyShard::geo_round_shard`],
+//!   starts a round every publish interval: it asks every shard that owns
+//!   partitions for the positions of the partitions whose primary is here.
+//!   Before it answers, a shard has those primaries fold what their
+//!   consumers committed, see [`IggyPartition::geo_notes`]. The round shard
+//!   then stores one object per log in the node's store, [`PositionsObject`],
+//!   when the positions of a partition it leads changed since the last one it
+//!   stored. The backups commit the same positions after their primary, so
+//!   only the primary publishes them, as only the primary uploads the
+//!   messages. Between those rounds, the round shard runs rounds of the
+//!   topics whose consumers stored offsets themselves, whose replies wait for
+//!   them, see [`crate::geo_commits`].
 //! - **Adopt.** Shard 0 lists the positions that each geo peer publishes and
 //!   hands every shard those of the partitions it owns, see
 //!   [`PeerPositions`]. The primaries here commit the ones that win over
@@ -234,7 +235,7 @@ pub struct ShardGeoPositions {
     in_flight: Rc<RefCell<BTreeSet<IggyNamespace>>>,
     /// This shard's numbers for the commands it proposes.
     requests: Cell<u64>,
-    /// The rounds that shard 0 runs.
+    /// The rounds that the round shard runs.
     publisher: RefCell<Publisher>,
 }
 
@@ -280,6 +281,8 @@ struct Round {
     /// The topics whose logs a round of every log does not store, see
     /// [`RoundStart::skipped`].
     skipped: BTreeSet<(usize, usize)>,
+    /// The reports of the round shard and of the shards above it, in shard
+    /// order.
     reports: Vec<Option<GeoPositionsReport>>,
     /// The shards whose reports carry held commits, which learn what the
     /// store took.
@@ -469,6 +472,19 @@ where
     #[must_use]
     pub fn geo_settings(&self) -> Option<Rc<GeoPositionSettings>> {
         self.geo_positions.settings.borrow().clone()
+    }
+
+    /// The shard that runs the node's rounds, the lowest one that owns
+    /// partitions. Only it and the shards above it report to the rounds. On
+    /// a node that keeps its partitions off shard 0, an offset store whose
+    /// reply waits for a round so does not wait for the metadata plane there.
+    /// The round shard owns partitions, so a round puts its objects in a job
+    /// class of its own, [`iggy_object_store::TierJobClass::PositionsUpload`],
+    /// and a round of many logs does not delay the fresh uploads of its
+    /// producers.
+    #[must_use]
+    pub const fn geo_round_shard(&self) -> u16 {
+        self.partition_shards.first_owner()
     }
 
     /// The longest wait of group polls for the peers' positions: `node`, or a
@@ -774,8 +790,8 @@ where
         })
     }
 
-    /// The pump's tick: start a round on shard 0 when one is due, and
-    /// answer the held commits that wait no longer.
+    /// The pump's tick: start a round on the round shard when one is due,
+    /// and answer the held commits that wait no longer.
     pub(crate) fn tick_geo_positions(&self)
     where
         M: StreamsFrontend,
@@ -783,22 +799,23 @@ where
         if self.geo_positions.settings.borrow().is_none() {
             return;
         }
-        if self.id == 0 {
+        if self.id == self.geo_round_shard() {
             self.start_geo_positions_round(IggyTimestamp::from(self.bus.realtime_micros()));
         }
         self.expire_geo_commits();
     }
 
-    /// Start a round on shard 0 when one is due and none runs: one of every
-    /// log each publish interval, and one of the topics with held commits
-    /// in between, see [`RoundPacing`]. A round that waited too long for the
-    /// shards or the store is dropped, and the commits it carried go into a
-    /// later one.
+    /// Start a round on the round shard when one is due and none runs: one
+    /// of every log each publish interval, and one of the topics with held
+    /// commits in between, see [`RoundPacing`]. A round that waited too long
+    /// for the shards or the store is dropped, and the commits it carried go
+    /// into a later one.
     pub fn start_geo_positions_round(&self, now: IggyTimestamp)
     where
         M: StreamsFrontend,
     {
-        if self.id != 0 {
+        let round_shard = self.geo_round_shard();
+        if self.id != round_shard {
             return;
         }
         let Some(settings) = self.geo_settings() else {
@@ -828,18 +845,22 @@ where
         };
         round_publisher.rounds += 1;
         let id = round_publisher.rounds;
+        let reporting = self
+            .senders
+            .get(usize::from(round_shard)..)
+            .unwrap_or_default();
         round_publisher.round = Some(Round {
             id,
             now,
             started_at: monotonic_now,
             scope: scope.clone(),
             skipped,
-            reports: vec![None; self.senders.len()],
+            reports: vec![None; reporting.len()],
             carrying: BTreeSet::new(),
             found: None,
         });
         drop(round_publisher);
-        for sender in &self.senders {
+        for sender in reporting {
             if sender
                 .try_send(ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositions {
                     round: id,
@@ -856,14 +877,14 @@ where
         }
     }
 
-    /// Shard 0 learns that `topics` have held commits, and starts their
-    /// round when it may. It reads their paces first, so a topic that sets a
-    /// new offset upload interval has its next round spaced by it.
+    /// The round shard learns that `topics` have held commits, and starts
+    /// their round when it may. It reads their paces first, so a topic that
+    /// sets a new offset upload interval has its next round spaced by it.
     pub(crate) fn on_geo_commits_waiting(&self, topics: Vec<(usize, usize)>)
     where
         M: StreamsFrontend,
     {
-        if self.id != 0 {
+        if self.id != self.geo_round_shard() {
             return;
         }
         let now = IggyTimestamp::from(self.bus.realtime_micros());
@@ -884,8 +905,8 @@ where
         self.start_geo_positions_round(now);
     }
 
-    /// Stop the rounds of shard 0: drop the one in flight and its store
-    /// task.
+    /// Stop the rounds that this shard runs: drop the one in flight and its
+    /// store task.
     pub fn stop_geo_positions(&self) {
         let mut publisher = self.geo_positions.publisher.borrow_mut();
         publisher.round = None;
@@ -906,11 +927,11 @@ where
             .ok();
     }
 
-    /// Answer a round of shard 0 with the positions of the partitions here,
-    /// of the topics in `scope` or of every log. When a primary here has
-    /// commits to fold, the shard proposes the folds first and answers once
-    /// they ended, so the round stores what the groups committed before it
-    /// started.
+    /// Answer a round of the round shard with the positions of the
+    /// partitions here, of the topics in `scope` or of every log. When a
+    /// primary here has commits to fold, the shard proposes the folds first
+    /// and answers once they ended, so the round stores what the groups
+    /// committed before it started.
     pub(crate) async fn on_report_geo_positions(
         &self,
         round: u64,
@@ -950,9 +971,9 @@ where
         self.send_geo_positions_report(round, scope, led);
     }
 
-    /// Send shard 0 the positions that the shard read just now, and mark the
-    /// held commits they carry. Nothing runs between the read and the
-    /// marking, so a marked commit's position is in the report.
+    /// Send the round shard the positions that the shard read just now, and
+    /// mark the held commits they carry. Nothing runs between the read and
+    /// the marking, so a marked commit's position is in the report.
     fn send_geo_positions_report(
         &self,
         round: u64,
@@ -960,9 +981,9 @@ where
         led: LedPositions,
     ) {
         let carries_held_commits = self.cover_geo_commits(round, scope, &led.stored);
-        if let Some(sender) = self.senders.first() {
-            // Shard 0 replaces a round that waited `ROUND_TIMEOUT` for a
-            // report.
+        if let Some(sender) = self.senders.get(usize::from(self.geo_round_shard())) {
+            // The round shard replaces a round that waited `ROUND_TIMEOUT`
+            // for a report.
             let _: Option<()> = sender
                 .try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsReported(
                     Box::new(GeoPositionsReport {
@@ -1367,9 +1388,9 @@ where
         else {
             return;
         };
-        let Some(answer) = reporting_round
-            .reports
-            .get_mut(usize::from(shard_report.shard))
+        let Some(answer) = usize::from(shard_report.shard)
+            .checked_sub(usize::from(self.geo_round_shard()))
+            .and_then(|index| reporting_round.reports.get_mut(index))
         else {
             return;
         };
@@ -1431,7 +1452,7 @@ where
         };
         round.found = Some(summary);
         let objects = self.topic_objects();
-        let sender = self.senders.first().cloned();
+        let sender = self.senders.get(self.id as usize).cloned();
         if objects.is_none() || sender.is_none() || (puts.is_empty() && deletes.is_empty()) {
             drop(publisher);
             self.on_positions_stored(FinishedPositionsStore {
@@ -1556,8 +1577,8 @@ fn release(
     if remaining.get() == 0
         && let (Some(frame), Some(sender)) = (then.borrow_mut().take(), own)
     {
-        // Only a round's report waits here: shard 0 replaces a round that
-        // waited `ROUND_TIMEOUT` for it.
+        // Only a round's report waits here: the round shard replaces a round
+        // that waited `ROUND_TIMEOUT` for it.
         let _: Option<()> = sender.try_send(frame).ok();
     }
 }
@@ -1638,7 +1659,8 @@ fn holds(stored: Option<&LogPositions>, found: &LogRound) -> bool {
 }
 
 /// Store the objects of a round whose positions changed and delete those of
-/// logs this cluster no longer holds, then hand the outcome to shard 0.
+/// logs this cluster no longer holds, then hand the outcome to the round
+/// shard.
 async fn store_positions(
     objects: Rc<dyn TopicObjects>,
     sender: TaggedSender,
@@ -1695,7 +1717,8 @@ async fn store_positions(
             finished.deleted.push(key);
         }
     }
-    // Shard 0 replaces a round that waited `ROUND_TIMEOUT` for its store.
+    // The round shard replaces a round that waited `ROUND_TIMEOUT` for its
+    // store.
     let _: Option<()> = sender
         .try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsStored(
             Box::new(finished),

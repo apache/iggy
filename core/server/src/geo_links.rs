@@ -79,7 +79,8 @@ pub const UNRESOLVED_INTERVAL: Duration = Duration::from_secs(2);
 pub struct NodeLinks {
     peers: Vec<NodeLink>,
     /// What the node serves of the positions of the logs of `geo_link`
-    /// topics, which every shard reads and shard 0 writes.
+    /// topics, which every shard reads and the round shard writes, see
+    /// `IggyShard::geo_round_shard`.
     positions: LinkPositions,
 }
 

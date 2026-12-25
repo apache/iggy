@@ -33,11 +33,12 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::oneshot;
 use iggy_object_store::{
-    CopySource, ErrorClass, FsStore, ListRequest, ObjectStoreError, PutBody, PutMode, PutOptions,
-    TierScope,
+    CopySource, ErrorClass, FsStore, GeoLog, KeyLayout, ListRequest, ObjectStoreError,
+    PositionsKey, PutBody, PutMode, PutOptions, TierScope,
 };
 use message_bus::IggyMessageBus;
 use metadata::AppliedFrontier;
+use partitions::{ExecutorTopicObjects, TopicObjects};
 
 use super::test_store::TestStore;
 use super::*;
@@ -402,6 +403,51 @@ async fn given_uploads_at_their_cap_when_a_fresh_upload_comes_should_start_it_at
         open.send(()).unwrap();
     }
     assert!(upload.await.is_ok() && waiting_upload.await.is_ok() && next_fresh.await.is_ok());
+}
+
+/// A round puts the positions of every log it stores at once, on a shard
+/// whose producers wait for their fresh uploads meanwhile.
+#[compio::test]
+async fn given_position_puts_at_their_cap_when_a_fresh_upload_comes_should_start_it_at_once() {
+    let provider = TestStore::default();
+    provider.hangs.set(true);
+    let service = TierService::new(provider, bus(), &single_slots());
+    let objects = ExecutorTopicObjects::new(service.clone(), KeyLayout::new("iggy").unwrap());
+    let scope = TierScope::new();
+    let puts: Vec<_> = (1..=2)
+        .map(|topic_id| {
+            let key = PositionsKey {
+                log: GeoLog {
+                    origin: "dc-a".to_owned(),
+                    stream_id: 1,
+                    topic_id,
+                    created_revision: 1,
+                },
+                replica: 0,
+            };
+            objects.put_positions(key, b"positions".to_vec(), scope.token())
+        })
+        .collect();
+    until(|| service.store().provider().puts.get() == 1).await;
+    settle().await;
+    let started = Rc::new(RefCell::new(Vec::new()));
+
+    let (open_fresh, fresh) = gated(
+        &service,
+        request(TierJobClass::FreshUpload, &scope),
+        "fresh",
+        &started,
+    );
+
+    until(|| started.borrow().len() == 1).await;
+    open_fresh.send(()).unwrap();
+    assert_eq!(fresh.await, Ok("fresh"));
+    assert_eq!(service.store().provider().puts.get(), 1);
+    assert_eq!(service.load(TierJobClass::PositionsUpload).queued, 1);
+    scope.cancel();
+    for put in puts {
+        assert!(matches!(put.await, Err(TierJobCancelled)));
+    }
 }
 
 /// A copy inside the store holds no byte of the node and waits on the store

@@ -22,11 +22,11 @@
 //! groups, as the Kafka gateway sends them, and plain consumers.
 //!
 //! Such a `StoreConsumerOffset` commits through the partition's consensus
-//! as any other. Its reply then waits on the shard, and the shard asks
-//! shard 0 for a round of the commit's topic, see
+//! as any other. Its reply then waits on the shard, and the shard asks the
+//! round shard for a round of the commit's topic, see
 //! [`crate::geo_positions`]. In the round the primary folds the commit into
-//! the consumer's position, and shard 0 stores the node's object of the log.
-//! The reply goes out once the store took an object that holds the
+//! the consumer's position, and the round shard stores the node's object of
+//! the log. The reply goes out once the store took an object that holds the
 //! position. Only one round runs at a time, and a round of held commits
 //! starts at least `[geo] consumer_offset_upload_interval` after the last
 //! one started, so the commits that arrive during a round or within the
@@ -336,7 +336,7 @@ pub struct RoundStart {
     pub skipped: BTreeSet<(usize, usize)>,
 }
 
-/// When shard 0 starts the rounds that store positions.
+/// When the round shard starts the rounds that store positions.
 ///
 /// One of every log each publish interval, and between those, one of the
 /// topics with held commits once no round runs, the offset upload interval
@@ -376,8 +376,8 @@ impl RoundPacing {
         self.waiting.extend(topics);
     }
 
-    /// Whether the next round of every log is due at `now`, when shard 0
-    /// reads the paces of the topics again.
+    /// Whether the next round of every log is due at `now`, when the round
+    /// shard reads the paces of the topics again.
     #[must_use]
     pub const fn every_log_due(&self, now: u64) -> bool {
         now >= self.next_round_at
@@ -656,8 +656,8 @@ impl GeoCommitHold {
 #[derive(Default)]
 pub struct ShardGeoCommits {
     held: RefCell<HeldCommits<HeldReply>>,
-    /// The topics the shard asked shard 0 for a round of, until it reports
-    /// to a round of them: more asks would find them waiting there.
+    /// The topics the shard asked the round shard for a round of, until it
+    /// reports to a round of them: more asks would find them waiting there.
     asked: RefCell<BTreeSet<(usize, usize)>>,
 }
 
@@ -749,8 +749,8 @@ where
     }
 
     /// Hold a committed store until a round stores its position, and ask
-    /// shard 0 for the round. A partition no longer led here cannot store
-    /// it, so its store is answered as uncertain at once.
+    /// the round shard for the round. A partition no longer led here cannot
+    /// store it, so its store is answered as uncertain at once.
     pub(crate) fn on_geo_commit_held(&self, commit: HeldGeoCommit) {
         let HeldGeoCommit {
             namespace,
@@ -946,8 +946,9 @@ where
         self.metrics.record_geo_commit_answered(answer);
     }
 
-    /// Ask shard 0 for a round of `topics`, those not asked for already. A
-    /// refused frame leaves the commits to the next round of every log.
+    /// Ask the round shard for a round of `topics`, those not asked for
+    /// already. A refused frame leaves the commits to the next round of every
+    /// log.
     fn ask_for_commit_round(&self, topics: BTreeSet<(usize, usize)>) {
         let mut asked = self.geo_commits.asked.borrow_mut();
         let topics: Vec<(usize, usize)> = topics
@@ -957,7 +958,7 @@ where
         if topics.is_empty() {
             return;
         }
-        let Some(sender) = self.senders.first() else {
+        let Some(sender) = self.senders.get(usize::from(self.geo_round_shard())) else {
             return;
         };
         if sender

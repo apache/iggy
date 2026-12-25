@@ -136,9 +136,9 @@ pub trait TopicObjects {
 /// A read goes in the demand fetch class, because a produce waits for it. A
 /// put of a topic object goes in the upload class, as a manifest does,
 /// because the partitions of a new topic wait for it, and a put of positions
-/// in the fresh upload class. A listing goes in the housekeeping class, and
-/// the delete of a topic, its listings included, is one job of the delete
-/// class.
+/// in the positions upload class. A listing goes in the housekeeping class,
+/// and the delete of a topic, its listings included, is one job of the
+/// delete class.
 pub struct ExecutorTopicObjects<E> {
     executor: E,
     layout: KeyLayout,
@@ -253,10 +253,12 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
             .boxed_local()
     }
 
-    /// In the fresh upload class: a group's own offset store is answered
-    /// only once its position is stored, as a send is once its fresh object
-    /// is, so the put must not wait for the shard to be idle, as the
-    /// housekeeping class does, nor behind a segment upload.
+    /// In a class of its own: a group's own offset store is answered only
+    /// once its position is stored, as a send is once its fresh object is,
+    /// so the put must not wait for the shard to be idle, as the
+    /// housekeeping class does, nor behind a segment upload. A round puts
+    /// the objects of every log it stores at once, so in the fresh upload
+    /// class it would delay the producers of the shard.
     fn put_positions(
         &self,
         key: PositionsKey,
@@ -265,7 +267,7 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
         let layout = self.layout.clone();
         let request =
-            TierJobRequest::new(TierJobClass::FreshUpload, scope).with_bytes(body.len() as u64);
+            TierJobRequest::new(TierJobClass::PositionsUpload, scope).with_bytes(body.len() as u64);
         self.executor
             .submit(request, move |store| async move {
                 PositionsObject::put_encoded(&*store, &layout, &key, body).await
