@@ -403,7 +403,13 @@ fn remove_a_voter(seed: u64) -> [u128; 3] {
             })
         })
     };
-    assert!(!entered(&sim), "the measure starts before any node enters");
+    assert!(
+        (0..3).all(|node| {
+            sim.metadata_consensus(node)
+                .is_some_and(|group| group.configuration_epoch() == 0)
+        }),
+        "the measure starts before any node enters"
+    );
     let mut closed = [0_u128; 3];
     let mut longest = [0_u128; 3];
     let mut settle = ticks_in(Duration::from_secs(6));

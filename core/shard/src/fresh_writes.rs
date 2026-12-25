@@ -195,6 +195,8 @@ struct StagedSend {
     /// Bytes of the messages, which count against the cap of the shard and
     /// the share of the partition until the request leaves.
     bytes: u64,
+    /// The revision its partition was created at when it was admitted.
+    created_revision: u64,
     /// The header of its batch, as admitted.
     batch: BatchHeader,
     /// XXH3 of its messages, as its placement records it.
@@ -892,12 +894,13 @@ where
         // Asked before any work on the messages: the partition would refuse
         // the request after the upload, and the producer would have waited
         // for an object that nothing names.
-        if !self
+        let created_revision = self
             .plane
             .partitions()
             .get_by_ns(&namespace)
-            .is_some_and(IggyPartition::takes_placed_sends)
-        {
+            .filter(|partition| partition.takes_placed_sends())
+            .map(IggyPartition::created_revision);
+        let Some(created_revision) = created_revision else {
             if let Some((due_at, deadline)) =
                 self.whole_tail_hold(namespace, u64::from(header.size), whole_tail_deadline)
             {
@@ -919,7 +922,7 @@ where
                 return false;
             }
             return deny(&IggyError::TransientNotAccepted);
-        }
+        };
         // Held before the share of its partition and the cap of the shard are
         // checked, so its messages count in neither while it waits. Never
         // refused: a producer answered as not accepted sends all of them
@@ -981,6 +984,7 @@ where
                 object: window.sequence,
                 object_id: window.id,
                 bytes,
+                created_revision,
                 batch,
                 blob_checksum,
             },
@@ -1970,7 +1974,7 @@ where
     /// with them the later sends of the same partitions. A later send that
     /// committed would sit ahead of the earlier one its producer sends
     /// again. A partition created anew since the object was sealed belongs
-    /// to another topic: of its sends only those in the object are
+    /// to another topic: of its sends only those of the one before are
     /// answered, and the proof rows of the one before are not sealed again.
     fn fail_fresh_object(&self, sequence: u64) -> Option<ClosedObject> {
         let object = self.take_settled_fresh_object(sequence, false)?;
@@ -1998,12 +2002,15 @@ where
                 .get_mut(namespace)
                 .map(|queue| {
                     let first = queue.partition_point(|send| send.object < sequence);
-                    let last = if anew {
-                        queue.partition_point(|send| send.object <= sequence)
-                    } else {
-                        queue.len()
-                    };
-                    queue.drain(first..last).collect::<Vec<_>>()
+                    let mut denied = queue.split_off(first);
+                    if anew {
+                        let (before, kept): (VecDeque<_>, VecDeque<_>) = denied
+                            .into_iter()
+                            .partition(|send| send.created_revision == *created_revision);
+                        queue.extend(kept);
+                        denied = before;
+                    }
+                    denied
                 });
             for send in denied.into_iter().flatten() {
                 if anew {

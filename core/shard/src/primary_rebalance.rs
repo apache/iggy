@@ -745,11 +745,12 @@ impl PrimaryRebalance {
     }
 
     /// Keep `header`, a metadata probe of a configuration newer than this
-    /// node's, unless a newer one is kept already.
+    /// node's that arrived at `now`, unless a newer one is kept already.
     fn hold_early_probe(
         &mut self,
         header: PrimaryRebalanceHeader,
         statuses: Vec<PartitionStatusEntry>,
+        now: Instant,
     ) {
         let order =
             |probe: &PrimaryRebalanceHeader| (probe.configuration_epoch, probe.view, probe.nonce);
@@ -758,18 +759,32 @@ impl PrimaryRebalance {
             .as_ref()
             .is_none_or(|held| order(&held.header) < order(&header))
         {
-            self.early_probe = Some(EarlyProbe { header, statuses });
+            self.early_probe = Some(EarlyProbe {
+                header,
+                statuses,
+                received: now,
+            });
         }
     }
 
     /// The kept probe of the configuration `epoch` that this node entered.
     /// One of an older configuration is dropped, one of a newer kept.
-    fn take_entered_probe(&mut self, epoch: u64) -> Option<EarlyProbe> {
+    ///
+    /// A primary drops the answer to a probe past [`PROBE_TIMEOUT`], or to
+    /// one older than a probe this node accepted since, and with it the
+    /// reports the answer carries, so such a probe is dropped too.
+    fn take_entered_probe(&mut self, epoch: u64, now: Instant) -> Option<EarlyProbe> {
         let held = self.early_probe.as_ref()?.header.configuration_epoch;
         if held > epoch {
             return None;
         }
-        self.early_probe.take().filter(|_| held == epoch)
+        let accepted = self.received_probe.map(|(identity, _)| identity);
+        self.early_probe.take().filter(|probe| {
+            let identity = (probe.header.view, probe.header.commit, probe.header.nonce);
+            held == epoch
+                && now.saturating_duration_since(probe.received) <= PROBE_TIMEOUT
+                && accepted.is_none_or(|accepted| accepted < identity)
+        })
     }
 
     /// Send time of the oldest of the newest voter answers a write quorum
@@ -842,6 +857,7 @@ impl PrimaryRebalance {
 struct EarlyProbe {
     header: PrimaryRebalanceHeader,
     statuses: Vec<PartitionStatusEntry>,
+    received: Instant,
 }
 
 /// A metadata probe that waits for this node to apply its commit.
@@ -1196,8 +1212,11 @@ where
             let entered = self
                 .primary_rebalance
                 .borrow_mut()
-                .take_entered_probe(consensus.configuration_epoch());
-            if let Some(EarlyProbe { header, statuses }) = entered {
+                .take_entered_probe(consensus.configuration_epoch(), self.bus.monotonic_now());
+            if let Some(EarlyProbe {
+                header, statuses, ..
+            }) = entered
+            {
                 self.on_primary_rebalance(header, statuses).await;
             }
             self.retain_partition_directories(
@@ -2140,9 +2159,11 @@ where
         {
             // Its view and its primary are those of a configuration this
             // node checks once it enters it.
-            self.primary_rebalance
-                .borrow_mut()
-                .hold_early_probe(header, statuses);
+            self.primary_rebalance.borrow_mut().hold_early_probe(
+                header,
+                statuses,
+                self.bus.monotonic_now(),
+            );
             return;
         }
         if consensus.role_of(header.replica).is_none() || header.view != consensus.view() {

@@ -683,7 +683,7 @@ async fn given_a_replaced_partition_when_the_store_fails_an_object_of_the_one_be
         let deleted = submit_send(&owner, 1, 100);
         until(&owner, |_| uploader.started() == 1).await;
         let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
-        let replacing = submit_send_of(&owner, created_revision, 2, 100);
+        let replacing = submit_send_of(&owner, created_revision, 2, 100).await;
         until(&owner, |_| uploader.started() == 2).await;
 
         for (attempt, started) in [(0, 3), (2, 4)] {
@@ -702,9 +702,60 @@ async fn given_a_replaced_partition_when_the_store_fails_an_object_of_the_one_be
     assert_eq!(committed(&owner, namespace()), 1);
 }
 
+/// A later send of the deleted partition, in an object the store takes,
+/// would commit ahead of the earlier one its producer sends again. It is
+/// answered with the object the store failed, and the send of the new
+/// partition still commits.
+#[compio::test]
+async fn given_a_replaced_partition_when_the_store_fails_an_object_of_the_one_before_should_answer_its_later_sends_too()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 3);
+
+    pumped(&owner, async {
+        let failed = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        let later = submit_send(&owner, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
+        let replacing = submit_send_of(&owner, created_revision, 3, 100).await;
+        until(&owner, |_| uploader.started() == 3).await;
+        assert!(
+            failed.is_empty() && later.is_empty(),
+            "the sends of the deleted partition wait for their objects"
+        );
+
+        for (attempt, started) in [(0, 4), (3, 5)] {
+            uploader.settle(attempt, false);
+            until(&owner, |_| uploader.started() == started).await;
+        }
+        uploader.settle(4, false);
+        until(&owner, |_| !failed.is_empty()).await;
+        assert!(
+            !later.is_empty(),
+            "the later send of the deleted partition is answered with it"
+        );
+        assert!(replacing.is_empty(), "the send of the new partition waits");
+
+        uploader.settle(1, true);
+        uploader.settle(2, true);
+        until(&owner, |_| !replacing.is_empty()).await;
+    })
+    .await;
+
+    assert_eq!(committed(&owner, namespace()), 1);
+}
+
 /// Delete the partition [`namespace`] the way a delete of its topic does,
 /// and mount the partition of a topic created anew in its place, with its
 /// segment files under `directory`. Returns the revision it was created at.
+///
+/// Both land between two ticks of the shard, so the sends of the deleted
+/// partition still wait for their objects.
 async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
     let partitions = owner.plane.partitions();
     let created_revision = partitions
@@ -712,10 +763,6 @@ async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
         .unwrap()
         .created_revision()
         + 1;
-    partitions.tombstone(namespace());
-    owner.enqueue_reconcile_op(ReconcileOp::ConfirmRemove {
-        namespace: namespace(),
-    });
     let consensus = VsrConsensus::new(
         1,
         0,
@@ -738,11 +785,16 @@ async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
     });
     attach_segment_files(&mut partition, directory, false).await;
     partition.register_builtin_state_machines().unwrap();
+    partitions.tombstone(namespace());
+    owner.enqueue_reconcile_op(ReconcileOp::ConfirmRemove {
+        namespace: namespace(),
+    });
     owner.enqueue_reconcile_op(ReconcileOp::InsertOwned {
         namespace: namespace(),
         partition: Box::new(partition),
         epoch: created_revision,
     });
+    owner.apply_reconcile_ops();
     until(owner, |owner| {
         owner
             .plane
@@ -754,9 +806,9 @@ async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
     created_revision
 }
 
-/// [`submit_send`] to the incarnation of [`namespace`] created at
+/// [`submit_send_when_room`] to the incarnation of [`namespace`] created at
 /// `created_revision`.
-fn submit_send_of(
+async fn submit_send_of(
     owner: &IoTestShard,
     created_revision: u64,
     request: u64,
@@ -769,14 +821,21 @@ fn submit_send_of(
             header.partition_incarnation = created_revision;
         },
     );
-    owner.senders[0]
-        .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
-            request,
-            reply,
-            attachment: None,
-        }))
-        .unwrap();
-    answer
+    let mut frame = ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
+        request,
+        reply,
+        attachment: None,
+    });
+    loop {
+        match owner.senders[0].try_send(frame) {
+            Ok(()) => return answer,
+            Err(crossfire::TrySendError::Full(refused)) => {
+                frame = refused;
+                compio::time::sleep(TASK_POLL_INTERVAL).await;
+            }
+            Err(crossfire::TrySendError::Disconnected(_)) => panic!("the shard's inbox is gone"),
+        }
+    }
 }
 
 /// A partition that stops taking requests drops its waiting sends. Their
