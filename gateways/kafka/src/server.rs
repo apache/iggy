@@ -1604,11 +1604,13 @@ where
         peer: &peer,
         cancel: &cancel,
     };
-    let mut permissions =
-        PermissionFollow::new(state.bridge.as_deref(), certificate_name.is_some());
+    let mut permissions = PermissionFollow::new(state.bridge.as_deref());
     let mut principal = if let Some(username) = certificate_name {
         match resolve_certificate_principal(&ctx, &username).await {
-            Ok(resolved) => Some(resolved),
+            Ok(resolved) => {
+                permissions.looked_up();
+                Some(resolved)
+            }
             Err(disconnect) => return disconnect,
         }
     } else if listener.anonymous_without_principal {

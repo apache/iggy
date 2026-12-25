@@ -17,6 +17,8 @@
 
 //! What Iggy's metadata change log said of the user of one connection since it signed in.
 
+use tokio::time::Instant;
+
 use crate::auth::AuthenticatedPrincipal;
 use crate::bridge::{IggyBridge, PermissionBoard, UserAccess};
 use crate::observability::{CloseCause, Disconnect};
@@ -26,18 +28,19 @@ pub struct PermissionFollow<'a> {
     board: Option<&'a PermissionBoard>,
     /// The board's revision that the principal's permissions are as new as.
     seen: u64,
-    /// Whether the principal is an Iggy user. `ANONYMOUS` names none, so no change applies to it.
-    follows: bool,
+    /// When the principal signed in. `None` before that, and for `ANONYMOUS`: it names no Iggy
+    /// user, so no change applies to it.
+    signed_in_at: Option<Instant>,
 }
 
 impl<'a> PermissionFollow<'a> {
-    pub fn new(bridge: Option<&'a IggyBridge>, follows: bool) -> Self {
+    pub fn new(bridge: Option<&'a IggyBridge>) -> Self {
         let board: Option<&PermissionBoard> =
             bridge.map(|bridge| bridge.permission_board().as_ref());
         Self {
             board,
             seen: board.map_or(0, PermissionBoard::revision),
-            follows,
+            signed_in_at: None,
         }
     }
 
@@ -54,7 +57,7 @@ impl<'a> PermissionFollow<'a> {
             return Ok(0);
         };
         let revision = board.revision();
-        let Some(principal) = principal.filter(|_| self.follows) else {
+        let (Some(principal), Some(signed_in_at)) = (principal, self.signed_in_at) else {
             return Ok(revision);
         };
         // The cache matched the password against an earlier login. A password change since then
@@ -84,11 +87,13 @@ impl<'a> PermissionFollow<'a> {
             }
             None => {}
         }
-        // The read at login failed. No revoke of a user of that name came since, so the newest
-        // active one is the user that signed in.
+        // The read at login failed. The newest active user of that name is the one that signed in
+        // once the board read the log past the login and shows no revoke of the name since. A
+        // board from before the login can still hold an older user of the name.
         if principal.user.is_none()
             && !principal.permissions_known
-            && let Some((user, grants)) = board.active_user(&principal.username)
+            && board.read_since(signed_in_at)
+            && let Some((user, grants)) = board.active_user(&principal.username, self.seen)
         {
             principal.user = Some(user);
             principal.permissions = grants.permissions;
@@ -98,11 +103,17 @@ impl<'a> PermissionFollow<'a> {
         Ok(revision)
     }
 
-    /// A login set the principal. Changes after `revision`, from before the login, apply to it,
-    /// so a change while the login ran does too.
-    pub const fn signed_in(&mut self, revision: u64) {
-        self.follows = true;
+    /// The principal just signed in. Changes after `revision`, from before the sign-in, apply to
+    /// it, so a change while the sign-in ran does too.
+    pub fn signed_in(&mut self, revision: u64) {
+        self.signed_in_at = Some(Instant::now());
         self.seen = revision;
+    }
+
+    /// A lookup just read the principal. Changes since [`Self::new`], from before the lookup,
+    /// apply to it.
+    pub fn looked_up(&mut self) {
+        self.signed_in(self.seen);
     }
 }
 
@@ -123,6 +134,12 @@ mod tests {
         created_at: 1_000,
     };
 
+    /// A new user of the same name, after Iggy deleted the first.
+    const ALICE_AGAIN: UserKey = UserKey {
+        user_id: 7,
+        created_at: 2_000,
+    };
+
     /// Longer than any test runs.
     const TEST_RUN: Duration = Duration::from_hours(1);
 
@@ -137,12 +154,22 @@ mod tests {
         }
     }
 
-    /// The place on `board` of a connection whose principal signed in, as of revision `seen`.
+    /// Alice, whose user the read right after the login did not give.
+    fn alice_by_name() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            user: None,
+            permissions_known: false,
+            ..alice(None)
+        }
+    }
+
+    /// The place on `board` of a connection whose principal signed in just now, as of revision
+    /// `seen`.
     fn follow(board: &PermissionBoard, seen: u64) -> PermissionFollow<'_> {
         PermissionFollow {
             board: Some(board),
             seen,
-            follows: true,
+            signed_in_at: Some(Instant::now()),
         }
     }
 
@@ -260,5 +287,50 @@ mod tests {
             checked_follow.apply(Some(&mut checked)).is_ok(),
             "Iggy checked its password"
         );
+    }
+
+    /// A user that signed in and was deleted before the board ever held it is missing in the next
+    /// read of the current state. A new user can have its name by then, and the connection takes
+    /// nothing of it.
+    #[test]
+    fn given_a_current_state_without_its_user_should_close_the_connection() {
+        for mut principal in [alice(None), alice_by_name()] {
+            let board = PermissionBoard::default();
+            let mut follow = follow(&board, board.revision());
+
+            board.show_current_state(HashMap::from([(
+                ALICE_AGAIN,
+                ("alice".to_owned(), UserAccess::Active(Grants::default())),
+            )]));
+            board.show_following_for(TEST_RUN);
+            let user = principal.user;
+            let next_request = follow.apply(Some(&mut principal));
+
+            assert_eq!(
+                next_request.map_err(|disconnect| disconnect.cause()).err(),
+                Some(CloseCause::UserRevoked)
+            );
+            assert_eq!(principal.user, user);
+        }
+    }
+
+    /// The board can still hold an older user of the name that was deleted before the login. Only
+    /// a read of the log that started after the login shows which user the name is.
+    #[test]
+    fn given_a_login_whose_user_was_not_read_should_take_it_from_a_read_after_the_login() {
+        // Its last read started a second ago.
+        let board = board_following_for(Duration::from_secs(1));
+        let mut principal = alice_by_name();
+        let mut follow = follow(&board, board.revision());
+
+        let before_the_read = follow.apply(Some(&mut principal));
+        let user_before_the_read = principal.user;
+        board.show_following_for(TEST_RUN);
+        let after_the_read = follow.apply(Some(&mut principal));
+
+        assert!(before_the_read.is_ok() && after_the_read.is_ok());
+        assert_eq!(user_before_the_read, None);
+        assert_eq!(principal.user, Some(ALICE));
+        assert!(principal.permissions_known);
     }
 }

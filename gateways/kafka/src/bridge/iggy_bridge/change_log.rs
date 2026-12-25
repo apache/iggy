@@ -152,9 +152,10 @@ struct Users {
     /// Per username, the revision of the last revoke of a user of that name. A rename counts,
     /// since a connection that knows only the old name loses its user there.
     revoked_names: HashMap<String, u64>,
-    /// The revision of the last rebuild that dropped revokes. A connection that looked before it
-    /// cannot tell whether one was of its user.
-    dropped: u64,
+    /// The revision of the last read of the current state. It lists no deleted user, so a
+    /// connection that looked before it, and whose user the board does not hold, cannot tell
+    /// whether that user still exists.
+    replaced: u64,
 }
 
 #[derive(Debug)]
@@ -192,6 +193,14 @@ impl PermissionBoard {
         self.missed.load(Ordering::Acquire) > seen
     }
 
+    /// Whether a read that started at `at` or later reached the end of the log, with no gap in the
+    /// log since. The board then holds each user that existed at `at` and still exists, as the
+    /// node it read shows it.
+    #[must_use]
+    pub fn read_since(&self, at: Instant) -> bool {
+        self.fresh_until.load(Ordering::Acquire) >= self.since_start(at + FRESH_FOR)
+    }
+
     /// Records a read that started at `started` and reached the end of the log.
     fn reached_the_end(&self, started: Instant) {
         self.fresh_until
@@ -218,6 +227,10 @@ impl PermissionBoard {
     /// A revoke after `seen` shows even when a later change undid it, so the connection closes.
     /// Without `user`, only a revoke of any user named `username` shows: which user of that name
     /// it is was never read, so no permission change can apply.
+    ///
+    /// A read of the current state after `seen` shows as a revoke too for a user that it left out,
+    /// and without `user`. The user can have signed in and been deleted before the board ever held
+    /// it.
     pub fn changed_since(
         &self,
         user: Option<UserKey>,
@@ -246,9 +259,15 @@ impl PermissionBoard {
     }
 
     /// The newest user named `username` and its grants, while the change log shows it active.
+    /// `None` too when [`Self::changed_since`] shows a revoke of that name after `seen`, since a
+    /// new user can have the name then.
     #[must_use]
-    pub fn active_user(&self, username: &str) -> Option<(UserKey, Grants)> {
-        lock(&self.users)
+    pub fn active_user(&self, username: &str, seen: u64) -> Option<(UserKey, Grants)> {
+        let users = lock(&self.users);
+        if users.changed_since(None, username, seen).is_some() {
+            return None;
+        }
+        users
             .by_key
             .iter()
             .filter(|(_, entry)| entry.username == username)
@@ -292,14 +311,12 @@ impl PermissionBoard {
     /// [`Self::missed_changes_since`] past every revision before it.
     fn replace(&self, current: HashMap<UserKey, (String, UserAccess)>) {
         let mut users = lock(&self.users);
-        let held = users.by_key.len();
         users.by_key.retain(|user, entry| {
             current.contains_key(user) || entry.access != UserAccess::Revoked
         });
-        if users.by_key.len() < held || !users.revoked_names.is_empty() {
-            users.revoked_names.clear();
-            users.dropped = self.next_revision();
-        }
+        // This revision stands in for the names of every revoke before the read.
+        users.revoked_names.clear();
+        users.replaced = self.next_revision();
         let mut changes: Vec<(UserKey, String, UserAccess)> = users
             .by_key
             .iter()
@@ -394,10 +411,10 @@ impl Users {
                 .get(username)
                 .copied()
                 .unwrap_or_default();
-            return revoked(named.max(self.dropped));
+            return revoked(named.max(self.replaced));
         };
         self.by_key.get(&user).map_or_else(
-            || revoked(self.dropped),
+            || revoked(self.replaced),
             |entry| {
                 revoked(entry.revoked)
                     .or_else(|| (entry.changed > seen).then(|| entry.access.clone()))
@@ -2016,7 +2033,7 @@ mod tests {
             "a sign-in after the change stays"
         );
         assert_eq!(board.access("alice"), Some(reads_nothing()));
-        assert!(board.active_user("alice").is_some());
+        assert!(board.active_user("alice", board.revision()).is_some());
     }
 
     #[test]
@@ -2156,11 +2173,49 @@ mod tests {
             ],
         );
 
-        let (found, grants) = board.active_user("alice").expect("alice is active");
+        let seen = board.revision();
+
+        let (found, grants) = board.active_user("alice", seen).expect("alice is active");
         assert_eq!(found, ALICE_AGAIN, "the newest");
         assert_eq!(UserAccess::Active(grants), manages_topics());
-        assert_eq!(board.active_user("bob"), None, "inactive");
-        assert_eq!(board.active_user("carol"), None, "never shown");
+        assert_eq!(board.active_user("bob", seen), None, "inactive");
+        assert_eq!(board.active_user("carol", seen), None, "never shown");
+    }
+
+    /// Iggy gives the name of a deleted user to new users. The new one is then not the user that
+    /// signed in, whether the log showed the deletion or a read of the current state left it out.
+    #[test]
+    fn given_a_name_with_a_new_user_since_the_sign_in_should_not_find_it() {
+        let shown_by_the_log = PermissionBoard::default();
+        shown_by_the_log.set(ALICE, "alice", reads_nothing());
+        let left_out = PermissionBoard::default();
+        let (before_the_log, before_the_read) = (shown_by_the_log.revision(), left_out.revision());
+
+        apply_users(
+            &shown_by_the_log,
+            &[
+                user_deleted(ALICE, "alice"),
+                MetadataChange::UserCreated(user(ALICE_AGAIN, "alice", UserStatus::Active, true)),
+            ],
+        );
+        left_out.replace(HashMap::from([(
+            ALICE_AGAIN,
+            ("alice".to_owned(), manages_topics()),
+        )]));
+
+        for (board, signed_in) in [
+            (&shown_by_the_log, before_the_log),
+            (&left_out, before_the_read),
+        ] {
+            assert_eq!(board.active_user("alice", signed_in), None);
+            assert_eq!(
+                board
+                    .active_user("alice", board.revision())
+                    .map(|(user, _)| user),
+                Some(ALICE_AGAIN),
+                "a sign-in after the change"
+            );
+        }
     }
 
     /// A connection whose permission read failed knows only its username.
@@ -2282,6 +2337,39 @@ mod tests {
             board.changed_since(Some(BOB), "bob", &mut bob_seen),
             None,
             "a user the board still holds"
+        );
+    }
+
+    /// A user can sign in and be deleted while the board misses the log, at the start of the
+    /// gateway and in a gap. The board then never held it, and no later change names it.
+    #[test]
+    fn given_a_user_the_board_never_held_when_a_current_state_leaves_it_out_should_close_it() {
+        let board = PermissionBoard::default();
+        board.set(BOB, "bob", reads_nothing());
+        let signed_in = board.revision();
+        let (mut by_user, mut by_name, mut bob_seen) = (signed_in, signed_in, signed_in);
+
+        board.replace(HashMap::from([(BOB, ("bob".to_owned(), reads_nothing()))]));
+        let mut signed_in_after = board.revision();
+
+        assert_eq!(
+            board.changed_since(Some(ALICE), "alice", &mut by_user),
+            Some(UserAccess::Revoked)
+        );
+        assert_eq!(
+            board.changed_since(None, "alice", &mut by_name),
+            Some(UserAccess::Revoked),
+            "a connection that knows only its name"
+        );
+        assert_eq!(
+            board.changed_since(Some(BOB), "bob", &mut bob_seen),
+            None,
+            "a user the state lists"
+        );
+        assert_eq!(
+            board.changed_since(Some(ALICE), "alice", &mut signed_in_after),
+            None,
+            "a sign-in after the read"
         );
     }
 
@@ -2632,6 +2720,23 @@ mod tests {
 
         assert!(followed.permissions.follows());
         followed.task.abort();
+    }
+
+    /// Only a read that started after a sign-in shows each user as of that sign-in.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_read_to_the_end_should_cover_only_the_time_before_its_start() {
+        let board = PermissionBoard::default();
+        let before = Instant::now();
+        let never_read = board.read_since(before);
+        sleep(FOLLOW_INTERVAL).await;
+        board.reached_the_end(Instant::now());
+        sleep(FOLLOW_INTERVAL).await;
+
+        assert!(!never_read);
+        assert!(board.read_since(before));
+        assert!(!board.read_since(Instant::now()));
+        board.stop_following();
+        assert!(!board.read_since(before), "a gap");
     }
 
     /// A node behind the position is no gap: the board misses no change, and only stops following.

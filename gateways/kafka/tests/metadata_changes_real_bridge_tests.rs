@@ -359,7 +359,9 @@ async fn given_a_cached_sasl_login_when_the_password_changes_should_refuse_the_o
         .await
         .expect("bridge should connect");
     let board = Arc::clone(bridge.permission_board());
-    let follows = wait_for(|| board.follows() && board.active_user("alice").is_some()).await;
+    let follows =
+        wait_for(|| board.follows() && board.active_user("alice", board.revision()).is_some())
+            .await;
     let iggy = Arc::new(CountedLogins::new(IggyAuthenticator::new(
         server.test_config().address,
     )));
@@ -373,8 +375,10 @@ async fn given_a_cached_sasl_login_when_the_password_changes_should_refuse_the_o
     let first = sasl_login(&cache, "alice", PASSWORD).await;
     let repeat = sasl_login(&cache, "alice", PASSWORD).await;
     let logins_before_the_change = iggy.logins();
-    let (alice_key, _) = board.active_user("alice").expect("alice is on the board");
     let before = board.revision();
+    let (alice_key, _) = board
+        .active_user("alice", before)
+        .expect("alice is on the board");
     raw.change_password(
         &Identifier::numeric(alice).expect("a user id"),
         PASSWORD,
