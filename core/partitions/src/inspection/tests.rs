@@ -114,8 +114,9 @@ async fn given_stored_and_torn_offsets_when_inspecting_should_load_them_as_boot_
     );
     assert_eq!(inspection.external_groups, 0);
     assert_eq!(inspection.emptied_op, 0);
+    assert_eq!(inspection.unloaded_positions, 1);
     assert!(
-        storage.planned_changes().contains(&PlannedChange::Remove {
+        !storage.planned_changes().contains(&PlannedChange::Remove {
             path: PathBuf::from(format!("{consumers}/9")),
         }),
         "{:?}",

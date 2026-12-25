@@ -25,6 +25,7 @@ use super::{
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::segment::{Segment, SegmentLocation};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
@@ -495,6 +496,28 @@ where
             )
         });
         consumers.chain(groups).min_by_key(|(offset, _, _)| *offset)
+    }
+
+    /// The lowest offset a consumer or a consumer group committed on this
+    /// replica. Unlike `min_committed_offset`, it does not move with a poll
+    /// the primary served before the poll's automatic commit applied. It is
+    /// not known while a key is stranded, with a file that boot could not
+    /// load or that a delete could not remove, until a store or a delete of
+    /// that key applies: a peer may hold any offset for it.
+    #[must_use]
+    pub fn committed_offset_barrier(&self) -> ConsumerBarrier {
+        const KINDS: [ConsumerKind; 2] = [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup];
+        if KINDS
+            .into_iter()
+            .any(|kind| self.consumer_offset_capacity_for(kind).stranded_count() > 0)
+        {
+            return ConsumerBarrier::Unknown;
+        }
+        KINDS
+            .into_iter()
+            .filter_map(|kind| self.durable_consumer_offsets.min_committed(kind))
+            .min()
+            .map_or(ConsumerBarrier::None, ConsumerBarrier::At)
     }
 
     /// Time-expiry plus size-retention in one pass, for a partition that is not

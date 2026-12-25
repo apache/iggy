@@ -81,7 +81,11 @@ where
                 let position = entry.map_or(0, |index| index.position);
                 (segment_index, position, entry.map(|index| index.offset))
             }
-            MessageLookup::Timestamp { timestamp, .. } => {
+            MessageLookup::Timestamp {
+                timestamp,
+                first_offset,
+                ..
+            } => {
                 // Resolve the starting SEGMENT from segment metadata, not from
                 // the per-segment index caches: sealed segments drop their
                 // cache at rotation, and a cache miss must not read as "the
@@ -89,10 +93,14 @@ where
                 // loses its messages). Timestamps are monotone across
                 // segments, so the first segment whose max timestamp reaches
                 // the query is the correct start; the walk filters precisely,
-                // so an early start is safe.
+                // so an early start is safe. A segment that ends below
+                // `first_offset` holds nothing the poll may read, and starting
+                // in it would spend the walked segments on it.
                 let segment_index = segments
                     .iter()
-                    .position(|segment| segment.max_timestamp >= *timestamp)
+                    .position(|segment| {
+                        segment.end_offset >= *first_offset && segment.max_timestamp >= *timestamp
+                    })
                     .unwrap_or_else(|| segments.len().saturating_sub(1));
                 let position = self
                     .log

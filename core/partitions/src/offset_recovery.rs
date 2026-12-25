@@ -48,9 +48,8 @@ const EMPTIED_MARKER_LABEL: &str = "emptied offsets marker";
 pub struct RecoveredOffsets<T> {
     /// Every offset whose file decoded.
     pub entries: Vec<T>,
-    /// Consumer or group ids whose file could not be read, unlinked, or durably
-    /// unlinked; each keeps its capacity slot until the file is updated or
-    /// deleted.
+    /// Consumer or group ids whose file could not be read or did not decode;
+    /// each keeps its capacity slot until the file is updated or deleted.
     pub stranded_ids: Vec<u32>,
 }
 
@@ -58,6 +57,42 @@ enum OffsetFileLoad {
     Loaded(AtomicU64),
     Removed,
     Stranded,
+}
+
+/// What a load does with a file whose record is torn or fails its checksum.
+#[derive(Clone, Copy)]
+enum InvalidRecord {
+    /// Keep the file and strand its key, as for a file that does not read.
+    /// A peer may hold the offset that this replica lost, and the file
+    /// records across restarts that it is not known here, until a store of
+    /// the key overwrites it.
+    Keep,
+    /// Remove the file.
+    Remove,
+}
+
+impl InvalidRecord {
+    const fn outcome(self) -> &'static str {
+        match self {
+            Self::Keep => {
+                "keeping it until a store of this key overwrites it, and this consumer resumes \
+                 from the start"
+            }
+            Self::Remove => "removing it",
+        }
+    }
+
+    async fn settle<S: DurableStorage>(
+        self,
+        storage: &S,
+        path: &str,
+        offset_kind: &'static str,
+    ) -> OffsetFileLoad {
+        match self {
+            Self::Keep => OffsetFileLoad::Stranded,
+            Self::Remove => remove_invalid_offset_file(storage, path, offset_kind).await,
+        }
+    }
 }
 
 impl<T> Default for RecoveredOffsets<T> {
@@ -77,8 +112,8 @@ pub async fn load_consumer_offsets(
 }
 
 /// Recover consumer records, ordered by consumer ID, from a storage backend.
-/// Invalid records are removed when possible. Unreadable records or removals
-/// that cannot be made durable retain their IDs in `stranded_ids`.
+/// Unreadable, torn and corrupt records stay on disk and retain their IDs in
+/// `stranded_ids`.
 ///
 /// # Errors
 /// Returns [`IggyError::CannotReadConsumerOffsets`] if the directory cannot be
@@ -140,7 +175,7 @@ pub async fn load_emptied_marker_with_storage<S: DurableStorage>(
     {
         return Ok(0);
     }
-    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL).await? {
+    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL, InvalidRecord::Remove).await? {
         OffsetFileLoad::Loaded(op) => Ok(op.into_inner()),
         OffsetFileLoad::Removed => Ok(0),
         OffsetFileLoad::Stranded => persist_emptied_marker_with_storage(storage, path, 0)
@@ -197,14 +232,17 @@ async fn load_offsets<S: DurableStorage, T>(
             error!(?kind, name, "invalid consumer offset path");
             continue;
         };
-        let offset = match read_offset_file(storage, &path, offset_kind_label(kind)).await? {
-            OffsetFileLoad::Loaded(offset) => offset,
-            OffsetFileLoad::Removed => continue,
-            OffsetFileLoad::Stranded => {
-                recovered.stranded_ids.push(consumer_id);
-                continue;
-            }
-        };
+        let offset =
+            match read_offset_file(storage, &path, offset_kind_label(kind), InvalidRecord::Keep)
+                .await?
+            {
+                OffsetFileLoad::Loaded(offset) => offset,
+                OffsetFileLoad::Removed => continue,
+                OffsetFileLoad::Stranded => {
+                    recovered.stranded_ids.push(consumer_id);
+                    continue;
+                }
+            };
         recovered.entries.push(construct(ConsumerOffset {
             kind,
             consumer_id,
@@ -243,6 +281,7 @@ async fn read_offset_file<S: DurableStorage>(
     storage: &S,
     path: &str,
     offset_kind: &'static str,
+    invalid: InvalidRecord,
 ) -> Result<OffsetFileLoad, IggyError> {
     let bytes = match async {
         // Read-only, but a skipped record rewinds its consumer, so it counts
@@ -280,16 +319,13 @@ async fn read_offset_file<S: DurableStorage>(
         OffsetRecord::Torn => {
             warn!(
                 "{COMPONENT} - failed to read {offset_kind} from file (truncated), \
-                 path: {path}, removing invalid file."
+                 path: {path}, {}.",
+                invalid.outcome()
             );
-            remove_invalid_offset_file(storage, path, offset_kind).await
+            invalid.settle(storage, path, offset_kind).await
         }
         // Skipped rather than loaded: resuming from a cursor provably not the one
         // written reads as ordinary redelivery or a gap, never as corruption.
-        //
-        // And unlinked, not just skipped: the offset map starts cold every boot, so a
-        // file left behind is re-read by the first auto-commit and trips the commit
-        // path again.
         OffsetRecord::Corrupt {
             offset,
             expected,
@@ -298,9 +334,10 @@ async fn read_offset_file<S: DurableStorage>(
             error!(
                 "{COMPONENT} - {offset_kind} file failed its checksum \
                  (offset: {offset}, expected: {expected}, found: {found}), \
-                 path: {path}, removing it and resuming this consumer from the start."
+                 path: {path}, {}.",
+                invalid.outcome()
             );
-            remove_invalid_offset_file(storage, path, offset_kind).await
+            invalid.settle(storage, path, offset_kind).await
         }
     })
 }
@@ -440,7 +477,8 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_numeric_directory_and_torn_file_when_loading_should_remove_only_invalid_file() {
+    async fn given_numeric_directory_and_torn_files_when_loading_should_strand_them_and_remove_only_the_stale_replacement()
+     {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("7")).unwrap();
         std::fs::write(dir.path().join("8"), [1, 2]).unwrap();
@@ -449,17 +487,19 @@ mod tests {
         std::fs::write(dir.path().join("9.tmp"), [0_u8; 4]).unwrap();
         std::fs::write(dir.path().join("notes.tmp"), b"unrelated").unwrap();
         let path = dir.path().to_str().unwrap();
-        let consumers = load_consumer_offsets(path).await.unwrap();
+        let mut consumers = load_consumer_offsets(path).await.unwrap();
         assert!(!dir.path().join("9.tmp").exists());
         assert!(dir.path().join("notes.tmp").exists());
         assert_eq!(consumers.entries.len(), 1);
         assert_eq!(consumers.entries[0].consumer_id, 9);
-        assert_eq!(consumers.stranded_ids, [] as [u32; 0]);
-        assert!(!dir.path().join("8").exists());
-        assert!(!dir.path().join("10").exists());
-        let groups = load_consumer_group_offsets(path).await.unwrap();
+        consumers.stranded_ids.sort_unstable();
+        assert_eq!(consumers.stranded_ids, [8, 10]);
+        assert!(dir.path().join("8").exists());
+        assert!(dir.path().join("10").exists());
+        let mut groups = load_consumer_group_offsets(path).await.unwrap();
         assert_eq!(groups.entries.len(), 1);
         assert_eq!(groups.entries[0].0, ConsumerGroupId(9));
-        assert_eq!(groups.stranded_ids, [] as [u32; 0]);
+        groups.stranded_ids.sort_unstable();
+        assert_eq!(groups.stranded_ids, [8, 10]);
     }
 }

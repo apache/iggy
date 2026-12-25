@@ -194,3 +194,32 @@ async fn given_a_first_record_above_the_server_read_cap_when_polling_should_retu
         );
     }
 }
+
+#[compio::test]
+async fn given_an_empty_offset_read_below_the_local_segments_of_a_long_term_log_when_moving_on_should_keep_the_requested_offset()
+ {
+    let owner = owner(&["a", "b", "c", "d"]).await;
+    let partitions = owner.plane.partitions();
+    let mut partition = partitions.remove(&namespace()).unwrap();
+    let mut options = partition.runtime_options();
+    options.long_term_log = true;
+    partition.set_runtime_options(options);
+    // Local retention removed the local copies of offsets 0 and 1, which
+    // the long-term log still holds.
+    partition.log.segments_mut()[0].start_offset = 2;
+    partitions.insert(namespace(), partition);
+    let args = PollingArgs::new(PollingStrategy::offset(1), 1, false);
+    let empty = partitions
+        .build_poll_snapshot_with_limits(
+            &namespace(),
+            PollingConsumer::Consumer(0, 0),
+            &PollingArgs { count: 0, ..args },
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap()
+        .execute_resident();
+    assert_eq!(empty.last_matching_offset(), None);
+
+    assert_eq!(owner.next_read_offset(namespace(), &args, &empty), Some(1));
+}

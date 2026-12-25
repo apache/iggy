@@ -58,14 +58,14 @@ use metadata::{IdentityField, ReplicaIdentity};
 use partitions::segment_anchor::{SegmentAnchor, read_anchor};
 use partitions::segment_chain::{Chain, HEADER_SIZE, ObjectPrefix, RECORD_SIZE, write_chain};
 use partitions::{
-    ChainLoss, ChainLost, IggyPartition, IggyPartitions, LocalFront,
+    ChainLoss, ChainLost, ConsumerBarrier, IggyPartition, IggyPartitions, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
     PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
-    RevisionRecord, StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets,
-    copy_has_prior_life, create_partition_file_hierarchy, ensure_initial_segment,
-    holds_neither_chain_nor_log, hydrate_partition_log, load_long_term_segments,
-    load_persisted_segments, load_persisted_segments_with_checkpoint, load_tiered_segments,
-    read_gap_start, rebuild_front, recover_consumer_offsets,
+    RevisionRecord, SkippedOffsets, StoreView, StoreViewRequest, chain_loss,
+    clamp_consumer_offsets, copy_has_prior_life, create_partition_file_hierarchy,
+    ensure_initial_segment, holds_neither_chain_nor_log, hydrate_partition_log,
+    load_long_term_segments, load_persisted_segments, load_persisted_segments_with_checkpoint,
+    load_tiered_segments, read_gap_start, rebuild_front, recover_consumer_offsets,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::fatal::is_descriptor_exhaustion;
@@ -266,11 +266,21 @@ pub type LoadedPartition = (Option<IggyPartition<Rc<IggyMessageBus>>>, ChainReco
 /// What a load did about a segment chain it found gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainRecovery {
-    /// The chain was there, or nothing below the local log can be missing
-    /// without it.
+    /// The chain was there, or a state transfer replaces the files of the
+    /// copy.
     Kept,
+    /// Nothing below the local log can be missing without the chain, so the
+    /// partition starts a new one over its log.
+    Started {
+        /// What a consumer skips once the partition serves from its log on.
+        skipped: Option<SkippedOffsets>,
+    },
     /// The chain was rebuilt from the store, and the partition loaded over it.
-    Rebuilt,
+    Rebuilt {
+        /// What a consumer skips once the partition serves from the rebuilt
+        /// chain on.
+        skipped: Option<SkippedOffsets>,
+    },
     /// A range below the local log is not accounted for, so the partition
     /// was refused.
     Refused,
@@ -856,13 +866,14 @@ impl LoadScope<'_> {
             self.placement,
             Rc::clone(bus),
             store_view,
+            chain,
         ))
         .await
         {
             // Once, and without the view: the chain is on disk now, and recovery
             // checks it by the rules of any other chain.
             Err(ServerError::PartitionChainRebuilt { .. }) => {
-                *chain = ChainRecovery::Rebuilt;
+                *chain = ChainRecovery::Rebuilt { skipped: None };
                 Box::pin(load_partition(
                     PartitionLoad {
                         config,
@@ -878,6 +889,7 @@ impl LoadScope<'_> {
                     self.placement,
                     Rc::clone(bus),
                     None,
+                    chain,
                 ))
                 .await
             }
@@ -915,6 +927,7 @@ impl LoadScope<'_> {
                         add_revision_checksum(directory, created_revision).await;
                     }
                 }
+                report_skipped_offsets(&partition, namespace, chain);
                 Ok(Some(partition))
             }
             // ONE damaged local chain must not take the node down. The shapes
@@ -1015,7 +1028,7 @@ impl LoadScope<'_> {
         let topic_id = namespace.topic_id();
         let replica_count = self.placement.replica_count();
         // A rebuilt chain that recovery refuses counts as a refusal too.
-        if *chain == ChainRecovery::Rebuilt
+        if matches!(*chain, ChainRecovery::Rebuilt { .. })
             || matches!(reason, PartitionRecoveryRefusal::ChainLost { .. })
         {
             *chain = ChainRecovery::Refused;
@@ -1193,6 +1206,7 @@ async fn load_partition(
     placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     store_view: Option<&StoreView>,
+    chain: &mut ChainRecovery,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
     let started = Instant::now();
     let config = load.config;
@@ -1279,8 +1293,13 @@ async fn load_partition(
     if unbuilt_learner {
         partition.consensus().set_recovery_election_allowed(false);
     }
-    if let Some(lost) = lost_chain {
+    // A copy that waits for a state transfer serves nothing until the
+    // transfer replaces its files and brings a peer's chain.
+    if let Some(lost) = lost_chain
+        && !partition.requires_state_transfer()
+    {
         settle_lost_chain(&partition, &partition_dir, &lost, store_view).await?;
+        *chain = ChainRecovery::Started { skipped: None };
     }
     finish_loaded_copy(&load, &mut partition, partitions_config, replica_count).await?;
     partition.fence_restarted_copy(prior_life);
@@ -1374,7 +1393,9 @@ async fn check_loaded_history(
             front: None,
             watermark: load.partition_metadata.delete_watermark(),
             floor: None,
+            consumer_barrier: ConsumerBarrier::None,
             stems_without_log: &[],
+            replica_count: placement.replica_count(),
         };
         if let ChainLoss::Refuse(lost) = chain_loss(&local) {
             return Err(chain_lost(partition_dir, namespace, lost));
@@ -1676,6 +1697,7 @@ async fn recover_loaded_log(
                 checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
                 namespace,
                 prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+                replica_count: partition.consensus().replica_count(),
             });
     hydrate_partition_log(
         partition,
@@ -1706,7 +1728,8 @@ async fn recover_loaded_log(
 
 /// Refuse a loaded copy whose chain is lost, or rebuild the chain from the
 /// store and fail the load with [`ServerError::PartitionChainRebuilt`], so
-/// that the caller loads the copy again. See [`LostChain::decide`].
+/// that the caller loads the copy again. See [`chain_loss`], which also
+/// takes the consumer offsets the load recovered.
 async fn settle_lost_chain(
     partition: &IggyPartition<Rc<IggyMessageBus>>,
     partition_dir: &str,
@@ -1716,7 +1739,7 @@ async fn settle_lost_chain(
     // The floor is known only now: advances the WAL holds past its
     // checkpoint count, as a replica may have evicted on them.
     let floor = partition.recovered_tiered_floor();
-    match lost.decide(floor) {
+    match chain_loss(&lost.local_front(floor, partition.committed_offset_barrier())) {
         ChainLoss::Fresh => Ok(()),
         ChainLoss::Refuse(refusal) => {
             partition.stats.zero_out_all();
@@ -1733,6 +1756,31 @@ async fn settle_lost_chain(
                 partition_id: lost.namespace.partition_id(),
             })
         }
+    }
+}
+
+/// Record in `chain` what a consumer of the loaded copy skips because the
+/// copy started or rebuilt its chain, and log it once.
+fn report_skipped_offsets(
+    partition: &IggyPartition<Rc<IggyMessageBus>>,
+    namespace: IggyNamespace,
+    chain: &mut ChainRecovery,
+) {
+    let (ChainRecovery::Started { skipped } | ChainRecovery::Rebuilt { skipped }) = chain else {
+        return;
+    };
+    *skipped = partition
+        .committed_offset_barrier()
+        .skipped_before(partition.first_retained_offset());
+    if let Some(skipped) = skipped {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            barrier = skipped.barrier,
+            resume = skipped.resume,
+            "the partition lost its segment chain: {skipped}"
+        );
     }
 }
 
@@ -1753,20 +1801,19 @@ struct LostChain {
     checkpoint_start: Option<u64>,
     namespace: IggyNamespace,
     prefix: ObjectPrefix,
+    replica_count: u8,
 }
 
 impl LostChain {
-    fn local_front(&self, floor: Option<u64>) -> LocalFront<'_> {
+    fn local_front(&self, floor: Option<u64>, consumer_barrier: ConsumerBarrier) -> LocalFront<'_> {
         LocalFront {
             front: self.front,
             watermark: self.watermark,
             floor,
+            consumer_barrier,
             stems_without_log: &self.stems_without_log,
+            replica_count: self.replica_count,
         }
-    }
-
-    fn decide(&self, floor: Option<u64>) -> ChainLoss {
-        chain_loss(&self.local_front(floor))
     }
 }
 
@@ -1785,7 +1832,7 @@ async fn rebuild_lost_chain(
     store_view: Option<&StoreView>,
 ) -> Result<(), ServerError> {
     let namespace = lost.namespace;
-    let local = lost.local_front(floor);
+    let local = lost.local_front(floor, partition.committed_offset_barrier());
     let front = lost.front.unwrap_or_default();
     let local_sealed: Vec<(u64, u64)> = partition
         .log
@@ -2865,4 +2912,4 @@ async fn persist_partition_hierarchy(
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

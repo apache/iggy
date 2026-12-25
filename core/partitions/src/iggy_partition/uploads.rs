@@ -16,10 +16,11 @@
 // under the License.
 
 use super::{
-    IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
+    DeleteTenure, IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
     TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
 };
 use crate::PartitionsConfig;
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::long_term_rewrite::LongTermRewrites;
 use crate::segment::{Segment, SegmentLocation};
 use consensus::Consensus;
@@ -27,6 +28,7 @@ use iggy_common::{IggyError, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tracing::{debug, error, warn};
 
@@ -377,18 +379,31 @@ where
             && consensus.applied_view_start()
     }
 
-    /// The delete state of the current view. What an earlier view left is
-    /// dropped, and its job cancelled: a primary only acts on what it learned
-    /// while it has been the primary without a break.
+    /// The delete state of the current view and configuration. What an
+    /// earlier one left is dropped, and its job cancelled: a primary only
+    /// acts on what it learned while it has been the primary without a
+    /// break.
     fn object_deletes_of_this_view(&mut self) -> &mut ObjectDeletes {
-        let view = self.consensus.view();
-        if self.object_deletes.view != Some(view) {
+        if !self.object_deletes_are_current() {
             self.object_deletes = ObjectDeletes {
-                view: Some(view),
+                tenure: Some(DeleteTenure {
+                    configuration_epoch: self.consensus.configuration_epoch(),
+                    view: self.consensus.view(),
+                    swept: false,
+                }),
                 ..ObjectDeletes::default()
             };
         }
         &mut self.object_deletes
+    }
+
+    /// Whether the delete state belongs to the current view and
+    /// configuration.
+    fn object_deletes_are_current(&self) -> bool {
+        self.object_deletes.tenure.is_some_and(|tenure| {
+            tenure.configuration_epoch == self.consensus.configuration_epoch()
+                && tenure.view == self.consensus.view()
+        })
     }
 
     /// Drop what this replica began against the object store as the primary
@@ -423,10 +438,21 @@ where
     }
 
     /// The last offset a segment may hold for its objects to be deleted: the
-    /// lower of the committed truncation watermark and this replica's own
-    /// trim point. `None` while either is missing.
+    /// lowest of the committed truncation watermark, this replica's own trim
+    /// point and the committed consumer barrier. `None` while the watermark
+    /// or the trim point is missing, or the barrier is not known.
+    ///
+    /// Each replica enforces the watermark against its own barrier, at a
+    /// moment no partition commit orders, so a peer can keep a segment that
+    /// this replica removed. The peer then reads that segment from these
+    /// objects for as long as a committed offset needs it.
     pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
-        Some(committed_up_to?.min(self.chain_trim_point()?))
+        let bound = committed_up_to?.min(self.chain_trim_point()?);
+        match self.committed_offset_barrier() {
+            ConsumerBarrier::None => Some(bound),
+            ConsumerBarrier::At(barrier) => Some(bound.min(barrier)),
+            ConsumerBarrier::Unknown => None,
+        }
     }
 
     pub(super) fn segment_start_offsets(&self) -> Vec<u64> {
@@ -446,8 +472,12 @@ where
     /// segments an earlier primary queued are not known here, and reads
     /// where the ones that may be gone end. Every later
     /// job deletes the objects of the queued segments whose grace period
-    /// ended by `now` and that end at or below both `committed_up_to`, the
-    /// truncation watermark metadata holds, and this replica's trim point.
+    /// ended by `now` and that end at or below `object_delete_bound` of
+    /// `committed_up_to`, the truncation watermark metadata holds. A
+    /// segment the listing kept is queued once that bound passes it, to wait
+    /// its grace period from `now`. When nothing is due and a listing
+    /// stopped reading above the bound, the job lists again and reads on
+    /// from there, once nothing is kept or the bound reached that point.
     ///
     /// A replica that is not the primary drops what it queued and cancels
     /// the job it started, so a pass over a demoted replica is what stops
@@ -470,39 +500,52 @@ where
         }
         let prefix = self.object_prefix()?;
         let bound = self.object_delete_bound(committed_up_to)?;
+        let keep_up_to = self.chain_trim_point()?;
         let deletes = self.object_deletes_of_this_view();
-        if deletes.running.is_some() || (deletes.swept && deletes.retired.is_empty()) {
+        if deletes.running.is_some() {
             return None;
         }
-        let (work, running) = if self.object_deletes.swept {
-            let segments = self.log.segments();
-            let due = self.object_deletes.retired.due(now, bound, |start_offset| {
+        let sweep_from = if deletes.swept() {
+            deletes.kept.release(bound, now, &mut deletes.retired);
+            deletes.kept.resume_from(bound)
+        } else {
+            Some(0)
+        };
+        if sweep_from.is_none() && self.object_deletes.retired.is_empty() {
+            return None;
+        }
+        let segments = self.log.segments();
+        let due = if self.object_deletes.swept() {
+            self.object_deletes.retired.due(now, bound, |start_offset| {
                 segments
                     .binary_search_by_key(&start_offset, |segment| segment.start_offset)
                     .is_ok()
-            });
-            if due.is_empty() {
-                return None;
-            }
-            let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
-            (
-                crate::ObjectDeleteWork::Delete { start_offsets },
-                RunningObjectDelete::Delete(due),
-            )
+            })
         } else {
+            Vec::new()
+        };
+        let (work, running) = if due.is_empty() {
             (
                 crate::ObjectDeleteWork::Sweep {
                     segment_starts: self.segment_start_offsets(),
                     bound,
+                    keep_up_to,
+                    from: sweep_from?,
                 },
                 RunningObjectDelete::Sweep { committed_up_to },
+            )
+        } else {
+            let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
+            (
+                crate::ObjectDeleteWork::Delete { start_offsets },
+                RunningObjectDelete::Delete(due),
             )
         };
         let scope = iggy_object_store::TierScope::new();
         let token = scope.token();
         self.object_delete_jobs += 1;
         let id = self.object_delete_jobs;
-        self.object_deletes.running = Some((id, running, scope));
+        self.object_deletes.running = Some(Box::new((id, running, scope)));
         Some((crate::ObjectDeleteJob { id, prefix, work }, token))
     }
 
@@ -512,7 +555,9 @@ where
     ///
     /// A sweep queues the segments that [`crate::SweptObjects::ended_by`]
     /// proves gone, each with the end its object records, to wait their
-    /// grace period from `now`. A sweep that failed is repeated by a later
+    /// grace period from `now`. It keeps the lowest of those it proves gone
+    /// only by this replica's trim point until the bound passes them. A
+    /// sweep that failed is repeated by a later
     /// pass. A delete forgets the segments it removed, and the ones it
     /// did not stay queued.
     ///
@@ -541,17 +586,18 @@ where
             .object_deletes
             .running
             .as_ref()
-            .is_some_and(|(running, _, _)| *running == id);
+            .is_some_and(|running| running.0 == id);
         if !awaited {
             return;
         }
-        if !self.deletes_objects() || self.object_deletes.view != Some(self.consensus.view()) {
+        if !self.deletes_objects() || !self.object_deletes_are_current() {
             self.object_deletes = ObjectDeletes::default();
             return;
         }
-        let Some((_, running, _scope)) = self.object_deletes.running.take() else {
+        let Some(job) = self.object_deletes.running.take() else {
             return;
         };
+        let (_, running, _scope) = *job;
         let namespace_raw = self.namespace().inner();
         match (running, outcome) {
             (
@@ -560,21 +606,34 @@ where
             ) => {
                 // The watermark the pass came with only trails the one
                 // metadata holds now, so it never proves more than is true.
-                let found = self
-                    .object_delete_bound(committed_up_to)
-                    .map_or_default(|bound| swept.ended_by(&self.segment_start_offsets(), bound));
+                let segment_starts = self.segment_start_offsets();
+                let bound = self.object_delete_bound(committed_up_to);
+                let found = bound.map_or_default(|bound| swept.ended_by(&segment_starts, bound));
+                let queued: BTreeSet<u64> = found.iter().map(|(start, _)| *start).collect();
+                let kept: Vec<(u64, u64)> = self
+                    .chain_trim_point()
+                    .map_or_default(|trim_point| swept.ended_by(&segment_starts, trim_point))
+                    .into_iter()
+                    .filter(|(start, _)| !queued.contains(start))
+                    .collect();
                 let deletes = &mut self.object_deletes;
                 for (start_offset, end_offset) in &found {
                     deletes
                         .retired
                         .retire_swept(*start_offset, *end_offset, now);
                 }
-                deletes.swept = true;
+                let kept_count = kept.len();
+                deletes.kept.keep(kept, swept.unread_from);
+                if let Some(tenure) = &mut deletes.tenure {
+                    tenure.swept = true;
+                }
                 debug!(
                     target: "partitions::iggy_partition",
                     namespace_raw,
                     listed = swept.listed.len(),
                     queued = found.len(),
+                    kept = kept_count,
+                    unread_from = ?swept.unread_from,
                     "listed the objects of the partition for the segments that are gone"
                 );
             }
@@ -605,6 +664,22 @@ where
             // nothing: the queue is as the job found it, and a sweep that did
             // not finish runs again.
             (RunningObjectDelete::Sweep { .. } | RunningObjectDelete::Delete(_), _) => {}
+        }
+    }
+
+    /// Cancel the delete in flight when a consumer offset committed at
+    /// `committed_offset` still needs a segment it deletes. Its segments
+    /// stay queued, and a later pass takes up those the bound passes then.
+    pub(super) fn stop_object_deletes_needed_after(&self, committed_offset: u64) {
+        if let Some(running) = &self.object_deletes.running
+            && let RunningObjectDelete::Delete(segments) = &running.1
+            && segments
+                .iter()
+                .any(|(_, segment)| segment.end_offset > committed_offset)
+        {
+            // The job sends no request after this, but one it already sent
+            // still lands.
+            running.2.cancel();
         }
     }
 

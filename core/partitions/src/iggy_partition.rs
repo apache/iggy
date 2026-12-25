@@ -21,7 +21,7 @@ use crate::consumer_offset_capacity::{
 use crate::journal::{PartitionJournal, PartitionJournalMemStorage, RetainedBatchMeta};
 use crate::log::JournalInfo;
 use crate::log::SegmentedLog;
-use crate::object_delete::{RetiredSegment, RetiredSegments};
+use crate::object_delete::{KeptSegments, RetiredSegment, RetiredSegments};
 use crate::persistence::PartitionPersistence;
 
 use crate::producer_state::ProducerTable;
@@ -1718,20 +1718,39 @@ pub struct RetirementSlice {
     pub pending: Vec<(u128, u64)>,
 }
 
+/// The configuration epoch and the view of a replica's tenure as the
+/// primary, and whether the objects of the incarnation were listed in it. A
+/// new configuration can start at the view number of the last.
+#[derive(Debug, Clone, Copy)]
+struct DeleteTenure {
+    configuration_epoch: u64,
+    view: u32,
+    swept: bool,
+}
+
 /// What a replica deletes from the object store while it is the primary of
 /// a tiered partition. Nothing here is persisted.
 #[derive(Default)]
 struct ObjectDeletes {
-    /// The view this state belongs to, `None` until the replica acts as the
-    /// primary.
-    view: Option<u32>,
-    /// Whether the objects of the incarnation were listed in this view.
-    swept: bool,
+    /// The tenure this state belongs to, `None` until the replica acts as
+    /// the primary.
+    tenure: Option<DeleteTenure>,
     /// The segments whose objects wait for their delete.
     retired: RetiredSegments,
+    /// The segments the listing proved gone that wait for the bound to pass
+    /// them.
+    kept: KeptSegments,
     /// The job in flight: its number, what it does, and the scope whose end
-    /// stops it.
-    running: Option<(u64, RunningObjectDelete, iggy_object_store::TierScope)>,
+    /// stops it. Boxed, since a partition holds one only while it runs and an
+    /// idle partition fits one allocation size class.
+    running: Option<Box<(u64, RunningObjectDelete, iggy_object_store::TierScope)>>,
+}
+
+impl ObjectDeletes {
+    /// Whether the objects of the incarnation were listed in this tenure.
+    fn swept(&self) -> bool {
+        self.tenure.is_some_and(|tenure| tenure.swept)
+    }
 }
 
 /// What the object-delete job in flight was started with.

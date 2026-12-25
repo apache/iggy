@@ -543,6 +543,13 @@ where
             if keyed_by_group(pending.kind) && created {
                 self.mark_consumer_group_offsets_dirty();
             }
+            if pending.kind != ConsumerKind::ExternalGroup
+                && let Some(committed) = self
+                    .durable_consumer_offsets
+                    .get(pending.kind, pending.consumer_id)
+            {
+                self.stop_object_deletes_needed_after(committed.committed_offset);
+            }
         } else {
             let _: bool = self
                 .durable_consumer_offsets

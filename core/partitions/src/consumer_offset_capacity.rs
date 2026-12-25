@@ -135,6 +135,15 @@ impl DurableConsumerOffsets {
         self.emptied_at.set(op);
     }
 
+    /// The lowest offset any key of `kind` committed, `None` without one.
+    pub(crate) fn min_committed(&self, kind: ConsumerKind) -> Option<u64> {
+        self.entries(kind)
+            .borrow()
+            .values()
+            .map(|state| state.committed_offset)
+            .min()
+    }
+
     pub(crate) fn committed_entries(&self, kind: ConsumerKind) -> Vec<(u32, u64)> {
         self.entries(kind)
             .borrow()

@@ -2134,14 +2134,7 @@ where
         let first = self
             .plane
             .partitions()
-            .with_partition(&namespace, |partition| {
-                partition
-                    .log
-                    .segments()
-                    .first()
-                    .map(|segment| segment.start_offset)
-            })
-            .flatten();
+            .with_partition(&namespace, IggyPartition::first_retained_offset);
         Some(first.map_or(args.value, |first| first.max(args.value)))
     }
 

@@ -184,7 +184,7 @@ where
         let query = match args.kind {
             PollingKind::Timestamp => MessageLookup::Timestamp {
                 timestamp: args.value,
-                first_offset: self.first_retained_offset(),
+                first_offset: self.first_readable_offset(),
                 count: args.count,
                 ceiling: commit_offset,
             },
@@ -203,10 +203,11 @@ where
                         .map_or(0, |offset| offset + 1),
                     PollingKind::Timestamp => unreachable!(),
                 };
-                // A trim of the long-term log deletes the offsets up to its
-                // trim point, and the local segment it ends in still holds
-                // them on disk until a later trim passes its end.
-                let start_offset = start_offset.max(self.first_retained_offset());
+                // A trim deletes the offsets up to its trim point, which a
+                // local file can still hold: the segment a trim of the
+                // long-term log ends in, until a later trim passes its end,
+                // or a removed segment whose unlink did not last.
+                let start_offset = start_offset.max(self.first_readable_offset());
                 if start_offset > commit_offset {
                     return PollPlan {
                         commit_offset,
@@ -489,22 +490,36 @@ where
         }
     }
 
-    /// The first offset a poll may read: past the trim point of the
-    /// long-term log on a partition that keeps one, the first offset
-    /// otherwise.
-    fn first_retained_offset(&self) -> u64 {
-        if !self.keeps_long_term_log() {
-            // A deleted segment can still have bodies in the repair ring.
-            return if self.disk_io() == DiskIo::Direct {
-                self.log
-                    .segments()
-                    .first()
-                    .map_or(0, |segment| segment.start_offset)
-            } else {
-                0
-            };
+    /// The first offset that retention kept: past the trim point of the
+    /// long-term log on a partition that keeps one. Otherwise the start of
+    /// the first segment, and past the trim point of the chain.
+    #[must_use]
+    pub fn first_retained_offset(&self) -> u64 {
+        if self.keeps_long_term_log() {
+            return self
+                .long_term_trim_point()
+                .map_or(0, |trim_point| trim_point.saturating_add(1));
         }
-        self.long_term_trim_point()
+        self.log
+            .segments()
+            .first()
+            .map_or(0, |segment| segment.start_offset)
+            .max(self.past_chain_trim_point())
+    }
+
+    /// The first offset a poll may read: [`Self::first_retained_offset`],
+    /// except that with buffered I/O a deleted segment can still have
+    /// bodies in the repair ring, and only the trim point of the chain
+    /// removes them from reads.
+    fn first_readable_offset(&self) -> u64 {
+        if self.keeps_long_term_log() || self.disk_io() == DiskIo::Direct {
+            return self.first_retained_offset();
+        }
+        self.past_chain_trim_point()
+    }
+
+    fn past_chain_trim_point(&self) -> u64 {
+        self.chain_trim_point()
             .map_or(0, |trim_point| trim_point.saturating_add(1))
     }
 

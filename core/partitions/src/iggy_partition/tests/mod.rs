@@ -2219,6 +2219,7 @@ mod materialization_io;
 mod materialization_tail;
 mod migration_import;
 mod object_delete;
+mod object_delete_barrier;
 mod offset_barriers;
 mod offset_lifecycle;
 mod offset_recovery;

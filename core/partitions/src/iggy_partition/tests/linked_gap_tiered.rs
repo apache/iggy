@@ -33,8 +33,8 @@ use super::remote_poll::{attach, layout};
 use super::segment_chain::PREFIX;
 use super::*;
 use crate::chain_rebuild::{
-    ChainLoss, LocalFront, RebuildInput, StoreViewRequest, chain_loss, read_store_view,
-    rebuild_front,
+    ChainLoss, ConsumerBarrier, LocalFront, RebuildInput, StoreViewRequest, chain_loss,
+    read_store_view, rebuild_front,
 };
 use crate::object_delete::ObjectDeleteWork;
 use crate::segment_chain::{Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, chain_path, write_chain};
@@ -576,7 +576,9 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
         front: Some(front.start_offset),
         watermark: None,
         floor,
+        consumer_barrier: ConsumerBarrier::None,
         stems_without_log: &recovered.stems_without_log,
+        replica_count: 1,
     };
     assert!(matches!(chain_loss(&local), ChainLoss::Rebuild));
     let request = StoreViewRequest {

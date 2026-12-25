@@ -201,11 +201,14 @@ pub(super) async fn assert_started(owner: &IoTestShard, deleter: &RecordingDelet
 }
 
 /// The sweep of the fixture's partition: the last sealed segment and the
-/// active one are left, and the bound is the truncation.
+/// active one are left, and the truncation is both the bound and the trim
+/// point.
 pub(super) fn sweep() -> ObjectDeleteWork {
     ObjectDeleteWork::Sweep {
         segment_starts: vec![TRUNCATED_UP_TO + 1, SEALED_SEGMENTS],
         bound: TRUNCATED_UP_TO,
+        keep_up_to: TRUNCATED_UP_TO,
+        from: 0,
     }
 }
 

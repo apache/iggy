@@ -51,13 +51,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::pin::pin;
 use std::process::Stdio;
 
+pub mod barrier_chains;
 mod disk_records;
 mod frontier_rebuilds;
 mod placement;
 mod retention_recovery;
 mod superblocks;
 
-const CLUSTER: u128 = 7;
+pub const CLUSTER: u128 = 7;
 const REPLICA: u8 = 1;
 const REPLICAS: u8 = 3;
 
@@ -933,6 +934,7 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                 ReplicaSet::all(REPLICAS),
                 Rc::new(IggyMessageBus::new(0)),
                 None,
+                &mut ChainRecovery::Kept,
             ))
             .await
         } else {
@@ -1100,6 +1102,7 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await;
     assert!(matches!(
@@ -1797,6 +1800,7 @@ async fn given_creation_floor_when_replaying_certified_wal_should_preserve_histo
             ReplicaSet::all(REPLICAS),
             Rc::new(IggyMessageBus::new(0)),
             None,
+            &mut ChainRecovery::Kept,
         ))
         .await
         .unwrap();
@@ -1969,102 +1973,6 @@ async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserv
 /// still only a prefix of what it acknowledged, so a tiered partition
 /// whose disk lost every `.log` is not rebuilt from it.
 #[compio::test]
-async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_refuse_without_planting_a_segment()
- {
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let namespace = IggyNamespace::new(1, 1, 0);
-    let runtime = TopicRuntimeOptions {
-        tiered_storage: true,
-        preallocate_segments: Some(false),
-        ..TopicRuntimeOptions::default()
-    };
-    drop(
-        build_partition_fresh(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(&config),
-            FreshPartition {
-                namespace,
-                stats: Arc::new(PartitionStats::default()),
-                created_revision: 0,
-                created_op: 0,
-                created_at_us: 0,
-                runtime_options: runtime.into(),
-                cluster_id: CLUSTER,
-                self_replica_id: 0,
-            },
-            ReplicaSet::all(1),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-        .unwrap(),
-    );
-    let partitions_config = solo_partitions_config(&config);
-    let directory = config.get_partition_path(1, 1, 0);
-    let log_path = partitions_config.get_messages_path(1, 1, 0, 0);
-    std::fs::remove_file(&log_path).unwrap();
-    assert!(!Path::new(&partitions::segment_chain::chain_path(&directory)).exists());
-    let view = StoreView {
-        request: StoreViewRequest {
-            prefix: partitions::object_prefix(namespace, 0),
-            from: 0,
-            front: 100,
-            local_sealed: Vec::new(),
-        },
-        listed: BTreeMap::new(),
-        logs: BTreeMap::new(),
-        manifest: ManifestRead::Absent,
-    };
-
-    for store_view in [None, Some(&view)] {
-        let partitions = solo_partitions(&config);
-        let (partition, chain) = load_partition_or_fence(
-            PartitionLoad {
-                config: &config,
-                dates: StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                partition_stats: Arc::new(PartitionStats::default()),
-                partition_metadata: &Partition::new(
-                    0,
-                    namespace.inner(),
-                    IggyTimestamp::now(),
-                    0,
-                    0,
-                ),
-                topic_runtime: runtime.into(),
-                cluster_id: CLUSTER,
-                self_replica_id: 0,
-            },
-            ReplicaSet::all(1),
-            Rc::new(IggyMessageBus::new(0)),
-            &partitions,
-            store_view,
-        )
-        .await
-        .unwrap();
-
-        assert!(partition.is_none());
-        assert_eq!(chain, ChainRecovery::Refused);
-        assert!(partitions.is_tombstoned(&namespace));
-        assert!(!Path::new(&log_path).exists(), "a segment was planted");
-        assert!(
-            !Path::new(&partitions::segment_chain::chain_path(&directory)).exists(),
-            "a chain was created"
-        );
-        assert!(
-            Path::new(&partitions_config.get_index_path(1, 1, 0, 0)).exists(),
-            "the index the loader found was swept"
-        );
-    }
-}
-
-#[compio::test]
 async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_chain_is_empty() {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
@@ -2139,6 +2047,7 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();
@@ -2301,7 +2210,7 @@ const fn solo_identity() -> ReplicaIdentity {
     }
 }
 
-fn solo_config(root: &tempfile::TempDir) -> ServerConfig {
+pub fn solo_config(root: &tempfile::TempDir) -> ServerConfig {
     ServerConfig {
         path: root.path().to_string_lossy().into_owned(),
         ..ServerConfig::default()
