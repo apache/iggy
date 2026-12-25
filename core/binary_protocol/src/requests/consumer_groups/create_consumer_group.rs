@@ -71,8 +71,9 @@ impl WireDecode for CreateConsumerGroupRequest {
 /// It names the revision that the origin created the topic at, and the
 /// server creates no group on a topic of another revision, as on one
 /// deleted and created again under the same id. A server older than client
-/// protocol 0.12.8 reads it as a [`CreateConsumerGroupRequest`] and leaves
-/// the revision unchecked.
+/// protocol 0.12.8 would read it as a [`CreateConsumerGroupRequest`] and
+/// commit the revision unchecked, which a later build that replays the op
+/// checks, so a link sends it only to a node bound at 0.12.8 or later.
 ///
 /// Wire format: `[stream_id][topic_id][name_len:1][name:N][created_revision:8]`
 #[derive(Debug, Clone, PartialEq, Eq)]

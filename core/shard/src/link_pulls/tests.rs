@@ -1115,6 +1115,7 @@ fn given_an_answer_that_resets_the_link_session_when_a_store_fails_should_not_ta
         LinkError::Rejected(IggyError::TooManyConsumerOffsets),
         LinkError::Rejected(IggyError::ConsumerGroupPartitionNotOwned(0, 0)),
         LinkError::Permission(IggyError::Unauthorized),
+        LinkError::Fenced,
     ] {
         assert!(is_refused_store(&refusal), "{refusal}");
     }

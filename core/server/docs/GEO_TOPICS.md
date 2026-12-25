@@ -1138,11 +1138,13 @@ not in the `geo_link_pulled_*` counters.
 
 Every `[geo] link_position_interval` at most, the link stores on the origin how far each shadow
 partition committed, as the offset of the external group `__link_<origin>` of the origin's
-topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing,
-naming the incarnation of the topic that it pulls. An origin on client protocol 0.12.8 or later
-creates no group on a topic that took the id of a deleted one in between. It refuses the request
-with `HistoryUnavailable`, as it fences the reads of the link on that topic. An older origin
-ignores the incarnation.
+topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing.
+To an origin node that negotiated client protocol 0.12.8 or later, the request names the
+incarnation of the topic that the link pulls, and such a node creates no group on a topic that
+took the id of a deleted one in between. It refuses the request with `HistoryUnavailable`, as it
+fences the reads of the link on that topic, and the link takes it for a refusal as described
+below. An older node would commit the incarnation unchecked, so it gets the request without it
+and creates the group on the topic that has the id.
 A position that did not move is stored again every 30 s, so a store that reached the origin
 late cannot keep the group below the shadow's position.
 
@@ -1160,13 +1162,14 @@ one restored from a backup, is refused until the position is reset: delete the o
 The next store of the peer then starts the position over.
 
 The origin refuses a store for other reasons too: when the partition holds as many external group
-offsets as `[partition] consumer_offsets_max` allows, or when the link's user may not manage the
-topic, see [Link to a peer](#link-to-a-peer). The error says which. For every refusal but a
-missing group, which the link creates, the shadow logs a warning with the group and the error when
-the first store of a partition is refused and at most every five minutes after, counts each
-refused store in `geo_link_refused_position_stores_total`, and doubles the wait between its stores
-with each refusal in a row, up to 30 s. The pulls go on, but the origin's retention does not wait
-for the peer on that partition until it takes a store.
+offsets as `[partition] consumer_offsets_max` allows, when the link's user may not manage the
+topic, see [Link to a peer](#link-to-a-peer), or when its partition is another incarnation than
+the one that the link pulls, which also fences the next read of the link. The error says which.
+For every refusal but a missing group, which the link creates, the shadow logs a warning with the
+group and the error when the first store of a partition is refused and at most every five minutes
+after, counts each refused store in `geo_link_refused_position_stores_total`, and doubles the wait
+between its stores with each refusal in a row, up to 30 s. The pulls go on, but the origin's
+retention does not wait for the peer on that partition until it takes a store.
 
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the

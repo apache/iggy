@@ -137,8 +137,9 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Version 0.12.8 carries the link generation in `owner_generation` of a
 /// `StoreConsumerOffset` of an external group, and adds `GetPartitionEnd`
 /// (406), which only a peer cluster's link sends. A `CreateConsumerGroup`
-/// (602) of a link group may end with the revision of its topic, which an
-/// earlier server ignores.
+/// (602) of a link group may end with the revision of its topic. An earlier
+/// server would commit it unchecked, so a link sends it only to a node
+/// bound at 0.12.8 or later.
 pub const IGGY_PROTOCOL_VERSION: u32 = LINK_GENERATION_PROTOCOL;
 /// First client protocol with signed preparation and per-replica range checks.
 pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
@@ -298,8 +299,8 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// offset of `u64::MAX` that a peer's link group stores holds every offset
 /// of the partition, which revisions 20 and 21 take for a hold of nothing.
 /// A `CreateConsumerGroup` that names a topic revision commits
-/// `HistoryUnavailable` on a topic of another incarnation, where revisions
-/// 20 and 21 create the group.
+/// `HistoryUnavailable` on a topic of another incarnation, where a server
+/// before client protocol 0.12.8 creates the group.
 pub const REPLICA_WIRE_REVISION: u32 = 22;
 
 /// The highest mutually supported client version with epoch routing when available.

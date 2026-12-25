@@ -23,14 +23,16 @@ use crate::session::{Bound, PeerSession, Session};
 use crate::settings::PeerLinkSettings;
 use crate::transport::TlsContext;
 use crate::wire::request_frame;
+use bytes::BytesMut;
 use futures::future::join_all;
 use futures::lock::Mutex;
 use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
-    GET_PARTITION_ROUTE_CODE,
+    CREATE_CONSUMER_GROUP_CODE, FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, operation_for_code};
+use iggy_binary_protocol::requests::consumer_groups::CreateLinkGroupRequest;
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesTarget;
 use iggy_binary_protocol::requests::messages::get_partition_route::GetPartitionRouteRequest;
 use iggy_binary_protocol::requests::system::get_cluster_metadata::GetClusterMetadataRequest;
@@ -205,7 +207,7 @@ impl TargetGeneration {
             Self::None => 0,
             Self::Owner(generation) => generation,
             Self::Link(generation) => {
-                if protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL {
+                if reads_link_fields(protocol) {
                     generation
                 } else {
                     0
@@ -519,6 +521,24 @@ impl PeerLink {
         self.cluster_exchange(code, request, 0).await.map(drop)
     }
 
+    /// [`Self::send`] of the `CreateConsumerGroup` of this cluster's link
+    /// group. The revision of the topic goes only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later. An earlier node would commit
+    /// the op with the revision unchecked, and a later build that replays it
+    /// from the log checks it, so a topic replaced in between would lose
+    /// the group on replay and shift the ids of the groups after it.
+    ///
+    /// # Errors
+    /// As [`Self::call`].
+    pub async fn create_link_group(
+        &self,
+        request: &CreateLinkGroupRequest,
+    ) -> Result<(), LinkError> {
+        self.cluster_exchange(CREATE_CONSUMER_GROUP_CODE, &LinkGroupBody(request), 0)
+            .await
+            .map(drop)
+    }
+
     /// Sends the request of command `code` to the primary of a partition and
     /// decodes the reply as `S`.
     ///
@@ -794,6 +814,39 @@ impl FetchGroup {
     }
 }
 
+/// Whether a node bound at `protocol` reads what [`LINK_GENERATION_PROTOCOL`]
+/// added for the link of a peer cluster.
+const fn reads_link_fields(protocol: u32) -> bool {
+    protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL
+}
+
+/// The body of a request, which can depend on the client protocol that the
+/// node taking it negotiated.
+trait RequestBody {
+    /// The frame of the request to a node bound at `protocol`, with room for
+    /// the header.
+    fn frame(&self, protocol: u32) -> BytesMut;
+}
+
+impl<R: WireEncode> RequestBody for R {
+    fn frame(&self, _protocol: u32) -> BytesMut {
+        request_frame(self)
+    }
+}
+
+/// The body of [`PeerLink::create_link_group`].
+struct LinkGroupBody<'a>(&'a CreateLinkGroupRequest);
+
+impl RequestBody for LinkGroupBody<'_> {
+    fn frame(&self, protocol: u32) -> BytesMut {
+        if reads_link_fields(protocol) {
+            request_frame(self.0)
+        } else {
+            request_frame(&self.0.group)
+        }
+    }
+}
+
 /// The reply frame of a call and where its payload sits.
 struct Payload {
     frame: Owned<MESSAGE_ALIGN>,
@@ -807,7 +860,7 @@ impl Payload {
 }
 
 impl PeerLink {
-    async fn cluster_exchange<R: WireEncode>(
+    async fn cluster_exchange<R: RequestBody>(
         &self,
         code: u32,
         request: &R,
@@ -1250,7 +1303,7 @@ impl PeerLink {
         .await
     }
 
-    async fn request_on<R: WireEncode>(
+    async fn request_on<R: RequestBody>(
         &self,
         (node, connection): (&Node, &Rc<Connection>),
         code: u32,
@@ -1268,7 +1321,7 @@ impl PeerLink {
             connection.request(
                 code,
                 context,
-                request_frame(request),
+                request.frame(connection.bound().protocol),
                 request_id,
                 Expect::Frame,
             ),

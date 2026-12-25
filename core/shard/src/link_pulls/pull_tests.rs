@@ -32,6 +32,9 @@ use iggy_binary_protocol::codes::{
 };
 use iggy_binary_protocol::consensus::Operation;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::consumer_groups::{
+    CreateConsumerGroupRequest, CreateLinkGroupRequest,
+};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::requests::topics::{
@@ -611,6 +614,22 @@ async fn given_an_origin_that_refuses_to_create_the_link_group_when_storing_the_
 }
 
 #[compio::test]
+async fn given_an_origin_whose_topic_is_another_incarnation_when_creating_the_link_group_should_store_the_position_less_often_and_count_the_refusals()
+ {
+    let refused = refused_group_creations(IggyError::HistoryUnavailable).await;
+
+    refused.assert_backed_off();
+    assert!(
+        refused
+            .shadow
+            .metrics
+            .geo_link_refused_position_stores_value(&label_of(&refused.shadow.partition))
+            >= (REFUSED_STORES - 1) as u64,
+        "every store that waited for a refused group counts"
+    );
+}
+
+#[compio::test]
 async fn given_a_topic_replaced_before_the_link_group_is_created_when_storing_the_position_should_create_no_group_on_the_new_topic()
  {
     let (name, groups) = link_group_after_missing_store(true).await;
@@ -842,6 +861,72 @@ impl OriginCatalog {
             Answer::Rejected(IggyError::from_code(reply.code))
         }
     }
+}
+
+#[compio::test]
+async fn given_an_origin_on_the_link_generation_protocol_when_the_link_creates_its_group_should_name_the_topic_revision()
+ {
+    let body = link_group_body(LINK_GENERATION_PROTOCOL).await;
+
+    let (request, consumed) = CreateLinkGroupRequest::decode(&body).unwrap();
+    assert_eq!(consumed, body.len());
+    assert_eq!(request.group.name.as_str(), link_group_name("dc-b"));
+    assert_eq!(request.created_revision, INCARNATION);
+}
+
+#[compio::test]
+async fn given_an_origin_on_protocol_0_12_7_when_the_link_creates_its_group_should_name_no_topic_revision()
+ {
+    let body = link_group_body(pack_protocol_version(0, 12, 7)).await;
+
+    let (request, consumed) = CreateConsumerGroupRequest::decode(&body).unwrap();
+    assert_eq!(
+        consumed,
+        body.len(),
+        "a node on 0.12.7 commits a revision unchecked, and the origin checks it when it \
+         replays the op after an upgrade"
+    );
+    assert_eq!(request.name.as_str(), link_group_name("dc-b"));
+}
+
+/// The body of the `CreateConsumerGroup` that the link sends to an origin
+/// that signs it in at `protocol` and lacks the link group.
+async fn link_group_body(protocol: u32) -> Vec<u8> {
+    let peer = FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ if request.header.operation == Operation::Register => {
+            Some(Answer::Payload(signed_in_at(protocol)))
+        }
+        _ if request.header.operation == Operation::StoreConsumerOffset => {
+            Some(Answer::Status(IggyError::ConsumerGroupNameNotFound(
+                link_group_name("dc-b"),
+                Identifier::numeric(LINKED_TOPIC).unwrap(),
+            )))
+        }
+        _ if request.header.operation == Operation::CreateConsumerGroup => {
+            Some(Answer::Committed(1, Vec::new()))
+        }
+        _ => None,
+    })
+    .await;
+    let shadow = Rc::new(shadow_of(&peer));
+    shadow.next.set(15);
+    shadow.committed.set(15);
+    let asked = pull_while(&shadow, async {
+        while peer
+            .with_operation(Operation::CreateConsumerGroup)
+            .is_empty()
+        {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(asked, "the link never asked the origin to create its group");
+    peer.with_operation(Operation::CreateConsumerGroup)[0]
+        .payload
+        .clone()
 }
 
 #[compio::test]
