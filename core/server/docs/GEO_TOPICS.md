@@ -2120,6 +2120,14 @@ For each partition of each `geo_link` topic that the lost cluster held:
   messages reports `origin_lost_tail` until the rebuilt partition passes its end, see
   [How the link pulls](#how-the-link-pulls).
 
+Every linked peer must run 0.10.1-edge.16 or later for the recovery to keep the tail. An
+earlier build lets a primary that saw a newer view go on serving reads until it steps down, and
+where its log holds nothing at the start of the recovery's read, it leaves the partition out of
+its reply instead of refusing as not primary. The recovery takes that as a shadow that ends at
+the segments' end, so it can restart the partition there and lose the tail messages that the
+peer's current primary holds, even with `recover_accept_link_loss = false`. Upgrade every peer
+before you recover an origin.
+
 Every replica installs the same segments and tail, so the partition starts from one state on
 each. The segments stay in the bucket and are served from there. The tail is written to the
 local disk and uploaded again once its segments seal.

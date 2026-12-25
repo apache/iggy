@@ -297,6 +297,8 @@ After the restart, operators see these differences:
 
 A learner that restarted on its disk now marks its answer to the readiness probe of the metadata primary. A revision 21 primary drops a marked answer and never counts that learner, so the two revisions must not run together. They refuse each other's replica links.
 
+An origin recovery of `geo_link` topics keeps the tail only when every linked peer runs 0.10.1-edge.16 or later. An earlier build lets a primary that saw a newer view go on serving reads until it steps down. Where its log holds nothing at the start of the recovery's read, it leaves the partition out of its reply instead of refusing as not primary. The recovery takes that as a shadow that holds nothing past the bucket's segments, so it can restart the partition there and lose the tail messages that the peer's current primary holds, even with `recover_accept_link_loss = false`. Upgrade every peer before you recover an origin. See [Recover an origin that lost its disks](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#recover-an-origin-that-lost-its-disks).
+
 At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.16 on revision 22 from these builds.
 
 | Source version | Replica wire revision | Maximum client protocol |
