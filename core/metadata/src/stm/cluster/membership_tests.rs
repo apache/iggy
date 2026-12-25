@@ -387,49 +387,29 @@ fn given_a_placement_with_a_voter_change_when_cancelling_it_should_name_the_chan
 
 #[test]
 fn given_an_evacuation_whose_voter_removal_confirmed_when_cancelling_it_should_name_the_removal() {
-    let mut leaving = movable();
-    let evacuation = resolved_request(
-        20,
-        leaving.cluster.revision,
-        WireClusterAction::EvacuateNode { node: 3 },
-    );
-    let _started = reply(&apply_at(&mut leaving, &evacuation, client(20)));
-    leaving.cluster.placements.get_mut(&20).unwrap().phase =
-        PlacementPhase::AwaitingMetadataMembership {
-            include: 0,
-            exclude: node_mask(&[3]),
-        };
-    leaving
-        .advance_placement(
-            20,
-            20,
-            WirePlacementStep::MetadataVoters { primary: 0 },
-            21,
-            START_US,
-        )
-        .expect("the removal starts");
-    leaving
-        .cluster
-        .metadata_transitions
-        .get_mut(&21)
-        .unwrap()
-        .phase = BootstrapPhase::Confirmed {
-        cut_op: 22,
-        target_view: 1,
-        confirm_op: 23,
-    };
+    let leaving = confirmed_evacuation();
 
-    let cancellation = ManageClusterRequest {
-        request_id: 30,
-        expected_revision: 0,
-        action: WireClusterAction::CancelOperation { operation_id: 20 },
-    };
     assert_eq!(
         leaving
             .cluster
-            .placement_voter_change_to_cancel(&cancellation),
+            .placement_voter_change_to_cancel(&placement_cancel(20)),
         Some(21),
         "no cancel gives the node its vote back"
+    );
+}
+
+#[test]
+fn given_an_older_voter_change_with_the_request_id_of_a_placement_when_cancelling_it_should_name_the_placement()
+ {
+    let mut cluster = confirmed_evacuation().cluster;
+    let mut placement = cluster.placements.remove(&20).unwrap();
+    placement.operation_id = 24;
+    let _: Option<PlacementRecord> = cluster.placements.insert(24, placement);
+
+    assert_eq!(
+        cluster.placement_voter_change_to_cancel(&placement_cancel(24)),
+        None,
+        "the change only carries a pruned request id that the placement took again"
     );
 }
 
@@ -997,4 +977,49 @@ fn cancelled_promotion(inner: &mut StreamsInner, op: u64, nodes: &[u8]) {
         &cancel(u128::from(op + 1), revision, op),
         client(op + 1),
     ));
+}
+
+/// The evacuation 20 of node 3, whose removal of node 3 from the metadata
+/// voters, change 21, confirmed.
+fn confirmed_evacuation() -> StreamsInner {
+    let mut leaving = movable();
+    let evacuation = resolved_request(
+        20,
+        leaving.cluster.revision,
+        WireClusterAction::EvacuateNode { node: 3 },
+    );
+    let _started = reply(&apply_at(&mut leaving, &evacuation, client(20)));
+    leaving.cluster.placements.get_mut(&20).unwrap().phase =
+        PlacementPhase::AwaitingMetadataMembership {
+            include: 0,
+            exclude: node_mask(&[3]),
+        };
+    leaving
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the removal starts");
+    leaving
+        .cluster
+        .metadata_transitions
+        .get_mut(&21)
+        .unwrap()
+        .phase = BootstrapPhase::Confirmed {
+        cut_op: 22,
+        target_view: 1,
+        confirm_op: 23,
+    };
+    leaving
+}
+
+fn placement_cancel(operation_id: u64) -> ManageClusterRequest {
+    ManageClusterRequest {
+        request_id: 30,
+        expected_revision: 0,
+        action: WireClusterAction::CancelOperation { operation_id },
+    }
 }

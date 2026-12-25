@@ -130,6 +130,19 @@ where
         }
     }
 
+    /// Whether a cluster change waits in the metadata pipeline uncommitted,
+    /// or this primary cannot tell. Such a change may have been admitted
+    /// before [`Self::refuse_during_origin_recovery`] began to refuse it.
+    #[must_use]
+    pub fn has_pending_cluster_change(&self) -> bool {
+        self.consensus.as_ref().is_some_and(|consensus| {
+            has_pending(consensus, |header| {
+                header.operation == Operation::ManageClusterResolved
+            })
+            .unwrap_or(true)
+        })
+    }
+
     /// Name in a cancel of a placement the metadata voter change that the
     /// placement started, so that both stop in one step, see
     /// [`crate::stm::cluster::ClusterState::placement_voter_change_to_cancel`].

@@ -477,7 +477,13 @@ impl ClusterState {
             .metadata_transitions
             .values()
             .rev()
-            .find(|record| record.request_id == placement.request_id)?;
+            // A request id is free again once its records were pruned, so an
+            // older change can carry it. A placement starts its own changes
+            // after its first op.
+            .find(|record| {
+                record.request_id == placement.request_id
+                    && record.operation_id > placement.operation_id
+            })?;
         let redirected = ManageClusterRequest {
             action: WireClusterAction::CancelOperation {
                 operation_id: change.operation_id,

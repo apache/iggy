@@ -347,6 +347,9 @@ impl<S: ObjectStore> IdentityChecker<S> {
             metadata.is_caught_up_primary(),
         ) && self.recover(shard, cluster_uid).await
         {
+            // The recovery claimed the store, so nothing waits for it even
+            // when the check below does not reach the store.
+            frontier.set_origin_recovery_pending(false);
             check = self.check(cluster_uid, false).await;
         }
         // A node told to recover, or one whose metadata holds topics restored
@@ -483,10 +486,10 @@ impl<S: ObjectStore> IdentityChecker<S> {
         let retired_cluster_uid = format!("{:032x}", recovery.retired_cluster_uid());
         // A placement operation or a voter change can take the metadata lead
         // from this node, or a node to place the restored topics on. The
-        // metadata primary admits none once the recovery runs.
-        if let Some(operation_id) = shard
-            .plane
-            .metadata()
+        // metadata primary admits none once the recovery runs, but one it
+        // admitted before can still wait in the pipeline.
+        let metadata = shard.plane.metadata();
+        if let Some(operation_id) = metadata
             .mux_stm
             .streams()
             .read(|inner| open_cluster_change(&inner.cluster))
@@ -496,6 +499,14 @@ impl<S: ObjectStore> IdentityChecker<S> {
                 retired_cluster_uid,
                 operation_id,
                 "the recovery of the retired cluster waits for cluster operation {operation_id} to end"
+            );
+            return false;
+        }
+        if metadata.has_pending_cluster_change() {
+            info!(
+                root = self.layout.root(),
+                retired_cluster_uid,
+                "the recovery of the retired cluster waits for a cluster change in the metadata pipeline to commit"
             );
             return false;
         }

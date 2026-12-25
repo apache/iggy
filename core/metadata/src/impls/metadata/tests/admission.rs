@@ -1449,6 +1449,30 @@ fn given_a_placement_waiting_for_its_voter_change_when_admitting_its_cancel_shou
     }
 }
 
+#[test]
+fn given_an_uncommitted_cluster_change_when_asking_for_one_should_report_it_until_it_leaves_the_pipeline()
+ {
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        movable(),
+        0,
+        [FIRST_CLIENT],
+    );
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    assert!(!metadata.has_pending_cluster_change());
+
+    leave_pending(consensus, Operation::CreateStream);
+    assert!(!metadata.has_pending_cluster_change());
+    leave_pending(consensus, Operation::ManageClusterResolved);
+    assert!(metadata.has_pending_cluster_change());
+
+    drop_uncommitted_suffix(consensus);
+    assert!(!metadata.has_pending_cluster_change());
+}
+
 /// Prepare `operation` after the last op and leave it uncommitted.
 fn leave_pending(consensus: &VsrConsensus<NoopBus>, operation: Operation) {
     let pending = build_prepare_message(consensus, &RoutedRequestHeader::default(), operation, &[]);

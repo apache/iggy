@@ -2149,8 +2149,10 @@ one starts from the position its peers hold.
    Replica 0 checks the bucket every 5 seconds until the recovery ends, and so does every
    node once the restored topics reach its metadata. Replica 0 starts no recovery while a
    maintenance window, an evacuation, a redistribution, a replacement or a metadata voter
-   change is open, and until the recovery ends the metadata primary refuses each of them with
-   `ClusterOperationActive` (15002).
+   change is open. Until the recovery ends, replica 0 refuses each of them with
+   `ClusterOperationActive` (15002) while it leads metadata, and so does any metadata primary
+   that holds restored topics. Another replica that leads before the first topic is restored
+   admits them, so start none while you wait for replica 0 to lead.
 5. The recovery is done when `object_store_identity_verified` is 1 on every node, and replica
    0 logs `the retired cluster's geo topics are recovered and this cluster owns the store`.
    Each restored topic carries a mark in metadata that names the lost cluster, so every node
