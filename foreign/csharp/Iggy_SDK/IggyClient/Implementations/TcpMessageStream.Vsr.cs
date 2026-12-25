@@ -405,7 +405,8 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
                 Partitioning resolved;
                 try
                 {
-                    resolved = await ResolvePartitioningAsync(streamId, topicId, partitioning, selection.Token);
+                    resolved = await ResolvePartitioningAsync(streamId, topicId, partitioning, deadline,
+                        selection.Token);
                 }
                 catch (Exception) when (!token.IsCancellationRequested
                     && _consensusSession.Ended(generation) is { } endedWhileResolving)
@@ -439,7 +440,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     ///     <c>core/common/src/traits/binary_impls/messages.rs</c> and retaining the client's routing cursor.
     /// </summary>
     private async ValueTask<Partitioning> ResolvePartitioningAsync(Identifier streamId, Identifier topicId,
-        Partitioning partitioning, CancellationToken token)
+        Partitioning partitioning, long deadline, CancellationToken token)
     {
         var partitionCount = await TopicPartitionCountAsync(streamId, topicId, token);
         if (partitionCount == 0)
@@ -451,7 +452,9 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         var partition = partitioning.Kind switch
         {
             Enums.Partitioning.Balanced => _groupState.NextBalancedPartition(new TopicKey(streamId, topicId),
-                partitionCount),
+                partitionCount, _configuration.ClientRack is { } rack
+                    ? await BalancedPartitionsAsync(rack, streamId, topicId, partitionCount, deadline, token)
+                    : []),
             Enums.Partitioning.MessageKey => XxHash32.HashToUInt32(partitioning.Value) % partitionCount,
             _ => throw VsrError.Exception(VsrError.FEATURE_UNAVAILABLE,
                 $"Partitioning kind {partitioning.Kind} cannot be resolved to a partition id.")

@@ -232,7 +232,9 @@ Beyond streams, topics, and messages, the client exposes consumer groups, partit
 
 TCP retains uncertain mutation identities. Keep the client and use `resolveOperation` or `abandonOperation` when an exception reports a retained operation. An uncertain committing poll blocks progress for its partition until abandonment. HTTP supports standalone consumers and deferred reads, but not consumer group membership.
 
-The TCP builders accept `fromConnectionString`. Only `iggy://` and `iggy+tcp://`, username/password credentials, `tls` and `tls_ca_file` are supported. PAT connection strings and additional options are rejected. The builder also exposes shutdown quiet-period configuration for applications that need prompt close.
+The TCP builders accept `fromConnectionString`. Only `iggy://` and `iggy+tcp://`, username/password credentials, `tls`, `tls_ca_file` and `client_rack` are supported. PAT connection strings and additional options are rejected. The builder also exposes shutdown quiet-period configuration for applications that need prompt close.
+
+`clientRack("eu-west-1a")` on the TCP builders, or `client_rack=eu-west-1a` in a connection string, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). An empty rack is refused.
 
 `getMetadataChanges` follows metadata history, and raw requests can target a named replica. See [Metadata changes](/docs/sdk/metadata-changes) and [Client failover](/docs/clustering/client-failover).
 

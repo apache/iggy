@@ -111,6 +111,8 @@ Each topic is an ordinary group of the same name, with its own offsets and its o
 
 Creation and updates use `StreamCreateOptions`, `TopicCreateOptions`, `StreamUpdateOptions`, `TopicUpdateOptions` and `UserUpdateOptions`. `EncryptionKey` accepts exactly 32 bytes. The server must have a wrapping key configured. Only fingerprints return in resource details.
 
+`ClientConfiguration(clientRack: "eu-west-1a")`, or `client_rack=eu-west-1a` in a connection string, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). An empty rack is refused, by the connection string, and with `invalidConfiguration` when the client connects.
+
 `getMetadataChanges` exposes the metadata log. `sendRawRequest(code:payload:replica:)` targets a replica for supported non-replicated commands. See [Metadata changes](/docs/sdk/metadata-changes).
 
 SDK 0.2.0 reports `transientNotCommitted` when the outcome of a replicated write is unknown. Check the server state before retrying. This version does not retain the write for replay. The development branch adds `operationUncertain` and `resolveOperation` for retained writes.

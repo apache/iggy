@@ -145,6 +145,14 @@ describe('normalizeClientConfig', () => {
       assert.throws(() => normalizeClientConfig({ ...config(), maxPendingOperationBytes }), /maxPendingOperationBytes/);
   });
 
+  it('keeps a client rack, takes null for none and refuses a blank one', () => {
+    assert.equal(normalizeClientConfig(config()).clientRack, undefined);
+    assert.equal(normalizeClientConfig({ ...config(), clientRack: null as unknown as string }).clientRack, undefined);
+    assert.equal(normalizeClientConfig({ ...config(), clientRack: 'zone-a' }).clientRack, 'zone-a');
+    assert.throws(() => normalizeClientConfig({ ...config(), clientRack: '' }), /clientRack/);
+    assert.throws(() => normalizeClientConfig({ ...config(), clientRack: '  ' }), /clientRack/);
+  });
+
   it('supports TLS transport', () => {
     const normalized = normalizeClientConfig({
       ...config(),

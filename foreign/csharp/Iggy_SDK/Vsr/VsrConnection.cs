@@ -334,7 +334,8 @@ internal sealed class VsrConnection : IDisposable
     }
 
     private static bool IsDeferred(int code) =>
-        code is CommandCodes.POLL_MESSAGES_DEFERRED_CODE or CommandCodes.FETCH_MESSAGES_CODE;
+        code is CommandCodes.POLL_MESSAGES_DEFERRED_CODE or CommandCodes.FETCH_MESSAGES_CODE
+            or CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE;
 
     private PendingRequest DeferredCancellation(PendingRequest request)
     {
@@ -485,8 +486,10 @@ internal sealed class VsrConnection : IDisposable
                             && error.StatusCode == VsrError.UNAUTHENTICATED)
                         {
                             detached = error;
-                            var refusal = VsrError.FromServer(VsrError.TRANSIENT_NOT_ACCEPTED,
-                                "The server detached this connection from its session.");
+                            // The verdict stays the cause, so a read in the rack tells a detached link of a bound
+                            // session from a refusal of the request, which pauses the replica.
+                            var refusal = new IggyInvalidStatusCodeException(VsrError.TRANSIENT_NOT_ACCEPTED,
+                                "The server detached this connection from its session.", true, error);
                             refusal.CommandCode = request.Code;
                             result = VsrAttempt.Failed(true, refusal, true);
                         }

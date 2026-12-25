@@ -449,7 +449,9 @@ public class AsyncIggyTcpClient {
      *
      * <p>FetchMessages goes as it is to the primary of its first target, as the fetch of a
      * {@link #reader} goes, with the fences and byte limits of its
-     * targets. A refusal with NotPrimary (89) and a NotPrimary section make the next
+     * targets. A client in a rack reads it from a replica as a reader does, and
+     * FetchMessagesFromReplica (111) takes the same path. A refusal with NotPrimary
+     * (89) and a NotPrimary section from a primary make the next
      * grouping of a reader look up those routes again. The request timeout
      * in its payload sets its deadline. A payload that the server would refuse to decode
      * completes the future with an {@link org.apache.iggy.exception.IggyInvalidArgumentException}
@@ -488,8 +490,8 @@ public class AsyncIggyTcpClient {
      *
      * <p>The request carries the metadata watermark of the session, so the replica answers after it applied the
      * metadata that this client saw. Replicated commands, PollMessages, deferred polls, FetchMessages,
-     * CancelDeferredRequest, GetConsumerOffset and session-control codes complete the returned future
-     * with an invalid-command error before anything is sent. An id that cluster metadata does not
+     * FetchMessagesFromReplica, CancelDeferredRequest, GetConsumerOffset and session-control codes complete the
+     * returned future with an invalid-command error before anything is sent. An id that cluster metadata does not
      * name after one read of it completes the future with an invalid-identifier error. A replica that cannot be
      * reached, or that answers with code 58, is asked again until the request timeout, which ends the call with code
      * 58. Any other refusal, NotPrimary (89) included, completes the future unchanged and is never sent to another
@@ -516,7 +518,9 @@ public class AsyncIggyTcpClient {
             throw new IggyNotConnectedException();
         }
         return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(
-                pollRouter.replicaRequest(replicaId, code, payload), AsyncIggyTcpClient::responsePayload));
+                ReplicaRequests.send(
+                        pollRouter, connection::get, replicaId, code, payload, pollRouter.operationDeadline()),
+                AsyncIggyTcpClient::responsePayload));
     }
 
     /**
@@ -595,6 +599,10 @@ public class AsyncIggyTcpClient {
             throw new IllegalArgumentException("Pending operation limits must be positive");
         }
         session.configurePendingOperations(count, bytes);
+    }
+
+    void configureClientRack(String clientRack) {
+        pollRouter.racks().clientRack(clientRack);
     }
 
     /**

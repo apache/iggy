@@ -57,7 +57,9 @@ extension IggyClient {
         // The key is hashed to a partition before the batch is encoded, so its
         // length is checked first.
         try partitioning.validate()
-        let partitionID = try await resolvePartition(partitioning, streamID: streamID, topicID: topicID, lineage: lineage)
+        // The lookups of the racks and of the primary share one budget.
+        let rackLookups = ContinuousClock.now + RackCache.refreshBudget
+        let partitionID = try await resolvePartition(partitioning, streamID: streamID, topicID: topicID, lineage: lineage, rackLookups: rackLookups)
         for index in messages.indices where messages[index].id.isZero {
             messages[index].id = .random()
         }
@@ -70,7 +72,9 @@ extension IggyClient {
         let batch = WriteBody.encodedOnce(size: size) {
             try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
         }
-        let body = try await sendWithPartitionContext(streamID: streamID, topicID: topicID, partitionID: partitionID, batch: batch, lineage: lineage)
+        let body = try await sendWithPartitionContext(
+            streamID: streamID, topicID: topicID, partitionID: partitionID, batch: batch, lineage: lineage,
+            rackLookups: partitioning == .balanced ? rackLookups : nil)
         // The batch committed once the reply arrived. An unreadable
         // confirmation must not make a retrying caller write it twice.
         return (try? Responses.sendConfirmations(body[...])) ?? SendMessagesResponse()
@@ -201,12 +205,14 @@ extension IggyClient {
     /// `partitions` grouped by the replica that is their primary, as
     /// `readiness_groups` in the Rust SDK: one group per primary, in replica
     /// order, split into groups of at most 1000 partitions, each in the
-    /// order of `partitions`.
+    /// order of `partitions`. A client with a rack also splits a group by the
+    /// node that reads each partition, so a group still shares one primary.
     func readinessGroups(streamID: Identifier, topicID: Identifier, partitions: [UInt32]) async throws -> [[UInt32]] {
         let lineage = try await requireAuthenticated()
+        let deadline = ContinuousClock.now + PollRouter.pollTimeout
+        let readNode = await readNodeOfTopic(streamID: streamID, topicID: topicID, deadline: deadline)
         return try await core.pollRouter.primaryGroups(
-            stream: streamID, topic: topicID, partitions: partitions, lineage: lineage, coordinator: core,
-            deadline: ContinuousClock.now + PollRouter.pollTimeout)
+            stream: streamID, topic: topicID, partitions: partitions, lineage: lineage, coordinator: core, deadline: deadline, readNode: readNode)
     }
 
     /// A wait and a fetch name 1 to 1000 partitions, each once.
@@ -257,6 +263,39 @@ extension IggyClient {
         let targets = zip(targets, fences).map { target, fence in
             Requests.FetchTarget(partitionID: target.partitionID, strategy: target.strategy, maxBytes: target.maxBytes, fence: fence)
         }
+        // Only the primaries hold the stored offsets, and a replica refuses the
+        // fetch of a consumer group, so a group fetch and a fetch that commits
+        // or reads a stored offset stay on them.
+        let partitions = targets.map(\.partitionID)
+        let readsInRack =
+            clientRack != nil && consumer.kind == .consumer && !autoCommit && targets.allSatisfy { $0.strategy.kind != .next }
+        let deadline = started + options.requestTimeout
+        if readsInRack {
+            // A silent metadata primary spends at most the budget of the
+            // lookups, and the fetch then reads with the last known racks.
+            await refreshRacks(streamID: streamID, topicID: topicID, by: Self.rackLookupBudget(within: deadline), deadline: deadline)
+            // The read from the primary that replaces a failed read on a
+            // replica keeps its lease, so it never queues behind other
+            // deferred requests.
+            try await router.acquireDeferredLease(deadline: deadline)
+        }
+        defer {
+            if readsInRack {
+                router.releaseDeferredLease()
+            }
+        }
+        if readsInRack, let replica = readReplica(streamID: streamID, topicID: topicID, partitions: partitions) {
+            var deferred = PollRouter.Deferred(options: options, started: started) { remaining in
+                try Requests.fetchMessages(
+                    consumer: consumer, streamID: streamID, topicID: topicID, targets: targets, count: count, autoCommit: false, options: remaining)
+            }
+            deferred.leased = true
+            if let fetched = try await fetchFromReplica(
+                replica, streamID: streamID, topicID: topicID, partitions: partitions, deferred: deferred, lineage: lineage)
+            {
+                return fetched
+            }
+        }
         // A fetch that commits nothing guards only the stored offsets that its
         // `next` targets read.
         let progressKeys = targets.filter { autoCommit || $0.strategy.kind == .next }.map {
@@ -275,6 +314,7 @@ extension IggyClient {
                 }
                 deferred.changesProgress = !progressKeys.isEmpty
                 deferred.fetchAttempt = attempt
+                deferred.leased = readsInRack
                 do {
                     let body = try await router.send(
                         .fetchMessages, body: .deferred(deferred), key: routing, context: .empty, lineage: lineage, coordinator: core,
@@ -390,11 +430,15 @@ extension IggyClient {
     /// contexts are dropped and one fresh route is tried. A refusal, such as
     /// a namespace miss the metadata primary did not confirm, sends again on
     /// a fresh route until `requestTimeout` from the call passes. The batch
-    /// is encoded once the lane of the partition admits the send.
+    /// is encoded once the lane of the partition admits the send. A balanced
+    /// send passes `rackLookups`, when a lookup that only teaches the
+    /// balanced sends the primary gives up. Any other send, with nil, makes
+    /// no such lookup.
     private func sendWithPartitionContext(
-        streamID: Identifier, topicID: Identifier, partitionID: UInt32, batch: WriteBody, lineage: UInt64
+        streamID: Identifier, topicID: Identifier, partitionID: UInt32, batch: WriteBody, lineage: UInt64, rackLookups: ContinuousClock.Instant? = nil
     ) async throws -> [UInt8] {
         let deadline = ContinuousClock.now + core.configuration.requestTimeout
+        let rackLookups = rackLookups.map { min(deadline, $0) }
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
         let route = PollRouter.RouteKey(stream: streamID, topic: topicID, partitionID: partitionID)
         let state = core.groupState
@@ -406,9 +450,20 @@ extension IggyClient {
                 let captured: PartitionContext
                 if let context {
                     captured = context
+                    // A send over the coordinator does not fill the router's
+                    // routes, and the cached context skips the lookup below, so a
+                    // balanced send learns the primary of its partition from a
+                    // lookup of its own, once per partition and racks interval.
+                    if let rackLookups {
+                        await learnSendPrimary(key, partitionID: partitionID, route: route, lineage: lineage, by: rackLookups, deadline: deadline)
+                    }
                 } else {
-                    captured = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
+                    let looked = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
+                    captured = looked.context
                     state.setPartitionContext(key, partitionID: partitionID, captured)
+                    if clientRack != nil {
+                        core.racks.learnPrimary(key, partitionID: partitionID, primary: looked.primary, now: .now)
+                    }
                 }
                 return try await core.pollRouter.sendMessages(
                     batch, partitionID: partitionID, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
@@ -497,13 +552,17 @@ extension IggyClient {
 
     // MARK: Client-side partitioning
 
-    private func resolvePartition(_ partitioning: Partitioning, streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws -> UInt32 {
+    private func resolvePartition(
+        _ partitioning: Partitioning, streamID: Identifier, topicID: Identifier, lineage: UInt64, rackLookups: ContinuousClock.Instant
+    ) async throws -> UInt32 {
         switch partitioning {
         case .partition(let partitionID):
             return partitionID
         case .balanced:
             let count = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
-            return core.groupState.nextBalancedPartition(.init(stream: streamID, topic: topicID), partitionCount: count)
+            let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
+            let preferred = await balancedPartitions(key, count: count, by: rackLookups)
+            return core.groupState.nextBalancedPartition(key, partitionCount: count, preferred: preferred)
         case .messagesKey(let key):
             return XXH32.hash(key) % (try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage))
         }
@@ -732,9 +791,10 @@ extension IggyClient {
                 return writer.bytes
             }
             return try await routedPartitionRequest(.pollMessagesDeferred, payload: request.poll, deferred: deferred, context: nil, lineage: lineage)
-        case .fetchMessages:
+        case .fetchMessages, .fetchMessagesFromReplica:
             // The fences and limits of the targets are the caller's, as the
-            // payload carries them.
+            // payload carries them. The client picks the replica of a read
+            // from one, as the Rust SDK does.
             let started = ContinuousClock.now
             let request = try RawRequest.fetch(payload)
             var options = request.options

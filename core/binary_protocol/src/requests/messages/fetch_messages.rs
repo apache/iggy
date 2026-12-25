@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le};
-use crate::primitives::consumer::WireConsumer;
+use crate::primitives::consumer::{KIND_CONSUMER, WireConsumer};
 use crate::primitives::polling_strategy::WirePollingStrategy;
 use crate::requests::messages::poll_messages::{
     MAX_DEFERRED_POLL_TIMEOUT_US, MAX_DEFERRED_POLL_WAIT_US, MIN_DEFERRED_POLL_MAX_BYTES,
@@ -246,6 +246,21 @@ impl FetchMessagesRequest {
     #[must_use]
     pub const fn reply_limit(&self) -> usize {
         reply_limit_of(self.targets.len(), self.max_bytes)
+    }
+
+    /// Whether this fetch needs the primary of its targets: it names a
+    /// consumer group, stores an offset with `auto_commit`, or reads a stored
+    /// one through a `Next` target. Only the primary holds stored offsets and
+    /// the group's ownership, so a backup cannot serve such a fetch, and a
+    /// balanced reader keeps it on the primary.
+    #[must_use]
+    pub fn needs_primary(&self) -> bool {
+        self.consumer.kind != KIND_CONSUMER
+            || self.auto_commit
+            || self
+                .targets
+                .iter()
+                .any(|target| target.strategy.kind == WirePollingStrategy::next().kind)
     }
 
     /// Checks for auto-commit or a `Next` target without allocating. The handler
@@ -698,5 +713,38 @@ mod tests {
         ]
         .concat();
         assert_eq!(hex, expected);
+    }
+
+    #[test]
+    fn given_a_fetch_when_asking_if_it_needs_the_primary_should_keep_groups_and_progress_reads_there()
+     {
+        let offset = FetchMessagesTarget {
+            strategy: WirePollingStrategy::offset(0),
+            ..target(1)
+        };
+        let next = FetchMessagesTarget {
+            strategy: WirePollingStrategy::next(),
+            ..target(1)
+        };
+        let plain = WireConsumer::consumer(WireIdentifier::numeric(1));
+        let group = WireConsumer::consumer_group(WireIdentifier::numeric(1));
+
+        let needs_primary = |consumer: &WireConsumer, auto_commit, target: &FetchMessagesTarget| {
+            FetchMessagesRequest {
+                consumer: consumer.clone(),
+                auto_commit,
+                ..request(vec![target.clone()])
+            }
+            .needs_primary()
+        };
+
+        // A plain consumer reading from an offset without a commit is the only
+        // fetch a backup may serve.
+        assert!(!needs_primary(&plain, false, &offset));
+        // A group never leaves the primary, which holds its ownership.
+        assert!(needs_primary(&group, false, &offset));
+        // Auto-commit stores an offset, and a `next` target reads a stored one.
+        assert!(needs_primary(&plain, true, &offset));
+        assert!(needs_primary(&plain, false, &next));
     }
 }

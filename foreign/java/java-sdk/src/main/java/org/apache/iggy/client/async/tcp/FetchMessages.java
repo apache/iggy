@@ -21,11 +21,14 @@ package org.apache.iggy.client.async.tcp;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.IllegalReferenceCountException;
 import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
 import org.apache.iggy.client.async.tcp.vsr.VsrHeaders;
 import org.apache.iggy.client.async.tcp.vsr.VsrResponseHandler;
+import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.CommitErrorScope;
@@ -44,7 +47,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * One fetch (code 109) over the partitions of one readiness group, sent to the primary of its first partition. Each
@@ -52,6 +57,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * context of its current route, as a deferred poll does. NOT_PRIMARY of the request does not say which partition moved,
  * so it marks the routes of all targets moved, and a NOT_PRIMARY section marks the route of its partition moved. The
  * next readiness grouping then looks them up again.
+ *
+ * <p>A client in a rack sends a fetch of a consumer, not a group, that stores no offset and starts at no stored one to
+ * the in-sync replica in its rack that reads every target, as FetchMessagesFromReplica (code 111). A section that the
+ * replica refuses makes that partition read from its primary for a while, and leaves its route. A failed read there, a
+ * read that it never answered, or a link to the replica that is not open, sends the fetch to the primary within the
+ * same deadline, and makes the replica read from the primaries for a while unless the session failed the read or it
+ * began too close to the deadline. A refusal of the topic or of the user pauses only the partitions of the fetch.
  */
 final class FetchMessages {
     static final int MAX_PARTITIONS_PER_REQUEST = 1000;
@@ -95,11 +107,14 @@ final class FetchMessages {
             AsyncTcpConnection.TransientFailoverState state) {
         List<Long> partitions = List.copyOf(targets.keySet());
         ByteBuf payload = payload(consumer, topic, targets, count, autoCommit, options);
-        CompletableFuture<ByteBuf> reply = send(router, payload, topic, partitions, deadline, state);
+        AtomicBoolean fromReplica = new AtomicBoolean();
+        CompletableFuture<ByteBuf> reply = send(router, payload, topic, partitions, deadline, state, fromReplica);
         return AsyncTcpConnection.mapResponse(reply, body -> {
             try {
                 List<FetchedMessages> sections = attachRecovery(BytesDeserializer.readFetchedMessages(body), state);
-                markMoved(router, topic, sections);
+                if (!fromReplica.get()) {
+                    markMoved(router, topic, sections);
+                }
                 return sections;
             } finally {
                 body.release();
@@ -201,6 +216,12 @@ final class FetchMessages {
         }
     }
 
+    /** Whether {@code code} is a fetch, from a primary or from a replica, which share their body and reply. */
+    static boolean isFetch(int code) {
+        return code == CommandCode.Messages.FETCH_MESSAGES.getValue()
+                || code == CommandCode.Messages.FETCH_MESSAGES_FROM_REPLICA.getValue();
+    }
+
     /** A fresh fetch needs time for routing before the mandatory server reply margin. */
     static boolean canStart(DeferredPollOptions options) {
         return options.requestTimeout().compareTo(DeferredPollOptions.REPLY_MARGIN) > 0 && keepsReplyMargin(options);
@@ -215,22 +236,27 @@ final class FetchMessages {
     }
 
     /**
-     * Sends one fetch over {@code partitions} to the primary of the first one. A NOT_PRIMARY failure marks the routes
-     * of all of them moved before the returned future fails.
+     * Sends one fetch over {@code partitions} to the primary of the first one, or to a replica in the rack of the
+     * client. A NOT_PRIMARY failure of the primary marks the routes of all of them moved before the returned future
+     * fails.
      *
      * @param topic the encoded stream and topic identifiers
+     * @param fromReplica set before the returned future completes with a reply of a replica, whose refused sections
+     *     say nothing of the routes
      */
+    @SuppressWarnings("checkstyle:ParameterNumber")
     static CompletableFuture<ByteBuf> send(
             PollRouter router,
             ByteBuf payload,
             byte[] topic,
             List<Long> partitions,
             long deadline,
-            AsyncTcpConnection.TransientFailoverState state) {
+            AsyncTcpConnection.TransientFailoverState state,
+            AtomicBoolean fromReplica) {
         int first = PollRouter.waitParameters(payload, payload.readerIndex()) + LIMITS_BYTES;
         List<Long> unfenced = unfencedPartitions(payload, first);
         if (unfenced.isEmpty()) {
-            return sendResolved(router, payload, topic, partitions, deadline, state);
+            return sendResolved(router, payload, topic, partitions, deadline, state, fromReplica);
         }
         CompletableFuture<ByteBuf> result = new CompletableFuture<>();
         CompletableFuture<Map<Long, PartitionContext>> routed = router.routeContexts(topic, unfenced, deadline, state);
@@ -249,20 +275,64 @@ final class FetchMessages {
                 return;
             }
             applyContexts(payload, first, contexts);
-            CompletableFuture<ByteBuf> reply = sendResolved(router, payload, topic, partitions, deadline, state);
-            step.set(reply);
-            if (result.isDone()) {
-                reply.cancel(false);
-            }
-            reply.whenComplete((body, failed) -> {
-                if (failed != null) {
-                    result.completeExceptionally(PollRouter.unwrap(failed));
-                } else if (!result.complete(body)) {
-                    body.release();
-                }
-            });
+            relay(sendResolved(router, payload, topic, partitions, deadline, state, fromReplica), result, step);
         });
         return result;
+    }
+
+    /**
+     * Whether a replica may serve the fetch whose body is {@code payload}: one of a consumer, not a group, that stores
+     * no offset and starts at no stored one. Only the primary holds the stored offsets and the ownership of a group.
+     */
+    static boolean readsOnReplicas(ByteBuf payload) {
+        if (payload.getUnsignedByte(payload.readerIndex()) != Consumer.Kind.Consumer.asCode()) {
+            return false;
+        }
+        int limits = PollRouter.waitParameters(payload, payload.readerIndex());
+        if (payload.getUnsignedByte(limits + AUTO_COMMIT_OFFSET) != 0) {
+            return false;
+        }
+        for (int target = limits + LIMITS_BYTES; target < payload.writerIndex(); target += TARGET_BYTES) {
+            if (payload.getUnsignedByte(target + STRATEGY_KIND_OFFSET) == PollingKind.Next.asCode()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The partitions of the sections of a fetch reply that refuse their partition, in reply order. Reads the section
+     * table only, without copying records.
+     *
+     * @throws IggyMalformedResponseException if {@code body} is not a whole fetch reply
+     */
+    static List<Long> refusedSections(ByteBuf body) {
+        ByteBuf fields = body.duplicate();
+        if (fields.readableBytes() < BytesDeserializer.FETCH_SECTIONS_COUNT_BYTES) {
+            throw new IggyMalformedResponseException("Fetch reply has no section count");
+        }
+        long count = fields.readUnsignedIntLE();
+        long table = count * BytesDeserializer.FETCH_SECTION_BYTES;
+        if (count > MAX_PARTITIONS_PER_REQUEST || fields.readableBytes() < table) {
+            throw new IggyMalformedResponseException("Fetch reply ends inside its section table");
+        }
+        List<Long> refused = new ArrayList<>();
+        long records = 0;
+        int end = fields.readerIndex() + (int) table;
+        for (int section = fields.readerIndex(); section < end; section += BytesDeserializer.FETCH_SECTION_BYTES) {
+            long length = fields.getUnsignedIntLE(section + BytesDeserializer.FETCH_SECTION_BYTES - Integer.BYTES);
+            if (fields.getUnsignedIntLE(section + Integer.BYTES) != FetchedMessages.STATUS_OK) {
+                if (length != 0) {
+                    throw new IggyMalformedResponseException("Fetch reply has records in a refused section");
+                }
+                refused.add(fields.getUnsignedIntLE(section));
+            }
+            records += length;
+        }
+        if (records != fields.readableBytes() - table) {
+            throw new IggyMalformedResponseException("Fetch reply records do not fill the reply");
+        }
+        return refused;
     }
 
     private static List<Long> unfencedPartitions(ByteBuf payload, int first) {
@@ -290,14 +360,55 @@ final class FetchMessages {
         }
     }
 
+    /**
+     * Sends the fenced fetch to a replica in the rack of the client when one reads every target, and to the primary
+     * otherwise or after the replica failed. Both hold the one deferred slot of the fetch.
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
     private static CompletableFuture<ByteBuf> sendResolved(
             PollRouter router,
             ByteBuf payload,
             byte[] topic,
             List<Long> partitions,
             long deadline,
-            AsyncTcpConnection.TransientFailoverState state) {
-        CompletableFuture<ByteBuf> reply = router.fetchRequest(payload, topic, partitions.get(0), deadline, state);
+            AsyncTcpConnection.TransientFailoverState state,
+            AtomicBoolean fromReplica) {
+        if (!router.racks().hasRack() || !readsOnReplicas(payload)) {
+            return sendToPrimary(router, payload, topic, partitions, deadline, state, null);
+        }
+        NearbyRead nearby = new NearbyRead(router.racks(), payload, topic, partitions, deadline, state, fromReplica);
+        return sendToPrimary(router, payload, topic, partitions, deadline, state, nearby::start);
+    }
+
+    /** Passes the outcome of {@code source} to {@code result}, whose cancel then reaches {@code source}. */
+    private static void relay(
+            CompletableFuture<ByteBuf> source,
+            CompletableFuture<ByteBuf> result,
+            AtomicReference<CompletableFuture<?>> step) {
+        step.set(source);
+        if (result.isDone()) {
+            source.cancel(false);
+        }
+        source.whenComplete((body, failed) -> {
+            if (failed != null) {
+                result.completeExceptionally(PollRouter.unwrap(failed));
+            } else if (!result.complete(body)) {
+                body.release();
+            }
+        });
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private static CompletableFuture<ByteBuf> sendToPrimary(
+            PollRouter router,
+            ByteBuf payload,
+            byte[] topic,
+            List<Long> partitions,
+            long deadline,
+            AsyncTcpConnection.TransientFailoverState state,
+            Supplier<CompletableFuture<ByteBuf>> nearby) {
+        CompletableFuture<ByteBuf> reply =
+                router.fetchRequest(payload, topic, partitions.get(0), deadline, state, nearby);
         CompletableFuture<ByteBuf> result = new CompletableFuture<>();
         result.whenComplete((body, error) -> {
             if (result.isCancelled()) {
@@ -444,5 +555,145 @@ final class FetchMessages {
             }
         });
         return payload;
+    }
+
+    /**
+     * The read of a fetch on a replica in the rack of the client, which runs in the deferred slot of the fetch. Its
+     * reply is null when the fetch goes on to the primary.
+     */
+    private static final class NearbyRead {
+        private final RackRouting racks;
+        private final ByteBuf payload;
+        private final byte[] topic;
+        private final List<Long> partitions;
+        private final long deadline;
+        private final AsyncTcpConnection.TransientFailoverState state;
+        private final AtomicBoolean fromReplica;
+        private final CompletableFuture<ByteBuf> result = new CompletableFuture<>();
+        private final AtomicReference<CompletableFuture<?>> step = new AtomicReference<>();
+        private long generation;
+        private long started;
+
+        @SuppressWarnings("checkstyle:ParameterNumber")
+        NearbyRead(
+                RackRouting racks,
+                ByteBuf payload,
+                byte[] topic,
+                List<Long> partitions,
+                long deadline,
+                AsyncTcpConnection.TransientFailoverState state,
+                AtomicBoolean fromReplica) {
+            this.racks = racks;
+            this.payload = payload;
+            this.topic = topic;
+            this.partitions = partitions;
+            this.deadline = deadline;
+            this.state = state;
+            this.fromReplica = fromReplica;
+        }
+
+        CompletableFuture<ByteBuf> start() {
+            CompletableFuture<Void> refreshed = racks.refresh(topic, deadline);
+            step.set(refreshed);
+            result.whenComplete((body, error) -> {
+                if (result.isCancelled()) {
+                    step.get().cancel(false);
+                }
+            });
+            refreshed.whenComplete((ignored, error) -> afterRefresh());
+            return result;
+        }
+
+        private void afterRefresh() {
+            if (result.isDone()) {
+                return;
+            }
+            if (state.signedOut()) {
+                result.completeExceptionally(state.lineageEnded(null));
+                return;
+            }
+            int replica = racks.replicaFor(topic, partitions);
+            // A sign-in that the client owes is for the primary path to wait for, and says nothing of the replica.
+            if (replica < 0 || !racks.signedIn()) {
+                result.complete(null);
+                return;
+            }
+            generation = racks.sessionGeneration();
+            ByteBuf copy;
+            try {
+                copy = payload.retainedDuplicate();
+            } catch (IllegalReferenceCountException ended) {
+                // The fetch ended, and released its payload, while the caches refreshed.
+                result.completeExceptionally(ended);
+                return;
+            }
+            started = System.nanoTime();
+            CompletableFuture<ByteBuf> nearby = racks.fetch(replica, copy, deadline, generation, state.nextHistory());
+            step.set(nearby);
+            if (result.isDone()) {
+                nearby.cancel(false);
+            }
+            nearby.whenComplete((body, failed) -> afterReplica(replica, body, failed));
+        }
+
+        private void afterReplica(int replica, ByteBuf body, Throwable failed) {
+            if (state.signedOut()) {
+                if (body != null) {
+                    body.release();
+                }
+                result.completeExceptionally(state.lineageEnded(failed));
+                return;
+            }
+            Throwable failure = failed == null ? pauseRefused(body) : failed;
+            if (failure == null) {
+                fromReplica.set(true);
+                if (!result.complete(body)) {
+                    body.release();
+                }
+                return;
+            }
+            if (blamesReplica(failure)) {
+                if (RackRouting.refusesTopic(failure)) {
+                    racks.pauseRefusedTopic(replica, topic, partitions, failure);
+                } else {
+                    racks.pauseNode(replica, failure);
+                }
+            }
+            result.complete(null);
+        }
+
+        /**
+         * Whether the failed read on the replica tells something of it. A session error, and a read under a session
+         * that changed meanwhile, tell nothing of it, and the primary path recovers the session or fails as any read
+         * does. Neither does a read that began with less than the reply margin before the deadline, nor one that its
+         * caller cancelled. A read that the replica took and never answered by the deadline does.
+         */
+        private boolean blamesReplica(Throwable failure) {
+            if (RackRouting.isSessionError(failure)
+                    || racks.sessionGeneration() != generation
+                    || deadline - DeferredPollOptions.REPLY_MARGIN.toNanos() - started <= 0) {
+                return false;
+            }
+            // The fetch cancels the read once its deadline passed, which a caller who gave up does before it.
+            return !result.isCancelled() || System.nanoTime() - deadline >= 0;
+        }
+
+        /**
+         * Pauses the partitions whose sections the replica refused, or returns the error that a malformed reply is,
+         * after it released {@code body}.
+         */
+        private Throwable pauseRefused(ByteBuf body) {
+            List<Long> refused;
+            try {
+                refused = refusedSections(body);
+            } catch (IggyMalformedResponseException malformed) {
+                body.release();
+                return malformed;
+            }
+            if (!refused.isEmpty()) {
+                racks.pausePartitions(topic, refused);
+            }
+            return null;
+        }
     }
 }

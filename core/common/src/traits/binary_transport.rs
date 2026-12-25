@@ -283,6 +283,27 @@ pub trait BinaryTransport {
         RoutedCount::Unknown
     }
 
+    /// Whether this client names a rack, so a balanced send prefers the partitions whose primary
+    /// is in it. A client without a rack skips [`Self::balanced_partitions`], which would only
+    /// allocate a future and an empty list to spread over every partition.
+    #[doc(hidden)]
+    fn prefers_rack(&self) -> bool {
+        false
+    }
+
+    /// The partitions of a topic of `partitions_count` that a balanced send spreads over, in id
+    /// order, or none to spread over every partition. A client with a rack prefers the
+    /// partitions whose primary is in its rack.
+    #[doc(hidden)]
+    async fn balanced_partitions(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _partitions_count: u32,
+    ) -> std::sync::Arc<[u32]> {
+        std::sync::Arc::from([])
+    }
+
     /// The partition count of the topic after a lookup of the route of `partition_id`, unless
     /// the cached one is usable.
     #[doc(hidden)]

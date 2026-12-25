@@ -72,10 +72,6 @@ use tokio::time::timeout;
 // method that calls the transport's own impl. Each trait carries `#[whichever::dispatchable]`
 // in `iggy_common`, which hands its signatures to this crate.
 /// A client of any transport. Each call of a client trait goes to the client inside.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "boxing a variant changes the payload type of a public enum"
-)]
 #[derive(Debug)]
 #[whichever::dispatch(Client, from = false)]
 #[whichever::dispatch(ClusterClient)]
@@ -332,13 +328,13 @@ impl ClientWrapper {
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Tcp(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::Quic(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::WebSocket(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
         }
     }
@@ -547,23 +543,37 @@ impl ClientWrapper {
         topic: &Identifier,
         partitions: &[u32],
     ) -> Result<Vec<Vec<u32>>, IggyError> {
+        self.readiness_groups_of(stream, topic, partitions, false)
+            .await
+    }
+
+    /// [`Self::readiness_groups`] of a reader whose fetches all need the primary when
+    /// `on_primary`, such as a consumer group's. It groups by primary alone, also with a client
+    /// rack.
+    pub(crate) async fn readiness_groups_of(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions: &[u32],
+        on_primary: bool,
+    ) -> Result<Vec<Vec<u32>>, IggyError> {
         match self {
             Self::Tcp(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Quic(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::WebSocket(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
@@ -573,7 +583,7 @@ impl ClientWrapper {
                         .client
                         .read()
                         .await
-                        .readiness_groups(stream, topic, partitions),
+                        .readiness_groups_of(stream, topic, partitions, on_primary),
                 )
                 .await
             }

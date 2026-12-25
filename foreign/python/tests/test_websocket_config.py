@@ -328,6 +328,7 @@ class TestWebSocketConfig:
         # Unlike TCP and QUIC, WebSocket does not validate the server
         # certificate by default.
         assert config.tls_validate_certificate is False
+        assert config.client_rack is None
 
     def test_every_field_round_trips(self):
         """Test that each configured field is readable back unchanged."""
@@ -341,6 +342,7 @@ class TestWebSocketConfig:
             tls_domain="example.com",
             tls_ca_file="ca.pem",
             tls_validate_certificate=True,
+            client_rack="zone-a",
         )
 
         assert config.server_address == "127.0.0.1:8093"
@@ -352,6 +354,13 @@ class TestWebSocketConfig:
         assert config.tls_domain == "example.com"
         assert config.tls_ca_file == "ca.pem"
         assert config.tls_validate_certificate is True
+        assert config.client_rack == "zone-a"
+
+    @pytest.mark.parametrize("client_rack", ["", " ", "\t\n"])
+    def test_blank_client_rack_is_refused(self, client_rack):
+        """Test that a blank rack fails as it does in a connection string."""
+        with pytest.raises(ValueError, match="client_rack"):
+            WebSocketConfig(client_rack=client_rack)
 
     def test_arguments_are_keyword_only(self):
         """Test that the address cannot be passed positionally."""
@@ -375,6 +384,7 @@ class TestWebSocketConfig:
             tls_domain="example.com",
             tls_ca_file="ca.pem",
             tls_validate_certificate=True,
+            client_rack="zone-a",
         )
 
         printed = repr(config)
@@ -382,6 +392,7 @@ class TestWebSocketConfig:
         assert 'tls_domain="example.com"' in printed
         assert 'tls_ca_file="ca.pem"' in printed
         assert "tls_validate_certificate=True" in printed
+        assert 'client_rack="zone-a"' in printed
         assert "heartbeat_interval=datetime.timedelta(seconds=15)" in printed
         ast.parse(printed)
 

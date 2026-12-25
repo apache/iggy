@@ -281,6 +281,7 @@ async fn given_a_stale_incarnation_when_checking_primary_should_wait_for_its_rep
                 unstable: false,
                 view_started: true,
                 primary: !backup,
+                refers_readers: false,
                 epoch: 0,
                 incarnation: Some(revision),
             };
@@ -307,6 +308,67 @@ async fn given_a_stale_incarnation_when_checking_primary_should_wait_for_its_rep
 }
 
 #[compio::test]
+async fn given_a_backup_when_checking_a_read_that_needs_no_primary_should_serve_unless_it_refers_readers()
+ {
+    let owner = owner(&["message"]).await;
+    let request = request(&owner, 1, false, false);
+    for refers_readers in [false, true] {
+        for primary in [false, true] {
+            let status = PartitionStatus {
+                deleted: false,
+                backup: true,
+                unstable: false,
+                view_started: true,
+                primary: false,
+                refers_readers,
+                epoch: 0,
+                incarnation: Some(CREATED_REVISION),
+            };
+            let expected = if primary || refers_readers {
+                Err(IggyError::NotPrimary)
+            } else {
+                Ok(true)
+            };
+            assert_eq!(
+                status.check(
+                    namespace(),
+                    primary,
+                    &request.metadata,
+                    request.consumer,
+                    |_| None
+                ),
+                expected,
+                "refers_readers {refers_readers}, primary {primary}"
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_backup_that_heard_a_newer_view_when_checking_a_read_should_refer_it_to_the_primary()
+ {
+    let owner = owner(&["message"]).await;
+    let request = request(&owner, 1, false, false);
+    let partition = normal_backup(PollTestBus::default(), namespace(), CREATED_REVISION);
+    let check = || {
+        PartitionStatus::of(&partition, Some(CREATED_REVISION)).check(
+            namespace(),
+            false,
+            &request.metadata,
+            request.consumer,
+            |_| None,
+        )
+    };
+    assert_eq!(check(), Ok(true), "a backup that hears its primary serves");
+
+    let consensus = partition.consensus();
+    consensus.observe_newer_view(consensus.view() + 1);
+
+    assert!(consensus.is_normal_backup() && !consensus.heartbeat_timed_out());
+    assert_eq!(check(), Err(IggyError::NotPrimary));
+}
+
+#[compio::test]
 async fn given_a_pending_view_write_when_checking_a_primary_poll_should_refuse_until_it_lands() {
     let owner = owner(&["message"]).await;
     let request = request(&owner, 1, false, false);
@@ -317,11 +379,13 @@ async fn given_a_pending_view_write_when_checking_a_primary_poll_should_refuse_u
             assert!(partition.persist_superblock_if_needed().await);
             grant_quorum_lease(partition.consensus());
         }
+        // A read meant for a replica that reaches the primary waits for the
+        // same view write and lease as one that needs the primary.
         for primary in [false, true] {
-            let expected = if primary && !landed {
-                Err(IggyError::TransientNotAccepted)
-            } else {
+            let expected = if landed {
                 Ok(true)
+            } else {
+                Err(IggyError::TransientNotAccepted)
             };
             assert_eq!(
                 PartitionStatus::of(&partition, Some(CREATED_REVISION)).check(
@@ -534,6 +598,39 @@ async fn replacement_history_invalidates_pending_manual_poll() {
 }
 
 #[compio::test]
+async fn given_a_primary_that_heard_a_newer_view_when_checking_a_replica_read_should_refuse_it() {
+    let owner = owner(&["message"]).await;
+    let request = request(&owner, 1, false, false);
+    let (partition, _) = partition_with_messages(&owner.bus, namespace(), &["message"]).await;
+    let check = |primary| {
+        PartitionStatus::of(&partition, Some(CREATED_REVISION)).check(
+            namespace(),
+            primary,
+            &request.metadata,
+            request.consumer,
+            |_| None,
+        )
+    };
+    assert_eq!(
+        check(false),
+        Ok(true),
+        "a current primary serves a replica read"
+    );
+
+    let consensus = partition.consensus();
+    consensus.observe_newer_view(consensus.view() + 1);
+
+    assert!(consensus.is_primary() && !consensus.is_normal_backup());
+    for primary in [false, true] {
+        assert_eq!(
+            check(primary),
+            Err(IggyError::TransientNotAccepted),
+            "primary {primary}"
+        );
+    }
+}
+
+#[compio::test]
 async fn given_a_partition_status_when_epoch_changes_or_source_seals_should_reject_poll() {
     let owner = owner(&["message"]).await;
     let request = request(&owner, 1, false, false);
@@ -543,6 +640,7 @@ async fn given_a_partition_status_when_epoch_changes_or_source_seals_should_reje
         unstable: true,
         view_started: true,
         primary: true,
+        refers_readers: false,
         epoch: 1,
         incarnation: Some(CREATED_REVISION),
     };

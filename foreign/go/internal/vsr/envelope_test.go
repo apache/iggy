@@ -255,7 +255,7 @@ func TestStampRequestHeader_ClearsAReusedPrologue(t *testing.T) {
 
 func TestDeferredCancellation_NamesTheParkedRequestWithoutABody(t *testing.T) {
 	session := boundSession(t)
-	for _, code := range []command.Code{command.PollMessagesDeferredCode, command.FetchMessagesCode} {
+	for _, code := range []command.Code{command.PollMessagesDeferredCode, command.FetchMessagesCode, command.FetchMessagesFromReplicaCode} {
 		frame, err := EncodeRequest(session, uint32(code), []byte{1, 2, 3})
 		require.NoError(t, err)
 		// The partition context of the request must not reach its cancellation.

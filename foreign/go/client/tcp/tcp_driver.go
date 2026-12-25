@@ -56,7 +56,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 	if err := ctx.Err(); err != nil && !mutation && !progress {
 		return nil, err
 	}
-	budget := newDeferredBudget(code, frame)
+	budget := newDeferredBudget(ctx, code, frame)
 	// A poll or fetch that stores its offset blocks the progress of its
 	// partitions until the caller abandons it when its outcome is unknown.
 	committing := storesOnRead(code, frame[vsr.HeaderSize:])
@@ -158,7 +158,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		}
 		// After the lanes, so that a poll queued behind a parked poll of its
 		// partition leaves the slot to deferred calls of other partitions.
-		if budget != nil && !slotTaken {
+		if budget != nil && !slotTaken && ctx.Value(deferredSlotKey{}) == nil {
 			select {
 			case c.deferred <- struct{}{}:
 				slotTaken = true
@@ -536,6 +536,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				possiblySent = false
 			}
+			// Only the balanced sends of a client with a rack read the age.
+			if operation.query != nil && c.config.clientRack != "" {
+				c.polls.confirm(operation.query, route, time.Now())
+			}
 			c.refreshMembership(operation.code, operation.frame.data[vsr.HeaderSize:])
 			c.refreshAssignment(operation, &reply.header, outcome.Body)
 			if operation.replyProtocol != nil {
@@ -694,6 +698,12 @@ func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code comm
 	}
 	frame := append(reserveHeader(nil), body...)
 	c.mtx.Lock()
+	// The epoch changes only under mtx, so a call that a sign-in or a logout
+	// ended never stamps the session that replaced its own.
+	if ended := c.callEpoch(ctx).err(); ended != nil {
+		c.mtx.Unlock()
+		return nil, ended
+	}
 	fence := c.sessionFence
 	bound := c.session.Bound() && code != command.BindSessionCode
 	err := vsr.StampRequestHeader(c.session, uint32(code), frame)
@@ -719,7 +729,7 @@ func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code comm
 	}
 	if reply.err != nil {
 		if bound && isDetachedError(reply.err) {
-			return nil, ierror.ErrTransientNotCommitted
+			return nil, &detachedLinkError{err: ierror.ErrTransientNotCommitted}
 		}
 		return nil, reply.err
 	}
@@ -731,7 +741,7 @@ func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code comm
 		return nil, ierror.ErrUnauthenticated
 	}
 	if code != command.BindSessionCode && closeIfDetached(link, outcome, bound) && errors.Is(outcome.Err, ierror.ErrUnauthenticated) {
-		return nil, ierror.ErrTransientNotAccepted
+		return nil, &detachedLinkError{err: ierror.ErrTransientNotAccepted}
 	}
 	return outcome.Body, outcome.Err
 }
@@ -750,6 +760,14 @@ func isDetachedError(err error) bool {
 	var eviction *vsr.EvictionError
 	return errors.As(err, &eviction) && (eviction.Reason == vsr.EvictionNoSession || eviction.Reason == vsr.EvictionStaleClient)
 }
+
+// detachedLinkError is the transient error of a link that the server
+// detached from a session that is still bound. The next bind of the link
+// decides, so the failure says nothing of the node behind the link.
+type detachedLinkError struct{ err error }
+
+func (e *detachedLinkError) Error() string { return e.err.Error() }
+func (e *detachedLinkError) Unwrap() error { return e.err }
 
 // Acceptance and credential publication share a lock: a concurrent refusal
 // must compare the credentials from every successful reply already accepted.

@@ -35,9 +35,9 @@ use crate::session_owner::SessionOwner;
 use futures::FutureExt;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE,
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_STATS_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
-    STORE_CONSUMER_OFFSET_CODE,
+    FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STATS_CODE,
+    LOGIN_REGISTER_CODE, LOGOUT_USER_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{
     EvictionHeader, EvictionReason, HEADER_SIZE, NON_REPLICATED_CODE_RANGE, Operation,
@@ -561,7 +561,9 @@ impl FakeCluster {
             }
             // The server answers the cancelled request, never the cancel.
             UNANSWERED_CODE | CANCEL_DEFERRED_REQUEST_CODE => Answer::Silence,
-            FETCH_MESSAGES_CODE => Answer::Body(0_u32.to_le_bytes().to_vec()),
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
+                Answer::Body(0_u32.to_le_bytes().to_vec())
+            }
             _ if !matches!(
                 request.operation,
                 Operation::NonReplicated | Operation::Logout

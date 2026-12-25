@@ -68,6 +68,12 @@ public sealed partial class TcpMessageStream
     private sealed record CachedRoute(ulong Generation, PartitionRoute Route,
         PartitionRoute Floor, bool Stale, long Sequence, long RefusedAt = 0)
     {
+        /// <summary>
+        ///     When the route was looked up, or when its primary last answered a request of its partition. A balanced
+        ///     send of a client with a rack takes an older primary as unknown. Moves forward without the lock.
+        /// </summary>
+        internal long ConfirmedAt;
+
         internal bool Accepts(PartitionRoute candidate, bool direct, long lookup)
         {
             if (candidate.MetadataOp < Floor.MetadataOp || candidate.Version.CompareTo(Floor.Version) < 0)
@@ -282,12 +288,13 @@ public sealed partial class TcpMessageStream
 
     private Task<IMemoryOwner<byte>> SendRoutedAsync(int code, SendTarget target,
         ReadOnlyMemory<byte> payload, PartitionContext? context, CancellationToken token, TimeSpan? timeout = null,
-        ulong? startedUnder = null) =>
-        RunClientOperationAsync(code, payload, context, target, token, timeout: timeout, startedUnder: startedUnder);
+        ulong? startedUnder = null, bool admitted = false) =>
+        RunClientOperationAsync(code, payload, context, target, token, timeout: timeout, startedUnder: startedUnder,
+            admitted: admitted);
 
     private async Task<IMemoryOwner<byte>> RunClientOperationAsync(int code, ReadOnlyMemory<byte> payload,
         PartitionContext? context, SendTarget? target, CancellationToken token, ClientOperation? retained = null,
-        TimeSpan? timeout = null, ulong? startedUnder = null, byte? replica = null)
+        TimeSpan? timeout = null, ulong? startedUnder = null, byte? replica = null, bool admitted = false)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token);
         var budget = timeout ?? TimeSpan.FromMilliseconds(VsrRequestTimeoutMs);
@@ -334,7 +341,9 @@ public sealed partial class TcpMessageStream
         CancellationTokenRegistration operationCancellation = default;
         try
         {
-            if (deferred is not null)
+            // A fetch of a client with a rack took its slot before it tried a replica, so its fallback here does not
+            // queue behind other fetches for a second one.
+            if (deferred is not null && !admitted)
             {
                 await _deferredRequests.WaitAsync(cancellation.Token);
                 leased = true;
@@ -583,6 +592,10 @@ public sealed partial class TcpMessageStream
                         }
                         mayHaveCommitted = false;
                         terminal = true;
+                        if (route is not null)
+                        {
+                            Volatile.Write(ref route.ConfirmedAt, Environment.TickCount64);
+                        }
                         RefreshCommittedCredentials(code, (operation?.Body ?? payload).Span, generation);
                         return response;
                     }
@@ -954,7 +967,11 @@ public sealed partial class TcpMessageStream
     ///     route as <see cref="HistoryContext" /> says, and each target gets the whole byte limit. A section or a
     ///     refusal as not primary, or with a lost history, marks the routes of its partitions stale, so the next
     ///     grouping looks them up again. So does a refusal as not owned, whose route names an old owner generation. A
-    ///     refusal of the whole fetch does not name its partition, so it marks all of them.
+    ///     refusal of the whole fetch does not name its partition, so it marks all of them. A fetch that an in-sync
+    ///     replica in the rack of the client can serve goes to that replica first, as
+    ///     <see cref="ReplicaForAsync" /> decides, and to the primary when the replica fails the whole read. Both
+    ///     attempts hold the one deferred slot that <see cref="AdmitDeferredAsync" /> takes before the replica is
+    ///     picked, within the one request timeout.
     /// </summary>
     private async Task<FetchedMessages> FetchMessagesCoreAsync(Identifier streamId, Identifier topicId,
         IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, Consumer consumer, uint count,
@@ -984,59 +1001,95 @@ public sealed partial class TcpMessageStream
             fenced[index] = (partitionId, strategy);
         }
 
-        var left = options.Remaining(Stopwatch.GetElapsedTime(started)) with
+        DeferredPollOptions Left() => options.Remaining(Stopwatch.GetElapsedTime(started)) with
         {
             MaxBytes = Math.Min(options.MaxBytes, (uint)records)
         };
-        var first = new PartitionRouteKey(streamId, topicId, targets[0].PartitionId);
-        IMemoryOwner<byte> reply;
+        var admitted = false;
         try
         {
-            reply = await SendRoutedAsync(CommandCodes.FETCH_MESSAGES_CODE, new SendTarget(first, RouteQuery(first)),
-                TcpContracts.FetchMessages(consumer, streamId, topicId, left, count, autoCommit, left.MaxBytes, fenced),
-                new PartitionContext(0, 0, _metadataWatermark), token, left.RequestTimeout, generation);
-        }
-        catch (IggyInvalidStatusCodeException error) when (error.StatusCode is VsrError.NOT_PRIMARY
-                                                               or VsrError.HISTORY_UNAVAILABLE
-                                                               or VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
-        {
-            RemoveFetchRoutes(streamId, topicId, targets.Select(target => target.PartitionId));
-
-            throw;
-        }
-
-        FetchedMessages fetched;
-        try
-        {
-            fetched = BinaryMapper.MapFetchedMessages(reply, _configuration.MessageEncryptor);
-        }
-        catch
-        {
-            reply.Dispose();
-            throw;
-        }
-
-        List<uint>? failed = null;
-        foreach (var section in fetched.Sections)
-        {
-            if (section.Status is (uint)VsrError.NOT_PRIMARY or (uint)VsrError.HISTORY_UNAVAILABLE
-                or (uint)VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
+            if (_configuration.ClientRack is not null)
             {
-                (failed ??= []).Add(section.PartitionId);
+                await AdmitDeferredAsync(deadline, generation, token);
+                admitted = true;
+            }
+            if (await ReplicaForAsync(streamId, topicId, fenced, consumer, autoCommit, deadline, token) is { } replica)
+            {
+                var replicaLeft = Left();
+                // The replica refuses a fetch without the reply margin, as the primary path refuses to send it.
+                if (replicaLeft.RequestTimeoutUs < DeferredPollOptions.REPLY_MARGIN_US)
+                {
+                    throw PollNotAccepted();
+                }
+                if (await FetchFromReplicaAsync(replica, new TopicKey(streamId, topicId), fenced,
+                        TcpContracts.FetchMessages(consumer, streamId, topicId, replicaLeft, count, autoCommit,
+                            replicaLeft.MaxBytes, fenced), deadline, generation, token) is { } served)
+                {
+                    return served;
+                }
+            }
+
+            var left = Left();
+            var first = new PartitionRouteKey(streamId, topicId, targets[0].PartitionId);
+            IMemoryOwner<byte> reply;
+            try
+            {
+                reply = await SendRoutedAsync(CommandCodes.FETCH_MESSAGES_CODE,
+                    new SendTarget(first, RouteQuery(first)),
+                    TcpContracts.FetchMessages(consumer, streamId, topicId, left, count, autoCommit, left.MaxBytes,
+                        fenced),
+                    new PartitionContext(0, 0, _metadataWatermark), token, left.RequestTimeout, generation, admitted);
+            }
+            catch (IggyInvalidStatusCodeException error) when (error.StatusCode is VsrError.NOT_PRIMARY
+                                                                   or VsrError.HISTORY_UNAVAILABLE
+                                                                   or VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
+            {
+                RemoveFetchRoutes(streamId, topicId, targets.Select(target => target.PartitionId));
+
+                throw;
+            }
+
+            FetchedMessages fetched;
+            try
+            {
+                fetched = BinaryMapper.MapFetchedMessages(reply, _configuration.MessageEncryptor);
+            }
+            catch
+            {
+                reply.Dispose();
+                throw;
+            }
+
+            List<uint>? failed = null;
+            foreach (var section in fetched.Sections)
+            {
+                if (section.Status is (uint)VsrError.NOT_PRIMARY or (uint)VsrError.HISTORY_UNAVAILABLE
+                    or (uint)VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
+                {
+                    (failed ??= []).Add(section.PartitionId);
+                }
+            }
+            if (failed is not null)
+            {
+                RemoveFetchRoutes(streamId, topicId, failed);
+            }
+
+            return fetched;
+        }
+        finally
+        {
+            if (admitted)
+            {
+                _deferredRequests.Release();
             }
         }
-        if (failed is not null)
-        {
-            RemoveFetchRoutes(streamId, topicId, failed);
-        }
-
-        return fetched;
     }
 
     /// <summary>
     ///     <paramref name="targets" /> grouped by the primary of <paramref name="partitionOf" /> and split to fit one
     ///     fetch each, keeping their order. A lookup that no replica answers is retried until
-    ///     <paramref name="deadline" />.
+    ///     <paramref name="deadline" />. A client with a rack also groups them by the node that reads them, the
+    ///     primary or an in-sync replica in the rack, so every group still shares one primary.
     /// </summary>
     private async Task<List<T[]>> ReadinessGroupsAsync<T>(Identifier streamId, Identifier topicId,
         IReadOnlyList<T> targets, Func<T, uint> partitionOf, long deadline, CancellationToken token)
@@ -1053,11 +1106,14 @@ public sealed partial class TcpMessageStream
                     var route = await GetPartitionRouteAsync(key, RouteQuery(key), deadline, lookup);
                     primaries[index] = route.Route.PrimaryReplica;
                 });
+                var readers = await ReadNodesAsync(streamId, topicId, [.. targets.Select(partitionOf)], primaries,
+                    deadline, token);
                 return
                 [
-                    .. targets.Select((target, index) => (Primary: primaries[index], Target: target))
-                        .GroupBy(entry => entry.Primary, entry => entry.Target)
-                        .OrderBy(group => group.Key)
+                    .. targets.Select((target, index) => (Primary: primaries[index], Reader: readers[index],
+                            Target: target))
+                        .GroupBy(entry => (entry.Primary, entry.Reader), entry => entry.Target)
+                        .OrderBy(group => group.Key.Primary).ThenBy(group => group.Key.Reader)
                         .SelectMany(group => group.Chunk(TcpContracts.MAX_PARTITIONS_PER_REQUEST))
                 ];
             }
@@ -1197,8 +1253,10 @@ public sealed partial class TcpMessageStream
                     };
                 }
                 _groupState.SetPartitionCount(new TopicKey(key.StreamId, key.TopicId), route.PartitionsCount);
-                var cached = new CachedRoute(generation, route, route,
-                    false, checked(++_routeSequence));
+                var cached = new CachedRoute(generation, route, route, false, checked(++_routeSequence))
+                {
+                    ConfirmedAt = Environment.TickCount64
+                };
                 if (_partitionRoutes.Count >= MaxCachedPartitionRoutes && !_partitionRoutes.ContainsKey(key))
                 {
                     var oldest = _partitionRoutes.MinBy(entry => entry.Value.Sequence).Key;

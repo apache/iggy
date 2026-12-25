@@ -197,6 +197,7 @@ The client constructor accepts a few options:
 - **reconnect**: automatic reconnection with `{ enabled, interval, maxRetries }`.
 - **heartbeatInterval**: the client pings the server every 5 seconds by default. `0` disables heartbeats. When server heartbeat eviction is enabled, silent consumer-group members can be evicted, so keep it well below the server's heartbeat timeout.
 - **maxResponseFrameSize**: response frames larger than this limit (default 64 MiB) are rejected and close the connection. Raise it when polling very large batches.
+- **clientRack**: the rack, or zone, of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The connection string key is `client_rack`. An empty rack throws `TypeError`.
 - **poolSize**: the client currently supports exactly one pooled connection. `min`/`max` above 1 throw.
 - **TLS**: set `transport: 'TLS'` and pass Node `tls.ConnectionOptions` in `options`. See the [tcp-tls example](https://github.com/apache/iggy/tree/server-0.10.0/examples/node/src/tcp-tls).
 

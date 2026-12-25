@@ -179,6 +179,21 @@ macro_rules! impl_binary_client {
                 self.driver.routed_count(stream_id, topic_id, partitioning)
             }
 
+            fn prefers_rack(&self) -> bool {
+                self.driver.has_client_rack()
+            }
+
+            async fn balanced_partitions(
+                &self,
+                stream_id: &iggy_common::Identifier,
+                topic_id: &iggy_common::Identifier,
+                partitions_count: u32,
+            ) -> std::sync::Arc<[u32]> {
+                self.driver
+                    .balanced_partitions(stream_id, topic_id, partitions_count)
+                    .await
+            }
+
             async fn partition_count_by_route(
                 &self,
                 stream_id: &iggy_common::Identifier,

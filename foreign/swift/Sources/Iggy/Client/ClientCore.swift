@@ -118,6 +118,9 @@ actor ClientCore {
     /// Partitioning and consumer-group state that the typed calls share.
     nonisolated let groupState = ConsumerGroupState()
     nonisolated let pollRouter: PollRouter
+    /// The racks of the nodes and the in-sync replicas that a client with a
+    /// rack reads from. A client without one leaves it empty.
+    nonisolated let racks = RackCache()
     /// The lanes of the replicated writes, with the writes whose outcome is
     /// unknown. Each of those blocks its lane until the caller resolves or
     /// abandons it.
@@ -634,7 +637,7 @@ actor ClientCore {
     /// A fetch names only the watermark, read at each stamp, so every attempt
     /// names the commits the session saw before it.
     private func sentContext(_ context: PartitionContext, code: UInt32, payload: [UInt8]) -> PartitionContext {
-        if code == CommandCode.fetchMessages.rawValue {
+        if code == CommandCode.fetchMessages.rawValue || code == CommandCode.fetchMessagesFromReplica.rawValue {
             return Self.readContext(metadataWatermark)
         }
         let writesOffset = code == CommandCode.storeConsumerOffset.rawValue || code == CommandCode.deleteConsumerOffset.rawValue
@@ -1189,6 +1192,9 @@ actor ClientCore {
     ///
     /// `skipAutoLogin` belongs to the caller whose own request is the sign-in.
     func connect(skipAutoLogin: Bool = false, settleOffLeader: Bool = false) async throws {
+        // The initializers do not throw, and a call before the first connect
+        // reconnects through here too.
+        try configuration.validate()
         try await connectGate.run { [self] in
             try await self.connectInner(skipAutoLogin: skipAutoLogin, settleOffLeader: settleOffLeader)
         }

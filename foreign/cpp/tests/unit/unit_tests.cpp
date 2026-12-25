@@ -830,6 +830,19 @@ TEST(IggyBlockingClientBuilderTest, RejectsTlsValidationWhenTlsIsDisabled) {
     EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithTlsCertificateValidation().Build(), iggy::IggyException);
 }
 
+TEST(IggyBlockingClientBuilderTest, BuildsWithClientRack) {
+    EXPECT_NO_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("zone-a").Build());
+}
+
+TEST(IggyBlockingClientBuilderTest, RejectsEmptyClientRack) {
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack(""), iggy::IggyException);
+}
+
+TEST(IggyBlockingClientBuilderTest, RejectsWhitespaceOnlyClientRack) {
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("   "), iggy::IggyException);
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("\t\n"), iggy::IggyException);
+}
+
 TEST(IggyBlockingClientBuilderTest, RejectsEmptyTlsSettings) {
     EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithTlsDomain(""), iggy::IggyException);
     EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithTlsCaFile(""), iggy::IggyException);

@@ -62,6 +62,8 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+mod mirrors;
+
 const SERVICE_BUDGET: usize = 8;
 const READ_BUDGET_PARTS: usize = 3;
 /// The smallest part of a disk read reservation. One disk read can take a
@@ -106,6 +108,14 @@ pub enum PollQuotaIdentity {
     /// An HTTP caller without a binary session, by its user id.
     User(u32),
 }
+
+/// How many commits a backup may know but not have applied yet and still
+/// serve a read that does not need the primary: one full prepare pipeline at
+/// the deepest a node may run it. The default depth is lower, but an operator
+/// can raise `prepare_queue_depth` up to this ceiling, and a backup pipelined
+/// that deep is still current. A backup further behind serves data that the
+/// primary had long ago.
+pub const MAX_REPLICA_READ_LAG: u64 = consensus::PREPARE_QUEUE_CEILING as u64;
 
 /// The caller of a deferred request. A readiness wait shares one context
 /// across its targets.
@@ -304,6 +314,14 @@ pub struct ReadinessWait {
     pub min_count: u32,
 }
 
+impl ReadinessWait {
+    /// Whether only the primary of each target may answer the wait.
+    #[must_use]
+    pub const fn needs_primary(&self) -> bool {
+        self.context.primary
+    }
+}
+
 /// A target that holds messages at its start point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadyTarget {
@@ -384,6 +402,16 @@ struct PartitionStatus {
     /// that bounds the reads of a cut-off primary waits for that write.
     view_started: bool,
     primary: bool,
+    /// A backup that sends readers to the primary: it applied less than all
+    /// but [`MAX_REPLICA_READ_LAG`] of the commits it knows, it stopped
+    /// hearing its primary, heard a newer view or votes to leave its view, so
+    /// its committed line may already be stale while it still counts as a
+    /// normal backup, or it serves a store-backed geo shadow, which reads
+    /// another cluster's log from a store and of which only the primary keeps
+    /// a copy in this cluster's store, so each zone would otherwise fetch it
+    /// across regions on its own. A backup behind a newer view never times
+    /// out its heartbeat, so that view counts here.
+    refers_readers: bool,
     /// The configuration epoch installed on the partition.
     epoch: u64,
     /// The incarnation that the owner of the partition serves.
@@ -410,6 +438,14 @@ impl PartitionStatus {
             primary: consensus.is_primary()
                 && !consensus.has_observed_newer_view()
                 && consensus.has_quorum_lease(),
+            refers_readers: consensus
+                .commit_max()
+                .saturating_sub(consensus.commit_min())
+                > MAX_REPLICA_READ_LAG
+                || consensus.heartbeat_timed_out()
+                || consensus.has_observed_newer_view()
+                || consensus.votes_to_leave_view()
+                || partition.peer_log().is_some(),
             epoch: consensus.configuration_epoch(),
             incarnation,
         }
@@ -433,7 +469,7 @@ impl PartitionStatus {
         if self.deleted {
             return Err(IggyError::HistoryUnavailable);
         }
-        if primary && self.backup {
+        if self.backup && (primary || self.refers_readers) {
             return Err(IggyError::NotPrimary);
         }
         let installed = match consumer {
@@ -451,7 +487,10 @@ impl PartitionStatus {
             }
             PollingConsumer::Consumer(..) => true,
         };
-        if self.unstable || (primary && (!self.view_started || !self.primary)) {
+        // A primary needs the lease and its started view also for a read
+        // meant for a replica: a cut-off backup refers such a read, but
+        // nothing else would stop a cut-off primary from serving it stale.
+        if self.unstable || ((primary || !self.backup) && (!self.view_started || !self.primary)) {
             return Err(IggyError::TransientNotAccepted);
         }
         Ok(installed)
@@ -2065,12 +2104,33 @@ where
     fn reject_deferred_poll(&self, id: u64, waiter: &Waiter, error: IggyError) {
         let _: u64 = self.metrics.deferred_polls.failed.inc();
         self.remove_deferred_poll(id, waiter);
+        // A backup that fails its own tiered read answers NotPrimary, so the
+        // rack reader goes on at the primary rather than surfacing an object
+        // store failure that only this node saw. The primary keeps the failure,
+        // because no other node can serve the read instead.
+        let error = if error == IggyError::TieredReadFailed
+            && !waiter.request.context.primary
+            && !self.serves_as_primary(waiter.namespace)
+        {
+            IggyError::NotPrimary
+        } else {
+            error
+        };
         // The only reply on this channel of one slot, as the waiter is gone:
         // an error means that the requester stopped waiting.
         let _: Option<()> = waiter
             .reply
             .try_send(PartitionReadReply::Rejected(error))
             .ok();
+    }
+
+    /// Whether this node is the primary of the partition, so a read it failed
+    /// has no better node to go to.
+    fn serves_as_primary(&self, namespace: IggyNamespace) -> bool {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| partition.consensus().is_primary())
+            .unwrap_or(false)
     }
 
     async fn finish_deferred_poll(&self, id: u64, waiter: Waiter, result: PollReadResult) {
@@ -2162,12 +2222,19 @@ where
         if reply.is_disconnected() {
             return;
         }
-        let answer = self
-            .park_readiness_wait(wait, reply)
-            .unwrap_or_else(|error| {
+        let replica_read = !wait.needs_primary();
+        let answer = match self.park_readiness_wait(wait, reply) {
+            Ok(answer) => {
+                if replica_read {
+                    let _: u64 = self.metrics.deferred_polls.replica_reads.inc();
+                }
+                answer
+            }
+            Err(error) => {
                 let _: u64 = self.metrics.deferred_polls.rejected.inc();
                 PartitionReadReply::Rejected(error)
-            });
+            }
+        };
         // The channel keeps two slots for each evaluator, which answers at
         // admission and at most once more: an error means that the wait ended.
         let _: Option<()> = reply.try_send(answer).ok();
@@ -2899,137 +2966,6 @@ where
             for namespace in namespaces {
                 let _: Option<Mirror> = mirrors.entries.remove(&namespace);
             }
-        }
-    }
-}
-
-/// The routing of a readiness wait on the shard of its connection.
-impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
-where
-    B: MessageBus + 'static,
-    T: ShardsTable,
-    SB: SuperblockStore,
-{
-    /// The watch that the next frame to an owner asks for.
-    pub(crate) fn next_readiness_watch(&self) -> ReadinessWatch {
-        let mut mirrors = self.deferred_polls.mirrors.borrow_mut();
-        mirrors.next_seq = mirrors.next_seq.wrapping_add(1);
-        ReadinessWatch {
-            shard: self.id,
-            seq: mirrors.next_seq,
-        }
-    }
-
-    /// How this shard evaluates `target` of `owner`. A mirror that finds an
-    /// error in the partition, or that lags the install of a group owner,
-    /// sends the target to the owner, so that no wait gets a stale error from
-    /// a mirror.
-    pub(crate) fn mirror_use(
-        &self,
-        owner: u16,
-        target: &ReadinessTarget,
-        primary: bool,
-        now: u64,
-    ) -> MirrorUse {
-        let mut mirrors = self.deferred_polls.mirrors.borrow_mut();
-        let Some(mirror) = mirrors.entries.get_mut(&target.namespace) else {
-            return MirrorUse::Owner;
-        };
-        mirror.used = now;
-        let serves = mirror.owner == owner
-            && mirror
-                .state
-                .as_ref()
-                .is_some_and(|state| matches!(state.check(primary, target), Ok(true)));
-        if !serves {
-            MirrorUse::Owner
-        } else if mirror.interest {
-            MirrorUse::Current
-        } else {
-            MirrorUse::Snapshot {
-                pushes: mirror.pushes,
-            }
-        }
-    }
-
-    /// How the mirror of `namespace` changed since a wait read it after its
-    /// `pushes`-th push.
-    pub(crate) fn mirror_since(&self, namespace: IggyNamespace, pushes: u64) -> MirrorSince {
-        match self.deferred_polls.mirrors.borrow().entries.get(&namespace) {
-            Some(mirror) if mirror.pushes == pushes => MirrorSince::Unchanged,
-            Some(mirror) if mirror.interest => MirrorSince::Current,
-            Some(_) => MirrorSince::Pushed,
-            None => MirrorSince::Unchanged,
-        }
-    }
-
-    /// `target` as its mirror finds it now, if it holds messages. A wait reads
-    /// a mirror this way after the pushes that came while it waited, which no
-    /// evaluation of the wait saw.
-    pub(crate) fn mirror_ready(
-        &self,
-        primary: bool,
-        target: &ReadinessTarget,
-    ) -> Option<ReadyTarget>
-    where
-        M: StreamsFrontend,
-    {
-        let readiness = self.evaluate_readiness(primary, target).ok()?;
-        (readiness.available > 0).then_some(ReadyTarget {
-            partition_id: target.partition_id,
-            available: readiness.available,
-            known_bytes: None,
-        })
-    }
-
-    /// Asks the owners of the mirrors of `namespaces` to push each commit
-    /// here until no wait names the mirror, so the next waits on them need
-    /// no second evaluation.
-    pub(crate) fn hold_mirrors(&self, namespaces: Vec<IggyNamespace>)
-    where
-        M: StreamsFrontend,
-    {
-        {
-            let mut mirrors = self.deferred_polls.mirrors.borrow_mut();
-            for namespace in &namespaces {
-                if let Some(mirror) = mirrors.entries.get_mut(namespace) {
-                    mirror.held = true;
-                }
-            }
-        }
-        self.tell_mirror_owners(namespaces, true);
-    }
-
-    /// Mirrors `namespaces` under `seq`, after `owner` took the frame that
-    /// watches them. A mirror keeps its state until the owner pushes for the
-    /// new sequence.
-    pub(crate) fn mirror_partitions(
-        &self,
-        owner: u16,
-        seq: u64,
-        namespaces: &[IggyNamespace],
-        now: u64,
-    ) {
-        let mut mirrors = self.deferred_polls.mirrors.borrow_mut();
-        for namespace in namespaces {
-            let mirror = mirrors.entries.entry(*namespace).or_insert(Mirror {
-                owner,
-                seq,
-                state: None,
-                used: now,
-                pushed: now,
-                pushes: 0,
-                interest: false,
-                held: false,
-            });
-            // A new owner holds no news of this shard's parked waits.
-            if mirror.owner != owner {
-                mirror.interest = false;
-                mirror.held = false;
-            }
-            mirror.owner = owner;
-            mirror.seq = seq;
-            mirror.used = now;
         }
     }
 }

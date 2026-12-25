@@ -93,6 +93,7 @@ public class IggyPublisherBuilder<T> : IggyPublisherBuilder
                 SendBufferSize = Config.SendBufferSize,
                 ReconnectionSettings = Config.ReconnectionSettings ?? new ReconnectionSettings(),
                 HeartbeatInterval = Config.HeartbeatInterval,
+                ClientRack = Config.ClientRack,
                 AutoLoginSettings = AutoLogin(),
                 LoggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance,
                 MessageEncryptor = _encryptor

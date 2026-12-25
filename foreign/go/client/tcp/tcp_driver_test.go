@@ -1020,7 +1020,8 @@ func TestDetachedLinkPreservesRetainedMutation(t *testing.T) {
 
 // A caller sign-in replaces the session while a read waits to retry the bind
 // of its link. The read ends with 40, as after a session change during any
-// other exchange, so a running recovery could restart it.
+// other exchange, so a running recovery could restart it, and its bind does
+// not go out again under the session that replaced its own.
 func TestDriverEndsACallWith40WhenItsSessionChangesDuringABind(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, peer := newPipeClient(t)
@@ -1045,7 +1046,7 @@ func TestDriverEndsACallWith40WhenItsSessionChangesDuringABind(t *testing.T) {
 		client.mtx.Unlock()
 
 		require.ErrorIs(t, <-pinged, ierror.ErrUnauthenticated)
-		require.Equal(t, uint32(2), binds.Load(), "the bind went again under the replaced session")
+		require.Equal(t, uint32(1), binds.Load(), "the bind went again under the replacing session")
 	})
 }
 

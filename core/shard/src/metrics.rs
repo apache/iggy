@@ -507,6 +507,7 @@ pub(crate) struct DeferredPollMetrics {
     pub cancelled: Counter,
     pub expired: Counter,
     pub filled: Counter,
+    pub replica_reads: Counter,
     pub late: Counter,
     pub readiness_pushes: Counter,
     pub readiness_watches: Gauge,
@@ -553,6 +554,12 @@ impl DeferredPollMetrics {
             "deferred_poll_filled",
             "deferred polls answered before their wait deadline",
             self.filled.clone(),
+        );
+        registry.register(
+            "deferred_poll_replica_reads",
+            "waits of fetches from a client in this node's rack that this shard admitted \
+             without needing the primary",
+            self.replica_reads.clone(),
         );
         registry.register(
             "deferred_poll_late",

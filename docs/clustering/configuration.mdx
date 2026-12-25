@@ -194,6 +194,10 @@ Rules and caveats:
 - Prefer literal IPs over hostnames. Some SDKs resolve an advertised hostname and compare its addresses with the address their connection reached. Others compare only the spelling. A mismatch costs a reconnect on every fresh connect.
 - Every node must run the same server build, or stable releases that the [release compatibility table](/docs/server/upgrading#release-compatibility) lists. Do not mix 0.9 and 0.10 nodes during an upgrade.
 
+### `rack`
+
+Failure domain of the node, such as a rack or an availability zone, for example `rack = "eu-west-1a"`. Placement puts the copies of a partition in as many racks as it can. Set it on every node or on none. A client that names the same rack with `client_rack` [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack).
+
 ## Joining a running cluster
 
 A node that no `cluster.nodes` entry lists can ask a running cluster for admission instead of refusing to boot. An operator with the server management permission first creates an admission operation for it. The client generates a one-time secret of 64 hex characters and submits its verifier. The operation reserves the slot and endpoint and returns the operation ID.

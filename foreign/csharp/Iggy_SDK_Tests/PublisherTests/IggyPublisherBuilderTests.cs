@@ -54,6 +54,22 @@ public class IggyPublisherBuilderTests
         Assert.Throws<InvalidOperationException>(() => builder.Build());
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t\n")]
+    public void Build_WithAnEmptyOrBlankClientRack_Throws(string clientRack)
+    {
+        var builder = IggyPublisherBuilder
+            .Create(StreamId, TopicId)
+            .WithConnection(Protocol.Tcp, "127.0.0.1:8090", "user", "pass");
+        builder.Config.ClientRack = clientRack;
+
+        var error = Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+        Assert.Contains("ClientRack", error.Message);
+    }
+
     [Fact]
     public void TypedBuild_OverTcp_CreatesTheClient()
     {

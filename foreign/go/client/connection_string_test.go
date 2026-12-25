@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/apache/iggy/foreign/go/client/tcp"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	. "github.com/apache/iggy/foreign/go/internal/fakevsr"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
@@ -112,6 +113,24 @@ func TestParseConnectionString_HeartbeatIntervalLandsOnTheClient(t *testing.T) {
 	require.Error(t, err,
 		"an interval wider than time.Duration must fail the parse instead of wrapping")
 	assert.Empty(t, tooLarge)
+}
+
+func TestParseConnectionString_ClientRackLandsOnTheClientAndMustNotBeEmpty(t *testing.T) {
+	withoutOption, err := ParseConnectionString("iggy://iggy:secret@localhost:8090")
+	require.NoError(t, err)
+	assert.Empty(t, applyOptions(t, withoutOption).GetClientRack())
+
+	zone, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=zone-a")
+	require.NoError(t, err)
+	assert.Equal(t, "zone-a", applyOptions(t, zone).GetClientRack())
+
+	empty, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=")
+	require.ErrorIs(t, err, ierror.ErrInvalidConnectionString)
+	assert.Empty(t, empty)
+
+	blank, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=   ")
+	require.ErrorIs(t, err, ierror.ErrInvalidConnectionString)
+	assert.Empty(t, blank)
 }
 
 // TestParseConnectionString_NonZeroDurationOptionsRejectZeroSpellings

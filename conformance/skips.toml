@@ -129,6 +129,27 @@ reason = "The SDK has no delete_partitions call"
 
 [[skip]]
 sdk = "php"
+test = "racks/client_rack.yaml#A balanced send of a client with a rack spreads over every partition and loses no message."
+capability = "client_rack"
+issue = "https://github.com/apache/iggy/issues/5452"
+reason = "The SDK takes a client rack only in a connection string, which also signs the client in"
+
+[[skip]]
+sdk = "php"
+test = "racks/client_rack.yaml#A reader of a client with a rack reads the messages of its partition."
+capability = "client_rack"
+issue = "https://github.com/apache/iggy/issues/5452"
+reason = "The SDK takes a client rack only in a connection string, which also signs the client in"
+
+[[skip]]
+sdk = "php"
+test = "racks/client_rack.yaml#A reader of a client in the rack of a backup reads from that backup."
+capability = "client_rack"
+issue = "https://github.com/apache/iggy/issues/5452"
+reason = "The SDK takes a client rack only in a connection string, which also signs the client in"
+
+[[skip]]
+sdk = "php"
 test = "system/system_calls.yaml#A client reads its own info."
 operation = 0
 issue = "https://github.com/apache/iggy/issues/3302"

@@ -33,8 +33,8 @@ import java.util.regex.Pattern;
  * <p>The format is {@code iggy://<username>:<password>@<host>:<port>?<options>}, where
  * {@code iggy+tcp://} is accepted as well and the host may be an IPv6 address in brackets.
  * The port must be between 1 and 65535.
- * The supported options are {@code tls=true|false} and {@code tls_ca_file=<path>}, each at most once.
- * {@code tls_ca_file} requires {@code tls=true}.
+ * The supported options are {@code tls=true|false}, {@code tls_ca_file=<path>} and {@code client_rack=<rack>}, each at
+ * most once. {@code tls_ca_file} requires {@code tls=true}, and {@code client_rack} must not be empty.
  * Error messages never include the connection string, because it contains the password.
  */
 public final class TcpConnectionString {
@@ -45,6 +45,7 @@ public final class TcpConnectionString {
     private static final int MAX_PORT = 65535;
     private static final String TLS_OPTION = "tls";
     private static final String TLS_CA_FILE_OPTION = "tls_ca_file";
+    private static final String CLIENT_RACK_OPTION = "client_rack";
 
     // Matches both "[ipv6]:port" and "host:port", where an unbracketed host may not
     // contain a colon. Multi-colon authorities such as "2001:db8::1:8090" are rejected,
@@ -62,15 +63,17 @@ public final class TcpConnectionString {
     private final String password;
     private final Boolean tls;
     private final String tlsCaFile;
+    private final String clientRack;
 
     private TcpConnectionString(
-            String host, int port, String username, String password, Boolean tls, String tlsCaFile) {
+            String host, int port, String username, String password, Boolean tls, String tlsCaFile, String clientRack) {
         this.host = host;
         this.port = port;
         this.username = username;
         this.password = password;
         this.tls = tls;
         this.tlsCaFile = tlsCaFile;
+        this.clientRack = clientRack;
     }
 
     /**
@@ -128,6 +131,15 @@ public final class TcpConnectionString {
     }
 
     /**
+     * Returns the value of the {@code client_rack} option.
+     *
+     * @return the rack, or zone, of the client, or empty if it is not set
+     */
+    public Optional<String> clientRack() {
+        return Optional.ofNullable(clientRack);
+    }
+
+    /**
      * Parses a TCP connection string.
      *
      * @param connectionString the connection string
@@ -159,7 +171,13 @@ public final class TcpConnectionString {
         Options options = addressAndOptions.length == 2 ? parseOptions(addressAndOptions[1]) : Options.NONE;
 
         return new TcpConnectionString(
-                address.host(), address.port(), credentials[0], credentials[1], options.tls(), options.tlsCaFile());
+                address.host(),
+                address.port(),
+                credentials[0],
+                credentials[1],
+                options.tls(),
+                options.tlsCaFile(),
+                options.clientRack());
     }
 
     private static void parseScheme(String scheme) {
@@ -207,6 +225,7 @@ public final class TcpConnectionString {
     private static Options parseOptions(String options) {
         Boolean tls = null;
         String tlsCaFile = null;
+        String clientRack = null;
         Set<String> seen = new HashSet<>();
         for (String option : options.split("&", -1)) {
             String[] nameAndValue = option.split("=", -1);
@@ -222,10 +241,12 @@ public final class TcpConnectionString {
                     throw invalid("option 'tls_ca_file' must not be blank");
                 }
                 tlsCaFile = value;
+            } else if (CLIENT_RACK_OPTION.equals(name)) {
+                clientRack = parseClientRack(value);
             } else {
                 // Rejected rather than ignored, so that an option is never silently dropped.
                 throw new IggyInvalidArgumentException("Unsupported option '" + name
-                        + "' in connection string, only tls and tls_ca_file are supported");
+                        + "' in connection string, only tls, tls_ca_file and client_rack are supported");
             }
             if (!seen.add(name)) {
                 throw invalid("option '" + name + "' must not be set more than once");
@@ -235,7 +256,7 @@ public final class TcpConnectionString {
             // Without TLS the client would connect in plaintext and ignore the CA file.
             throw invalid("option 'tls_ca_file' requires tls=true");
         }
-        return new Options(tls, tlsCaFile);
+        return new Options(tls, tlsCaFile, clientRack);
     }
 
     private static boolean parseBoolean(String name, String value) {
@@ -245,11 +266,18 @@ public final class TcpConnectionString {
         return "true".equals(value);
     }
 
+    private static String parseClientRack(String value) {
+        if (value.isBlank()) {
+            throw invalid("option 'client_rack' must not be empty");
+        }
+        return value;
+    }
+
     /** Keeps the password out of logs. */
     @Override
     public String toString() {
         return "TcpConnectionString[host=" + host + ", port=" + port + ", username=" + username + ", password=***, tls="
-                + tls + ", tlsCaFile=" + tlsCaFile + "]";
+                + tls + ", tlsCaFile=" + tlsCaFile + ", clientRack=" + clientRack + "]";
     }
 
     private static IggyInvalidArgumentException invalid(String reason) {
@@ -258,7 +286,7 @@ public final class TcpConnectionString {
 
     private record Address(String host, int port) {}
 
-    private record Options(Boolean tls, String tlsCaFile) {
-        private static final Options NONE = new Options(null, null);
+    private record Options(Boolean tls, String tlsCaFile, String clientRack) {
+        private static final Options NONE = new Options(null, null, null);
     }
 }

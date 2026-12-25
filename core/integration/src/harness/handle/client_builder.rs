@@ -73,6 +73,7 @@ pub struct ClientBuilder {
     tcp_nodelay: bool,
     reestablish_after: Option<IggyDuration>,
     encryptor: Option<Arc<iggy_common::EncryptorKind>>,
+    client_rack: Option<String>,
 }
 
 impl ClientBuilder {
@@ -85,6 +86,7 @@ impl ClientBuilder {
             tcp_nodelay: false,
             reestablish_after: None,
             encryptor: None,
+            client_rack: None,
         }
     }
 
@@ -118,6 +120,13 @@ impl ClientBuilder {
     /// before rotating through the cluster roster after a disconnect.
     pub const fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
         self.reestablish_after = Some(reestablish_after);
+        self
+    }
+
+    /// Place a binary client in `rack`, so it reads from the in-sync replica
+    /// in that rack and sends balanced messages to the primaries in it.
+    pub fn with_client_rack(mut self, rack: impl Into<String>) -> Self {
+        self.client_rack = Some(rack.into());
         self
     }
 
@@ -182,6 +191,7 @@ impl ClientBuilder {
                 .map(|p| p.to_string_lossy().to_string()),
             tls_validate_certificate: tls_validate,
             auto_login: self.binary_auto_login(),
+            client_rack: self.client_rack.clone(),
             ..TcpClientConfig::default()
         };
         if let Some(reestablish_after) = self.reestablish_after {
@@ -249,6 +259,7 @@ impl ClientBuilder {
             server_address: addr.to_string(),
             max_idle_timeout: 2_000_000,
             auto_login: self.binary_auto_login(),
+            client_rack: self.client_rack.clone(),
             ..QuicClientConfig::default()
         };
         if let Some(reestablish_after) = self.reestablish_after {
@@ -303,6 +314,7 @@ impl ClientBuilder {
                 .map(|p| p.to_string_lossy().to_string()),
             tls_validate_certificate: tls_validate,
             auto_login: self.binary_auto_login(),
+            client_rack: self.client_rack.clone(),
             ..WebSocketClientConfig::default()
         };
         if let Some(reestablish_after) = self.reestablish_after {

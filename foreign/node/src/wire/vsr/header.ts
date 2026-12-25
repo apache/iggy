@@ -156,7 +156,7 @@ export type RequestHeaderFields = {
 const U64_MASK = 0xFFFFFFFFFFFFFFFFn;
 /** The requests that park on the server until their wait ends. */
 const DEFERRED_CODES = new Set<number>([
-  COMMAND_CODE.PollMessagesDeferred, COMMAND_CODE.FetchMessages
+  COMMAND_CODE.PollMessagesDeferred, COMMAND_CODE.FetchMessages, COMMAND_CODE.FetchMessagesFromReplica
 ]);
 
 /** Encodes one request identity and its captured partition context. */

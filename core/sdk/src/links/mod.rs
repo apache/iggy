@@ -22,7 +22,9 @@ use crate::vsr::{decode_reply, encode_request_header};
 use bytes::Bytes;
 use iggy_binary_protocol::MAX_RECORD_SIZE;
 use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::codes::{FETCH_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE};
+use iggy_binary_protocol::codes::{
+    FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, POLL_MESSAGES_DEFERRED_CODE,
+};
 use iggy_binary_protocol::consensus::{HEADER_SIZE, RequestHeader};
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
 use iggy_binary_protocol::responses::messages::FetchMessagesResponse;
@@ -177,12 +179,21 @@ impl Link {
         deadline: Instant,
         sent: &mut bool,
     ) -> Result<Reply, IggyError> {
-        self.send_settled(frame, deadline, sent, None).await
+        self.send_settled(frame, deadline, sent, None)
+            .await
+            .map_err(|error| {
+                if matches!(error, IggyError::StaleClient) {
+                    IggyError::Disconnected
+                } else {
+                    error
+                }
+            })
     }
 
     /// [`Self::send`] of a committing deferred request. When its caller leaves after the send,
     /// the link cancels it, and the one reply that the server sends for the cancel goes to
-    /// `late`, or the error that ends the link first.
+    /// `late`, or the error that ends the link first. A `StaleClient` eviction ends the frame
+    /// as `StaleClient`, so its caller can tell a detached session from a lost link.
     pub(crate) async fn send_settled(
         &self,
         frame: Frame,
@@ -193,17 +204,10 @@ impl Link {
         if Instant::now() >= deadline {
             return Err(IggyError::NotConnected);
         }
-        let result = match self {
+        match self {
             Self::Mux(link) => link.send(frame, deadline, sent, late).await,
             Self::Quic(link) => link.send(frame, deadline, sent, late).await,
-        };
-        result.map_err(|error| {
-            if matches!(error, IggyError::StaleClient) {
-                IggyError::Disconnected
-            } else {
-                error
-            }
-        })
+        }
     }
 
     /// Returns when the link closes, for any reason.
@@ -310,7 +314,7 @@ impl Frame {
                 .map(|request| {
                     (request.max_bytes as usize).max(POLL_RESPONSE_HEADER_SIZE + MAX_RECORD_SIZE)
                 }),
-            FETCH_MESSAGES_CODE => {
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 FetchMessagesRequest::decode_from(&self.body)
                     .ok()
                     .map(|request| {

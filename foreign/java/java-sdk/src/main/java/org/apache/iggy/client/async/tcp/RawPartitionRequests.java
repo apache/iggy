@@ -26,6 +26,7 @@ import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.DeferredPollOptions;
+import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.PartitioningKind;
 import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.serde.BytesDeserializer;
@@ -40,6 +41,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -56,6 +58,7 @@ final class RawPartitionRequests {
     private static final int POLL_MESSAGES = CommandCode.Messages.POLL.getValue();
     private static final int POLL_MESSAGES_DEFERRED = CommandCode.Messages.POLL_DEFERRED.getValue();
     private static final int FETCH_MESSAGES = CommandCode.Messages.FETCH_MESSAGES.getValue();
+    private static final int FETCH_MESSAGES_FROM_REPLICA = CommandCode.Messages.FETCH_MESSAGES_FROM_REPLICA.getValue();
     private static final int CANCEL_DEFERRED_REQUEST = CommandCode.Messages.CANCEL_DEFERRED_REQUEST.getValue();
     private static final int STORE_CONSUMER_OFFSET = CommandCode.ConsumerOffset.STORE.getValue();
     private static final int DELETE_CONSUMER_OFFSET = CommandCode.ConsumerOffset.DELETE.getValue();
@@ -109,7 +112,8 @@ final class RawPartitionRequests {
             if (code == POLL_MESSAGES_DEFERRED) {
                 return pollMessagesDeferred(payload);
             }
-            if (code == FETCH_MESSAGES) {
+            // The client picks the node of a fetch, so a fetch from a replica goes where a fetch goes.
+            if (code == FETCH_MESSAGES || code == FETCH_MESSAGES_FROM_REPLICA) {
                 return fetchMessages(payload);
             }
             if (code == CANCEL_DEFERRED_REQUEST) {
@@ -208,17 +212,21 @@ final class RawPartitionRequests {
         }
         List<Long> partitions = fetchPartitions(fields, targets, options.maxBytes());
         byte[] topicBytes = Arrays.copyOfRange(payload, topic, limits);
+        AtomicBoolean fromReplica = new AtomicBoolean();
         CompletableFuture<ByteBuf> reply = FetchMessages.send(
                 pollRouter,
                 Unpooled.copiedBuffer(payload),
                 topicBytes,
                 partitions,
                 System.nanoTime() + options.requestTimeout().toNanos(),
-                pollRouter.startCall());
+                pollRouter.startCall(),
+                fromReplica);
         return AsyncTcpConnection.mapResponse(reply, body -> {
             try {
-                FetchMessages.markMoved(
-                        pollRouter, topicBytes, BytesDeserializer.readFetchedMessages(body.duplicate()));
+                List<FetchedMessages> sections = BytesDeserializer.readFetchedMessages(body.duplicate());
+                if (!fromReplica.get()) {
+                    FetchMessages.markMoved(pollRouter, topicBytes, sections);
+                }
             } catch (RuntimeException malformedReply) {
                 body.release();
                 throw malformedReply;

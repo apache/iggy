@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::types::configuration::auth_config::connection_string_options::parse_client_rack;
 use crate::{
     ConnectionStringOptions, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
     WebSocketClientReconnectionConfig,
@@ -44,6 +45,7 @@ pub struct WebSocketConnectionStringOptions {
     tls_domain: String,
     tls_ca_file: Option<String>,
     tls_validate_certificate: bool,
+    client_rack: Option<String>,
 }
 
 impl WebSocketConnectionStringOptions {
@@ -126,6 +128,12 @@ impl WebSocketConnectionStringOptions {
     pub const fn tls_validate_certificate(&self) -> bool {
         self.tls_validate_certificate
     }
+
+    /// The rack of the client, key `client_rack`, `None` when not set.
+    #[must_use]
+    pub fn client_rack(&self) -> Option<&str> {
+        self.client_rack.as_deref()
+    }
 }
 
 impl ConnectionStringOptions for WebSocketConnectionStringOptions {
@@ -170,6 +178,7 @@ impl WebSocketConnectionStringOptions {
                     .parse()
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
+            "client_rack" => self.client_rack = Some(parse_client_rack(value)?),
             "heartbeat_interval" => {
                 self.heartbeat_interval = NonZeroIggyDuration::from_str(value)
                     .map_err(|_| IggyError::InvalidConnectionString)?;
@@ -276,6 +285,7 @@ impl Default for WebSocketConnectionStringOptions {
             tls_domain: String::new(),
             tls_ca_file: None,
             tls_validate_certificate: false,
+            client_rack: None,
         }
     }
 }
@@ -284,6 +294,21 @@ impl Default for WebSocketConnectionStringOptions {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn given_a_client_rack_when_parsing_should_keep_it_and_refuse_an_empty_one() {
+        let options =
+            WebSocketConnectionStringOptions::parse_options("client_rack=zone-a").unwrap();
+        assert_eq!(options.client_rack(), Some("zone-a"));
+        assert_eq!(
+            WebSocketConnectionStringOptions::default().client_rack(),
+            None
+        );
+        assert!(WebSocketConnectionStringOptions::parse_options("client_rack=").is_err());
+        // The server refuses a blank node rack, so a blank rack could match no
+        // node.
+        assert!(WebSocketConnectionStringOptions::parse_options("client_rack=   ").is_err());
+    }
 
     #[test]
     fn given_valid_retry_options_when_parsing_should_use_the_last_value() {

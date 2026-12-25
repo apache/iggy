@@ -67,6 +67,7 @@ const (
 //	reestablish_after=<duration>
 //	heartbeat_interval=<non-zero duration>
 //	nodelay=true|false
+//	client_rack=<rack>          the rack or zone of the client, not empty
 //
 // Durations take the units the other SDKs share, from nanos to years,
 // including the hr, hrs, wk, wks, month and µs spellings, with optional
@@ -83,7 +84,8 @@ const (
 // heartbeat_interval and nodelay spellings are applied, because the Go
 // client carries matching options: heartbeat_interval defaults to the
 // client five-second pacing, and nodelay defaults to true, the Go
-// client default, so only nodelay=false ever turns Nagle back on.
+// client default, so only nodelay=false ever turns Nagle back on. The
+// client_rack spelling is applied as tcp.WithClientRack.
 func ParseConnectionString(connectionString string) ([]tcp.Option, error) {
 	protocolParts := strings.Split(connectionString, "://")
 	if len(protocolParts) != 2 {
@@ -169,6 +171,9 @@ func ParseConnectionString(connectionString string) ([]tcp.Option, error) {
 		}
 		options = append(options, tcp.WithHeartbeatInterval(time.Duration(tlsConfig.heartbeatIntervalNanos)))
 	}
+	if tlsConfig.clientRack != "" {
+		options = append(options, tcp.WithClientRack(tlsConfig.clientRack))
+	}
 	return options, nil
 }
 
@@ -208,6 +213,8 @@ type parsedTLS struct {
 	// heartbeatIntervalNanos carries the parsed heartbeat_interval, zero
 	// when the spelling is absent so the client keeps its own pacing.
 	heartbeatIntervalNanos uint64
+	// clientRack is the parsed client_rack, empty when the spelling is absent.
+	clientRack string
 }
 
 // parseConnectionOptions validates the shared connection-string grammar,
@@ -261,6 +268,11 @@ func parseConnectionOptions(optionsString string) (parsedTLS, error) {
 				return parsed, ierror.InvalidConnectionString{}
 			}
 			parsed.noDelay = value == "true"
+		case "client_rack":
+			if strings.TrimSpace(value) == "" {
+				return parsed, ierror.InvalidConnectionString{}
+			}
+			parsed.clientRack = value
 		default:
 			return parsed, ierror.InvalidConnectionString{}
 		}

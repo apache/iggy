@@ -1548,6 +1548,43 @@ internal static partial class BinaryMapper
             byEpoch ? BinaryPrimitives.ReadUInt64LittleEndian(payload[8..]) : 0);
     }
 
+    /// <summary>A GetNodeRacks reply: [count u8], then count of [node_id u8][rack_len u8][rack], node ids ascending.</summary>
+    internal static Dictionary<byte, string> MapNodeRacks(ReadOnlySpan<byte> payload)
+    {
+        if (payload.IsEmpty)
+        {
+            throw new MalformedResponseException("Node racks reply is missing its count.");
+        }
+
+        var nodes = new Dictionary<byte, string>(payload[0]);
+        var position = 1;
+        var previous = -1;
+        for (var index = 0; index < payload[0]; index++)
+        {
+            if (position + 2 > payload.Length)
+            {
+                throw new MalformedResponseException("Node racks reply is truncated.");
+            }
+            var node = payload[position];
+            var length = payload[position + 1];
+            position += 2;
+            if (position + length > payload.Length || node <= previous)
+            {
+                throw new MalformedResponseException("Node racks reply is truncated or out of order.");
+            }
+            nodes[node] = Encoding.UTF8.GetString(payload.Slice(position, length));
+            previous = node;
+            position += length;
+        }
+
+        if (position != payload.Length)
+        {
+            throw new MalformedResponseException("Node racks reply holds bytes after its last node.");
+        }
+
+        return nodes;
+    }
+
     internal static ClusterNode MapClusterNode(ReadOnlySpan<byte> payload, ref int position)
     {
         if (position >= payload.Length)

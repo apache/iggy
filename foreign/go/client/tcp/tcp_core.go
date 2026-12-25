@@ -28,6 +28,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,6 +70,7 @@ type IggyTcpClient struct {
 	polls              pollRouter
 	groups             groupAssignmentCache
 	topics             topicCache
+	racks              rackCache
 	// deferred holds one slot for each deferred poll and fetch
 	// in flight.
 	deferred chan struct{}
@@ -96,6 +98,11 @@ type config struct {
 	maxPendingOperations int
 	maxPendingBytes      int
 	heartbeatInterval    time.Duration
+	// clientRack is the rack or zone of the client, empty for none.
+	clientRack string
+	// clientRackSet marks a rack named in code, so that ConfigErr can tell an
+	// empty one from none.
+	clientRackSet bool
 	// silenceTimeout is how long a link that the heartbeat pings may hear
 	// nothing from its peer before the heartbeat closes it.
 	silenceTimeout time.Duration
@@ -263,6 +270,22 @@ func WithPendingOperations(maxOperations, maxBytes int) Option {
 // A nonpositive interval disables the task.
 func WithHeartbeatInterval(interval time.Duration) Option {
 	return func(opts *Options) { opts.config.heartbeatInterval = interval }
+}
+
+// WithClientRack names the rack or zone of the client. Such a client reads
+// from an in-sync replica in its rack when one serves the partitions of a
+// fetch, and its balanced sends prefer the partitions whose primary is in
+// its rack. PollMessages, and every read of a consumer group, stay on the
+// primary, and so does a fetch that commits its offsets or reads from the
+// stored one, because only the primary holds the stored offsets and the
+// ownership of the group. Connect refuses an empty rack with
+// ierror.ErrInvalidConfiguration. Leave the option out for a client without
+// a rack.
+func WithClientRack(rack string) Option {
+	return func(opts *Options) {
+		opts.config.clientRack = rack
+		opts.config.clientRackSet = true
+	}
 }
 
 func NewIggyTcpClient(logger *slog.Logger, options ...Option) *IggyTcpClient {
@@ -474,7 +497,8 @@ func (r rawRequest) AppendBinary(b []byte) ([]byte, error) { return append(b, r.
 // SendMessages for those. Deferred polls and fetches take the paths
 // of a deferred poll and a fetch, and limits that the
 // server refuses fail before anything is sent. A fetch preserves its target caps
-// and nonzero fences, resolving zero incarnations before progress admission.
+// and nonzero fences, resolving zero incarnations before progress admission. A
+// FetchMessagesFromReplica takes the path of a fetch, which picks the replica.
 func (c *IggyTcpClient) SendBinaryRequest(ctx context.Context, code uint32, payload []byte) ([]byte, error) {
 	if isSessionControlCode(code) || code == uint32(command.CancelDeferredRequestCode) {
 		return nil, ierror.ErrInvalidCommand
@@ -483,7 +507,8 @@ func (c *IggyTcpClient) SendBinaryRequest(ctx context.Context, code uint32, payl
 		return nil, ierror.ErrNilContext
 	}
 	switch command.Code(code) {
-	case command.FetchMessagesCode:
+	// The client picks the replica of a read from one itself.
+	case command.FetchMessagesCode, command.FetchMessagesFromReplicaCode:
 		fetch, err := parseFetch(payload)
 		if err != nil {
 			return nil, err
@@ -532,7 +557,7 @@ func reserveHeader(buf []byte) []byte {
 func isPartitionRead(code command.Code) bool {
 	switch code {
 	case command.PollMessagesCode, command.PollMessagesDeferredCode, command.FetchMessagesCode,
-		command.GetOffsetCode:
+		command.FetchMessagesFromReplicaCode, command.GetOffsetCode:
 		return true
 	default:
 		return false
@@ -584,8 +609,8 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 	if ctx == nil {
 		return ierror.ErrNilContext
 	}
-	if c.config.maxPendingOperations <= 0 || c.config.maxPendingBytes <= 0 {
-		return ierror.ErrInvalidConfiguration
+	if err := c.ConfigErr(); err != nil {
+		return err
 	}
 	epoch := c.callEpoch(ctx)
 	ctx, cancel := context.WithCancel(ctx)
@@ -653,6 +678,26 @@ func (c *IggyTcpClient) GetHeartbeatInterval() time.Duration {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	return c.config.heartbeatInterval
+}
+
+// GetClientRack reports the rack or zone of the client, empty for none.
+func (c *IggyTcpClient) GetClientRack() string {
+	return c.config.clientRack
+}
+
+// ConfigErr is the ierror.ErrInvalidConfiguration that Connect returns for the
+// options of the client, and nil for options that it accepts. A caller that
+// creates the client can refuse them before it connects.
+func (c *IggyTcpClient) ConfigErr() error {
+	if c.config.maxPendingOperations <= 0 || c.config.maxPendingBytes <= 0 {
+		return ierror.ErrInvalidConfiguration
+	}
+	// Only a client without the option has no rack, so a blank one is a
+	// mistake that would otherwise read every partition from its primary.
+	if c.config.clientRackSet && strings.TrimSpace(c.config.clientRack) == "" {
+		return fmt.Errorf("%w: the client rack is empty", ierror.ErrInvalidConfiguration)
+	}
+	return nil
 }
 
 // ResolveOperation replays the retained bytes under their original identity.

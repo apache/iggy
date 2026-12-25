@@ -66,7 +66,8 @@ public final class Agent {
             "connection_info",
             "cluster_metadata",
             "cluster_scaling",
-            "wire_operation_ids");
+            "wire_operation_ids",
+            "client_rack");
 
     private static final Logger log = LoggerFactory.getLogger(Agent.class);
     private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -199,7 +200,7 @@ public final class Agent {
         if (!kind.equals("client")) {
             throw new Reply.NotSupported("creating a " + kind + " with create");
         }
-        Args args = Args.of(raw, "transport", "address", "login");
+        Args args = Args.of(raw, "transport", "address", "login", "rack");
         String transport = args.text("transport");
         if (!transport.equals("tcp")) {
             throw new Reply.NotSupported("the " + transport + " transport");
@@ -211,6 +212,7 @@ public final class Agent {
                 .port(Integer.parseInt(address.substring(colon + 1)))
                 // Netty's default quiet period would hold every close of a client for 2 seconds.
                 .shutdownQuietPeriod(Duration.ZERO)
+                .clientRack(args.optionalText("rack").orElse(null))
                 .build();
         Call call = test.scope().open();
         try {

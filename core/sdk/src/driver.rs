@@ -32,10 +32,11 @@ use bytes::Bytes;
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CHANGE_PASSWORD_CODE,
-    DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, LOGIN_REGISTER_CODE,
-    LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
+    DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
+    SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, RequestHeader, operation_for_code};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -61,8 +62,9 @@ use iggy_binary_protocol::{
 use iggy_common::{
     BinaryOperationLineage, ClientState, CommitErrorScope, Credentials, DeferredPollOptions,
     DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
-    PartitioningKind, RoutedCount, calculate_32,
+    PartitioningKind, RoutedCount, calculate_32, with_binary_lineage,
 };
+use racks::RackCache;
 use route_cache::RouteCache;
 use std::future::pending;
 use std::ops::ControlFlow;
@@ -72,6 +74,7 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, wa
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::debug;
 
+mod racks;
 mod route_cache;
 
 pub const MAX_DEFERRED_REQUESTS: usize = 64;
@@ -162,6 +165,10 @@ pub struct OperationDriver {
     routes: Mutex<RouteCache>,
     discovery: Mutex<Weak<OnceCell<bool>>>,
     deferred_requests: tokio::sync::Semaphore,
+    /// The rack of the client, which reads from the replicas and sends to
+    /// the primaries in it.
+    client_rack: Option<String>,
+    racks: Mutex<RackCache>,
 }
 
 impl OperationDriver {
@@ -173,7 +180,24 @@ impl OperationDriver {
             routes: Mutex::default(),
             discovery: Mutex::default(),
             deferred_requests: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
+            client_rack: None,
+            racks: Mutex::default(),
         }
+    }
+
+    /// The driver of a client in `client_rack`, `None` for one that reads
+    /// and sends through the primaries only.
+    pub(crate) fn with_client_rack(self, client_rack: Option<String>) -> Self {
+        Self {
+            client_rack,
+            ..self
+        }
+    }
+
+    /// Whether this client names a rack, so a balanced send prefers the
+    /// partitions whose primary is in it.
+    pub(crate) const fn has_client_rack(&self) -> bool {
+        self.client_rack.is_some()
     }
 
     pub(crate) const fn links(&self) -> &ReplicaLinks {
@@ -218,7 +242,7 @@ impl OperationDriver {
             partition_id,
         };
         let lineage = self.session.operation_lineage().lineage();
-        let route = self.route(&key, lineage, deadline).await?;
+        let route = self.route(&key, lineage, deadline, false).await?;
         let newest = self.routes().partition_count(
             stream_id,
             topic_id,
@@ -242,7 +266,7 @@ impl OperationDriver {
             partition_id: 0,
         };
         let lineage = self.session.operation_lineage().lineage();
-        match self.route(&key, lineage, deadline).await {
+        match self.route(&key, lineage, deadline, false).await {
             Ok(route) => Ok(Some(route.incarnation)),
             Err(error) if is_namespace_miss(&error) => Ok(None),
             Err(error) => Err(error),
@@ -367,32 +391,50 @@ impl OperationDriver {
         .await
     }
 
-    /// The partitions grouped by primary endpoint and split to fit one wait
-    /// request each. Each group keeps the order of `partitions`, and the first
+    /// The partitions grouped by primary and by the node that reads them,
+    /// and split to fit one wait request each. That node is the primary
+    /// without a client rack, and for a reader whose fetches all need the
+    /// primary (`on_primary`), such as a consumer group's, which so skips the
+    /// rack lookups. Each group keeps the order of `partitions`, and the first
     /// failed lookup in that order is the error.
     pub(crate) async fn readiness_groups(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
         partitions: &[u32],
+        on_primary: bool,
     ) -> Result<Vec<Vec<u32>>, IggyError> {
         let lineage = self.session.operation_lineage().lineage();
+        let rack = self.client_rack.as_deref().filter(|_| !on_primary);
+        // A reader in a rack groups by primary only to size and place
+        // requests, and reads each partition in its rack, so an idle cached
+        // route serves.
         let routes = self
             .routes_of(
                 stream_id,
                 topic_id,
                 partitions,
                 lineage,
-                operation_deadline(),
+                (operation_deadline(), rack.is_some()),
             )
             .await?;
-        let mut endpoints = std::collections::BTreeMap::<u8, Vec<u32>>::new();
+        if rack.is_some() {
+            self.refresh_racks(stream_id, topic_id).await;
+        }
+        let mut endpoints = std::collections::BTreeMap::<(u8, u8), Vec<u32>>::new();
+        let racks = self.racks();
+        let reads = rack.map(|rack| racks.reads(rack, stream_id, topic_id, Instant::now()));
         for (&partition_id, route) in partitions.iter().zip(routes) {
+            let primary = route.primary_replica;
+            let reader = reads
+                .as_ref()
+                .map_or(primary, |reads| reads.node(partition_id, primary));
             endpoints
-                .entry(route.primary_replica)
+                .entry((primary, reader))
                 .or_default()
                 .push(partition_id);
         }
+        drop(racks);
         let mut groups = Vec::with_capacity(endpoints.len());
         for replica_partitions in endpoints.into_values() {
             groups.extend(
@@ -433,6 +475,11 @@ impl OperationDriver {
         Ok(sections)
     }
 
+    /// A fetch that stores no offset and reads no stored one goes to the
+    /// replica in the rack of the client that [`Self::replica_for`] names.
+    /// After a failure there the primary reads, in the same slot and by the
+    /// same deadline, and [`Self::read_on_replica`] tells which failures
+    /// pause the replica.
     async fn fetch_response(&self, request: &FetchMessagesRequest) -> Result<CallReply, IggyError> {
         DeferredPollOptions::from(request).validate_fetch(request.count)?;
         let started = Instant::now();
@@ -450,33 +497,133 @@ impl OperationDriver {
         if let Some(limit) = self.links.reply_body_limit() {
             fit_fetch_reply(&mut request, limit)?;
         }
+        // A group fetch needs the primary, but moves and reads no stored
+        // offset, so it goes out again after a lost reply.
         let progress_poll = request.auto_commit
             || request
                 .targets
                 .iter()
                 .any(|target| target.strategy.kind == WirePollingStrategy::next().kind);
         with_deadline(deadline, async {
+            if !request.needs_primary() {
+                self.refresh_racks(&stream_id, &topic_id).await;
+            }
+            // The choice of the replica follows the wait for the slot, so it
+            // sees the pauses that other reads set meanwhile.
             let _lease = self.deferred_lease().await?;
-            let call = Call::new(
-                FETCH_MESSAGES_CODE,
-                request.to_bytes(),
-                RequestTarget::Partition(PartitionTarget {
-                    stream_id: &stream_id,
-                    topic_id: &topic_id,
-                    partition_id,
-                    context: Some(self.read_context()),
-                }),
-                operation_deadline(),
-            );
-            self.drive_reply(Call {
-                started,
-                progress_poll,
-                fetch: Some(request),
-                ..call
+            let replica = self.replica_for(&stream_id, &topic_id, &request);
+            // The read on the primary continues the caller's read on the
+            // replica, so it fails as that read would once the caller signed
+            // in or out meanwhile.
+            with_binary_lineage(Some(self.session.operation_lineage()), async {
+                let call = |code| {
+                    Call::new(
+                        code,
+                        request.to_bytes(),
+                        RequestTarget::Partition(PartitionTarget {
+                            stream_id: &stream_id,
+                            topic_id: &topic_id,
+                            partition_id,
+                            context: Some(self.read_context()),
+                        }),
+                        operation_deadline(),
+                    )
+                };
+                if let Some(replica) = replica {
+                    let call = Call {
+                        started,
+                        replica: Some(replica),
+                        fetch: Some(request.clone()),
+                        ..call(FETCH_MESSAGES_FROM_REPLICA_CODE)
+                    };
+                    if let Some(reply) = self
+                        .read_on_replica(call, replica, (&stream_id, &topic_id), &request)
+                        .await?
+                    {
+                        return Ok(reply);
+                    }
+                }
+                let primary_call = call(FETCH_MESSAGES_CODE);
+                self.drive_reply(Call {
+                    started,
+                    progress_poll,
+                    fetch: Some(request),
+                    ..primary_call
+                })
+                .await
             })
             .await
         })
         .await
+    }
+
+    /// The one attempt of `request` in the rack of the client on `replica`,
+    /// or `None` when the primary reads instead. Only a failure that the
+    /// replica can cause pauses it: a refused session, or a session that
+    /// changed meanwhile, tells nothing about it, and a read that began with
+    /// less than the reply margin left was never sent. A replica refuses as
+    /// not accepted only until its metadata catches up, so that refusal does
+    /// not pause it either. A read that was sent and got no reply by its
+    /// deadline does pause the replica, so a silent replica stops taking rack
+    /// reads.
+    ///
+    /// A failure of the topic or the user, which the primary answers the same
+    /// way, pauses only the partitions of the request instead of the whole
+    /// node, so the node still serves other topics in the rack.
+    async fn read_on_replica(
+        &self,
+        call: Call,
+        replica: u8,
+        (stream_id, topic_id): (&Identifier, &Identifier),
+        request: &FetchMessagesRequest,
+    ) -> Result<Option<CallReply>, IggyError> {
+        let session = self.session.epoch();
+        let last_attempt = call.attempt_deadline();
+        let started = Instant::now();
+        let failure = match self.drive_with_retries(call, Attempts::Once).await {
+            Ok(reply) => return Ok(Some(reply)),
+            Err(failure) => failure,
+        };
+        if let Some(stopped) = self.stopped() {
+            return Err(stopped);
+        }
+        let error = failure.error;
+        if ends_every_call(&error) {
+            return Err(error);
+        }
+        let epoch = self.session.epoch();
+        if refuses_session(&error)
+            || matches!(
+                failure.cause.as_deref(),
+                Some(IggyError::TransientNotAccepted)
+            )
+            || started >= last_attempt
+            || (epoch.fence, epoch.lineage) != (session.fence, session.lineage)
+        {
+            debug!(
+                "Replica {replica} did not serve a read in the rack of the client: {error}. The primary reads instead."
+            );
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if refuses_topic(&error) {
+            debug!(
+                "Replica {replica} refused a read of topic: {topic_id}, stream: {stream_id} in the rack of the client: {error}. Its partitions read from their primaries for a while."
+            );
+            let partitions: Vec<u32> = request
+                .targets
+                .iter()
+                .map(|target| target.partition_id)
+                .collect();
+            self.racks()
+                .pause_partitions(stream_id, topic_id, &partitions, now);
+        } else {
+            debug!(
+                "Replica {replica} failed a read in the rack of the client: {error}. It reads from the primaries for a while."
+            );
+            self.racks().pause_node(replica, now);
+        }
+        Ok(None)
     }
 
     /// Waits for one of the [`MAX_DEFERRED_REQUESTS`] slots. The wait spends
@@ -518,7 +665,8 @@ impl OperationDriver {
                     .await;
             }
             // Each target carries its own fence, and a zero one takes the route.
-            FETCH_MESSAGES_CODE => {
+            // The driver picks the replica of a read from one.
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 let request = FetchMessagesRequest::decode_from(&payload)
                     .map_err(|_| IggyError::InvalidCommand)?;
                 return self.fetch_messages(&request).await;
@@ -606,6 +754,7 @@ impl OperationDriver {
                 POLL_MESSAGES_CODE
                     | POLL_MESSAGES_DEFERRED_CODE
                     | FETCH_MESSAGES_CODE
+                    | FETCH_MESSAGES_FROM_REPLICA_CODE
                     | CANCEL_DEFERRED_REQUEST_CODE
                     | GET_CONSUMER_OFFSET_CODE
             )
@@ -890,12 +1039,20 @@ impl OperationDriver {
                 ControlFlow::Continue(reply_result) => reply_result,
             },
             // A detached link can still belong to a live session. Its next bind
-            // decides whether the frozen request can be replayed safely.
+            // decides whether the frozen request can be replayed safely. A read
+            // in the rack of the client keeps the refusal and goes to the
+            // primary instead, without a pause of its replica.
             Err(IggyError::Unauthenticated)
-                if request.session != 0 && hop.link.no_session_eviction() =>
+                if request.session != 0
+                    && hop.link.no_session_eviction()
+                    && !call.reads_in_rack() =>
             {
                 Err(IggyError::Disconnected)
             }
+            // A StaleClient eviction removed only the binding of the link, so the
+            // session goes on over a new link, as after a lost one. A read in the
+            // rack of the client keeps the session error, as above.
+            Err(IggyError::StaleClient) if !call.reads_in_rack() => Err(IggyError::Disconnected),
             Err(error) => {
                 call.uncertain |= sent
                     && !lost_link(&error)
@@ -1069,9 +1226,12 @@ impl OperationDriver {
                 && request.operation == Operation::NonReplicated
                 && !call.committing_fetch()
                 && !is_sign_in(call.code)
+                && !call.reads_in_rack()
                 && outcome.result == Err(IggyError::Unauthenticated)
             {
-                // A detached link refused the read before admission.
+                // A detached link refused the read before admission. A read in
+                // the rack of the client keeps the refusal, so the primary reads
+                // it without a pause of the replica.
                 Err(IggyError::TransientNotAccepted)
             } else if call.uncertain
                 && !matches!(
@@ -1153,7 +1313,11 @@ impl OperationDriver {
         let Some(partition) = &call.partition else {
             return Ok(None);
         };
-        match self.route(&partition.key, lineage, call.deadline).await {
+        let accept_idle = call.replica.is_some();
+        match self
+            .route(&partition.key, lineage, call.deadline, accept_idle)
+            .await
+        {
             Ok(route) => Ok(Some(route)),
             Err(error) => Err(call.lookup_failed(error)),
         }
@@ -1183,7 +1347,7 @@ impl OperationDriver {
                 &partition.key.topic_id,
                 &unfenced,
                 lineage,
-                call.deadline,
+                (call.deadline, call.replica.is_some()),
             )
             .await;
         let routes = match routes {
@@ -1366,14 +1530,19 @@ impl OperationDriver {
     }
 
     /// The link of the replica the caller chose. A replica without a ready
-    /// link is waited for. One the roster does not name is looked up in a
-    /// fresh roster once, and then refused.
+    /// link is waited for, except by a read in the rack of the client. One
+    /// the roster does not name is looked up in a fresh roster once, and then
+    /// refused.
     async fn replica_hop(&self, call: &mut Call, replica: u8) -> Result<Hop, Next> {
         let ready_links = match self.links.link_or_wait(Target::Replica(replica)) {
             Ok(link) => return Ok(Hop { link, route: None }),
             Err(ready_links) => ready_links,
         };
         call.refusal = IggyError::TransientNotAccepted;
+        // The primary serves the read at once, so its one attempt ends here.
+        if call.reads_in_rack() {
+            return Err(Next::AwaitLink(ready_links));
+        }
         if call.roster_read {
             return Err(if self.links.has_replica(replica) {
                 Next::AwaitLink(ready_links)
@@ -1432,6 +1601,9 @@ impl OperationDriver {
                 call.uncertain = true;
                 Err(Next::Pause)
             }
+            // The replica answered, so the refusal ends the read there rather
+            // than expiring it, and the primary reads at once.
+            IggyError::TransientNotAccepted if call.reads_in_rack() => Err(Next::Fail(error)),
             IggyError::TransientNotAccepted => {
                 call.refusal = error;
                 call.settle_sent();
@@ -1556,12 +1728,19 @@ impl OperationDriver {
         }
     }
 
-    /// Keeps the routes of the primary that answered `call` on `hop` usable.
+    /// Keeps the routes of the primary that answered `call` on `hop` usable,
+    /// and, for a client with a rack, whose balanced sends read it, the route
+    /// of the partition of the call a fresh hint.
     fn confirm_route(&self, call: &Call, hop: &Hop) {
-        if call.partition.is_some()
+        if let Some(partition) = &call.partition
             && let Some(route) = &hop.route
         {
-            self.routes().confirm(route.primary_replica);
+            let now = Instant::now();
+            let mut routes = self.routes();
+            routes.confirm(route.primary_replica, now);
+            if self.client_rack.is_some() {
+                routes.confirm_partition(&partition.key, route.primary_replica, now);
+            }
         }
     }
 
@@ -1611,9 +1790,21 @@ impl OperationDriver {
         let Ok(sections) = FetchMessagesSectionIterator::new(body) else {
             return;
         };
+        let (stream_id, topic_id) = (&partition.key.stream_id, &partition.key.topic_id);
+        let refused = sections.filter(|section| section.header.status != STATUS_OK);
+        if call.replica.is_some() {
+            // A replica refuses what it cannot serve fresh, and the primary
+            // still serves it, so its route stays.
+            let refused: Vec<u32> = refused.map(|section| section.header.partition_id).collect();
+            if !refused.is_empty() {
+                self.racks()
+                    .pause_partitions(stream_id, topic_id, &refused, Instant::now());
+            }
+            return;
+        }
         let mut moved = Vec::new();
         let mut invalid = Vec::new();
-        for section in sections.filter(|section| section.header.status != STATUS_OK) {
+        for section in refused {
             let partition_id = section.header.partition_id;
             match IggyError::from_code(section.header.status) {
                 IggyError::NotPrimary => moved.push(partition_id),
@@ -1627,7 +1818,6 @@ impl OperationDriver {
         if moved.is_empty() && invalid.is_empty() {
             return;
         }
-        let (stream_id, topic_id) = (&partition.key.stream_id, &partition.key.topic_id);
         let mut routes = self.routes();
         routes.may_have_moved(stream_id, topic_id, &moved);
         routes.invalidate_partitions(stream_id, topic_id, &invalid);
@@ -1642,7 +1832,7 @@ impl OperationDriver {
         topic_id: &Identifier,
         partitions: &[u32],
         lineage: u64,
-        deadline: Instant,
+        (deadline, accept_idle): (Instant, bool),
     ) -> Result<Vec<PartitionEpochRouteResponse>, IggyError> {
         stream::iter(partitions.iter().copied())
             .map(|partition_id| {
@@ -1651,24 +1841,31 @@ impl OperationDriver {
                     topic_id: topic_id.clone(),
                     partition_id,
                 };
-                async move { self.route(&key, lineage, deadline).await }
+                async move { self.route(&key, lineage, deadline, accept_idle).await }
             })
             .buffered(MAX_ROUTE_LOOKUPS_IN_FLIGHT)
             .try_collect()
             .await
     }
 
-    /// The route of `key`: the cached one if it is usable, else a lookup.
+    /// The route of `key`: the cached one if it is usable, else a lookup. A
+    /// read that goes to a replica also takes an idle cached route, so it does
+    /// not look the route up on the metadata primary while the primary of the
+    /// route, which it never reads from, stays silent.
     async fn route(
         &self,
         key: &PartitionKey,
         lineage: u64,
         deadline: Instant,
+        accept_idle: bool,
     ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let fence = self.session.fence();
-        let cached = self
-            .routes()
-            .usable(key, fence, self.session.metadata_watermark());
+        let watermark = self.session.metadata_watermark();
+        let cached = if accept_idle {
+            self.routes().usable_for_replica(key, fence, watermark)
+        } else {
+            self.routes().usable(key, fence, watermark)
+        };
         match cached {
             Some(route) => Ok(route),
             None => self.lookup(key, fence, lineage, deadline).await,
@@ -1898,6 +2095,11 @@ impl OperationDriver {
     fn routes(&self) -> MutexGuard<'_, RouteCache> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Taken after [`Self::routes`] when a caller holds both.
+    fn racks(&self) -> MutexGuard<'_, RackCache> {
+        self.racks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// One call and what its attempts saw so far.
@@ -2110,6 +2312,13 @@ enum Failure {
 }
 
 impl Call {
+    /// A read on the replica in the rack of the client. It never waits for
+    /// that replica, and it leaves a session refusal for its caller, which
+    /// reads from the primary instead.
+    const fn reads_in_rack(&self) -> bool {
+        self.code == FETCH_MESSAGES_FROM_REPLICA_CODE
+    }
+
     fn committing_fetch(&self) -> bool {
         self.fetch
             .as_ref()
@@ -2312,7 +2521,7 @@ impl Call {
                     remaining(request.wait_us, request.request_timeout_us)?;
                 Ok(Some(request.to_bytes()))
             }
-            FETCH_MESSAGES_CODE => {
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 let mut request = self.fetch.clone().ok_or(IggyError::InvalidCommand)?;
                 (request.wait_us, request.request_timeout_us) =
                     remaining(request.wait_us, request.request_timeout_us)?;
@@ -2372,8 +2581,10 @@ impl Call {
     /// Fetches and deferred-poll retries leave time for the reply. The resend after a first
     /// `NotPrimary` is a retry too, although it does not pause.
     fn attempt_deadline(&self) -> Instant {
-        if self.code == FETCH_MESSAGES_CODE
-            || (self.code == POLL_MESSAGES_DEFERRED_CODE && (self.retries > 0 || self.not_primary))
+        if matches!(
+            self.code,
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE
+        ) || (self.code == POLL_MESSAGES_DEFERRED_CODE && (self.retries > 0 || self.not_primary))
         {
             self.deadline
                 .checked_sub(Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US))
@@ -2476,6 +2687,40 @@ const fn takes_route_incarnation(code: u32) -> bool {
             | GET_CONSUMER_OFFSET_CODE
             | STORE_CONSUMER_OFFSET_CODE
             | DELETE_CONSUMER_OFFSET_CODE
+    )
+}
+
+/// Whether `error` ends every call of the client, so a read that failed on
+/// a replica does not go on to the primary.
+const fn ends_every_call(error: &IggyError) -> bool {
+    matches!(error, IggyError::ClientShutdown | IggyError::NotConnected)
+}
+
+/// Whether `error` refuses the session of the client rather than the read.
+/// The primary recovers the session, so it says nothing about the replica
+/// that refused.
+const fn refuses_session(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::Unauthenticated
+            | IggyError::StaleClient
+            | IggyError::AlreadyAuthenticated
+            | IggyError::InvalidSession(_)
+            | IggyError::SessionMismatch(..)
+    )
+}
+
+/// Whether `error` refuses a read for its topic or its user, not for the
+/// health of the replica. The primary answers it the same way, so only the
+/// partitions of the request pause, not the whole node.
+const fn refuses_topic(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::Unauthorized
+            | IggyError::StreamIdNotFound(..)
+            | IggyError::StreamNameNotFound(..)
+            | IggyError::TopicIdNotFound(..)
+            | IggyError::TopicNameNotFound(..)
     )
 }
 

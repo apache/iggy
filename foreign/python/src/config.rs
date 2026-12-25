@@ -314,6 +314,9 @@ impl TcpConfig {
     ///         only.
     ///     nodelay: Disable the Nagle algorithm for the TCP socket. Defaults to
     ///         leaving it on.
+    ///     `client_rack`: Rack, or zone, of this client. When set, reads without a
+    ///         stored offset go to an in-sync replica in this rack and balanced
+    ///         sends prefer the partitions led in it. Defaults to `None`.
     ///
     /// Raises:
     ///     `ValueError`: If `server_address` is not a valid `host:port` pair, if a
@@ -331,6 +334,7 @@ impl TcpConfig {
         tls_ca_file=None,
         tls_validate_certificate=None,
         nodelay=None,
+        client_rack=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -354,6 +358,7 @@ impl TcpConfig {
         #[gen_stub(override_type(type_repr = "builtins.bool | None"))]
         tls_validate_certificate: Option<bool>,
         #[gen_stub(override_type(type_repr = "builtins.bool | None"))] nodelay: Option<bool>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] client_rack: Option<String>,
     ) -> PyResult<Self> {
         // The builder starts from `TcpClientConfig::default()`, and its `build()`
         // trims and validates the address whether or not one was set here.
@@ -393,6 +398,9 @@ impl TcpConfig {
         }
         if let Some(nodelay) = nodelay {
             inner.nodelay = nodelay;
+        }
+        if let Some(client_rack) = client_rack {
+            inner.client_rack = Some(non_blank(client_rack, "client_rack")?);
         }
 
         Ok(Self {
@@ -458,13 +466,19 @@ impl TcpConfig {
         self.inner.nodelay
     }
 
+    #[gen_stub(override_return_type(type_repr = "builtins.str | None"))]
+    #[getter]
+    fn client_rack(&self) -> Option<String> {
+        self.inner.client_rack.clone()
+    }
+
     fn __repr__(&self) -> String {
         let tls_ca_file = self.inner.tls_ca_file.as_ref().map_or_else(
             || "None".to_owned(),
             |tls_ca_file| format!("{tls_ca_file:?}"),
         );
         format!(
-            "TcpConfig(server_address={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, tls_enabled={}, tls_domain={:?}, tls_ca_file={tls_ca_file}, tls_validate_certificate={}, nodelay={})",
+            "TcpConfig(server_address={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, tls_enabled={}, tls_domain={:?}, tls_ca_file={tls_ca_file}, tls_validate_certificate={}, nodelay={}, client_rack={})",
             self.inner.server_address,
             self.auto_login().__repr__(),
             self.pending_operations().__repr__(),
@@ -474,6 +488,7 @@ impl TcpConfig {
             self.inner.tls_domain,
             python_bool(self.inner.tls_validate_certificate),
             python_bool(self.inner.nodelay),
+            optional_str_repr(self.inner.client_rack.as_deref()),
         )
     }
 }
@@ -646,6 +661,9 @@ impl QuicConfig {
     ///         zero. Defaults to 10 seconds.
     ///     `validate_certificate`: Whether to validate the server certificate. Defaults
     ///         to disabled; only the TCP transport validates by default.
+    ///     `client_rack`: Rack, or zone, of this client. When set, reads without a
+    ///         stored offset go to an in-sync replica in this rack and balanced
+    ///         sends prefer the partitions led in it. Defaults to `None`.
     ///
     /// Raises:
     ///     `ValueError`: If `server_address` or `client_address` is not a valid
@@ -675,6 +693,7 @@ impl QuicConfig {
         keep_alive_interval=None,
         max_idle_timeout=None,
         validate_certificate=None,
+        client_rack=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -712,6 +731,7 @@ impl QuicConfig {
         #[gen_stub(override_type(type_repr = "builtins.bool | None"))] validate_certificate: Option<
             bool,
         >,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] client_rack: Option<String>,
     ) -> PyResult<Self> {
         // The builder starts from `QuicClientConfig::default()`, and its `build()`
         // trims and validates the server address whether or not one was set here.
@@ -789,6 +809,9 @@ impl QuicConfig {
         }
         if let Some(validate_certificate) = validate_certificate {
             inner.validate_certificate = validate_certificate;
+        }
+        if let Some(client_rack) = client_rack {
+            inner.client_rack = Some(non_blank(client_rack, "client_rack")?);
         }
 
         Ok(Self {
@@ -891,9 +914,15 @@ impl QuicConfig {
         self.inner.validate_certificate
     }
 
+    #[gen_stub(override_return_type(type_repr = "builtins.str | None"))]
+    #[getter]
+    fn client_rack(&self) -> Option<String> {
+        self.inner.client_rack.clone()
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "QuicConfig(server_address={:?}, client_address={:?}, server_name={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, response_buffer_size={}, max_concurrent_bidi_streams={}, datagram_send_buffer_size={}, initial_mtu={}, send_window={}, receive_window={}, keep_alive_interval={}, max_idle_timeout={}, validate_certificate={})",
+            "QuicConfig(server_address={:?}, client_address={:?}, server_name={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, response_buffer_size={}, max_concurrent_bidi_streams={}, datagram_send_buffer_size={}, initial_mtu={}, send_window={}, receive_window={}, keep_alive_interval={}, max_idle_timeout={}, validate_certificate={}, client_rack={})",
             self.inner.server_address,
             self.inner.client_address,
             self.inner.server_name,
@@ -910,6 +939,7 @@ impl QuicConfig {
             millis_repr(self.inner.keep_alive_interval),
             millis_repr(self.inner.max_idle_timeout),
             python_bool(self.inner.validate_certificate),
+            optional_str_repr(self.inner.client_rack.as_deref()),
         )
     }
 }
@@ -1363,6 +1393,9 @@ impl WebSocketConfig {
     ///         Disabling this accepts any certificate the server presents,
     ///         including self-signed and mismatched ones, and takes precedence
     ///         over `tls_ca_file`.
+    ///     `client_rack`: Rack, or zone, of this client. When set, reads without a
+    ///         stored offset go to an in-sync replica in this rack and balanced
+    ///         sends prefer the partitions led in it. Defaults to `None`.
     ///
     /// Raises:
     ///     `ValueError`: If `server_address` is not a valid `host:port` pair, if a
@@ -1380,6 +1413,7 @@ impl WebSocketConfig {
         tls_domain=None,
         tls_ca_file=None,
         tls_validate_certificate=None,
+        client_rack=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1404,6 +1438,7 @@ impl WebSocketConfig {
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] tls_ca_file: Option<String>,
         #[gen_stub(override_type(type_repr = "builtins.bool | None"))]
         tls_validate_certificate: Option<bool>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] client_rack: Option<String>,
     ) -> PyResult<Self> {
         // The builder starts from `WebSocketClientConfig::default()`, and its
         // `build()` trims and validates the address whether or not one was set here.
@@ -1443,6 +1478,9 @@ impl WebSocketConfig {
         }
         if let Some(tls_validate_certificate) = tls_validate_certificate {
             inner.tls_validate_certificate = tls_validate_certificate;
+        }
+        if let Some(client_rack) = client_rack {
+            inner.client_rack = Some(non_blank(client_rack, "client_rack")?);
         }
 
         Ok(Self {
@@ -1510,13 +1548,19 @@ impl WebSocketConfig {
         self.inner.tls_validate_certificate
     }
 
+    #[gen_stub(override_return_type(type_repr = "builtins.str | None"))]
+    #[getter]
+    fn client_rack(&self) -> Option<String> {
+        self.inner.client_rack.clone()
+    }
+
     fn __repr__(&self) -> String {
         let tls_ca_file = self.inner.tls_ca_file.as_ref().map_or_else(
             || "None".to_owned(),
             |tls_ca_file| format!("{tls_ca_file:?}"),
         );
         format!(
-            "WebSocketConfig(server_address={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, framing={}, tls_enabled={}, tls_domain={:?}, tls_ca_file={tls_ca_file}, tls_validate_certificate={})",
+            "WebSocketConfig(server_address={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, framing={}, tls_enabled={}, tls_domain={:?}, tls_ca_file={tls_ca_file}, tls_validate_certificate={}, client_rack={})",
             self.inner.server_address,
             self.auto_login().__repr__(),
             self.pending_operations().__repr__(),
@@ -1526,12 +1570,29 @@ impl WebSocketConfig {
             python_bool(self.inner.tls_enabled),
             self.inner.tls_domain,
             python_bool(self.inner.tls_validate_certificate),
+            optional_str_repr(self.inner.client_rack.as_deref()),
         )
     }
 }
 
 const fn python_bool(value: bool) -> &'static str {
     if value { "True" } else { "False" }
+}
+
+fn optional_str_repr(value: Option<&str>) -> String {
+    value.map_or_else(|| "None".to_owned(), |value| format!("{value:?}"))
+}
+
+/// The SDK refuses a blank rack in a connection string and in the client, so
+/// the keyword refuses it too, as a `ValueError` here rather than an
+/// `IggyError` once the client is built.
+fn non_blank(value: String, parameter: &str) -> PyResult<String> {
+    if value.trim().is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "'{parameter}' must not be empty or whitespace-only"
+        )));
+    }
+    Ok(value)
 }
 
 /// Rejects an address that is not a valid `host:port`, naming the argument it

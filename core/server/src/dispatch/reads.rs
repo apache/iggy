@@ -62,13 +62,13 @@ use futures::future::{Abortable, Either, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE,
-    FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE,
-    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
-    GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
-    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
-    IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    SYNC_CONSUMER_GROUP_CODE,
+    FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
+    GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE,
+    GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE,
+    GET_TOPICS_CODE, IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
@@ -261,6 +261,7 @@ pub const fn read_needs_metadata_frontier(code: u32) -> bool {
             | POLL_MESSAGES_CODE
             | POLL_MESSAGES_DEFERRED_CODE
             | FETCH_MESSAGES_CODE
+            | FETCH_MESSAGES_FROM_REPLICA_CODE
             | CANCEL_DEFERRED_REQUEST_CODE
             | GET_CONSUMER_OFFSET_CODE
             | GET_SNAPSHOT_FILE_CODE
@@ -499,7 +500,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         BIND_SESSION_CODE | GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => {
             serve_partition_context(shard, sessions, read, attachment, watermark).await;
         }
-        POLL_MESSAGES_CODE | POLL_MESSAGES_DEFERRED_CODE | FETCH_MESSAGES_CODE => {
+        POLL_MESSAGES_CODE
+        | POLL_MESSAGES_DEFERRED_CODE
+        | FETCH_MESSAGES_CODE
+        | FETCH_MESSAGES_FROM_REPLICA_CODE => {
             serve_poll_or_fetch(shard, sessions, read, bound, attachment).await;
         }
         GET_CONSUMER_OFFSET_CODE => {
@@ -1243,16 +1247,13 @@ async fn handle_deferred_request<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let body = request_body(request);
-    let decoded = match code {
-        POLL_MESSAGES_DEFERRED_CODE => {
-            DeferredPollMessagesRequest::decode_from(body).map(DeferredRequest::Poll)
+    let from_replica = code == FETCH_MESSAGES_FROM_REPLICA_CODE;
+    let mut wire = match decode_deferred(code, request_body(request)) {
+        Ok(wire) => wire,
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+            return;
         }
-        _ => FetchMessagesRequest::decode_from(body).map(DeferredRequest::Fetch),
-    };
-    let Ok(mut wire) = decoded else {
-        send_non_replicated_deny(shard, request, origin, IggyError::InvalidCommand.as_code()).await;
-        return;
     };
     let (wait_us, wire_timeout_us) = match &mut wire {
         DeferredRequest::Poll(poll) => (&mut poll.wait_us, &mut poll.request_timeout_us),
@@ -1327,7 +1328,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
                         shard,
                         sessions,
                         (origin, request),
-                        (&fetch, commit_gate),
+                        (&fetch, commit_gate, from_replica),
                         (origin.id, consumer_client_id, attachment, user_id),
                     ))
                     .await
@@ -1336,6 +1337,29 @@ async fn handle_deferred_request<B, MJ, S, SB>(
         },
     )
     .await;
+}
+
+/// The deferred request of `code` in `body`. A replica refuses a fetch that
+/// [needs the primary](FetchMessagesRequest::needs_primary) as it refuses a
+/// frame that does not decode: one of a consumer group, or one that stores
+/// offsets or reads a stored one. Only the primary holds the stored offsets
+/// and the ownership of a group.
+fn decode_deferred(code: u32, body: &[u8]) -> Result<DeferredRequest, IggyError> {
+    let request = match code {
+        POLL_MESSAGES_DEFERRED_CODE => {
+            DeferredPollMessagesRequest::decode_from(body).map(DeferredRequest::Poll)
+        }
+        _ => FetchMessagesRequest::decode_from(body).map(DeferredRequest::Fetch),
+    }
+    .map_err(|_| IggyError::InvalidCommand)?;
+    match &request {
+        DeferredRequest::Fetch(fetch)
+            if code == FETCH_MESSAGES_FROM_REPLICA_CODE && fetch.needs_primary() =>
+        {
+            Err(IggyError::InvalidCommand)
+        }
+        DeferredRequest::Poll(_) | DeferredRequest::Fetch(_) => Ok(request),
+    }
 }
 
 async fn serve_deferred_request<B, MJ, S, SB>(
@@ -1946,9 +1970,10 @@ mod tests {
     use iggy_binary_protocol::HEADER_SIZE;
     use iggy_binary_protocol::codes::{
         CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-        GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
-        GET_IPC_KEY_CODE, GET_ME_CODE, GET_SNAPSHOT_FILE_CODE, GET_STREAM_CODE, PING_CODE,
-        POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+        FETCH_MESSAGES_FROM_REPLICA_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
+        GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_SNAPSHOT_FILE_CODE,
+        GET_STREAM_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+        SYNC_CONSUMER_GROUP_CODE,
     };
     use iggy_common::IggyDuration;
     use metadata::AppliedFrontier;
@@ -2109,6 +2134,7 @@ mod tests {
             POLL_MESSAGES_CODE,
             POLL_MESSAGES_DEFERRED_CODE,
             FETCH_MESSAGES_CODE,
+            FETCH_MESSAGES_FROM_REPLICA_CODE,
             CANCEL_DEFERRED_REQUEST_CODE,
             GET_CONSUMER_OFFSET_CODE,
             GET_SNAPSHOT_FILE_CODE,

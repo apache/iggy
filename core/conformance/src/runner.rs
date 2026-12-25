@@ -332,12 +332,7 @@ impl Runner {
             admins.push((CLUSTER_ADMIN, cluster.leader.clone()));
         }
         for (entity, address) in &admins {
-            let args = serde_json::to_value(CreateClientArgs {
-                transport: Transport::Tcp,
-                address: address.clone(),
-                login: Some(config.root.clone()),
-            })
-            .map_err(|error| RunError::Admin(error.to_string()))?;
+            let args = admin_client_args(address, &config.root)?;
             let create = Request::Create {
                 kind: EntityKind::Client,
                 entity: (*entity).to_owned(),
@@ -1060,17 +1055,20 @@ impl Runner {
             .map(serde_json::to_value)
             .collect::<Result<Vec<Value>, _>>()
             .map_err(|error| Step::Errored(format!("a frame: {error}")))?;
-        let expected = Value::Array(expectation.frames.clone());
         match matcher::matches(
-            &expected,
+            &expectation.frames,
             &Value::Array(selected.clone()),
             &mut state.captures,
         ) {
             Ok(()) => Ok(()),
             Err(MatchError::Mismatch(mismatch)) => {
-                let index =
-                    matcher::first_mismatch(&expectation.frames, &selected, &state.captures)
-                        .unwrap_or_default();
+                let index = expectation
+                    .frames
+                    .as_array()
+                    .and_then(|expected| {
+                        matcher::first_mismatch(expected, &selected, &state.captures)
+                    })
+                    .unwrap_or_default();
                 state.answer = Some(json!({
                     "client": expectation.client.to_string(),
                     "index": index,
@@ -1156,6 +1154,7 @@ impl Runner {
             transport: self.config.transport,
             address,
             login,
+            rack: spec.rack.clone(),
         })
         .map_err(|error| Step::Errored(format!("the create of {}: {error}", spec.id)))?;
         let request = Request::Create {
@@ -1748,6 +1747,18 @@ fn cluster_mutation(name: &str) -> bool {
     Method::from_str(name).is_ok_and(|method| {
         method.capability(EntityKind::Client) == Some("cluster_scaling") && !method.is_read()
     })
+}
+
+/// The create arguments of an admin client: a signed-in TCP client of the
+/// server, without a rack.
+fn admin_client_args(address: &str, root: &Credentials) -> Result<Value, RunError> {
+    serde_json::to_value(CreateClientArgs {
+        transport: Transport::Tcp,
+        address: address.to_owned(),
+        login: Some(root.clone()),
+        rack: None,
+    })
+    .map_err(|error| RunError::Admin(error.to_string()))
 }
 
 fn expected_voters(nodes: &[ClusterNodeResult], cluster: &ClusterAddresses) -> bool {

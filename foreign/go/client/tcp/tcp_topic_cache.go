@@ -115,6 +115,12 @@ func (c *topicCache) dropStream(stream string) {
 // nextBalanced returns the partition a balanced send targets and advances the
 // round-robin cursor of the topic.
 func (c *topicCache) nextBalanced(key topicKey, partitionsCount uint32) uint32 {
+	return c.nextBalancedAmong(key, partitionsCount, nil)
+}
+
+// nextBalancedAmong is nextBalanced over preferred, or over every partition
+// when preferred is empty. Both share the cursor of the topic.
+func (c *topicCache) nextBalancedAmong(key topicKey, partitionsCount uint32, preferred []uint32) uint32 {
 	if partitionsCount == 0 {
 		return 0
 	}
@@ -129,9 +135,12 @@ func (c *topicCache) nextBalanced(key topicKey, partitionsCount uint32) uint32 {
 			break
 		}
 	}
-	partition := c.balancedCursors[key] % partitionsCount
+	cursor := c.balancedCursors[key]
 	c.balancedCursors[key]++
-	return partition
+	if len(preferred) == 0 {
+		return cursor % partitionsCount
+	}
+	return preferred[cursor%uint32(len(preferred))]
 }
 
 // clearCounts forgets the partition counts so a new session rereads current
