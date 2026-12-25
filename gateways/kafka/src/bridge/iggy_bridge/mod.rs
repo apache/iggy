@@ -75,7 +75,7 @@ pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
 pub(crate) use group_offsets::LISTING_CALLS;
 use group_offsets::OffsetPool;
 pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing, OffsetWrite};
-pub(crate) use offsets::{LocatedRecord, RecordLookup};
+pub(crate) use offsets::{LocatedRecord, PartitionEnd, RecordLookup};
 use produce::ProducePool;
 pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};

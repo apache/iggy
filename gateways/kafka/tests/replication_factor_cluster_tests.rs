@@ -16,7 +16,8 @@
 // under the License.
 
 //! A Kafka replication factor on a cluster of three Iggy nodes. Iggy stores it (#4692) and
-//! refuses one above the node count, and Metadata reports as many replicas.
+//! refuses one above the node count, and Metadata reports as many replicas. `ListOffsets` answers
+//! the newest end of a partition that only one of the nodes stores.
 #![expect(
     clippy::expect_used,
     clippy::let_underscore_must_use,
@@ -32,24 +33,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use iggy::prelude::{Identifier, IggyMessage, MessageClient, Partitioning};
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
 use kafka_protocol::messages::{
-    BrokerId, CreateTopicsRequest, CreateTopicsResponse, MetadataRequest, MetadataResponse,
-    TopicName,
+    BrokerId, CreateTopicsRequest, CreateTopicsResponse, ListOffsetsRequest, ListOffsetsResponse,
+    MetadataRequest, MetadataResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use serial_test::serial;
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::bridge::IggyBridge;
-use iggy_gateway_kafka::bridge::topic_settings::replication_factor_of;
+use iggy_gateway_kafka::bridge::topic_settings::{KafkaTopicSettings, replication_factor_of};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
     BrokerAdvertise, Brokers, ConnectionState, ERROR_INVALID_REPLICATION_FACTOR, ERROR_NONE,
     GatewayState,
 };
-use iggy_gateway_kafka::protocol::handlers::{create_topics, metadata};
+use iggy_gateway_kafka::protocol::handlers::{create_topics, list_offsets, metadata};
 
 #[path = "common/codec.rs"]
 mod codec;
@@ -58,20 +61,22 @@ mod iggy_server;
 #[path = "common/wire.rs"]
 mod wire;
 
-use iggy_server::TestCluster;
+use iggy_server::{TestCluster, raw_client_at};
 use wire::{decode, encode};
 
 const NODES: usize = 3;
 const CREATE_TOPICS_VERSION: i16 = 5;
 const METADATA_VERSION: i16 = 9;
+const LIST_OFFSETS_VERSION: i16 = 6;
+const LATEST_TIMESTAMP: i64 = -1;
 /// How long a new cluster can take before it accepts metadata writes.
 const SETTLE: Duration = Duration::from_secs(60);
 
-/// A bridge to node 0, once the cluster accepts one.
-async fn connect(cluster: &TestCluster) -> IggyBridge {
+/// A bridge to node `node`, once the cluster accepts one.
+async fn connect(cluster: &TestCluster, node: usize) -> IggyBridge {
     let deadline = tokio::time::Instant::now() + SETTLE;
     loop {
-        match IggyBridge::connect(cluster.bridge_config(0)).await {
+        match IggyBridge::connect(cluster.bridge_config(node)).await {
             Ok(bridge) => return bridge,
             Err(error) => assert!(
                 tokio::time::Instant::now() < deadline,
@@ -80,6 +85,16 @@ async fn connect(cluster: &TestCluster) -> IggyBridge {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// What the handlers of one gateway share.
+fn gateway(bridge: &Arc<IggyBridge>) -> GatewayState {
+    GatewayState::new(
+        Some(Arc::clone(bridge)),
+        8 * 1024 * 1024,
+        0,
+        GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+    )
 }
 
 fn creatable(name: &str, replication_factor: i16) -> CreatableTopic {
@@ -106,15 +121,10 @@ fn three_gateways() -> ConnectionState {
 async fn given_three_nodes_when_creating_topics_should_store_the_factor_and_report_its_replicas() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let cluster = TestCluster::spawn(data_dir.path(), NODES).await;
-    let bridge = Arc::new(connect(&cluster).await);
+    let bridge = Arc::new(connect(&cluster, 0).await);
     assert_eq!(bridge.iggy_node_count(), Some(NODES));
     assert_eq!(bridge.default_replication_factor(), Some(3));
-    let state = GatewayState::new(
-        Some(Arc::clone(&bridge)),
-        8 * 1024 * 1024,
-        0,
-        GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
-    );
+    let state = gateway(&bridge);
 
     let request = CreateTopicsRequest::default()
         .with_topics(vec![
@@ -221,4 +231,85 @@ async fn given_three_nodes_when_creating_topics_should_store_the_factor_and_repo
         .await
         .expect("get_topic call");
     assert!(missing.is_none(), "a refused factor creates nothing");
+}
+
+/// The code and the offset that `LATEST` gets for `partitions` of `topic`.
+async fn latest(state: &GatewayState, topic: &str, partitions: u32) -> Vec<(i16, i64)> {
+    let asked = (0..partitions).map(|partition| {
+        ListOffsetsPartition::default()
+            .with_partition_index(i32::try_from(partition).expect("a small partition id"))
+            .with_timestamp(LATEST_TIMESTAMP)
+    });
+    let request = ListOffsetsRequest::default()
+        .with_replica_id(BrokerId(-1))
+        .with_topics(vec![
+            ListOffsetsTopic::default()
+                .with_name(TopicName(StrBytes::from(topic.to_string())))
+                .with_partitions(asked.collect()),
+        ]);
+    let outcome = list_offsets::handle(
+        state,
+        LIST_OFFSETS_VERSION,
+        encode(&request, LIST_OFFSETS_VERSION),
+    )
+    .await;
+    let response: ListOffsetsResponse = decode(
+        outcome.expect_response("ListOffsets answers"),
+        LIST_OFFSETS_VERSION,
+    );
+    response.topics[0]
+        .partitions
+        .iter()
+        .map(|partition| (partition.error_code, partition.offset))
+        .collect()
+}
+
+/// The node that answers a topic lookup learns the end of a partition that it does not store only
+/// from reports, about one a second. `ListOffsets` must not answer that old end.
+#[tokio::test]
+#[serial]
+async fn given_partitions_that_one_node_stores_when_written_should_answer_the_new_latest_at_once() {
+    const TOPIC: &str = "one-copy";
+    const PARTITIONS: u32 = 6;
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let cluster = TestCluster::spawn(data_dir.path(), NODES).await;
+    let bridge = Arc::new(connect(&cluster, 0).await);
+    let other = Arc::new(connect(&cluster, 1).await);
+    let settings = KafkaTopicSettings {
+        replication_factor: Some(1),
+        ..KafkaTopicSettings::default()
+    };
+    bridge
+        .create_kafka_topic_with(TOPIC, PARTITIONS, &settings)
+        .await
+        .expect("create the topic");
+    let gateways = [gateway(&bridge), gateway(&other)];
+
+    // No bridge writes the records, so no gateway can know their offsets from a write of its own.
+    let writer = raw_client_at(cluster.address(2)).await;
+    let (stream, topic) = (
+        Identifier::named("kafka").expect("a valid stream name"),
+        Identifier::named(TOPIC).expect("a valid topic name"),
+    );
+    for state in &gateways {
+        let empty = vec![(ERROR_NONE, 0); PARTITIONS as usize];
+        assert_eq!(latest(state, TOPIC, PARTITIONS).await, empty);
+    }
+    for end in 1..=5 {
+        for partition in 0..PARTITIONS {
+            writer
+                .send_messages(
+                    &stream,
+                    &topic,
+                    &Partitioning::partition_id(partition),
+                    &mut [IggyMessage::from("a record")],
+                )
+                .await
+                .expect("send a record");
+        }
+        for state in &gateways {
+            let ends = vec![(ERROR_NONE, end); PARTITIONS as usize];
+            assert_eq!(latest(state, TOPIC, PARTITIONS).await, ends);
+        }
+    }
 }

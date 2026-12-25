@@ -491,8 +491,10 @@ below it are still open for the issues that build on top of it.
       flexible all-topics Metadata requests while preserving strict bounds validation and
       exhaustive decoding everywhere else.
 - [x] Real ListOffsets ([#3537](https://github.com/apache/iggy/issues/3537)): with
-      `IGGY_KAFKA_BRIDGE_ENABLED=true`, `LATEST` answers from `IggyBridge::partition_probes` and
-      `EARLIEST` answers `0`. A timestamp answers the first record Iggy appended at or after it,
+      `IGGY_KAFKA_BRIDGE_ENABLED=true`, `LATEST` answers from `IggyBridge::partition_probes`, and
+      in a cluster also from the node that takes the partition's writes
+      (`IggyBridge::partition_end`). `EARLIEST` answers `0`.
+      A timestamp answers the first record Iggy appended at or after it,
       and `MAX_TIMESTAMP` (v7) the last record ([#4516](https://github.com/apache/iggy/issues/4516));
       `BRIDGE_MAPPING.md` has the difference from Kafka on `CreateTime` topics.
       `src/protocol/handlers/list_offsets.rs`, `tests/list_offsets_real_bridge_tests.rs`. With the
@@ -504,22 +506,21 @@ below it are still open for the issues that build on top of it.
     fixable client-side; needs the bridge to expose a real start offset. Fetch at an offset in
     that hole reads from the oldest kept message, so the consumer skips the gap. If none is kept,
     Fetch serves no records until the next write.
-  - Bridge fan-out is bounded independently of `bounds_guard`'s `MAX_REQUEST_ELEMENTS` (4,096,
-    still a pre-decode ceiling, not a usability one): topic entries sharing a name are deduped to
-    one topic probe before any bridge work starts, and every topic gets that probe whatever its
-    partitions ask for. Repeated (topic, partition, timestamp) entries share one record lookup.
-    A request naming more than 100 distinct topics
-    resolves the first 100 and answers the rest `REQUEST_TIMED_OUT` (retriable) with no bridge call
-    at all, so a client that retries only its still-erroring topics narrows below the cap on its
-    own. The whole request's aggregate bridge work runs under one 20s wall-clock deadline
-    (`ListOffsets` carries no `timeout_ms` field in any version this gateway supports, so this is a
-    fixed ceiling, not a client-honored one), applied per topic rather than once around the whole
-    batch: a topic already resolved when the deadline arrives keeps its real answer, and the
-    not-yet-started topics answer `REQUEST_TIMED_OUT`. The record lookups by time run up to 8 at
-    once, each with the time of a Fetch poll. They start only in the first 2 s, and the request
-    waits no longer for them. One with no answer by then answers `REQUEST_TIMED_OUT`, so stalled
-    partitions leave time for the rest. A partition that stalls answers `NOT_LEADER_OR_FOLLOWER`
-    with no lookup, as in Fetch.
+  - Bridge fan-out is bounded independently of `bounds_guard`'s `MAX_REQUEST_ELEMENTS` (4,096, still
+    a pre-decode ceiling, not a usability one): topic entries sharing a name are deduped to one
+    topic probe before any bridge work starts, and every topic gets that probe whatever its
+    partitions ask for. Repeated (topic, partition, timestamp) entries share one lookup. A request
+    naming more than 100 distinct topics resolves the first 100 and answers the rest
+    `REQUEST_TIMED_OUT` (retriable) with no bridge call at all, so a client that retries only its
+    still-erroring topics narrows below the cap on its own. The whole request's aggregate bridge
+    work runs under one 20s wall-clock deadline (`ListOffsets` carries no `timeout_ms` field in any
+    version this gateway supports, so this is a fixed ceiling, not a client-honored one), applied
+    per topic rather than once around the whole batch: a topic already resolved when the deadline
+    arrives keeps its real answer, and the not-yet-started topics answer `REQUEST_TIMED_OUT`. The
+    lookups by time, and those of `LATEST` in a cluster, run up to 8 at once, each with the time of
+    a Fetch poll. They start only in the first 2 s, and the request waits no longer for them. One
+    with no answer by then answers `REQUEST_TIMED_OUT`, so stalled partitions leave time for the
+    rest. A partition that stalls answers `NOT_LEADER_OR_FOLLOWER` with no lookup, as in Fetch.
 - [x] Fetch → `poll_messages` ([#3536](https://github.com/apache/iggy/issues/3536)): with
       `IGGY_KAFKA_BRIDGE_ENABLED=true`, shared topic probes, paged polls per partition with
       records, and a wait of up to `max_wait_ms` (max 18 s) when there are none. Only codes the

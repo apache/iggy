@@ -18,6 +18,7 @@
 //! `ListOffsets` (API key 2).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -29,7 +30,9 @@ use kafka_protocol::messages::list_offsets_response::{
 use kafka_protocol::messages::{ListOffsetsRequest, ListOffsetsResponse, TopicName};
 use tokio::time::{Instant, timeout_at};
 
-use crate::bridge::iggy_bridge::{FetchClient, LocatedRecord, PartitionProbe, RecordLookup};
+use crate::bridge::iggy_bridge::{
+    FetchClient, LocatedRecord, PartitionEnd, PartitionProbe, RecordLookup,
+};
 use crate::bridge::{BridgeError, IggyBridge};
 use crate::error::Result;
 use crate::protocol::api::{
@@ -106,7 +109,7 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
         unproven_empty: &state.unproven_empty,
         deadline,
     };
-    let topics = lookups.locate_records(resolved).await;
+    let topics = lookups.answer_pending(resolved).await;
     let resp = ListOffsetsResponse::default().with_topics(topics);
     respond_or_close(encode_message(&resp, api_version, 256), "ListOffsets")
 }
@@ -261,7 +264,7 @@ async fn resolve_topic_lookups<'a>(
     lookups
 }
 
-/// One requested topic entry, its partitions answered or left for a record lookup.
+/// One requested topic entry, its partitions answered or left for a lookup.
 struct ResolvedTopic {
     name: TopicName,
     partitions: Vec<PartitionAnswer>,
@@ -271,8 +274,38 @@ struct ResolvedTopic {
 #[derive(Debug)]
 enum PartitionAnswer {
     Answered(ListOffsetsPartitionResponse),
-    /// Its timestamp needs a record lookup, which [`locate_records`] runs.
-    Pending(PendingLookup),
+    /// The probe does not answer its timestamp. [`Lookups::answer_pending`] does.
+    Pending(Pending),
+}
+
+/// What a partition still needs from Iggy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Pending {
+    /// Its end, for `LATEST`.
+    End(PendingEnd),
+    /// A record, for any other time.
+    Record(PendingLookup),
+}
+
+impl Pending {
+    /// The requested index, as the response echoes it.
+    const fn partition_index(&self) -> i32 {
+        match self {
+            Self::End(pending) => pending.partition_index,
+            Self::Record(pending) => pending.partition_index,
+        }
+    }
+}
+
+/// A `LATEST` lookup still to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PendingEnd {
+    /// The requested index, as the response echoes it.
+    partition_index: i32,
+    /// The same index, as Iggy takes it.
+    partition: u32,
+    /// The end of the partition in the probe.
+    probed: PartitionEnd,
 }
 
 /// A record lookup still to run, with what the probe saw of its partition.
@@ -290,8 +323,13 @@ struct PendingLookup {
 
 /// Resolves every requested topic entry via [`group_requested_topics`] +
 /// [`resolve_topic_lookups`], then stamps each requested partition with its topic's
-/// [`TopicLookup`] outcome. `EARLIEST` and `LATEST` are answered from the watermark here. Every
-/// other timestamp is left [`PartitionAnswer::Pending`] for [`locate_records`].
+/// [`TopicLookup`] outcome. `EARLIEST` is answered here, and so is `LATEST` where the probe shows
+/// the newest end. Everything else is left [`PartitionAnswer::Pending`] for
+/// [`Lookups::answer_pending`].
+///
+/// The one node of a single-node Iggy serves the probe from the counters that its writes update.
+/// In a cluster, or before the bridge knows the nodes, the probe can be old. See
+/// [`IggyBridge::partition_end`].
 async fn resolve_all_topics(
     bridge: &IggyBridge,
     loading: &Mutex<Spells>,
@@ -301,6 +339,7 @@ async fn resolve_all_topics(
     let (order, partitions_by_name) = group_requested_topics(requested_topics);
     let lookups =
         resolve_topic_lookups(bridge, loading, &order, &partitions_by_name, deadline).await;
+    let newest_ends = bridge.iggy_node_count() == Some(1);
 
     requested_topics
         .iter()
@@ -319,7 +358,7 @@ async fn resolve_all_topics(
             let partitions = topic
                 .partitions
                 .iter()
-                .map(|requested| resolve_one_partition(requested, lookup))
+                .map(|requested| resolve_one_partition(requested, lookup, newest_ends))
                 .collect();
             ResolvedTopic {
                 name: topic.name.clone(),
@@ -333,9 +372,12 @@ async fn resolve_all_topics(
 /// call-level failure (e.g. the mapped stream doesn't exist) applying to every partition alike;
 /// the inner per-partition `Result` inside its `Ok` is [`BridgeError::PartitionOutOfRange`] for one
 /// bad index among otherwise resolvable ones.
+///
+/// `newest_ends` when the probe shows the newest end of each partition, so it answers `LATEST`.
 fn resolve_one_partition(
     requested: &ListOffsetsPartition,
     topic_lookup: &TopicLookup,
+    newest_ends: bool,
 ) -> PartitionAnswer {
     let index = requested.partition_index;
     let Ok(partition_index) = u32::try_from(index) else {
@@ -364,10 +406,19 @@ fn resolve_one_partition(
         Err(err) => return error_answer(index, err.to_list_offsets_error_code()),
         Ok(probe) => *probe,
     };
-    let watermark = i64::try_from(probe.high_watermark).unwrap_or(i64::MAX);
 
     let answer = match requested.timestamp {
-        LATEST_TIMESTAMP => offset_response(index, watermark),
+        LATEST_TIMESTAMP if newest_ends => end_response(index, probe.high_watermark),
+        LATEST_TIMESTAMP => {
+            return PartitionAnswer::Pending(Pending::End(PendingEnd {
+                partition_index: index,
+                partition: partition_index,
+                probed: PartitionEnd {
+                    offset: probe.high_watermark,
+                    incarnation: probe.incarnation,
+                },
+            }));
+        }
         // Real only for a partition retention has never trimmed: Iggy tracks no rolling
         // low-watermark distinct from partition creation, so a `0` here for an older,
         // already-trimmed partition names a log-start offset that no longer exists - a real
@@ -380,13 +431,13 @@ fn resolve_one_partition(
                 MAX_TIMESTAMP => RecordLookup::Last,
                 millis => RecordLookup::AppendedAtOrAfter(millis),
             };
-            return PartitionAnswer::Pending(PendingLookup {
+            return PartitionAnswer::Pending(Pending::Record(PendingLookup {
                 partition_index: index,
                 partition: partition_index,
                 lookup,
                 retained: probe.messages_count,
                 high_watermark: probe.high_watermark,
-            });
+            }));
         }
     };
     PartitionAnswer::Answered(answer)
@@ -404,7 +455,7 @@ fn not_found_response(partition: i32) -> ListOffsetsPartitionResponse {
         .with_offset(UNKNOWN_OFFSET)
 }
 
-/// What the record lookups of one request share.
+/// What the lookups of one request share.
 struct Lookups<'a> {
     bridge: &'a Arc<IggyBridge>,
     /// What polls of each partition showed. Fetch shares it. See
@@ -422,15 +473,14 @@ struct LookupSlot {
     lookups_until: Instant,
 }
 
-/// One record poll of a lookup, or `Err` with the code that its partition answers instead.
-type RecordPoll =
-    core::result::Result<core::result::Result<Option<LocatedRecord>, BridgeError>, i16>;
+/// What one poll of a lookup brought, or `Err` with the code that its partition answers instead.
+type LookupPoll<T> = core::result::Result<core::result::Result<T, BridgeError>, i16>;
 
 impl Lookups<'_> {
-    /// Answers every partition [`resolve_all_topics`] left pending. The record lookups of a
-    /// request run on one Fetch read slot, [`POLLS_AT_ONCE`] at a time, so a consumer that resets
-    /// a group by time takes no more of the slots that fetching consumers need. Repeated entries
-    /// are looked up once.
+    /// Answers every partition [`resolve_all_topics`] left pending. The lookups of a request run
+    /// on one Fetch read slot, [`POLLS_AT_ONCE`] at a time, so a consumer that resets a group
+    /// takes no more of the slots that fetching consumers need. Repeated entries are looked up
+    /// once.
     ///
     /// A lookup polls as a Fetch read does: a partition that stalls answers 6 with no poll, and a
     /// poll that gets no answer in its time stalls its partition. See
@@ -439,9 +489,9 @@ impl Lookups<'_> {
     /// them, apart from a partition whose pages took long. So stalled partitions hold the slot for
     /// about one poll's time, however many stall. A lookup with no answer by then answers
     /// [`ERROR_REQUEST_TIMED_OUT`], which the client retries.
-    async fn locate_records(&self, topics: Vec<ResolvedTopic>) -> Vec<ListOffsetsTopicResponse> {
-        let mut lookups: Vec<(TopicName, PendingLookup)> = Vec::new();
-        let mut places: HashMap<(TopicName, PendingLookup), usize> = HashMap::new();
+    async fn answer_pending(&self, topics: Vec<ResolvedTopic>) -> Vec<ListOffsetsTopicResponse> {
+        let mut lookups: Vec<(TopicName, Pending)> = Vec::new();
+        let mut places: HashMap<(TopicName, Pending), usize> = HashMap::new();
         for topic in &topics {
             for partition in &topic.partitions {
                 if let PartitionAnswer::Pending(pending) = partition {
@@ -465,12 +515,14 @@ impl Lookups<'_> {
             let mut running: FuturesUnordered<_> = waiting
                 .by_ref()
                 .take(POLLS_AT_ONCE)
-                .map(|(place, (topic, pending))| self.located(&lookup_slot, place, topic, *pending))
+                .map(|(place, (topic, pending))| {
+                    self.looked_up(&lookup_slot, place, topic, *pending)
+                })
                 .collect();
             while let Some((answered_at, answer)) = running.next().await {
                 found[answered_at] = Some(answer);
                 if let Some((place, (topic, pending))) = waiting.next() {
-                    running.push(self.located(&lookup_slot, place, topic, *pending));
+                    running.push(self.looked_up(&lookup_slot, place, topic, *pending));
                 }
             }
         }
@@ -486,7 +538,7 @@ impl Lookups<'_> {
                             .get(&(topic.name.clone(), pending))
                             .and_then(|&place| found[place].clone())
                             .unwrap_or_else(|| {
-                                error_response(pending.partition_index, ERROR_REQUEST_TIMED_OUT)
+                                error_response(pending.partition_index(), ERROR_REQUEST_TIMED_OUT)
                             }),
                     })
                     .collect();
@@ -497,18 +549,62 @@ impl Lookups<'_> {
             .collect()
     }
 
-    /// [`Self::locate_one`], with the place of the lookup in the request.
-    async fn located(
+    /// The answer to one `pending` lookup, with the client of `slot`, and the place of the lookup
+    /// in the request.
+    async fn looked_up(
         &self,
         slot: &LookupSlot,
         place: usize,
         topic: &str,
-        pending: PendingLookup,
+        pending: Pending,
     ) -> (usize, ListOffsetsPartitionResponse) {
-        (place, self.locate_one(slot, topic, pending).await)
+        let answer = match pending {
+            Pending::End(pending) => self.find_end(slot, topic, pending).await,
+            Pending::Record(pending) => self.locate_one(slot, topic, pending).await,
+        };
+        (place, answer)
     }
 
-    /// Answers one `pending` lookup, with the client of `slot`.
+    /// Answers one `pending` `LATEST`, with the client of `slot`. See
+    /// [`IggyBridge::partition_end`].
+    async fn find_end(
+        &self,
+        slot: &LookupSlot,
+        topic: &str,
+        pending: PendingEnd,
+    ) -> ListOffsetsPartitionResponse {
+        let PendingEnd {
+            partition_index,
+            partition,
+            probed,
+        } = pending;
+        let ends_at = (partition, probed.offset);
+        let polled = self
+            .poll(
+                slot,
+                topic,
+                ends_at,
+                |bridge, client, topic, deadline| async move {
+                    bridge
+                        .partition_end(&client, &topic, partition, deadline)
+                        .await
+                },
+            )
+            .await;
+        match polled {
+            Ok(Ok(polled)) => probed.newest(polled).map_or_else(
+                || error_response(partition_index, ERROR_NOT_LEADER_OR_FOLLOWER),
+                |end| end_response(partition_index, end),
+            ),
+            Ok(Err(error)) => {
+                tracing::warn!(topic, partition, %error, "ListOffsets lookup of the end failed");
+                error_response(partition_index, retriable_code(&error))
+            }
+            Err(code) => error_response(partition_index, code),
+        }
+    }
+
+    /// Answers one `pending` record lookup, with the client of `slot`.
     async fn locate_one(
         &self,
         slot: &LookupSlot,
@@ -535,20 +631,48 @@ impl Lookups<'_> {
         lookup_answer(self.unproven_empty, topic, pending, found, last.as_ref())
     }
 
-    /// One [`IggyBridge::locate_record`] of `lookup` in `pending`'s partition. `Err` with 6 while
-    /// the partition stalls, and with 7 if the poll cannot start in time or gets no answer in its
-    /// time.
-    ///
-    /// The poll runs as a task. If the request stops waiting first, the poll goes on, and what it
-    /// shows still counts for its partition.
+    /// One [`IggyBridge::locate_record`] of `lookup` in `pending`'s partition. See [`Self::poll`].
     async fn poll_record(
         &self,
         slot: &LookupSlot,
         topic: &str,
         pending: PendingLookup,
         lookup: RecordLookup,
-    ) -> RecordPoll {
-        let (partition, asked) = (pending.partition, Instant::now());
+    ) -> LookupPoll<Option<LocatedRecord>> {
+        let partition = pending.partition;
+        let ends_at = (partition, pending.high_watermark);
+        self.poll(
+            slot,
+            topic,
+            ends_at,
+            |bridge, client, topic, deadline| async move {
+                bridge
+                    .locate_record(&client, &topic, partition, lookup, deadline)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// One `call` that polls `partition` of `topic`, which ends at `end` in the probe. `Err` with
+    /// 6 while the partition stalls, and with 7 if the poll cannot start in time or gets no answer
+    /// in its time.
+    ///
+    /// The poll runs as a task. If the request stops waiting first, the poll goes on, and what it
+    /// shows still counts for its partition.
+    async fn poll<T, Call, Polled>(
+        &self,
+        slot: &LookupSlot,
+        topic: &str,
+        (partition, end): (u32, u64),
+        call: Call,
+    ) -> LookupPoll<T>
+    where
+        T: Send + 'static,
+        Call: FnOnce(Arc<IggyBridge>, FetchClient, String, Instant) -> Polled,
+        Polled: Future<Output = core::result::Result<T, BridgeError>> + Send + 'static,
+    {
+        let asked = Instant::now();
         if asked >= slot.lookups_until || asked >= self.deadline {
             return Err(ERROR_REQUEST_TIMED_OUT);
         }
@@ -556,7 +680,6 @@ impl Lookups<'_> {
             Admit::Poll(allowance) => allowance,
             Admit::Stalled { recheck_due } => {
                 if recheck_due {
-                    let end = pending.high_watermark;
                     recheck(self.bridge, self.records, topic, partition, end);
                 }
                 return Err(ERROR_NOT_LEADER_OR_FOLLOWER);
@@ -564,14 +687,13 @@ impl Lookups<'_> {
         };
         let full = asked + allowance;
         let deadline = full.min(self.deadline);
-        let (bridge, records) = (Arc::clone(self.bridge), Arc::clone(self.records));
-        let (client, topic) = (slot.client.clone(), topic.to_owned());
+        let (bridge, client) = (Arc::clone(self.bridge), slot.client.clone());
+        let call = call(bridge, client, topic.to_owned(), deadline);
+        let (records, topic) = (Arc::clone(self.records), topic.to_owned());
         let poll = tokio::spawn(async move {
-            let located = bridge
-                .locate_record(&client, &topic, partition, lookup, deadline)
-                .await;
+            let polled = call.await;
             let now = Instant::now();
-            let answered = match &located {
+            let answered = match &polled {
                 // The request ran out of time first, which proves nothing about the partition.
                 Err(BridgeError::Timeout) if deadline < full => return None,
                 Err(BridgeError::Timeout) => None,
@@ -579,7 +701,7 @@ impl Lookups<'_> {
             };
             let poll = PollKind::Read;
             record_poll(&records, &topic, partition, poll, asked, answered, now);
-            Some(located)
+            Some(polled)
         });
         // A partition whose pages took long keeps its own time, so its record still comes.
         let wait_until = if allowance > POLL_DEADLINE {
@@ -588,7 +710,7 @@ impl Lookups<'_> {
             deadline.min(slot.lookups_until)
         };
         match timeout_at(wait_until, poll).await {
-            Ok(Ok(Some(located))) if !matches!(located, Err(BridgeError::Timeout)) => Ok(located),
+            Ok(Ok(Some(polled))) if !matches!(polled, Err(BridgeError::Timeout)) => Ok(polled),
             _ => Err(ERROR_REQUEST_TIMED_OUT),
         }
     }
@@ -694,6 +816,11 @@ const fn retriable_code(error: &BridgeError) -> i16 {
     }
 }
 
+/// The answer to `LATEST`: `end`, the offset after the last record.
+fn end_response(partition: i32, end: u64) -> ListOffsetsPartitionResponse {
+    offset_response(partition, i64::try_from(end).unwrap_or(i64::MAX))
+}
+
 fn offset_response(partition: i32, offset: i64) -> ListOffsetsPartitionResponse {
     ListOffsetsPartitionResponse::default()
         .with_partition_index(partition)
@@ -780,12 +907,12 @@ mod tests {
 
     use super::*;
 
-    /// The answer [`resolve_one_partition`] gives without a record lookup.
+    /// The answer [`resolve_one_partition`] gives without a lookup, on a single-node Iggy.
     fn resolved(
         requested: &ListOffsetsPartition,
         lookup: &TopicLookup,
     ) -> ListOffsetsPartitionResponse {
-        match resolve_one_partition(requested, lookup) {
+        match resolve_one_partition(requested, lookup, true) {
             PartitionAnswer::Answered(answer) => answer,
             PartitionAnswer::Pending(pending) => panic!("left for a lookup: {pending:?}"),
         }
@@ -799,6 +926,18 @@ mod tests {
             retained,
             high_watermark,
         }
+    }
+
+    /// `LATEST` on partition 3, which ends at `offset` of history `incarnation` in the probe.
+    fn latest(offset: u64, incarnation: u64) -> Pending {
+        Pending::End(PendingEnd {
+            partition_index: 3,
+            partition: 3,
+            probed: PartitionEnd {
+                offset,
+                incarnation,
+            },
+        })
     }
 
     fn partition(index: i32, timestamp: i64) -> ListOffsetsPartition {
@@ -834,6 +973,39 @@ mod tests {
     }
 
     #[test]
+    fn latest_is_left_for_a_poll_where_the_probe_can_be_old() {
+        let lookup = TopicLookup::Probed(Ok(vec![(
+            3,
+            Ok(PartitionProbe {
+                high_watermark: 42,
+                average_size: 10,
+                messages_count: 40,
+                incarnation: 7,
+            }),
+        )]));
+        let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &lookup, false);
+        let PartitionAnswer::Pending(pending) = answer else {
+            panic!("answered from the probe: {answer:?}");
+        };
+        assert_eq!(pending, latest(42, 7));
+
+        // No poll finds a topic or a partition that the probe misses.
+        for (missing, code) in [
+            (TopicLookup::NotAttempted, ERROR_REQUEST_TIMED_OUT),
+            (
+                TopicLookup::Probed(Ok(vec![])),
+                ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+            ),
+        ] {
+            let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &missing, false);
+            let PartitionAnswer::Answered(resp) = answer else {
+                panic!("left for a poll: {answer:?}");
+            };
+            assert_eq!(resp.error_code, code);
+        }
+    }
+
+    #[test]
     fn earliest_resolves_to_zero_regardless_of_the_watermark() {
         let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(0, 42)])));
         let resp = resolved(&partition(0, EARLIEST_TIMESTAMP), &lookup);
@@ -854,8 +1026,8 @@ mod tests {
             (-7, RecordLookup::AppendedAtOrAfter(-7)),
         ];
         for (requested, record_lookup) in expected {
-            let answer = resolve_one_partition(&partition(0, requested), &lookup);
-            let PartitionAnswer::Pending(pending) = answer else {
+            let answer = resolve_one_partition(&partition(0, requested), &lookup, true);
+            let PartitionAnswer::Pending(Pending::Record(pending)) = answer else {
                 panic!("timestamp {requested} answered without a lookup: {answer:?}");
             };
             let want = PendingLookup {
@@ -881,15 +1053,15 @@ mod tests {
         };
         let lookup = TopicLookup::Probed(Ok(vec![(0, Ok(uncounted))]));
         for requested in [1_700_000_000_000, MAX_TIMESTAMP] {
-            let answer = resolve_one_partition(&partition(0, requested), &lookup);
+            let answer = resolve_one_partition(&partition(0, requested), &lookup, true);
             assert!(
                 matches!(
                     answer,
-                    PartitionAnswer::Pending(PendingLookup {
+                    PartitionAnswer::Pending(Pending::Record(PendingLookup {
                         retained: 0,
                         high_watermark: 42,
                         ..
-                    })
+                    }))
                 ),
                 "{requested}: {answer:?}"
             );
@@ -938,15 +1110,15 @@ mod tests {
     fn a_timestamp_on_a_partition_with_a_high_watermark_of_zero_is_looked_up() {
         let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(0, 0)])));
         for requested in [1_700_000_000_000, MAX_TIMESTAMP] {
-            let answer = resolve_one_partition(&partition(0, requested), &lookup);
+            let answer = resolve_one_partition(&partition(0, requested), &lookup, true);
             assert!(
                 matches!(
                     answer,
-                    PartitionAnswer::Pending(PendingLookup {
+                    PartitionAnswer::Pending(Pending::Record(PendingLookup {
                         retained: 0,
                         high_watermark: 0,
                         ..
-                    })
+                    }))
                 ),
                 "timestamp {requested}: {answer:?}"
             );
@@ -1259,7 +1431,7 @@ mod tests {
         bridge
     }
 
-    fn orders(pending: PendingLookup) -> Vec<ResolvedTopic> {
+    fn orders(pending: Pending) -> Vec<ResolvedTopic> {
         vec![ResolvedTopic {
             name: TopicName(kafka_protocol::protocol::StrBytes::from_static_str(
                 "orders",
@@ -1288,10 +1460,13 @@ mod tests {
             lookups_until: Instant::now(),
         };
         let time = RecordLookup::AppendedAtOrAfter(REQUESTED_MILLIS);
-        for lookup in [time, RecordLookup::Last] {
-            let resp = lookups
-                .locate_one(&late, "orders", pending(lookup, 42, 42))
-                .await;
+        let asked = [
+            Pending::Record(pending(time, 42, 42)),
+            Pending::Record(pending(RecordLookup::Last, 42, 42)),
+            latest(42, 0),
+        ];
+        for lookup in asked {
+            let (_, resp) = lookups.looked_up(&late, 0, "orders", lookup).await;
             assert_eq!(resp.error_code, ERROR_REQUEST_TIMED_OUT, "{lookup:?}");
         }
         drop(slot);
@@ -1300,11 +1475,12 @@ mod tests {
             deadline: Instant::now(),
             ..lookups
         };
-        let responses = passed.locate_records(orders(pending(time, 42, 42))).await;
-        assert_eq!(
-            responses[0].partitions[0].error_code,
-            ERROR_REQUEST_TIMED_OUT
-        );
+        for lookup in asked {
+            let responses = passed.answer_pending(orders(lookup)).await;
+            let resp = &responses[0].partitions[0];
+            assert_eq!(resp.partition_index, 3);
+            assert_eq!(resp.error_code, ERROR_REQUEST_TIMED_OUT, "{lookup:?}");
+        }
         assert_eq!(
             bridge.held_fetch_clients().await,
             held,
@@ -1326,10 +1502,12 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
         };
         let time = RecordLookup::AppendedAtOrAfter(REQUESTED_MILLIS);
-        for lookup in [time, RecordLookup::Last] {
-            let responses = lookups
-                .locate_records(orders(pending(lookup, 42, 42)))
-                .await;
+        for lookup in [
+            Pending::Record(pending(time, 42, 42)),
+            Pending::Record(pending(RecordLookup::Last, 42, 42)),
+            latest(42, 0),
+        ] {
+            let responses = lookups.answer_pending(orders(lookup)).await;
             assert_eq!(
                 responses[0].partitions[0].error_code, ERROR_NOT_LEADER_OR_FOLLOWER,
                 "{lookup:?}"
