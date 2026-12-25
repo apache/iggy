@@ -37,8 +37,9 @@ use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::{Command, PrepareHeader, WireEncode, WireName, WireOptions};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{
-    ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyError,
-    TopicCreateOptions, variadic,
+    ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyByteSize, IggyDuration,
+    IggyError, IggyExpiry, MaxTopicSize, TopicCreateOptions, TopicResolvedOptions,
+    TopicRuntimeOptions, variadic,
 };
 use server_common::Message;
 use server_common::iobuf::Owned;
@@ -481,17 +482,96 @@ fn given_a_seal_receipt_when_it_names_another_disk_or_seal_should_refuse_it() {
 
 #[test]
 fn given_an_export_when_the_catalog_lacks_the_transfer_profile_should_refuse_to_begin() {
-    let (mut inner, op) = activated();
-    inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0]
-        .resolved
-        .runtime
-        .durability = Durability::Replicated;
-    let request = resolved_request(1, inner.cluster.revision, begin_action(1));
-    assert_refused(
-        &apply_at(&mut inner, &request, client(op)),
-        ManageClusterResult::MigrationUnsupportedProfile,
-    );
-    assert!(inner.cluster.migration.is_empty());
+    let supported = activated().0.items.get(0).expect("stream").topics[0].resolved;
+    let cases = [
+        (
+            "replicated durability",
+            TopicResolvedOptions {
+                runtime: TopicRuntimeOptions {
+                    durability: Durability::Replicated,
+                    ..supported.runtime
+                },
+                ..supported
+            },
+        ),
+        (
+            "message expiry",
+            TopicResolvedOptions {
+                message_expiry: IggyExpiry::ExpireDuration(IggyDuration::from(60_000_000)),
+                ..supported
+            },
+        ),
+        (
+            "size limit",
+            TopicResolvedOptions {
+                max_topic_size: MaxTopicSize::Custom(IggyByteSize::from(1 << 30)),
+                ..supported
+            },
+        ),
+    ];
+    for (case, unsupported) in cases {
+        let (mut inner, op) = activated();
+        inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0].resolved = unsupported;
+        let request = resolved_request(1, inner.cluster.revision, begin_action(1));
+        assert_eq!(
+            apply_at(&mut inner, &request, client(op)).code,
+            u32::from(ManageClusterResult::MigrationUnsupportedProfile),
+            "{case}"
+        );
+        assert!(inner.cluster.migration.is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn given_a_topic_with_a_retention_limit_when_replaying_a_legacy_begin_should_keep_its_original_result()
+ {
+    let supported = activated().0.items.get(0).expect("stream").topics[0].resolved;
+    let cases = [
+        (
+            "message expiry",
+            TopicResolvedOptions {
+                message_expiry: IggyExpiry::ExpireDuration(IggyDuration::from(60_000_000)),
+                ..supported
+            },
+        ),
+        (
+            "size limit",
+            TopicResolvedOptions {
+                max_topic_size: MaxTopicSize::Custom(IggyByteSize::from(1 << 30)),
+                ..supported
+            },
+        ),
+    ];
+    for (case, limited) in cases {
+        let (mut inner, op) = activated();
+        inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0].resolved = limited;
+        let revision = inner.cluster.revision;
+        let untrimmed = resolved_request(1, revision, begin_action(1));
+        assert_eq!(
+            apply_at(&mut inner, &untrimmed, client(op)).code,
+            u32::from(ManageClusterResult::MigrationUnsupportedProfile),
+            "{case}"
+        );
+        assert!(inner.cluster.migration.is_empty(), "{case}");
+
+        let legacy = resolved_request(2, revision, legacy_begin_action(1));
+        let export = reply(&apply_at(&mut inner, &legacy, client(op))).operation_id;
+        assert_eq!(export, op, "{case}");
+        assert_eq!(phase(&inner, export), ExportPhase::Capturing, "{case}");
+        let partitions = inner.items.get(0).expect("stream").topics[0]
+            .partitions
+            .len();
+        assert_eq!(frozen_groups(&inner, export).len(), partitions, "{case}");
+
+        // A retry reaches the primary as a legacy begin, or as the untrimmed
+        // kind once the primary rewrites it, and matches the stored export.
+        for action in [legacy_begin_action(1), begin_action(1)] {
+            let retry = resolved_request(2, revision, action);
+            let receipt = reply(&apply_at(&mut inner, &retry, client(op + 1)));
+            assert!(receipt.existing, "{case}");
+            assert_eq!(receipt.operation_id, export, "{case}");
+        }
+    }
 }
 
 #[test]
@@ -1032,6 +1112,19 @@ fn begin(inner: &mut StreamsInner, request_id: u128, generation: u64, op: u64) -
 }
 
 fn begin_action(generation: u64) -> WireClusterAction {
+    WireClusterAction::BeginUntrimmedMigration {
+        verifier: Some(
+            MigrationOpening::verification_key(&SIGNING_SEED)
+                .unwrap()
+                .into(),
+        ),
+        migration_id: MIGRATION_ID,
+        generation,
+        target_cluster: TARGET_CLUSTER,
+    }
+}
+
+fn legacy_begin_action(generation: u64) -> WireClusterAction {
     WireClusterAction::BeginMigration {
         verifier: Some(
             MigrationOpening::verification_key(&SIGNING_SEED)

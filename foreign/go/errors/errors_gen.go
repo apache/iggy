@@ -3411,7 +3411,7 @@ func (e ClusterAttestationMismatch) Is(target error) bool {
 type ClusterMigrationUnsupportedProfile struct{}
 
 func (e ClusterMigrationUnsupportedProfile) Error() string {
-	return "export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+	return "export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
 }
 func (e ClusterMigrationUnsupportedProfile) Code() Code { return 15061 }
 func (e ClusterMigrationUnsupportedProfile) Is(target error) bool {

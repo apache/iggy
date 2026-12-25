@@ -446,18 +446,31 @@ fn given_sparse_or_duplicate_users_when_importing_should_refuse_the_whole_batch(
 
 #[test]
 fn given_changed_user_options_when_beginning_export_should_refuse_before_capture() {
+    let legacy = WireClusterAction::BeginMigration {
+        verifier: None,
+        migration_id: 1,
+        generation: 1,
+        target_cluster: 2,
+    };
+    let untrimmed = WireClusterAction::BeginUntrimmedMigration {
+        verifier: None,
+        migration_id: 1,
+        generation: 1,
+        target_cluster: 2,
+    };
+    for action in [legacy, untrimmed] {
+        refuse_changed_user_options(action);
+    }
+}
+
+fn refuse_changed_user_options(action: WireClusterAction) {
     let streams = Streams::default();
     let body = ManageClusterResolvedRequest {
         static_roster: 0b111,
         request: ManageClusterRequest {
             request_id: 1,
             expected_revision: 0,
-            action: WireClusterAction::BeginMigration {
-                verifier: None,
-                migration_id: 1,
-                generation: 1,
-                target_cluster: 2,
-            },
+            action,
         },
     }
     .to_bytes();

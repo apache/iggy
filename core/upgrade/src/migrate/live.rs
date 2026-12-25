@@ -691,6 +691,16 @@ impl<'a> Deployments<'a> {
                     // A legacy intent lacks the revision of the first send. Only
                     // the matching primary record can settle a conflicting retry.
                     Err(IggyError::ClusterRequestMismatch) => None,
+                    Err(IggyError::ClusterMigrationUnsupportedProfile) => {
+                        // The refusal names no topic. The inventory check names
+                        // the first one outside the profile.
+                        if let Err(cause) = check_topics(client).await {
+                            tracing::error!(%cause, "The source refused the capture outside the supported profile");
+                        }
+                        return Err(MigrationError::from_capture(
+                            IggyError::ClusterMigrationUnsupportedProfile,
+                        ));
+                    }
                     Err(error) => return Err(MigrationError::from_capture(error)),
                 };
                 let found = match lookup().await {

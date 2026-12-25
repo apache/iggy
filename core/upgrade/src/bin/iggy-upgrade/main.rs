@@ -472,6 +472,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
             discard_revocation,
             ..
         }) => {
+            let start = config.is_some();
             let action = config.map_or(
                 if discard_revocation {
                     Action::DiscardRevocation
@@ -480,8 +481,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
                 },
                 Action::Start,
             );
-            let _outcome = migrate::execute(&cli.deployment, action).await?;
-            status(&deployment, &StatusArguments::default())
+            let outcome = migrate::execute(&cli.deployment, action).await?;
+            let reported = status(&deployment, &StatusArguments::default())?;
+            Ok(migrate_exit(start, outcome, reported))
         }
         Command::Retire => {
             let _outcome = migrate::execute(&cli.deployment, Action::Retire).await?;
@@ -997,6 +999,18 @@ fn migration_exit(outcome: Terminal) -> ExitCode {
     match outcome {
         Terminal::Completed => ExitCode::SUCCESS,
         Terminal::Cancelled => ExitCode::from(REFUSED),
+    }
+}
+
+/// The exit of `migrate`. A started transfer that ends cancelled was aborted by
+/// the supervisor and exits refused. Every other run, including an abort or a
+/// discarded revocation that ends cancelled as requested, exits with the status
+/// report's code, so journal damage still refuses a completed transfer.
+fn migrate_exit(start: bool, outcome: Terminal, reported: ExitCode) -> ExitCode {
+    if start && outcome == Terminal::Cancelled {
+        ExitCode::from(REFUSED)
+    } else {
+        reported
     }
 }
 
@@ -1684,6 +1698,25 @@ http="http://127.0.0.1:3000"
         );
         assert!(!migrate::pending(&deployment).unwrap());
         assert_eq!(migration_exit(Terminal::Completed), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn given_a_cancelled_migration_when_exiting_should_refuse_only_a_started_transfer() {
+        let refused = ExitCode::from(REFUSED);
+        assert_eq!(
+            migrate_exit(true, Terminal::Cancelled, ExitCode::SUCCESS),
+            refused
+        );
+        assert_eq!(
+            migrate_exit(true, Terminal::Completed, ExitCode::SUCCESS),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(migrate_exit(true, Terminal::Completed, refused), refused);
+        assert_eq!(
+            migrate_exit(false, Terminal::Cancelled, ExitCode::SUCCESS),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(migrate_exit(false, Terminal::Cancelled, refused), refused);
     }
 
     #[test]

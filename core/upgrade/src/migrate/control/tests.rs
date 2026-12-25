@@ -891,6 +891,7 @@ struct Fake {
     revision: u64,
     already_aborting: bool,
     capture_failure: Option<IggyError>,
+    export_failure: Option<MigrationError>,
     fail_release: bool,
     fail: Option<Effect>,
     opens: usize,
@@ -1023,7 +1024,12 @@ impl World for Fake {
                 }
                 Outcome::Capturing(17)
             }
-            Effect::Export => Outcome::Manifest(digest),
+            Effect::Export => {
+                if let Some(error) = self.export_failure.take() {
+                    return Err(error);
+                }
+                Outcome::Manifest(digest)
+            }
             Effect::Close => Outcome::Closed(19),
             Effect::Copy => Outcome::Copied,
             Effect::Seal => Outcome::Sealed(digest),
@@ -1687,6 +1693,79 @@ async fn given_a_producer_history_block_when_resuming_should_cancel_without_retr
         journal.state().latest_plan().expect("plan").terminal,
         Some(Terminal::Cancelled)
     );
+}
+
+#[tokio::test]
+async fn given_a_frozen_catalog_outside_the_profile_when_exporting_should_abort_the_capture() {
+    let cases = [
+        (
+            "retention",
+            MigrationError::Retention {
+                stream: 1,
+                topic: 2,
+            },
+        ),
+        (
+            "tiered",
+            MigrationError::Tiered {
+                stream: 1,
+                topic: 2,
+            },
+        ),
+        (
+            "unsupported topic",
+            MigrationError::UnsupportedTopic {
+                stream: 1,
+                topic: 2,
+            },
+        ),
+        (
+            "unmapped user",
+            MigrationError::Transfer(TransferError::UnmappedUser {
+                username: "late".to_owned(),
+            }),
+        ),
+    ];
+    for (case, failure) in cases {
+        let directory = tempdir().expect("directory");
+        let source = deployment(directory.path(), "source");
+        let target = deployment(directory.path(), "target");
+        let mut journal = accepted(&source.journal.join(DIRECTORY));
+        let open = journal.state().open_plan().expect("plan");
+        for (deployment, uid) in [
+            (&source, open.plan.source.uid),
+            (&target, open.plan.target.uid),
+        ] {
+            reserve(
+                journal.directory(),
+                open,
+                &mut lock(deployment).expect("lock"),
+                uid,
+            )
+            .expect("reserve");
+        }
+        let mut world = Fake {
+            export_failure: Some(failure),
+            ..Fake::default()
+        };
+        drive(&mut journal, &mut world, false).await.expect(case);
+        ensure_available(&source).expect(case);
+        ensure_available(&target).expect(case);
+        let plan = journal.state().latest_plan().expect("plan");
+        assert!(
+            plan.migration
+                .iter()
+                .any(|step| step.intent.effect == Effect::Export
+                    && step.outcome == Some(Outcome::Withheld)),
+            "{case}"
+        );
+        assert!(
+            world.decision.is_some_and(|decision| !decision.grant),
+            "{case}"
+        );
+        assert!(world.grants.is_empty(), "{case}");
+        assert_eq!(plan.terminal, Some(Terminal::Cancelled), "{case}");
+    }
 }
 
 #[tokio::test]

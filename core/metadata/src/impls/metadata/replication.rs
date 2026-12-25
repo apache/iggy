@@ -211,7 +211,8 @@ where
         }
         let request = ManageClusterRequest::decode_from(request_body)
             .map_err(|_| IggyError::InvalidCommand)?;
-        if let WireClusterAction::BeginMigration { verifier: None, .. } = &request.action
+        if let WireClusterAction::BeginMigration { verifier: None, .. }
+        | WireClusterAction::BeginUntrimmedMigration { verifier: None, .. } = &request.action
             && !self
                 .mux_stm
                 .streams()
@@ -302,9 +303,10 @@ where
     }
 
     /// Rewrites newly admitted legacy `CancelAdmission` and `DecideMigration`
-    /// actions to their revision-20 variants so WAL replay applies the new
-    /// rules deterministically while keeping retries of pre-upgrade requests
-    /// matched against their stored records.
+    /// actions to their revision-20 variants, and `BeginMigration` to its
+    /// revision-24 variant, so WAL replay applies the new rules
+    /// deterministically while keeping retries of pre-upgrade requests matched
+    /// against their stored records.
     fn upgrade_legacy_manage_action(&self, request: &mut ManageClusterRequest) {
         match &request.action {
             WireClusterAction::CancelAdmission { operation_id } => {
@@ -338,6 +340,20 @@ where
                     };
                 }
             }
+            // A stored export matches a retry of either begin kind.
+            WireClusterAction::BeginMigration {
+                verifier,
+                migration_id,
+                generation,
+                target_cluster,
+            } => {
+                request.action = WireClusterAction::BeginUntrimmedMigration {
+                    verifier: *verifier,
+                    migration_id: *migration_id,
+                    generation: *generation,
+                    target_cluster: *target_cluster,
+                };
+            }
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
@@ -348,7 +364,7 @@ where
             | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. }
             | WireClusterAction::ActivateRelease { .. }
-            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
             | WireClusterAction::BeginImport { .. }
