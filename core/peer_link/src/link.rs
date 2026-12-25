@@ -742,7 +742,8 @@ impl PeerLink {
 /// The targets of a fetch that one node serves.
 struct FetchGroup {
     replica: u8,
-    /// The node the read went to, `None` until it is sent.
+    /// The node the read went to, `None` until it is sent there over a
+    /// connection of the current session.
     node: Option<SocketAddr>,
     fence: u64,
     /// Where each target sits in the request, with the key of its route.
@@ -1134,7 +1135,6 @@ impl PeerLink {
         let node = self
             .replica_node(group.replica)
             .ok_or(LinkError::Unreachable)?;
-        group.node = Some(node.address);
         let connection = self.connection(&node).await?;
         if group.fence != connection.bound().fence
             || self
@@ -1144,6 +1144,7 @@ impl PeerLink {
             return Err(LinkError::ConnectionLost);
         }
         self.check_bound_session()?;
+        group.node = Some(node.address);
         let reply = compio::time::timeout(
             request.request_timeout(reply_margin) + FETCH_REPLY_SLACK,
             connection.request(
