@@ -46,8 +46,11 @@ leaves it behind.
   reads the topic from Iggy, with the incarnation of each partition: a number that Iggy never gives
   to a partition again. Each store names it, and Iggy refuses the store for any other. So if the
   topic is deleted and created again while a commit is on its way, the commit answers 14, and its
-  offset does not land on the new topic. The client tries again, and the gateway reads the new
-  topic. The Iggy group that such a commit creates can stay on the new topic without an offset.
+  offset does not land on the new topic. After a 14, the client sends the offset again, and that
+  retry counts for the new topic: the gateway reads that one and stores the offset there.
+  OffsetCommit v2 to v9 names a topic without its id, so the gateway cannot tell that the offset is
+  from the older topic. The Iggy group that such a commit creates can stay on the new topic without
+  an offset.
 - The gateway checks later commits against what it read, as Kafka checks a commit against its
   metadata. It reads the topic again when Iggy's change log shows another one or more partitions,
   when a commit names a partition that it does not know, and after Iggy refused a store.
