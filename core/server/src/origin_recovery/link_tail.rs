@@ -422,6 +422,15 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
     // the operator accepts the loss, see `choose`.
     let mut contiguous = store_end;
     for batch in &partition.batches {
+        // Checked first: a damaged header names offsets it never held, and
+        // a gap that ends past a whole copy of another peer would hold the
+        // recovery back from pulling it.
+        if batch.verify().is_err() {
+            return PeerAnswer::Gap {
+                first: contiguous,
+                end: end.max(store_end),
+            };
+        }
         if batch.first_offset() != contiguous || batch.is_head_cut() {
             return PeerAnswer::Gap {
                 first: batch.first_offset(),
@@ -654,6 +663,17 @@ mod tests {
         let bytes = buffer.as_mut_slice();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
+        FetchedBatch::from_buffer(buffer).unwrap()
+    }
+
+    /// [`whole_batch`] whose header names `claimed` as its base offset, so
+    /// it no longer matches its checksum.
+    fn misplaced_batch(base_offset: u64, count: u32, claimed: u64) -> FetchedBatch {
+        let batch = whole_batch(base_offset, count);
+        let mut header = *batch.header();
+        header.base_offset = claimed;
+        let mut buffer = batch.into_buffer();
+        header.encode_into(&mut buffer.as_mut_slice()[FetchedBatch::HEADER_ROOM..]);
         FetchedBatch::from_buffer(buffer).unwrap()
     }
 
@@ -958,6 +978,50 @@ mod tests {
             TailChoice::AcceptLoss,
             "with the loss accepted the recovery restarts at the store's end below the gap"
         );
+    }
+
+    #[test]
+    fn given_a_damaged_header_when_judging_should_answer_a_gap_that_ends_where_the_shadow_does() {
+        // The damaged header claims offsets 10_000..10_010, far past what the
+        // shadow holds, 100..120.
+        for (case, batches, first) in [
+            (
+                "first batch",
+                vec![
+                    misplaced_batch(STORE_END, 10, 10_000),
+                    whole_batch(STORE_END + 10, 10),
+                ],
+                STORE_END,
+            ),
+            (
+                "after a whole batch",
+                vec![
+                    whole_batch(STORE_END, 10),
+                    misplaced_batch(STORE_END + 10, 10, 10_000),
+                ],
+                STORE_END + 10,
+            ),
+        ] {
+            let answer = answer_of(&read_with(batches, STORE_END + 19), STORE_END, SHADOW);
+
+            assert_eq!(
+                answer,
+                PeerAnswer::Gap {
+                    first,
+                    end: STORE_END + 20
+                },
+                "{case}"
+            );
+            assert_eq!(
+                choose(&[answer, holds(STORE_END + 20)], STORE_END, false),
+                TailChoice::Pull {
+                    peer: 1,
+                    end: STORE_END + 20,
+                    loss_accepted: false
+                },
+                "{case}: the recovery pulls from the peer whose copy is whole"
+            );
+        }
     }
 
     #[test]
