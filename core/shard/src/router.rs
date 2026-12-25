@@ -43,7 +43,9 @@ use message_bus::{
 };
 use metadata::impls::metadata::PartitionPlacementView;
 use metadata::stm::migration::MigrationGate;
-use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
+use partitions::{
+    FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion, SegmentRemoval,
+};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::collections::{BTreeMap, VecDeque};
@@ -1970,11 +1972,37 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        // Pump-side enforcement of a committed delete watermark. The
-        // committed offset is identical on every replica, so the local
-        // deletion converges; idempotent if already trimmed past it.
+        // Pump-side enforcement of a committed delete watermark, idempotent
+        // if already trimmed past it. A `geo_link` partition that peers may
+        // hold goes no further than the trim its own log committed, which
+        // the primary sends on every pass until it reaches the watermark.
+        let mut link_hold = None;
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
-            let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
+            // A later pass enforces the watermark once the metadata here
+            // names every group whose position the partition applied.
+            if self.link_holders_pending(namespace, partition) {
+                partition.cancel_queued_retention();
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = namespace.inner(),
+                    up_to_offset,
+                    "truncate-partition waits for the metadata of a group that stored a position"
+                );
+                return;
+            }
+            link_hold = self.link_hold(namespace, partition);
+            let removal = match (&link_hold, partition.link_trim_point()) {
+                (Some(hold), Some(trim_point)) => {
+                    partition
+                        .remove_held_segments_up_to(up_to_offset.min(trim_point), hold.clone())
+                        .await
+                }
+                (Some(_), None) => {
+                    partition.cancel_queued_retention();
+                    SegmentRemoval::default()
+                }
+                (None, _) => partition.remove_sealed_segments_up_to(up_to_offset).await,
+            };
             if removal.segments > 0 {
                 // See `on_clean_partition`: a truncate commits on the
                 // METADATA plane, so this partition's commit_op never
@@ -1990,6 +2018,9 @@ where
                     "truncate-partition removed sealed segments"
                 );
             }
+        }
+        if let Some(hold) = link_hold {
+            self.propose_link_trim(namespace, up_to_offset, &hold).await;
         }
     }
 

@@ -1016,8 +1016,10 @@ Its consumer positions move over the link instead, see
 
 A cluster pulls the `geo_link` topics of each peer that has link settings, and needs a
 `[geo] origin` of its own to do so. Each shard pulls the partitions of the linked shadow topics
-whose log this node leads, as the primary of the partition. It looks for them every 500 ms, so a
-new primary starts to pull within that time after a view change.
+whose log this node leads, as the primary of the partition that serves its view and applied the
+log the view started with. A node that restarts does not pull until its partition rejoins the
+current view. The shard looks for these partitions every 500 ms, so a new primary starts to pull
+within that time after it applied its view.
 
 1. For each such partition, the shard reads the origin's partition with `FetchMessages`
    (code 109), from the shadow's next offset. One read names up to
@@ -1127,6 +1129,24 @@ not in the `geo_link_pulled_*` counters.
 Every `[geo] link_position_interval` at most, the link stores on the origin how far each shadow
 partition committed, as the offset of the external group `__link_<origin>` of the origin's
 topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing.
+A position that did not move is stored again every 30 s, so a store that reached the origin
+late cannot keep the group below the shadow's position.
+
+Each store names a link generation: the incarnation of the shadow partition, then the view in
+which the storing replica leads it. The link names it only to an origin node that negotiated
+client protocol 0.12.8 or later with it. An older node refuses a store that names a generation,
+so it gets each store without one and keeps none. The origin keeps the highest generation with
+the offset, in the offset file, across restarts and in state transfers. It refuses a store that
+names a lower one, so a shadow primary that a view change deposed cannot move the position back
+with a store it decided before. Such a store that a newer one overtook in the origin's log
+commits without effect. A shadow topic adopted again later has a newer incarnation and stores as
+before. A shadow whose partitions come back with an older incarnation or lower views, such as
+one restored from a backup, is refused until the position is reset: delete the offsets of
+`__link_<origin of the peer>` on the topic, or the group, as a user that may manage the topic.
+The next store of the peer then starts the position over. Until then the shadow logs a warning
+for the partition when the first store is refused and at most every five minutes after, and
+doubles the wait between its stores with each refusal, up to 30 s.
+
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
 origin itself. A group holds nothing until its first store. Every group whose name starts with
@@ -1142,7 +1162,8 @@ On a `geo_link` topic the prefix is reserved: creating or deleting a group whose
 segments, `manage_topic` on the topic or a manage grant that covers it. A user that may only read
 the topic can neither pin its retention with a group of its own nor release the hold of a peer.
 
-A hold is capped by two settings of the origin, which only the primary of each partition reads:
+A hold is capped by two settings of the origin. Every node reads them, so give them the same values
+on every node:
 
 - `[geo] link_hold_max_age`, 7 days by default: the hold keeps a segment at most this long past
   the topic's `message_expiry`. It does not bound a topic that never expires.
@@ -1158,6 +1179,23 @@ not pull: the origin warns once per partition, and the peer continues above the 
 returns, counting the missing offsets in `geo_link_skipped_offsets_total`, see
 [How the link pulls](#how-the-link-pulls). The gauge `geo_link_hold_bytes` shows what each hold
 keeps past the topic's own retention.
+
+The primary judges the holds from its own copy of the partition, and a committed truncation does
+not say which view asked for it. A primary cut off from its backups, or one whose truncation was
+on its way when the peer stored its first position, can so commit a truncation past a hold. So a
+replica of a `geo_link` partition on a node that names peers removes nothing past a trim that the
+partition's own log commits, even before its copy of the metadata has a link group. On every pass
+that enforces a truncation, the primary of the current view commits how far it may go while the
+holds it applied stand, up to the cap judged with its own clock, and ends the trim at the last
+sealed segment that may leave. It sends no trim while another waits to commit, or while a store
+of a held position waits in its pipeline. The log orders that trim after every position the peers
+stored before it. No replica removes a held segment, whether it applied the hold yet or not, and
+a deposed primary commits no trim at all. When it removes the segments, each replica also stops
+below the holds that it applied, up to the same cap judged with its own clock, and stops at any
+position of a group newer than the link groups it knew when the removal started. A client's
+`DeleteSegments` on the topic takes the same steps, so a hold within the cap keeps back the
+segments it names, as the origin's own consumers do. A truncation held back this way stays
+pending and goes ahead once the hold moves or passes the cap.
 
 While a peer is down:
 

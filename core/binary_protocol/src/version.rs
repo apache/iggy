@@ -134,9 +134,16 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
 /// Version 0.12.7 carries signed preparation, expiry and producer history.
-pub const IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL;
+/// Version 0.12.8 carries the link generation in `owner_generation` of a
+/// `StoreConsumerOffset` of an external group.
+pub const IGGY_PROTOCOL_VERSION: u32 = LINK_GENERATION_PROTOCOL;
 /// First client protocol with signed preparation and per-replica range checks.
 pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
+
+/// First client protocol whose `StoreConsumerOffset` of an external group
+/// may name a link generation in `owner_generation`. An earlier server
+/// refuses such a store unless the field is zero.
+pub const LINK_GENERATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 8);
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
@@ -292,7 +299,21 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// replay under the original rules so replicas with different checkpoints
 /// converge to the same state. Earlier builds reject the flagged kinds and
 /// apply unflagged operations after retirement.
-pub const REPLICA_WIRE_REVISION: u32 = 23;
+///
+/// Revision 25 adds partition command kind 17 for machine 9, which commits
+/// how far a `geo_link` partition that a peer holds may remove segments. The
+/// machine's trim point is part of the partition's state machine snapshot,
+/// so checkpoints and state transfers carry it. Revision 25 also keeps the
+/// link generation that a `StoreConsumerOffset` of an external group names
+/// in `owner_generation`. A partition refuses a store that names a lower
+/// generation than the one that stored the offset, and an apply leaves such
+/// a store without effect. The offset file of such a group holds the
+/// generation after the offset record, and partition format 13 carries the
+/// generations in a state transfer. Earlier revisions cannot apply kind 17,
+/// refuse a snapshot that holds machine 9, refuse a store that names a
+/// generation, apply one without the check and read no format 13. Revisions
+/// 23 and 25 refuse replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 25;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
@@ -487,7 +508,8 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 7)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 9)));
     }
 
     #[test]

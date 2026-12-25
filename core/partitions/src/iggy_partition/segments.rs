@@ -17,15 +17,17 @@
 
 #[cfg(any(test, feature = "simulator"))]
 use super::SegmentEviction;
-use super::link_hold::held_retention;
+use super::link_hold::{held_retention, link_hold_limit};
 use super::{
-    CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
-    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHold,
+    LinkHoldCap, LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
     leading_expired_end, leading_oversized_end, peek_operation, retention_end,
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
+use crate::link_trim::{LinkTrimHold, TRIM_LINKED_SEGMENTS, TrimLinkedSegments};
 use crate::segment::{Segment, SegmentLocation};
+use crate::state_machine::MachineCommand;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
@@ -591,19 +593,121 @@ where
             return None;
         }
         let barrier = self.min_committed_offset().map(|(barrier, _, _)| barrier);
-        let holds: Vec<Option<u64>> = holders
-            .iter()
-            .map(|&group_id| self.external_group_offset(group_id))
-            .collect();
         Some(held_retention(
             self.log.segments(),
             now,
             message_expiry,
             max_bytes,
             barrier,
-            &holds,
+            &self.external_group_offsets(holders),
             cap,
         ))
+    }
+
+    /// The highest offset that a removal from this partition may reach while
+    /// `hold` holds it at the offsets its groups stored here. `None` when
+    /// none of them stored one. Every replica judges it from its own copy,
+    /// primary or not.
+    #[must_use]
+    pub fn link_hold_limit(&self, hold: &LinkHold) -> Option<u64> {
+        link_hold_limit(
+            self.log.segments(),
+            hold.now,
+            hold.message_expiry,
+            hold.max_bytes,
+            self.link_hold_offsets(hold),
+            hold.cap,
+        )
+    }
+
+    /// The offsets that the groups of `hold` stored here, one per group.
+    fn link_hold_offsets<'a>(
+        &'a self,
+        hold: &'a LinkHold,
+    ) -> impl Iterator<Item = Option<u64>> + 'a {
+        hold.holders
+            .iter()
+            .map(|&group_id| self.external_group_offset(group_id))
+    }
+
+    /// The trim that the primary commits for a truncation through
+    /// `watermark` that metadata committed: to the end of the last sealed
+    /// segment that `hold` lets leave this copy, or below the first segment
+    /// of a copy that removed its front already. `None` on any replica but a
+    /// current primary, while an external group that `hold` does not know
+    /// stored an offset, while a trim waits to commit, and when the committed
+    /// trim reaches as far already.
+    #[must_use]
+    pub fn link_trim(&self, watermark: u64, hold: &LinkHold) -> Option<TrimLinkedSegments> {
+        // Such a group can be the link group of a peer the hold lacks.
+        if !self.state_machines_current() || self.stores_external_group_from(hold.group_ids_end) {
+            return None;
+        }
+        let limit = self
+            .link_hold_limit(hold)
+            .map_or(watermark, |limit| limit.min(watermark));
+        let segments = self.log.segments();
+        let up_to = match segments
+            .iter()
+            .take_while(|segment| segment.sealed && segment.end_offset <= limit)
+            .last()
+        {
+            Some(segment) => segment.end_offset,
+            // A primary that removed its front before any trim committed, as
+            // an earlier build did, still lets a backup remove what it holds
+            // of that front.
+            None => limit.min(segments.first()?.start_offset.checked_sub(1)?),
+        };
+        if self.link_trim_point().is_some_and(|point| point >= up_to)
+            || self.command_in_flight(TRIM_LINKED_SEGMENTS)
+        {
+            return None;
+        }
+        let holds = hold
+            .holders
+            .iter()
+            .map(|&group_id| LinkTrimHold {
+                group_id,
+                offset: self.external_group_offset(group_id),
+            })
+            .collect();
+        Some(TrimLinkedSegments { up_to, holds })
+    }
+
+    /// Why the primary refuses a link trim: a hold it names is lower than
+    /// when the trim was judged, or a store of one waits in the pipeline or
+    /// the request queue. The log would then order a hold that the trim did
+    /// not respect before it.
+    pub(crate) fn link_trim_refusal(
+        &self,
+        command: MachineCommand<'_>,
+    ) -> Option<(IggyError, &'static str)> {
+        let Ok(trim) = TrimLinkedSegments::try_from(command.payload) else {
+            return Some((IggyError::InvalidCommand, "malformed link trim"));
+        };
+        let named = |kind: ConsumerKind, consumer_id: u32| {
+            kind == ConsumerKind::ExternalGroup
+                && trim.holds.iter().any(|hold| hold.group_id == consumer_id)
+        };
+        let lower = trim.holds.iter().any(|hold| {
+            match (hold.offset, self.external_group_offset(hold.group_id)) {
+                (Some(judged), Some(stored)) => stored < judged,
+                (None, stored) => stored.is_some(),
+                (Some(_), None) => false,
+            }
+        });
+        let in_flight = self.consumer_offset_op_in_flight(named);
+        (lower || in_flight).then_some((
+            IggyError::TransientNotAccepted,
+            "a hold that the link trim names moved lower or is in flight",
+        ))
+    }
+
+    fn external_group_offsets(&self, group_ids: &[u32]) -> Vec<Option<u64>> {
+        group_ids
+            .iter()
+            .map(|&group_id| self.external_group_offset(group_id))
+            .collect()
     }
 
     /// What the retention policy of a topic that places its batches removes
@@ -774,6 +878,35 @@ where
     /// floor, and one with an I/O dispatcher or busy history only stages
     /// the removal for the I/O lane. Returns what the call removed.
     pub async fn remove_sealed_segments_up_to(&mut self, up_to_offset: u64) -> SegmentRemoval {
+        self.remove_segments_up_to(up_to_offset, None).await
+    }
+
+    /// [`Self::remove_sealed_segments_up_to`] on a partition whose topic the
+    /// peers hold: no segment leaves past what `hold` keeps, judged from the
+    /// offsets stored when it would leave. A removal queued before stops
+    /// there too.
+    pub async fn remove_held_segments_up_to(
+        &mut self,
+        up_to_offset: u64,
+        hold: LinkHold,
+    ) -> SegmentRemoval {
+        self.remove_segments_up_to(up_to_offset, Some(hold)).await
+    }
+
+    /// Drop the removal that waits for the I/O lane, so that it cannot run
+    /// without the hold of a peer that stored a position since it was
+    /// queued. For a partition whose topic the peers hold before its log
+    /// commits a trim, which nothing leaves until then.
+    pub fn cancel_queued_retention(&mut self) {
+        self.maintenance.clear_retention();
+        self.maintenance.release_if_idle();
+    }
+
+    async fn remove_segments_up_to(
+        &mut self,
+        up_to_offset: u64,
+        hold: Option<LinkHold>,
+    ) -> SegmentRemoval {
         // Its segments leave when a manifest of the origin trims them.
         if self.peer_log.is_some() {
             return SegmentRemoval::default();
@@ -791,21 +924,34 @@ where
         } else {
             up_to_offset
         };
-        self.maintenance.retention = Some(
+        // A held removal reaches no further than the trim point it was
+        // given, which a removal queued before without a hold can pass.
+        let through = if hold.is_some() {
+            self.maintenance.retention_hold = hold;
+            up_to_offset
+        } else {
             self.maintenance
                 .retention
-                .map_or(up_to_offset, |previous| previous.max(up_to_offset)),
-        );
+                .map_or(up_to_offset, |previous| previous.max(up_to_offset))
+        };
+        // A removal queued before a peer stored its position reaches past it.
+        let through = self
+            .link_held_through()
+            .map_or(through, |limit| through.min(limit));
+        self.maintenance.retention = Some(through);
         if self.has_io_dispatcher() || self.history_is_busy() {
             self.notify_io();
             return SegmentRemoval::default();
         }
         let mut removal = SegmentRemoval::default();
+        let mut stopped = false;
         for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
-            if !self.retention_is_ready(up_to_offset) {
+            if !self.retention_is_ready(through) {
+                stopped = true;
                 break;
             }
             let Some(job) = self.capture_segment_removal() else {
+                stopped = true;
                 break;
             };
             let result = job.execute().await;
@@ -814,20 +960,22 @@ where
                 removal.messages += messages;
             }
         }
-        removal.budget_spent = self.retention_is_ready(up_to_offset);
-        self.maintenance.retention = None;
+        // A stop clears the hold that stopped it, so asking again would
+        // pass the segment that it keeps.
+        removal.budget_spent = !stopped && self.retention_is_ready(through);
+        self.maintenance.clear_retention();
         self.maintenance.release_if_idle();
         removal
     }
 
     pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
         if self.migration_seal().is_some() || self.log.segments().len() < 2 {
-            self.maintenance.retention = None;
+            self.maintenance.clear_retention();
             return false;
         }
         let segment = &self.log.segments()[0];
         if !segment.sealed || segment.end_offset > through {
-            self.maintenance.retention = None;
+            self.maintenance.clear_retention();
             return false;
         }
         // A consumer behind a local copy reads it from the long-term log.
@@ -836,7 +984,11 @@ where
             && segment.end_offset > barrier
         {
             warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), start_offset = segment.start_offset, end_offset = segment.end_offset, barrier, %kind, consumer_id, "segment retained: blocked by committed consumer offset");
-            self.maintenance.retention = None;
+            self.maintenance.clear_retention();
+            return false;
+        }
+        if self.link_holds_front() {
+            self.maintenance.clear_retention();
             return false;
         }
         if self.persistence_checkpoint_pending() {
@@ -852,9 +1004,65 @@ where
         true
     }
 
+    /// How far the hold of the queued removal lets it reach now, `None` for
+    /// no hold.
+    fn link_held_through(&self) -> Option<u64> {
+        self.maintenance
+            .retention_hold
+            .as_ref()
+            .and_then(|hold| self.link_hold_limit(hold))
+    }
+
+    /// Whether the hold of the queued removal keeps the oldest segment. A
+    /// peer reads a local copy from the long-term log, so it holds none.
+    fn link_holds_front(&self) -> bool {
+        let Some(segment) = self.log.segments().first() else {
+            return false;
+        };
+        let Some(link_hold) = self.maintenance.retention_hold.as_ref() else {
+            return false;
+        };
+        // A later pass names a group newer than the hold, and until then
+        // the group holds everything.
+        let limit = if self.stores_external_group_from(link_hold.group_ids_end) {
+            None
+        } else {
+            // The cap only lets a removal past the lowest hold, so a segment
+            // that ends at or below it is never held.
+            if self
+                .link_hold_offsets(link_hold)
+                .flatten()
+                .min()
+                .is_none_or(|lowest_hold| segment.end_offset <= lowest_hold)
+            {
+                return false;
+            }
+            let Some(limit) = self.link_hold_limit(link_hold) else {
+                return false;
+            };
+            Some(limit)
+        };
+        let held = limit.is_none_or(|limit| segment.end_offset > limit)
+            && !self.holds_a_local_copy(segment);
+        if held {
+            // Debug, not warn: the same truncation comes back while the
+            // hold stands.
+            debug!(
+                target: "partitions::iggy_partition",
+                namespace_raw = self.namespace().inner(),
+                start_offset = segment.start_offset,
+                end_offset = segment.end_offset,
+                ?limit,
+                "segment retained: held by the position of a geo_link peer"
+            );
+        }
+        held
+    }
+
     pub(super) fn capture_segment_removal(&mut self) -> Option<crate::PartitionIoJob<SB>> {
-        if self.migration_seal().is_some() {
-            self.maintenance.retention = None;
+        // The hold can move between the plan and its capture.
+        if self.migration_seal().is_some() || self.link_holds_front() {
+            self.maintenance.clear_retention();
             return None;
         }
         let (segment, storage) = self.log.retire_front()?;

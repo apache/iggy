@@ -51,6 +51,49 @@ impl LinkHoldCap {
             .zip(self.max_bytes)
             .map(|(max_bytes, extra)| max_bytes.saturating_add(extra))
     }
+
+    /// The end that retention removes through once the holds pass the cap:
+    /// the end that the topic's limits, widened by the cap, give.
+    fn capped_end(
+        self,
+        segments: &[Segment],
+        now: IggyTimestamp,
+        expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        barrier: Option<u64>,
+    ) -> Option<u64> {
+        retention_end(
+            segments,
+            now,
+            self.widened_expiry(expiry),
+            self.widened_max_bytes(max_bytes),
+            barrier,
+        )
+    }
+}
+
+/// What a removal from a partition whose topic the peers hold stops at.
+///
+/// The offsets that the external groups `holders` stored hold it, judged
+/// again before each segment leaves, up to what the topic's limits widened
+/// by `cap` keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkHold {
+    /// When the removal was asked for. A segment that the cap released
+    /// then is released when it leaves, which is never earlier.
+    pub now: IggyTimestamp,
+    /// The topic's `message_expiry`.
+    pub message_expiry: IggyExpiry,
+    /// The partition's share of `max_topic_size`, `None` for no limit.
+    pub max_bytes: Option<u64>,
+    /// The link groups of the peers, as external group ids.
+    pub holders: Vec<u32>,
+    /// One past the highest consumer group id that the metadata had given
+    /// out when the hold was judged. An external group at or above it that
+    /// stores an offset can be the link group of a peer `holders` lacks.
+    pub group_ids_end: u64,
+    /// How far past the topic's limits the holds keep.
+    pub cap: LinkHoldCap,
 }
 
 /// What retention removes from a partition whose topic the peers hold, as
@@ -103,13 +146,7 @@ pub fn held_retention(
     let lowest_hold = holds.iter().flatten().min().copied();
     let held_barrier = barrier.into_iter().chain(lowest_hold).min();
     let held = retention_end(segments, now, expiry, max_bytes, held_barrier);
-    let hard = retention_end(
-        segments,
-        now,
-        cap.widened_expiry(expiry),
-        cap.widened_max_bytes(max_bytes),
-        barrier,
-    );
+    let hard = cap.capped_end(segments, now, expiry, max_bytes, barrier);
     let end = held.max(hard.min(unheld));
     let first_offset = segments.first().map(|segment| segment.start_offset);
     let holds = holds
@@ -135,4 +172,21 @@ pub fn held_retention(
         })
         .collect();
     HeldRetention { end, holds }
+}
+
+/// The highest offset that a removal from `segments` may reach while the
+/// positions `holds` hold them: the lowest position, or past it the end that
+/// the topic's limits widened by `cap` give. `None` when no position holds.
+#[must_use]
+pub fn link_hold_limit(
+    segments: &[Segment],
+    now: IggyTimestamp,
+    expiry: IggyExpiry,
+    max_bytes: Option<u64>,
+    holds: impl IntoIterator<Item = Option<u64>>,
+    cap: LinkHoldCap,
+) -> Option<u64> {
+    let lowest_hold = holds.into_iter().flatten().min()?;
+    let capped = cap.capped_end(segments, now, expiry, max_bytes, None);
+    Some(capped.map_or(lowest_hold, |capped| capped.max(lowest_hold)))
 }

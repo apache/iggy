@@ -127,6 +127,8 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
+Revision 25 commits the trim point of a `geo_link` partition that a peer holds in the partition log and keeps the link generation of each stored link position, writing partition checkpoint format 13 while it holds one. Revision 23 refuses the trim command and that format. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-25).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -1690,7 +1692,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 23 when connecting to peers. Upgrading from revision 17, 18, 19, 20, 21 or 22 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 23.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 25 when connecting to peers. Upgrading from revision 17, 18, 19, 20, 21, 22 or 23 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 25.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1698,9 +1700,9 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 23.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 or 23 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 25.
 
-A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
+A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 23 refuse partition checkpoint format 13.
 
 Revision 16 can open a revision 17 directory but cannot replay a new `CreateTopic` entry. To roll back, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before starting revision 16.
 

@@ -1,0 +1,583 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! A whole pull of a linked shadow topic, against an origin node on a
+//! loopback socket that answers each read as the test tells it to, and a
+//! shadow partition that takes every handover at once.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use futures::channel::oneshot;
+use futures::future::LocalBoxFuture;
+use iggy_binary_protocol::codes::{
+    FETCH_MESSAGES_CODE, GET_CLUSTER_IDENTITY_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
+};
+use iggy_binary_protocol::consensus::Operation;
+use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
+use iggy_binary_protocol::responses::messages::fetch_messages::{
+    FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
+};
+use iggy_binary_protocol::responses::messages::partition_route::PartitionEpochRouteResponse;
+use iggy_binary_protocol::responses::system::get_cluster_identity::{
+    ClusterIdentityResponse, PeerIdentityResponse,
+};
+use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
+use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, pack_protocol_version};
+use iggy_binary_protocol::{
+    PartitionContext, RequestHeader, STATUS_OK, WireDecode, WireEncode, WireName,
+};
+use iggy_common::{Credentials, IggyError};
+use message_bus::Shutdown;
+use metadata::stm::stream::LinkedShadowSource;
+use peer_link::testing::{Answer, FakePeer, Request, TEST_USER};
+use secrecy::SecretString;
+use server_common::sharding::IggyNamespace;
+
+use super::task::{FencedKey, TopicKey, TopicMembers, TopicPull};
+use super::tests::record;
+use super::{
+    Handover, HandoverOutcome, LinkPullSettings, LinkedLogView, LinkedLogs, LinkedShadowPartition,
+    PeerBucket, PullState,
+};
+use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
+use crate::peer_links::{
+    LinkAddresses, LinkDial, PeerLinkEntry, PeerLinks, ResolverWake, SharedLinkAddresses,
+    SharedLinkStatus,
+};
+
+const ORIGIN: &str = "dc-a";
+const CLUSTER: u128 = 0x0a0a;
+const INCARNATION: u64 = 5;
+const MIN_BACKOFF: Duration = Duration::from_millis(300);
+/// Bounds a pull that should stop on its own, so a regression fails the test
+/// instead of hanging it.
+const PULL_LIMIT: Duration = Duration::from_secs(10);
+/// The partition ids that the batch headers of two origin nodes carry, so a
+/// test tells which node a handed over batch came from.
+const OLD_NODE: u64 = 1;
+const NEW_NODE: u64 = 2;
+
+/// The shadow side of a pull: one linked shadow partition that this replica
+/// leads, whose log takes every handover at once.
+struct Shadow {
+    links: Rc<PeerLinks>,
+    metrics: ShardMetrics,
+    partition: LinkedShadowPartition,
+    next: Cell<u64>,
+    /// The offset after the last one the partition committed.
+    committed: Cell<u64>,
+    /// The generation that the replica's stores of the position name.
+    generation: Cell<u64>,
+    /// The batches handed over, as `(first offset, end offset, the
+    /// partition id in the batch header)`.
+    handed: RefCell<Vec<(u64, u64, u64)>>,
+}
+
+impl LinkedLogs for Shadow {
+    fn shard_id(&self) -> u16 {
+        0
+    }
+
+    fn metrics(&self) -> ShardMetrics {
+        ShardMetrics::clone(&self.metrics)
+    }
+
+    fn peer_links(&self) -> Rc<PeerLinks> {
+        Rc::clone(&self.links)
+    }
+
+    fn peer_bucket(&self, _: &str) -> Option<PeerBucket> {
+        None
+    }
+
+    fn linked_partitions(&self) -> Vec<LinkedShadowPartition> {
+        vec![self.partition.clone()]
+    }
+
+    fn linked_log(&self, _: IggyNamespace, _: u64) -> LinkedLogView {
+        LinkedLogView::Leading {
+            next: self.next.get(),
+            committed_next: self.committed.get(),
+            generation: self.generation.get(),
+        }
+    }
+
+    fn hand_over(
+        &self,
+        _: IggyNamespace,
+        _: u64,
+        handovers: Vec<Handover>,
+    ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>> {
+        if let Some(last) = handovers.last() {
+            self.next.set(last.batch.end_offset());
+        }
+        self.handed
+            .borrow_mut()
+            .extend(handovers.iter().map(|handover| {
+                (
+                    handover.batch.first_offset(),
+                    handover.batch.end_offset(),
+                    handover.batch.header().partition_id,
+                )
+            }));
+        let (done, outcome) = oneshot::channel();
+        let _: Option<()> = done
+            .send(HandoverOutcome {
+                proposed: Vec::new(),
+                stop: None,
+            })
+            .ok();
+        Ok(outcome)
+    }
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        compio::runtime::spawn(future).detach();
+    }
+}
+
+/// The reads of the origin's partition 0, by the offset each started at,
+/// with when the origin received it.
+type Reads = Rc<RefCell<Vec<(u64, Instant)>>>;
+
+/// An origin node of the cluster [`CLUSTER`] that leads partition 0 and
+/// answers each read of it with `answer` of the offset the read starts at.
+async fn origin(mut answer: impl FnMut(u64) -> Answer + 'static) -> (FakePeer, Reads) {
+    let reads = Reads::default();
+    let recorded = Rc::clone(&reads);
+    let peer = FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        FETCH_MESSAGES_CODE => {
+            let fetch = FetchMessagesRequest::decode_from(&request.payload).unwrap();
+            let from = fetch.targets[0].strategy.value;
+            recorded.borrow_mut().push((from, Instant::now()));
+            Some(answer(from))
+        }
+        _ => None,
+    })
+    .await;
+    (peer, reads)
+}
+
+fn identity() -> Vec<u8> {
+    PeerIdentityResponse {
+        identity: ClusterIdentityResponse {
+            name: "origin".to_owned(),
+            geo_origin: ORIGIN.to_owned(),
+            cluster_uid: Some(CLUSTER),
+            predecessors: Vec::new(),
+        },
+        restored_revision: None,
+    }
+    .to_bytes()
+    .to_vec()
+}
+
+fn route() -> Answer {
+    Answer::Payload(
+        PartitionEpochRouteResponse {
+            incarnation: INCARNATION,
+            configuration_epoch: 0,
+            metadata_op: 1,
+            view: 0,
+            partitions_count: 1,
+            primary_replica: 0,
+        }
+        .to_bytes()
+        .to_vec(),
+    )
+}
+
+/// A reply with the section of partition 0.
+fn section(status: u32, current_offset: u64, next_offset: u64, records: &[u8]) -> Answer {
+    let section = FetchMessagesSection {
+        header: FetchMessagesSectionHeader {
+            partition_id: 0,
+            status,
+            current_offset,
+            messages_count: 0,
+            context: PartitionContext {
+                incarnation: INCARNATION,
+                ..PartitionContext::default()
+            },
+            next_offset,
+            records_len: u32::try_from(records.len()).unwrap(),
+        },
+        records,
+    };
+    Answer::Raw(
+        FetchMessagesResponse {
+            sections: vec![section],
+        }
+        .to_bytes()
+        .unwrap()
+        .to_vec(),
+    )
+}
+
+fn refused(error: &IggyError) -> Answer {
+    section(error.as_code(), 0, 0, &[])
+}
+
+/// An origin whose partition holds the batches 0..2 and 10..12 and nothing
+/// in between, so the first read returns both and the shadow hands over
+/// only the first. The read that goes out from 12 meanwhile gets `past_hole`,
+/// and any other read is fenced, as a real origin fences every read of an
+/// incarnation it no longer holds.
+async fn origin_with_a_hole(past_hole: Answer) -> (FakePeer, Reads) {
+    let mut past_hole = Some(past_hole);
+    origin(move |from| match from {
+        0 => {
+            let mut records = record(0, 0, 0, 2);
+            records.extend_from_slice(&record(0, 10, 0, 2));
+            section(STATUS_OK, 11, 12, &records)
+        }
+        12 => past_hole
+            .take()
+            .unwrap_or_else(|| refused(&IggyError::HistoryUnavailable)),
+        _ => refused(&IggyError::HistoryUnavailable),
+    })
+    .await
+}
+
+fn addresses_of(peer: &FakePeer) -> LinkAddresses {
+    LinkAddresses {
+        seeds: vec![peer.address],
+        hosts: Vec::new(),
+    }
+}
+
+fn shadow_of(peer: &FakePeer) -> Shadow {
+    shadow_at(SharedLinkAddresses::new(
+        addresses_of(peer),
+        ResolverWake::default(),
+    ))
+}
+
+/// A shadow whose link dials the addresses that the node's resolver
+/// publishes in `addresses`.
+fn shadow_at(addresses: SharedLinkAddresses) -> Shadow {
+    let dial = LinkDial {
+        tls: None,
+        credentials: Credentials::UsernamePassword(
+            "link".to_owned(),
+            SecretString::from("secret".to_owned()),
+        ),
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(2),
+    };
+    let entry = PeerLinkEntry {
+        origin: ORIGIN.to_owned(),
+        dial: Some(dial),
+        addresses,
+        status: SharedLinkStatus::configured(),
+        store_status: None,
+        accepted_successor: None,
+    };
+    Shadow {
+        links: Rc::new(PeerLinks::new(vec![entry], ShardMetrics::for_shard())),
+        metrics: ShardMetrics::for_shard(),
+        partition: LinkedShadowPartition {
+            namespace: IggyNamespace::new(1, 1, 0),
+            created_revision: 3,
+            source: LinkedShadowSource {
+                origin: ORIGIN.to_owned(),
+                cluster_uid: CLUSTER,
+                stream_id: 1,
+                topic_id: 1,
+                incarnation: INCARNATION,
+                tiers: false,
+            },
+        },
+        next: Cell::new(0),
+        committed: Cell::new(0),
+        generation: Cell::new(1),
+        handed: RefCell::new(Vec::new()),
+    }
+}
+
+fn label_of(partition: &LinkedShadowPartition) -> LinkedPartitionLabel {
+    LinkedPartitionLabel {
+        origin: ORIGIN.to_owned(),
+        stream_id: 1,
+        topic_id: 1,
+        partition_id: u32::try_from(partition.namespace.partition_id()).unwrap(),
+    }
+}
+
+/// Pull `shadow` with one read of a partition at a time until the pull
+/// stops, and return the partitions it fenced.
+async fn pull_until_stopped(shadow: &Rc<Shadow>) -> HashSet<FencedKey> {
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.reads_in_flight = 1;
+    settings.min_backoff = MIN_BACKOFF;
+    settings.max_backoff = MIN_BACKOFF * 4;
+    let fenced = Rc::new(RefCell::new(HashSet::new()));
+    let pull = TopicPull::new(
+        Rc::clone(shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
+        Rc::new(settings),
+        Rc::clone(&fenced),
+    );
+    let (_signal, token) = Shutdown::new();
+    compio::time::timeout(PULL_LIMIT, pull.run(token))
+        .await
+        .unwrap();
+    fenced.take()
+}
+
+fn offsets(reads: &Reads) -> Vec<u64> {
+    reads.borrow().iter().map(|(from, _)| *from).collect()
+}
+
+#[compio::test]
+async fn given_a_read_past_a_hole_when_the_origin_fences_it_after_the_shadow_moved_should_fence_the_partition_and_read_no_more()
+ {
+    let (peer, reads) = origin_with_a_hole(refused(&IggyError::HistoryUnavailable)).await;
+    let shadow = Rc::new(shadow_of(&peer));
+
+    let fenced = pull_until_stopped(&shadow).await;
+
+    assert_eq!(shadow.next.get(), 2, "the batch before the hole");
+    assert_eq!(
+        offsets(&reads),
+        [0, 12],
+        "no read goes out after the origin fenced one"
+    );
+    assert!(fenced.contains(&FencedKey::of(&shadow.partition)));
+    assert_eq!(
+        shadow
+            .metrics
+            .geo_link_pull_state_value(&label_of(&shadow.partition)),
+        Some(PullState::Fenced)
+    );
+}
+
+#[compio::test]
+async fn given_a_read_past_a_hole_when_the_origin_refuses_it_for_now_after_the_shadow_moved_should_read_again_after_the_backoff()
+ {
+    let (peer, reads) = origin_with_a_hole(refused(&IggyError::LifecycleBusy)).await;
+    let shadow = Rc::new(shadow_of(&peer));
+
+    let _: HashSet<FencedKey> = pull_until_stopped(&shadow).await;
+
+    assert_eq!(offsets(&reads), [0, 12, 2]);
+    let reads = reads.borrow();
+    let gap = reads[2].1.duration_since(reads[1].1);
+    assert!(
+        gap >= MIN_BACKOFF,
+        "the read after the refusal went out {gap:?} after it"
+    );
+}
+
+#[compio::test]
+async fn given_a_held_piece_when_the_resolver_moves_the_link_to_another_node_should_read_again_from_the_shadows_next_offset()
+ {
+    // A node of the same cluster and incarnation whose log has other batches
+    // than the one the old node cut. The batch headers name the node.
+    let (new_node, new_reads) = origin(|from| match from {
+        0 => {
+            let mut records = record(NEW_NODE, 0, 0, 1);
+            records.extend_from_slice(&record(NEW_NODE, 1, 0, 2));
+            section(STATUS_OK, 2, 3, &records)
+        }
+        1 => section(STATUS_OK, 2, 3, &record(NEW_NODE, 1, 0, 2)),
+        _ => refused(&IggyError::HistoryUnavailable),
+    })
+    .await;
+    let addresses = SharedLinkAddresses::new(LinkAddresses::default(), ResolverWake::default());
+    let resolver = addresses.clone();
+    let moved_to = addresses_of(&new_node);
+    let (old_node, old_reads) = origin(move |from| match from {
+        // The read stops at its limit inside the batch 0..2, and the
+        // resolver moves the link before the rest is read.
+        0 => {
+            assert!(resolver.publish(moved_to.clone()));
+            section(STATUS_OK, 2, 1, &record(OLD_NODE, 0, 0, 1))
+        }
+        _ => refused(&IggyError::HistoryUnavailable),
+    })
+    .await;
+    assert!(addresses.publish(addresses_of(&old_node)));
+    let shadow = Rc::new(shadow_at(addresses));
+
+    let fenced = pull_until_stopped(&shadow).await;
+
+    assert_eq!(offsets(&old_reads), [0]);
+    assert_eq!(
+        *shadow.handed.borrow(),
+        [(0, 1, NEW_NODE), (1, 3, NEW_NODE)],
+        "the shadow takes only the batches of the node it reads now"
+    );
+    assert_eq!(offsets(&new_reads), [1, 0, 3]);
+    assert!(fenced.contains(&FencedKey::of(&shadow.partition)));
+}
+
+/// The generation that the stores of the position of a replica name while
+/// it leads its log.
+const VIEW_GENERATION: u64 = (7 << 32) | 4;
+
+/// The header of the first store of the position that a replica leading its
+/// log in [`VIEW_GENERATION`] sends to an origin that signs it in at
+/// `protocol`.
+async fn first_position_store(protocol: u32) -> RequestHeader {
+    let stored = Rc::new(Cell::new(false));
+    let answered = Rc::clone(&stored);
+    let peer = FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        // The reads wait at the origin, so only the position moves.
+        FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ if request.header.operation == Operation::Register => {
+            Some(Answer::Payload(signed_in_at(protocol)))
+        }
+        _ if request.header.operation == Operation::StoreConsumerOffset => {
+            answered.set(true);
+            Some(Answer::Payload(Vec::new()))
+        }
+        _ => None,
+    })
+    .await;
+    let shadow = Rc::new(shadow_of(&peer));
+    shadow.next.set(15);
+    shadow.committed.set(15);
+    shadow.generation.set(VIEW_GENERATION);
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    let pull = TopicPull::new(
+        Rc::clone(&shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    let waited = async {
+        while !stored.get() {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    futures::pin_mut!(running);
+    let stored_first = compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(waited)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
+    assert!(stored_first, "the pull stored no position");
+
+    let store_requests = peer.with_operation(Operation::StoreConsumerOffset);
+    assert_eq!(store_requests.len(), 1);
+    store_requests[0].header
+}
+
+/// A sign-in reply of an origin whose newest protocol is `protocol`.
+fn signed_in_at(protocol: u32) -> Vec<u8> {
+    LoginRegisterResponse {
+        user_id: TEST_USER,
+        session: 100,
+        server_protocol_version: protocol,
+        server_version: WireName::new("origin").unwrap(),
+    }
+    .to_bytes()
+    .to_vec()
+}
+
+#[compio::test]
+async fn given_a_leading_replica_when_it_stores_its_position_should_name_the_generation_of_its_view()
+ {
+    let store = first_position_store(LINK_GENERATION_PROTOCOL).await;
+
+    assert_eq!(
+        store.owner_generation, VIEW_GENERATION,
+        "the store names no generation, so the origin cannot tell it from a late one"
+    );
+}
+
+#[compio::test]
+async fn given_an_origin_on_protocol_0_12_7_when_a_leading_replica_stores_its_position_should_name_no_generation()
+ {
+    let store = first_position_store(pack_protocol_version(0, 12, 7)).await;
+
+    assert_eq!(
+        store.owner_generation, 0,
+        "an origin on 0.12.7 refuses an external group store that names a generation"
+    );
+}
+
+#[compio::test]
+async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_should_store_it_less_often()
+ {
+    const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+    const STORES: usize = 4;
+    let store_times = Rc::new(RefCell::new(Vec::new()));
+    let refused = Rc::clone(&store_times);
+    let peer = FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ if request.header.operation == Operation::StoreConsumerOffset => {
+            refused.borrow_mut().push(Instant::now());
+            Some(Answer::Status(IggyError::ConsumerGroupPartitionNotOwned(
+                0, 0,
+            )))
+        }
+        _ => None,
+    })
+    .await;
+    let shadow = Rc::new(shadow_of(&peer));
+    shadow.next.set(15);
+    shadow.committed.set(15);
+    shadow.generation.set(VIEW_GENERATION);
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    settings.position_interval = POSITION_INTERVAL;
+    let pull = TopicPull::new(
+        Rc::clone(&shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    let waited = async {
+        while store_times.borrow().len() < STORES {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    futures::pin_mut!(running);
+    let stored_often = compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(waited)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
+    assert!(stored_often, "the pull stored the position {STORES} times");
+
+    let store_times = store_times.borrow();
+    let last_gap = store_times[STORES - 1].duration_since(store_times[STORES - 2]);
+    assert!(
+        last_gap >= POSITION_INTERVAL * 3,
+        "the third retry of a refused store went out {last_gap:?} after the second"
+    );
+}

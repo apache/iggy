@@ -392,6 +392,13 @@ pub struct RequestHeader {
     /// captured: the server binds the request to the caller's installed owner,
     /// or refuses it, and a poll reply names the bound owner in its body
     /// context.
+    ///
+    /// A store of an external group's offset may name a link generation
+    /// instead, from client protocol 0.12.8. The partition refuses one below
+    /// the generation that stored the offset, with the same error. A delete
+    /// of an external group's offset carries zero. On an offset store or
+    /// delete, `u64::MAX` is reserved for the offsets that a migration import
+    /// stores: a client request that names it is refused with the same error.
     pub owner_generation: u64,
     /// Minimum committed metadata operation needed to interpret this request.
     pub minimum_metadata_op: u64,

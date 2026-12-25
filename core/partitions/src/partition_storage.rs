@@ -351,6 +351,9 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
     for (_, offset) in &recovered_external.entries {
         seed_recovered_offset(partition, ConsumerKind::ExternalGroup, offset);
     }
+    for &(group_id, generation) in &recovered_external.link_generations {
+        partition.seed_recovered_link_generation(group_id, generation);
+    }
 
     // Offset files have their own knob, not the topic's `persisted`: that
     // one gates message and index writes, and syncing a 16-byte cursor on every
@@ -610,6 +613,7 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus>(
         offset.kind,
         offset.consumer_id,
         last_offset,
+        0,
         offset.path.clone(),
     );
     Ok(())

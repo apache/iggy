@@ -63,7 +63,7 @@ use iggy_object_store::{ObjectPrefix, PartitionManifest};
 use message_bus::ShutdownToken;
 use peer_link::{
     FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError, PartitionKey,
-    PartitionTarget,
+    PartitionTarget, TargetGeneration,
 };
 use server_common::sharding::IggyNamespace;
 use tracing::{debug, error, info, warn};
@@ -371,6 +371,9 @@ enum Event {
         offset: u64,
         result: Result<(), LinkError>,
     },
+    /// This replica stopped leading the partition's log before its position
+    /// left, so it sent none.
+    PositionDropped(u32),
     GroupCreated(Result<(), LinkError>),
 }
 
@@ -506,6 +509,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                 offset,
                 result,
             } => self.on_position_stored(partition_id, offset, result),
+            Event::PositionDropped(partition_id) => {
+                if let Some(pulled) = self.partitions.get_mut(&partition_id) {
+                    pulled.pacer.on_failed();
+                }
+            }
             Event::GroupCreated(result) => {
                 self.creating_group = false;
                 if let Err(error) = result {
@@ -679,11 +687,18 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_taken(&mut self, partition_id: u32, taken: Taken) {
         match taken.answer {
-            Answer::Fetched { fetched, waited } => {
+            Answer::Fetched {
+                fetched,
+                waited,
+                session,
+            } => {
+                if let Some(pulled) = self.partitions.get_mut(&partition_id) {
+                    pulled.follow.on_session(session);
+                }
                 self.on_fetched(
                     partition_id,
                     taken.requested,
-                    fetched,
+                    *fetched,
                     waited,
                     taken.chained,
                 );
@@ -1070,9 +1085,14 @@ impl<L: LinkedLogs> TopicPull<L> {
                 .remove(&partition_id)
                 .unwrap_or_else(|| unanswered(partition_id));
             if let Some(pulled) = self.partitions.get_mut(&partition_id) {
-                let _: bool = pulled
-                    .pipeline
-                    .answer(seq, Answer::Fetched { fetched, waited });
+                let _: bool = pulled.pipeline.answer(
+                    seq,
+                    Answer::Fetched {
+                        fetched: Box::new(fetched),
+                        waited,
+                        session: link.session(),
+                    },
+                );
             }
         }
     }
@@ -1120,10 +1140,14 @@ impl<L: LinkedLogs> TopicPull<L> {
             // chain the read as expected: the reads out do not continue the
             // shadow, so the next one starts a chain at its end.
             pulled.pipeline.reset();
-            if expected != requested {
-                let _: Step = pulled.follow.on_fetched(next, requested, fetched);
-            }
-            return self.after(partition_id, NextRead::Now);
+            // A fence covers the whole incarnation, and a failure waits its
+            // backoff, whatever offset the read started at.
+            let next_read = if expected == requested {
+                NextRead::Now
+            } else {
+                pulled.follow.on_fetched(next, requested, fetched).next
+            };
+            return self.after(partition_id, next_read);
         }
         if fetched.status.is_ok() {
             pulled.catch_up.note_link_read(behind_by_more_than_a_read(
@@ -1369,7 +1393,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 partition_id,
             },
             incarnation: Some(self.key.incarnation),
-            owner_generation: 0,
+            generation: TargetGeneration::None,
         };
         let request = PollMessagesRequest {
             consumer: WireConsumer::consumer(
@@ -1487,12 +1511,17 @@ impl<L: LinkedLogs> TopicPull<L> {
     }
 
     /// Store the committed offset of every partition whose offset moved, at
-    /// most once per [`LinkPullSettings::position_interval`] each.
+    /// most once per [`LinkPullSettings::position_interval`] each, and store
+    /// it again now and then while it stays put, see [`PositionPacer`].
     fn store_positions(&mut self) {
         let now = Instant::now();
         let mut stores = Vec::new();
         for (&partition_id, pulled) in &mut self.partitions {
-            let LinkedLogView::Leading { committed_next, .. } = self
+            let LinkedLogView::Leading {
+                committed_next,
+                generation,
+                ..
+            } = self
                 .logs
                 .linked_log(pulled.member.namespace, pulled.member.created_revision)
             else {
@@ -1503,14 +1532,16 @@ impl<L: LinkedLogs> TopicPull<L> {
                     .pacer
                     .due(committed_next, now, self.settings.position_interval)
             {
-                stores.push((partition_id, offset));
+                let member = (pulled.member.namespace, pulled.member.created_revision);
+                stores.push((partition_id, member, offset, generation));
             }
         }
         if stores.is_empty() {
             return;
         }
         let links = self.logs.peer_links();
-        for (partition_id, offset) in stores {
+        for (partition_id, (namespace, created_revision), offset, generation) in stores {
+            let logs = Rc::clone(&self.logs);
             let links = Rc::clone(&links);
             let origin = self.key.origin.clone();
             let target = PartitionTarget {
@@ -1520,7 +1551,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                     partition_id,
                 },
                 incarnation: Some(self.key.incarnation),
-                owner_generation: 0,
+                // The origin refuses a store that names an older generation
+                // than the one that stored the position, so the store of a
+                // primary that a view change deposed cannot move it back.
+                generation: TargetGeneration::Link(generation),
             };
             let request = StoreConsumerOffsetRequest {
                 consumer: WireConsumer::external_group(
@@ -1534,7 +1568,16 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             let cluster_uid = self.cluster_uid;
             self.events.push(Box::pin(async move {
-                let result = match links.verified(&origin).await {
+                let verified = links.verified(&origin).await;
+                // The check of the link can outlast the leadership that the
+                // store was decided under.
+                if !matches!(
+                    logs.linked_log(namespace, created_revision),
+                    LinkedLogView::Leading { generation: current, .. } if current == generation
+                ) {
+                    return Event::PositionDropped(partition_id);
+                }
+                let result = match verified {
                     Ok(link) if link.cluster_uid() == cluster_uid => link
                         .checked_link()
                         .send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &request)
@@ -1562,6 +1605,22 @@ impl<L: LinkedLogs> TopicPull<L> {
         };
         match result {
             Ok(()) => pulled.pacer.on_stored(offset),
+            Err(error) if is_refused_generation(&error) => {
+                if pulled.pacer.on_refused(Instant::now()) {
+                    warn!(
+                        target: "shard",
+                        origin = %self.key.origin,
+                        group = %self.group,
+                        namespace_raw = pulled.member.namespace.inner(),
+                        offset,
+                        %error,
+                        "the origin refuses the position of the linked shadow partition: it keeps \
+                         one that a newer link generation stored, as after a restore of this \
+                         cluster from a backup. The link stores it less often until the position \
+                         is reset on the origin: delete the offsets of the link group there"
+                    );
+                }
+            }
             Err(error) => {
                 pulled.pacer.on_failed();
                 if is_missing_group(&error) {
@@ -1696,6 +1755,15 @@ fn log_state(
 
 fn partition_id(namespace: IggyNamespace) -> u32 {
     u32::try_from(namespace.partition_id()).unwrap_or(u32::MAX)
+}
+
+/// Whether the origin refused a store of the position because it keeps one
+/// that a newer link generation stored.
+const fn is_refused_generation(error: &LinkError) -> bool {
+    matches!(
+        error,
+        LinkError::Rejected(IggyError::ConsumerGroupPartitionNotOwned(..))
+    )
 }
 
 const fn is_missing_group(error: &LinkError) -> bool {

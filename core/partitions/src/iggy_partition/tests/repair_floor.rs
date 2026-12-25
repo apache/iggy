@@ -223,6 +223,9 @@ async fn given_walks_sharing_a_node_budget_when_it_is_full_should_transfer_and_r
     );
 }
 
+/// The op head of the view that [`start_view_behind_its_head`] starts.
+pub(super) const VIEW_START_HEAD: u64 = 3;
+
 /// The primary of a new view acts on its machines only once it applied
 /// every op of the log the view started with, here three commands. The
 /// view starts with them uncommitted in its rebuilt pipeline, so nothing
@@ -230,10 +233,50 @@ async fn given_walks_sharing_a_node_budget_when_it_is_full_should_transfer_and_r
 #[compio::test]
 async fn given_a_primary_behind_its_view_start_when_a_command_arrives_should_refuse_it_until_applied()
  {
-    const VIEW: u32 = 4;
-    const HEAD: u64 = 3;
+    const HEAD: u64 = VIEW_START_HEAD;
     let (partition, _) = recording_partition_at(1, 3);
     let mut partition = Box::new(partition);
+    Box::pin(start_view_behind_its_head(&mut partition)).await;
+    assert!(partition.consensus.is_primary() && partition.consensus.is_normal());
+    assert!(partition.persist_superblock_if_needed().await);
+    assert_eq!(partition.consensus.commit_min(), 0);
+    assert_eq!(partition.consensus.commit_max(), 0);
+    assert!(!partition.state_machines_current());
+
+    let command = |partition: &IggyPartition<RecordingBus>, request| {
+        partition
+            .command_request(
+                crate::state_machine::CommandKind(COMMAND_KIND),
+                &1u64.to_le_bytes(),
+                request,
+            )
+            .unwrap()
+    };
+    let (sender, refusal) = consensus::oneshot_channel();
+    Box::pin(partition.on_request(command(&partition, 1), Some(sender))).await;
+    // Checked before the await: an admitted command gets no reply here.
+    assert_eq!(partition.consensus.sequencer().current_sequence(), HEAD);
+    assert_eq!(
+        refusal.await.unwrap().header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+
+    partition.consensus.advance_commit_max(HEAD);
+    Box::pin(partition.commit_journal(&repair_config())).await;
+    assert_eq!(partition.consensus.commit_min(), HEAD);
+    assert_eq!(partition.state_machines().applied_op(), HEAD);
+    assert!(partition.state_machines_current());
+    Box::pin(partition.on_request(command(&partition, 2), None)).await;
+    assert_eq!(partition.consensus.sequencer().current_sequence(), HEAD + 1);
+}
+
+/// Make `partition`, replica 1 of three that took no prepare yet, the
+/// primary of view 4, whose log holds [`VIEW_START_HEAD`] commands of a
+/// counter machine. The view starts with them uncommitted in its rebuilt
+/// pipeline, so the primary has not applied its view start.
+pub(super) async fn start_view_behind_its_head(partition: &mut IggyPartition<RecordingBus>) {
+    const VIEW: u32 = 4;
+    const HEAD: u64 = VIEW_START_HEAD;
     partition
         .register_state_machine(Box::new(
             crate::state_machine::registry::tests::CounterMachine::new(1, &[COMMAND_KIND]),
@@ -291,37 +334,6 @@ async fn given_a_primary_behind_its_view_start_when_a_command_arrives_should_ref
             pipeline.push(consensus::PipelineEntry::new(*header));
         }
     });
-    assert!(partition.consensus.is_primary() && partition.consensus.is_normal());
-    assert!(partition.persist_superblock_if_needed().await);
-    assert_eq!(partition.consensus.commit_min(), 0);
-    assert_eq!(partition.consensus.commit_max(), 0);
-    assert!(!partition.state_machines_current());
-
-    let command = |partition: &IggyPartition<RecordingBus>, request| {
-        partition
-            .command_request(
-                crate::state_machine::CommandKind(COMMAND_KIND),
-                &1u64.to_le_bytes(),
-                request,
-            )
-            .unwrap()
-    };
-    let (sender, refusal) = consensus::oneshot_channel();
-    Box::pin(partition.on_request(command(&partition, 1), Some(sender))).await;
-    // Checked before the await: an admitted command gets no reply here.
-    assert_eq!(partition.consensus.sequencer().current_sequence(), HEAD);
-    assert_eq!(
-        refusal.await.unwrap().header().status,
-        IggyError::TransientNotAccepted.as_code()
-    );
-
-    partition.consensus.advance_commit_max(HEAD);
-    Box::pin(partition.commit_journal(&repair_config())).await;
-    assert_eq!(partition.consensus.commit_min(), HEAD);
-    assert_eq!(partition.state_machines().applied_op(), HEAD);
-    assert!(partition.state_machines_current());
-    Box::pin(partition.on_request(command(&partition, 2), None)).await;
-    assert_eq!(partition.consensus.sequencer().current_sequence(), HEAD + 1);
 }
 
 #[compio::test]

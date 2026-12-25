@@ -217,11 +217,17 @@ where
                 } else {
                     offset
                 };
+                let generation = if kind == ConsumerKind::ExternalGroup {
+                    offsets_wire.link_generation(id)
+                } else {
+                    0
+                };
                 Some(PlannedOffsetWrite {
                     kind,
                     id,
                     path: format!("{dir}/{id}"),
                     value,
+                    generation,
                 })
             }));
         }
@@ -899,6 +905,7 @@ where
             consumers,
             groups,
             external_groups,
+            link_generations: self.durable_consumer_offsets.link_generations(),
             dedup,
             owners: self.consumer_group_owners.values().copied().collect(),
             history_transition: self.history_transition,

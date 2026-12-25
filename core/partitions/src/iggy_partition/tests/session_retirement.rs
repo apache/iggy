@@ -1313,6 +1313,7 @@ async fn checkpoint_receipts_survive_deferred_completion_and_state_transfer() {
                 .await
                 .unwrap();
             let offsets = crate::state_transfer::ConsumerOffsetsWire {
+                link_generations: Vec::new(),
                 producers: Vec::new(),
                 owner_retirement: None,
                 dedup_capacity: partition.dedup.capacity(),

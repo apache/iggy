@@ -15,25 +15,33 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The holds of the peers on the `geo_link` partitions led here.
+//! The holds of the peers on the `geo_link` partitions stored here.
 //!
 //! The peers that pull a `geo_link` topic hold its retention through their
 //! positions. This keeps which peers may hold, how far past the topic's own
-//! limits, and what each hold keeps, as the primaries here judge it.
+//! limits, and what each hold keeps, as the primaries here judge it. Every
+//! replica also stops a committed truncation at the holds it applied.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::PrepareHeader;
+use iggy_common::IggyTimestamp;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::GeoLinkHolder;
-use partitions::{HeldRetention, LinkHoldCap};
+use partitions::{HeldRetention, IggyPartition, LinkHold, LinkHoldCap, partition_size_budget};
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use tracing::warn;
+use tracing::{error, warn};
 
-use crate::IggyShard;
 use crate::metrics::LinkHoldLabel;
+use crate::shards_table::ShardsTable;
+use crate::{IggyShard, RestorableMetadataStm, channel};
 
 /// Which peers hold the retention of this cluster's `geo_link` topics, and
 /// how far.
@@ -139,6 +147,124 @@ where
             self.metrics
                 .forget_geo_link_hold(&hold_label(namespace, origin));
         }
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
+    /// What stops a committed truncation of the partition of `namespace` on
+    /// this replica: the positions of the peers that pull its `geo_link`
+    /// topic, as this replica applied them, up to the cap. `None` for any
+    /// other topic, and when this node names no peer. A hold without holders
+    /// still removes nothing past the trim that the partition's log
+    /// committed, because this copy can lag a link group and its position.
+    pub(crate) fn link_hold(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) -> Option<LinkHold>
+    where
+        M: StreamsFrontend,
+    {
+        let settings = self.link_hold_settings();
+        if settings.peers.is_empty() {
+            return None;
+        }
+        let streams = self.plane.metadata().mux_stm.streams();
+        let group_ids_end = streams.geo_link_group_ids_end(namespace)?;
+        let holders = streams.geo_link_holders(namespace, &settings.peers);
+        let (message_expiry, max_topic_size, partition_count, segment_size) =
+            streams.topic_retention_config(namespace.stream_id(), namespace.topic_id())?;
+        let max_bytes = partition_size_budget(
+            max_topic_size,
+            partition_count,
+            segment_size,
+            u64::try_from(self.bus_max_message_size()).unwrap_or(u64::MAX),
+            partition.keeps_long_term_log(),
+        )
+        .map(|budget| budget.max_bytes);
+        Some(LinkHold {
+            now: IggyTimestamp::from(self.bus.realtime_micros()),
+            message_expiry,
+            max_bytes,
+            holders: holders.iter().map(|holder| holder.group_id).collect(),
+            group_ids_end,
+            cap: settings.cap,
+        })
+    }
+
+    /// Whether the partition of `namespace` applied the position of an
+    /// external group that the metadata here has not created yet. The two
+    /// replicate apart, so until the metadata catches up this replica cannot
+    /// tell whether that group is a peer's link group and holds the
+    /// partition.
+    pub(crate) fn link_holders_pending(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) -> bool
+    where
+        M: StreamsFrontend,
+    {
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .geo_link_group_ids_end(namespace)
+            .is_some_and(|ids_end| partition.stores_external_group_from(ids_end))
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    MJ: JournalHandle,
+    <MJ as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
+    /// On the primary of the partition of `namespace`, commit how far a
+    /// truncation through `watermark` may reach while `hold` stands, as the
+    /// partition's own log orders it after every hold applied here. Nothing
+    /// waits for the reply: a trim refused or lost is judged again on the
+    /// next pass.
+    pub(crate) async fn propose_link_trim(
+        &self,
+        namespace: IggyNamespace,
+        watermark: u64,
+        hold: &LinkHold,
+    ) {
+        let request = {
+            let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
+                return;
+            };
+            let Some(trim) = partition.link_trim(watermark, hold) else {
+                return;
+            };
+            let number = self.floor_advance_requests.get().wrapping_add(1);
+            self.floor_advance_requests.set(number);
+            match partition.trim_linked_segments_request(&trim, number) {
+                Ok(request) => request,
+                Err(error) => {
+                    error!(
+                        target: "shard",
+                        shard = self.id,
+                        namespace_raw = namespace.inner(),
+                        %error,
+                        "a link trim cannot be encoded as a command"
+                    );
+                    return;
+                }
+            }
+        };
+        let (reply, _unread) = channel(1);
+        self.dispatch_partition_submit(request, reply, None, None)
+            .await;
     }
 }
 

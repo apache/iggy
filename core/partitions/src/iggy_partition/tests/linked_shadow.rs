@@ -23,8 +23,10 @@ use super::linked_gap_files::{
     checkpoint, commit_held_through, linked_backup, origin_of, poll_from, reboot_with,
 };
 use super::peer_log::polled;
+use super::repair_floor::{VIEW_START_HEAD, start_view_behind_its_head};
 use super::*;
 use crate::{LinkedAppendError, LinkedGap, linked_request_in};
+use consensus::JoinMode;
 use iggy_common::{GeoMode, PollingStrategy, ResourceOptions, TopicCreateOptions, TopicType};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
@@ -89,6 +91,61 @@ async fn given_the_options_of_a_link_origin_topic_when_a_partition_takes_them_sh
         hand_over(&mut partition, &origin_batch(0, 2), LinkedGap::Refuse).await,
         Err(LinkedAppendError::NotLinked)
     );
+}
+
+#[test]
+fn given_the_linked_primary_of_an_old_view_when_it_rejoins_as_a_backup_should_not_lead_the_linked_log()
+ {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        namespace.inner(),
+        IggyMessageBus::new(0),
+        LocalPipeline::new(),
+    );
+    consensus.join(JoinMode::ProbeAsBackup {
+        await_state_transfer: false,
+    });
+    let mut partition: IggyPartition<IggyMessageBus> = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    );
+    partition.set_runtime_options(linked_shadow_options());
+
+    assert!(partition.consensus.is_primary());
+    assert!(partition.consensus.has_ceded_primaryship());
+    assert!(!partition.leads_linked_log());
+}
+
+#[test]
+fn given_a_linked_primary_when_it_cedes_the_primaryship_should_not_lead_the_linked_log() {
+    let mut partition = test_partition_with_replicas(3);
+    partition.set_runtime_options(linked_shadow_options());
+    assert!(partition.leads_linked_log());
+
+    partition.consensus.init_as_backup();
+
+    assert!(partition.consensus.is_primary() && partition.consensus.is_normal());
+    assert!(!partition.leads_linked_log());
+}
+
+#[compio::test]
+async fn given_a_new_linked_primary_when_it_has_not_applied_its_view_start_should_not_lead_the_linked_log()
+ {
+    let (partition, _) = recording_partition_at(1, 3);
+    let mut partition = Box::new(partition);
+    partition.set_runtime_options(linked_shadow_options());
+    Box::pin(start_view_behind_its_head(&mut partition)).await;
+    assert!(partition.consensus.is_primary() && partition.consensus.is_normal());
+
+    assert!(!partition.leads_linked_log());
+
+    partition.consensus.advance_commit_max(VIEW_START_HEAD);
+    Box::pin(partition.commit_journal(&repair_config())).await;
+    assert!(partition.leads_linked_log());
 }
 
 #[compio::test]

@@ -47,12 +47,18 @@ use nix::sys::resource::{Resource, getrlimit};
 
 const OFFSET_SIZE: usize = core::mem::size_of::<u64>();
 const CHECKSUM_SIZE: usize = core::mem::size_of::<u64>();
+const GENERATION_SIZE: usize = core::mem::size_of::<u64>();
 
 /// Bytes a consumer-offset file holds: the offset, then a checksum over it.
 ///
 /// The offset is a consumer cursor reloaded unchanged on every restart, so a
 /// flipped bit silently rewinds the consumer into redelivery or skips it forward.
 pub const OFFSET_RECORD_SIZE: usize = OFFSET_SIZE + CHECKSUM_SIZE;
+
+/// Bytes a consumer-offset file holds with a link generation: the offset
+/// record, the generation, then a checksum over both.
+pub const GENERATION_OFFSET_RECORD_SIZE: usize =
+    OFFSET_RECORD_SIZE + GENERATION_SIZE + CHECKSUM_SIZE;
 
 /// Disk space an offset file's first record allocates: one block on ext4 and
 /// xfs defaults. The next disk usage sample corrects other block sizes.
@@ -282,6 +288,72 @@ pub fn encode_offset_record(offset: u64) -> [u8; OFFSET_RECORD_SIZE] {
     record
 }
 
+/// Encode an external group's offset with the link generation that stored it.
+///
+/// Without a generation the record is the one [`encode_offset_record`]
+/// writes. With one, the generation and a checksum over the offset record and
+/// the generation follow it.
+#[must_use]
+pub fn encode_offset_record_with_generation(offset: u64, generation: u64) -> EncodedOffsetRecord {
+    let mut bytes = [0u8; GENERATION_OFFSET_RECORD_SIZE];
+    bytes[..OFFSET_RECORD_SIZE].copy_from_slice(&encode_offset_record(offset));
+    if generation == 0 {
+        return EncodedOffsetRecord {
+            bytes,
+            len: OFFSET_RECORD_SIZE,
+        };
+    }
+    let checksum_at = OFFSET_RECORD_SIZE + GENERATION_SIZE;
+    bytes[OFFSET_RECORD_SIZE..checksum_at].copy_from_slice(&generation.to_le_bytes());
+    let checksum = calculate_checksum(&bytes[..checksum_at]);
+    bytes[checksum_at..].copy_from_slice(&checksum.to_le_bytes());
+    EncodedOffsetRecord {
+        bytes,
+        len: GENERATION_OFFSET_RECORD_SIZE,
+    }
+}
+
+/// An offset record of [`encode_offset_record_with_generation`], kept inline
+/// so that a retained offset write allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodedOffsetRecord {
+    bytes: [u8; GENERATION_OFFSET_RECORD_SIZE],
+    len: usize,
+}
+
+impl AsRef<[u8]> for EncodedOffsetRecord {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+// Named in full: in scope, its `is_empty` would shadow the one of slices.
+impl compio::buf::IoBuf for EncodedOffsetRecord {
+    fn as_init(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+/// The link generation that an offset file holds after its offset record:
+/// `Some(0)` when it holds none, `None` when that part is cut short or fails
+/// its checksum.
+#[must_use]
+pub fn decode_offset_generation(bytes: &[u8]) -> Option<u64> {
+    let Some(rest) = bytes
+        .get(OFFSET_RECORD_SIZE..)
+        .filter(|rest| !rest.is_empty())
+    else {
+        return Some(0);
+    };
+    let generation = u64::from_le_bytes(*rest.first_chunk::<GENERATION_SIZE>()?);
+    let stored = rest
+        .get(GENERATION_SIZE..)
+        .and_then(<[u8]>::first_chunk::<CHECKSUM_SIZE>)?;
+    (u64::from_le_bytes(*stored)
+        == calculate_checksum(&bytes[..OFFSET_RECORD_SIZE + GENERATION_SIZE]))
+    .then_some(generation)
+}
+
 /// Decode whatever a consumer-offset file contained.
 ///
 /// A file of exactly one offset predates the checksum and is accepted. A partly
@@ -334,6 +406,28 @@ pub async fn persist_offset(path: &str, offset: u64, persisted: bool) -> Result<
     persist_offset_with_storage(&DiskStorage::default(), path, offset, persisted).await
 }
 
+/// [`persist_offset`] for an external group's offset with the link
+/// generation that stored it, see [`encode_offset_record_with_generation`].
+///
+/// # Errors
+/// The errors of [`persist_offset`].
+pub async fn persist_offset_with_generation(
+    path: &str,
+    offset: u64,
+    generation: u64,
+    persisted: bool,
+) -> Result<(), IggyError> {
+    let record = encode_offset_record_with_generation(offset, generation)
+        .as_ref()
+        .to_vec();
+    let storage = DiskStorage::default();
+    if persisted {
+        replace_file(&storage, path, record, true).await
+    } else {
+        write_in_place(&storage, path, record).await
+    }
+}
+
 /// Persist a consumer offset through the supplied storage backend.
 ///
 /// Uses the same record and replacement policy as [`persist_offset`]. When
@@ -348,7 +442,7 @@ pub async fn persist_offset_with_storage<S: DurableStorage>(
     offset: u64,
     persisted: bool,
 ) -> Result<(), IggyError> {
-    let record = encode_offset_record(offset);
+    let record = encode_offset_record(offset).to_vec();
     if persisted {
         replace_file(storage, path, record, true).await
     } else {
@@ -373,6 +467,11 @@ pub(crate) enum OffsetOpenHint {
 /// history that protects the update.
 /// Records have fixed [`OFFSET_RECORD_SIZE`] length, so overwrites need no
 /// truncation. A size change must use replacement to avoid leaving stale bytes.
+/// A record with a link generation is longer. A shorter one written over it
+/// leaves the old generation behind, which then fails its checksum, so boot
+/// drops the file instead of trusting it. Only a store into a file that boot
+/// could not load writes that way: the generation of a loaded offset never
+/// drops.
 ///
 /// # Errors
 /// The outer error reports directory/open failures before writing begins.
@@ -381,12 +480,13 @@ pub async fn persist_offset_retained(
     offset: u64,
     existing: Option<compio::fs::File>,
 ) -> Result<(io::Result<()>, compio::fs::File), IggyError> {
-    persist_offset_retained_with_hint(path, offset, existing, OffsetOpenHint::OpenFirst).await
+    persist_offset_retained_with_hint(path, offset, 0, existing, OffsetOpenHint::OpenFirst).await
 }
 
 pub(crate) async fn persist_offset_retained_with_hint(
     path: &str,
     offset: u64,
+    generation: u64,
     existing: Option<compio::fs::File>,
     hint: OffsetOpenHint,
 ) -> Result<(io::Result<()>, compio::fs::File), IggyError> {
@@ -395,7 +495,8 @@ pub(crate) async fn persist_offset_retained_with_hint(
     } else {
         open_offset_file_lazy_dir(path, hint).await?
     };
-    let result = file.write_all_at(encode_offset_record(offset), 0).await.0;
+    let record = encode_offset_record_with_generation(offset, generation);
+    let result = file.write_all_at(record, 0).await.0;
     Ok((result, file))
 }
 
@@ -453,10 +554,10 @@ async fn open_offset_file(
     }
 }
 
-async fn write_in_place<S: DurableStorage, const N: usize>(
+async fn write_in_place<S: DurableStorage>(
     storage: &S,
     path: &str,
-    record: [u8; N],
+    record: Vec<u8>,
 ) -> Result<(), IggyError> {
     create_parent_dir_with_storage(storage, path).await?;
     let mut file = storage
@@ -466,7 +567,7 @@ async fn write_in_place<S: DurableStorage, const N: usize>(
     // The open truncates, so the record allocates a block whether or not the
     // file existed. The truncate freed the previous one, which the next sample sees.
     let _charge = DISK_USAGE.charge(OFFSET_FILE_BLOCK_BYTES);
-    file.write(0, record.to_vec())
+    file.write(0, record)
         .await
         .map_err(|_| IggyError::CannotWriteToFile)
 }
@@ -489,13 +590,19 @@ async fn create_parent_dir_with_storage<S: DurableStorage>(
     Ok(())
 }
 
-pub(crate) async fn stage_offset_replacement(path: &str, offset: u64) -> Result<(), IggyError> {
+pub(crate) async fn stage_offset_replacement(
+    path: &str,
+    offset: u64,
+    generation: u64,
+) -> Result<(), IggyError> {
     // Install can remove old files before publishing replacements. Staging
     // must survive a crash regardless of the normal consumer offset durability policy.
     write_replacement(
         &DiskStorage::default(),
         path,
-        encode_offset_record(offset),
+        encode_offset_record_with_generation(offset, generation)
+            .as_ref()
+            .to_vec(),
         true,
     )
     .await
@@ -514,10 +621,10 @@ pub(crate) async fn discard_offset_replacement(path: &str) {
     let _: Option<()> = remove_file(replacement_path(path)).await.ok();
 }
 
-async fn replace_file<S: DurableStorage, const N: usize>(
+async fn replace_file<S: DurableStorage>(
     storage: &S,
     path: &str,
-    record: [u8; N],
+    record: Vec<u8>,
     persisted: bool,
 ) -> Result<(), IggyError> {
     let temporary = write_replacement(storage, path, record, persisted).await?;
@@ -534,10 +641,10 @@ async fn replace_file<S: DurableStorage, const N: usize>(
     Ok(())
 }
 
-async fn write_replacement<S: DurableStorage, const N: usize>(
+async fn write_replacement<S: DurableStorage>(
     storage: &S,
     path: &str,
-    record: [u8; N],
+    record: Vec<u8>,
     persisted: bool,
 ) -> Result<String, IggyError> {
     create_parent_dir_with_storage(storage, path).await?;
@@ -557,7 +664,7 @@ async fn write_replacement<S: DurableStorage, const N: usize>(
         .await
         .map_err(|_| IggyError::CannotOpenConsumerOffsetsFile(path.to_owned()))?;
     let charge = creates.then(|| DISK_USAGE.charge(OFFSET_FILE_BLOCK_BYTES));
-    let written = file.write(0, record.to_vec()).await;
+    let written = file.write(0, record).await;
     drop(charge);
     if written.is_err() {
         // The failed write is the error to report. A failed cleanup adds nothing to it.
@@ -731,7 +838,13 @@ pub(crate) async fn persist_emptied_marker_with_storage<S: DurableStorage>(
     if emptied_at == 0 {
         let _: bool = delete_persisted_offset_with_storage(storage, path).await?;
     } else {
-        replace_file(storage, path, encode_offset_record(emptied_at), true).await?;
+        replace_file(
+            storage,
+            path,
+            encode_offset_record(emptied_at).to_vec(),
+            true,
+        )
+        .await?;
     }
     let parent = Path::new(path).parent().ok_or(IggyError::CannotSyncFile)?;
     storage
@@ -767,6 +880,28 @@ mod tests {
                 checksummed: true
             }
         );
+    }
+
+    #[test]
+    fn given_an_offset_with_and_without_a_link_generation_when_encoding_should_write_the_pinned_bytes()
+     {
+        const OFFSET_RECORD: [u8; OFFSET_RECORD_SIZE] = [
+            114, 0, 0, 0, 0, 0, 0, 0, 37, 248, 24, 237, 184, 214, 215, 244,
+        ];
+        let mut generation_record = OFFSET_RECORD.to_vec();
+        generation_record
+            .extend_from_slice(&[4, 0, 0, 0, 7, 0, 0, 0, 109, 137, 138, 78, 19, 30, 189, 211]);
+
+        assert_eq!(encode_offset_record(114), OFFSET_RECORD);
+        assert_eq!(
+            encode_offset_record_with_generation(114, 0).as_ref(),
+            OFFSET_RECORD
+        );
+        assert_eq!(
+            encode_offset_record_with_generation(114, (7 << 32) | 4).as_ref(),
+            generation_record
+        );
+        assert_eq!(generation_record.len(), GENERATION_OFFSET_RECORD_SIZE);
     }
 
     #[test]
@@ -1103,7 +1238,7 @@ mod tests {
             let path = nested.to_string_lossy().into_owned();
 
             // Missing parent directory: lazy fallback creates parent and writes file.
-            let (result, file) = persist_offset_retained_with_hint(&path, 42, None, hint)
+            let (result, file) = persist_offset_retained_with_hint(&path, 42, 0, None, hint)
                 .await
                 .expect("lazy directory creation succeeds");
             result.expect("first write succeeds");
@@ -1117,7 +1252,7 @@ mod tests {
             );
 
             // Existing file with no cached handle: reopens and overwrites cleanly.
-            let (result, file) = persist_offset_retained_with_hint(&path, 99, None, hint)
+            let (result, file) = persist_offset_retained_with_hint(&path, 99, 0, None, hint)
                 .await
                 .expect("reopen existing file succeeds");
             result.expect("overwrite succeeds");

@@ -23,6 +23,7 @@ use super::{
     retry_checkpoint_bytes,
 };
 use crate::IggyPartition;
+use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::repair_memory::InstallFloor;
 use crate::segment_chain::{ChainRecord, LiveChain, decode_chain};
 use crate::state_transfer::TransferSlot;
@@ -1020,6 +1021,7 @@ where
                         write.kind,
                         write.id,
                         write.value,
+                        write.generation,
                         write.path.clone(),
                     );
                     install.offset_dirs_changed[write.kind.index()] = true;
@@ -1227,13 +1229,15 @@ where
         }
     }
 
-    /// Publish an offset whose file at `path` already holds `value`. An install
-    /// and the boot clamp both end a file write with it.
+    /// Publish an offset whose file at `path` already holds `value` and the
+    /// link `generation`. An install and the boot clamp both end a file write
+    /// with it.
     pub(crate) fn publish_persisted_offset(
         &self,
         kind: ConsumerKind,
         id: u32,
         value: u64,
+        generation: u64,
         path: String,
     ) {
         let entry = ConsumerOffset::new(kind, id, value, path);
@@ -1253,9 +1257,15 @@ where
             // Recorded below: the durable table is the only store of an external offset.
             ConsumerKind::ExternalGroup => {}
         }
-        let _: bool = self
-            .durable_consumer_offsets
-            .record_explicit(kind, id, value, value);
+        let _: bool = self.durable_consumer_offsets.record_state(
+            kind,
+            id,
+            DurableOffsetState {
+                committed_offset: value,
+                persisted_high_water: value,
+                generation,
+            },
+        );
         self.consumer_offset_capacity_for(kind).clear_stranded(id);
     }
 

@@ -27,16 +27,18 @@
 
 use std::collections::VecDeque;
 
-use peer_link::{FetchStart, FetchedPartition};
+use peer_link::{FetchStart, FetchedPartition, PeerSession};
 
 /// What came back for one read of the pipeline.
 #[derive(Debug)]
 pub enum Answer {
     /// `waited` says that the read waited out its wait, rather than
-    /// returning with the messages of another partition.
+    /// returning with the messages of another partition. `session` is the
+    /// link session that the answer came in.
     Fetched {
-        fetched: FetchedPartition,
+        fetched: Box<FetchedPartition>,
         waited: bool,
+        session: PeerSession,
     },
     /// The link could not read.
     Failed,

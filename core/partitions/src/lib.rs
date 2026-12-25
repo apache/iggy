@@ -50,6 +50,7 @@ pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
+pub mod link_trim;
 mod linked_append;
 pub use linked_append::{
     LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
@@ -212,9 +213,9 @@ pub use iggy_index_writer::IggyIndexWriter;
 pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
     BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
-    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
-    PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
-    UploadDemand, copy_has_prior_life,
+    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHold, LinkHoldCap,
+    LocalEnvelope, PartitionSizeBudget, PrimaryTenure, RetirementDebtStatus, RetirementSlice,
+    SegmentRemoval, TenureReading, UploadDemand, copy_has_prior_life, partition_size_budget,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;
@@ -330,6 +331,9 @@ pub struct RetainedPartitionState {
     pub consumer_group_offsets: Vec<(u32, u64)>,
     /// Durable offsets of external groups, as `(group id, offset)`.
     pub external_group_offsets: Vec<(u32, u64)>,
+    /// The link generations stored with those offsets, as `(group id,
+    /// generation)`, for the groups that have one.
+    pub link_generations: Vec<(u32, u64)>,
     pub(crate) emptied_at: u64,
     pub(crate) consumer_group_owners:
         std::collections::BTreeMap<u64, iggy_partition::InstalledConsumerGroupOwner>,

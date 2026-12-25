@@ -38,7 +38,7 @@ use iggy_binary_protocol::responses::messages::partition_route::{
     PartitionEpochRouteResponse, PartitionRouteResponse,
 };
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
-use iggy_binary_protocol::version::ROUTES_BY_EPOCH;
+use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, ROUTES_BY_EPOCH};
 use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireDecode, WireEncode, WireError};
 use iggy_common::{ClusterNodeRole, IggyError};
 use server_common::MESSAGE_ALIGN;
@@ -177,8 +177,42 @@ pub struct PartitionTarget {
     /// The partition history the request is for. `None` takes the history
     /// the partition has now.
     pub incarnation: Option<u64>,
-    /// The consumer group owner generation, zero without a group.
-    pub owner_generation: u64,
+    /// What the request names in its owner generation.
+    pub generation: TargetGeneration,
+}
+
+/// The generation that a partition request names in the owner generation
+/// of its header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TargetGeneration {
+    /// None: the field is zero.
+    #[default]
+    None,
+    /// The owner generation of a consumer group.
+    Owner(u64),
+    /// The link generation that a store of an external group's offset
+    /// names. It goes out only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later, and as zero to an earlier one,
+    /// which refuses such a store unless the field is zero.
+    Link(u64),
+}
+
+impl TargetGeneration {
+    /// The owner generation that the request carries to a node bound at
+    /// `protocol`.
+    const fn at(self, protocol: u32) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Owner(generation) => generation,
+            Self::Link(generation) => {
+                if protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL {
+                    generation
+                } else {
+                    0
+                }
+            }
+        }
+    }
 }
 
 impl PeerLink {
@@ -902,14 +936,18 @@ impl PeerLink {
             let session = self.inner.session.borrow();
             (session.fence(), session.metadata_watermark())
         };
-        let context = PartitionContext {
-            incarnation: target.incarnation.unwrap_or(route.incarnation),
-            owner_generation: target.owner_generation,
-            metadata_op,
+        let reply = match self.connection(&node).await {
+            Ok(connection) => {
+                let context = PartitionContext {
+                    incarnation: target.incarnation.unwrap_or(route.incarnation),
+                    owner_generation: target.generation.at(connection.bound().protocol),
+                    metadata_op,
+                };
+                self.request_on((&node, &connection), code, context, request, deadline)
+                    .await
+            }
+            Err(error) => Err(error),
         };
-        let reply = self
-            .node_request(&node, code, context, request, deadline)
-            .await;
         if let Err(error) = &reply {
             self.note_partition_error(&target.key, fence, route, error);
         }

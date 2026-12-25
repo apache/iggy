@@ -527,6 +527,11 @@ where
                 && operation == Operation::StoreConsumerOffset
                 && is_auto_commit_client(client_id);
         }
+        // A link names its generation on each store of its position, which
+        // `Self::is_stale_link_store` judges.
+        if kind == ConsumerKind::ExternalGroup {
+            return operation == Operation::StoreConsumerOffset || owner_generation == 0;
+        }
         if kind != ConsumerKind::ConsumerGroup {
             return owner_generation == 0;
         }
@@ -546,6 +551,23 @@ where
                     && is_auto_commit_client(client_id)))
             && (is_auto_commit_client(client_id)
                 || (owner.client_id == client_id && owner.session == session))
+    }
+
+    /// Whether `header` stores the offset of external group `consumer_id` for
+    /// an older link generation than the one that stored its offset. Such a
+    /// store comes from a shadow primary that a view change deposed after it
+    /// decided the store, and would move the position of its link back.
+    pub(super) fn is_stale_link_store(
+        &self,
+        kind: ConsumerKind,
+        consumer_id: u32,
+        header: &RoutedRequestHeader,
+    ) -> bool {
+        kind == ConsumerKind::ExternalGroup
+            && header.operation == Operation::StoreConsumerOffset
+            && !is_auto_commit_client(header.client)
+            && header.owner_generation != IMPORTED_OFFSET_GENERATION
+            && header.owner_generation < self.durable_consumer_offsets.link_generation(consumer_id)
     }
 
     /// Judges the installed owner, not the one metadata names: a successor

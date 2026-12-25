@@ -38,12 +38,12 @@ mod settings;
 mod transport;
 mod wire;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[expect(
     clippy::shadow_unrelated,
     reason = "the scripted peer reuses names at each protocol step"
 )]
-mod testing;
+pub mod testing;
 #[cfg(test)]
 #[expect(
     unused_results,
@@ -55,7 +55,7 @@ mod tests;
 pub use assemble::{AssembleError, BatchAssembler};
 pub use error::{LinkError, SettingsError};
 pub use fetch::{FetchRequest, FetchStart, FetchTarget, FetchedBatch, FetchedPartition};
-pub use link::{PartitionTarget, PeerLink, PeerNode, ReplySource};
+pub use link::{PartitionTarget, PeerLink, PeerNode, ReplySource, TargetGeneration};
 pub use routes::{PartitionKey, PartitionRoute};
 pub use session::PeerSession;
 pub use settings::{PeerLinkSettings, PeerTlsSettings};

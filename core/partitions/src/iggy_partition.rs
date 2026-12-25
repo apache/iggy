@@ -21,6 +21,7 @@ use crate::consumer_offset_capacity::{
 use crate::journal::{PartitionJournal, PartitionJournalMemStorage, RetainedBatchMeta};
 use crate::log::JournalInfo;
 use crate::log::SegmentedLog;
+use crate::migration_import::IMPORTED_OFFSET_GENERATION;
 use crate::object_delete::{RetiredSegment, RetiredSegments};
 use crate::persistence::PartitionPersistence;
 
@@ -816,9 +817,28 @@ struct ConsumerOffsetPlan {
 
 #[derive(Clone, Copy)]
 enum ConsumerOffsetAction {
-    Ready(ConsumerOffsetEffect),
-    Write { offset: u64, fold_max: bool },
+    /// No file changes, and the offset is left in this state. The plan's
+    /// `pending` completes the effect, so the commit phase that holds a plan
+    /// inline in the partition does not carry it twice.
+    Ready(Option<DurableOffsetState>),
+    Write {
+        offset: u64,
+        fold_max: bool,
+    },
     Delete,
+}
+
+impl ConsumerOffsetPlan {
+    /// The effect of a plan that changes no file.
+    const fn ready_effect(&self) -> Option<ConsumerOffsetEffect> {
+        match self.action {
+            ConsumerOffsetAction::Ready(state) => Some(ConsumerOffsetEffect {
+                pending: self.pending,
+                state,
+            }),
+            ConsumerOffsetAction::Write { .. } | ConsumerOffsetAction::Delete => None,
+        }
+    }
 }
 
 /// Selected headers and replies remain in their original owners until all
@@ -938,6 +958,8 @@ struct PendingPartitionMaintenance {
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
+    /// What the peers of a `geo_link` topic hold of the queued removal.
+    retention_hold: Option<LinkHold>,
     removing: Option<Segment>,
     /// The trim point the removal appends before it unlinks.
     removal_trim: Option<u64>,
@@ -955,6 +977,7 @@ impl PendingPartitionMaintenance {
         shutdown_drain: None,
         checkpoint: None,
         retention: None,
+        retention_hold: None,
         removing: None,
         removal_trim: None,
         eviction: None,
@@ -973,6 +996,7 @@ impl PendingPartitionMaintenance {
             shutdown_drain,
             checkpoint,
             retention,
+            retention_hold,
             removing,
             removal_trim,
             eviction,
@@ -986,6 +1010,7 @@ impl PendingPartitionMaintenance {
             && shutdown_drain.is_none()
             && checkpoint.is_none()
             && retention.is_none()
+            && retention_hold.is_none()
             && removing.is_none()
             && removal_trim.is_none()
             && eviction.is_none()
@@ -1000,6 +1025,14 @@ impl PendingPartitionMaintenance {
 struct LazyMaintenance(Option<Box<PendingPartitionMaintenance>>);
 
 impl LazyMaintenance {
+    /// Drop the queued removal and its hold. An idle state stays unboxed.
+    fn clear_retention(&mut self) {
+        if let Some(maintenance) = self.0.as_deref_mut() {
+            maintenance.retention = None;
+            maintenance.retention_hold = None;
+        }
+    }
+
     fn release_if_idle(&mut self) {
         if self
             .0
@@ -1495,6 +1528,7 @@ fn consumer_offset_effect(
     tracked: Option<DurableOffsetState>,
     persisted_high_water: u64,
 ) -> ConsumerOffsetEffect {
+    let generation = stored_link_generation(pending, tracked);
     let state = match pending.mutation {
         PendingConsumerOffsetMutation::Upsert(offset) if pending.auto_commit => {
             Some(DurableOffsetState {
@@ -1504,15 +1538,48 @@ fn consumer_offset_effect(
                 persisted_high_water: tracked.map_or(persisted_high_water, |state| {
                     state.persisted_high_water.max(persisted_high_water)
                 }),
+                generation,
             })
         }
         PendingConsumerOffsetMutation::Upsert(offset) => Some(DurableOffsetState {
             committed_offset: offset,
             persisted_high_water,
+            generation,
         }),
         PendingConsumerOffsetMutation::Delete => None,
     };
     ConsumerOffsetEffect { pending, state }
+}
+
+/// The link generation an external group's offset keeps after `pending`.
+/// Only a client's store names one: an auto-commit or an import keeps the
+/// generation that the offset had.
+fn stored_link_generation(
+    pending: PendingConsumerOffsetCommit,
+    tracked: Option<DurableOffsetState>,
+) -> u64 {
+    if pending.kind != ConsumerKind::ExternalGroup {
+        0
+    } else if pending.auto_commit || pending.owner_generation == IMPORTED_OFFSET_GENERATION {
+        tracked.map_or(0, |state| state.generation)
+    } else {
+        pending.owner_generation
+    }
+}
+
+/// Whether `pending` stores an external group's offset for a link generation
+/// older than the one that stored the offset it would replace. A shadow
+/// primary that a view change deposed can still have such a store on its way,
+/// and applied it would move the position of the link back.
+fn is_stale_link_store(
+    pending: PendingConsumerOffsetCommit,
+    tracked: Option<DurableOffsetState>,
+) -> bool {
+    matches!(pending.mutation, PendingConsumerOffsetMutation::Upsert(_))
+        && pending.kind == ConsumerKind::ExternalGroup
+        && !pending.auto_commit
+        && pending.owner_generation != IMPORTED_OFFSET_GENERATION
+        && tracked.is_some_and(|state| pending.owner_generation < state.generation)
 }
 
 /// Match a retransmit against immutable, validated journal bytes. Only the view
@@ -1981,6 +2048,7 @@ mod checkpoint_policy;
 mod link_hold;
 mod primary_tenure;
 mod quiet;
+mod size_budget;
 #[cfg(test)]
 pub mod tests;
 
@@ -1990,5 +2058,6 @@ pub use uploads::UploadDemand;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
-pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
+pub use link_hold::{HeldRetention, HoldEffect, LinkHold, LinkHoldCap};
 pub use replication::{ReplicatedOperation, checked_batch_last_offset};
+pub use size_budget::{PartitionSizeBudget, partition_size_budget};

@@ -31,7 +31,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
 use crate::offset_storage::{
-    OffsetRecord, decode_offset_record, offset_replacement_id, persist_emptied_marker_with_storage,
+    OffsetRecord, decode_offset_generation, decode_offset_record, offset_replacement_id,
+    persist_emptied_marker_with_storage,
 };
 use futures::StreamExt;
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
@@ -52,10 +53,14 @@ pub struct RecoveredOffsets<T> {
     /// unlinked; each keeps its capacity slot until the file is updated or
     /// deleted.
     pub stranded_ids: Vec<u32>,
+    /// The external groups whose file holds a link generation, as
+    /// `(group id, generation)`.
+    pub link_generations: Vec<(u32, u64)>,
 }
 
 enum OffsetFileLoad {
-    Loaded(AtomicU64),
+    /// The offset, and the link generation stored with it, `0` for none.
+    Loaded(AtomicU64, u64),
     Removed,
     Stranded,
 }
@@ -65,6 +70,7 @@ impl<T> Default for RecoveredOffsets<T> {
         Self {
             entries: Vec::new(),
             stranded_ids: Vec::new(),
+            link_generations: Vec::new(),
         }
     }
 }
@@ -140,8 +146,8 @@ pub async fn load_emptied_marker_with_storage<S: DurableStorage>(
     {
         return Ok(0);
     }
-    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL).await? {
-        OffsetFileLoad::Loaded(op) => Ok(op.into_inner()),
+    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL, false).await? {
+        OffsetFileLoad::Loaded(op, _) => Ok(op.into_inner()),
         OffsetFileLoad::Removed => Ok(0),
         OffsetFileLoad::Stranded => persist_emptied_marker_with_storage(storage, path, 0)
             .await
@@ -197,8 +203,15 @@ async fn load_offsets<S: DurableStorage, T>(
             error!(?kind, name, "invalid consumer offset path");
             continue;
         };
-        let offset = match read_offset_file(storage, &path, offset_kind_label(kind)).await? {
-            OffsetFileLoad::Loaded(offset) => offset,
+        let linked = kind == ConsumerKind::ExternalGroup;
+        let offset = match read_offset_file(storage, &path, offset_kind_label(kind), linked).await?
+        {
+            OffsetFileLoad::Loaded(offset, generation) => {
+                if generation != 0 {
+                    recovered.link_generations.push((consumer_id, generation));
+                }
+                offset
+            }
             OffsetFileLoad::Removed => continue,
             OffsetFileLoad::Stranded => {
                 recovered.stranded_ids.push(consumer_id);
@@ -243,6 +256,7 @@ async fn read_offset_file<S: DurableStorage>(
     storage: &S,
     path: &str,
     offset_kind: &'static str,
+    linked: bool,
 ) -> Result<OffsetFileLoad, IggyError> {
     let bytes = match async {
         // Read-only, but a skipped record rewinds its consumer, so it counts
@@ -276,7 +290,22 @@ async fn read_offset_file<S: DurableStorage>(
         }
     };
     Ok(match decode_offset_record(&bytes) {
-        OffsetRecord::Value { offset, .. } => OffsetFileLoad::Loaded(AtomicU64::new(offset)),
+        OffsetRecord::Value { offset, .. } if !linked => {
+            OffsetFileLoad::Loaded(AtomicU64::new(offset), 0)
+        }
+        // A damaged generation could let a deposed shadow primary move the
+        // position of its link back, so the offset goes with it.
+        OffsetRecord::Value { offset, .. } => {
+            if let Some(generation) = decode_offset_generation(&bytes) {
+                OffsetFileLoad::Loaded(AtomicU64::new(offset), generation)
+            } else {
+                error!(
+                    "{COMPONENT} - {offset_kind} file holds a damaged link generation \
+                     (offset: {offset}), path: {path}, removing it."
+                );
+                remove_invalid_offset_file(storage, path, offset_kind).await
+            }
+        }
         OffsetRecord::Torn => {
             warn!(
                 "{COMPONENT} - failed to read {offset_kind} from file (truncated), \

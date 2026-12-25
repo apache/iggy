@@ -22,8 +22,8 @@ use iggy_binary_protocol::WireError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssembleError {
     /// The record after a held piece is neither the rest of its batch nor the
-    /// next batch, so the peer no longer has the rest. The held piece ended
-    /// before `expected`, and the assembler dropped it.
+    /// next batch. The held piece ended before `expected`, and the assembler
+    /// dropped it.
     #[error(
         "the record at offset {found} does not follow the held one, which ends before {expected}"
     )]
@@ -32,6 +32,20 @@ pub enum AssembleError {
         expected: u64,
         /// The first offset in the next record.
         found: u64,
+    },
+    /// An empty read reached the peer's end while a piece was held, which
+    /// the read that cut the piece had not, so the peer may no longer have
+    /// the rest. The held piece ended before `held_end`, and the assembler
+    /// dropped it.
+    #[error(
+        "an empty read reached the end of the peer, the next read starting at {next_offset}, \
+         while the piece held there ends before {held_end}"
+    )]
+    EndReachedWhileHeld {
+        /// The first offset after the held piece.
+        held_end: u64,
+        /// Where the next read starts after the empty read.
+        next_offset: u64,
     },
     /// The pieces failed wire-format validation while being joined.
     #[error("the pieces of a batch do not join: {0}")]
@@ -48,7 +62,9 @@ pub enum AssembleError {
 /// committed message (`FetchedPartition::tail_may_be_cut`). The assembler
 /// holds such a record until the next reply shows whether the rest follows.
 /// That reply comes at once, because the messages after the cut exist. A read
-/// that reached the last committed message holds nothing back.
+/// that reached the last committed message holds nothing back. An empty read
+/// that reaches the peer's end never releases the held record: the peer's
+/// end moved back to it or below, so the peer lost or replaced the batch.
 #[derive(Debug, Default)]
 pub struct BatchAssembler {
     held: Option<FetchedBatch>,
@@ -85,7 +101,8 @@ impl BatchAssembler {
     /// it apart.
     ///
     /// # Errors
-    /// Returns [`AssembleError::Discontinuity`] when the held piece cannot be
+    /// Returns [`AssembleError::Discontinuity`] or
+    /// [`AssembleError::EndReachedWhileHeld`] when the held piece cannot be
     /// completed, and drops it. The records of `partition` are dropped too,
     /// so the caller fetches again from the offset it chooses.
     pub fn push(
@@ -101,7 +118,15 @@ impl BatchAssembler {
             if partition.reached_end()
                 && let Some(held) = self.held.take()
             {
-                whole.push(held);
+                // The read that held the record stopped before the peer's
+                // last committed message. An end at or below the record now
+                // means the peer moved back, and a log restored from an older
+                // state can end there with other batches, so nothing proves
+                // the record whole.
+                return Err(AssembleError::EndReachedWhileHeld {
+                    held_end: held.end_offset(),
+                    next_offset: partition.next_offset,
+                });
             }
             return Ok(());
         }
@@ -263,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_held_batch_when_an_empty_read_reaches_the_end_should_release_it() {
+    fn given_a_held_piece_when_the_peers_end_moves_back_to_it_should_drop_it_and_report_the_gap() {
         let mut assembler = BatchAssembler::new();
         let mut whole = Vec::new();
         assembler
@@ -275,11 +300,53 @@ mod tests {
         assembler
             .push(partition_of(Vec::new(), 5, 1), &mut whole)
             .unwrap();
-        assert!(whole.is_empty());
-        assembler
+        assert!(assembler.held().is_some());
+
+        let error = assembler
             .push(partition_of(Vec::new(), 0, 1), &mut whole)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            AssembleError::EndReachedWhileHeld {
+                held_end: 1,
+                next_offset: 1
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "an empty read reached the end of the peer, the next read starting at 1, while the \
+             piece held there ends before 1"
+        );
+        assert!(assembler.held().is_none());
+        assert!(whole.is_empty());
+    }
+
+    #[test]
+    fn given_a_held_piece_when_an_empty_read_reaches_an_end_past_it_should_drop_it_and_report_the_gap()
+     {
+        let mut assembler = BatchAssembler::new();
+        let mut whole = Vec::new();
+        assembler
+            .push(
+                partition_of(vec![fetched_batch(0, 0, &["a"])], 5, 1),
+                &mut whole,
+            )
             .unwrap();
-        assert_eq!(whole.len(), 1);
+
+        let error = assembler
+            .push(partition_of(Vec::new(), 5, 6), &mut whole)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            AssembleError::EndReachedWhileHeld {
+                held_end: 1,
+                next_offset: 6
+            }
+        );
+        assert!(assembler.held().is_none());
+        assert!(whole.is_empty());
     }
 
     #[test]

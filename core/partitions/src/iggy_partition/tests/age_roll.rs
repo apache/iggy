@@ -353,6 +353,7 @@ async fn given_an_installed_aged_segment_when_replicating_on_should_roll_where_t
         &body,
     );
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

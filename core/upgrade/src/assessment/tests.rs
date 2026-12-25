@@ -1208,6 +1208,36 @@ fn given_an_unreadable_partition_checkpoint_when_planning_a_restart_should_refus
 }
 
 #[test]
+fn given_a_source_that_writes_link_generations_when_the_target_cannot_read_them_should_refuse_a_restart()
+ {
+    let source = wire_key(15);
+    let target = wire_key(16);
+    let mut identities = historical_identities().unwrap();
+    let origin = identities
+        .iter_mut()
+        .find(|identity| identity.key == source)
+        .unwrap();
+    origin.checkpoints.linked = 13;
+    let matrix = SupportMatrix::new(
+        vec![step(
+            source.clone(),
+            target.clone(),
+            StepMode::CoordinatedRestart,
+            true,
+        )],
+        identities,
+    )
+    .unwrap();
+    let request = request(target, &[StepMode::CoordinatedRestart]);
+    let search = matrix.routes(&source, &request.target, &request.profile);
+    assert_eq!(search.feasible, Vec::<Route>::new());
+    assert_eq!(
+        search.refused[0].reason,
+        RouteRefusal::PersistedFormatChanged
+    );
+}
+
+#[test]
 fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
     let source = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
     let target = ReleaseKey::parse("0.10.1-edge.12", 18).unwrap();
@@ -1249,14 +1279,15 @@ fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordina
 fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence()
 {
     let matrix = compiled_matrix().unwrap();
-    let candidate = ReleaseKey::parse("0.10.1-edge.16", 23).unwrap();
-    for edge in [4, 11, 12, 13, 14, 15] {
+    let candidate = ReleaseKey::parse("0.10.1-edge.18", 25).unwrap();
+    for edge in [4, 11, 12, 13, 14, 15, 16] {
         let wire = match edge {
             4 => 17,
             11 | 12 => 18,
             13 => 19,
             14 => 20,
             15 => 21,
+            16 => 22,
             _ => unreachable!(),
         };
         let source = ReleaseKey::parse(&format!("0.10.1-edge.{edge}"), wire).unwrap();
@@ -1271,7 +1302,7 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
             panic!("missing evidence for {source}");
         };
         let expected = format!(
-            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks"
+            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_18_wire_25_should_reopen_all_three_disks"
         );
         assert!(evidence.contains(&expected), "{source}: {evidence:?}");
         assert_eq!(

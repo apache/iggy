@@ -572,7 +572,9 @@ fn mode_refusal(
             if from.client_table_magic != to.client_table_magic
                 || from.state_manifest_magic != to.state_manifest_magic
                 || !to.checkpoints.reads(from.checkpoints.written)
-                || (level.0 > 1 && !to.checkpoints.reads(from.checkpoints.activated)) =>
+                || (level.0 > 1 && !to.checkpoints.reads(from.checkpoints.activated))
+                || (from.checkpoints.linked != 0
+                    && !to.checkpoints.reads(from.checkpoints.linked)) =>
         {
             Some(RouteRefusal::PersistedFormatChanged)
         }

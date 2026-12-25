@@ -22,7 +22,7 @@
 use std::time::{Duration, Instant};
 
 use partitions::LinkedAppendError;
-use peer_link::{BatchAssembler, FetchedBatch, FetchedPartition, LinkError};
+use peer_link::{BatchAssembler, FetchedBatch, FetchedPartition, LinkError, PeerSession};
 
 use super::HandoverStop;
 
@@ -198,6 +198,9 @@ struct ProvenGap {
 #[derive(Debug, Default)]
 pub struct PartitionFollow {
     assembler: BatchAssembler,
+    /// The link session of the last answer, the one that a piece the
+    /// assembler holds came in.
+    session: Option<PeerSession>,
     gap: Option<ProvenGap>,
     state: Option<PullState>,
     failures: u32,
@@ -216,6 +219,7 @@ impl PartitionFollow {
     pub const fn new() -> Self {
         Self {
             assembler: BatchAssembler::new(),
+            session: None,
             gap: None,
             state: None,
             failures: 0,
@@ -379,8 +383,19 @@ impl PartitionFollow {
         self.state = Some(PullState::CatchingUp);
     }
 
+    /// An answer came in the link session `session`. A new session can
+    /// reach another node of the origin, whose log need not hold the rest of
+    /// a batch that the old one cut, so a piece held from another session
+    /// is dropped and the next read starts at the shadow's next offset.
+    pub fn on_session(&mut self, session: PeerSession) {
+        if self.session.replace(session) != Some(session) {
+            let _: Option<FetchedBatch> = self.assembler.reset();
+        }
+    }
+
     /// The whole fetch failed before any partition was read.
-    pub const fn on_link_failed(&mut self) -> NextRead {
+    pub fn on_link_failed(&mut self) -> NextRead {
+        let _: Option<FetchedBatch> = self.assembler.reset();
         self.failures = self.failures.saturating_add(1);
         self.state = Some(PullState::WaitingForLink);
         NextRead::AfterBackoff
@@ -573,13 +588,28 @@ impl Skips {
     }
 }
 
+/// How long the link leaves a stored offset that did not move before it
+/// stores it again, so that a late store of a replica that no longer leads
+/// cannot hold the origin's position down. Far above `position_interval`:
+/// each idle partition costs the origin one replicated store per period.
+const POSITION_REFRESH: Duration = Duration::from_secs(30);
+
+/// How often the link warns at most while the origin refuses the stores of
+/// one partition's position for their link generation.
+const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
+
 /// When the link stores the shadow's committed offset on the origin: once
-/// per `interval` at most, only when it moved, one store at a time.
+/// per `interval` at most, one store at a time, and only when it moved or
+/// when [`POSITION_REFRESH`] passed since the last try. After a store that
+/// the origin refused for its link generation, the wait doubles with each
+/// refusal in a row, up to [`POSITION_REFRESH`].
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,
     storing: bool,
     last_attempt: Option<Instant>,
+    refusals: u32,
+    refusal_warned: Option<Instant>,
 }
 
 impl PositionPacer {
@@ -588,11 +618,16 @@ impl PositionPacer {
     /// [`Self::on_stored`] or [`Self::on_failed`] ends.
     pub fn due(&mut self, committed_next: u64, now: Instant, interval: Duration) -> Option<u64> {
         let offset = committed_next.checked_sub(1)?;
+        let wait = if self.stored == Some(offset) {
+            interval.max(POSITION_REFRESH)
+        } else {
+            interval
+        }
+        .max(self.refused_wait(interval));
         if self.storing
-            || self.stored == Some(offset)
             || self
                 .last_attempt
-                .is_some_and(|last| now.saturating_duration_since(last) < interval)
+                .is_some_and(|last| now.saturating_duration_since(last) < wait)
         {
             return None;
         }
@@ -604,10 +639,37 @@ impl PositionPacer {
     pub const fn on_stored(&mut self, offset: u64) {
         self.storing = false;
         self.stored = Some(offset);
+        self.refusals = 0;
+        self.refusal_warned = None;
     }
 
     pub const fn on_failed(&mut self) {
         self.storing = false;
+    }
+
+    /// The origin refused the store for its link generation at `now`.
+    /// `true` when the link should warn of it: on the first refusal, and
+    /// again once [`REFUSAL_WARNING_INTERVAL`] passed since it last did.
+    pub fn on_refused(&mut self, now: Instant) -> bool {
+        self.storing = false;
+        self.refusals = self.refusals.saturating_add(1);
+        let warns = self
+            .refusal_warned
+            .is_none_or(|warned| now.saturating_duration_since(warned) >= REFUSAL_WARNING_INTERVAL);
+        if warns {
+            self.refusal_warned = Some(now);
+        }
+        warns
+    }
+
+    fn refused_wait(&self, interval: Duration) -> Duration {
+        if self.refusals == 0 {
+            return Duration::ZERO;
+        }
+        let doublings = self.refusals.min(u32::BITS - 1);
+        interval
+            .saturating_mul(1 << doublings)
+            .min(POSITION_REFRESH.max(interval))
     }
 
     /// The last offset the origin took.

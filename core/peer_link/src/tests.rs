@@ -18,13 +18,14 @@
 use crate::testing::{Answer, FakePeer, Request, TEST_PARTITION, TEST_USER, batch_record, roster};
 use crate::{
     BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedBatch, LinkError, PartitionKey,
-    PartitionTarget, PeerLink, PeerLinkSettings, PeerTlsSettings,
+    PartitionTarget, PeerLink, PeerLinkSettings, PeerTlsSettings, TargetGeneration,
 };
 use bytes::{BufMut, BytesMut};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
     GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_GEO_POSITIONS_CODE,
     GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_STREAMS_CODE, PING_CODE,
+    STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{EvictionReason, HEADER_SIZE, Operation};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
@@ -42,6 +43,7 @@ use iggy_binary_protocol::responses::system::get_cluster_metadata::{
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
 use iggy_binary_protocol::version::{
     IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, ROUTES_BY_EPOCH,
+    SUPERVISED_MIGRATION_PROTOCOL,
 };
 use iggy_binary_protocol::{
     ClientVersionInfo, PartitionContext, WireConsumer, WireDecode, WireEncode, WireError,
@@ -1005,7 +1007,7 @@ async fn given_a_moved_primary_when_it_refuses_once_should_reconfirm_the_same_ep
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
+        generation: TargetGeneration::None,
     };
     let answer: Text = link
         .call_partition(GET_CONSUMER_OFFSET_CODE, &target, &text("ask"))
@@ -1046,7 +1048,7 @@ async fn given_an_unknown_primary_after_retries_when_the_roster_stalls_should_ke
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
+        generation: TargetGeneration::None,
     };
     let result = compio::time::timeout(
         Duration::from_millis(1400),
@@ -1087,7 +1089,7 @@ async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_i
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
+        generation: TargetGeneration::None,
     };
 
     let before: Text = link
@@ -2046,4 +2048,67 @@ async fn given_a_peer_with_a_lower_protocol_when_reconnecting_should_bind_again_
     );
     assert_eq!(link.partition_route(&partition(0)).await.unwrap().view, 3);
     assert!(peer.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).is_empty());
+}
+
+#[compio::test]
+async fn given_nodes_bound_at_two_protocols_when_storing_a_link_position_should_name_the_generation_only_to_the_newer()
+ {
+    const GENERATION: u64 = (3 << 32) | 2;
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    // Partition 0 is led by replica 0, which binds at this build's protocol,
+    // and partition 1 by replica 1, which binds at 0.12.7.
+    let node = |legacy: bool| {
+        let listed = Rc::clone(&addresses);
+        move |request: &Request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+            GET_PARTITION_EPOCH_ROUTE_CODE => {
+                let query = GetPartitionRouteRequest::decode_from(&request.payload).unwrap();
+                Some(epoch_route(0, 1, u8::try_from(query.partition_id).unwrap()))
+            }
+            BIND_SESSION_CODE if legacy => Some(Answer::Payload(
+                LoginRegisterResponse {
+                    user_id: TEST_USER,
+                    session: request.header.session,
+                    server_protocol_version: SUPERVISED_MIGRATION_PROTOCOL,
+                    server_version: WireName::new("legacy").unwrap(),
+                }
+                .to_bytes()
+                .to_vec(),
+            )),
+            _ if request.header.operation == Operation::StoreConsumerOffset => {
+                Some(Answer::Payload(Vec::new()))
+            }
+            _ => None,
+        }
+    };
+    let current = FakePeer::start(node(false)).await;
+    let legacy = FakePeer::start(node(true)).await;
+    addresses
+        .borrow_mut()
+        .extend([current.address, legacy.address]);
+    let link = link_to(&current);
+
+    for partition_id in [0, 1] {
+        let target = PartitionTarget {
+            key: partition(partition_id),
+            incarnation: None,
+            generation: TargetGeneration::Link(GENERATION),
+        };
+        link.send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &text("offset"))
+            .await
+            .unwrap();
+    }
+
+    let generations = |peer: &FakePeer| -> Vec<u64> {
+        peer.with_operation(Operation::StoreConsumerOffset)
+            .iter()
+            .map(|request| request.header.owner_generation)
+            .collect()
+    };
+    assert_eq!(generations(&current), [GENERATION]);
+    assert_eq!(
+        generations(&legacy),
+        [0],
+        "a node on 0.12.7 refuses an external group store that names a generation"
+    );
 }

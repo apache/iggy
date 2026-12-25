@@ -3169,6 +3169,9 @@ mod placed_batches_tests;
 mod linked_append_tests;
 
 #[cfg(test)]
+mod link_hold_truncate_tests;
+
+#[cfg(test)]
 mod geo_tests;
 
 #[cfg(test)]

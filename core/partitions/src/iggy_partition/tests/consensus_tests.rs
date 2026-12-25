@@ -560,6 +560,7 @@ async fn given_an_acked_op_above_the_known_commit_when_installing_a_lower_offer_
         .await
         .unwrap();
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         dedup_capacity: consensus::CLIENTS_TABLE_MAX,
         required_metadata_frontier: 0,

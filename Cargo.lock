@@ -6252,7 +6252,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_binary_protocol"
-version = "0.12.1-edge.9"
+version = "0.12.1-edge.10"
 dependencies = [
  "aligned-vec",
  "bytemuck",
@@ -10387,7 +10387,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.16"
+version = "0.10.1-edge.18"
 dependencies = [
  "ahash",
  "arc-swap",

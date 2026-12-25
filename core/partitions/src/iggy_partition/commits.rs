@@ -238,7 +238,7 @@ where
             return Ok(CommitStep::Progress);
         }
         let first_plan = self.plan_committed_offset(&next_header, commit)?;
-        if let ConsumerOffsetAction::Ready(effect) = first_plan.action {
+        if let Some(effect) = first_plan.ready_effect() {
             self.accept_committed_offset_effect(&first_plan, effect)?;
         } else {
             let mut batch = Vec::new();

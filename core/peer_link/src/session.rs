@@ -56,6 +56,11 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) const fn new(client_id: u128, session: u64) -> Self {
+        Self { client_id, session }
+    }
+
     /// The metadata op that registered the session. The peer had committed
     /// every older op by then.
     #[must_use]
