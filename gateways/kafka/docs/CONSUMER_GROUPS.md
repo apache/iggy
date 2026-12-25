@@ -188,6 +188,11 @@ before the deletion began. So a commit lands whole before the deletion or whole 
 member subscribes to a topic between the check of `OffsetDelete` and its deletions. If one of those
 commits still runs at the deadline of the deletion, the deletion answers 14.
 
+Only the gateway that deletes a group knows of the deletion, and it forgets it when it restarts. So
+Iggy also refuses each offset of a group that it still deletes. Another gateway, and one that
+restarted, then answers such a commit with 14 too. A retry after the deletion creates the Iggy group
+again and stores the offset.
+
 `DeleteGroups` and `OffsetDelete` give up at 25 seconds on a connection where no member heartbeats,
 as on an admin client's. A deletion can list every topic, which takes longer than the offset
 deadline. On a connection where a member heartbeats, they give up at the offset deadline.
