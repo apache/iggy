@@ -132,7 +132,7 @@ struct MigrateArguments {
     /// Retain the source before a grant, even when the destination is unavailable.
     #[arg(long, conflicts_with = "discard_revocation")]
     abort: bool,
-    /// Discard a pending destination revocation that can never be delivered: the destination was wiped or rebuilt, or its close can no longer be found.
+    /// Discard a pending destination revocation that can never be delivered: the destination was wiped or rebuilt, or it has no record of the close.
     #[arg(long)]
     discard_revocation: bool,
 }

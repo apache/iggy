@@ -75,6 +75,11 @@ pub(super) trait World {
         Ok(())
     }
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64>;
+    /// Reach the destination before the journal records a Close dispatch, so a
+    /// connection that fails leaves the Close unsent and no revocation owed.
+    async fn connect_destination(&mut self, _plan: &Plan) -> Result<()> {
+        Ok(())
+    }
     /// Deliver a signed destination revocation that is still pending.
     async fn deliver_revocation(&self, _plan: &Plan) -> Result<()> {
         Ok(())
@@ -138,19 +143,18 @@ pub(super) async fn check_grant_target<T>(mut check: impl AsyncFnMut() -> Result
     }
 }
 
-/// Translate a failed Close-operation lookup during revocation. A not-found
-/// operation is not proof the Close will never commit, so the revocation stays
-/// pending and keeps its signing key for a later resume to deliver, rather than
-/// recording a false delivery. The not-found case surfaces as a dedicated
-/// halted error naming the missing Close, so an operator can tell it from a
-/// non-primary reply or an unconfirmed abort and knows to run
-/// `migrate --discard-revocation` when the Close can never be delivered; any
-/// other error propagates.
-pub(super) fn close_operation_missing(error: IggyError) -> MigrationError {
-    if matches!(error, IggyError::ClusterOperationNotFound) {
-        MigrationError::CloseMissing
-    } else {
-        error.into()
+/// Translate a failed destination lookup of the import during revocation. A
+/// not-found operation is not proof the Close will never commit, so the
+/// revocation stays pending and keeps its signing key for a later resume to
+/// deliver, rather than recording a false delivery. The not-found case
+/// surfaces as a dedicated halted error naming the missing Close, so an
+/// operator can tell it from a non-primary reply or an unconfirmed abort and
+/// knows to run `migrate --discard-revocation` when the Close can never be
+/// delivered; any other error propagates.
+pub(super) fn close_operation_missing(error: impl Into<MigrationError>) -> MigrationError {
+    match error.into() {
+        MigrationError::Client(IggyError::ClusterOperationNotFound) => MigrationError::CloseMissing,
+        other => other,
     }
 }
 
@@ -189,6 +193,11 @@ impl World for Deployments<'_> {
             .and_then(|side| side.lock.as_mut())
             .ok_or(MigrationError::Missing)?;
         control::release_target(&self.directory, plan, target)
+    }
+
+    async fn connect_destination(&mut self, plan: &Plan) -> Result<()> {
+        let _client = self.target_client(plan).await?;
+        Ok(())
     }
 
     async fn deliver_revocation(&self, plan: &Plan) -> Result<()> {
@@ -482,7 +491,11 @@ impl<'a> Deployments<'a> {
         control::check_guard(&self.directory, plan, &target.journal, plan.plan.target.uid)?;
         let (client, identity, _) = primary(&target).await?;
         check_retirement_uid(plan, identity.cluster_uid)?;
-        let status = migration_status(&client, operation_id, plan, Side::Target).await?;
+        // Map a missing import here, not in `migration_status`, which the
+        // source lookups share.
+        let status = migration_status(&client, operation_id, plan, Side::Target)
+            .await
+            .map_err(close_operation_missing)?;
         if status.phase == Phase::Aborted {
             return Ok(());
         }
@@ -2035,9 +2048,18 @@ mod tests {
         let missing = close_operation_missing(IggyError::ClusterOperationNotFound);
         assert!(matches!(missing, MigrationError::CloseMissing));
         assert!(missing.to_string().contains("migrate --discard-revocation"));
+        assert!(missing.to_string().contains("has no record"));
+        assert!(matches!(
+            close_operation_missing(MigrationError::Client(IggyError::ClusterOperationNotFound)),
+            MigrationError::CloseMissing
+        ));
         assert!(matches!(
             close_operation_missing(IggyError::Disconnected),
             MigrationError::Client(IggyError::Disconnected)
+        ));
+        assert!(matches!(
+            close_operation_missing(MigrationError::Pending),
+            MigrationError::Pending
         ));
     }
 }

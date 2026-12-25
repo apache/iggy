@@ -683,6 +683,36 @@ async fn given_a_delivered_revocation_with_a_leftover_key_when_resuming_should_r
 }
 
 #[tokio::test]
+async fn given_an_unreachable_destination_when_closing_should_abort_without_a_revocation() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let mut world = Fake {
+        unreachable_destination: true,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Unreachable { .. })
+    ));
+    let plan = journal.state().open_plan().expect("plan");
+    assert_eq!(
+        plan.outstanding_migration().map(|intent| intent.effect),
+        Some(Effect::Close)
+    );
+    assert!(plan.dispatched_close_request().is_none());
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    let plan = journal.state().latest_plan().expect("plan");
+    assert_eq!(plan.terminal, Some(Terminal::Cancelled));
+    assert!(
+        read_revocation(journal.directory(), plan)
+            .expect("read")
+            .is_none()
+    );
+    assert!(!pending(&source).expect("pending"));
+}
+
+#[tokio::test]
 async fn given_a_crash_during_reservation_when_aborting_should_never_begin_capture() {
     let directory = tempdir().expect("directory");
     let mut journal = accepted(directory.path());
@@ -839,6 +869,7 @@ struct Fake {
     hang: Option<Effect>,
     source_only: bool,
     source_directories: Vec<PathBuf>,
+    unreachable_destination: bool,
 }
 
 impl Fake {
@@ -871,6 +902,17 @@ impl World for Fake {
     async fn capture_revision(&mut self, _plan: &Plan) -> Result<u64> {
         yield_now().await;
         Ok(self.revision)
+    }
+
+    async fn connect_destination(&mut self, _plan: &Plan) -> Result<()> {
+        yield_now().await;
+        if self.unreachable_destination {
+            return Err(MigrationError::Unreachable {
+                deployment: PathBuf::from("destination"),
+                reason: "connection refused".into(),
+            });
+        }
+        Ok(())
     }
 
     async fn prepare_seal(&mut self, _plan: &Plan) -> Result<()> {

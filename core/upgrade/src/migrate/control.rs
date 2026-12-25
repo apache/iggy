@@ -68,8 +68,8 @@ pub enum Action {
     /// Cancel before the grant intent is durable.
     Abort,
     /// Discard a pending destination revocation that can never be delivered,
-    /// for example when the destination was wiped or rebuilt, or its close can
-    /// no longer be found on an otherwise reachable destination.
+    /// for example when the destination was wiped or rebuilt, or an otherwise
+    /// reachable destination has no record of its close.
     DiscardRevocation,
     /// Archive the source disks after verification.
     Retire,
@@ -278,10 +278,11 @@ pub enum MigrationError {
     /// The remote outcome remains unknown and must be reconciled.
     #[error("the cluster has not confirmed the migration step. Resume to reconcile it")]
     Pending,
-    /// The destination primary no longer holds the import close operation, so
-    /// the pending revocation cannot be delivered there.
+    /// The destination primary has no record of the import close operation,
+    /// which may never have reached it, so the pending revocation cannot be
+    /// delivered there.
     #[error(
-        "the destination primary no longer holds the migration close operation, so the pending revocation cannot be delivered. Run migrate --discard-revocation if it can never be delivered"
+        "the destination primary has no record of the migration close operation, so the pending revocation cannot be delivered. Run migrate --discard-revocation if it can never be delivered"
     )]
     CloseMissing,
     /// The pause deadline cannot bound the write pause.
@@ -502,7 +503,7 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
     let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
         " Capture did not start. Both reservations are released."
     } else if revocation_pending(&path, &plan)? {
-        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if it can never be delivered, such as a wiped or rebuilt destination or a close that resume can no longer find."
+        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if it can never be delivered, such as a wiped or rebuilt destination or one with no record of the close."
     } else if plan.outstanding_migration().is_some() && plan.migration_prepared {
         " Not sent yet. Run resume to continue it."
     } else if plan
@@ -1630,6 +1631,11 @@ async fn execute_intent(
     let before = journal.state().open_plan().ok_or(MigrationError::Missing)?;
     let uncertain = !before.migration_prepared;
     if before.migration_prepared && !(before.cancel_requested && intent.effect.is_disruptive()) {
+        if intent.effect == MigrationEffect::Close {
+            // A recorded Close dispatch makes every later abort revoke the
+            // import on the destination, so reach the destination first.
+            world.connect_destination(before).await?;
+        }
         let _sequence = journal.append(JournalEntry::MigrationDispatched {
             generation,
             step: intent.step,
