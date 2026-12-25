@@ -28,8 +28,11 @@
 //! raises the floor to the offset below the lowest reported start, the prefix
 //! every voter has already dropped. When only some voters trimmed, a member is
 //! missing and the floor stays put, so a source whose copies diverge is still
-//! refused. This state is never snapshotted: voters repeat their report on
-//! each retention pass, so a metadata failover or a restore rebuilds it.
+//! refused. A start at or below the committed floor retracts the voter's
+//! report: its copy holds the prefix again, as after a state transfer
+//! installed earlier segments. This state is never snapshotted: voters repeat
+//! their report on each retention pass, so a metadata failover or a restore
+//! rebuilds it.
 
 use ahash::AHashMap;
 use iggy_binary_protocol::Operation;
@@ -37,7 +40,7 @@ use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use server_common::sharding::IggyNamespace;
 
 use crate::stm::result::ReportClusterTransitionResult;
-use crate::stm::stream::StreamsInner;
+use crate::stm::stream::{Partition, StreamsInner};
 
 /// First-retained offsets reported by the voters of each partition
 /// incarnation, keyed by `(namespace, incarnation)`.
@@ -94,23 +97,44 @@ impl RetentionStarts {
         let _: Option<u64> = reported.starts.insert(node, start_offset);
     }
 
-    /// Whether `node`'s recorded start for an incarnation under
-    /// `configuration_epoch` is `start_offset` already.
+    /// Drop `node`'s start for an incarnation, whose copy no longer shows the
+    /// prefix trimmed. A retraction under a newer configuration epoch drops the
+    /// earlier set, as a report under it would. One from an older epoch is
+    /// ignored.
+    pub fn retract(
+        &mut self,
+        namespace: u64,
+        incarnation: u64,
+        configuration_epoch: u64,
+        node: u8,
+    ) {
+        let key = (namespace, incarnation);
+        let Some(reported) = self.groups.get_mut(&key) else {
+            return;
+        };
+        if configuration_epoch > reported.configuration_epoch {
+            reported.starts.clear();
+        } else if configuration_epoch == reported.configuration_epoch {
+            let _: Option<u64> = reported.starts.remove(&node);
+        }
+        if reported.starts.is_empty() {
+            let _: Option<ReportedStarts> = self.groups.remove(&key);
+        }
+    }
+
+    /// `node`'s recorded start for an incarnation under `configuration_epoch`.
     #[must_use]
-    pub fn holds(
+    pub fn recorded(
         &self,
         namespace: u64,
         incarnation: u64,
         configuration_epoch: u64,
         node: u8,
-        start_offset: u64,
-    ) -> bool {
+    ) -> Option<u64> {
         self.groups
             .get(&(namespace, incarnation))
-            .is_some_and(|reported| {
-                reported.configuration_epoch == configuration_epoch
-                    && reported.starts.get(&node) == Some(&start_offset)
-            })
+            .filter(|reported| reported.configuration_epoch == configuration_epoch)
+            .and_then(|reported| reported.starts.get(&node).copied())
     }
 
     /// The delete watermark to commit for an incarnation whose every `members`
@@ -163,9 +187,11 @@ impl RetentionStarts {
 impl StreamsInner {
     /// Record the retention start `node` reported for `incarnation` of
     /// `namespace`, the apply of [`ReportClusterTransitionRequest::RetentionStart`].
+    /// A start at or below the committed floor retracts the start recorded
+    /// for `node`.
     ///
     /// # Errors
-    /// `TransitionMismatch` when [`Self::takes_retention_start`] refuses it.
+    /// `TransitionMismatch` when [`Self::retention_start_floor`] refuses it.
     pub(crate) fn record_retention_start(
         &mut self,
         namespace: u64,
@@ -174,44 +200,52 @@ impl StreamsInner {
         node: u8,
         start_offset: u64,
     ) -> Result<(), ReportClusterTransitionResult> {
-        if !self.takes_retention_start(namespace, incarnation, configuration_epoch, node) {
-            return Err(ReportClusterTransitionResult::TransitionMismatch);
+        let floor_start = self
+            .retention_start_floor(namespace, incarnation, configuration_epoch, node)
+            .ok_or(ReportClusterTransitionResult::TransitionMismatch)?;
+        if start_offset > floor_start {
+            self.retention_starts.record(
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset,
+            );
+        } else {
+            self.retention_starts
+                .retract(namespace, incarnation, configuration_epoch, node);
         }
-        self.retention_starts.record(
-            namespace,
-            incarnation,
-            configuration_epoch,
-            node,
-            start_offset,
-        );
         Ok(())
     }
 
-    /// Whether the apply records a retention start that `node` reported for
-    /// `incarnation` of `namespace` under `configuration_epoch`: the
-    /// incarnation is committed, the epoch is its committed one and `node`
-    /// stores a copy. A report relayed after a delete or a move would
-    /// otherwise recreate an entry nothing forgets.
-    fn takes_retention_start(
+    /// The first offset that the committed floor of `incarnation` of
+    /// `namespace` keeps, when the apply takes a retention start that `node`
+    /// reported under `configuration_epoch`: the incarnation is committed,
+    /// the epoch is its committed one and `node` stores a copy. A report
+    /// relayed after a delete or a move would otherwise recreate an entry
+    /// nothing forgets.
+    fn retention_start_floor(
         &self,
         namespace: u64,
         incarnation: u64,
         configuration_epoch: u64,
         node: u8,
-    ) -> bool {
+    ) -> Option<u64> {
         self.committed_partition(IggyNamespace::from_raw(namespace))
-            .is_some_and(|partition| {
+            .filter(|partition| {
                 partition.created_revision == incarnation
                     && partition.configuration_epoch == configuration_epoch
                     && partition
                         .members
                         .is_none_or(|members| members.member(node).is_some())
             })
+            .map(Partition::migration_start_offset)
     }
 
     /// Whether committing `report` changes this state. A retention start the
-    /// apply would refuse, or one equal to the start recorded for its node,
-    /// takes no prepare. Every other report passes.
+    /// apply would refuse, one equal to the start recorded for its node, or a
+    /// retraction for a node with no recorded start takes no prepare. Every
+    /// other report passes.
     ///
     /// The metadata primary decides this against its own record. Voters
     /// repeat their start on every retention pass, and that repeat rebuilds
@@ -228,16 +262,22 @@ impl StreamsInner {
         else {
             return true;
         };
-        self.cluster.activation.active().is_none()
-            && !self.cluster.metadata_sealed()
-            && self.takes_retention_start(namespace, incarnation, configuration_epoch, node)
-            && !self.retention_starts.holds(
-                namespace,
-                incarnation,
-                configuration_epoch,
-                node,
-                start_offset,
-            )
+        if self.cluster.activation.active().is_some() || self.cluster.metadata_sealed() {
+            return false;
+        }
+        let Some(floor_start) =
+            self.retention_start_floor(namespace, incarnation, configuration_epoch, node)
+        else {
+            return false;
+        };
+        let recorded =
+            self.retention_starts
+                .recorded(namespace, incarnation, configuration_epoch, node);
+        if start_offset > floor_start {
+            recorded != Some(start_offset)
+        } else {
+            recorded.is_some()
+        }
     }
 
     /// The deletion floors to commit in a cluster of `nodes` nodes: each

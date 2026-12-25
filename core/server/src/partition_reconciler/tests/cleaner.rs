@@ -385,10 +385,11 @@ async fn given_a_topic_that_places_its_batches_when_the_cleaner_passes_should_st
     assert_eq!(deletes(), [(namespace, created_revision, None)]);
 }
 
-/// Retention that an earlier policy left still has to reach the deletion
-/// floor once the topic drops the policy, as a migration requires.
+/// A topic without retention removes nothing, so its partitions take no
+/// frame on the bounded shard inbox. Only a voter whose start an earlier
+/// policy moved past the floor reports it.
 #[compio::test]
-async fn given_a_topic_without_retention_when_the_cleaner_passes_should_stage_a_pass_that_removes_nothing()
+async fn given_a_topic_without_retention_when_the_cleaner_passes_should_stage_nothing_for_an_untrimmed_partition()
  {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp);
@@ -399,25 +400,22 @@ async fn given_a_topic_without_retention_when_the_cleaner_passes_should_stage_a_
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     reconcile_pass(&ctx).await;
     reconcile_pass(&ctx).await;
+    assert!(
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&IggyNamespace::new(0, 0, 0))
+            .is_some()
+    );
+    while lanes.main.try_recv().is_ok() {}
 
     crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
 
-    let mut passes = Vec::new();
-    while let Ok(frame) = lanes.main.try_recv() {
-        if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::CleanPartition {
-            namespace,
-            message_expiry,
-            max_bytes,
-            ..
-        }) = frame
-        {
-            passes.push((namespace, message_expiry, max_bytes));
-        }
+    let mut frames = 0;
+    while lanes.main.try_recv().is_ok() {
+        frames += 1;
     }
-    assert_eq!(
-        passes,
-        [(IggyNamespace::new(0, 0, 0), IggyExpiry::NeverExpire, None)]
-    );
+    assert_eq!(frames, 0);
 }
 
 /// The segments of a partition that places its batches hold where the

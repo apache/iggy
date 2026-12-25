@@ -89,10 +89,11 @@ pub async fn run_segment_cleaner(shard: Rc<ServerShard>, stop: Receiver<()>, int
 
 /// Stage a cleaner pass for every partition this shard owns whose topic has a
 /// retention policy. Reads config off-pump and hands the resolved decision to
-/// the pump. A partition with no policy gets a pass that removes nothing, so
-/// a voter still reports the start an earlier policy left. A migration needs
-/// retention off, and the I/O lane finishes a removal after its pass reported,
-/// so without these passes the deletion floor would stay below the last trim.
+/// the pump. A partition with no policy stages no pass, but a voter still
+/// reports the start an earlier policy left when it passed the floor. A
+/// migration needs retention off, and the I/O lane finishes a removal after
+/// its pass, so without these reports the deletion floor would stay below the
+/// last trim.
 ///
 /// `reported_floors` carries the topics already named in a floor-raise log
 /// across passes, so the disclosure lands once per topic instead of once per
@@ -204,7 +205,7 @@ pub fn stage_owned_partitions(
         }
         if !has_expiry && budget.is_none() {
             if long_term.is_none() {
-                shard.request_clean_partition(namespace, now, IggyExpiry::NeverExpire, None);
+                shard.report_unretained_start(namespace);
             }
             continue;
         }

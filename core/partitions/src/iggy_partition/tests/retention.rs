@@ -406,3 +406,50 @@ async fn given_three_voters_trimmed_the_same_prefix_when_covering_should_pass_at
         assert_eq!(copy.migration_coverage(0), None);
     }
 }
+
+#[compio::test]
+async fn given_a_voter_whose_first_segment_can_still_move_when_reading_its_retention_start_should_report_none()
+ {
+    let mut partition = partition_with_sealed_run(2);
+    partition.offset.store(
+        2 * MESSAGES_PER_SEGMENT - 1,
+        std::sync::atomic::Ordering::Release,
+    );
+    partition.dirty_offset.store(
+        2 * MESSAGES_PER_SEGMENT - 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    partition.set_offset_space_used(true);
+    let removal = partition
+        .clean_expired_segments(
+            IggyTimestamp::now(),
+            IggyExpiry::NeverExpire,
+            Some(BYTES_PER_SEGMENT),
+        )
+        .await;
+    assert_eq!(removal.segments, 1);
+    assert_eq!(
+        partition.reportable_retention_start(),
+        Some(MESSAGES_PER_SEGMENT)
+    );
+
+    partition.maintenance.retention = Some(2 * MESSAGES_PER_SEGMENT - 1);
+    assert_eq!(
+        partition.reportable_retention_start(),
+        None,
+        "the I/O lane has not finished a removal"
+    );
+    partition.maintenance.retention = None;
+
+    partition.materialization_missing = true;
+    assert_eq!(
+        partition.reportable_retention_start(),
+        None,
+        "only a state transfer restores the history"
+    );
+    partition.materialization_missing = false;
+    assert_eq!(
+        partition.reportable_retention_start(),
+        Some(MESSAGES_PER_SEGMENT)
+    );
+}

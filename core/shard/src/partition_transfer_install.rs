@@ -1286,6 +1286,7 @@ where
                 partition.note_transfer_progress();
                 partition.note_transfer_installed();
                 partition.transfer_rearm = None;
+                self.retract_retention_start(IggyNamespace::from_raw(namespace), partition);
                 tracing::info!(
                     target: "shard",
                     shard = self.id,

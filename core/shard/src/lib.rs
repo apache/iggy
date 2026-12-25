@@ -79,6 +79,7 @@ mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
 mod release_activation;
+mod retention_starts;
 mod retirement;
 pub mod rewrite_pacing;
 mod router;
