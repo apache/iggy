@@ -64,25 +64,51 @@ pub async fn list_pullers<S: ObjectStore>(
     layout: &KeyLayout,
     key: &TopicKey,
 ) -> Result<Vec<String>, ObjectStoreError> {
-    let listing_prefix = layout.topic_pullers_prefix(key);
-    let mut origins = Vec::new();
+    Ok(
+        list_records(store, layout, &layout.topic_pullers_prefix(key))
+            .await?
+            .into_iter()
+            .filter(|(topic, _)| topic == key)
+            .map(|(_, origin)| origin)
+            .collect(),
+    )
+}
+
+/// Every topic incarnation and peer that the store records a puller of, in
+/// key order, with one listing for all topics.
+///
+/// # Errors
+/// The store's error for the page that failed.
+pub async fn list_every_puller<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+) -> Result<Vec<(TopicKey, String)>, ObjectStoreError> {
+    list_records(store, layout, &layout.pullers_prefix()).await
+}
+
+/// The records under `listing_prefix`. Only a key that `layout` builds for
+/// a record names a puller.
+async fn list_records<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    listing_prefix: &str,
+) -> Result<Vec<(TopicKey, String)>, ObjectStoreError> {
+    let mut records = Vec::new();
     let mut continuation: Option<String> = None;
     loop {
-        let request = ListRequest::new(&listing_prefix);
+        let request = ListRequest::new(listing_prefix);
         let request = continuation
             .as_deref()
             .map_or(request, |continuation| request.after(continuation));
         let page = store.list(&request).await?;
-        // Only a key that this layout builds for the topic names a puller.
-        origins.extend(page.objects.iter().filter_map(|object| {
-            layout
-                .parse_puller_key(&object.key)
-                .filter(|(topic, _)| topic == key)
-                .map(|(_, origin)| origin)
-        }));
+        records.extend(
+            page.objects
+                .iter()
+                .filter_map(|object| layout.parse_puller_key(&object.key)),
+        );
         continuation = page.next;
         if continuation.is_none() {
-            return Ok(origins);
+            return Ok(records);
         }
     }
 }
@@ -134,6 +160,14 @@ mod tests {
             assert_eq!(
                 list_pullers(&store, &layout, &other_topic).await.unwrap(),
                 vec!["dc-d".to_owned()]
+            );
+            assert_eq!(
+                list_every_puller(&store, &layout).await.unwrap(),
+                vec![
+                    (TOPIC, "dc-b".to_owned()),
+                    (TOPIC, "dc-c".to_owned()),
+                    (other_topic, "dc-d".to_owned()),
+                ]
             );
         });
     }

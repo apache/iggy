@@ -778,14 +778,25 @@ impl KeyLayout {
         (ids.next().is_none() && self.positions_key(&parsed) == key).then_some(parsed)
     }
 
+    /// The listing prefix of the peers that pulled any `geo_link` topic over
+    /// a link, with a trailing `/`. No id of a stream is `pullers`, so no
+    /// manifest key is under it.
+    #[must_use]
+    pub fn pullers_prefix(&self) -> String {
+        format!("{}/{META}/{PULLERS}/", self.root)
+    }
+
     /// The listing prefix of the peers that pulled the `geo_link` topic
-    /// incarnation `key` over a link, with a trailing `/`. No id of a stream
-    /// is `pullers`, so no manifest key is under it.
+    /// incarnation `key` over a link, with a trailing `/`, under
+    /// [`Self::pullers_prefix`].
     #[must_use]
     pub fn topic_pullers_prefix(&self, key: &TopicKey) -> String {
         format!(
-            "{}/{META}/{PULLERS}/{}-{}-{}/",
-            self.root, key.stream_id, key.topic_id, key.created_revision
+            "{}{}-{}-{}/",
+            self.pullers_prefix(),
+            key.stream_id,
+            key.topic_id,
+            key.created_revision
         )
     }
 
@@ -1136,6 +1147,7 @@ mod tests {
             assert!(validate_key(&built).is_ok(), "{built}");
             assert!(validate_key(&longest_root.puller_key(&topic, origin)).is_ok());
             assert!(built.starts_with(&layout.topic_pullers_prefix(&topic)));
+            assert!(built.starts_with(&layout.pullers_prefix()));
             assert_eq!(
                 layout.parse_puller_key(&built),
                 Some((topic, origin.to_owned())),

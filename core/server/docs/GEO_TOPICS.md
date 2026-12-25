@@ -1161,9 +1161,11 @@ metadata primary records each peer whose group a `geo_link` topic that tiers hol
 a second of the group's creation, as an empty object
 `<prefix>/meta/pullers/<stream_id>-<topic_id>-<created_revision>/<origin of the peer>`. A group
 named for this cluster's own origin, or for a name that no origin can have, records nothing. The
-key is the whole record. It stays when the group is deleted, and goes with the topic's other
-objects once its tombstone grace ends, so a peer that pulls the topic no more stays recorded,
-see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks) for when to
+key is the whole record. The sweep of the topic objects, once a minute, lists the records and
+stores again each one that a group names and the bucket lost. A record stays when the group is
+deleted, and goes with the topic's other objects once its tombstone grace ends, so a peer that
+pulls the topic no more stays recorded, see
+[Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks) for when to
 delete it. A peer creates its group with its first store of a position, about
 `link_position_interval` after its first read, so a loss of every disk of the origin within that
 time and the next pass leaves the peer unrecorded. A peer whose link account may only read the

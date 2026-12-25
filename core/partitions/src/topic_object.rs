@@ -38,7 +38,8 @@ use futures::future::LocalBoxFuture;
 use iggy_object_store::{
     KeyLayout, ListRequest, MAX_TOPIC_OBJECT_LEN, ObjectPrefix, ObjectStore, ObjectStoreError,
     PositionsKey, PositionsObject, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest,
-    TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead, list_pullers, record_puller,
+    TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead, list_every_puller, list_pullers,
+    record_puller,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -91,6 +92,13 @@ pub trait TopicObjects {
         origin: String,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// Every topic incarnation and peer that the store records a puller
+    /// of, in key order, see [`iggy_object_store::list_every_puller`].
+    fn list_puller_records(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(TopicKey, String)>>>;
 
     /// Delete every segment object and manifest of the first
     /// `partition_count` partitions of the topic incarnation `key`, the
@@ -230,6 +238,19 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
         self.executor
             .submit(request, move |store| async move {
                 record_puller(&*store, &layout, &key, &origin).await
+            })
+            .boxed_local()
+    }
+
+    fn list_puller_records(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(TopicKey, String)>>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                list_every_puller(&*store, &layout).await
             })
             .boxed_local()
     }

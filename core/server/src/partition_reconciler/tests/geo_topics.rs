@@ -26,8 +26,8 @@ use iggy_common::{
     TopicCreateOptions, TopicType, link_group_name,
 };
 use iggy_object_store::{
-    TierScope, TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead, TopicState,
-    list_pullers,
+    ObjectStore, TierScope, TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead,
+    TopicState, list_pullers,
 };
 use partitions::{ExecutorTopicObjects, TopicObjects};
 
@@ -597,9 +597,10 @@ fn recorded_pullers(objects: &MemoryTopicObjects, key: TopicKey) -> Vec<String> 
 
 /// A peer pulls a `geo_link` topic on its own link settings, so only its
 /// link group on the topic tells the origin of it, and a recovery of the
-/// origin reads the record to ask that peer.
+/// origin reads the record to ask that peer. A primary records a peer once,
+/// so the sweep stores again a record that the store lost.
 #[compio::test]
-async fn given_link_groups_of_peers_on_a_geo_link_topic_when_the_metadata_primary_reconciles_should_record_each_peer_until_the_topic_is_deleted()
+async fn given_link_groups_of_peers_on_a_geo_link_topic_when_the_metadata_primary_reconciles_should_keep_a_record_of_each_peer_until_the_topic_is_deleted()
  {
     let tmp = TempDir::new().unwrap();
     let config = geo_config(&tmp);
@@ -635,6 +636,22 @@ async fn given_link_groups_of_peers_on_a_geo_link_topic_when_the_metadata_primar
     assert_eq!(
         recorded_pullers(&objects, key),
         vec!["dc-b".to_owned(), "dc-c".to_owned()]
+    );
+
+    let lost = object_layout().puller_key(&key, "dc-c");
+    let deleted = objects
+        .executor()
+        .store()
+        .delete(std::slice::from_ref(&lost))
+        .await
+        .expect("a memory store answers");
+    assert!(deleted.failed.is_empty());
+    geo_topics_pass(&ctx, after(start, 2 * SWEEP_INTERVAL)).await;
+
+    assert_eq!(
+        recorded_pullers(&objects, key),
+        vec!["dc-b".to_owned(), "dc-c".to_owned()],
+        "the sweep stores the lost record again"
     );
 
     let scope = TierScope::new();

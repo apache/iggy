@@ -36,6 +36,9 @@
 //!   older than its grace, and then the tombstone. The grace is the topic's
 //!   own `tombstone_grace`, which its object records because the topic is no
 //!   longer in metadata then, or else `[geo] tombstone_grace`.
+//! - It lists the records of the peers that pull the `geo_link` topics, see
+//!   [`iggy_object_store::record_puller`], and stores again each one that
+//!   committed metadata names and the store lost.
 //!
 //! The store holds everything that the sweep acts on, so nothing is lost
 //! when the node restarts or another node becomes the metadata primary. The
@@ -413,6 +416,41 @@ impl Task {
                 self.put(object.clone(), committed.metadata_revision)
                     .await?;
             }
+        }
+        self.restore_pullers(committed).await
+    }
+
+    /// Store again each record of a puller that committed metadata names and
+    /// the store lost. A pass records a puller once per metadata primary, so
+    /// without this a recovery of this cluster would miss the peer until the
+    /// primary changes. `Err` when the task's scope ended.
+    async fn restore_pullers(&self, committed: &Committed) -> Result<(), TierJobCancelled> {
+        if committed.pullers.is_empty() {
+            return Ok(());
+        }
+        let recorded: BTreeSet<(TopicKey, String)> = match self
+            .objects
+            .list_puller_records(self.token.clone())
+            .await?
+        {
+            Ok(recorded) => recorded.into_iter().collect(),
+            Err(error) => {
+                warn!(
+                    %error,
+                    "listing the records of the peers that pull geo_link topics failed; the next \
+                     sweep lists them again"
+                );
+                return Ok(());
+            }
+        };
+        for (key, origin) in committed.pullers.difference(&recorded) {
+            warn!(
+                ?key,
+                puller = %origin,
+                "the store holds no record of a peer that pulls a geo_link topic; the sweep \
+                 stores it"
+            );
+            self.record_puller((*key, origin.clone())).await?;
         }
         Ok(())
     }

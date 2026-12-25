@@ -98,7 +98,7 @@ pub use positions::{
     POSITIONS_PER_PARTITION_MAX, PositionHolder, PositionValue, PositionsKey, PositionsObject,
     PositionsObjectError,
 };
-pub use pullers::{list_pullers, record_puller};
+pub use pullers::{list_every_puller, list_pullers, record_puller};
 pub use read_only::ReadOnlyStore;
 pub use recording::{RecordingStore, StoreCall, StoreCalls};
 pub use recovery::{
