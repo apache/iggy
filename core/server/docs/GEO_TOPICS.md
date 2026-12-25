@@ -2181,14 +2181,18 @@ one starts from the position its peers hold.
    peer follows the rebuilt cluster the key does nothing, and a later recovery needs it changed
    to the cluster that one rebuilds, or removed on a peer that reads the bucket.
 
-A recovery that fails logs the reason and runs again at the next check, 5 seconds later.
-Each attempt finds what an earlier one stored and goes on. It refuses a topic of another
-`[geo] origin`, a cluster that already holds streams, and a bucket that another cluster
-recovered already. It also refuses a bucket with a topic object that this build cannot read,
-damaged or in a format it does not know, so that it never recovers only some of the topics.
-The log names the object and its format marker, the first 8 bytes, such as `IGGYTOP3`. A
-`geo_link` partition that a linked peer does not answer for stops the whole recovery the same
-way, unless `recover_accept_link_loss` is set.
+A recovery that fails logs the reason and runs again at the next check, 5 seconds later. Each
+attempt finds what an earlier one stored and goes on. Once an attempt stored the record that
+names the rebuilt cluster, a later attempt plans nothing again: it restores the topics and
+partition counts that the record names, and keeps the plans and the report that attempt stored.
+If one of those topics no longer has its object in the bucket, as after a node of the lost
+cluster that still runs deleted a tombstoned topic, the recovery stops and names the topic. It
+refuses a topic of another `[geo] origin`, a cluster that already holds streams, and a bucket
+that another cluster recovered already. It also refuses a bucket with a topic object that this
+build cannot read, damaged or in a format it does not know, so that it never recovers only some
+of the topics. The log names the object and its format marker, the first 8 bytes, such as
+`IGGYTOP3`. A `geo_link` partition that a linked peer does not answer for stops the whole
+recovery the same way, unless `recover_accept_link_loss` is set.
 
 ### What it writes
 
