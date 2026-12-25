@@ -31,13 +31,12 @@ pub enum TopicAction {
     /// Create topic with given name, number of partitions, compression algorithm and expiry time for given stream ID
     ///
     /// Stream ID can be specified as a stream name or ID
-    /// The server assigns the topic ID. The legacy --topic-id flag is ignored.
+    /// The server assigns the topic ID.
     ///
     /// Examples
     ///  iggy topic create 1 sensor1 2 gzip 15days
     ///  iggy topic create prod sensor2 2 none
     ///  iggy topic create test debugs 2 gzip 1day 1hour 1min 1sec
-    ///  iggy topic create -t 3 1 sensor3 2 none unlimited
     #[clap(verbatim_doc_comment, visible_alias = "c")]
     Create(TopicCreateArgs),
     /// Delete topic with given ID in given stream ID
@@ -105,9 +104,6 @@ pub struct TopicCreateArgs {
     pub(crate) stream_id: Identifier,
     /// Name of the topic
     pub(crate) name: String,
-    /// Legacy topic ID flag (ignored)
-    #[clap(short, long)]
-    pub(crate) topic_id: Option<u32>,
     /// Number of partitions inside the topic
     pub(crate) partitions_count: u32,
     /// Compression metadata (none or gzip). Payload compression is not implemented

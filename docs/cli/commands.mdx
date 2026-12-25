@@ -44,7 +44,7 @@ Conventions used throughout:
 
 ## stream
 
-Manage streams, the top-level containers for topics. Subcommands: `create`, `delete`, `update`, `get`, `list`. The legacy creation flags `stream create -s`, `topic create -t`, and `consumer-group create -g` are accepted but ignored. IDs are always assigned by the server.
+Manage streams, the top-level containers for topics. Subcommands: `create`, `delete`, `update`, `get`, `list`. IDs are always assigned by the server.
 
 ```bash
 # Create a stream (the server assigns the ID)
@@ -76,7 +76,6 @@ For updates, supply expiry and `--max-topic-size` explicitly. Omitted values are
 
 | Flag | Description |
 | ------ | ------------- |
-| `-t, --topic-id <ID>` | Accepted at creation but ignored. The server assigns the ID |
 | `-m, --max-topic-size <SIZE>` | Retention size, e.g. `15GB`, `unlimited` (default: `server_default`. Unlimited at creation) |
 | `--durability <POLICY>` | Message completion policy: `replicated` (default) or `persisted` (create only) |
 | `--consumer-offset-durability <POLICY>` | Independent offset-store/delete policy: `replicated` (default) or `persisted` (create only) |
@@ -206,7 +205,7 @@ iggy message send --input-file backup.bin --partition-id 1 dev events-replay
 
 ## user
 
-Manage users and their permissions. Subcommands: `create`, `delete`, `get`, `list`, `name`, `status`, `password`, `permissions`.
+Manage users and their permissions. Subcommands: `create`, `delete`, `get`, `list`, `name`, `status`, `password`, `permissions`, `grant`, `revoke`.
 
 ```bash
 iggy user create reader Str0ngPass1
@@ -229,7 +228,7 @@ iggy user delete analytics-reader
 
 ### Permissions
 
-`user create` and `user permissions` accept the same permission flags:
+`user create`, `user permissions`, `user grant` and `user revoke` accept the same permission flags:
 
 | Flag | Description |
 | ------ | ------------- |
@@ -253,7 +252,15 @@ iggy user create sender send-pass -s "3#1:s_msg#2:s_msg"
 
 # Replace permissions of an existing user (no flags = remove all permissions)
 iggy user permissions operator -g r_str,r_top
+
+# Add to or remove from the current permissions, keeping the rest
+iggy user grant operator -g r_usr -s 1:s_msg
+iggy user revoke operator -s 1:s_msg
 ```
+
+`user revoke` with a stream ID on its own (`-s 1`) removes all of the user's permissions for the stream and its topics, and a topic ID without permissions (`-s 1#2`) removes only those for the topic. `user grant` rejects both forms. `user revoke` removes only the permissions you name, so any other grant that covers the action still allows it, whether broader or narrower: after `user revoke u -s 1:p_msg` a `1#2:p_msg` grant still lets the user poll topic 2 of stream 1. See the [permission matrix](/docs/server/security#permission-matrix) and [How permissions cascade](/docs/server/security#how-permissions-cascade).
+
+Both commands read the current permissions and send the full set back if it changed, so if another admin changes the same user's permissions in between, the later write wins. If a stream or topic that the user has permissions for is deleted in between and a new one takes its ID, the user gets those permissions on the new one. User IDs are reused the same way: if the user is deleted in between and a new user takes its ID, the command writes the deleted user's permissions, with the change applied, to the new user, even when the command is `user revoke`. Do not delete users, streams or topics while you run these commands. In a cluster, a node that lags behind can return older permissions. The command then writes those back, which can apply them to a recently recreated stream or topic or to a new user that took the ID, or prints `unchanged` even when the latest permissions differ.
 
 ## pat
 

@@ -21,6 +21,8 @@ pub mod change_password;
 pub mod create_user;
 /// `iggy user delete`.
 pub mod delete_user;
+/// `iggy user grant` and `iggy user revoke`.
+pub mod edit_permissions;
 /// `iggy user get`.
 pub mod get_user;
 /// `iggy user list`.
