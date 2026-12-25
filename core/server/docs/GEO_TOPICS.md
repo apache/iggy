@@ -1073,8 +1073,10 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   the peer then detaches the old shadow topic and adopts the new one, as
   [Link to a peer](#link-to-a-peer) describes, or the origin node that served the read does not
   know the create of the topic yet. The link reads again after the wait above, and the next
-  read that the origin answers ends the state. A read of the old incarnation stays fenced, so
-  the shadow never pulls messages of another history.
+  read that the origin answers ends the state. Each read after a fence asks the other origin
+  nodes for the partition's route before the node that fenced it, and passes over a route of
+  another incarnation while another node may name the shadow's. A read of the old incarnation
+  stays fenced, so the shadow never pulls messages of another history.
 
 An empty shadow partition starts at the first offset that the origin still holds, so a shadow of
 a topic whose retention already removed its first messages starts above zero. When the origin

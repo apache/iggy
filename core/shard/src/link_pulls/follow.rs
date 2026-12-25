@@ -43,8 +43,9 @@ pub enum PullState {
     /// The origin fenced the last read: the partition it holds is another
     /// incarnation than the one the read named. Either the topic was created
     /// again, or the origin node that served the read does not know its
-    /// create yet. The link reads again after the backoff, and the next read
-    /// the origin answers ends the state.
+    /// create yet. The link reads again after the backoff, asking that node
+    /// for the route last, and the next read the origin answers ends the
+    /// state.
     Fenced,
 }
 

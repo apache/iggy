@@ -262,9 +262,25 @@ impl RouteCache {
         };
     }
 
-    /// The partition has another history or may have moved; force a fresh
-    /// lookup without discarding the `(epoch, view)` floor.
+    /// The partition may have moved; force a fresh lookup without discarding
+    /// the `(epoch, view)` floor.
     pub(crate) fn invalidate(&mut self, key: &PartitionKey, fence: u64) {
+        self.mark_stale(key, fence, LookupHint::default());
+    }
+
+    /// `replica` fenced a request: the partition it holds is another history
+    /// than the request named. As [`Self::invalidate`], and `replica` goes
+    /// last, since a node whose metadata lags the create of a recreated
+    /// topic fences the new history until it catches up.
+    pub(crate) fn fenced(&mut self, key: &PartitionKey, fence: u64, replica: u8) {
+        let hint = LookupHint {
+            ask_first: None,
+            ask_last: Some(replica),
+        };
+        self.mark_stale(key, fence, hint);
+    }
+
+    fn mark_stale(&mut self, key: &PartitionKey, fence: u64, hint: LookupHint) {
         let Some(entry) = self
             .entries
             .get_mut(&key.partition_id)
@@ -277,7 +293,7 @@ impl RouteCache {
         }
         let incarnation = entry.route.incarnation;
         entry.stale = true;
-        entry.hint = LookupHint::default();
+        entry.hint = hint;
         self.mark_siblings_stale(fence, incarnation, key.partition_id, None);
     }
 
@@ -501,6 +517,37 @@ mod tests {
             cache.merge(&key(0), 1, route(5, 0, 2, 1), None),
             Some(route(5, 0, 2, 1))
         );
+    }
+
+    #[test]
+    fn given_a_fenced_replica_when_asked_should_be_stale_ask_it_last_and_keep_the_floor() {
+        let mut cache = RouteCache::default();
+        cache.merge(&key(0), 1, route(5, 1, 4, 2), None);
+        cache.merge(&numeric_key(0), 1, route(5, 1, 4, 2), None);
+        cache.fenced(&key(0), 2, 2);
+        assert_eq!(
+            cache.fresh(&key(0), 1, 0),
+            Some(route(5, 1, 4, 2)),
+            "a request of another session changes nothing"
+        );
+
+        cache.fenced(&key(0), 1, 2);
+
+        assert_eq!(cache.fresh(&key(0), 1, 0), None);
+        assert_eq!(cache.fresh(&numeric_key(0), 1, 0), None);
+        assert_eq!(
+            cache.hint(&key(0), 1),
+            LookupHint {
+                ask_first: None,
+                ask_last: Some(2),
+            }
+        );
+        assert_eq!(cache.merge(&key(0), 1, route(5, 1, 3, 1), None), None);
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 1, 5, 0), None),
+            Some(route(5, 1, 5, 0))
+        );
+        assert_eq!(cache.hint(&key(0), 1), LookupHint::default());
     }
 
     #[test]

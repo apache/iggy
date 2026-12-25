@@ -29,10 +29,15 @@
 //! linked request, which appends it at the offsets it carries.
 //!
 //! A pull stops for a partition once this replica no longer leads its log,
-//! once the partition is another incarnation, and once the origin fences
-//! the read. Two pulls of one partition, such as the pull of an old primary
-//! that has not seen its demotion yet, append nothing twice: the partition
-//! refuses a batch whose offsets its log holds.
+//! and once the partition is another incarnation. A read that the origin
+//! fences backs off and goes again, since the origin node that served it
+//! may only lag the create of a recreated topic: the link then asks the
+//! other origin nodes for the route first, and passes over a route of
+//! another incarnation than the read names while another node may name it.
+//! The pull of a topic that was created again stops once the scan no longer
+//! finds its partitions. Two pulls of one partition, such as the pull of an
+//! old primary that has not seen its demotion yet, append nothing twice: the
+//! partition refuses a batch whose offsets its log holds.
 //!
 //! Each pull also stores the shadow's committed offset on the origin, as the
 //! offset of the external group [`iggy_common::link_group_name`] of this
