@@ -706,8 +706,14 @@ impl IggyBridge {
 
     /// [`Self::write_in_slot`] for a commit, which answers once it ends. A commit that ended in
     /// doubt keeps what `calls` keep after that, and `held`, until a replay proves its outcome or
-    /// the SDK forgets it. The SDK forgets a write once a replay proved it, or once a new session
-    /// replaced the one that sent it, which can then no longer apply it. `held` goes first.
+    /// the SDK forgets it. `held` goes first.
+    ///
+    /// The SDK forgets a write once a replay proved it, or once a new session replaced the one that
+    /// sent it. The latter can still land, when its partition took it before the old session ended.
+    /// Two rules of Iggy keep that harmless. A partition that learned that a session ended takes no
+    /// request until it is done with those of that session, so an offset deletion lands after the
+    /// write. And Iggy gives the id of a group to no other group of the topic, so after
+    /// `DeleteGroups` nothing reads what the write stores.
     async fn commit_in_slot<F>(
         &self,
         slot: usize,

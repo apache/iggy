@@ -196,6 +196,12 @@ waits up to 45 seconds for the write in doubt to settle. A delete that still wai
 and its deletion answers 14. While Iggy deletes a group, an offset stored there is deleted with the
 group. That happens even after the gateway acknowledged the commit.
 
+When Iggy ends the session of the gateway, the SDK loses the commits in doubt of that session, and
+they no longer count. A partition that took such a commit before still stores it. Two rules of Iggy
+keep that harmless. A partition that learned that a session ended takes no request until it is done
+with those of that session, so an offset deletion lands after the commit. And Iggy gives the id of a
+group to no other group of the topic, so after `DeleteGroups` nothing reads that offset.
+
 A deletion that does not end by its deadline answers 14. The group then takes no join and no commit
 until no Iggy call of the deletion can land. Some topics can then hold no offsets of the group while
 others still do. A consumer that joins before the admin retries reads the former from
