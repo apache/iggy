@@ -314,7 +314,7 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// refuse a snapshot that holds machine 9, refuse a store that names a
 /// generation, apply one without the check and read no format 13. An
 /// offset of `u64::MAX` that a peer's link group stores holds every offset
-/// of the partition, which revisions 20 and 21 take for a hold of nothing.
+/// of the partition, which earlier revisions take for a hold of nothing.
 /// Revisions 23 and 25 refuse replica links in both directions.
 pub const REPLICA_WIRE_REVISION: u32 = 25;
 
