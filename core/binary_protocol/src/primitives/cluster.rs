@@ -261,6 +261,8 @@ wire_code_enum! {
         CancelOperation = 26,
         /// Commit a migration decision under the signed-preparation rule.
         DecideSignedMigration = 27,
+        /// Freeze a catalog that retention cannot trim and begin exporting it.
+        BeginUntrimmedMigration = 28,
     }
 }
 
@@ -401,6 +403,7 @@ impl WireClusterActionKind {
         matches!(
             self,
             Self::BeginMigration
+                | Self::BeginUntrimmedMigration
                 | Self::SealMigration
                 | Self::DecideMigration
                 | Self::DecideSignedMigration
@@ -663,7 +666,7 @@ mod tests {
             WireClusterActionKind::from_code(27).expect("a signed migration decision"),
             WireClusterActionKind::DecideSignedMigration
         );
-        assert!(WireClusterActionKind::from_code(28).is_err());
+        assert!(WireClusterActionKind::from_code(29).is_err());
         assert!(WireClusterTransitionKind::from_code(0).is_err());
         assert!(WireClusterTransitionKind::from_code(7).is_err());
         assert!(WireClusterTransitionKind::from_code(9).is_err());

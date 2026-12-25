@@ -477,6 +477,16 @@ pub(crate) enum GrantAuthorization {
     SignedOnly,
 }
 
+/// Transfer profile rule for beginning a migration export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportProfile {
+    /// Legacy `BeginMigration` replay: freeze a topic with a finite message
+    /// expiry or size limit, as the build that committed it did.
+    Legacy,
+    /// `BeginUntrimmedMigration`: also refuse a topic that retention can trim.
+    Untrimmed,
+}
+
 /// Evicted aborted export group awaiting unseal confirmation from remaining participants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvictedAbortedGroup {
@@ -1442,7 +1452,9 @@ impl MigrationOperation {
         }
         if matches!(
             action,
-            WireClusterAction::BeginMigration { .. } | WireClusterAction::BeginImport { .. }
+            WireClusterAction::BeginMigration { .. }
+                | WireClusterAction::BeginUntrimmedMigration { .. }
+                | WireClusterAction::BeginImport { .. }
         ) {
             return self.matches_begin(request, action);
         }
@@ -1506,6 +1518,7 @@ impl MigrationOperation {
                 | WireClusterAction::RemoveMetadataVoter { .. }
                 | WireClusterAction::ActivateRelease { .. }
                 | WireClusterAction::BeginMigration { .. }
+                | WireClusterAction::BeginUntrimmedMigration { .. }
                 | WireClusterAction::SealMigration { .. }
                 | WireClusterAction::BeginImport { .. }
                 | WireClusterAction::PrepareImport { .. }
@@ -1549,6 +1562,12 @@ impl MigrationOperation {
             return false;
         }
         if let WireClusterAction::BeginMigration {
+            migration_id,
+            generation,
+            target_cluster,
+            verifier,
+        }
+        | WireClusterAction::BeginUntrimmedMigration {
             migration_id,
             generation,
             target_cluster,
@@ -1930,7 +1949,9 @@ impl ClusterState {
         }
         if matches!(
             request.action,
-            WireClusterAction::BeginMigration { .. } | WireClusterAction::BeginImport { .. }
+            WireClusterAction::BeginMigration { .. }
+                | WireClusterAction::BeginUntrimmedMigration { .. }
+                | WireClusterAction::BeginImport { .. }
         ) && self.migration.granted()
         {
             return Some(ApplyReply::err(ManageClusterResult::Migrated));
@@ -1948,6 +1969,21 @@ impl ClusterState {
                 metadata_op,
                 migration_request,
                 (migration_id, generation, target_cluster, verifier),
+                ExportProfile::Legacy,
+                roster,
+                now_us,
+            ),
+            WireClusterAction::BeginUntrimmedMigration {
+                migration_id,
+                generation,
+                target_cluster,
+                verifier,
+            } => self.begin_export(
+                partitions,
+                metadata_op,
+                migration_request,
+                (migration_id, generation, target_cluster, verifier),
+                ExportProfile::Untrimmed,
                 roster,
                 now_us,
             ),
@@ -2219,12 +2255,17 @@ impl ClusterState {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the profile rule of the begin action kind rides beside its identity"
+    )]
     pub(crate) fn begin_export(
         &mut self,
         streams: &StreamsInner,
         operation_id: u64,
         request: MigrationRequest,
         identity: (u128, u64, u128, Option<MigrationDigest>),
+        profile: ExportProfile,
         roster: u32,
         now_us: u64,
     ) -> Result<u64, MigrationError> {
@@ -2260,8 +2301,9 @@ impl ClusterState {
                 if topic.partitions.len() > MAX_PARTITIONS_PER_REQUEST as usize
                     || topic.consumer_groups.len() > MAX_IMPORTED_CONSUMER_GROUPS
                     || topic.shadow.is_some()
-                    || matches!(resolved.message_expiry, IggyExpiry::ExpireDuration(_))
-                    || matches!(resolved.max_topic_size, MaxTopicSize::Custom(_))
+                    || (profile == ExportProfile::Untrimmed
+                        && (matches!(resolved.message_expiry, IggyExpiry::ExpireDuration(_))
+                            || matches!(resolved.max_topic_size, MaxTopicSize::Custom(_))))
                     || resolved.tiered_storage
                     || resolved.geo_mode.is_some()
                     || resolved.runtime.geo_topic

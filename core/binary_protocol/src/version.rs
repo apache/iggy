@@ -300,9 +300,12 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// a source that retention trimmed equally on all voters covers its promised
 /// range. An earlier build cannot decode the report. It carries no snapshot
 /// state, so metadata and partition transfer formats are unchanged. Revisions
-/// 23 and 24 refuse replica links in both directions. Revision 24 also refuses
-/// to begin an export whose catalog holds a topic with a finite message expiry
-/// or size limit, which an earlier build freezes.
+/// 23 and 24 refuse replica links in both directions. Revision 24 also adds
+/// `ManageCluster` action kind 28, `BeginUntrimmedMigration`, which the
+/// metadata primary commits for a new `BeginMigration`. It refuses to begin an
+/// export whose catalog holds a topic with a finite message expiry or size
+/// limit, which an earlier build freezes. A `BeginMigration` already in the
+/// journal replays with its original result.
 pub const REPLICA_WIRE_REVISION: u32 = 24;
 
 /// The highest mutually supported client version with epoch routing when available.

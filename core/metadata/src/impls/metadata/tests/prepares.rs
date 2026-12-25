@@ -1267,6 +1267,66 @@ fn given_begin_migration_without_verifier_or_root_when_projecting_should_refuse_
 }
 
 #[test]
+fn given_a_new_begin_migration_when_projecting_should_commit_the_untrimmed_kind() {
+    let metadata = placement_metadata();
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    let unverified = ManageClusterRequest {
+        request_id: 73,
+        expected_revision: 0,
+        action: WireClusterAction::BeginUntrimmedMigration {
+            verifier: None,
+            migration_id: 1,
+            generation: 1,
+            target_cluster: 2,
+        },
+    };
+    assert_eq!(
+        metadata
+            .prepare_request(pat_request(
+                1,
+                1,
+                Operation::ManageCluster,
+                &unverified.to_bytes(),
+            ))
+            .unwrap_err(),
+        IggyError::InvalidCommand
+    );
+
+    let begin = ManageClusterRequest {
+        request_id: 74,
+        expected_revision: 0,
+        action: WireClusterAction::BeginMigration {
+            verifier: Some([0x11; 32]),
+            migration_id: 1,
+            generation: 1,
+            target_cluster: 2,
+        },
+    };
+    let prepare = metadata
+        .prepare_request(pat_request(
+            1,
+            2,
+            Operation::ManageCluster,
+            &begin.to_bytes(),
+        ))
+        .expect("a verified begin prepares");
+    assert_eq!(
+        ManageClusterResolvedRequest::decode_from(prepare.body())
+            .expect("resolved")
+            .request,
+        ManageClusterRequest {
+            action: WireClusterAction::BeginUntrimmedMigration {
+                verifier: Some([0x11; 32]),
+                migration_id: 1,
+                generation: 1,
+                target_cluster: 2,
+            },
+            ..begin
+        }
+    );
+}
+
+#[test]
 fn given_removed_voter_admission_refusal_when_checking_classification_should_reply_not_evict() {
     for refusal in [
         IggyError::ClusterMetadataVoterRemoved,

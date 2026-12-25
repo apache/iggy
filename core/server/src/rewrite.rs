@@ -652,7 +652,9 @@ where
         // Screen new proposals here, and keep the durable receipt check for a racing commit.
         if matches!(
             manage.action,
-            WireClusterAction::BeginMigration { .. } | WireClusterAction::SealMigration { .. }
+            WireClusterAction::BeginMigration { .. }
+                | WireClusterAction::BeginUntrimmedMigration { .. }
+                | WireClusterAction::SealMigration { .. }
         ) && shard.plane.metadata().mux_stm.streams().read(|state| {
             state
                 .cluster
@@ -660,7 +662,7 @@ where
                 .operation_of_request(manage.request_id)
                 .is_none()
                 && state.stats_registry.has_producers()
-                && (matches!(manage.action,WireClusterAction::BeginMigration{verifier:None,..})
+                && (matches!(manage.action,WireClusterAction::BeginMigration{verifier:None,..}|WireClusterAction::BeginUntrimmedMigration{verifier:None,..})
                  ||matches!(manage.action,WireClusterAction::SealMigration{deadline_us,..} if deadline_us.is_none() || !state.cluster.migration.transfers_producers()))
         }) {
             return Err(IggyError::ClusterMigrationProducerState);
