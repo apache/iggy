@@ -903,6 +903,10 @@ async fn given_a_group_deleted_before_the_store_of_its_first_commit_should_answe
     seed_topic(&server, "orders").await;
     let relay = PollRelay::start(&server, &[]).await;
     let state = state_with(relay.config(&server)).await;
+    // Until the change log shows the topic, a commit also reads the topic before the create.
+    let bridge = state.bridge.as_ref().expect("a bridge");
+    let soon = tokio::time::Instant::now() + Duration::from_secs(10);
+    assert_eq!(bridge.follows_change_log(soon).await, Some(true));
     commit(&state, GROUP, "orders", 5).await;
     let raw = iggy_server::raw_client(&server).await;
     let iggy_id = |name: &str| Identifier::named(name).expect("valid Iggy name");
@@ -913,7 +917,7 @@ async fn given_a_group_deleted_before_the_store_of_its_first_commit_should_answe
     );
     // Between the create and the store, the commit reads the topic.
     relay.stall_reads(Some(GET_TOPIC_CODE));
-    let delete_the_created_group = async {
+    let created = async {
         while raw
             .get_consumer_group(&stream, &topic, &group)
             .await
@@ -922,6 +926,11 @@ async fn given_a_group_deleted_before_the_store_of_its_first_commit_should_answe
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    };
+    let delete_the_created_group = async {
+        tokio::time::timeout(Duration::from_secs(10), created)
+            .await
+            .expect("the commit creates the group");
         raw.delete_consumer_group(&stream, &topic, &group)
             .await
             .expect("delete the Iggy group");
