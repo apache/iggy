@@ -43,6 +43,13 @@
 //! which the retired cluster can have stored after its successor read the
 //! store.
 //!
+//! Shard 0 hands out the records that prove the successor only while
+//! committed metadata expects a cluster before it, which ends once the
+//! shadow streams follow the successor, and after a restart it never reads
+//! them. So a read of a manifest whose writer is not the writer of the
+//! committed manifest follows the recovery records under the peer's root
+//! from the committed writer itself, between the same two identity reads.
+//!
 //! Once the origin of a shadow partition retired, no listing comes again.
 //! The segment cleaner then stages [`LifecycleFrame::RetainRetiredPeer`],
 //! and the primary commits the committed manifest without the segments that
@@ -51,12 +58,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use consensus::PartitionsHandle;
 use futures::future::join_all;
 use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader};
 use iggy_common::{IggyExpiry, IggyTimestamp};
-use iggy_object_store::PartitionManifest;
+use iggy_object_store::{
+    IdentityRead, KeyLayout, ObjectStoreError, PartitionManifest, RecoveryRecord,
+};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
@@ -74,6 +84,12 @@ use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame, channe
 /// task alone.
 pub const MANIFESTS_PER_PASS: usize = 16;
 
+/// The most recovery records that a pass follows from the writer of a
+/// committed manifest. Each record retires one cluster, and a walk reads no
+/// cluster's record twice, so only a chain of more recoveries than a shadow
+/// partition can lag behind reaches it.
+const RECOVERY_RECORDS_PER_WALK: usize = 16;
+
 /// One manifest a listing of a peer stream found, for the shadow partition
 /// it describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +105,15 @@ pub struct ListedPeerManifest {
     pub etag: String,
 }
 
+/// A listed manifest that a pass reads, see [`peer_manifest_passes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerManifestToRead {
+    pub listed: ListedPeerManifest,
+    /// The writer of the peer manifest that the shadow partition committed
+    /// when the read started, 0 for none and for one that names no writer.
+    pub committed_writer: u128,
+}
+
 /// What the task reading a peer manifest hands back to the pump.
 pub struct FinishedPeerManifestRead {
     pub(crate) namespace: IggyNamespace,
@@ -97,6 +122,10 @@ pub struct FinishedPeerManifestRead {
     pub(crate) etag: String,
     /// The manifest, or why it was not read.
     pub outcome: Result<PartitionManifest, String>,
+    /// The recovery records that lead from the writer of the committed
+    /// manifest to the writer of the one read, when the two differ and the
+    /// records under the peer's root lead from one to the other.
+    pub(crate) succession: Option<Arc<Succession>>,
     /// What the reads of the peer's identity object around the task found.
     pub identity: IdentityBracket,
 }
@@ -106,8 +135,9 @@ pub struct FinishedPeerManifestRead {
 pub struct PeerManifestSource {
     /// See [`crate::peers::PeerStore::manifest_objects`].
     pub objects: Rc<dyn RemoteObjects>,
-    /// The key of the peer's store identity object.
-    pub identity_key: String,
+    /// The layout of the peer's root, which keys its identity object and
+    /// its recovery records.
+    pub layout: KeyLayout,
     pub status: SharedPeerStatus,
 }
 
@@ -154,6 +184,16 @@ struct RefusedManifest {
     /// invalidates. A writer the node does not follow is read again once the
     /// node follows another cluster, under which the writer may match.
     followed_cluster: Option<u128>,
+}
+
+impl PeerManifestToRead {
+    /// A read of `listed` for a shadow partition that committed `committed`.
+    fn new(listed: ListedPeerManifest, committed: Option<&PartitionManifest>) -> Self {
+        Self {
+            listed,
+            committed_writer: committed.map_or(0, |committed| committed.writer.cluster_uid),
+        }
+    }
 }
 
 impl RefusedManifest {
@@ -329,7 +369,10 @@ where
             }
             follow.reading = true;
             self.metrics.record_peer_manifest_read(origin);
-            reads.push(manifest);
+            reads.push(PeerManifestToRead::new(
+                manifest,
+                partition.committed_peer_manifest(),
+            ));
         }
         if !reads.is_empty() {
             self.spawn_peer_manifest_reads(&source, origin, reads);
@@ -380,9 +423,14 @@ where
     }
 
     /// Propose the commands that take `partition` to `manifest`, the read of
-    /// `etag`, and note in `follow` what they lead to. `None` when there is
-    /// nothing to send, otherwise the commands and the manifest they commit
-    /// whole, `None` for commands that stop short of it.
+    /// `etag` that came with the records `read_succession`, and note in
+    /// `follow` what they lead to. `None` when there is nothing to send,
+    /// otherwise the commands and the manifest they commit whole, `None` for
+    /// commands that stop short of it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pieces of one finished read and the partition it moves"
+    )]
     fn stage_peer_manifest(
         &self,
         follow: &mut Follow,
@@ -391,9 +439,17 @@ where
         etag: String,
         partition: &IggyPartition<B, SB>,
         manifest: PartitionManifest,
+        read_succession: Option<&Succession>,
     ) -> Option<(Vec<Message<RoutedRequestHeader>>, Option<PartitionManifest>)> {
         let first = self.peer_manifest_follows.requests.get().wrapping_add(1);
-        match self.peer_manifest_commands(origin, namespace, partition, &manifest, first) {
+        match self.peer_manifest_commands(
+            origin,
+            namespace,
+            partition,
+            &manifest,
+            read_succession,
+            first,
+        ) {
             Ok((requests, None)) if requests.is_empty() => {
                 follow.committed = Some(etag);
                 follow.behind_since = None;
@@ -429,20 +485,31 @@ where
     /// after its successor read the store, at offsets where the successor
     /// holds other messages. The commands drop them first, then follow the
     /// successor.
+    ///
+    /// The records that shard 0 proved the claim with come first, and those
+    /// that the read of `manifest` followed, `read_succession`, cover a
+    /// partition they do not: shard 0 drops its records once committed
+    /// metadata follows the successor, and reads none after a restart. Both
+    /// are the same immutable records of the peer's root, so where both
+    /// answer they agree.
     fn peer_manifest_commands(
         &self,
         origin: &str,
         namespace: IggyNamespace,
         partition: &IggyPartition<B, SB>,
         manifest: &PartitionManifest,
+        read_succession: Option<&Succession>,
         first: u64,
     ) -> Result<PeerManifestCommands, PeerManifestCommitError> {
-        let keep_below = self
+        let shared = self
             .peer_manifest_source(origin)
-            .and_then(|source| source.status.succession())
-            .and_then(|succession| {
-                retired_log_keeps_below(&succession, partition.committed_peer_manifest()?, manifest)
-            });
+            .and_then(|source| source.status.succession());
+        let keep_below = partition.committed_peer_manifest().and_then(|committed| {
+            [shared.as_deref(), read_succession]
+                .into_iter()
+                .flatten()
+                .find_map(|succession| retired_log_keeps_below(succession, committed, manifest))
+        });
         let Some(keep_below) = keep_below else {
             return partition
                 .peer_manifest_requests(manifest, first)
@@ -493,7 +560,7 @@ where
         &self,
         source: &PeerManifestSource,
         origin: &str,
-        manifests: Vec<ListedPeerManifest>,
+        manifests: Vec<PeerManifestToRead>,
     ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
@@ -606,6 +673,7 @@ where
                 finished.etag,
                 partition,
                 manifest,
+                finished.succession.as_deref(),
             ) else {
                 return;
             };
@@ -720,13 +788,14 @@ where
 }
 
 /// One pass for each [`MANIFESTS_PER_PASS`] of `manifests`. Each reads its
-/// manifests between two reads of the peer's identity object of its own,
-/// and ends with what it read. A pass whose first identity read fails reads
-/// no manifest, and ends with that error for each of them.
+/// manifests, and the recovery records that lead to their writers, see
+/// [`read_successions`], between two reads of the peer's identity object of
+/// its own, and ends with what it read. A pass whose first identity read
+/// fails reads no manifest, and ends with that error for each of them.
 pub fn peer_manifest_passes(
     source: &PeerManifestSource,
     origin: &str,
-    manifests: Vec<ListedPeerManifest>,
+    manifests: Vec<PeerManifestToRead>,
 ) -> Vec<impl Future<Output = Vec<FinishedPeerManifestRead>> + use<>> {
     let mut passes = Vec::with_capacity(manifests.len().div_ceil(MANIFESTS_PER_PASS));
     let mut manifests = manifests.into_iter().peekable();
@@ -737,43 +806,173 @@ pub fn peer_manifest_passes(
     passes
 }
 
+/// A manifest that a pass read, and the records that lead to its writer.
+type ReadManifest = Result<(PartitionManifest, Option<Arc<Succession>>), String>;
+
+/// The records that lead from one writer to another, or why a pass could
+/// not read them.
+type ReadSuccession = Result<Option<Arc<Succession>>, String>;
+
 async fn read_peer_manifests(
     source: PeerManifestSource,
     origin: String,
-    manifests: Vec<ListedPeerManifest>,
+    manifests: Vec<PeerManifestToRead>,
 ) -> Vec<FinishedPeerManifestRead> {
     let objects = &*source.objects;
-    let before = read_identity(objects, &source.identity_key).await;
-    let (outcomes, identity) = if let Err(error) = &before {
-        let error = format!("reading the identity object of the geo peer failed: {error}");
-        let outcomes: Vec<Result<PartitionManifest, String>> =
-            manifests.iter().map(|_| Err(error.clone())).collect();
-        (outcomes, IdentityBracket::Unread)
-    } else {
-        let outcomes = join_all(manifests.iter().map(|manifest| async move {
-            match objects.get_range(&manifest.key, 0..u64::MAX).await {
-                Ok(object) => {
-                    PartitionManifest::decode(&object.bytes).map_err(|error| error.to_string())
+    let identity_key = source.layout.identity_key();
+    let before = read_identity(objects, &identity_key).await;
+    let (reads, identity) = match &before {
+        Err(error) => {
+            let error = format!("reading the identity object of the geo peer failed: {error}");
+            let reads: Vec<ReadManifest> = manifests.iter().map(|_| Err(error.clone())).collect();
+            (reads, IdentityBracket::Unread)
+        }
+        Ok(claim) => {
+            let outcomes = join_all(manifests.iter().map(|manifest| async move {
+                match objects.get_range(&manifest.listed.key, 0..u64::MAX).await {
+                    Ok(object) => {
+                        PartitionManifest::decode(&object.bytes).map_err(|error| error.to_string())
+                    }
+                    Err(error) => Err(error.to_string()),
                 }
-                Err(error) => Err(error.to_string()),
-            }
-        }))
-        .await;
-        let after = read_identity(objects, &source.identity_key).await;
-        (outcomes, IdentityBracket::of(&before, &after))
+            }))
+            .await;
+            let reads =
+                read_successions(objects, &source.layout, claim, &manifests, outcomes).await;
+            let after = read_identity(objects, &identity_key).await;
+            (reads, IdentityBracket::of(&before, &after))
+        }
     };
     manifests
         .into_iter()
-        .zip(outcomes)
-        .map(|(manifest, outcome)| FinishedPeerManifestRead {
-            namespace: manifest.namespace,
-            created_revision: manifest.created_revision,
-            origin: origin.clone(),
-            etag: manifest.etag,
-            outcome,
-            identity,
+        .zip(reads)
+        .map(|(manifest, read)| {
+            let (outcome, succession) = match read {
+                Ok((fetched, succession)) => (Ok(fetched), succession),
+                Err(error) => (Err(error), None),
+            };
+            FinishedPeerManifestRead {
+                namespace: manifest.listed.namespace,
+                created_revision: manifest.listed.created_revision,
+                origin: origin.clone(),
+                etag: manifest.listed.etag,
+                outcome,
+                succession,
+                identity,
+            }
         })
         .collect()
+}
+
+/// Each of the `outcomes` of the reads of `manifests`, with the recovery
+/// records under the peer's root of `layout` that lead to its writer from
+/// the writer of the manifest its shadow partition committed, when the two
+/// differ and `claim`, the identity read that opened the pass, names the
+/// fetched writer. A manifest of any other writer is refused on the pump,
+/// see [`manifest_writer_followed`], so its records are not read.
+///
+/// The pass follows each pair of writers once. A read of a record that fails
+/// fails the read of each manifest that needs it, so the next listing reads
+/// them again, as it reads a manifest whose own read failed.
+async fn read_successions(
+    objects: &dyn RemoteObjects,
+    layout: &KeyLayout,
+    claim: &IdentityRead,
+    manifests: &[PeerManifestToRead],
+    outcomes: Vec<Result<PartitionManifest, String>>,
+) -> Vec<ReadManifest> {
+    let claimed = match claim {
+        IdentityRead::Found(identity) => Some(identity.cluster_uid),
+        IdentityRead::Missing | IdentityRead::Invalid => None,
+    };
+    let mut walks: BTreeMap<(u128, u128), ReadSuccession> = BTreeMap::new();
+    let mut reads = Vec::with_capacity(outcomes.len());
+    for (manifest, outcome) in manifests.iter().zip(outcomes) {
+        let fetched = match outcome {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                reads.push(Err(error));
+                continue;
+            }
+        };
+        let retired = manifest.committed_writer;
+        let successor = fetched.writer.cluster_uid;
+        if retired == 0 || successor == 0 || retired == successor || claimed != Some(successor) {
+            reads.push(Ok((fetched, None)));
+            continue;
+        }
+        let walk = if let Some(walk) = walks.get(&(retired, successor)) {
+            walk.clone()
+        } else {
+            let walk = read_succession(objects, layout, retired, successor)
+                .await
+                .map(|succession| succession.map(Arc::new))
+                .map_err(|error| {
+                    format!("reading a recovery record of the geo peer failed: {error}")
+                });
+            let _: Option<ReadSuccession> = walks.insert((retired, successor), walk.clone());
+            walk
+        };
+        reads.push(walk.map(|succession| (fetched, succession)));
+    }
+    reads
+}
+
+/// The recovery records under the peer's root of `layout` from the one that
+/// retired `retired` to one that names `successor` its successor. `None`
+/// when they do not lead there: a record is missing or unreadable, which
+/// ends a chain of shard 0's check too, or the chain comes back to a cluster
+/// it passed or runs past [`RECOVERY_RECORDS_PER_WALK`].
+///
+/// # Errors
+/// Any error of a record read but a missing object.
+async fn read_succession(
+    objects: &dyn RemoteObjects,
+    layout: &KeyLayout,
+    retired: u128,
+    successor: u128,
+) -> Result<Option<Succession>, ObjectStoreError> {
+    let mut records: Vec<RecoveryRecord> = Vec::new();
+    let mut at = retired;
+    while records.len() < RECOVERY_RECORDS_PER_WALK
+        && !records
+            .iter()
+            .any(|record| record.retired_cluster_uid == at)
+    {
+        let Some(record) = read_recovery_record(objects, layout, at).await? else {
+            return Ok(None);
+        };
+        at = record.successor_cluster_uid;
+        records.push(record);
+        if at == successor {
+            return Ok(Some(Succession::new(successor, records)));
+        }
+    }
+    Ok(None)
+}
+
+/// The record that retired `retired_cluster_uid` under the root of
+/// `layout`, `None` when no object is under its key or the object is not
+/// that record.
+///
+/// # Errors
+/// Any error of the read but a missing object.
+async fn read_recovery_record(
+    objects: &dyn RemoteObjects,
+    layout: &KeyLayout,
+    retired_cluster_uid: u128,
+) -> Result<Option<RecoveryRecord>, ObjectStoreError> {
+    match objects
+        .get_range(&layout.recovery_key(retired_cluster_uid), 0..u64::MAX)
+        .await
+    {
+        Ok(object) => Ok(RecoveryRecord::decode(&object.bytes)
+            .ok()
+            .filter(|record| record.retired_cluster_uid == retired_cluster_uid)),
+        // An empty object has no readable range.
+        Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::InvalidRange { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The commands that move a shadow partition toward a peer manifest, and

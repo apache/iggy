@@ -49,7 +49,10 @@
 //! A claim that recovery records prove the successor of an expected cluster
 //! comes with those records, see [`Succession`]. A shadow partition whose
 //! committed log a retired cluster wrote keeps of it only what the records
-//! say the successor took as it was.
+//! say the successor took as it was. Its primary also follows the records
+//! from that cluster itself when it reads a manifest of another writer,
+//! since shard 0 holds them only until committed metadata expects the
+//! successor.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -1004,7 +1007,7 @@ where
                         peer.origin().to_owned(),
                         PeerManifestSource {
                             objects: peer.manifest_objects(),
-                            identity_key: peer.layout().identity_key(),
+                            layout: peer.layout().clone(),
                             status: peer.status.clone(),
                         },
                     )
