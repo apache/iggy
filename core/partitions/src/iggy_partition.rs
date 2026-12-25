@@ -2058,6 +2058,6 @@ pub use uploads::UploadDemand;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
-pub use link_hold::{HeldRetention, HoldEffect, LinkHold, LinkHoldCap};
+pub use link_hold::{HeldRetention, HoldEffect, LINK_NOTHING_PULLED, LinkHold, LinkHoldCap};
 pub use replication::{ReplicatedOperation, checked_batch_last_offset};
 pub use size_budget::{PartitionSizeBudget, partition_size_budget};

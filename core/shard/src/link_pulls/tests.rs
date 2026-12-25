@@ -29,16 +29,17 @@ use iggy_binary_protocol::batch::{
     BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, calculate_batch_checksum,
 };
 use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
-use iggy_common::{GeoMode, ResourceOptions, calculate_checksum};
-use partitions::LinkedAppendError;
+use iggy_binary_protocol::responses::partitions::PartitionEndResponse;
+use iggy_common::{GeoMode, IggyError, ResourceOptions, calculate_checksum};
+use partitions::{LINK_NOTHING_PULLED, LinkedAppendError};
 use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
 
 use super::follow::{
-    AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, SkipReason, Step,
+    AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, Skip, SkipReason, Step,
 };
-use super::task::{plain_reads_for, probed};
+use super::task::{is_refused_store, named_end, plain_reads_for, probed};
 use super::{Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState};
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::partition_placement_tests::{PlacementShard, insert, owner};
@@ -375,6 +376,89 @@ fn given_an_empty_shadow_when_the_first_reply_starts_above_zero_should_start_at_
 }
 
 #[test]
+fn given_an_empty_shadow_whose_origin_held_nothing_when_the_origin_then_starts_above_zero_should_count_the_skip()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 0, failed(LinkError::NotRead));
+    assert_eq!(
+        step.next,
+        NextRead::Probe,
+        "the probe finds where it starts"
+    );
+    let empty = Probed {
+        current_offset: 0,
+        found: false,
+        end: None,
+    };
+    assert_eq!(follow.on_probed(0, 0, empty), NextRead::Now);
+
+    // The origin then took 0 to 70 and removed 0 to 65 while the link was
+    // down.
+    let step = read(&mut follow, 0, reply(vec![batch(66, 5)], 70, 71));
+
+    assert_eq!(spans(&step), [(66, 71, HandoverGap::AfterGap { from: 0 })]);
+    assert_eq!(step.starts_at, None);
+    assert_eq!(
+        step.skips,
+        [Skip {
+            from: 0,
+            to: 66,
+            reason: SkipReason::Gone,
+        }]
+    );
+}
+
+#[test]
+fn given_an_empty_shadow_whose_origin_removed_all_it_held_when_it_then_starts_there_should_start_without_a_skip()
+ {
+    let mut follow = PartitionFollow::new();
+    let _: Step = read(&mut follow, 0, failed(LinkError::NotRead));
+    let emptied = Probed {
+        current_offset: 99,
+        found: false,
+        end: None,
+    };
+    assert_eq!(follow.on_probed(0, 0, emptied), NextRead::Now);
+    let step = read(&mut follow, 0, failed(LinkError::NotRead));
+    assert_eq!(step.next, NextRead::Now, "one probe finds the start");
+
+    let step = read(&mut follow, 0, reply(vec![batch(100, 5)], 104, 105));
+
+    assert_eq!(
+        spans(&step),
+        [(100, 105, HandoverGap::AfterGap { from: 0 })]
+    );
+    assert_eq!(step.starts_at, Some(100));
+    assert_eq!(step.skipped(), 0);
+}
+
+#[test]
+fn given_an_empty_shadow_that_started_when_a_later_read_proves_more_gone_should_count_the_skip() {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 0, reply(Vec::new(), 149, 100));
+    assert_eq!(step.starts_at, Some(100));
+    assert_eq!(follow.on_link_failed(), NextRead::AfterBackoff);
+
+    // The origin removed 100 to 129 before the link came back.
+    let step = read(&mut follow, 0, reply(vec![batch(130, 5)], 134, 135));
+
+    assert_eq!(
+        spans(&step),
+        [(130, 135, HandoverGap::AfterGap { from: 0 })]
+    );
+    assert_eq!(step.starts_at, None, "reported once");
+    assert_eq!(
+        step.skips,
+        [Skip {
+            from: 100,
+            to: 130,
+            reason: SkipReason::Gone,
+        }]
+    );
+}
+
+#[test]
 fn given_a_gap_in_the_middle_when_the_origin_proves_it_gone_should_continue_after_it_and_report_it()
 {
     let mut follow = PartitionFollow::new();
@@ -493,8 +577,61 @@ fn given_a_read_that_another_partition_ended_when_handled_should_read_again_with
 }
 
 #[test]
-fn given_an_empty_shadow_when_a_wait_brought_nothing_should_read_again_without_a_probe() {
+fn given_an_empty_shadow_read_beside_a_busy_partition_when_it_brought_nothing_should_probe_where_it_starts()
+ {
     let mut follow = PartitionFollow::new();
+    let from = follow.fetch_from(0);
+
+    let step = follow.on_not_read(0, from, false);
+    assert_eq!(
+        step.next,
+        NextRead::Probe,
+        "the messages of another partition ended the wait"
+    );
+    let emptied = Probed {
+        current_offset: 0,
+        found: false,
+        end: Some(100),
+    };
+    assert_eq!(follow.on_probed(0, 0, emptied), NextRead::Now);
+
+    // The origin then took 100 to 110 and removed 100 to 105 before the
+    // next read reached the partition.
+    let step = read(&mut follow, 0, reply(vec![batch(106, 5)], 110, 111));
+
+    assert_eq!(step.starts_at, Some(100));
+    assert_eq!(
+        step.skips,
+        [Skip {
+            from: 100,
+            to: 106,
+            reason: SkipReason::Gone,
+        }]
+    );
+
+    let mut follow = PartitionFollow::new();
+    let from = follow.fetch_from(0);
+    let _: Step = follow.on_not_read(0, from, false);
+    let holds = Probed {
+        current_offset: 41,
+        found: true,
+        end: None,
+    };
+    assert_eq!(follow.on_probed(0, 0, holds), NextRead::Now);
+    let step = read(&mut follow, 0, reply(vec![batch(40, 2)], 41, 42));
+    assert_eq!(
+        step.starts_at,
+        Some(40),
+        "a probe that found a message leaves the start to the read"
+    );
+    assert_eq!(step.skipped(), 0);
+}
+
+#[test]
+fn given_an_empty_shadow_that_knows_where_it_starts_when_a_wait_brought_nothing_should_read_again_without_a_probe()
+ {
+    let mut follow = PartitionFollow::new();
+    let _: Step = read(&mut follow, 0, reply(vec![batch(0, 2)], 1, 2));
 
     let step = read(&mut follow, 0, failed(LinkError::NotRead));
 
@@ -512,6 +649,7 @@ fn given_a_probe_the_origin_answers_when_handled_should_keep_pulling() {
         Probed {
             current_offset: 99,
             found: true,
+            end: None,
         },
     );
 
@@ -531,6 +669,7 @@ fn given_a_probe_the_origin_answers_below_the_shadows_end_when_handled_should_re
         Probed {
             current_offset: 97,
             found: false,
+            end: None,
         },
     );
 
@@ -547,6 +686,122 @@ fn given_a_probe_the_origin_answers_below_the_shadows_end_when_handled_should_re
 }
 
 #[test]
+fn given_a_shadow_that_holds_only_offset_0_when_the_origin_names_an_end_of_0_should_report_the_lost_tail()
+ {
+    let mut follow = PartitionFollow::new();
+    let nothing = Probed {
+        current_offset: 0,
+        found: false,
+        end: None,
+    };
+    assert!(
+        nothing.needs_end(0),
+        "a poll of offset 0 that found nothing cannot tell an empty origin"
+    );
+    assert!(!nothing.needs_end(1));
+
+    let next = follow.on_probed(
+        1,
+        0,
+        Probed {
+            end: Some(0),
+            ..nothing
+        },
+    );
+
+    assert_eq!(next, NextRead::AfterPause);
+    assert_eq!(follow.state(), PullState::OriginLostTail);
+    assert_eq!(follow.origin_end(), Some(0));
+}
+
+#[test]
+fn given_a_shadow_that_holds_only_offset_0_when_the_origin_removed_it_and_names_its_end_should_keep_pulling()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(
+        1,
+        0,
+        Probed {
+            current_offset: 0,
+            found: false,
+            end: Some(1),
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(follow.origin_end(), Some(1));
+}
+
+#[test]
+fn given_an_origin_that_names_no_end_when_a_shadow_that_holds_only_offset_0_probes_should_keep_pulling()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(
+        1,
+        0,
+        Probed {
+            current_offset: 0,
+            found: false,
+            end: None,
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(
+        follow.state(),
+        PullState::Pulling,
+        "without the end, an origin that removed offset 0 answers the same"
+    );
+}
+
+#[test]
+fn given_an_empty_shadow_when_the_origin_names_its_end_should_start_there() {
+    let mut follow = PartitionFollow::new();
+    let _: Step = read(&mut follow, 0, failed(LinkError::NotRead));
+
+    let next = follow.on_probed(
+        0,
+        0,
+        Probed {
+            current_offset: 0,
+            found: false,
+            end: Some(1),
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.origin_end(), Some(1));
+    let step = read(&mut follow, 0, reply(vec![batch(1, 2)], 2, 3));
+    assert_eq!(step.starts_at, Some(1));
+    assert_eq!(
+        step.skipped(),
+        0,
+        "the origin removed offset 0 before the shadow started, so it is no skip"
+    );
+}
+
+#[test]
+fn given_an_end_of_another_incarnation_when_read_should_fail_the_probe() {
+    let answer = PartitionEndResponse {
+        partition_id: 0,
+        end: 7,
+        context: PartitionContext {
+            incarnation: 5,
+            ..PartitionContext::default()
+        },
+    };
+
+    assert_eq!(named_end(&answer, 5).unwrap(), 7);
+    assert!(matches!(
+        named_end(&answer, 6),
+        Err(LinkError::Transient(_))
+    ));
+}
+
+#[test]
 fn given_a_shadow_that_moved_while_probing_when_the_probe_returns_should_read_on() {
     let mut follow = PartitionFollow::new();
 
@@ -556,6 +811,7 @@ fn given_a_shadow_that_moved_while_probing_when_the_probe_returns_should_read_on
         Probed {
             current_offset: 97,
             found: false,
+            end: None,
         },
     );
 
@@ -581,6 +837,7 @@ fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_th
         Probed {
             current_offset: 97,
             found: false,
+            end: None,
         }
     );
     assert_eq!(
@@ -588,6 +845,7 @@ fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_th
         Probed {
             current_offset: 120,
             found: true,
+            end: None,
         }
     );
     // The empty reply of a poll the server could not serve names no
@@ -776,7 +1034,6 @@ fn given_a_committed_offset_when_storing_positions_should_store_once_per_interva
     let start = Instant::now();
     let mut pacer = PositionPacer::default();
 
-    assert_eq!(pacer.due(0, start, interval), None, "nothing committed");
     assert_eq!(pacer.due(10, start, interval), Some(9));
     assert_eq!(pacer.due(12, start, interval), None, "one store at a time");
     pacer.on_stored(9);
@@ -796,6 +1053,26 @@ fn given_a_committed_offset_when_storing_positions_should_store_once_per_interva
     assert_eq!(pacer.due(13, start + interval * 3, interval), Some(12));
     pacer.on_failed();
     assert_eq!(pacer.due(13, start + interval * 4, interval), Some(12));
+}
+
+#[test]
+fn given_an_empty_shadow_when_storing_positions_should_store_that_it_pulled_nothing_yet() {
+    let interval = Duration::from_secs(1);
+    let start = Instant::now();
+    let mut pacer = PositionPacer::default();
+
+    assert_eq!(pacer.due(0, start, interval), Some(LINK_NOTHING_PULLED));
+    pacer.on_stored(LINK_NOTHING_PULLED);
+    assert_eq!(
+        pacer.due(0, start + interval, interval),
+        None,
+        "the position did not move"
+    );
+    assert_eq!(
+        pacer.due(5, start + interval, interval),
+        Some(4),
+        "the first commit moves it"
+    );
 }
 
 #[test]
@@ -823,6 +1100,27 @@ fn given_a_stored_offset_that_does_not_move_when_storing_positions_should_store_
         pacer.due(12, again + Duration::from_secs(30), interval),
         Some(11)
     );
+}
+
+#[test]
+fn given_an_answer_that_resets_the_link_session_when_a_store_fails_should_not_take_it_for_a_refusal()
+ {
+    for reset in [
+        IggyError::InvalidSession(100),
+        IggyError::EpochRoutesRequired,
+    ] {
+        assert!(
+            !is_refused_store(&LinkError::Rejected(reset.clone())),
+            "{reset} starts a new session, and the store goes again in it"
+        );
+    }
+    for refusal in [
+        LinkError::Rejected(IggyError::TooManyConsumerOffsets),
+        LinkError::Rejected(IggyError::ConsumerGroupPartitionNotOwned(0, 0)),
+        LinkError::Permission(IggyError::Unauthorized),
+    ] {
+        assert!(is_refused_store(&refusal), "{refusal}");
+    }
 }
 
 #[test]

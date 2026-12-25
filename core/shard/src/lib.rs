@@ -821,6 +821,12 @@ pub enum PartitionRead {
         /// The metadata identity that the read was admitted against.
         metadata: metadata::stm::stream::PollMetadata,
     },
+    /// Where the log of the partition ends, served only by the primary, see
+    /// [`PartitionReadReply::End`].
+    EndOnPrimary {
+        /// The metadata identity that the read was admitted against.
+        metadata: metadata::stm::stream::PollMetadata,
+    },
     /// [`Self::ConsumerOffsetOnPrimary`] for each of `reads`, partitions that
     /// the receiving shard owns, in one frame. See
     /// [`IggyShard::consumer_offsets_on_primary`].
@@ -864,62 +870,6 @@ pub enum ExternalGroupRead {
     /// shadow topic, a position that another datacenter published for its
     /// external offsets answers it.
     Missing(String),
-}
-
-impl PartitionRead {
-    pub(crate) const fn requires_primary(&self) -> bool {
-        matches!(
-            self,
-            Self::PollOnPrimary { .. }
-                | Self::UnboundPollOnPrimary { .. }
-                | Self::ConsumerOffsetOnPrimary { .. }
-                | Self::ExternalGroupOffsetOnPrimary { .. }
-                | Self::ResolveSegmentDeleteOffset { .. }
-        )
-    }
-
-    /// The consumer whose messages the read polls, `None` for any other
-    /// read.
-    #[must_use]
-    pub(crate) const fn polling_consumer(&self) -> Option<PollingConsumer> {
-        match self {
-            Self::PollOnPrimary { consumer, .. }
-            | Self::UnboundPollOnPrimary { consumer, .. }
-            | Self::Poll { consumer, .. } => Some(*consumer),
-            Self::Primary
-            | Self::PrimaryNow
-            | Self::DeferredPoll(_)
-            | Self::SessionsRetired { .. }
-            | Self::RetirementDebt { .. }
-            | Self::ConsumerOffset { .. }
-            | Self::ConsumerOffsetOnPrimary { .. }
-            | Self::ConsumerOffsetsOnPrimary { .. }
-            | Self::ExternalGroupOffsetOnPrimary { .. }
-            | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => None,
-        }
-    }
-
-    /// Whether the read returns polled messages or a stored consumer offset.
-    #[must_use]
-    pub(crate) const fn reads_messages_or_offset(&self) -> bool {
-        match self {
-            Self::DeferredPoll(_)
-            | Self::ConsumerOffset { .. }
-            | Self::ConsumerOffsetOnPrimary { .. }
-            | Self::ConsumerOffsetsOnPrimary { .. }
-            | Self::ExternalGroupOffsetOnPrimary { .. }
-            | Self::PollOnPrimary { .. }
-            | Self::UnboundPollOnPrimary { .. }
-            | Self::Poll { .. } => true,
-            Self::Primary
-            | Self::PrimaryNow
-            | Self::SessionsRetired { .. }
-            | Self::RetirementDebt { .. }
-            | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => false,
-        }
-    }
 }
 
 /// The limits of a hold that a read carries to its owner, see
@@ -1008,6 +958,13 @@ pub enum PartitionReadReply {
     /// Reply to [`PartitionRead::ConsumerOffsetsOnPrimary`]: the reply to
     /// each of its reads, in order.
     ConsumerOffsets(Vec<Self>),
+    /// Reply to [`PartitionRead::EndOnPrimary`].
+    End {
+        /// The offset that the next message of the partition takes, also
+        /// after retention removed the messages before it, and 0 while no
+        /// message of it ever committed.
+        end: u64,
+    },
     /// The read was refused and returns no messages. A poll that needs a new
     /// consumer offset key beyond the configured limit returns
     /// `TooManyConsumerOffsets`. A completion whose history changed, whose owner

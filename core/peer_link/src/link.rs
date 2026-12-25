@@ -1318,17 +1318,13 @@ impl PeerLink {
             return Err(LinkError::Unreachable);
         }
         let settings = &self.inner.settings;
-        let opened = compio::time::timeout(
-            settings.connect_timeout,
-            Connection::open(
-                node.address,
-                self.inner.tls.as_ref(),
-                settings,
-                Rc::clone(&self.inner.session),
-            ),
-        )
-        .await
-        .unwrap_or(Err(LinkError::Unreachable));
+        let opened = Box::pin(Connection::open(
+            node.address,
+            self.inner.tls.as_ref(),
+            settings,
+            Rc::clone(&self.inner.session),
+        ))
+        .await;
         match opened {
             Ok(connection) => {
                 let connection = Rc::new(connection);
@@ -1378,11 +1374,18 @@ impl PeerLink {
     }
 
     /// A refusal as unauthenticated on a bound connection means the peer
-    /// dropped the session, so the next call signs in again. A link without epoch routing also resets on `EpochRoutesRequired` so login can negotiate that capability.
+    /// dropped the session, and one as an invalid session that it holds
+    /// another session of the client, so the next call signs in again. A
+    /// link without epoch routing also resets on `EpochRoutesRequired` so
+    /// login can negotiate that capability.
     fn note_session_error(&self, connection: &Connection, error: &LinkError) {
         let bound = connection.bound();
-        let should_reset = matches!(error, LinkError::Permission(IggyError::Unauthenticated))
-            || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
+        let should_reset =
+            matches!(
+                error,
+                LinkError::Permission(IggyError::Unauthenticated)
+                    | LinkError::Rejected(IggyError::InvalidSession(_))
+            ) || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
                 && bound.protocol & ROUTES_BY_EPOCH == 0);
         if should_reset
             && let Err(reset_error) = self

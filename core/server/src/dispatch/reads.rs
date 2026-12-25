@@ -44,6 +44,7 @@ use crate::dispatch::partition::{
     handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
     resolve_deferred_poll,
 };
+use crate::dispatch::partition_end::handle_get_partition_end;
 use crate::namespace::{PrimaryLookup, resolve_partition_namespace};
 use crate::reply_frame::{build_empty_reply, current_metadata_commit};
 use crate::responses::{
@@ -65,10 +66,10 @@ use iggy_binary_protocol::codes::{
     FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE,
     GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
     GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
-    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
-    IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    SYNC_CONSUMER_GROUP_CODE,
+    GET_PARTITION_END_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE,
+    GET_TOPICS_CODE, IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
@@ -263,6 +264,7 @@ pub const fn read_needs_metadata_frontier(code: u32) -> bool {
             | FETCH_MESSAGES_CODE
             | CANCEL_DEFERRED_REQUEST_CODE
             | GET_CONSUMER_OFFSET_CODE
+            | GET_PARTITION_END_CODE
             | GET_SNAPSHOT_FILE_CODE
             | GET_IPC_KEY_CODE
     ) && lookup_command(code).is_some()
@@ -504,6 +506,9 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         }
         GET_CONSUMER_OFFSET_CODE => {
             handle_get_consumer_offset(shard, origin, &request, user_id, attachment).await;
+        }
+        GET_PARTITION_END_CODE => {
+            handle_get_partition_end(shard, origin, &request, user_id, attachment).await;
         }
         SYNC_CONSUMER_GROUP_CODE => {
             serve_sync_consumer_group(shard, read, attachment, watermark).await;

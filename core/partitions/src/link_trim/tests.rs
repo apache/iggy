@@ -26,7 +26,7 @@ use super::{
 use crate::iggy_partition::tests::test_partition_with_replicas;
 use crate::state_machine::tests::{commit_all, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
-use crate::{IggyPartition, LinkHold, LinkHoldCap, Segment};
+use crate::{IggyPartition, LINK_NOTHING_PULLED, LinkHold, LinkHoldCap, Segment};
 
 const LINK_GROUP: u32 = 7;
 /// The end offsets of the sealed segments of [`primary`].
@@ -189,6 +189,14 @@ fn given_a_hold_below_the_watermark_when_the_primary_judges_a_trim_should_stop_a
 }
 
 #[test]
+fn given_a_peer_that_pulled_nothing_yet_when_the_primary_judges_a_trim_should_trim_nothing() {
+    let partition = primary();
+    store_hold(&partition, LINK_NOTHING_PULLED);
+
+    assert_eq!(partition.link_trim(3, &hold_of_link_group()), None);
+}
+
+#[test]
 fn given_a_primary_that_removed_its_front_when_no_sealed_segment_fits_should_trim_below_its_first_segment()
  {
     let partition = primary_from(6, &[9]);
@@ -285,6 +293,22 @@ async fn given_a_store_of_a_hold_in_flight_when_the_trim_is_admitted_should_refu
     store_hold(&partition, 5);
     let judged = partition.link_trim(9, &hold_of_link_group()).unwrap();
     partition.stage_consumer_offset_upsert(1, ConsumerKind::ExternalGroup, LINK_GROUP, 1, false);
+
+    let request = partition.trim_linked_segments_request(&judged, 1).unwrap();
+
+    assert_eq!(
+        refusal(&mut partition, request).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+}
+
+#[compio::test]
+async fn given_a_hold_that_moved_back_to_nothing_pulled_when_the_trim_is_admitted_should_refuse_it()
+{
+    let mut partition = primary();
+    store_hold(&partition, 5);
+    let judged = partition.link_trim(9, &hold_of_link_group()).unwrap();
+    store_hold(&partition, LINK_NOTHING_PULLED);
 
     let request = partition.trim_linked_segments_request(&judged, 1).unwrap();
 

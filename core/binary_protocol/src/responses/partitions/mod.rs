@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `GetPartitionEnd`, code 406: where the log of one partition ends.
+pub mod partition_end;
 /// `GetShadowPartition`, code 405: where a cluster holds the linked shadow of one partition.
 pub mod shadow_partition;
 
+pub use partition_end::PartitionEndResponse;
 pub use shadow_partition::ShadowPartitionResponse;

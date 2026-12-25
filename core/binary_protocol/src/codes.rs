@@ -161,6 +161,9 @@ pub const GET_PARTITIONS_CODE: u32 = 404;
 /// Where a cluster holds the linked shadow of one partition of a peer's
 /// `geo_link` topic, which the peer reads over its link when it recovers.
 pub const GET_SHADOW_PARTITION_CODE: u32 = 405;
+/// Where the log of one partition ends, also when it holds no message, which
+/// a peer cluster reads over its link.
+pub const GET_PARTITION_END_CODE: u32 = 406;
 
 // -- Segments --
 /// Deletes the oldest sealed segments of a partition, never the active one. Replicated.
@@ -263,6 +266,7 @@ mod tests {
         DELETE_PARTITIONS_CODE,
         GET_PARTITIONS_CODE,
         GET_SHADOW_PARTITION_CODE,
+        GET_PARTITION_END_CODE,
         DELETE_SEGMENTS_CODE,
         GET_CONSUMER_GROUP_CODE,
         GET_CONSUMER_GROUPS_CODE,

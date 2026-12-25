@@ -41,7 +41,9 @@ use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
     GetPartitionRouteRequest, PollMessagesRequest,
 };
-use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
+use iggy_binary_protocol::requests::partitions::{
+    GetPartitionEndRequest, GetShadowPartitionRequest,
+};
 use iggy_binary_protocol::requests::system::{BindSessionRequest, SessionIdentity};
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
@@ -403,6 +405,18 @@ async fn call_stream_command(
                     created_revision: 1,
                     origin_cluster_uid: 1,
                     successor_cluster_uid: 2,
+                    partition_id: 0,
+                }
+                .to_bytes(),
+            )
+            .await
+            .map(|_| ()),
+        GET_PARTITION_END_CODE => client
+            .send_binary_request(
+                code,
+                GetPartitionEndRequest {
+                    stream_id: identifier_to_wire(&ctx.stream_id).unwrap(),
+                    topic_id: identifier_to_wire(&ctx.topic_id).unwrap(),
                     partition_id: 0,
                 }
                 .to_bytes(),
