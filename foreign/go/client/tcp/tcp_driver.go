@@ -271,6 +271,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 	progress := isProgressPoll(operation.code, operation.frame.data[vsr.HeaderSize:])
 	committing := storesOnRead(operation.code, operation.frame.data[vsr.HeaderSize:])
 	possiblySent := false
+	// What an operation that runs out of time ends with: the refusal of its
+	// last attempt.
+	var refusal error = ierror.ErrTransientNotAccepted
 	defer func() {
 		if committing && possiblySent && err != nil {
 			err = ticket.retainFetch(ticket.fetch.keys)
@@ -301,6 +304,15 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		}
 	}()
 	finishUncertain := func() error { retain = mutation; return ierror.OperationUncertain{OperationID: operation.id} }
+	outOfTime := func() error {
+		if uncertain && mutation {
+			return finishUncertain()
+		}
+		if uncertain {
+			return ierror.ErrTransientNotCommitted
+		}
+		return refusal
+	}
 	sessionChanged := func(sent bool) error {
 		if progress && sent {
 			return ierror.ErrTransientNotCommitted
@@ -330,13 +342,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			return nil, stopped
 		}
 		if ctx.Err() != nil {
-			if uncertain && mutation {
-				return nil, finishUncertain()
-			}
-			if uncertain {
-				return nil, ierror.ErrTransientNotCommitted
-			}
-			return nil, ierror.ErrTransientNotAccepted
+			return nil, outOfTime()
 		}
 		var link *tcpLink
 		var route pollRoute
@@ -386,14 +392,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				return nil, err
 			}
+			// Nothing to send to, so the deadline does not report an older refusal.
+			refusal = ierror.ErrTransientNotAccepted
 			if waitErr := c.pauseUntil(ctx, nextLookupBackoff(&lookupDelay), readyLink); waitErr != nil {
-				if uncertain && mutation {
-					return nil, finishUncertain()
-				}
-				if uncertain {
-					return nil, ierror.ErrTransientNotCommitted
-				}
-				return nil, ierror.ErrTransientNotAccepted
+				return nil, outOfTime()
 			}
 			if err == nil && operation.query != nil && c.links.routeUnavailable(route.primary) {
 				c.polls.invalidate(route, false)
@@ -419,14 +421,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 					}
 					return nil, err
 				}
+				refusal = ierror.ErrTransientNotAccepted
 				if waitErr := c.pause(ctx, nextLookupBackoff(&lookupDelay)); waitErr != nil {
-					if uncertain && mutation {
-						return nil, finishUncertain()
-					}
-					if uncertain {
-						return nil, ierror.ErrTransientNotCommitted
-					}
-					return nil, ierror.ErrTransientNotAccepted
+					return nil, outOfTime()
 				}
 				continue
 			}
@@ -437,13 +434,14 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				if uncertain {
 					return nil, ierror.ErrTransientNotCommitted
 				}
-				return nil, err
+				return nil, refusal
 			}
 		}
 		var protocol uint32
 		if operation.replyProtocol != nil {
 			protocol = link.protocolAt(operation.fence)
 		}
+		refusal = ierror.ErrTransientNotAccepted
 		reply, sent := link.exchange(ctx, attempt)
 		possiblySent = possiblySent || sent
 		if attempt != operation.frame {
@@ -486,22 +484,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				c.links.invalidateMetadataPrimary(link)
 			}
 			if ctx.Err() != nil {
-				if uncertain && mutation {
-					return nil, finishUncertain()
-				}
-				if uncertain {
-					return nil, ierror.ErrTransientNotCommitted
-				}
-				return nil, ierror.ErrTransientNotAccepted
+				return nil, outOfTime()
 			}
 			if err = c.pause(ctx, nextLookupBackoff(&lookupDelay)); err != nil {
-				if uncertain && mutation {
-					return nil, finishUncertain()
-				}
-				if uncertain {
-					return nil, ierror.ErrTransientNotCommitted
-				}
-				return nil, ierror.ErrTransientNotAccepted
+				return nil, outOfTime()
 			}
 			continue
 		}
@@ -588,9 +574,13 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			} else if operation.code != command.GetClusterMetadataCode && operation.replica == nil {
 				_ = c.refreshRoster(ctx, link)
 			}
-		case errors.Is(err, ierror.ErrDeferredPollCapacityExceeded):
-			// The primary parks as many deferred requests of the session as it
-			// admits. The route is right, so the same primary is asked again.
+		case errors.Is(err, ierror.ErrDeferredPollCapacityExceeded),
+			errors.Is(err, ierror.ErrFreeSpaceReserveReached):
+			// The primary parks no more deferred requests of the session, or
+			// has no room on its data disk, and its partition committed
+			// nothing. The route is right, so the same primary is asked again,
+			// and the deadline reports this refusal, as in the Rust SDK.
+			refusal = err
 		case errors.Is(err, ierror.ErrNotPrimary) && operation.replica != nil:
 			// The caller chose the replica, so its refusal is the answer.
 			return nil, err
@@ -637,13 +627,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			return nil, err
 		}
 		if waitErr := c.pause(ctx, nextLookupBackoff(&lookupDelay)); waitErr != nil {
-			if uncertain && mutation {
-				return nil, finishUncertain()
-			}
-			if uncertain {
-				return nil, ierror.ErrTransientNotCommitted
-			}
-			return nil, ierror.ErrTransientNotAccepted
+			return nil, outOfTime()
 		}
 		err = nil
 	}
@@ -695,6 +679,16 @@ func fencedByHistory(code command.Code) bool {
 }
 
 func (c *IggyTcpClient) readOnLink(ctx context.Context, link *tcpLink, code command.Code, body []byte, captured *iggcon.PartitionContext) ([]byte, error) {
+	return c.readInSlot(ctx, link, code, body, captured, false)
+}
+
+// probeLink pings link for the heartbeat, in the probe slot of the link.
+func (c *IggyTcpClient) probeLink(ctx context.Context, link *tcpLink) error {
+	_, err := c.readInSlot(ctx, link, command.PingCode, nil, nil, true)
+	return err
+}
+
+func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code command.Code, body []byte, captured *iggcon.PartitionContext, probe bool) ([]byte, error) {
 	if link == nil {
 		return nil, ierror.ErrTransientNotAccepted
 	}
@@ -714,6 +708,7 @@ func (c *IggyTcpClient) readOnLink(ctx context.Context, link *tcpLink, code comm
 		return nil, err
 	}
 	owned := newOperationFrame(frame, nil)
+	owned.probe = probe
 	defer owned.release()
 	reply, _ := link.exchange(ctx, owned)
 	c.mtx.Lock()

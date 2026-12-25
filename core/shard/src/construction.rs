@@ -26,6 +26,7 @@ use super::{
 };
 
 use crate::host::{NoopHost, ShardHost};
+use crate::metadata_cut_repair::CutProgress;
 
 use crate::partition_io::PartitionIoLimits;
 use crate::retirement::RetirementChanges;
@@ -170,8 +171,11 @@ where
                 count: senders.len(),
             })?;
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
-        // Metadata admits a stream's wrap set with the keys its partitions open.
-        let metadata = metadata.with_stream_key_context(partitions.key_context());
+        // Metadata admits a stream's wrap set with the keys its partitions
+        // open, and places partitions on the readiness this shard reports.
+        let metadata = metadata
+            .with_stream_key_context(partitions.key_context())
+            .with_readiness_coordinator();
         let poll_completions = poll::completion::PollCompletionLane::new(
             poll_completion_capacity,
             &metrics,
@@ -251,7 +255,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
-            metadata_cut_pull: Cell::new(None),
+            metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -271,7 +275,7 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
-            partition_view_moves_inflight: Cell::new(0),
+            partition_view_moves: RefCell::default(),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
@@ -307,6 +311,7 @@ where
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
+            pending_metadata_reply: RefCell::default(),
             metadata_transfer_decode_failures: Cell::new(None),
         })
     }
@@ -555,8 +560,11 @@ where
             partitions.config().disk_io,
         );
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
-        // Metadata admits a stream's wrap set with the keys its partitions open.
-        let metadata = metadata.with_stream_key_context(partitions.key_context());
+        // Metadata admits a stream's wrap set with the keys its partitions
+        // open, and places partitions on the readiness this shard reports.
+        let metadata = metadata
+            .with_stream_key_context(partitions.key_context())
+            .with_readiness_coordinator();
         let plane = MuxPlane::new(variadic!(metadata, partitions));
         let ShardIdentity { id, name } = identity;
         let host: Rc<dyn ShardHost> = Rc::new(NoopHost);
@@ -635,7 +643,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
-            metadata_cut_pull: Cell::new(None),
+            metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -655,7 +663,7 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
-            partition_view_moves_inflight: Cell::new(0),
+            partition_view_moves: RefCell::default(),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
@@ -691,6 +699,7 @@ where
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
+            pending_metadata_reply: RefCell::default(),
             metadata_transfer_decode_failures: Cell::new(None),
         }
     }

@@ -84,6 +84,7 @@ const BOOT_BUDGET: Duration = Duration::from_secs(120);
 const STOP_GRACE: Duration = Duration::from_secs(30);
 const GROWTH_ALLOWANCE: u64 = 512 * 1024 * 1024;
 const CONFIG_PATH_VARIABLE: &str = "IGGY_CONFIG_PATH";
+const COVERAGE_PROFILE_VARIABLE: &str = "LLVM_PROFILE_FILE";
 const SOURCE_15_SERVER: &str = "AUDIT_CHAIN_15_SERVER";
 const SOURCE_15_CONFIG: &str = "AUDIT_CHAIN_15_CONFIG";
 const TARGET_16_SERVER: &str = "AUDIT_CHAIN_16_SERVER";
@@ -1276,6 +1277,10 @@ fn launch(
             CONFIG_PATH_VARIABLE.to_owned(),
             configuration.display().to_string(),
         );
+    }
+    // Without it a coverage build writes its profile to the data directory, and the upgrade refuses a disk that no longer matches its backup.
+    if let Ok(profile) = env::var(COVERAGE_PROFILE_VARIABLE) {
+        let _: Option<String> = environment.insert(COVERAGE_PROFILE_VARIABLE.to_owned(), profile);
     }
     for (index, node) in addresses.iter().enumerate() {
         let entries = [

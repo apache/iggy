@@ -708,27 +708,38 @@ async fn read_manifest<S: ObjectStore>(
     layout: &KeyLayout,
     prefix: &ObjectPrefix,
 ) -> Result<ManifestRead, ObjectStoreError> {
+    read_manifest_with_etag(store, layout, prefix)
+        .await
+        .map(|(read, _)| read)
+}
+
+pub async fn read_manifest_with_etag<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    prefix: &ObjectPrefix,
+) -> Result<(ManifestRead, String), ObjectStoreError> {
     let key = layout.manifest_key(prefix);
     // No head first: the primary replaces the manifest under this key, so a
     // size read before the bytes can be of an older, shorter manifest. The
     // read reports the size of the object its bytes come from.
-    let bytes = match store
+    let (bytes, etag) = match store
         .get_range(&key, 0..MANIFEST_CROSS_CHECK_BYTES_MAX)
         .await
     {
         Ok(read) if read.size > MANIFEST_CROSS_CHECK_BYTES_MAX => {
-            return Ok(ManifestRead::TooLarge { size: read.size });
+            return Ok((ManifestRead::TooLarge { size: read.size }, read.etag));
         }
-        Ok(read) => read.bytes,
-        Err(ObjectStoreError::NotFound { .. }) => return Ok(ManifestRead::Absent),
+        Ok(read) => (read.bytes, read.etag),
+        Err(ObjectStoreError::NotFound { .. }) => return Ok((ManifestRead::Absent, String::new())),
         // An empty object has no readable range.
-        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => Bytes::new(),
+        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => (Bytes::new(), String::new()),
         Err(error) => return Err(error),
     };
-    Ok(
+    Ok((
         PartitionManifest::decode(&bytes)
             .map_or_else(ManifestRead::Undecodable, ManifestRead::Read),
-    )
+        etag,
+    ))
 }
 
 /// One object the walk took.

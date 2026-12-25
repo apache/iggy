@@ -26,13 +26,13 @@ use super::*;
 use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare, checkpoint_checksum};
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-use crate::stm::snapshot::{MIGRATION_SNAPSHOT_FORMAT_VERSION, Snapshotable};
+use crate::stm::snapshot::{RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION, Snapshotable};
 use crate::stm::stream::{Streams, StreamsSnapshot};
 use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
     PAT_TOKEN_HASH_BYTES, Users,
 };
-use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate};
+use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate, Learner};
 use iggy_binary_protocol::consensus::{Command, Operation};
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeKind;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -51,6 +51,8 @@ use iggy_common::{IggyTimestamp, MetadataChangeClass, StorageIncarnation, UserSt
 use journal::Journal;
 use server_common::iobuf::Owned;
 use std::cell::RefCell;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 use crate::MuxStateMachine;
@@ -252,6 +254,30 @@ async fn recover_empty_state() {
 
     assert_eq!(recovered.last_applied_op, None);
     assert!(recovered.journal.last_op().is_none());
+}
+
+/// A new metadata directory is durable only once its parent is synced, so a
+/// boot that cannot sync the parent must not go on to acknowledge writes.
+#[compio::test]
+async fn given_a_data_directory_that_cannot_be_synced_when_recovering_should_refuse_to_boot() {
+    let dir = tempdir().unwrap();
+    let mode = std::fs::metadata(dir.path()).unwrap().permissions();
+    std::fs::set_permissions(dir.path(), Permissions::from_mode(0o300)).unwrap();
+    // Root reads a directory whatever its mode.
+    let refuses_reads = std::fs::read_dir(dir.path()).is_err();
+
+    let recovered = recover::<TestStm>(
+        dir.path(),
+        CLUSTERED,
+        journal::prepare_journal::DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await;
+
+    std::fs::set_permissions(dir.path(), mode).unwrap();
+    assert_eq!(recovered.is_err(), refuses_reads);
 }
 
 #[compio::test]
@@ -2544,7 +2570,7 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
     // version.
     const CHECKPOINT_OP: u64 = 42;
     let mut snapshot = protected_snapshot(CHECKPOINT_OP);
-    snapshot.snapshot_mut().version = MIGRATION_SNAPSHOT_FORMAT_VERSION + 1;
+    snapshot.snapshot_mut().version = RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1;
     let foreign = snapshot.encode().unwrap();
 
     let dir = tempdir().unwrap();
@@ -2573,8 +2599,8 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
             found,
             expected,
         })) => {
-            assert_eq!(found, MIGRATION_SNAPSHOT_FORMAT_VERSION + 1);
-            assert_eq!(expected, MIGRATION_SNAPSHOT_FORMAT_VERSION);
+            assert_eq!(found, RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1);
+            assert_eq!(expected, RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION);
         }
         Err(other) => panic!("expected a format-version refusal, got {other}"),
         Ok(_) => panic!("expected a foreign format version to refuse boot"),

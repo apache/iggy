@@ -2,7 +2,7 @@
 
 These instructions supply target preparation and client-specific tools for `team-review`.
 They replace the tool examples in that skill, without changing its roles, Charter, or rounds.
-An explicit skill invocation authorizes its reviewers and validators. Workers do not delegate further.
+An explicit skill invocation authorizes its reviewers, validators and tiebreakers. Workers do not delegate further.
 
 ## Prepare the target
 
@@ -48,7 +48,7 @@ retain their results. Report failed, pending, skipped, cancelled, missing, or un
 None of those states proves that tests passed.
 
 Recheck the PR's `headRefOid` after the CI query and before the final report. If it differs from the reviewed head,
-report an incomplete review without a verdict. Give every reviewer the CI results and include their status and links
+report an incomplete review without a verdict. Give every worker the CI results and include their status and links
 in the report's `Verification:` line. Passing CI covers those checks without a local rerun.
 
 For branch or ref-range targets, report CI as not checked. If the client cannot query CI, report it as unavailable.
@@ -66,8 +66,8 @@ Use the tool calls in each skill as written.
 - Inherit the session model. Omit Claude-only fields such as `subagent_type`, `name`, and `model: opus`.
 - Use shell tools for reads and commands, and `apply_patch` for authored files. Resolve relative links against the
   skill directory.
-- Wait with the available completion tools. Nudge a running worker with `send_message`; resume a completed worker
-  with `followup_task` if its deliverable is missing. Do not request full worker transcripts.
+- Wait with the available completion tools. Nudge a running worker with `send_message`. Use `followup_task` for a
+  completed worker with a missing deliverable. Use `close_agent` when available after you check the result.
 
 ## Clients without a shell
 
@@ -75,21 +75,24 @@ A client without a shell, such as the `/skill` CI runner, cannot run the command
 Skip them. Use the diff and the file list from the client prompt as `diff.patch` and `files.txt`, and create `<DIR>`
 where that prompt puts scratch files.
 
+In the `/skill` CI runner, pass the prompt's list of restored and removed paths to every worker. For those paths,
+the Charter's `pr.diff` rule takes precedence over full file reads. If a claim needs text from one of those paths
+that the diff omits, mark it `UNRESOLVED`.
+
 ## Worker lifecycle and reports
 
-Respect the client's concurrency limit, including the moderator's slot. Run roles and validation shards in batches
-when necessary. Run every required role and validation round independently, even when they cannot run together.
+Respect the client's concurrency limit, including the moderator's slot. Queue excess workers until slots open.
+Run each role, validation batch and tiebreak in a fresh context, even when they cannot run together.
 Finish each round before the next consumes its output. If delegation is unavailable, report the limitation.
 Do not present a solo review as the completed team workflow.
 
-Each worker writes its required artifact before returning. Check every expected file after completion. Give a missing
-deliverable one follow-up and, if still absent, one replacement worker. If it remains missing, report the missing role
-or validation shard and an incomplete review. Do not issue a completed verdict.
+Each worker writes its required artifact before returning. Check every expected file and assigned ID after completion.
+Do not request worker transcripts. Give a missing or incomplete deliverable one follow-up and then one replacement
+worker if needed. If it remains incomplete, name the missing role, batch or tiebreak and issue no verdict.
 
 Workers list each test or build command that they need, with its reason, under `Checks to run:` at the end of their
 deliverable. For `team-review`, the moderator runs a proposed check only when a concrete concern remains unresolved
 by source tracing and CI evidence. Reject routine reruns of passing CI and generic validation checklists.
-Run accepted checks serially after the workers finish. Record actual commands, justifications, and outcomes
-in the report's `Verification:` line. For `team-review`, `validation: none (manual)` means no independent
-validation rounds; it does not mean that no tests ran.
+Run accepted checks in Step 5. Record actual commands, justifications, and outcomes in the report's `Verification:`
+line. Report independent validation separately from CI and local checks.
 Keep reports local unless the user also requests publication.
