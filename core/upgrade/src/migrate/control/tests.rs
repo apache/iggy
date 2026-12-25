@@ -702,10 +702,10 @@ async fn given_an_unreachable_destination_when_closing_should_abort_without_a_re
     );
     assert!(plan.dispatched_close_request().is_none());
     drive(&mut journal, &mut world, true).await.expect("abort");
-    let plan = journal.state().latest_plan().expect("plan");
-    assert_eq!(plan.terminal, Some(Terminal::Cancelled));
+    let cancelled = journal.state().latest_plan().expect("plan");
+    assert_eq!(cancelled.terminal, Some(Terminal::Cancelled));
     assert!(
-        read_revocation(journal.directory(), plan)
+        read_revocation(journal.directory(), cancelled)
             .expect("read")
             .is_none()
     );

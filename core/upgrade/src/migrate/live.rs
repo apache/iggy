@@ -152,9 +152,14 @@ pub(super) async fn check_grant_target<T>(mut check: impl AsyncFnMut() -> Result
 /// knows to run `migrate --discard-revocation` when the Close can never be
 /// delivered; any other error propagates.
 pub(super) fn close_operation_missing(error: impl Into<MigrationError>) -> MigrationError {
-    match error.into() {
-        MigrationError::Client(IggyError::ClusterOperationNotFound) => MigrationError::CloseMissing,
-        other => other,
+    let error = error.into();
+    if matches!(
+        error,
+        MigrationError::Client(IggyError::ClusterOperationNotFound)
+    ) {
+        MigrationError::CloseMissing
+    } else {
+        error
     }
 }
 
