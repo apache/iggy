@@ -1953,14 +1953,18 @@ async fn given_an_end_that_comes_as_the_wait_runs_out_should_show_in_the_probe_o
     );
 }
 
+/// A Fetch, or a record wait for it, that waits on `partition` from `offset`, in history 1.
+const fn from(partition: u32, offset: u64) -> WaitFrom {
+    WaitFrom {
+        partition,
+        offset,
+        incarnation: 1,
+    }
+}
+
 /// A Fetch that waits on partition 0 of topic `a` from offset 5, as the first topic.
 fn waiting(board: &ProbeBoard) -> BTreeMap<usize, WaitGuard> {
-    let from = WaitFrom {
-        partition: 0,
-        offset: 5,
-        incarnation: 1,
-    };
-    let wait = board.wait_on("a", vec![from], &Arc::new(Notify::new()), None);
+    let wait = board.wait_on("a", vec![from(0, 5)], &Arc::new(Notify::new()), None);
     BTreeMap::from([(0, wait)])
 }
 
@@ -1969,7 +1973,7 @@ async fn given_a_write_left_to_a_record_wait_when_the_wait_ends_should_probe_for
     let board = ProbeBoard::default();
     let watch = watch_of(&board, "a").await;
     let waits = waiting(&board);
-    let cover = watch.cover(&[(0, 5)]);
+    let cover = watch.cover(vec![from(0, 5)]);
     assert!(waits[&0].covered());
 
     let mut left = LeftWrites::default();
@@ -1995,7 +1999,7 @@ async fn given_a_write_left_to_a_record_wait_should_settle_on_records_or_a_probe
     let board = ProbeBoard::default();
     let watch = watch_of(&board, "a").await;
     let waits = waiting(&board);
-    let _cover = watch.cover(&[(0, 5)]);
+    let _cover = watch.cover(vec![from(0, 5)]);
     let before = Instant::now();
     tokio::time::sleep(Duration::from_millis(1)).await;
     let written = Instant::now();
@@ -2051,15 +2055,11 @@ async fn given_a_write_left_to_the_waits_of_two_partitions_should_stay_open_on_e
  {
     let board = ProbeBoard::default();
     let watch = watch_of(&board, "a").await;
-    let from = |partition| WaitFrom {
-        partition,
-        offset: 5,
-        incarnation: 1,
-    };
-    let wait = board.wait_on("a", vec![from(0), from(1)], &Arc::new(Notify::new()), None);
+    let on_both = vec![from(0, 5), from(1, 5)];
+    let wait = board.wait_on("a", on_both, &Arc::new(Notify::new()), None);
     let waits = BTreeMap::from([(0, wait)]);
-    let _on_first = watch.cover(&[(0, 5)]);
-    let on_second = watch.cover(&[(1, 5)]);
+    let _on_first = watch.cover(vec![from(0, 5)]);
+    let on_second = watch.cover(vec![from(1, 5)]);
 
     let mut left = LeftWrites::default();
     let written = Instant::now();

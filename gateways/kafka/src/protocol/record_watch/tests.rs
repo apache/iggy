@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::bridge::iggy_bridge::SeenEnd;
-use crate::protocol::probe_board::WaitFrom;
+use crate::protocol::probe_board::SEEN_TTL;
 
 const TOPIC: &str = "orders";
 
@@ -240,6 +240,27 @@ fn records(ends: &[(u32, u64)]) -> Arrivals {
     }
 }
 
+/// [`records`], in history `incarnation`.
+fn records_of(incarnation: u64, ends: &[(u32, u64)]) -> Arrivals {
+    let mut arrivals = records(ends);
+    for record in &mut arrivals.records {
+        record.incarnation = incarnation;
+    }
+    for (_, served) in &mut arrivals.histories {
+        *served = incarnation;
+    }
+    arrivals
+}
+
+/// A Fetch that waits on `partition` from `offset`, in history 2.
+fn from_new(partition: u32, offset: u64) -> Vec<WaitFrom> {
+    vec![WaitFrom {
+        partition,
+        offset,
+        incarnation: 2,
+    }]
+}
+
 /// A wait that saw the reads of `partition` start at `next`, with no record.
 fn advanced(partition: u32, next: u64) -> Arrivals {
     Arrivals {
@@ -303,6 +324,64 @@ async fn given_a_record_that_the_fetch_reads_should_wait_again_once_a_fetch_wait
     let _next = board.wait_on(TOPIC, from(&[(0, 8)]), &wake(), None);
     fake.until_waits(2).await;
     assert_eq!(fake.starts()[1], vec![(0, 8)]);
+}
+
+/// A wait names its topic, so once the topic is made again it reads the new one. A Fetch of the old
+/// one can use none of those records, and each further wait would read them again.
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_made_again_when_a_fetch_waits_on_the_old_one_should_wake_it_and_read_once() {
+    let board = ProbeBoard::default();
+    let fake = Fake::new(&[(0, 1)], 1);
+    let fetch = wake();
+    let old = board.wait_on(TOPIC, from(&[(0, 10)]), &fetch, None);
+    assert!(start(&fake, &board, TOPIC, &share()));
+    fake.until_waits(1).await;
+    for _ in 0..4 {
+        fake.answer(0, Ok(records_of(2, &[(0, 1500)])));
+    }
+    let read = Instant::now();
+    assert_eq!(woken(&fetch).await, Some(read), "the Fetch learns of it");
+    assert_eq!(old.replaced(), Some(read));
+    sleep(SEEN_TTL / 2).await;
+    assert_eq!(fake.waits().len(), 1, "no wait reads them again");
+    // While no probe shows the Fetch the new topic, the watch tells it once in that time.
+    sleep(SEEN_TTL).await;
+    assert_eq!(fake.waits().len(), 2);
+
+    let probed = Instant::now();
+    let _new = board.wait_on(TOPIC, from_new(0, 1500), &fetch, None);
+    drop(old);
+    fake.until_waits(3).await;
+    let (starts, at) = fake.waits()[2].clone();
+    assert_eq!(starts, vec![(0, 1500)]);
+    assert_eq!(at, probed, "with no pause");
+}
+
+/// A node can read the old topic for a while after the metadata shows the new one.
+#[tokio::test(start_paused = true)]
+async fn given_a_wait_that_still_reads_the_old_topic_should_pause_its_partition() {
+    let board = ProbeBoard::default();
+    let fake = Fake::new(&[(0, 1), (1, 1)], 1);
+    let fetch = wake();
+    let _new = board.wait_on(TOPIC, from_new(0, 0), &fetch, None);
+    assert!(start(&fake, &board, TOPIC, &share()));
+    fake.until_waits(1).await;
+    for _ in 0..2 {
+        fake.answer(0, Ok(records(&[(0, 8)])));
+    }
+    fake.until_waits(3).await;
+    let waits = fake.waits();
+    assert!(waits[1].1 - waits[0].1 >= RETRY_PAUSE);
+    assert!(
+        waits[2].1 - waits[1].1 >= 2 * RETRY_PAUSE,
+        "each time in a row, longer"
+    );
+    // A pause leaves the Fetch with no wait, which wakes it to look for writes.
+    let _: bool = was_woken(&fetch);
+
+    fake.answer(0, Ok(records_of(2, &[(0, 1)])));
+    let read = Instant::now();
+    assert_eq!(woken(&fetch).await, Some(read), "the node caught up");
 }
 
 #[tokio::test(start_paused = true)]

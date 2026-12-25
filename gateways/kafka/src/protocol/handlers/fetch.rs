@@ -380,6 +380,15 @@ fn written_at(write: &mut watch::Receiver<Option<Instant>>) -> Instant {
     seen.unwrap_or_else(Instant::now)
 }
 
+/// The topics of `waits` that a record wait saw made again, each with the time when it saw that.
+/// Only a probe from then on shows the Fetch the new history.
+fn made_again(waits: &BTreeMap<usize, WaitGuard>) -> Vec<(usize, Instant)> {
+    waits
+        .iter()
+        .filter_map(|(&topic, wait)| Some((topic, wait.replaced()?)))
+        .collect()
+}
+
 /// The topics behind `writes` whose last gateway write ended at `since` or later, each with the
 /// time of that write, at most [`MAX_ROUND_TOPICS`].
 fn writes_since(
@@ -517,6 +526,21 @@ impl<'a> Fetch<'a> {
         }
     }
 
+    /// Starts the record watch of each topic in `waits`, which are on the board already, so a watch
+    /// that ends meanwhile sees them. While no place is free, the other topics keep to the probe
+    /// rounds. See `record_watch`.
+    fn start_watches(&self, waits: &BTreeMap<usize, WaitGuard>) {
+        let board = &self.state.probe_board;
+        let shares = self
+            .connection
+            .record_watch_shares(self.bridge.record_watches_per_connection());
+        for &topic in waits.keys() {
+            if !record_watch::start(self.bridge, board, self.topics[topic], shares) {
+                break;
+            }
+        }
+    }
+
     /// Where the records that record waits read for this Fetch go: a run for each partition that
     /// waits, from its fetch offset on, up to its `partition_max_bytes` and [`MAX_POLL_COUNT`]
     /// records, and at most the size of the response in all. With record waits off, a mailbox
@@ -592,7 +616,8 @@ impl<'a> Fetch<'a> {
     /// until the waits see records of its topic after it, and it probes when they stop covering the
     /// Fetch first. A record that the record watch of a topic sees past a partition that waits
     /// wakes it with no probe, also while it waits for one, and a write to another partition wakes
-    /// nothing. A topic not probed keeps its last probe.
+    /// nothing. One in a newer history of the partition shows that the topic was made again, and
+    /// probes it at once. A topic not probed keeps its last probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
@@ -630,16 +655,7 @@ impl<'a> Fetch<'a> {
         let mailbox = Arc::new(self.mailbox(held));
         if watched {
             self.wait_on(&mut waits, held, &probes, (&wake, &mailbox));
-            // After the waits, so a watch that ends meanwhile sees them. While no place is free,
-            // the other topics keep to the probe rounds. See `record_watch`.
-            let shares = self
-                .connection
-                .record_watch_shares(self.bridge.record_watches_per_connection());
-            for &topic in waits.keys() {
-                if !record_watch::start(self.bridge, board, self.topics[topic], shares) {
-                    break;
-                }
-            }
+            self.start_watches(&waits);
         }
         let mut missed = writes_since(&writes, probed_since);
         let mut left = LeftWrites::default();
@@ -659,7 +675,7 @@ impl<'a> Fetch<'a> {
                 seen_first = false;
                 Woke::Missed
             } else if !due.is_empty() {
-                Woke::CutShort
+                Woke::ToProbe
             } else if missed.is_empty() {
                 tokio::select! {
                     () = sleep_until(round_at) => Woke::Round,
@@ -669,11 +685,13 @@ impl<'a> Fetch<'a> {
             } else {
                 Woke::Written(std::mem::take(&mut missed))
             };
+            // Whether a record watch woke the Fetch, or may have seen something before it waited.
+            let mut seen = matches!(cause, Woke::Missed | Woke::Seen);
             // A write needs a probe that started after it, unless the record waits cover the Fetch
             // there: they read the records of the write and wake it with them. A round needs a
             // probe newer than the last.
             match cause {
-                Woke::Missed | Woke::CutShort | Woke::Seen => {}
+                Woke::Missed | Woke::ToProbe | Woke::Seen => {}
                 Woke::Written(written) => due.extend(left.leave_covered(written, &waits)),
                 Woke::Round => {
                     let since = board.recent(Instant::now());
@@ -691,7 +709,10 @@ impl<'a> Fetch<'a> {
                     biased;
                     snapshot = probe => snapshot,
                     // The records that the watch read are in the mailbox already.
-                    () = wake.notified() => break,
+                    () = wake.notified() => {
+                        seen = true;
+                        break;
+                    }
                 };
                 let _: Option<(usize, Instant)> = due.pop_front();
                 if let Some(snapshot) = snapshot {
@@ -717,6 +738,9 @@ impl<'a> Fetch<'a> {
                 break HashSet::new();
             }
             missed.extend(left.lapsed(&waits));
+            if seen {
+                due.extend(made_again(&waits));
+            }
             if watched {
                 self.wait_on(&mut waits, held, &probes, (&wake, &mailbox));
             }
@@ -850,9 +874,10 @@ impl LeftWrites {
 enum Woke {
     /// Nothing: the first look, for records that a watch saw before the Fetch waited.
     Missed,
-    /// Nothing: a record cut the probes short, and some are left.
-    CutShort,
-    /// A record watch saw a record past a partition that the Fetch waits on.
+    /// Nothing: some topics are left to probe.
+    ToProbe,
+    /// A record watch saw a record past a partition that the Fetch waits on, or a newer history of
+    /// one.
     Seen,
     /// Gateway writes to these topics, each with the time that it ended.
     Written(Vec<(usize, Instant)>),

@@ -46,7 +46,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::bridge::iggy_bridge::{Arrivals, WaitPlace};
 use crate::bridge::{BridgeError, IggyBridge};
-use crate::protocol::probe_board::{Cover, Floor, ProbeBoard, TopicWatch};
+use crate::protocol::probe_board::{Cover, Floor, ProbeBoard, TopicWatch, WaitFrom};
 
 /// The longest one wait in Iggy lasts. Iggy shortens a longer one to its own maximum, 30 s by
 /// default.
@@ -260,8 +260,9 @@ struct Group {
     /// The next wait goes out then, after a failure or an early end with nothing.
     paused_until: Option<Instant>,
     pause: Duration,
-    /// Each partition that Iggy refused, when it can wait again, and its pause, which doubles at
-    /// each refusal in a row. Its route stands, so it stays in the group.
+    /// Each partition that Iggy refused, or read from a history older than the one that its
+    /// Fetches wait on, when it can wait again, and its pause, which doubles each time in a row.
+    /// Its route stands, so it stays in the group.
     held: HashMap<u32, (Instant, Duration)>,
     /// When a Fetch last waited on one of its partitions.
     waited_at: Instant,
@@ -328,11 +329,13 @@ impl Watcher {
             last_id,
             ..
         } = self;
+        let histories = &*histories;
         let mut arm = Arm {
             source,
             topic,
             watch,
             tasks,
+            histories,
             spare,
             shares,
             last_id,
@@ -514,7 +517,8 @@ impl Watcher {
                     .iter()
                     .map(|record| (record.partition, answers));
                 self.groups[at].served.extend(served);
-                self.groups[at].hold(&arrivals, now);
+                let outdated = watch.outdated(&arrivals.records);
+                self.groups[at].hold(&arrivals, &outdated, now);
                 if !arrivals.moved.is_empty() {
                     let client = self.groups[at].place.as_ref().map_or(0, Place::client);
                     self.moved_on
@@ -590,6 +594,7 @@ struct Arm<'a, 'p, S> {
     topic: &'a str,
     watch: &'p TopicWatch,
     tasks: &'p FuturesUnordered<Task<'a>>,
+    histories: &'p HashMap<u32, History>,
     spare: &'p mut Option<Place>,
     shares: &'p Arc<Semaphore>,
     last_id: &'p mut u64,
@@ -612,13 +617,17 @@ impl Group {
         }
     }
 
-    /// Holds back each partition that `arrivals` refused, for a pause that doubles at each
-    /// refusal in a row, and lets each one that Iggy served wait again.
-    fn hold(&mut self, arrivals: &Arrivals, now: Instant) {
+    /// Holds back each partition that `arrivals` refused, and each `outdated` one, for a pause that
+    /// doubles each time in a row, and lets each other one that Iggy served wait again. See
+    /// [`TopicWatch::outdated`].
+    fn hold(&mut self, arrivals: &Arrivals, outdated: &[u32], now: Instant) {
         for (partition, _) in &arrivals.histories {
-            let _: Option<(Instant, Duration)> = self.held.remove(partition);
+            if !outdated.contains(partition) {
+                let _: Option<(Instant, Duration)> = self.held.remove(partition);
+            }
         }
-        for (partition, _) in &arrivals.refused {
+        let refused = arrivals.refused.iter().map(|(partition, _)| partition);
+        for partition in refused.chain(outdated) {
             let pause = self.held.get(partition).map_or(RETRY_PAUSE, |&(_, pause)| {
                 pause.saturating_mul(2).min(MAX_RETRY_PAUSE)
             });
@@ -678,8 +687,16 @@ impl Group {
         arm.tasks.push(Box::pin(
             wait.map(|answered| answered.unwrap_or(Event::Cancelled)),
         ));
+        let covers = starts.iter().map(|&(partition, offset)| WaitFrom {
+            partition,
+            offset,
+            incarnation: arm
+                .histories
+                .get(&partition)
+                .map_or(0, |history| history.incarnation),
+        });
         // The new cover before the old one drops, so a partition of both never looks uncovered.
-        self.cover = Some(arm.watch.cover(&starts));
+        self.cover = Some(arm.watch.cover(covers.collect()));
         // Dropping the wait in flight cancels it.
         self.waiting = Some(Waiting {
             id,

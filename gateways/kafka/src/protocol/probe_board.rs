@@ -47,14 +47,15 @@ const MIN_SWEEP: usize = 1024;
 /// The Fetches that wait on one partition, by the offset that each reads from.
 type PartitionWaits = BTreeMap<u64, Vec<Waiter>>;
 
-/// Where a Fetch waits on one partition. See [`ProbeBoard::wait_on`].
+/// Where a Fetch waits on one partition, or a record wait for it. See [`ProbeBoard::wait_on`] and
+/// [`TopicWatch::cover`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitFrom {
     pub partition: u32,
     /// The offset that the Fetch reads from.
     pub offset: u64,
-    /// The history of the partition in the probe of the Fetch. See
-    /// [`SeenEnd::incarnation`].
+    /// The history of the partition in the probe of the Fetch, or the one that Iggy last served to
+    /// the record watch. 0 is unknown. See [`SeenEnd::incarnation`].
     pub incarnation: u64,
 }
 
@@ -64,6 +65,20 @@ impl WaitFrom {
         let offset = self.offset;
         end.incarnation == self.incarnation && offset < end.end
     }
+
+    /// Whether a record wait from here reads the next record of a Fetch that waits at `from`: it
+    /// starts no later, and is not known to read another history.
+    const fn covers(&self, from: &Self) -> bool {
+        let other_history =
+            self.incarnation != 0 && from.incarnation != 0 && self.incarnation != from.incarnation;
+        self.offset <= from.offset && !other_history
+    }
+}
+
+/// Whether history `seen` of a partition replaced history `known`, as once the topic was deleted
+/// and made again under its name. Iggy gives each new history a higher number. 0 is unknown.
+const fn replaces(seen: u64, known: u64) -> bool {
+    known != 0 && seen > known
 }
 
 /// Where the record watch can start on one partition at the earliest: past the records that
@@ -350,7 +365,7 @@ struct Topic {
     watched: AtomicBool,
     /// The start of the record wait in Iggy on each partition, and the id of its cover. See
     /// [`TopicWatch::cover`].
-    covers: Mutex<HashMap<u32, (u64, u64)>>,
+    covers: Mutex<HashMap<u32, (WaitFrom, u64)>>,
     /// The id of the next cover.
     next_cover: AtomicU64,
 }
@@ -499,8 +514,8 @@ impl ProbeBoard {
 
     /// Registers a Fetch that waits on `partitions` of `topic` until the guard drops. A record
     /// watch of the topic waits from their offsets, and notifies `wake` when it sees a record
-    /// past one, in the same history of the partition. The records that it reads for the Fetch go
-    /// to `inbox`, if any.
+    /// past one, in the same history of the partition, or a newer history of the partition. The
+    /// records that it reads for the Fetch go to `inbox`, if any.
     pub fn wait_on(
         &self,
         topic: &str,
@@ -638,7 +653,7 @@ pub struct WaitGuard {
 /// What the record waits of a topic cover and saw, locked for one look. See
 /// [`WaitGuard::covered`].
 struct Coverage<'a> {
-    covers: MutexGuard<'a, HashMap<u32, (u64, u64)>>,
+    covers: MutexGuard<'a, HashMap<u32, (WaitFrom, u64)>>,
     seen: MutexGuard<'a, HashMap<u32, (SeenEnd, Instant)>>,
     now: Instant,
 }
@@ -648,7 +663,7 @@ impl Coverage<'_> {
         let waited = self
             .covers
             .get(&from.partition)
-            .is_some_and(|&(start, _)| start <= from.offset);
+            .is_some_and(|(start, _)| start.covers(from));
         waited
             || fresh_end(&self.seen, from.partition, self.now)
                 .is_some_and(|(end, _)| from.behind(&end))
@@ -744,6 +759,27 @@ impl WaitGuard {
     pub fn seen(&self, now: Instant) -> Vec<SeenEnd> {
         self.topic.seen_ends(now)
     }
+
+    /// When a record wait last saw a newer history of a partition than the one that the Fetch
+    /// waits on there. The topic was made again, so only a probe that starts later shows it.
+    #[must_use]
+    pub fn replaced(&self) -> Option<Instant> {
+        let seen = self
+            .topic
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let newest = self
+            .partitions
+            .iter()
+            .filter_map(|from| {
+                let &(end, at) = seen.get(&from.partition)?;
+                replaces(end.incarnation, from.incarnation).then_some(at)
+            })
+            .max();
+        drop(seen);
+        newest
+    }
 }
 
 impl Drop for WaitGuard {
@@ -800,7 +836,8 @@ impl TopicWatch {
     ///
     /// A Fetch below an end of its own history that a wait saw within [`SEEN_TTL`] has records to
     /// read, so it needs no wait. A Fetch that waits on, for more bytes, waits again past that
-    /// end. An end of another history keeps no Fetch out, as after the topic was made again.
+    /// end. One in an older history than the end needs no wait either: it probes the topic again.
+    /// An end of an older history keeps no Fetch out, as after the topic was made again.
     #[must_use]
     pub fn wanted(&self, group: &[Floor], now: Instant) -> Wanted {
         let ends: Vec<Option<(SeenEnd, Instant)>> = {
@@ -835,8 +872,8 @@ impl TopicWatch {
                 }
                 for waiter in waiters {
                     if let Some((seen, expires)) = end
-                        && seen.incarnation == waiter.incarnation
-                        && offset < seen.end
+                        && (replaces(seen.incarnation, waiter.incarnation)
+                            || seen.incarnation == waiter.incarnation && offset < seen.end)
                     {
                         let recheck_at = wanted.recheck_at.map_or(expires, |at| at.min(expires));
                         wanted.recheck_at = Some(recheck_at);
@@ -901,21 +938,21 @@ impl TopicWatch {
     /// the returned cover drops. A write through this gateway then needs no probe for a Fetch that
     /// the wait covers, since the wait reads the records of the write. See [`WaitGuard::covered`].
     #[must_use]
-    pub fn cover(&self, starts: &[(u32, u64)]) -> Cover {
+    pub fn cover(&self, starts: Vec<WaitFrom>) -> Cover {
         let id = self.topic.next_cover.fetch_add(1, Ordering::Relaxed);
         let mut covers = self
             .topic
             .covers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for &(partition, start) in starts {
-            let _: Option<(u64, u64)> = covers.insert(partition, (start, id));
+        for &start in &starts {
+            let _: Option<(WaitFrom, u64)> = covers.insert(start.partition, (start, id));
         }
         drop(covers);
         Cover {
             topic: Arc::clone(&self.topic),
             id,
-            partitions: starts.iter().map(|&(partition, _)| partition).collect(),
+            starts,
         }
     }
 
@@ -950,7 +987,8 @@ impl TopicWatch {
     }
 
     /// Marks the end of each partition in `ends`, which a record wait saw, and wakes the Fetches
-    /// that wait on one of those partitions from an offset below its end, in the same history.
+    /// that wait on one of those partitions from an offset below its end, in the same history, or
+    /// in an older one. See [`WaitGuard::replaced`].
     ///
     /// Within one history an end never goes back. An end of another history replaces it.
     pub fn observe(&self, ends: &[SeenEnd]) {
@@ -989,12 +1027,42 @@ impl TopicWatch {
             let Some(offsets) = waits.get(&end.partition) else {
                 continue;
             };
-            let waiters = offsets.range(..end.end).flat_map(|(_, waiters)| waiters);
-            for waiter in waiters.filter(|waiter| waiter.incarnation == end.incarnation) {
-                waiter.wake.notify_one();
+            for (&offset, waiters) in offsets {
+                for waiter in waiters {
+                    let behind = waiter.incarnation == end.incarnation && offset < end.end;
+                    if behind || replaces(end.incarnation, waiter.incarnation) {
+                        waiter.wake.notify_one();
+                    }
+                }
             }
         }
         drop(waits);
+    }
+
+    /// The partitions of `ends`, which a record wait saw, on which each Fetch waits in a newer
+    /// history. The node that served the wait does not know yet that the topic was made again, so
+    /// the same wait would read the same records again.
+    #[must_use]
+    pub fn outdated(&self, ends: &[SeenEnd]) -> Vec<u32> {
+        let waits = self
+            .topic
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let outdated = ends
+            .iter()
+            .filter(|end| {
+                waits.get(&end.partition).is_some_and(|offsets| {
+                    offsets
+                        .values()
+                        .flatten()
+                        .all(|waiter| replaces(waiter.incarnation, end.incarnation))
+                })
+            })
+            .map(|end| end.partition)
+            .collect();
+        drop(waits);
+        outdated
     }
 
     /// Ends the watch, unless a Fetch waits on the topic and no new watch started. Whether it
@@ -1015,7 +1083,7 @@ impl TopicWatch {
 pub struct Cover {
     topic: Arc<Topic>,
     id: u64,
-    partitions: Vec<u32>,
+    starts: Vec<WaitFrom>,
 }
 
 impl Drop for Cover {
@@ -1028,13 +1096,13 @@ impl Drop for Cover {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut ended = Vec::new();
-        for &partition in &self.partitions {
+        for &start in &self.starts {
             // Unless a newer wait of the partition covers it now.
-            if let Some(&(start, id)) = covers.get(&partition)
-                && id == self.id
+            if let Entry::Occupied(cover) = covers.entry(start.partition)
+                && cover.get().1 == self.id
             {
-                let _: Option<(u64, u64)> = covers.remove(&partition);
-                ended.push((partition, start));
+                let _: (WaitFrom, u64) = cover.remove();
+                ended.push(start);
             }
         }
         drop(covers);
@@ -1046,11 +1114,14 @@ impl Drop for Cover {
             .waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for (partition, start) in ended {
-            let Some(offsets) = waits.get(&partition) else {
+        for start in ended {
+            let Some(offsets) = waits.get(&start.partition) else {
                 continue;
             };
-            for waiter in offsets.range(start..).flat_map(|(_, waiters)| waiters) {
+            for waiter in offsets
+                .range(start.offset..)
+                .flat_map(|(_, waiters)| waiters)
+            {
                 waiter.wake.notify_one();
             }
         }
@@ -1690,7 +1761,7 @@ mod tests {
             "a write to partition 1 still needs a probe"
         );
 
-        let _cover = watch.cover(&[(1, 5)]);
+        let _cover = watch.cover(vec![from(1, 5)]);
         assert!(both.covered(), "records past partition 0, and a wait on 1");
     }
 
@@ -1719,8 +1790,8 @@ mod tests {
         let _covered = board.wait_on("a", vec![from(0, 5)], &covered, None);
         let _below = board.wait_on("a", vec![from(0, 4)], &below, None);
 
-        let cover = watch.cover(&[(0, 5)]);
-        let newer = watch.cover(&[(0, 5)]);
+        let cover = watch.cover(vec![from(0, 5)]);
+        let newer = watch.cover(vec![from(0, 5)]);
         drop(cover);
         assert!(!woken(&covered), "a newer wait covers it still");
         drop(newer);
@@ -1738,13 +1809,13 @@ mod tests {
         let two = board.wait_on("a", vec![from(0, 6), from(1, 0)], &wake(), None);
         assert!(!at_start.covered(), "no wait in flight");
 
-        let cover = watch.cover(&[(0, 5)]);
+        let cover = watch.cover(vec![from(0, 5)]);
         assert!(at_start.covered());
         assert!(past.covered());
         assert!(!below.covered(), "the wait reads nothing below its start");
         assert!(!two.covered(), "no wait on partition 1");
 
-        let newer = watch.cover(&[(0, 3)]);
+        let newer = watch.cover(vec![from(0, 3)]);
         drop(cover);
         assert!(
             below.covered(),
@@ -1786,6 +1857,87 @@ mod tests {
             !woken(&new),
             "a record of the old history wakes no Fetch of the new one"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_end_of_a_new_history_should_wake_each_fetch_of_the_old_one_to_probe() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let (old, past, new) = (wake(), wake(), wake());
+        let on_old = board.wait_on("a", vec![from(0, 5)], &old, None);
+        let past_the_end = board.wait_on("a", vec![from(0, 90)], &past, None);
+        let recreated = WaitFrom {
+            incarnation: 2,
+            ..from(0, 3)
+        };
+        let on_new = board.wait_on("a", vec![recreated], &new, None);
+        watch.observe(&[seen(0, 4)]);
+        assert_eq!(on_old.replaced(), None, "an end of its own history");
+
+        sleep(Duration::from_millis(10)).await;
+        let end = SeenEnd {
+            incarnation: 2,
+            ..seen(0, 3)
+        };
+        watch.observe(&[end]);
+        let now = Instant::now();
+        assert!(woken(&old));
+        assert!(woken(&past), "whatever its offset");
+        assert!(!woken(&new), "no record past its offset");
+        assert_eq!(on_old.replaced(), Some(now));
+        assert_eq!(past_the_end.replaced(), Some(now));
+        assert_eq!(on_new.replaced(), None);
+        assert_eq!(watch.outdated(&[end]), Vec::<u32>::new());
+        assert_eq!(watch.wanted(&[floor(0, 0)], now).starts, vec![(0, 3)]);
+        drop(on_new);
+        assert_eq!(
+            watch.wanted(&[floor(0, 0)], now),
+            Wanted {
+                starts: Vec::new(),
+                waited_on: true,
+                recheck_at: Some(now + SEEN_TTL),
+            },
+            "the Fetches of the old history probe, so they need no wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_records_of_an_old_history_should_be_outdated_once_each_fetch_waits_on_a_new_one()
+    {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let recreated = WaitFrom {
+            incarnation: 2,
+            ..from(0, 0)
+        };
+        let _new = board.wait_on("a", vec![recreated], &wake(), None);
+        assert_eq!(
+            watch.outdated(&[seen(0, 9), seen(1, 9)]),
+            vec![0],
+            "no Fetch waits on partition 1"
+        );
+        let _old = board.wait_on("a", vec![from(0, 9)], &wake(), None);
+        assert_eq!(watch.outdated(&[seen(0, 9)]), Vec::<u32>::new());
+    }
+
+    #[tokio::test]
+    async fn given_a_record_wait_that_reads_another_history_should_not_cover_a_fetch() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let old = board.wait_on("a", vec![from(0, 5)], &wake(), None);
+        let recreated = |incarnation| WaitFrom {
+            incarnation,
+            ..from(0, 0)
+        };
+        let new = board.wait_on("a", vec![recreated(2)], &wake(), None);
+
+        let unknown = watch.cover(vec![recreated(0)]);
+        assert!(old.covered(), "no answer told its history yet");
+        assert!(new.covered());
+        let _cover = watch.cover(vec![recreated(2)]);
+        drop(unknown);
+        assert!(!old.covered(), "it reads no record of the old history");
+        assert!(new.covered());
     }
 
     #[tokio::test]
