@@ -74,14 +74,14 @@ impl WireDecode for CreateConsumerGroupRequest {
 /// protocol 0.12.8 reads it as a [`CreateConsumerGroupRequest`] and leaves
 /// the revision unchecked.
 ///
-/// Wire format: `[stream_id][topic_id][name_len:1][name:N][topic_revision:8]`
+/// Wire format: `[stream_id][topic_id][name_len:1][name:N][created_revision:8]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateLinkGroupRequest {
     /// The stream, the topic and the name of the group.
     pub group: CreateConsumerGroupRequest,
     /// The revision that every partition of the topic carries as its
     /// incarnation.
-    pub topic_revision: u64,
+    pub created_revision: u64,
 }
 
 impl WireEncode for CreateLinkGroupRequest {
@@ -91,18 +91,18 @@ impl WireEncode for CreateLinkGroupRequest {
 
     fn encode(&self, buf: &mut BytesMut) {
         self.group.encode(buf);
-        buf.put_u64_le(self.topic_revision);
+        buf.put_u64_le(self.created_revision);
     }
 }
 
 impl WireDecode for CreateLinkGroupRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let (group, group_size) = CreateConsumerGroupRequest::decode(buf)?;
-        let topic_revision = read_u64_le(buf, group_size)?;
+        let created_revision = read_u64_le(buf, group_size)?;
         Ok((
             Self {
                 group,
-                topic_revision,
+                created_revision,
             },
             group_size + size_of::<u64>(),
         ))
@@ -120,7 +120,7 @@ mod tests {
                 topic_id: WireIdentifier::numeric(2),
                 name: WireName::new("grp").unwrap(),
             },
-            topic_revision: 0x0102_0304_0506_0708,
+            created_revision: 0x0102_0304_0506_0708,
         }
     }
 

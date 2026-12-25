@@ -19,7 +19,6 @@
 //! peer's topic keeps, and the peers' positions hold the origin's topic.
 
 use super::*;
-use crate::stm::consumer_group::CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest;
 use crate::stm::result::CreateConsumerGroupResult;
 use crate::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name};
 use crate::stm::stream::{GeoLinkHolder, LinkedShadowSource};
@@ -206,10 +205,13 @@ fn link_origin_topics(groups: &[&str]) -> StreamsInner {
     }
     for topic in ["linked", "plain"] {
         for group in groups {
-            let create = CreateConsumerGroupRequest {
-                stream_id: WireIdentifier::numeric(0),
-                topic_id: WireIdentifier::named(topic).unwrap(),
-                name: WireName::new(*group).unwrap(),
+            let create = ReplicatedCreateConsumerGroupRequest {
+                request: CreateConsumerGroupRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::named(topic).unwrap(),
+                    name: WireName::new(*group).unwrap(),
+                },
+                created_revision: None,
             };
             assert_eq!(apply_at(&mut inner, 3, &create), 0);
         }
@@ -468,11 +470,11 @@ fn group_names(inner: &StreamsInner, topic_id: usize) -> Vec<String> {
 }
 
 /// The request of `PEER`'s link that creates its group on the topic
-/// `topic_id` of the revision `topic_revision`, as the origin's replicas
+/// `topic_id` of the revision `created_revision`, as the origin's replicas
 /// decode it from the link's bytes.
 fn link_group_request(
     topic_id: usize,
-    topic_revision: u64,
+    created_revision: u64,
 ) -> ReplicatedCreateConsumerGroupRequest {
     let request = CreateLinkGroupRequest {
         group: CreateConsumerGroupRequest {
@@ -480,7 +482,7 @@ fn link_group_request(
             topic_id: WireIdentifier::numeric(u32::try_from(topic_id).unwrap()),
             name: WireName::new(link_group_name(PEER)).unwrap(),
         },
-        topic_revision,
+        created_revision,
     };
     ReplicatedCreateConsumerGroupRequest::decode_from(&request.to_bytes()).unwrap()
 }

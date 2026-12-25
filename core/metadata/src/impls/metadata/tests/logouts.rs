@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::stm::consumer_group::CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::Cell;
 
@@ -1381,10 +1382,13 @@ async fn metadata_with_group_member(
         timestamp,
     );
     let _ = StateHandler::apply(
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            name: WireName::new("group").unwrap(),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("group").unwrap(),
+            },
+            created_revision: None,
         },
         &mut inner,
         timestamp,

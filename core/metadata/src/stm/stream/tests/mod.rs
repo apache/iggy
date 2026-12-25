@@ -24,7 +24,10 @@
 )]
 
 use super::*;
-use crate::stm::consumer_group::{ConsumerGroupAssignment, ConsumerGroupMember};
+use crate::stm::consumer_group::{
+    ConsumerGroupAssignment, ConsumerGroupMember,
+    CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest,
+};
 use crate::stm::result::{
     CreateConsumerGroupResult, CreatePartitionsResult, CreateStreamResult,
     DeleteConsumerGroupResult, DeletePartitionsResult, LeaveConsumerGroupResult,
@@ -343,10 +346,13 @@ fn create_counted_topic(
 fn create_counted_group(inner: &mut StreamsInner, stream_id: u32, topic_id: u32, name: &str) {
     commit_counted(
         inner,
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(stream_id),
-            topic_id: WireIdentifier::numeric(topic_id),
-            name: WireName::new(name).unwrap(),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+                topic_id: WireIdentifier::numeric(topic_id),
+                name: WireName::new(name).unwrap(),
+            },
+            created_revision: None,
         },
     );
 }

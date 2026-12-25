@@ -422,10 +422,13 @@ fn given_a_capture_when_an_op_is_refused_should_copy_no_stream() {
     );
     assert_copies_no_stream(
         &mut inner,
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(1),
-            topic_id: WireIdentifier::numeric(0),
-            name: WireName::new("readers").unwrap(),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("readers").unwrap(),
+            },
+            created_revision: None,
         },
         u32::from(CreateConsumerGroupResult::NameAlreadyExists),
         "a group of a taken name",
@@ -1003,10 +1006,13 @@ fn random_create_group(inner: &mut StreamsInner, topic: Option<(usize, usize)>, 
     };
     commit_at(
         inner,
-        &CreateConsumerGroupRequest {
-            stream_id: numeric_id(stream_id),
-            topic_id: numeric_id(topic_id),
-            name: step_name("g", step),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: numeric_id(stream_id),
+                topic_id: numeric_id(topic_id),
+                name: step_name("g", step),
+            },
+            created_revision: None,
         },
         step,
     );

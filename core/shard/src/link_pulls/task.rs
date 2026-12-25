@@ -1795,7 +1795,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 topic_id: self.peer_topic_id(),
                 name,
             },
-            topic_revision: self.key.incarnation,
+            created_revision: self.key.incarnation,
         };
         self.events.push(Box::pin(async move {
             let result = match links.verified(&origin).await {

@@ -1029,10 +1029,13 @@ fn streams_with_topic() -> StreamsInner {
 
 fn create_group(state: &mut StreamsInner, name: &str) -> ApplyReply {
     StateHandler::apply(
-        &WireCreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            name: WireName::new(name).unwrap(),
+        &CreateConsumerGroupRequest {
+            request: WireCreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new(name).unwrap(),
+            },
+            created_revision: None,
         },
         state,
         IggyTimestamp::now(),
@@ -1166,10 +1169,13 @@ fn given_missing_parent_when_apply_create_consumer_group_should_return_not_found
     let mut state = streams_with_topic();
 
     let missing_stream = StateHandler::apply(
-        &WireCreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(999),
-            topic_id: WireIdentifier::numeric(0),
-            name: WireName::new("group").unwrap(),
+        &CreateConsumerGroupRequest {
+            request: WireCreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(999),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("group").unwrap(),
+            },
+            created_revision: None,
         },
         &mut state,
         IggyTimestamp::now(),
@@ -1181,10 +1187,13 @@ fn given_missing_parent_when_apply_create_consumer_group_should_return_not_found
     assert!(missing_stream.body.is_empty());
 
     let missing_topic = StateHandler::apply(
-        &WireCreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(999),
-            name: WireName::new("group").unwrap(),
+        &CreateConsumerGroupRequest {
+            request: WireCreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(999),
+                name: WireName::new("group").unwrap(),
+            },
+            created_revision: None,
         },
         &mut state,
         IggyTimestamp::now(),
@@ -1369,13 +1378,12 @@ fn given_a_create_group_body_without_a_revision_when_decoded_should_name_none_an
         let decoded = CreateConsumerGroupRequest::decode_from(body).unwrap();
         assert_eq!(decoded.request, group);
         assert_eq!(
-            decoded.topic_revision, None,
+            decoded.created_revision, None,
             "a build without the revision ignored these bytes too"
         );
     }
     let mut pinned = plain.to_vec();
     pinned.extend_from_slice(&9_u64.to_le_bytes());
     let decoded = CreateConsumerGroupRequest::decode_from(&pinned).unwrap();
-    assert_eq!(decoded.topic_revision, Some(9));
-    assert_eq!(decoded.to_bytes()[..], pinned[..]);
+    assert_eq!(decoded.created_revision, Some(9));
 }
