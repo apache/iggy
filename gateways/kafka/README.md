@@ -33,9 +33,12 @@ Foundation layer for [apache/iggy#3421](https://github.com/apache/iggy/issues/34
 > needs a read or manage permission. It can be global on topics or streams, or on the topic's
 > stream, or on the topic. Iggy needs the same from a user that creates a consumer group. Without
 > it, its commits there answer `GROUP_AUTHORIZATION_FAILED` (30), also to a group that exists.
-> **Upgrade note:** before this, `poll_messages` alone was enough to commit. Grant such a principal
-> a read permission before you upgrade. Iggy's `metadata.partitions_max` defaults to 0
-> (unlimited), so set it before exposing the gateway. See [docs/SCOPE.md](docs/SCOPE.md).
+> Without such a permission on any topic, a principal cannot join a group either
+> ([docs/CONSUMER_GROUPS.md](docs/CONSUMER_GROUPS.md)).
+> **Upgrade note:** before this, `poll_messages` alone was enough to join a group and to commit.
+> Grant such a principal a read permission before you upgrade. Iggy's `metadata.partitions_max`
+> defaults to 0 (unlimited), so set it before exposing the gateway. See
+> [docs/SCOPE.md](docs/SCOPE.md).
 >
 > InitProducerId does real work too. With the bridge, Iggy builds the producer id, and each partition writes each batch of an idempotent producer once (`IGGY_KAFKA_IDEMPOTENT_PRODUCERS`, on by default). Without the bridge, the gateway allocates the id, so a stock idempotent producer still starts.
 >
