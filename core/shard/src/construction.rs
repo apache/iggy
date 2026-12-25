@@ -26,6 +26,7 @@ use super::{
 };
 
 use crate::host::{NoopHost, ShardHost};
+use crate::metadata_cut_repair::CutProgress;
 
 use crate::partition_io::PartitionIoLimits;
 use crate::retirement::RetirementChanges;
@@ -254,7 +255,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
-            metadata_cut_pull: Cell::new(None),
+            metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -274,7 +275,7 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
-            partition_view_moves_inflight: Cell::new(0),
+            partition_view_moves: RefCell::default(),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
@@ -642,7 +643,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
-            metadata_cut_pull: Cell::new(None),
+            metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -662,7 +663,7 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
-            partition_view_moves_inflight: Cell::new(0),
+            partition_view_moves: RefCell::default(),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),

@@ -19,6 +19,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { deserializeBaseUser, deserializeUser } from './user.utils.js';
 import { serializePermissions, type UserPermissions } from './permissions.utils.js';
+import { DeserializeError } from '../error.utils.js';
 
 describe('deserializeBaseUser', () => {
   for (const [statusCode, status] of [
@@ -44,6 +45,37 @@ describe('deserializeBaseUser', () => {
     assert.throws(() => deserializeBaseUser(Buffer.alloc(0)), {
       message: 'User does not exist'
     });
+  });
+
+  it('rejects a record cut at every length short of the whole', () => {
+    const whole = buildUserRecord(1);
+
+    // From 1, because an empty buffer is the "user does not exist" reply above.
+    for (let length = 1; length < whole.length; length++)
+      assert.throws(
+        () => deserializeBaseUser(whole.subarray(0, length)),
+        DeserializeError,
+        `expected a DeserializeError at length ${length}`
+      );
+
+    assert.equal(deserializeBaseUser(whole).bytesRead, whole.length);
+  });
+
+  it('reports the bytes the name needs when the cut lands inside it', () => {
+    const whole = buildUserRecord(1);
+    // 14 fixed + 9 name, cut three bytes into the name.
+    const partial = whole.subarray(0, 17);
+
+    try {
+      deserializeBaseUser(partial);
+      assert.fail('expected a DeserializeError');
+    } catch (error) {
+      assert.ok(error instanceof DeserializeError);
+      const cause = error.cause as Record<string, unknown>;
+      assert.equal(cause.position, 0);
+      assert.equal(cause.buffer_size, partial.length);
+      assert.equal(cause.lookup, 23);
+    }
   });
 });
 
@@ -98,6 +130,54 @@ describe('deserializeUser', () => {
     assert.throws(() => deserializeUser(Buffer.alloc(0)), {
       message: 'User does not exist'
     });
+  });
+});
+
+describe('deserializeUser truncation', () => {
+  const PERMISSIONS: UserPermissions = {
+    global: {
+      ManageServers: false,
+      ReadServers: true,
+      ManageUsers: false,
+      ReadUsers: true,
+      ManageStreams: false,
+      ReadStreams: true,
+      ManageTopics: false,
+      ReadTopics: true,
+      PollMessages: true,
+      SendMessages: false
+    },
+    streams: []
+  };
+
+  const recordWithPermissions = (): Buffer => {
+    const block = serializePermissions(PERMISSIONS);
+    const prefix = Buffer.alloc(5);
+    prefix.writeUInt8(1, 0);
+    prefix.writeUInt32LE(block.length, 1);
+    return Buffer.concat([buildUserRecord(1), prefix, block]);
+  };
+
+  it('rejects a reply that ends before the permissions flag', () => {
+    const record = buildUserRecord(1);
+
+    assert.throws(() => deserializeUser(record), DeserializeError);
+  });
+
+  it('rejects a reply cut anywhere inside the permissions block', () => {
+    const whole = recordWithPermissions();
+    const base = buildUserRecord(1).length;
+
+    // A cut inside the permissions block decoded as a smaller permission set
+    // before the guard, because `subarray` clamps rather than throwing.
+    for (let length = base + 1; length < whole.length; length++)
+      assert.throws(
+        () => deserializeUser(whole.subarray(0, length)),
+        DeserializeError,
+        `expected a DeserializeError at length ${length}`
+      );
+
+    assert.deepEqual(deserializeUser(whole).permissions, PERMISSIONS);
   });
 });
 
