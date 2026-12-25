@@ -1282,8 +1282,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         recovery.retired_by &= !bit;
         // It is asked again until it retired every requested node that has not answered itself.
-        let requested =
-            self.retirement_requests.get() & !self.nodes_of_members(recovery.responders | bit);
+        let requested = self.retirement_requests.get()
+            & self.nodes_of_members(self.recovery_roster_others() & !(recovery.responders | bit));
         if requested & !retired != 0 {
             self.set_recovery_view(Some(recovery));
             return;
