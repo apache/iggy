@@ -81,5 +81,9 @@ tokio = { workspace = true, features = ["test-util"] }
 nix = { workspace = true }
 tempfile = { workspace = true }
 
+[[bench]]
+name = "background_producer"
+harness = false
+
 [lints]
 workspace = true

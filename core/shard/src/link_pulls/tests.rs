@@ -784,7 +784,7 @@ fn given_an_empty_shadow_when_the_origin_names_its_end_should_start_there() {
 }
 
 #[test]
-fn given_an_end_of_another_incarnation_when_read_should_name_none() {
+fn given_an_end_of_another_incarnation_when_read_should_fail_the_probe() {
     let answer = PartitionEndResponse {
         partition_id: 0,
         end: 7,
@@ -794,8 +794,11 @@ fn given_an_end_of_another_incarnation_when_read_should_name_none() {
         },
     };
 
-    assert_eq!(named_end(&answer, 5), Some(7));
-    assert_eq!(named_end(&answer, 6), None);
+    assert_eq!(named_end(&answer, 5).unwrap(), 7);
+    assert!(matches!(
+        named_end(&answer, 6),
+        Err(LinkError::Transient(_))
+    ));
 }
 
 #[test]

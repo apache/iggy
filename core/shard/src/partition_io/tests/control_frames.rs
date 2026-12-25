@@ -197,8 +197,7 @@ async fn given_control_actions_when_sent_should_stamp_the_consensus_incarnation(
             .send_request_state_chunk(StateChunkRequest {
                 cluster: consensus.cluster(),
                 self_id: consensus.replica(),
-                members: consensus.members(),
-                target: PEER,
+                node: consensus.member_node(PEER),
                 nonce: 1,
                 namespace: group,
                 partition_incarnation: consensus.partition_incarnation(),

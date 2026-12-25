@@ -583,6 +583,7 @@ async fn given_table_emptied_by_a_delete_when_the_donor_restarts_should_offer_th
     .await;
     // A view change makes the restarted replica the primary.
     donor.consensus.set_view(1);
+    donor.consensus.mark_superblock_durable(1, 0);
 
     let offer = donor.state_transfer_offer(&config).await.unwrap();
 
@@ -629,6 +630,7 @@ async fn given_donor_that_lost_its_offset_files_when_it_deletes_an_absent_offset
         commit_replicated_through(&mut donor, &origin, &config, DELETE_OP).await;
         // A view change makes the restarted replica the primary.
         donor.consensus.set_view(1);
+        donor.consensus.mark_superblock_durable(1, 0);
         let offer = donor.state_transfer_offer(&config).await.unwrap();
         let (receiver_directory, mut receiver) = transfer_receiver();
         for op in 1..=CHECKPOINT_OP {

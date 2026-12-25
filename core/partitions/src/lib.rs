@@ -225,7 +225,7 @@ pub use io::{
     PartitionIncarnation, PartitionIoContinuation, PartitionIoIdentity, PartitionIoJob,
     PartitionIoNotifier, PartitionIoPlan, PartitionIoQuiescence, PartitionIoResources,
     PartitionIoResult, PartitionIoStep, PartitionTeardown, PreparedPrimaryTransfer,
-    largest_legal_job_charge,
+    PrimaryTransferOrigin, largest_legal_job_charge,
 };
 pub use journal::{
     BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, PollWindowMetrics,
@@ -264,7 +264,8 @@ pub use partition_storage::{
     recover_consumer_offsets_with_storage, write_created_revision, write_revision_record,
 };
 pub use poll_plan::{
-    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult, ReservedPollReply,
+    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, MissingSegment, PollPlan, PollReadResult,
+    ReservedPollReply,
 };
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{

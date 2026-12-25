@@ -946,6 +946,7 @@ async fn given_user_revocation_when_committed_should_release_group_memberships()
                     table,
                     frontier,
                     frontier,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -1149,6 +1150,7 @@ async fn given_request_pipelined_behind_user_revocation_when_checkpointed_should
                 transferred,
                 pipelined_op,
                 pipelined_op,
+                0,
             )
             .await
             .expect("the transferred checkpoint must install");
