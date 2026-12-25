@@ -188,6 +188,7 @@ suggest `/team-review <target>` in Claude Code or `$team-review <target>`
 in Codex.
 
 - [team-review](.claude/skills/team-review/SKILL.md) - five experts review code and docs, then independent agents verify critical findings and warnings
+- [swarm-review](.claude/skills/swarm-review/SKILL.md) - many small agents search for defects, then stronger agents check every claim, costs less than `team-review`, levels `easy`, `medium` and `hard`
 - [fix-review-comments](.claude/skills/fix-review-comments/SKILL.md) - walk through a PR's review comments one at a time, fixes run in background agents
 
 `team-review` reads its [execution instructions](.claude/skills/team-review/references/execution.md)
