@@ -37,6 +37,11 @@ use tracing::error;
 pub(in crate::http) enum CustomError {
     #[error(transparent)]
     Error(#[from] IggyError),
+    /// Retryable refusal whose reason was already logged by the caller (e.g.
+    /// rate-limited external auth callout refusals). Renders identically to
+    /// `Error(IggyError::TransientNotAccepted)` without the extra `error!` log.
+    #[error("{}", IggyError::TransientNotAccepted)]
+    SilentTransientNotAccepted,
     #[error("Resource not found")]
     ResourceNotFound,
 }
@@ -55,105 +60,13 @@ pub(in crate::http) struct ErrorResponse {
 }
 
 impl IntoResponse for CustomError {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "the `IggyError` variants named here take their own status, and every other one renders as 400 Bad Request"
-    )]
     fn into_response(self) -> Response {
         match self {
             Self::Error(error) => {
                 error!("There was an error: {error}");
-                let status_code = match error {
-                    IggyError::StreamIdNotFound(_)
-                    | IggyError::TopicIdNotFound(_, _)
-                    | IggyError::PartitionNotFound(_, _, _)
-                    | IggyError::SegmentNotFound
-                    | IggyError::ClientNotFound(_)
-                    | IggyError::ConsumerGroupIdNotFound(_, _)
-                    | IggyError::ConsumerGroupNameNotFound(_, _)
-                    | IggyError::ConsumerGroupMemberNotFound(_, _, _)
-                    | IggyError::ConsumerOffsetNotFound(_)
-                    | IggyError::ResourceNotFound(_)
-                    | IggyError::ClusterOperationNotFound
-                    | IggyError::ClusterNodeUnknown => StatusCode::NOT_FOUND,
-                    IggyError::Unauthenticated
-                    | IggyError::AccessTokenMissing
-                    | IggyError::InvalidAccessToken
-                    | IggyError::InvalidPersonalAccessToken => StatusCode::UNAUTHORIZED,
-                    IggyError::Unauthorized => StatusCode::FORBIDDEN,
-                    IggyError::PartitionHistoryChanged
-                    | IggyError::ClusterRevisionChanged
-                    | IggyError::ClusterRequestMismatch
-                    | IggyError::ClusterOperationActive
-                    | IggyError::ClusterMigrated
-                    | IggyError::ClusterImportClosed
-                    | IggyError::ClusterMigrationProducerState
-                    | IggyError::ClusterMigrationUnsupportedProfile
-                    | IggyError::ClusterImportNotEmpty
-                    | IggyError::ClusterMigrationReceiptMismatch
-                    | IggyError::ClusterImportSignatureInvalid
-                    | IggyError::ClusterNodeConflict
-                    | IggyError::ClusterHistoryFull
-                    | IggyError::ClusterAdmissionRefused
-                    | IggyError::ClusterMoveTargetUnchanged
-                    | IggyError::ClusterNodeStorageUnknown
-                    | IggyError::ClusterConfigurationEpochExhausted
-                    | IggyError::ClusterStaticDiskConflict
-                    | IggyError::ClusterTransitionMismatch
-                    | IggyError::ClusterTransitionOutOfOrder
-                    | IggyError::ClusterPlacementStale
-                    | IggyError::ClusterPlacementRefused
-                    | IggyError::ClusterSpareInUse
-                    | IggyError::ClusterOperationFinished
-                    | IggyError::ClusterNotMetadataVoter
-                    | IggyError::ClusterNotBoundLearner
-                    | IggyError::ClusterMetadataGroupTooSmall
-                    | IggyError::ClusterMoveTargetNotMetadataVoter
-                    | IggyError::ClusterNodeHoldsCopies
-                    | IggyError::ClusterStoreClaimHeld
-                    | IggyError::ClusterStoreObjectsHeld
-                    | IggyError::ClusterActivationRequiresAuth
-                    | IggyError::ClusterActivationLevelMismatch
-                    | IggyError::ClusterActivationCancellationClosed
-                    | IggyError::ClusterStoreAuthorityUnknown
-                    | IggyError::ClusterVoterCertificateUnpinned
-                    | IggyError::ClusterMetadataQuorumUnavailable
-                    | IggyError::ClusterCutCommitted
-                    | IggyError::ClusterMetadataVoterRemoved => StatusCode::CONFLICT,
-                    // Stored state this build cannot read, not a caller error.
-                    IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                    // The write path ran out of replays of a request id whose
-                    // op may still commit (see `submit::submit_committed`).
-                    // HTTP mints a new id per request, so a resend could apply
-                    // the op twice: 504, the unknown outcome, never a
-                    // retryable 503.
-                    IggyError::TransientNotCommitted => StatusCode::GATEWAY_TIMEOUT,
-                    // The object store failed for good, not the caller. A 5xx
-                    // would make HTTP clients resend a read that no resend
-                    // changes, so this is a 4xx that names the dependency.
-                    IggyError::TieredReadFailed => StatusCode::FAILED_DEPENDENCY,
-                    // The partition committed nothing, and the node takes the
-                    // write again once its data disk has room.
-                    IggyError::FreeSpaceReserveReached => StatusCode::INSUFFICIENT_STORAGE,
-                    IggyError::TransientNotAccepted
-                    | IggyError::DeferredPollCapacityExceeded
-                    | IggyError::NotPrimary => StatusCode::SERVICE_UNAVAILABLE,
-                    _ => StatusCode::BAD_REQUEST,
-                };
-                let response =
-                    (status_code, Json(ErrorResponse::from_error(&error))).into_response();
-                // Transient 503s and the 507 are retryable, so the advisory
-                // Retry-After hint rides along, matching the other transient 503
-                // bodies (`service_unavailable`, `server_busy`).
-                if matches!(
-                    status_code,
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::INSUFFICIENT_STORAGE
-                ) {
-                    with_retry_after(response)
-                } else {
-                    response
-                }
+                render_iggy_error(&error)
             }
+            Self::SilentTransientNotAccepted => render_iggy_error(&IggyError::TransientNotAccepted),
             Self::ResourceNotFound => (
                 StatusCode::NOT_FOUND,
                 Json(ErrorResponse {
@@ -165,6 +78,102 @@ impl IntoResponse for CustomError {
             )
                 .into_response(),
         }
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the `IggyError` variants named here take their own status, and every other one renders as 400 Bad Request"
+)]
+fn render_iggy_error(error: &IggyError) -> Response {
+    let status_code = match error {
+        IggyError::StreamIdNotFound(_)
+        | IggyError::TopicIdNotFound(_, _)
+        | IggyError::PartitionNotFound(_, _, _)
+        | IggyError::SegmentNotFound
+        | IggyError::ClientNotFound(_)
+        | IggyError::ConsumerGroupIdNotFound(_, _)
+        | IggyError::ConsumerGroupNameNotFound(_, _)
+        | IggyError::ConsumerGroupMemberNotFound(_, _, _)
+        | IggyError::ConsumerOffsetNotFound(_)
+        | IggyError::ResourceNotFound(_)
+        | IggyError::ClusterOperationNotFound
+        | IggyError::ClusterNodeUnknown => StatusCode::NOT_FOUND,
+        IggyError::Unauthenticated
+        | IggyError::AccessTokenMissing
+        | IggyError::InvalidAccessToken
+        | IggyError::InvalidPersonalAccessToken => StatusCode::UNAUTHORIZED,
+        IggyError::Unauthorized => StatusCode::FORBIDDEN,
+        IggyError::PartitionHistoryChanged
+        | IggyError::ClusterRevisionChanged
+        | IggyError::ClusterRequestMismatch
+        | IggyError::ClusterOperationActive
+        | IggyError::ClusterMigrated
+        | IggyError::ClusterImportClosed
+        | IggyError::ClusterMigrationProducerState
+        | IggyError::ClusterMigrationUnsupportedProfile
+        | IggyError::ClusterImportNotEmpty
+        | IggyError::ClusterMigrationReceiptMismatch
+        | IggyError::ClusterImportSignatureInvalid
+        | IggyError::ClusterNodeConflict
+        | IggyError::ClusterHistoryFull
+        | IggyError::ClusterAdmissionRefused
+        | IggyError::ClusterMoveTargetUnchanged
+        | IggyError::ClusterNodeStorageUnknown
+        | IggyError::ClusterConfigurationEpochExhausted
+        | IggyError::ClusterStaticDiskConflict
+        | IggyError::ClusterTransitionMismatch
+        | IggyError::ClusterTransitionOutOfOrder
+        | IggyError::ClusterPlacementStale
+        | IggyError::ClusterPlacementRefused
+        | IggyError::ClusterSpareInUse
+        | IggyError::ClusterOperationFinished
+        | IggyError::ClusterNotMetadataVoter
+        | IggyError::ClusterNotBoundLearner
+        | IggyError::ClusterMetadataGroupTooSmall
+        | IggyError::ClusterMoveTargetNotMetadataVoter
+        | IggyError::ClusterNodeHoldsCopies
+        | IggyError::ClusterStoreClaimHeld
+        | IggyError::ClusterStoreObjectsHeld
+        | IggyError::ClusterActivationRequiresAuth
+        | IggyError::ClusterActivationLevelMismatch
+        | IggyError::ClusterActivationCancellationClosed
+        | IggyError::ClusterStoreAuthorityUnknown
+        | IggyError::ClusterVoterCertificateUnpinned
+        | IggyError::ClusterMetadataQuorumUnavailable
+        | IggyError::ClusterCutCommitted
+        | IggyError::ClusterMetadataVoterRemoved => StatusCode::CONFLICT,
+        // Stored state this build cannot read, not a caller error.
+        IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        // The write path ran out of replays of a request id whose
+        // op may still commit (see `submit::submit_committed`).
+        // HTTP mints a new id per request, so a resend could apply
+        // the op twice: 504, the unknown outcome, never a
+        // retryable 503.
+        IggyError::TransientNotCommitted => StatusCode::GATEWAY_TIMEOUT,
+        // The object store failed for good, not the caller. A 5xx
+        // would make HTTP clients resend a read that no resend
+        // changes, so this is a 4xx that names the dependency.
+        IggyError::TieredReadFailed => StatusCode::FAILED_DEPENDENCY,
+        // The partition committed nothing, and the node takes the
+        // write again once its data disk has room.
+        IggyError::FreeSpaceReserveReached => StatusCode::INSUFFICIENT_STORAGE,
+        IggyError::TransientNotAccepted
+        | IggyError::DeferredPollCapacityExceeded
+        | IggyError::NotPrimary => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let response = (status_code, Json(ErrorResponse::from_error(error))).into_response();
+    // Transient 503s and the 507 are retryable, so the advisory
+    // Retry-After hint rides along, matching the other transient 503
+    // bodies (`service_unavailable`, `server_busy`).
+    if matches!(
+        status_code,
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::INSUFFICIENT_STORAGE
+    ) {
+        with_retry_after(response)
+    } else {
+        response
     }
 }
 
@@ -978,6 +987,16 @@ mod tests {
         let response = CustomError::from(IggyError::TransientNotAccepted).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key(RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn silent_transient_not_accepted_matches_transient_not_accepted_response() {
+        let response = CustomError::SilentTransientNotAccepted.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(RETRY_AFTER));
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["id"], IggyError::TransientNotAccepted.as_code());
     }
 
     #[tokio::test]
