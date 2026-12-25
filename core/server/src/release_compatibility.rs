@@ -307,7 +307,7 @@ mod tests {
             BUILD_FORMATS,
             Formats {
                 client_protocol: iggy_binary_protocol::version::pack_protocol_version(0, 12, 8),
-                replica_wire_revision: 23,
+                replica_wire_revision: 25,
                 storage_marker: b"IGGY-METADATA-SEGMENTS-1\n",
                 min_readable_snapshot_version: 21,
                 snapshot_written_version: 25,

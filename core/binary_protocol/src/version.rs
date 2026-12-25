@@ -300,19 +300,20 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// converge to the same state. Earlier builds reject the flagged kinds and
 /// apply unflagged operations after retirement.
 ///
-/// Revision 22 adds partition command kind 17 for machine 9, which commits
+/// Revision 25 adds partition command kind 17 for machine 9, which commits
 /// how far a `geo_link` partition that a peer holds may remove segments. The
 /// machine's trim point is part of the partition's state machine snapshot,
-/// so checkpoints and state transfers carry it. Revision 22 also keeps the
+/// so checkpoints and state transfers carry it. Revision 25 also keeps the
 /// link generation that a `StoreConsumerOffset` of an external group names
 /// in `owner_generation`. A partition refuses a store that names a lower
 /// generation than the one that stored the offset, and an apply leaves such
 /// a store without effect. The offset file of such a group holds the
 /// generation after the offset record, and partition format 13 carries the
-/// generations in a state transfer. Revisions 20 and 21 cannot apply kind
-/// 17, refuse a snapshot that holds machine 9, refuse a store that names a
-/// generation, apply one without the check and read no format 13.
-pub const REPLICA_WIRE_REVISION: u32 = 23;
+/// generations in a state transfer. Earlier revisions cannot apply kind 17,
+/// refuse a snapshot that holds machine 9, refuse a store that names a
+/// generation, apply one without the check and read no format 13. Revisions
+/// 23 and 25 refuse replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 25;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
