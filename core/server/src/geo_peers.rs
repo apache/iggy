@@ -662,6 +662,9 @@ impl<S: ObjectStore> PeerChecker<S> {
             return PeerCheck::read(PeerRead::Found(found));
         };
         if self.expected.contains(&found) {
+            // A shadow partition that still holds a log of a cluster that a
+            // recovery retired gets the records when its primary reads a
+            // manifest of the claim, which also covers a restart.
             self.status.set_succession(None);
             return PeerCheck::read(PeerRead::Found(found));
         }

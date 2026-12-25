@@ -249,7 +249,7 @@ struct ResumeGate {
 struct Publisher {
     rounds: u64,
     round: Option<Round>,
-    /// When rounds start, in microseconds since the Unix epoch.
+    /// When rounds start, on the bus's monotonic clock.
     pacing: RoundPacing,
     /// What the node's store holds of each log, as this node stored it.
     stored: BTreeMap<PositionsKey, LogPositions>,
@@ -263,7 +263,10 @@ struct Publisher {
 
 struct Round {
     id: u64,
+    /// Wall-clock timestamp stamped onto published bucket objects.
     now: IggyTimestamp,
+    /// Monotonic start timestamp used to detect a stuck round.
+    started_at: u64,
     /// The topics the round covers, by stream and topic id, `None` for
     /// every log.
     scope: Option<Vec<(usize, usize)>>,
@@ -781,9 +784,10 @@ where
         let Some(settings) = self.geo_settings() else {
             return;
         };
+        let monotonic_now = self.bus.monotonic_micros();
         let mut round_publisher = self.geo_positions.publisher.borrow_mut();
         if let Some(round) = &round_publisher.round {
-            if now.as_micros() < round.now.as_micros().saturating_add(micros(ROUND_TIMEOUT)) {
+            if monotonic_now < round.started_at.saturating_add(micros(ROUND_TIMEOUT)) {
                 return;
             }
             round_publisher.round = None;
@@ -791,12 +795,12 @@ where
         }
         // Read again before each round of every log, so a changed interval
         // applies within the node's publish interval.
-        if round_publisher.pacing.every_log_due(now.as_micros()) {
+        if round_publisher.pacing.every_log_due(monotonic_now) {
             let paces = self.topic_paces(&settings.origin);
-            round_publisher.pacing.set_paces(paces, now.as_micros());
+            round_publisher.pacing.set_paces(paces, monotonic_now);
         }
         let Some(RoundStart { scope, skipped }) = round_publisher.pacing.start(
-            now.as_micros(),
+            monotonic_now,
             micros(settings.publish_interval),
             settings.offset_upload_interval.map(micros),
         ) else {
@@ -807,6 +811,7 @@ where
         round_publisher.round = Some(Round {
             id,
             now,
+            started_at: monotonic_now,
             scope: scope.clone(),
             skipped,
             reports: vec![None; self.senders.len()],
@@ -842,6 +847,7 @@ where
             return;
         }
         let now = IggyTimestamp::from(self.bus.realtime_micros());
+        let monotonic_now = self.bus.monotonic_micros();
         let paces: Vec<_> = topics
             .iter()
             .map(|&(stream_id, topic_id)| {
@@ -851,7 +857,7 @@ where
             .collect();
         let mut publisher = self.geo_positions.publisher.borrow_mut();
         for (topic, pace) in paces {
-            publisher.pacing.set_pace(topic, pace, now.as_micros());
+            publisher.pacing.set_pace(topic, pace, monotonic_now);
         }
         publisher.pacing.wait(topics);
         drop(publisher);
@@ -1450,11 +1456,12 @@ where
             .map(|(log, _)| log.clone())
             .collect();
         let now = IggyTimestamp::from(self.bus.realtime_micros());
+        let monotonic_now = self.bus.monotonic_micros();
         let offset_upload_interval = self
             .geo_settings()
             .and_then(|settings| settings.offset_upload_interval.map(micros));
         publisher.pacing.finished(
-            now.as_micros(),
+            monotonic_now,
             !finished.failed.is_empty(),
             offset_upload_interval,
         );

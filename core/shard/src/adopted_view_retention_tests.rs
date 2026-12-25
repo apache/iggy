@@ -427,6 +427,87 @@ fn given_a_transfer_below_acked_ops_when_a_view_change_follows_should_not_nack_t
     }
 }
 
+/// Replica 1 led `OLD_VIEW` and committed 24..=26 with the acks of replica 0,
+/// which missed op 21. The checkpoint at 23 evicted that op, so replica 0 pulls
+/// a state transfer. Replica 1 is lost, and replica 2 leads `ADOPTED_VIEW` with
+/// a log that ends at 23. The transfer lands while replica 0 waits for the view
+/// to start, and its `DoViewChange` goes out again from the changed WAL.
+#[test]
+fn given_a_trusted_backup_when_a_transfer_installs_during_a_view_change_should_not_nack_acked_ops()
+{
+    const TRUSTED: u8 = 0;
+    const NEXT_PRIMARY: u8 = 2;
+    const WATERMARK: u64 = 20;
+    const MISSED: u64 = WATERMARK + 1;
+    const CHECKPOINT: u64 = 23;
+    let history = history_with_watermark(WATERMARK);
+    let runtime = server_common::executor::create_shard_executor().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let backup = replica(TRUSTED);
+    backup.init();
+    let metadata = journaled_metadata(
+        &runtime,
+        &directory.path().join("journal.wal"),
+        backup,
+        (1..=HEAD)
+            .filter(|op| *op != MISSED)
+            .map(|op| at(&history, op)),
+    );
+    let trusted = metadata.consensus.as_ref().unwrap();
+    trusted.sequencer().set_sequence(HEAD);
+    trusted.restore_commit_state(WATERMARK, CHECKPOINT);
+    let next_primary = replica(NEXT_PRIMARY);
+    next_primary.init();
+    next_primary.sequencer().set_sequence(CHECKPOINT);
+    next_primary.restore_commit_state(CHECKPOINT, CHECKPOINT);
+    trusted.begin_state_transfer_await();
+
+    vote_on_heartbeat_timeout(&next_primary, ADOPTED_VIEW);
+    vote_on_heartbeat_timeout(trusted, ADOPTED_VIEW);
+    refresh_suffix(&next_primary, |op| {
+        (op <= CHECKPOINT).then(|| at(&history, op))
+    });
+    refresh_metadata_dvc_suffix(trusted, metadata.journal.as_ref());
+    let vote_of = |replica: u8| StartViewChangeHeader {
+        view: ADOPTED_VIEW,
+        ..*start_view_change(replica).header()
+    };
+    trusted.handle_start_view_change(PlaneKind::Metadata, &vote_of(NEXT_PRIMARY));
+    next_primary.handle_start_view_change(PlaneKind::Metadata, &vote_of(TRUSTED));
+    assert!(!trusted.is_normal());
+
+    install_checkpoint(&runtime, &metadata, trusted, CHECKPOINT);
+
+    let resent = (0..TimeoutManager::NORMAL_HEARTBEAT_TICKS)
+        .find_map(|_| {
+            refresh_metadata_dvc_suffix(trusted, metadata.journal.as_ref());
+            advance_and_tick(trusted, PlaneKind::Metadata)
+                .into_iter()
+                .find(|action| matches!(action, VsrAction::SendDoViewChange { .. }))
+        })
+        .expect("the backup sends its DoViewChange again");
+    let message = trusted.do_view_change_frame(&resent).unwrap();
+    next_primary.handle_do_view_change(
+        PlaneKind::Metadata,
+        message.header(),
+        &message.as_slice()[size_of::<DoViewChangeHeader>()..],
+    );
+    let VsrAction::SendDoViewChange { op, suffix, .. } = &resent else {
+        unreachable!("matched above");
+    };
+    for acked in CHECKPOINT + 1..=HEAD {
+        let index = suffix
+            .index_of(*op, acked)
+            .expect("the window covers the op");
+        assert!(!suffix.nacks(index), "the backup nacks acked op {acked}");
+    }
+    let merged_head = next_primary.pending_view_log().map(|log| log.op_head);
+    assert!(
+        merged_head.is_none_or(|op_head| op_head >= HEAD),
+        "the merge dropped committed ops: merged head {merged_head:?}"
+    );
+}
+
 #[test]
 fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_two_survivors() {
     for target_view in [
@@ -539,9 +620,6 @@ fn restarted_metadata(
     id: u8,
     watermark: u64,
 ) -> Metadata {
-    let journal = runtime
-        .block_on(Box::pin(PrepareJournal::open(wal_path, 0)))
-        .unwrap();
     let restarted = replica(id);
     restarted.join(JoinMode::ProbeAsBackup {
         await_state_transfer: true,
@@ -549,8 +627,26 @@ fn restarted_metadata(
     restarted.sequencer().set_sequence(HEAD);
     // Recovery takes the commit point from the WAL's embedded watermark.
     restarted.restore_commit_state(watermark, watermark);
+    journaled_metadata(
+        runtime,
+        wal_path,
+        restarted,
+        (1..=HEAD).map(|op| at(history, op)),
+    )
+}
+
+/// The metadata plane of `consensus`, whose WAL at `wal_path` holds `headers`.
+fn journaled_metadata(
+    runtime: &Runtime,
+    wal_path: &Path,
+    consensus: VsrConsensus,
+    headers: impl Iterator<Item = PrepareHeader>,
+) -> Metadata {
+    let journal = runtime
+        .block_on(Box::pin(PrepareJournal::open(wal_path, 0)))
+        .unwrap();
     let metadata: Metadata = IggyMetadata::new(
-        Some(restarted),
+        Some(consensus),
         Some(journal),
         None,
         None,
@@ -559,8 +655,7 @@ fn restarted_metadata(
     );
     let wal = metadata.journal.as_ref().unwrap().handle();
     runtime.block_on(Box::pin(async {
-        for op in 1..=HEAD {
-            let header = at(history, op);
+        for header in headers {
             wal.append(
                 Message::<PrepareHeader>::new(size_of::<PrepareHeader>())
                     .transmute_header(|_, slot: &mut PrepareHeader| *slot = header),
@@ -591,6 +686,7 @@ fn install_checkpoint(runtime: &Runtime, metadata: &Metadata, restarted: &VsrCon
             table,
             op,
             op,
+            0,
         )))
         .unwrap();
     restarted.set_state_transfer_stage(StateTransferStage::Idle);
@@ -647,11 +743,7 @@ fn restore_backup(record: &consensus::VsrState, journal: &[PrepareHeader]) -> Vs
     recovered.sequencer().set_sequence(COMMON);
     recovered.restore_commit_state(COMMON, COMMON);
     recovered.set_last_prepare_checksum(at(journal, COMMON).checksum);
-    let history = consensus::HistoryRecovery::new(Some(&record), false, |op| {
-        journal
-            .get(usize::try_from(op).unwrap())
-            .map(|header| header.checksum)
-    });
+    let history = consensus::HistoryRecovery::new(Some(&record), false, journal.iter().copied());
     recovered.restore_history(
         history,
         (COMMON, at(journal, COMMON).checksum),

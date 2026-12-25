@@ -257,7 +257,7 @@ fn given_a_committed_manifest_when_snapshotted_should_restore_the_same_manifest(
     machine.snapshot_into(&mut snapshot);
     assert_eq!(
         (iggy_binary_protocol::REPLICA_WIRE_REVISION, &snapshot[..8]),
-        (22, b"IGGYMAN2".as_slice())
+        (26, b"IGGYMAN2".as_slice())
     );
 
     let mut restored = PeerManifests::default();
@@ -688,6 +688,72 @@ async fn given_a_retired_log_below_the_published_end_when_rewinding_should_ask_f
             .peer_rewind_requests(&successor_manifest(), PUBLISHED_END, 1)
             .unwrap()
             .is_none()
+    );
+}
+
+/// A successor's manifest that names no writer, or the writer of the
+/// committed log, gets no rewind: the machine refuses a rewind of either.
+#[compio::test]
+async fn given_a_manifest_of_no_writer_or_the_committed_writer_when_rewinding_should_ask_for_nothing()
+ {
+    let (_directory, partition) = committed_follower(&retired_past_the_cutover());
+    let lists = successor_manifest();
+
+    for writer in [0, RETIRED_WRITER] {
+        assert!(
+            partition
+                .peer_rewind_requests(&written_by(writer, lists.clone()), PUBLISHED_END, 1)
+                .unwrap()
+                .is_none(),
+            "writer {writer:#x}"
+        );
+    }
+}
+
+/// The retired writer merged two segments below the published end after the
+/// successor read the store, and stored a segment past it. The successor
+/// lists the two segments unmerged, so the rewind drops the merged one too,
+/// and the shadow then follows the successor.
+#[compio::test]
+async fn given_a_retired_writer_that_merged_below_the_published_end_when_rewinding_should_keep_only_what_the_successor_lists()
+ {
+    let keyed = |mut manifest: PartitionManifest| {
+        manifest.segments_keyed_by_both_offsets = true;
+        manifest
+    };
+    let retired = written_by(
+        RETIRED_WRITER,
+        keyed(manifest_of(None, &[(0, 19), (20, 29)])),
+    );
+    let successor = written_by(
+        SUCCESSOR_WRITER,
+        keyed(manifest_of(None, &[(0, 9), (10, 19), (20, 24), (25, 34)])),
+    );
+    let (_directory, mut partition) = committed_follower(&retired);
+
+    let rewind = partition
+        .peer_rewind_requests(&successor, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!((rewind.dropped, rewind.refused), (2, None));
+    assert_eq!(rewind.requests.len(), 2, "the rewind, then one delta");
+    commit_requests(&mut partition, 10, &rewind.requests);
+
+    assert_eq!(partition.committed_peer_manifest(), Some(&successor));
+    let remote = |start, end| (start, end, SegmentLocation::Remote);
+    assert_eq!(
+        log_shape(&partition),
+        (
+            vec![
+                remote(0, 9),
+                remote(10, 19),
+                remote(20, 24),
+                remote(25, 34),
+                (35, 35, SegmentLocation::Local)
+            ],
+            34,
+            true
+        )
     );
 }
 

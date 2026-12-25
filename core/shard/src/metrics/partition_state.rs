@@ -327,9 +327,16 @@ impl ShardMetrics {
 
     /// Republished at the end of every sweep of fresh objects: how many of
     /// its listings stopped before the last key of their scope, how many
-    /// objects past their grace period it left in the store, and how many
-    /// it kept for the proof rows they hold.
-    pub fn set_fresh_sweep_backlog(&self, truncated: usize, due: usize, proving: usize) {
+    /// objects past their grace period it left in the store, how many it kept
+    /// for the proof rows they hold, and how many could not be read while
+    /// remote partitions exist.
+    pub fn set_fresh_sweep_backlog(
+        &self,
+        truncated: usize,
+        due: usize,
+        proving: usize,
+        unreadable: usize,
+    ) {
         let _: i64 = self
             .fresh_listings_truncated
             .set(i64::try_from(truncated).unwrap_or(i64::MAX));
@@ -339,6 +346,9 @@ impl ShardMetrics {
         let _: i64 = self
             .fresh_objects_proving
             .set(i64::try_from(proving).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .fresh_objects_unreadable
+            .set(i64::try_from(unreadable).unwrap_or(i64::MAX));
     }
 
     /// Test-only read, mirroring the siblings: the objects past their grace

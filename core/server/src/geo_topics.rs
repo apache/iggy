@@ -65,8 +65,8 @@ use iggy_common::{
     CompressionAlgorithm, GeoMode, IggyExpiry, IggyTimestamp, MaxTopicSize, link_group_origin,
 };
 use iggy_object_store::{
-    TierJobCancelled, TierScope, TierScopeToken, TopicCompression, TopicGeoMode, TopicKey,
-    TopicObject, TopicRead, TopicState,
+    ObjectStoreError, TierJobCancelled, TierScope, TierScopeToken, TopicCompression, TopicGeoMode,
+    TopicKey, TopicObject, TopicRead, TopicState,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -115,11 +115,11 @@ struct State {
     running: Option<(u64, TierScope)>,
     /// Number of the last task this node started.
     tasks: u64,
-    /// When the next pass may read committed metadata, in microseconds since
-    /// the Unix epoch.
+    /// When the next pass may read committed metadata, on the bus's monotonic
+    /// clock.
     next_pass_at: u64,
-    /// When the next sweep is due, in microseconds since the Unix epoch. The
-    /// first pass of a primary sweeps.
+    /// When the next sweep is due, on the bus's monotonic clock. The first
+    /// pass of a primary sweeps.
     next_sweep_at: u64,
 }
 
@@ -140,8 +140,12 @@ impl GeoTopics {
     /// detached task. A pass while that task runs starts nothing. A node
     /// that is not the caught-up metadata primary forgets what it stored and
     /// stops its task: the primary that took over stores every object again.
-    pub fn pass<B, MJ, S, SB>(&self, shard: &Rc<ShellShard<B, MJ, S, SB>>, now: IggyTimestamp)
-    where
+    pub fn pass<B, MJ, S, SB>(
+        &self,
+        shard: &Rc<ShellShard<B, MJ, S, SB>>,
+        now: IggyTimestamp,
+        monotonic_now: u64,
+    ) where
         B: ShellBus + Unpin,
         MJ: JournalHandle + 'static,
         MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
@@ -151,7 +155,13 @@ impl GeoTopics {
         let Some(settings) = &self.settings else {
             return;
         };
-        if !shard.plane.metadata().is_caught_up_primary() {
+        let metadata = shard.plane.metadata();
+        if !metadata.is_caught_up_primary()
+            || metadata
+                .consensus
+                .as_ref()
+                .is_some_and(|consensus| !consensus.applied_view_start())
+        {
             self.stop();
             return;
         }
@@ -160,17 +170,23 @@ impl GeoTopics {
             return;
         };
         let mut state = self.state.borrow_mut();
-        if state.running.is_some() || now.as_micros() < state.next_pass_at {
+        if state.running.is_some() || monotonic_now < state.next_pass_at {
             return;
         }
-        state.next_pass_at = now.as_micros().saturating_add(micros(PASS_INTERVAL));
+        state.next_pass_at = monotonic_now.saturating_add(micros(PASS_INTERVAL));
         let max_message_size = u64::try_from(shard.bus_max_message_size()).unwrap_or(u64::MAX);
-        let committed = shard
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .read(|inner| Committed::of(inner, settings, cluster_uid, max_message_size, now));
+        let applied_op = metadata.applied_frontier().get();
+        let committed = metadata.mux_stm.streams().read(|inner| {
+            let metadata_revision = applied_op.max(inner.last_applied_op());
+            Committed::of(
+                inner,
+                settings,
+                cluster_uid,
+                max_message_size,
+                now,
+                metadata_revision,
+            )
+        });
         let puts: Vec<TopicObject> = committed
             .objects
             .values()
@@ -182,13 +198,14 @@ impl GeoTopics {
             .difference(&state.recorded)
             .cloned()
             .collect();
-        let sweep = now.as_micros() >= state.next_sweep_at;
+        let sweep = monotonic_now >= state.next_sweep_at;
         if puts.is_empty() && pullers.is_empty() && !sweep {
             return;
         }
         if sweep {
-            state.next_sweep_at = now.as_micros().saturating_add(micros(SWEEP_INTERVAL));
+            state.next_sweep_at = monotonic_now.saturating_add(micros(SWEEP_INTERVAL));
         }
+        let metadata_revision = committed.metadata_revision;
         let scope = TierScope::new();
         let token = scope.token();
         state.tasks += 1;
@@ -205,8 +222,13 @@ impl GeoTopics {
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         shard.bus.spawn(async move {
-            task.run(puts, pullers, sweep.then_some((committed, tombstone_grace)))
-                .await;
+            task.run(
+                puts,
+                pullers,
+                metadata_revision,
+                sweep.then_some((committed, tombstone_grace)),
+            )
+            .await;
         });
     }
 
@@ -240,11 +262,12 @@ impl Task {
         self,
         puts: Vec<TopicObject>,
         pullers: Vec<(TopicKey, String)>,
+        metadata_revision: u64,
         sweep: Option<(Committed, u64)>,
     ) {
         let mut stopped = false;
         for object in puts {
-            if self.put(object).await.is_err() {
+            if self.put(object, metadata_revision).await.is_err() {
                 stopped = true;
                 break;
             }
@@ -270,9 +293,17 @@ impl Task {
 
     /// Store `object` over what the store holds under its key. `Err` when
     /// the task's scope ended.
-    async fn put(&self, object: TopicObject) -> Result<(), TierJobCancelled> {
+    async fn put(
+        &self,
+        object: TopicObject,
+        metadata_revision: u64,
+    ) -> Result<(), TierJobCancelled> {
         let key = object.key;
-        match self.objects.put(object.clone(), self.token.clone()).await? {
+        match self
+            .objects
+            .put(object.clone(), metadata_revision, self.token.clone())
+            .await?
+        {
             Ok(()) => {
                 if object.is_live() {
                     debug!(?key, "stored the object of a geo topic");
@@ -284,6 +315,11 @@ impl Task {
                     );
                 }
             }
+            Err(ObjectStoreError::PreconditionFailed { .. }) => debug!(
+                ?key,
+                metadata_revision,
+                "skipped storing a geo topic object superseded by a newer or concurrent write"
+            ),
             Err(error) => warn!(
                 ?key,
                 %error,
@@ -352,11 +388,16 @@ impl Task {
                 {
                     self.record(unstamped(&found));
                 }
-                (Some(object), _) => self.put(object.clone()).await?,
+                (Some(object), _) => {
+                    self.put(object.clone(), committed.metadata_revision)
+                        .await?;
+                }
                 // A topic that metadata holds and the node cannot describe
                 // keeps what the store holds of it.
                 (None, _) if committed.incarnations.contains(&key) => {}
-                (None, TopicRead::Found(found)) => self.retire(found, tombstone_grace).await?,
+                (None, TopicRead::Found(found)) => {
+                    self.retire(found, committed, tombstone_grace).await?;
+                }
                 (None, TopicRead::Missing) => {}
                 (None, TopicRead::Invalid(error)) => warn!(
                     ?key,
@@ -369,7 +410,8 @@ impl Task {
         // restores the store.
         for object in committed.objects.values() {
             if !listed_keys.contains(&object.key) {
-                self.put(object.clone()).await?;
+                self.put(object.clone(), committed.metadata_revision)
+                    .await?;
             }
         }
         Ok(())
@@ -381,14 +423,17 @@ impl Task {
     async fn retire(
         &self,
         found: TopicObject,
+        committed: &Committed,
         tombstone_grace: u64,
     ) -> Result<(), TierJobCancelled> {
         let key = found.key;
         let deleted_at = match found.state {
             TopicState::Live => {
-                return self
-                    .put(found.into_tombstone(self.now.as_micros().max(1)))
-                    .await;
+                let tombstone = TopicObject {
+                    cluster_uid: committed.cluster_uid,
+                    ..found.into_tombstone(self.now.as_micros().max(1))
+                };
+                return self.put(tombstone, committed.metadata_revision).await;
             }
             TopicState::Tombstone { deleted_at } => deleted_at,
         };
@@ -434,6 +479,8 @@ impl Task {
 
 /// What committed metadata holds of the geo topics.
 struct Committed {
+    cluster_uid: u128,
+    metadata_revision: u64,
     /// The live object of each geo topic that the node can describe, by its
     /// key.
     objects: BTreeMap<TopicKey, TopicObject>,
@@ -455,6 +502,7 @@ impl Committed {
         cluster_uid: u128,
         max_message_size: u64,
         now: IggyTimestamp,
+        metadata_revision: u64,
     ) -> Self {
         let mut objects = BTreeMap::new();
         let mut incarnations = BTreeSet::new();
@@ -494,6 +542,8 @@ impl Committed {
             }
         }
         Self {
+            cluster_uid,
+            metadata_revision,
             objects,
             incarnations,
             pullers,
@@ -581,7 +631,7 @@ fn topic_object(
     })
 }
 
-/// `object` without the moment it was built, which two objects of the same
+/// `object` without the moment it was built at, which two objects of the same
 /// content can differ in.
 fn unstamped(object: &TopicObject) -> TopicObject {
     TopicObject {

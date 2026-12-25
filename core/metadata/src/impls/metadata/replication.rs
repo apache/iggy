@@ -56,7 +56,7 @@ use iggy_common::{
     validate_read_cache, validate_segment_max_age, validate_topic_segment_size,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use server_common::Message;
 use std::mem::size_of;
@@ -284,6 +284,7 @@ where
             WireClusterAction::ReplaceNode { .. }
                 | WireClusterAction::EvacuateNode { .. }
                 | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RemoveMetadataVoter { .. }
                 | WireClusterAction::RedistributeNodes { .. }
         ) {
             self.check_pending_placement_changes()?;
@@ -679,6 +680,7 @@ where
             consensus.advance_commit_min(op);
             self.start_checkpoint_job_if_due(consensus, journal);
             self.advance_applied_frontier(op);
+            self.refresh_applied_settled_primary_hint();
             debug!(target: "metadata::impls::metadata", "commit_journal: committed op={op}");
         }
         CommitWalkStop::CaughtUp
@@ -730,7 +732,7 @@ where
             Operation::ShadowTopic => {
                 let request = ShadowTopicRequest::decode_from(body)
                     .expect("shadow topic prepare must decode");
-                let partitions = match &request {
+                let partitions = match request.operation() {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => &create.partitions,
                     ShadowTopicRequest::AddPartitions { create, .. }
@@ -746,7 +748,8 @@ where
                     | ShadowTopicRequest::SetGeoMode { .. }
                     | ShadowTopicRequest::StartTiering { .. }
                     | ShadowTopicRequest::ProveTopics { .. }
-                    | ShadowTopicRequest::FinishRecovery { .. } => return,
+                    | ShadowTopicRequest::FinishRecovery { .. }
+                    | ShadowTopicRequest::LegacyUnchecked(_) => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions
                     .iter()
@@ -790,9 +793,9 @@ where
         // and acking it would vouch durability for bytes this replica never
         // journaled. Checksum equality withholds the ack; the primary's
         // retransmit re-drives it once the right prepare lands.
-        let journal = self.journal.as_ref().unwrap();
+        let journal = self.journal.as_ref().unwrap().handle();
+        stop_on_poisoned_journal(journal);
         let persisted = journal
-            .handle()
             .header(header.op as usize)
             .is_some_and(|stored| stored.checksum == header.checksum);
         // A withheld ack is driven again by the retransmit of the primary.

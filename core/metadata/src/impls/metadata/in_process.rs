@@ -18,25 +18,29 @@
 use super::{
     BoundSession, IggyMetadata, MetadataSubmitError, StreamsFrontend, build_logout_request_message,
     build_partition_completion_request_message, build_prepare_message,
-    build_register_request_message, resolve_replication_factor, unreplayable_secret_refusal,
-    validate_partitions_limit,
+    build_register_request_message, resolve_replication_factor, static_roster_mask,
+    unreplayable_secret_refusal, validate_partitions_limit,
 };
 use crate::impls::metadata::MetadataCutSeal;
+use crate::impls::metadata::placement_admission::{changes_placement, has_pending};
 use crate::stm::StateMachine;
 use crate::stm::cluster::{BootstrapPhase, NodeBinding};
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::shadow::ShadowTopicRequest;
+use crate::stm::store_duties::new_duty_holder;
 use crate::stm::stream::TruncatePartitionRequest;
 use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
 use consensus::Sequencer;
 use consensus::{
-    Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
-    Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
-    build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
-    register_preflight, request_preflight,
+    Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PipelineEntry,
+    PreflightOutcome, Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
+    build_eviction_message, build_result_rejection_reply, is_applied_settled_primary,
+    is_caught_up_primary, is_settled_primary, register_preflight, request_preflight,
 };
 use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
-use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+};
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
 use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
@@ -56,6 +60,7 @@ use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::iobuf::Owned;
 use std::mem::size_of;
+use tracing::debug;
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
 where
@@ -238,7 +243,11 @@ where
         if let PreflightOutcome::Replay(reply) = &outcome
             && let Some(bytes) = reply.as_slice().get(..size_of::<ReplyHeader>())
             && let Ok(header) = bytemuck::checked::try_from_bytes::<ReplyHeader>(bytes)
-            && self.mux_stm.streams().lifecycle_pending(header.op)
+            && self.mux_stm.streams().lifecycle_reply_pending(
+                header.op,
+                request.header().operation,
+                request.body(),
+            )
         {
             return PreflightOutcome::NotReady;
         }
@@ -865,6 +874,21 @@ where
         storage_incarnation: StorageIncarnation,
         certificate: Option<[u8; 32]>,
     ) -> Result<NodeBinding, MetadataSubmitError> {
+        // Apply also refuses disks in `released_disks` and `static_bindings`;
+        // this check covers a `Released` admission that kind 37 has not recorded yet.
+        let released = self.mux_stm.streams().read(|inner| {
+            inner
+                .cluster
+                .admission(operation_id)
+                .is_some_and(|admission| {
+                    inner
+                        .cluster
+                        .is_released_disk(admission.slot.get(), storage_incarnation)
+                })
+        });
+        if released {
+            return Ok(NodeBinding::Refused(IggyError::ClusterAdmissionRefused));
+        }
         let body = BindClusterNodeRequest {
             certificate,
             operation_id,
@@ -908,10 +932,111 @@ where
             self.check_pending_placement_changes()
                 .map_err(|_| MetadataSubmitError::InProgress)?;
         }
+        self.check_departing_duties(request)?;
+        if self
+            .mux_stm
+            .streams()
+            .read(|inner| inner.cluster.closes_release_cycle(request))
+        {
+            return Ok(false);
+        }
+        let mut report = *request;
+        if let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty:
+                WireStoreDuty::FencedOwnerReleased {
+                    incarnation,
+                    successor,
+                },
+        } = report
+        {
+            let Ok(duty) = self.mux_stm.streams().read(|inner| {
+                inner
+                    .cluster
+                    .fenced_owner_release(inner, node, incarnation.into(), successor)
+            }) else {
+                return Ok(false);
+            };
+            // ObjectsSettled omits the disk, so apply cannot check its fence. No
+            // uncommitted operation may move the fence before this one applies.
+            if matches!(duty, WireStoreDuty::ObjectsSettled { .. }) {
+                let consensus = self
+                    .consensus
+                    .as_ref()
+                    .ok_or(MetadataSubmitError::NotPrimary)?;
+                let moves_fence = has_pending(consensus, |header| {
+                    changes_placement(header) || header.operation == Operation::UpdateTopicResolved
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?;
+                if moves_fence {
+                    return Err(MetadataSubmitError::NotCaughtUp);
+                }
+            }
+            report = ReportClusterTransitionRequest::StoreDuty { node, duty };
+        }
         let reply = self
-            .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())
+            .submit_internal_operation(Operation::ReportClusterTransition, &report.to_bytes())
             .await?;
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
+    }
+
+    /// Refuse a report that gives a store duty to a voter that the open
+    /// metadata transition removes, and the cut while such a voter holds one.
+    /// Such a report also waits for each uncommitted cluster change, which can
+    /// remove that voter. A cut waits for each uncommitted op that can start a
+    /// duty.
+    fn check_departing_duties(
+        &self,
+        report: &ReportClusterTransitionRequest,
+    ) -> Result<(), MetadataSubmitError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(MetadataSubmitError::NotPrimary)?;
+        let streams = self.mux_stm.streams();
+        let static_nodes = self.static_roster.get();
+        let roster = static_roster_mask(static_nodes.unwrap_or_else(|| consensus.replica_count()));
+        let holder =
+            streams.read(|inner| inner.cluster.departing_duty_holder(report, roster, inner));
+        let cut = matches!(report, ReportClusterTransitionRequest::MetadataCut { .. });
+        if let Some(node) = holder {
+            if cut {
+                debug!(
+                    node,
+                    "Node {node} still has a store duty, so its removal from the metadata voters waits."
+                );
+            } else {
+                debug!(
+                    node,
+                    kind = ?report.kind(),
+                    "Node {node} is leaving the metadata voters, so it takes over no store duty."
+                );
+            }
+            return Err(MetadataSubmitError::DepartingVoterDuty(node));
+        }
+        let waits = if cut {
+            streams.read(|inner| inner.cluster.departing_voters() != 0)
+                && has_pending(consensus, |header| {
+                    matches!(
+                        header.operation,
+                        Operation::CreateTopicWithAssignments
+                            | Operation::UpdateTopicResolved
+                            | Operation::ShadowTopic
+                            | Operation::ManageClusterResolved
+                    )
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?
+        } else {
+            new_duty_holder(report).is_some()
+                && has_pending(consensus, |header| {
+                    header.operation == Operation::ManageClusterResolved
+                })
+                .map_err(|_| MetadataSubmitError::NotCaughtUp)?
+        };
+        if waits {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        Ok(())
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
@@ -1148,6 +1273,9 @@ where
                     Err(IggyError::InvalidCommand)
                 };
             }
+            ShadowTopicRequest::LegacyUnchecked(inner) => {
+                return self.assign_shadow_partitions(inner, frame_limit);
+            }
         };
         let members = replication_factor.map_or(0, usize::from);
         let partitions_count = request
@@ -1192,5 +1320,55 @@ where
         )?;
         create.derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
         Ok(replication_factor)
+    }
+}
+
+impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+    M: StreamsFrontend,
+{
+    /// `true` when this node is the settled primary of the metadata consensus
+    /// group, is not running behind a cut or confirmed metadata transition, and
+    /// applied every op acknowledged before it took over. See
+    /// [`consensus::is_applied_settled_primary`].
+    #[must_use]
+    pub fn is_applied_settled_primary(&self) -> bool {
+        let Some(consensus) = self.consensus.as_ref() else {
+            return false;
+        };
+        let settled = self.compute_applied_settled_primary(consensus);
+        self.applied_frontier
+            .set_applied_settled_primary_hint(settled);
+        settled
+    }
+
+    /// Publish shard 0's current [`Self::is_applied_settled_primary`] answer to
+    /// the shared [`AppliedFrontier`](crate::AppliedFrontier) hint. No-op on
+    /// peer shards.
+    pub fn refresh_applied_settled_primary_hint(&self) {
+        if let Some(consensus) = self.consensus.as_ref() {
+            let settled = self.compute_applied_settled_primary(consensus);
+            self.applied_frontier
+                .set_applied_settled_primary_hint(settled);
+        }
+    }
+
+    fn compute_applied_settled_primary(&self, consensus: &VsrConsensus<B, P>) -> bool {
+        if !is_applied_settled_primary(consensus) {
+            return false;
+        }
+        let configuration_epoch = consensus.configuration_epoch();
+        self.mux_stm.streams().read(|streams| {
+            let cluster = &streams.cluster;
+            cluster
+                .metadata_configuration()
+                .is_none_or(|configuration| configuration.epoch <= configuration_epoch)
+                && !cluster.metadata_transitions.values().any(|record| {
+                    record.phase != BootstrapPhase::Authorized
+                        && record.target.epoch > configuration_epoch
+                })
+        })
     }
 }

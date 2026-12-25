@@ -56,7 +56,10 @@
 //! A step that fails stops the recovery, and the next check runs it again
 //! from the start. Every step finds what an earlier attempt wrote and goes
 //! on: a plan is the same plan of the same store, the record names this
-//! cluster, and a restore commits as a no-op.
+//! cluster, and a restore commits as a no-op. Once an attempt won the record,
+//! a retry plans and stores nothing again: it restores the topics the record
+//! pins, at its partition counts, and keeps the plans and the report that
+//! the record fences.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
@@ -204,6 +207,13 @@ pub enum OriginRecoveryError {
     Refused { proposal: String, code: u32 },
     #[error("the geo topic {0:?} has ids or a name that a stream or topic cannot take")]
     Unrestorable(TopicKey),
+    #[error(
+        "the geo topic {0:?}, which the recovery record that this cluster won pins, has no \
+         object in the store any more, so the recovery cannot restore it. The retired cluster's \
+         sweep deletes a tombstoned topic's object once its grace ends, so a node of that \
+         cluster still runs"
+    )]
+    PinnedTopicGone(TopicKey),
 }
 
 /// The machine-readable summary of one recovery, stored next to its record.
@@ -362,7 +372,8 @@ impl OriginRecovery {
 
     /// Recover the retired cluster's geo topics into this cluster,
     /// `successor_cluster_uid`, from `store`: see the module docs. Returns
-    /// what it took and dropped.
+    /// what it took and dropped, `None` for a retry after an earlier attempt
+    /// won the record, which stored the report of what it took.
     ///
     /// # Errors
     /// See [`OriginRecoveryError`]. Nothing is written before every
@@ -374,7 +385,7 @@ impl OriginRecovery {
         shard: &ServerShard,
         successor_cluster_uid: u128,
         now: IggyTimestamp,
-    ) -> Result<RecoveryReport, OriginRecoveryError> {
+    ) -> Result<Option<RecoveryReport>, OriginRecoveryError> {
         let retired = self.retired_cluster_uid;
         // An earlier attempt of this successor may have won the record, which
         // pins the partitions this recovery keeps. A retry then restores that
@@ -386,14 +397,64 @@ impl OriginRecovery {
         let topics = self.live_topics(store, layout, won.as_ref()).await?;
         let streams = streams_of(&topics);
         check_metadata_holds_only(shard, retired, &streams, won.as_ref())?;
+        let report = self
+            .plan_and_fence(
+                (store, layout),
+                &shard.peer_links(),
+                successor_cluster_uid,
+                now,
+                won.as_ref(),
+                &topics,
+            )
+            .await?;
+        restore_metadata(shard, retired, &self.origin, &streams, &topics).await?;
+        StoreIdentity {
+            cluster_uid: successor_cluster_uid,
+        }
+        .replace(store, layout)
+        .await?;
+        let report_key = layout.recovery_report_key(retired);
+        if let Some(report) = &report {
+            log_report(report, &report_key);
+        } else {
+            info!(
+                report = report_key,
+                "the recovery restored what the record it won pins; the report of what it took \
+                 is the one the attempt that won the record stored"
+            );
+        }
+        Ok(report)
+    }
+
+    /// Plan every partition of `topics`, store the plans, ask the peers of
+    /// the linked ones again where their shadows end, then store the record
+    /// that retires the cluster and the report, and return the report.
+    ///
+    /// `None`, and nothing read or written, when `won` is the record that an
+    /// earlier attempt of this successor won: it fences the plans and the
+    /// report that attempt stored. A retired cluster that still runs can
+    /// have changed the store since, so a plan made again could take other
+    /// batches than the cutovers of the record allow, and its report would
+    /// contradict the record.
+    async fn plan_and_fence<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        links: &PeerLinks,
+        successor_cluster_uid: u128,
+        now: IggyTimestamp,
+        won: Option<&RecoveryRecord>,
+        topics: &[RetiredTopic],
+    ) -> Result<Option<RecoveryReport>, OriginRecoveryError> {
+        if won.is_some() {
+            return Ok(None);
+        }
         let claimed_at = self.claimed_at(store, layout).await?;
-        let scan = scan_fresh_objects(store, layout, retired).await?;
-        let links = shard.peer_links();
+        let scan = scan_fresh_objects(store, layout, self.retired_cluster_uid).await?;
         let mut recoveries = Vec::new();
         let mut probed = Vec::new();
-        for topic in &topics {
+        for topic in topics {
             let pullers = if topic.geo_mode == TopicGeoMode::GeoLink {
-                self.pullers_of((store, layout), &links, &topic.key).await?
+                self.pullers_of((store, layout), links, &topic.key).await?
             } else {
                 Vec::new()
             };
@@ -403,7 +464,7 @@ impl OriginRecovery {
                     probed.push(
                         self.probe_linked(
                             (store, layout),
-                            (&links, &pullers),
+                            (links, &pullers),
                             successor_cluster_uid,
                             topic,
                             prefix,
@@ -421,7 +482,7 @@ impl OriginRecovery {
         let mut linked = Vec::with_capacity(probed.len());
         for partition in probed {
             linked.push(
-                self.take_linked((store, layout), successor_cluster_uid, &links, partition)
+                self.take_linked((store, layout), successor_cluster_uid, links, partition)
                     .await?,
             );
         }
@@ -432,11 +493,11 @@ impl OriginRecovery {
                     .store(store, layout, successor_cluster_uid)
                     .await?;
             } else {
-                // A retry can re-plan a partition down to nothing, for example
-                // when a late proof disputes its first batch and the cutover
-                // falls to the floor. Delete the plan an earlier attempt
-                // stored, so the reconciler installs no batches the new record
-                // no longer fences.
+                // A retry before any attempt won the record can re-plan a
+                // partition down to nothing, for example when a late proof
+                // disputes its first batch and the cutover falls to the floor.
+                // Delete the plan an earlier attempt stored, so the reconciler
+                // installs no batches the record no longer fences.
                 delete_plan(store, layout, successor_cluster_uid, &recovery.plan.prefix).await?;
             }
         }
@@ -444,21 +505,14 @@ impl OriginRecovery {
             .confirm_and_fence(
                 (store, layout),
                 (successor_cluster_uid, now),
-                (&scan, &topics),
+                (&scan, topics),
                 (&recoveries, &mut linked),
                 async |origin: &str, target: &TailTarget| {
-                    ask_peer((&links, layout), origin, target).await
+                    ask_peer((links, layout), origin, target).await
                 },
             )
             .await?;
-        restore_metadata(shard, retired, &self.origin, &streams, &topics).await?;
-        StoreIdentity {
-            cluster_uid: successor_cluster_uid,
-        }
-        .replace(store, layout)
-        .await?;
-        log_report(&report, &layout.recovery_report_key(retired));
-        Ok(report)
+        Ok(Some(report))
     }
 
     /// When the retired cluster claimed the root. An object no newer than
@@ -554,6 +608,17 @@ impl OriginRecovery {
                 });
             }
             topics.push(topic);
+        }
+        // The retired cluster's sweep deletes a tombstoned topic object once
+        // its grace ends, which can fall between two attempts. The successor
+        // committed to every topic the record pins, so a retry that went on
+        // without one would finish the recovery without that topic.
+        if let Some(gone) = won
+            .into_iter()
+            .flat_map(pinned_topics)
+            .find(|key| !topics.iter().any(|topic| topic.key == *key))
+        {
+            return Err(OriginRecoveryError::PinnedTopicGone(gone));
         }
         topics.sort_by_key(|topic| {
             (
@@ -1354,6 +1419,19 @@ fn recorded_partition_count(record: &RecoveryRecord, key: &TopicKey) -> Option<u
     u32::try_from(count).ok().filter(|count| *count > 0)
 }
 
+/// The topics whose partitions the won record names, each once.
+fn pinned_topics(record: &RecoveryRecord) -> BTreeSet<TopicKey> {
+    record
+        .partitions
+        .iter()
+        .map(|cutover| TopicKey {
+            stream_id: cutover.prefix.stream_id,
+            topic_id: cutover.prefix.topic_id,
+            created_revision: cutover.prefix.created_revision,
+        })
+        .collect()
+}
+
 /// The stream ids the won record restores, so the empty-store check knows a
 /// restored stream whose topics it has not loaded yet.
 fn restored_stream_ids(won: Option<&RecoveryRecord>) -> BTreeSet<u64> {
@@ -2026,6 +2104,51 @@ mod tests {
         assert_eq!(recorded_partition_count(&record, &key(9, 9, 7)), None);
     }
 
+    /// The retired cluster's sweep deleted the object of a topic that the won
+    /// record pins between two attempts. The retry refuses to go on without
+    /// it, so the recovery never finishes without a topic it committed to.
+    #[test]
+    fn given_a_won_record_that_pins_a_topic_without_an_object_when_reading_the_topics_should_refuse()
+     {
+        let store = MemoryStore::new();
+        let layout = KeyLayout::new("iggy").unwrap();
+        block_on(described(1, RETIRED).put(&store, &layout)).unwrap();
+        let recovery = OriginRecovery {
+            retired_cluster_uid: RETIRED,
+            adopt_unproven: false,
+            accept_link_loss: false,
+            origin: "dc-a".to_owned(),
+        };
+        let both = record(vec![
+            cutover(1, 1, 9, 0),
+            cutover(1, 1, 9, 1),
+            cutover(2, 1, 9, 0),
+        ]);
+        let present = record(vec![cutover(1, 1, 9, 0)]);
+
+        let refused = block_on(recovery.live_topics(&store, &layout, Some(&both)));
+        let pinned = block_on(recovery.live_topics(&store, &layout, Some(&present))).unwrap();
+
+        assert!(
+            matches!(
+                refused,
+                Err(OriginRecoveryError::PinnedTopicGone(TopicKey {
+                    stream_id: 2,
+                    topic_id: 1,
+                    created_revision: 9,
+                }))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            pinned
+                .iter()
+                .map(|topic| (topic.key.stream_id, topic.partition_count))
+                .collect::<Vec<_>>(),
+            [(1, 1)]
+        );
+    }
+
     #[test]
     fn given_a_won_record_when_collecting_its_stream_ids_should_list_each_once() {
         let record = record(vec![
@@ -2289,7 +2412,8 @@ mod tests {
                 | ShadowTopicRequest::StartTiering { .. }
                 | ShadowTopicRequest::ProveTopics { .. }
                 | ShadowTopicRequest::FinishRecovery { .. }
-                | ShadowTopicRequest::AddPartitions { .. }) => {
+                | ShadowTopicRequest::AddPartitions { .. }
+                | ShadowTopicRequest::LegacyUnchecked(_)) => {
                     panic!("a restore of a topic: {other:?}")
                 }
             }

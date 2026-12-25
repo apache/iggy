@@ -49,7 +49,10 @@
 //! A claim that recovery records prove the successor of an expected cluster
 //! comes with those records, see [`Succession`]. A shadow partition whose
 //! committed log a retired cluster wrote keeps of it only what the records
-//! say the successor took as it was.
+//! say the successor took as it was. Its primary also follows the records
+//! from that cluster itself when it reads a manifest of another writer,
+//! since shard 0 holds them only until committed metadata expects the
+//! successor.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -222,6 +225,9 @@ pub struct SharedPeerStatus {
     /// holds their logs, with when it asked last, see
     /// [`SharedPeerStatus::note_recovery_probe`].
     recovery_probes: Arc<Mutex<BTreeMap<u128, Instant>>>,
+    /// A shard's poll of a live shadow hit a missing remote object, and asks
+    /// shard 0 to list that peer stream's manifests at once without backoff.
+    manifest_refresh_streams: Arc<Mutex<std::collections::BTreeSet<u64>>>,
 }
 
 /// The recovery records under a peer's root that prove its claim the
@@ -744,6 +750,28 @@ impl SharedPeerStatus {
             .is_some_and(|asked| now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE)
     }
 
+    /// Ask shard 0 to list the manifests of `peer_stream_id` at once without
+    /// waiting for backoff or the regular interval.
+    pub fn request_manifest_refresh(&self, peer_stream_id: u64) {
+        let _: bool = self
+            .manifest_refresh_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer_stream_id);
+    }
+
+    /// Drain every peer stream ID for which a shard asked for an immediate
+    /// manifest listing since the last call.
+    #[must_use]
+    pub fn take_manifest_refresh_streams(&self) -> std::collections::BTreeSet<u64> {
+        std::mem::take(
+            &mut *self
+                .manifest_refresh_streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
     /// Whether a pass may commit what it read between the two reads of
     /// `bracket`: both named the cluster that the node reads the peer as.
     /// A pass that found another claim while the node still reads the peer
@@ -1043,7 +1071,7 @@ where
                         peer.origin().to_owned(),
                         PeerManifestSource {
                             objects: peer.manifest_objects(),
-                            identity_key: peer.layout().identity_key(),
+                            layout: peer.layout().clone(),
                             status: peer.status.clone(),
                         },
                     )

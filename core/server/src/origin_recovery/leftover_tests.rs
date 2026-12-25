@@ -336,3 +336,66 @@ async fn stored_report_successor(store: &MemoryStore) -> String {
     let value: serde_json::Value = serde_json::from_slice(&read.bytes).unwrap();
     value["successor_cluster_uid"].as_str().unwrap().to_owned()
 }
+
+/// Every object of `store`, by key, with its bytes.
+async fn objects(store: &MemoryStore) -> Vec<(String, Vec<u8>)> {
+    let mut objects = Vec::new();
+    for key in store.keys() {
+        let size = store.head(&key).await.unwrap().size;
+        let read = store.get_range(&key, 0..size).await.unwrap();
+        objects.push((key, read.bytes.to_vec()));
+    }
+    objects
+}
+
+/// An attempt won the record, then the retired cluster, which still runs,
+/// stored batches that a plan made again would adopt. The retry keeps the
+/// plans and the report that the record fences, and writes nothing.
+#[compio::test]
+async fn given_a_won_record_when_the_retired_cluster_writes_before_the_retry_should_keep_the_stored_plans_and_report()
+ {
+    let topic = topic(TopicGeoMode::Geo);
+    let prefix = topic.key.partition_prefix(0);
+    let store = retired_store(prefix, false).await;
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let topics = [topic];
+    let first = recovery
+        .plan_and_fence(
+            (&store, &layout()),
+            &PeerLinks::default(),
+            SUCCESSOR,
+            IggyTimestamp::from(NOW),
+            None,
+            &topics,
+        )
+        .await
+        .unwrap();
+    assert!(first.is_some(), "the first attempt reports what it took");
+    put_unproven_batches(&store, prefix, LEFT_THROUGH + 1, &[2, 3, 1]).await;
+    let stored = objects(&store).await;
+    let won = recovery
+        .won_record(&store, &layout(), SUCCESSOR)
+        .await
+        .unwrap();
+    assert!(won.is_some(), "the first attempt won the record");
+
+    let retry = recovery
+        .plan_and_fence(
+            (&store, &layout()),
+            &PeerLinks::default(),
+            SUCCESSOR,
+            IggyTimestamp::from(NOW + 1),
+            won.as_ref(),
+            &topics,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(objects(&store).await, stored);
+    assert!(retry.is_none());
+}
