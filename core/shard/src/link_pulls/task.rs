@@ -1496,7 +1496,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.events.push(Box::pin(async move {
             let read = match links.verified(&origin).await {
                 Ok(link) if link.cluster_uid() == cluster_uid => {
-                    let mut result = link
+                    let polled = link
                         .link()
                         .call_partition::<_, PollMessagesResponseHeader>(
                             POLL_MESSAGES_CODE,
@@ -1505,12 +1505,14 @@ impl<L: LinkedLogs> TopicPull<L> {
                         )
                         .await
                         .and_then(|polled| probed(&polled, incarnation));
-                    if let Ok(answer) = &mut result
-                        && answer.needs_end(offset)
-                    {
-                        answer.end =
-                            partition_end(link.link(), &target, &end_request, incarnation).await;
-                    }
+                    let result = match polled {
+                        Ok(answer) if answer.needs_end(offset) => {
+                            partition_end(link.link(), &target, &end_request, incarnation)
+                                .await
+                                .map(|end| Probed { end, ..answer })
+                        }
+                        other => other,
+                    };
                     Some((link, result))
                 }
                 Ok(_) | Err(_) => None,
@@ -2003,39 +2005,43 @@ pub(super) const fn probed(
 }
 
 /// Where the log of the origin's partition `target` ends, as `request`
-/// asks it. `None` when the origin does not say: an origin older than
-/// `GetPartitionEnd` refuses the request, and the probe then judges by the
-/// poll alone.
+/// asks it. `Ok(None)` when the origin does not know `GetPartitionEnd`: an
+/// older origin refuses it with `InvalidCommand`, and the probe then judges
+/// by the poll alone. Any other failure says nothing of where the log ends,
+/// so the probe fails and runs again.
 async fn partition_end(
     link: &PeerLink,
     target: &PartitionTarget,
     request: &GetPartitionEndRequest,
     incarnation: u64,
-) -> Option<u64> {
+) -> Result<Option<u64>, LinkError> {
     match link
         .call_partition::<_, PartitionEndResponse>(GET_PARTITION_END_CODE, target, request)
         .await
     {
-        Ok(answer) => named_end(&answer, incarnation),
+        Ok(answer) => named_end(&answer, incarnation).map(Some),
+        Err(LinkError::Rejected(IggyError::InvalidCommand)) => Ok(None),
         Err(error) => {
             debug!(
                 partition_id = request.partition_id,
                 %error,
                 "link pull: the origin did not say where the log of a partition ends"
             );
-            None
+            Err(error)
         }
     }
 }
 
-/// The end that `answer` names, only when the incarnation `incarnation`
-/// gave it.
-pub(super) const fn named_end(answer: &PartitionEndResponse, incarnation: u64) -> Option<u64> {
-    if answer.context.incarnation == incarnation {
-        Some(answer.end)
-    } else {
-        None
+/// The end that `answer` names. As with [`probed`], only an answer of the
+/// incarnation `incarnation` names it.
+pub(super) const fn named_end(
+    answer: &PartitionEndResponse,
+    incarnation: u64,
+) -> Result<u64, LinkError> {
+    if answer.context.incarnation != incarnation {
+        return Err(LinkError::Transient(IggyError::TransientNotAccepted));
     }
+    Ok(answer.end)
 }
 
 /// A partition that a read named and whose answer is missing.

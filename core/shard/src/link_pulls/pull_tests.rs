@@ -857,39 +857,76 @@ async fn origin_without_messages(end: Option<u64>) -> FakePeer {
     FakePeer::start(move |request: &Request| match request.code {
         GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
         GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
-        // A read that waited and brought nothing names no section.
-        FETCH_MESSAGES_CODE => Some(Answer::Raw(
-            FetchMessagesResponse {
-                sections: Vec::new(),
-            }
-            .to_bytes()
-            .unwrap()
-            .to_vec(),
-        )),
-        POLL_MESSAGES_CODE => Some(Answer::Payload(
-            PollMessagesResponseHeader {
-                partition_id: 0,
-                current_offset: 0,
-                messages_count: 0,
-                context: incarnation_context(),
-            }
-            .to_le_bytes()
-            .to_vec(),
-        )),
-        GET_PARTITION_END_CODE => end.map(|end| {
-            Answer::Payload(
-                PartitionEndResponse {
-                    partition_id: 0,
-                    end,
-                    context: incarnation_context(),
-                }
-                .to_bytes()
-                .to_vec(),
-            )
-        }),
+        FETCH_MESSAGES_CODE => Some(nothing_read()),
+        POLL_MESSAGES_CODE => Some(nothing_polled()),
+        GET_PARTITION_END_CODE => end.map(end_at),
         _ => None,
     })
     .await
+}
+
+/// An origin whose partition 0 holds no message and ends at 3, as one does
+/// whose retention removed the offsets 0 to 2. It does not answer the first
+/// `GetPartitionEnd` in time, and names 3 after that. Once it was asked, a
+/// message arrives at offset 3, and every later read returns it.
+async fn origin_that_names_its_end_late() -> FakePeer {
+    let asked = Cell::new(0_usize);
+    FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        FETCH_MESSAGES_CODE if asked.get() == 0 => Some(nothing_read()),
+        FETCH_MESSAGES_CODE => Some(section(STATUS_OK, 3, 4, &record(0, 3, 0, 1))),
+        POLL_MESSAGES_CODE => Some(nothing_polled()),
+        GET_PARTITION_END_CODE => {
+            asked.set(asked.get() + 1);
+            Some(if asked.get() == 1 {
+                Answer::Silent
+            } else {
+                end_at(3)
+            })
+        }
+        _ => None,
+    })
+    .await
+}
+
+/// A read that waited and brought nothing names no section.
+fn nothing_read() -> Answer {
+    Answer::Raw(
+        FetchMessagesResponse {
+            sections: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap()
+        .to_vec(),
+    )
+}
+
+/// A poll of a partition that holds no message.
+fn nothing_polled() -> Answer {
+    Answer::Payload(
+        PollMessagesResponseHeader {
+            partition_id: 0,
+            current_offset: 0,
+            messages_count: 0,
+            context: incarnation_context(),
+        }
+        .to_le_bytes()
+        .to_vec(),
+    )
+}
+
+/// A `GetPartitionEnd` answer that names `end`.
+fn end_at(end: u64) -> Answer {
+    Answer::Payload(
+        PartitionEndResponse {
+            partition_id: 0,
+            end,
+            context: incarnation_context(),
+        }
+        .to_bytes()
+        .to_vec(),
+    )
 }
 
 fn incarnation_context() -> PartitionContext {
@@ -990,4 +1027,28 @@ async fn given_a_shadow_that_holds_only_offset_0_when_the_origin_removed_it_shou
             "the shadow reported a lost tail of an origin that ends at {end:?}"
         );
     }
+}
+
+#[compio::test]
+async fn given_an_empty_shadow_when_the_origin_does_not_name_its_end_in_time_should_start_at_its_first_offset()
+ {
+    let peer = origin_that_names_its_end_late().await;
+    let shadow = Rc::new(shadow_of(&peer));
+
+    let handed = pull_while(&shadow, async {
+        while shadow.handed.borrow().is_empty() {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    assert!(handed, "the shadow handed over the message at offset 3");
+    assert_eq!(*shadow.handed.borrow(), vec![(3, 4, 0)]);
+    assert_eq!(
+        shadow
+            .metrics
+            .geo_link_skipped_value(&label_of(&shadow.partition)),
+        0,
+        "the origin removed the offsets 0 to 2 before the shadow started, so they are no skip"
+    );
 }
