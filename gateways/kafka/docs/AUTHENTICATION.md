@@ -301,9 +301,14 @@ node is down.
 ### Planned: authorization errors
 
 Not implemented for the errors of Iggy. Today `bridge/error.rs` picks the Kafka code from the Iggy error, so
-each refusal of Iggy becomes a 29. Where the gateway tests a permission itself, it picks the code by the
-operation: 30 for the offsets or the deletion of a group, 31 for the settings or the log directories of a
-broker, and 29 for a topic.
+a refusal of Iggy becomes a 29. Two requests answer it in their own way:
+
+- `DeleteGroups` answers 30.
+- `DescribeLogDirs` leaves out a topic that the bridge user may not read. If Iggy refuses the list of
+  topics, it answers 56 for the log directory.
+
+Where the gateway tests a permission itself, it picks the code by the operation: 30 for the offsets or the
+deletion of a group, 31 for the settings or the log directories of a broker, and 29 for a topic.
 
 After authentication, Iggy reports exactly one permission-denied code, `IggyError::Unauthorized` (41,
 `core/common/src/error/iggy_error.rs:97`), alongside `Unauthenticated` (40). Kafka distinguishes

@@ -376,10 +376,19 @@ The first two texts are Kafka's own. The third comes from Kafka's broker-resourc
 Kafka's topic path has no well-formed answer for an unknown operation. A topic named by more than one resource gets `INVALID_REQUEST` (42) on every
 occurrence, with `Each resource must appear at most once.`
 
-The order of the tests is: authorization, the topic cap, the resource type, the topic name, the
-request faults, the topic lookup, then the configuration faults. A missing topic is
-`UNKNOWN_TOPIC_OR_PARTITION` (3), also for an entry with a bad value, as with `AlterConfigs`.
-Kafka orders these tests differently, see "Limitations".
+The authorization is the first test, and it decides the order of the others. Both alter APIs use
+the same order:
+
+- If the caller may not alter, the gateway answers each resource without an Iggy call. A repeated
+  topic name gets `INVALID_REQUEST` (42). Every other resource gets the code of its type, see
+  "Authorization".
+- If the caller may alter, two tests answer for the whole request: the topic cap (44), then a
+  bridge that is off (41). After them, each resource gets its own tests: a repeated topic name, the
+  resource type, the topic name, the request faults, the topic lookup, then the configuration
+  faults.
+
+A missing topic is `UNKNOWN_TOPIC_OR_PARTITION` (3), also for an entry with a bad value. Kafka
+orders these tests differently, see "Limitations".
 
 `validate_only` runs every test, including the topic lookup, and writes nothing.
 
@@ -435,7 +444,7 @@ Kafka orders these tests differently, see "Limitations".
 | Null value on `AlterConfigs` | `INVALID_REQUEST` (42) | Kafka's text. Tested before the topic lookup |
 | Duplicate configuration name, null value, or unknown operation on `IncrementalAlterConfigs` | `INVALID_REQUEST` (42) | Texts under "What `IncrementalAlterConfigs` does". Tested before the topic lookup, so a missing topic gets this code too |
 | More than 100 distinct topic names, or for `DescribeConfigs` more than 100 distinct topic names and broker resources together. `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` sets the number | `POLICY_VIOLATION` (44) | Every resource in the request, tested before the bridge-availability test. A broker resource counts each time it appears |
-| A topic name repeated across resources | `INVALID_REQUEST` (42) | Every occurrence of the duplicate, not only the second one. Tested before the authorization. CreateTopics answers a repeated topic name the same way. `IncrementalAlterConfigs` adds Kafka's message, `Each resource must appear at most once.` |
+| A topic name repeated across resources | `INVALID_REQUEST` (42) | Every occurrence of the duplicate, not only the second one. A caller that may not alter gets this code too, instead of the authorization code. If the caller may alter, the topic cap (44) and a bridge that is off (41) come first. CreateTopics answers a repeated topic name the same way. `IncrementalAlterConfigs` adds Kafka's message, `Each resource must appear at most once.` |
 | A `DescribeConfigs` response larger than `IGGY_KAFKA_MAX_FRAME_SIZE` | `POLICY_VIOLATION` (44) | The resources whose results do not fit. The results are kept in request order while they fit, and every later resource gets this code. The gateway warns |
 | More than 4096 array elements in one request: resources, configuration entries and keys together | `INVALID_REQUEST` (42) | One error for the whole request, before it is read. With one entry per topic, an alter request reaches 2048 topics. No variable raises the number. The gateway warns |
 
