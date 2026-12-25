@@ -19,7 +19,7 @@ use super::{
     Canary, CanaryLedger, ClusterEndpoint, Digest, Ledger, LedgerCheck, LedgerEntry,
     LocalRestartExecutor, NodeSlot, Observation, RestartError, unavailable,
 };
-use crate::cluster_control::{ClusterControl, SdkClusterControl};
+use crate::cluster_control::{ClusterControl, ReleaseState, SdkClusterControl};
 use crate::journal::MAX_FRAME_BYTES;
 use iggy::prelude::{
     Client, Consumer, Identifier, IdentityInfo, IggyError, IggyExpiry, MessageClient, PollOptions,
@@ -37,6 +37,7 @@ const POLL_PAGE: u32 = 1000;
 pub(super) struct Observations {
     pub(super) existing: BTreeSet<NodeSlot>,
     pub(super) sample: Ledger,
+    pub(super) release: Option<ReleaseState>,
     bytes: EncodedSize,
     histories: Vec<Boundary>,
     clients: BTreeMap<NodeSlot, TcpClient>,

@@ -18,7 +18,7 @@
 use super::{
     CommitPhase, ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
     PendingCheckpoint, PendingPartitionTransition, PendingWireActions, QuarantinePhase,
-    SuperblockIntent, checkpoint_policy::CheckpointTrigger,
+    SuperblockIntent, checkpoint_policy::CheckpointTrigger, peek_operation,
 };
 use crate::PartitionsConfig;
 use crate::journal::BodyPosition;
@@ -1351,8 +1351,26 @@ where
             }
             return false;
         }
+        self.note_submitted(persistence, op, operation);
         self.start_persistence();
         true
+    }
+
+    /// Have the WAL remember `op` until it makes it durable when its prepare
+    /// needs persistence.
+    fn note_submitted(&self, persistence: &PartitionPersistence, op: u64, operation: Operation) {
+        if self.requires_persistence(operation) {
+            persistence.note_required(op);
+        }
+    }
+
+    /// The highest op through which the WAL holds every op that needs
+    /// persistence durable, `None` when it holds all of them.
+    pub(super) fn synced_required_through(&self) -> Option<u64> {
+        self.persistence
+            .as_ref()?
+            .first_unsynced_required()
+            .map(|op| op - 1)
     }
 
     pub(super) fn persist_repaired_prefix(&self) {
@@ -1387,6 +1405,7 @@ where
             if !persistence.has_capacity(prepare.len()) {
                 break;
             }
+            let operation = peek_operation(&prepare);
             // A completed repair may immediately vote in a new view.
             if let Err(error) = persistence.append(prepare, true) {
                 warn!(target: "partitions::iggy_partition", %error, op, "cannot persist repaired partition history");
@@ -1395,6 +1414,7 @@ where
                 }
                 break;
             }
+            self.note_submitted(persistence, op, operation);
         }
         self.start_persistence();
     }

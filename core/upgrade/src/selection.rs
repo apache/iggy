@@ -427,6 +427,68 @@ pub fn reconcile(
     Ok(reconciliation)
 }
 
+/// Report the [`Contradiction`] that would keep every slot stopped.
+///
+/// Compares the selectors and disks with `selection`, or the lack of one,
+/// without writing a selector, so a restore reads the files before its first
+/// stop and a restart reads them before it records a selection.
+///
+/// # Errors
+/// Returns the [`Contradiction`] found or the file failure.
+pub fn inspect(
+    selection: Option<&Selection>,
+    data_directories: &BTreeMap<NodeSlot, PathBuf>,
+    io: &mut impl SelectorIo,
+) -> Result<(), SelectionError> {
+    let Some(selection) = selection else {
+        for (slot, directory) in data_directories {
+            let path = selector_path(directory);
+            if io.read(&path).map_err(io_at(&path))?.is_some() {
+                return Err(Contradiction::SelectorWithoutRecord { slot: *slot, path }.into());
+            }
+        }
+        return Ok(());
+    };
+    check_directories(&selection.slots, data_directories)?;
+    for (slot, choice) in &selection.slots {
+        let found = read_root_identity(&choice.data_directory)?;
+        if found != choice.root {
+            return Err(Contradiction::RootChanged {
+                slot: *slot,
+                expected: choice.root,
+                found,
+            }
+            .into());
+        }
+    }
+    let digest = selection.digest()?;
+    for (slot, choice) in &selection.slots {
+        let path = selector_path(&choice.data_directory);
+        let wanted = selection
+            .selector(*slot, digest)
+            .ok_or(Contradiction::UnselectedSlot(*slot))?;
+        match read_selector(&path, io)? {
+            Some(found) if found.epoch > selection.epoch => {
+                return Err(Contradiction::NewerSelector {
+                    slot: *slot,
+                    found: found.epoch.0,
+                    recorded: selection.epoch.0,
+                }
+                .into());
+            }
+            Some(found) if found.epoch == selection.epoch && found != wanted => {
+                return Err(Contradiction::ConflictingSelector {
+                    slot: *slot,
+                    epoch: found.epoch.0,
+                }
+                .into());
+            }
+            Some(_) | None => {}
+        }
+    }
+    Ok(())
+}
+
 /// The start gate of one slot: `build` may start on its data directory only
 /// when the reconciled selector and the disk match `selection`. Writes nothing.
 ///

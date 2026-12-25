@@ -66,6 +66,9 @@ pub enum Fault {
     CrashAfter,
     /// The call fails before any effect.
     Refuse,
+    /// The call answers uncertain and the effect does not happen, so a later
+    /// copy of the same request may still apply it.
+    UncertainBefore,
 }
 
 /// A change of the world just before one call is answered.
@@ -79,6 +82,8 @@ pub enum Twist {
     ExternalRestart(NodeSlot),
     /// The slot reports another disk.
     SwapDisk(NodeSlot, DiskIncarnation),
+    /// A release activation to this level completes.
+    Activate(ActivationLevel),
 }
 
 /// Something the fake machine did.
@@ -121,6 +126,7 @@ pub struct WorldState {
     pub most_down: usize,
     pub releases: BTreeMap<Digest, ReleaseIdentity>,
     pub source: Digest,
+    pub release: ReleaseState,
     pub cancellation: Option<(Call, usize, PathBuf)>,
     faults: Vec<(Call, usize, Fault)>,
     twists: Vec<(Call, usize, Twist)>,
@@ -190,6 +196,11 @@ impl FakeWorld {
             most_down: 0,
             releases,
             source,
+            release: ReleaseState {
+                activation_level: ActivationLevel(1),
+                pending_activation: None,
+                replica_auth: false,
+            },
             cancellation: None,
             faults: Vec::new(),
             twists: Vec::new(),
@@ -339,6 +350,10 @@ impl WorldState {
                     node.reported_disk = Some(disk);
                 }
             }
+            Twist::Activate(level) => {
+                self.release.activation_level = level;
+                self.release.pending_activation = None;
+            }
         }
     }
 
@@ -419,11 +434,7 @@ impl ClusterControl for FakeWorld {
         Ok(self.state().partitions.clone())
     }
     async fn release_state(&self, _members: &MembersView) -> Result<ReleaseState, ControlError> {
-        Ok(ReleaseState {
-            activation_level: ActivationLevel(1),
-            pending_activation: None,
-            replica_auth: false,
-        })
+        Ok(self.state().release)
     }
 
     async fn lifetime(&self) -> Result<ClusterLifetime, ControlError> {
@@ -438,6 +449,9 @@ impl ClusterControl for FakeWorld {
                 return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
                     self.state().primary,
                 )));
+            }
+            Some(Fault::UncertainBefore) => {
+                return Err(ControlError::Uncertain(ControlFailure::Timeout));
             }
             Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
@@ -480,7 +494,7 @@ impl ClusterControl for FakeWorld {
         match fault {
             Some(Fault::CrashAfter) => self.crash().await,
             Some(Fault::LoseReply) => Err(ControlError::Uncertain(ControlFailure::Timeout)),
-            Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(view),
+            Some(Fault::CrashBefore | Fault::Refuse | Fault::UncertainBefore) | None => Ok(view),
         }
     }
 
@@ -517,6 +531,9 @@ impl ClusterControl for FakeWorld {
             Some(Fault::CrashBefore) => self.crash().await,
             Some(Fault::Refuse) => {
                 return Err(ControlError::Refused(ControlFailure::MissingUid));
+            }
+            Some(Fault::UncertainBefore) => {
+                return Err(ControlError::Uncertain(ControlFailure::Timeout));
             }
             Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
@@ -565,7 +582,9 @@ impl ClusterControl for FakeWorld {
         match fault {
             Some(Fault::CrashAfter) => self.crash().await,
             Some(Fault::LoseReply) => Err(ControlError::Uncertain(ControlFailure::Timeout)),
-            Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(mutation),
+            Some(Fault::CrashBefore | Fault::Refuse | Fault::UncertainBefore) | None => {
+                Ok(mutation)
+            }
         }
     }
 
@@ -580,6 +599,9 @@ impl ClusterControl for FakeWorld {
             Some(Fault::CrashBefore) => self.crash().await,
             Some(Fault::Refuse) => {
                 return Err(ControlError::Refused(ControlFailure::MissingUid));
+            }
+            Some(Fault::UncertainBefore) => {
+                return Err(ControlError::Uncertain(ControlFailure::Timeout));
             }
             Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
@@ -615,7 +637,9 @@ impl ClusterControl for FakeWorld {
         match fault {
             Some(Fault::CrashAfter) => self.crash().await,
             Some(Fault::LoseReply) => Err(ControlError::Uncertain(ControlFailure::Timeout)),
-            Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(mutation),
+            Some(Fault::CrashBefore | Fault::Refuse | Fault::UncertainBefore) | None => {
+                Ok(mutation)
+            }
         }
     }
 
@@ -719,6 +743,9 @@ impl SlotExecutor for FakeWorld {
                     detail: "the fake refuses".to_owned(),
                 });
             }
+            Some(Fault::UncertainBefore) => {
+                return Err(ExecutorError::Uncertain("the fake is uncertain".to_owned()));
+            }
             Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
         {
@@ -754,7 +781,9 @@ impl SlotExecutor for FakeWorld {
             Some(Fault::LoseReply) => Err(ExecutorError::Uncertain(
                 "the fake lost the reply".to_owned(),
             )),
-            Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(StopReport { forced: false }),
+            Some(Fault::CrashBefore | Fault::Refuse | Fault::UncertainBefore) | None => {
+                Ok(StopReport { forced: false })
+            }
         }
     }
 
@@ -827,6 +856,9 @@ impl SlotExecutor for FakeWorld {
                     detail: "the fake target does not start".to_owned(),
                 });
             }
+            Some(Fault::UncertainBefore) => {
+                return Err(ExecutorError::Uncertain("the fake is uncertain".to_owned()));
+            }
             Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
         let process = {
@@ -856,7 +888,7 @@ impl SlotExecutor for FakeWorld {
             Some(Fault::LoseReply) => Err(ExecutorError::Uncertain(
                 "the fake lost the reply".to_owned(),
             )),
-            Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(process),
+            Some(Fault::CrashBefore | Fault::Refuse | Fault::UncertainBefore) | None => Ok(process),
         }
     }
 

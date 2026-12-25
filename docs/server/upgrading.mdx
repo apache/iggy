@@ -401,11 +401,19 @@ A server that still answers after dispatch was authorized can already be shuttin
 
 Rolling upgrades write journal format 3. The supervisor can resume a format 2 roll, but treats a pending stop from that format as possibly dispatched. Once it takes ownership, a format 2 supervisor cannot resume the roll.
 
-A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
+A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation. If no maintenance window is open, `resume` applies the cancellation without a recovery action.
 
-If a stop was forced or the stop reply was lost, preserve the remaining replicas. Inspect the affected disk and make sure that the cluster can repair every copy before resuming. A process exit alone cannot establish that the server shut down gracefully. If a complete journal record is corrupt, `status` reports the last trusted state and the damaged byte position. Later effects are unknown. Preserve the journal and recover it from a verified backup before continuing.
+If a maintenance window is cancelled through the server API before the supervisor stops its node, the supervisor records the window as closed and opens a new one for that node when the plan continues. Use `cancel` to stop a roll, not a cancellation of its window.
+
+Do not activate a release while a rolling plan is open. Before each window the supervisor compares the activation level and replica authentication with the accepted plan. A published activation level never goes down, so a changed level halts the plan with `maintenance_refused` and `cancel_then_reassess`. If only replica authentication changed, restore the setting and use `resume`.
+
+If a stop was forced or the stop reply was lost, preserve the remaining replicas. Inspect the affected disk and make sure that the cluster can repair every copy before resuming. A restore does not keep that copy: it installs the backup over the stopped disk once it confirms the process exited, so confirm the exit and resume instead of repairing the disk. A process exit alone cannot establish that the server shut down gracefully. If a complete journal record is corrupt, `status` reports the last trusted state and the damaged byte position. Later effects are unknown. Preserve the journal and recover it from a verified backup before continuing.
 
 If the original process exits while a cancelled roll closes an unused window, restore it on its original disk. That exit alone does not authorize the target. If the supervisor confirmed the planned stop and the target then exits, keep the disk available. Use `resume` to retry the selected executable. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
+
+If a voter was restarted outside the roll, the supervisor cannot stop the new process or start the target over it. It halts with `foreign_occupant` and `cancel_then_reassess` before it opens a window on that voter, or withholds the stop if the window is already open. Do not stop the healthy voter. Use `cancel` and `resume`: the supervisor closes any open window once the restarted source is ready on its disk, without starting the target. The same applies to a stop that the supervisor recorded without sending a signal. Then assess again and start a new roll.
+
+A cancelled roll closes its window even if voters or learners joined or left since the plan was accepted. It still waits until the restarted node caught up and every current voter is ready.
 
 If a server exits after its maintenance window closed, the final check cannot verify its recorded process. Use `cancel` to end the plan, even if every restart was dispatched. Exit code 4 means cancellation. Restore the selected build on the original disk and assess again before another roll.
 
@@ -413,7 +421,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 
 | Cause | Next action |
 | --- | --- |
-| `stop_not_safe`, `maintenance_refused` | `clear_blocker_then_resume` means clear the reported group or operation blocker before resuming. |
+| `stop_not_safe`, `maintenance_refused` | `clear_blocker_then_resume` means clear the reported group or operation blocker, such as a pending activation, before resuming. |
 | `verification_failed` | For `fix_then_resume`, let the primary, membership and readiness settle and repeat the checks with `resume`. |
 | `stop_not_safe` | For `fix_then_resume`, disable competing restart policies before resuming. |
 | `configuration_changed` | For `fix_then_resume`, restore the configuration recorded by the plan before resuming. |
@@ -423,9 +431,10 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `wrong_disk` | `reattach_disk_then_resume` means put the original disk back on its assigned slot. |
 | `target_start_failed` | `repair_forward_or_coordinated_restore` means correct the startup problem on the selected build or restore the complete backup. |
 | `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
+| `foreign_occupant`, `maintenance_refused`, `stop_not_safe`, `rehearsal_failed` | `cancel_then_reassess` means the plan cannot continue on the cluster as it is now. Use `cancel` and `resume` to end the plan, then assess again before a new plan. |
 | `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
-| `backup_failed`, `rehearsal_failed`, `preflight_refused` | For `fix_then_resume_or_cancel`, correct the reported disk, capacity or configuration issue. Resume the restart or cancel to return to the source before selection. |
-| `selection_unresolved` | For `reconcile_selection_then_resume`, keep all slots stopped, resolve the selector conflict, run `select` and resume. |
+| `backup_failed`, `rehearsal_failed`, `preflight_refused` | For `fix_then_resume_or_cancel`, correct the reported disk, capacity, store access or configuration issue. Resume the restart or cancel to return to the source before selection. A fix that edits a stopped disk or the content of an object store needs a cancel, because the supervisor compares both with the backup before selection. |
+| `selection_unresolved` | For `reconcile_selection_then_resume`, resolve the selector conflict, run `select` and resume. A restart holds every slot stopped for this. A restore checks the selectors before its first stop, so the conflict can halt it while every slot still runs; resolve it and resume, or cancel before the first stop. |
 | `restore_failed` | For `fix_then_resume`, keep the backup, staged and superseded directories intact. Correct the reported problem and run `restore --resume`. |
 | `cluster_unreachable` | `restore_connectivity_then_resume` means restore access to the primary and local HTTP endpoints. |
 
@@ -486,11 +495,11 @@ Rehearsal uses the same configuration file as the live launch, including a disco
 
 Rehearsal uses private loopback addresses, writes logs inside each clone and disables telemetry. Preserve `metadata.formation`, `metadata.bootstrap` and `join.record` on their original disks. After a membership change, both builds must support isolated rehearsal of those records. The supervisor refuses an invalid roster, configured geo peers or unsupported object stores. Include a backup for every filesystem store.
 
-Before target selection, the supervisor compares each preflight report with the assigned partition groups and checks the available history. Missing or conflicting evidence blocks selection. Each verification pass checks every slot, even without canaries. Every process must report its identity, reach the required metadata position and report zero copies waiting to load, recovering or holding untrusted logs.
+Before target selection, the supervisor compares each preflight report with the assigned partition groups and checks the available history. Missing or conflicting evidence blocks selection. A resume after refused evidence runs the preflight again on every stopped disk, and the new reports replace the refused ones. For example, restore access to an object store that could not be read, then resume. Before selection the supervisor also compares the stopped disks and the object stores with the backup, so a fix that edits a stopped disk or the content of a store needs a cancel and a new restart. Each verification pass checks every slot, even without canaries. Every process must report its identity, reach the required metadata position and report zero copies waiting to load, recovering or holding untrusted logs.
 
 Use `IGGY_ENV_PATH` to select an environment file or let the supervisor discover `.env`. If a key appears twice in that file, the first value applies. Resolve substitutions before rehearsal. Declare `IGGY_CONFIG_PATH` in the slot if you use it.
 
-Before switching builds, save the original deployment file, executable, configuration and environment files for each recovery point. Use that saved deployment file for `restore`, even after updating the active deployment to use the target configuration. Restore the original environment settings first. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
+Before switching builds, save the original deployment file, executable, configuration and environment files for each recovery point. Use that saved deployment file for `restore`, even after updating the active deployment to use the target configuration. Restore the original environment settings first. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore. A restore also reads its local selector files and checks the selected set before that first stop, so a selector conflict halts it while every slot still runs, and the halted restore can be cancelled until it records a stop or swap intent.
 
 Pass the configured filesystem root to `--object-store`. The supervisor backs up and restores the cluster prefix under that root. Other clusters can use separate sibling prefixes. A nested foreign claim, a missing prefix or an unrelated root blocks the restart.
 
@@ -521,6 +530,10 @@ The supervisor checks the deployment before the first stop. If that check fails,
 If dispatch may have occurred, cancellation waits for proof that the original process exited. It sends no new stop signal. Preserve the journal and reconcile the pending stop before resuming. A failed check after recovery cannot rule out an earlier shutdown request.
 
 A cancellation retains the backup directory. If no recovery record exists, inspect the reported generation directory after the plan ends and remove abandoned copies only after confirming the source is serving.
+
+Do not activate a release while a coordinated restart is open. Before each stop, while a quorum of voters still runs, the supervisor reads the activation level, any pending activation and replica authentication again and compares them with the assessment. A published activation level never goes down, so a changed level halts the plan with `stop_not_safe` and `cancel_then_reassess`. Use `cancel` to start the source build again on the stopped slots, then assess again. A pending activation halts the plan with `clear_blocker_then_resume`. Cancel the activation and use `resume`. If the activation completes first, the next check halts with `cancel_then_reassess`. If only replica authentication changed, restore the setting and use `resume`.
+
+Once too few voters run to form a quorum, the supervisor cannot read the cluster. Before selection it compares the activation level and any pending activation that the source rehearsal reports on the backup with the assessment. A difference halts the plan with `rehearsal_failed` and `cancel_then_reassess` while every slot is stopped. The completion report prints the activation level of the started cluster and says when it changed after the assessment. Servers older than 0.10.1-edge.11, the first release on replica wire revision 18, do not report their activation level. The supervisor does not read it when it rehearses or starts such a build, so the source rehearsal skips the comparison and the report prints no level.
 
 Before the first coordinated selection, the start gate accepts configured slots with no selector. An orphan selector blocks startup. A completed roll on a selected deployment records the new executable and reconciles every selector before reporting success. If the controller exits between those steps, use `resume` to finish selection from the recorded process starts, even if a process has since exited.
 

@@ -28,6 +28,7 @@ use upgrade::assessment::{
     SlotHealth, SlotObservation, SlotRole, Supervision, VolumeCapacity, assess,
 };
 use upgrade::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use upgrade::cluster_control::ReleaseState;
 use upgrade::ids::{
     BootIdentity, ClusterLifetime, Digest, DiskIncarnation, MetadataPosition, NodeSlot,
     PlanGeneration,
@@ -42,7 +43,9 @@ use upgrade::restart::{
     RunOutcome, StartGateRefusal, StartReport, recovery_point, start_gate_refusal,
 };
 use upgrade::rolling::METADATA_NAMESPACE;
-use upgrade::selection::{Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError};
+use upgrade::selection::{
+    Contradiction, Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError,
+};
 use upgrade::supervisor::{
     ExecutorError, ExecutorRefusal, KernelBoot, ProcessId, ProcessIdentity, StartTicks, StopReport,
 };
@@ -439,6 +442,23 @@ impl WorldState {
 
 #[async_trait]
 impl RestartExecutor for SimExecutor {
+    async fn release_state(
+        &mut self,
+        plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError> {
+        // The simulated deployment never activates a release.
+        let observed = &plan
+            .assessment
+            .as_ref()
+            .ok_or_else(|| ExecutorError::Uncertain("no restart assessment".to_owned()))?
+            .observation;
+        Ok(ReleaseState {
+            activation_level: observed.activation_level,
+            pending_activation: observed.pending_activation,
+            replica_auth: observed.replica_auth,
+        })
+    }
+
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
         Ok(self
             .world
@@ -579,6 +599,7 @@ impl RestartExecutor for SimExecutor {
             },
             metadata: MetadataPosition(u64::from(HISTORY)),
             growth: 0,
+            release: None,
         })
     }
 
@@ -635,6 +656,36 @@ impl RestartExecutor for SimExecutor {
         };
         self.world.leave(crash).await;
         Ok(reconciliation)
+    }
+
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let state = self.world.state();
+        let Some(selection) = selection else {
+            if let Some((&slot, _)) = state.selectors.iter().next() {
+                return Err(Contradiction::SelectorWithoutRecord {
+                    slot,
+                    path: PathBuf::from(format!("node-{}.selector", slot.0)),
+                }
+                .into());
+            }
+            return Ok(());
+        };
+        for slot in selection.slots.keys() {
+            if let Some(found) = state.selectors.get(slot)
+                && found.0 > selection.epoch.0
+            {
+                return Err(Contradiction::NewerSelector {
+                    slot: *slot,
+                    found: found.0,
+                    recorded: selection.epoch.0,
+                }
+                .into());
+            }
+        }
+        Ok(())
     }
 
     async fn start(
@@ -697,6 +748,7 @@ impl RestartExecutor for SimExecutor {
             wire: build.identity.key.wire.0,
             additional_messages: ledger.beyond(expected).len(),
             ledger: expected.clone(),
+            release: None,
         })
     }
 

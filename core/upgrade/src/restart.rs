@@ -19,7 +19,7 @@ use crate::assessment::{
     Assessment, AssessmentError, AssessmentRequest, BlockerKind, ControlProof,
     DeploymentObservation, RecoveryPoint, assess,
 };
-use crate::cluster_control::{ControlError, RequestKey};
+use crate::cluster_control::{ControlError, ReleaseState, RequestKey};
 use crate::ids::{BootIdentity, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{
     ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, JournalError, JournalState,
@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
+mod activation;
 mod local;
 mod preflight;
 pub(crate) use local::rolling_inventory;
@@ -159,6 +160,13 @@ impl crate::journal::PlanPayload for CoordinatedPlan {
     const EXTERNAL_PAYLOADS: bool = true;
     type Effect = CoordinatedEffect;
     type Selection = Selection;
+    fn lost_stop_detail(&self, slot: NodeSlot, disposition: &str) -> Option<String> {
+        (self.kind == CoordinatedKind::Restore).then(|| {
+            format!(
+                "{slot} reported a stop with {disposition} outcome. Confirm the process exited, then resume: the restore installs the backup over this disk."
+            )
+        })
+    }
 }
 
 impl crate::journal::PlanEffect for CoordinatedEffect {
@@ -354,6 +362,10 @@ pub struct RehearsalReport {
     pub metadata: MetadataPosition,
     /// The most a clone grew while the target booted on it.
     pub growth: u64,
+    /// The release state the source build reports on the backup, absent in
+    /// journals written before it existed and for a roster that cannot activate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseState>,
 }
 
 /// A backup a restore can return to, written next to the backup generations.
@@ -389,6 +401,10 @@ pub struct StartReport {
     /// Messages the live set served after that cutoff.
     #[serde(default)]
     pub additional_messages: usize,
+    /// The release state the started set reports, absent in journals written
+    /// before it existed and for a roster that cannot activate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseState>,
 }
 
 /// What a restore swapped.
@@ -622,6 +638,11 @@ pub trait RestartExecutor: Send {
     ) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// The release state on the metadata primary of the slots still running.
+    async fn release_state(
+        &mut self,
+        plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError>;
     /// Every process using the data directory of `slot`.
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError>;
     /// Observe occupants against the launch pinned for this step.
@@ -699,6 +720,12 @@ pub trait RestartExecutor: Send {
     ) -> Result<String, ExecutorError>;
     /// Bring every local selector in line with `selection`.
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError>;
+    /// Compare the local selectors and disks with `selection`, or the lack of
+    /// one, without writing anything. Reports the first contradiction found.
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError>;
     /// Start `slot` with `build` once its selector and disk match `selection`.
     async fn start(
         &mut self,
@@ -736,6 +763,8 @@ struct RunState {
     reconciled: bool,
     retried: BTreeSet<NodeSlot>,
     first_stop_checked: bool,
+    preflighted: BTreeSet<NodeSlot>,
+    verified: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1013,7 +1042,6 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     pub async fn run(&mut self) -> Result<RunOutcome, RestartError> {
         let mut cleared = false;
         let mut run = RunState::default();
-        let mut verified_this_run = false;
         loop {
             let state = self.journal.state();
             let plan = state.open_plan().ok_or(RestartError::NoOpenPlan)?.clone();
@@ -1024,12 +1052,12 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 continue;
             }
             if let Some(intent) = plan.outstanding().cloned() {
-                verified_this_run = self.continue_step(&plan, &intent, &mut run).await?;
+                run.verified = self.continue_step(&plan, &intent, &mut run).await?;
                 continue;
             }
             let selection = self.journal.state().selection.clone();
             let assessed = self.journal.state().assessment;
-            match self.next_action(&plan, selection.as_ref(), assessed, verified_this_run)? {
+            match self.next_action(&plan, selection.as_ref(), assessed, &run)? {
                 Action::Select(selection) => {
                     if !plan.cancel_requested
                         && let Some(backup) = Progress::of(&plan).backup
@@ -1043,6 +1071,15 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                                 error.to_string(),
                             ),
                         )?;
+                        continue;
+                    }
+                    // Read the selectors before every choice is recorded, even
+                    // when the journal already holds one, so a contradiction
+                    // halts without appending a selection reconcile would
+                    // reject. A target selection recorded before that check
+                    // would block cancel with CancelAfterSelection.
+                    if let Err(error) = self.executor.inspect_selectors(Some(&selection)).await {
+                        self.halt(plan.generation, unresolved_selection(error.to_string()))?;
                         continue;
                     }
                     self.select(plan.generation, selection.clone())?;
@@ -1076,8 +1113,14 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     return Ok(RunOutcome::Completed(report));
                 }
                 Action::ApplyCancel => {
-                    if !verified_this_run
-                        && selection.is_some()
+                    // Reconcile only this plan's own selection. A prior plan's
+                    // selection, left in the journal when this one halted before
+                    // recording its own, is not ours to reconcile, and a
+                    // contradiction in it would halt the cancel for good.
+                    if !run.verified
+                        && selection
+                            .as_ref()
+                            .is_some_and(|current| current.plan == plan.generation)
                         && !self.reconcile(&plan, selection.as_ref()).await?
                     {
                         continue;
@@ -1107,7 +1150,10 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         plan: &PlanState<CoordinatedPlan>,
         cleared: &mut bool,
     ) -> Result<bool, RestartError> {
+        // A restore discards the live disk, so proving its history before the
+        // swap can never pass for a damaged copy and would halt the plan for good.
         if !plan.cancel_requested
+            && plan.plan.kind != CoordinatedKind::Restore
             && let Some(step) = plan.steps.last()
             && let Some(StepOutcome::Stopped { forced, reconciled }) = &step.outcome
             && (*forced != Some(false) || *reconciled)
@@ -1180,6 +1226,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             .open_plan()
             .and_then(|current| current.steps.last())
             .and_then(|step| step.outcome.as_ref());
+        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { .. })) = outcome {
+            let _: bool = run.preflighted.insert(intent.target.slot);
+        }
         if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Exited { slot, .. })) = outcome
             && !run.retried.insert(*slot)
         {
@@ -1209,7 +1258,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         plan: &PlanState<CoordinatedPlan>,
         selection: Option<&Selection>,
         assessed: Option<Digest>,
-        verified_this_run: bool,
+        run: &RunState,
     ) -> Result<Action, RestartError> {
         let progress = Progress::of(plan);
         let coordinated = &plan.plan;
@@ -1227,7 +1276,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 selection,
                 &baseline,
                 lowest,
-                verified_this_run,
+                run.verified,
             ));
         }
         if coordinated.kind == CoordinatedKind::Restart
@@ -1259,17 +1308,13 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 let Some(rehearsal) = &progress.rehearsal else {
                     return Ok(set_step(CoordinatedEffect::RehearseSet));
                 };
+                if let Some(recovery) = activation::rehearsed_release(coordinated, rehearsal) {
+                    return Ok(Action::Halt(recovery));
+                }
                 if let Some(action) = self.reassess(plan, backup, rehearsal, assessed)? {
                     return Ok(action);
                 }
-                if let Some(slot) = coordinated
-                    .slots
-                    .keys()
-                    .find(|slot| !progress.preflighted.contains(slot))
-                {
-                    return Ok(Action::preflight(*slot, coordinated.target.digest));
-                }
-                if let Some(action) = preflight::refusal(plan) {
+                if let Some(action) = preflight::next(plan, &progress, &run.preflighted) {
                     return Ok(action);
                 }
                 planned_selection(plan, selection, BuildChoice::Target)
@@ -1302,7 +1347,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         {
             return Ok(Action::start(*slot, coordinated.target.digest));
         }
-        Ok(if verified_this_run {
+        Ok(if run.verified {
             Action::Finish
         } else {
             set_step(CoordinatedEffect::VerifySet {
@@ -1397,7 +1442,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         };
         let outcome = match intent.effect {
             IntendedEffect::Coordinated(_) if withheld => Ok(StepOutcome::Withheld {
-                reason: WithheldReason::Refused,
+                reason: WithheldReason::Cancelled,
                 detail: "the plan was cancelled before the step took effect".to_owned(),
             }),
             IntendedEffect::StopProcess => {
@@ -1505,7 +1550,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         }
         if plan.cancel_requested && prepared && occupants.as_slice() == [*process] {
             return Ok(Some(StepOutcome::Withheld {
-                reason: WithheldReason::Refused,
+                reason: WithheldReason::Cancelled,
                 detail: "cancelled before stop dispatch was authorized".to_owned(),
             }));
         }
@@ -1537,6 +1582,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 reconciled: true,
             }));
         }
+        self.check_release(plan, slot).await?;
         if !first_stop_checked
             && plan.plan.kind == CoordinatedKind::Restart
             && Progress::of(plan).stopped.is_empty()
@@ -1971,6 +2017,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             && plan.plan.kind == CoordinatedKind::Restart
             && Progress::of(plan).stopped.is_empty()
         {
+            if let Err(recovery) = self.check_release(plan, slot).await {
+                return self.halt(plan.generation, recovery);
+            }
             if let Err(error) = self
                 .executor
                 .prepare_rehearsal(&plan.plan, plan.generation)
@@ -1979,6 +2028,26 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 return self.halt(plan.generation, stop_failed(slot, &error));
             }
             run.first_stop_checked = true;
+        }
+        // A restore records its selection only after the swap, so read the
+        // selectors before its first disruption, whether that stops a live
+        // voter or swaps straight into disks that are already down, to refuse a
+        // conflict while every voter still serves. With no voter left to stop,
+        // the plan jumps to RestoreSet, so that step guards the check too.
+        let progress = Progress::of(plan);
+        if plan.plan.kind == CoordinatedKind::Restore
+            && progress.stopped.is_empty()
+            && progress.restored.is_none()
+            && matches!(
+                effect,
+                IntendedEffect::StopProcess
+                    | IntendedEffect::Coordinated(CoordinatedEffect::RestoreSet { .. })
+            )
+        {
+            let selection = self.journal.state().selection.clone();
+            if let Err(error) = self.executor.inspect_selectors(selection.as_ref()).await {
+                return self.halt(plan.generation, unresolved_selection(error.to_string()));
+            }
         }
         let disk = plan
             .plan
@@ -2574,6 +2643,15 @@ fn stop_failed(slot: NodeSlot, error: &ExecutorError) -> RecoveryRequired {
         cause: RecoveryCause::StopNotSafe,
         choice: RecoveryChoice::FixThenResume,
         detail: error.to_string(),
+    }
+}
+
+const fn unresolved_selection(detail: String) -> RecoveryRequired {
+    RecoveryRequired {
+        slot: None,
+        cause: RecoveryCause::SelectionUnresolved,
+        choice: RecoveryChoice::ReconcileSelectionThenResume,
+        detail,
     }
 }
 

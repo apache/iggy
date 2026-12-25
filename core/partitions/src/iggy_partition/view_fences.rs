@@ -127,7 +127,10 @@ where
     }
 
     /// The held prefix finds replication gaps. The received prefix inside it
-    /// follows the same per-operation durability contract as prepare acks.
+    /// follows the same per-operation durability contract as prepare acks,
+    /// also below the commit point: a backup applies a committed op its WAL
+    /// has not synced, and a primary that counted it would keep a copy that
+    /// cannot persist in sync.
     #[must_use]
     pub fn replication_progress(&self) -> Option<consensus::BackupPrefix> {
         if self.consensus.needs_superblock_persist() || !self.can_report_progress() {
@@ -162,9 +165,12 @@ where
             }
             held = next;
         }
+        let received = received.unwrap_or(held);
         Some(consensus::BackupPrefix {
             held_op: held,
-            received_op: received.unwrap_or(held),
+            received_op: self
+                .synced_required_through()
+                .map_or(received, |synced| received.min(synced)),
         })
     }
 

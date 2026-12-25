@@ -375,7 +375,9 @@ pub(in crate::http) enum PartitionHop {
 enum HopRefusal {
     /// No valid proof, or no key on this node to check one with.
     Unproven(UnprovenRelay),
-    /// A route under a valid proof that does not parse.
+    /// A route under a valid proof that does not parse. A proof verifies but the
+    /// route carries another field count, which points to a relaying node of
+    /// another build, not to a client error, so the answer is retryable.
     MalformedRoute,
 }
 
@@ -383,7 +385,9 @@ impl IntoResponse for HopRefusal {
     fn into_response(self) -> Response {
         match self {
             Self::Unproven(unproven) => unproven_relay(unproven),
-            Self::MalformedRoute => CustomError::from(IggyError::InvalidCommand).into_response(),
+            Self::MalformedRoute => {
+                CustomError::from(IggyError::TransientNotAccepted).into_response()
+            }
         }
     }
 }
@@ -1598,8 +1602,8 @@ fn primary_authority(state: &HttpInner) -> Option<Rc<HttpPeer>> {
 /// Read the relay marker and the partition route of a request. Only a marked
 /// request carries a route, and only with a cluster node's proof, valid at
 /// `now`: a client can neither take a hop-target slot nor choose the metadata
-/// op a hold waits for. A malformed route under a valid proof is the caller's
-/// error.
+/// op a hold waits for. A malformed route under a valid proof is answered as
+/// retryable, because it points to a relaying node of another build.
 fn partition_hop(
     request: &Request,
     relay_key: Option<&RelayKey>,

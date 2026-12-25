@@ -15,12 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::observation::set_release_state;
 use super::{
-    DATA_PATH_VARIABLE, Ledger, LedgerCheck, LocalRestartExecutor, MetadataPosition, Observation,
-    Observations, clone_preflight,
+    DATA_PATH_VARIABLE, IdentityProof, Ledger, LedgerCheck, LocalRestartExecutor, MetadataPosition,
+    Observation, Observations, PinnedBuild, clone_preflight,
 };
+use crate::catalog::{candidate_identity, historical_identities};
+use crate::cluster_control::ClusterControl;
 use crate::cluster_control::fake::FakeWorld;
 use crate::ids::NodeSlot;
+use crate::release::ReleaseKey;
 use crate::supervisor::{ProcessIdentity, SlotLaunch, Supervisor, digest_file};
 use std::collections::BTreeMap;
 use std::fs;
@@ -69,6 +73,14 @@ async fn given_a_slot_that_regresses_after_a_good_pass_when_observing_the_set_sh
     let mut observed = Observations::default();
     observed.existing.extend(processes.keys().copied());
     let world = FakeWorld::new(3, executable, BTreeMap::new());
+    let release = world.state().release;
+    let build = PinnedBuild {
+        executable: PathBuf::from(SHELL),
+        digest: executable,
+        identity: candidate_identity().expect("candidate"),
+        proof: IdentityProof::Reported,
+        configuration: None,
+    };
     let mut passes = Vec::new();
 
     for untrusted_log in [0, 1, 0] {
@@ -82,13 +94,14 @@ async fn given_a_slot_that_regresses_after_a_good_pass_when_observing_the_set_sh
             &world,
             &mut supervisor,
             &launches,
-            0,
+            &build,
             &processes,
             &observed,
         )
         .await;
         passes.push(match observation {
-            Ok(()) => "ready".to_owned(),
+            Ok(Some(read)) if read == release => "ready".to_owned(),
+            Ok(read) => format!("ready with release {read:?}"),
             Err(Observation::Pending(detail)) => format!("pending: {detail}"),
             Err(Observation::Fatal(detail)) => format!("fatal: {detail}"),
         });
@@ -105,6 +118,55 @@ async fn given_a_slot_that_regresses_after_a_good_pass_when_observing_the_set_sh
         "{passes:?}"
     );
     assert_eq!(passes[2], "ready", "{passes:?}");
+}
+
+#[tokio::test]
+async fn given_voters_on_bound_disks_when_reading_the_release_state_of_a_started_set_should_read_it_only_from_revision_18()
+ {
+    let executable = digest_file(Path::new(SHELL)).expect("digest");
+    let world = FakeWorld::new(3, executable, BTreeMap::new());
+    let members = world.members().await.expect("members");
+    assert!(members.members.iter().all(|member| member.disk.0 != 0));
+    let release = world.state().release;
+    let catalog = historical_identities().expect("catalog");
+    let line = |server: &str, wire| {
+        let key = ReleaseKey::parse(server, wire).expect("release key");
+        catalog
+            .iter()
+            .find(|identity| identity.key == key)
+            .cloned()
+            .expect("catalog line")
+    };
+    let builds = [
+        (line("0.10.1-edge.4", 15), IdentityProof::Declared, None),
+        (line("0.10.1-edge.4", 16), IdentityProof::Declared, None),
+        (line("0.10.1-edge.10", 17), IdentityProof::Declared, None),
+        (
+            line("0.10.1-edge.11", 18),
+            IdentityProof::Declared,
+            Some(release),
+        ),
+        (
+            candidate_identity().expect("candidate"),
+            IdentityProof::Reported,
+            Some(release),
+        ),
+    ];
+
+    for (identity, proof, expected) in builds {
+        let key = identity.key.clone();
+        let build = PinnedBuild {
+            executable: PathBuf::from(SHELL),
+            digest: executable,
+            identity,
+            proof,
+            configuration: None,
+        };
+        let read = set_release_state(&world, &build, &members)
+            .await
+            .expect("release state");
+        assert_eq!(read, expected, "{key:?}");
+    }
 }
 
 #[tokio::test]

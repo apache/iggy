@@ -32,7 +32,9 @@ use super::{
     RestartExecutor, RestoreOutcome, StartReport, recovery_point, recovery_record_path,
 };
 use crate::assessment::{DeploymentObservation, VolumeCapacity};
-use crate::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
+use crate::cluster_control::{
+    ClusterControl, ClusterEndpoint, Credentials, ReleaseState, SdkClusterControl,
+};
 use crate::deployment::TlsSettings;
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{IntendedEffect, PlanState};
@@ -128,6 +130,14 @@ enum LedgerCheck<'ledger> {
     Stable,
     Exact(&'ledger Ledger),
     Prefix(&'ledger Ledger, &'ledger BTreeMap<NodeSlot, PlannedSlot>),
+}
+
+/// What one boot of isolated clones proved.
+struct CloneRun {
+    served: Ledger,
+    metadata: MetadataPosition,
+    growth: u64,
+    release: Option<ReleaseState>,
 }
 
 impl LocalRestartExecutor {
@@ -595,7 +605,7 @@ impl LocalRestartExecutor {
         backup: &BackupRecord,
         root: &Path,
         check: LedgerCheck<'_>,
-    ) -> Result<(Ledger, MetadataPosition, u64), ExecutorError> {
+    ) -> Result<CloneRun, ExecutorError> {
         for attempt in 1..=REHEARSAL_ATTEMPTS {
             let result = self.boot_clones(plan, build, backup, root, check).await;
             let collision = result.is_err()
@@ -633,7 +643,7 @@ impl LocalRestartExecutor {
         backup: &BackupRecord,
         root: &Path,
         check: LedgerCheck<'_>,
-    ) -> Result<(Ledger, MetadataPosition, u64), ExecutorError> {
+    ) -> Result<CloneRun, ExecutorError> {
         let templates = clone_launches(&self.settings.launches, build, root)?;
         let reserve = plan
             .backup
@@ -701,7 +711,7 @@ impl LocalRestartExecutor {
             )
             .await;
         isolated.stop_clones(&mut supervisor).await?;
-        let (served, _) = result?;
+        let (served, _, release) = result?;
         let mut growth = 0;
         for launch in &launches {
             let before = backup.slots.get(&launch.slot).map_or(0, |copy| copy.bytes);
@@ -712,7 +722,12 @@ impl LocalRestartExecutor {
             let after = staging::tree_bytes(&root.join(format!("store-{index}")))?;
             growth = growth.max(after.saturating_sub(store.bytes));
         }
-        Ok((served, metadata, growth))
+        Ok(CloneRun {
+            served,
+            metadata,
+            growth,
+            release,
+        })
     }
 
     /// Wait until every process serves, logged the build's wire revision and
@@ -725,9 +740,8 @@ impl LocalRestartExecutor {
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
         canaries: &[Canary],
         check: LedgerCheck<'_>,
-    ) -> Result<(Ledger, usize), ExecutorError> {
+    ) -> Result<(Ledger, usize, Option<ReleaseState>), ExecutorError> {
         let deadline = Instant::now() + self.settings.boot_budget;
-        let wire = build.identity.key.wire.0;
         let mut previous = None;
         let mut last_failure = String::from("nothing was observed");
         let mut observed = Observations::default();
@@ -751,14 +765,17 @@ impl LocalRestartExecutor {
                 ) {
                     Ok(control) => {
                         Self::observe_set(
-                            &control, supervisor, launches, wire, processes, &observed,
+                            &control, supervisor, launches, build, processes, &observed,
                         )
                         .await
                     }
                     Err(error) => Err(Observation::Pending(error.to_string())),
                 };
                 let result = match observation {
-                    Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
+                    Ok(release) => {
+                        observed.release = release;
+                        self.read_ledger(canaries, &mut observed, check).await
+                    }
                     Err(error) => Err(error),
                 };
                 if Instant::now() >= deadline {
@@ -768,7 +785,8 @@ impl LocalRestartExecutor {
                     Ok(additional) => {
                         let count = message_count(&observed.sample);
                         if !matches!(check, LedgerCheck::Stable) || previous == Some(count) {
-                            break Ok((std::mem::take(&mut observed.sample), additional));
+                            let sample = std::mem::take(&mut observed.sample);
+                            break Ok((sample, additional, observed.release));
                         }
                         previous = Some(count);
                     }
@@ -794,10 +812,11 @@ impl LocalRestartExecutor {
         control: &impl ClusterControl,
         supervisor: &mut Supervisor,
         launches: &[SlotLaunch],
-        wire: u32,
+        build: &PinnedBuild,
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
         observed: &Observations,
-    ) -> Result<(), Observation> {
+    ) -> Result<Option<ReleaseState>, Observation> {
+        let wire = build.identity.key.wire.0;
         let pending =
             |error: crate::cluster_control::ControlError| Observation::Pending(error.to_string());
         let members = control.members().await.map_err(pending)?;
@@ -845,12 +864,15 @@ impl LocalRestartExecutor {
                 )));
             }
         }
+        let release = observation::set_release_state(control, build, &members)
+            .await
+            .map_err(pending)?;
         if !members.primary || control.members().await.map_err(pending)? != members {
             return Err(Observation::Pending(
                 "metadata leadership or membership changed during verification".into(),
             ));
         }
-        Ok(())
+        Ok(release)
     }
 
     async fn stop_clones(&self, supervisor: &mut Supervisor) -> Result<(), ExecutorError> {
@@ -1017,6 +1039,31 @@ impl RestartExecutor for LocalRestartExecutor {
         }
         Ok(())
     }
+    async fn release_state(
+        &mut self,
+        plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError> {
+        let lifetime = plan
+            .assessment
+            .as_ref()
+            .ok_or_else(|| unavailable("no restart assessment".into()))?
+            .observation
+            .lifetime;
+        // The metadata primary may have stopped with the previous slot, so
+        // wait for the remaining voters to elect another.
+        let deadline = Instant::now() + self.settings.boot_budget;
+        loop {
+            match self.live_release_state(lifetime, &plan.source).await {
+                Ok(state) => return Ok(state),
+                Err(RestartError::Request(error)) if Instant::now() < deadline => {
+                    tracing::debug!("The release state cannot be read yet: {error}");
+                    sleep(self.settings.poll_interval).await;
+                }
+                Err(error) => return Err(unavailable(error.to_string())),
+            }
+        }
+    }
+
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
         Ok(self.control.occupants(slot)?)
     }
@@ -1209,7 +1256,12 @@ impl RestartExecutor for LocalRestartExecutor {
         let source_root = root.join("source");
         let target_root = root.join("target");
         self.clear_clones(plan, generation).await?;
-        let (cutoff, metadata, _source_growth) = self
+        let CloneRun {
+            served: cutoff,
+            metadata,
+            release,
+            ..
+        } = self
             .rehearse_build(
                 plan,
                 &plan.source,
@@ -1233,7 +1285,7 @@ impl RestartExecutor for LocalRestartExecutor {
             ));
         }
 
-        let (_, _, growth) = self
+        let CloneRun { growth, .. } = self
             .rehearse_build(
                 plan,
                 &plan.target,
@@ -1258,6 +1310,7 @@ impl RestartExecutor for LocalRestartExecutor {
             cutoff,
             metadata,
             growth,
+            release,
         })
     }
 
@@ -1313,6 +1366,19 @@ impl RestartExecutor for LocalRestartExecutor {
         selection::reconcile(Some(selection), &directories, &mut FileSelectors)
     }
 
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let directories = self
+            .settings
+            .launches
+            .iter()
+            .map(|launch| (launch.slot, launch.data_directory.clone()))
+            .collect();
+        selection::inspect(selection, &directories, &mut FileSelectors)
+    }
+
     async fn start(
         &mut self,
         slot: NodeSlot,
@@ -1361,7 +1427,7 @@ impl RestartExecutor for LocalRestartExecutor {
         }
         let launches = launches_for(&self.settings.launches, build);
         let mut supervisor = Supervisor::new(launches.clone())?;
-        let (_, additional_messages) = self
+        let (_, additional_messages, release) = self
             .await_set(
                 &mut supervisor,
                 &launches,
@@ -1376,6 +1442,7 @@ impl RestartExecutor for LocalRestartExecutor {
             wire: build.identity.key.wire.0,
             additional_messages,
             ledger: expected.clone(),
+            release,
         })
     }
 
