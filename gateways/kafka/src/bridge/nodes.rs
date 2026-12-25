@@ -23,8 +23,8 @@
 //! address is down, so a new client also tries the nodes of the last roster that the bridge read.
 //! That roster comes from the cluster itself, so a new client never reaches another cluster.
 //!
-//! The roster also names the metadata primary. It knows every user, so it confirms a SASL login
-//! that another node refused.
+//! The roster also names the metadata primary. It knows every user, so it is the first node that a
+//! SASL login asks after another node refused.
 //!
 //! With the roster, the bridge reads the size of the cluster and the replication factor that Iggy
 //! gives a topic by default. Kafka requests that create topics report both.
@@ -61,6 +61,17 @@ struct Known {
     default_replication_factor: Option<u32>,
     /// Until when each address that a dial could not reach stays at the back.
     unreachable: HashMap<String, Instant>,
+}
+
+/// The nodes to ask after another node refused a sign-in. See [`KnownNodes::second_opinion`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct SecondOpinion {
+    /// The TCP address of each node, in the order to ask them.
+    pub nodes: Vec<String>,
+    /// How many of `nodes` have to refuse the sign-in too: one, or two when the roster does not
+    /// list the address that refused it. Such an address, for example a load balancer, can lead to
+    /// any of `nodes`, so its refusal does not count beside theirs.
+    pub refusals_needed: usize,
 }
 
 impl KnownNodes {
@@ -129,27 +140,34 @@ impl KnownNodes {
         reachable
     }
 
-    /// The node to ask next after the one at `refusing` refused a sign-in: the metadata primary,
-    /// else the first other node of the dial order. An address that a dial could not reach lately
-    /// comes last. `None` when no other node is known, as in a cluster of one node.
+    /// Who can confirm that the node at `refusing` was right to refuse a sign-in: every other node
+    /// of the roster, the metadata primary first. An address that a dial could not reach lately
+    /// comes last. `None` without a roster of several nodes, so that refusal decides alone.
     #[must_use]
-    pub fn second_opinion(&self, configured: &str, refusing: &str) -> Option<String> {
-        // The roster can name the only node by another address than the configured one.
-        if self.node_count() == Some(1) {
+    pub fn second_opinion(&self, refusing: &str) -> Option<SecondOpinion> {
+        let known = self.known();
+        if known.node_count < 2 {
             return None;
         }
-        let order = self.dial_order(configured);
-        let known = self.known();
-        order
-            .into_iter()
-            .filter(|address| !same_address(address, refusing))
-            .min_by_key(|address| (known.is_unreachable(address), !known.is_primary(address)))
-    }
-
-    /// Whether the last roster named the node at `address` as the metadata primary.
-    #[must_use]
-    pub fn is_primary(&self, address: &str) -> bool {
-        self.known().is_primary(address)
+        let mut nodes: Vec<String> = Vec::with_capacity(known.roster.len());
+        for address in &known.roster {
+            let taken = |other: &str| same_address(other, address);
+            if !taken(refusing) && !nodes.iter().any(|node| taken(node)) {
+                nodes.push(address.clone());
+            }
+        }
+        nodes.sort_by_cached_key(|address| {
+            (known.is_unreachable(address), !known.is_primary(address))
+        });
+        let is_listed = known
+            .roster
+            .iter()
+            .any(|address| same_address(address, refusing));
+        drop(known);
+        Some(SecondOpinion {
+            nodes,
+            refusals_needed: if is_listed { 1 } else { 2 },
+        })
     }
 
     /// Moves `address` to the back of the dial order for a while.
@@ -331,6 +349,13 @@ mod tests {
         );
     }
 
+    fn asking(nodes: &[&str], refusals_needed: usize) -> SecondOpinion {
+        SecondOpinion {
+            nodes: nodes.iter().map(|node| (*node).to_string()).collect(),
+            refusals_needed,
+        }
+    }
+
     /// Three nodes, and the second one is the metadata primary.
     fn led_by_the_second() -> KnownNodes {
         let known = KnownNodes::default();
@@ -349,11 +374,9 @@ mod tests {
         let known = led_by_the_second();
 
         assert_eq!(
-            known.second_opinion("10.0.0.3:8090", "10.0.0.3:8090"),
-            Some("10.0.0.2:8090".to_string())
+            known.second_opinion("10.0.0.3:8090"),
+            Some(asking(&["10.0.0.2:8090", "10.0.0.1:8090"], 1))
         );
-        assert!(known.is_primary("10.0.0.2:8090"));
-        assert!(!known.is_primary("10.0.0.3:8090"));
     }
 
     #[test]
@@ -361,8 +384,53 @@ mod tests {
         let known = led_by_the_second();
 
         assert_eq!(
-            known.second_opinion("10.0.0.2:8090", "10.0.0.2:8090"),
-            Some("10.0.0.1:8090".to_string())
+            known.second_opinion("10.0.0.2:8090"),
+            Some(asking(&["10.0.0.1:8090", "10.0.0.3:8090"], 1))
+        );
+    }
+
+    /// A load balancer can lead to any node, so its refusal can come from one of the three.
+    #[test]
+    fn given_an_address_outside_the_roster_when_it_refuses_should_need_two_nodes_of_the_roster() {
+        let known = led_by_the_second();
+
+        assert_eq!(
+            known.second_opinion("iggy.internal:8090"),
+            Some(asking(
+                &["10.0.0.2:8090", "10.0.0.1:8090", "10.0.0.3:8090"],
+                2
+            ))
+        );
+    }
+
+    /// The second node has no address that a client can dial, so nothing confirms the refusal.
+    #[test]
+    fn given_one_node_that_can_be_dialed_when_it_refuses_should_name_no_node_to_confirm_it() {
+        let known = KnownNodes::default();
+        known.learn(&roster(vec![
+            node(0, "10.0.0.1", 8090),
+            node(1, "0.0.0.0", 8090),
+        ]));
+
+        assert_eq!(known.second_opinion("10.0.0.1:8090"), Some(asking(&[], 1)));
+        assert_eq!(
+            known.second_opinion("iggy.internal:8090"),
+            Some(asking(&["10.0.0.1:8090"], 2))
+        );
+    }
+
+    #[test]
+    fn given_two_nodes_that_advertise_one_address_when_another_is_asked_should_take_it_once() {
+        let known = KnownNodes::default();
+        known.learn(&roster(vec![
+            node(0, "10.0.0.1", 8090),
+            node(1, "10.0.0.2", 8090),
+            node(2, "10.0.0.2", 8090),
+        ]));
+
+        assert_eq!(
+            known.second_opinion("iggy.internal:8090"),
+            Some(asking(&["10.0.0.1:8090", "10.0.0.2:8090"], 2))
         );
     }
 
@@ -372,13 +440,13 @@ mod tests {
         known.mark_unreachable("10.0.0.2:8090");
 
         assert_eq!(
-            known.second_opinion("10.0.0.1:8090", "10.0.0.1:8090"),
-            Some("10.0.0.3:8090".to_string())
+            known.second_opinion("10.0.0.1:8090"),
+            Some(asking(&["10.0.0.3:8090", "10.0.0.2:8090"], 1))
         );
         known.mark_unreachable("10.0.0.3:8090");
         assert_eq!(
-            known.second_opinion("10.0.0.1:8090", "10.0.0.1:8090"),
-            Some("10.0.0.2:8090".to_string()),
+            known.second_opinion("10.0.0.1:8090"),
+            Some(asking(&["10.0.0.2:8090", "10.0.0.3:8090"], 1)),
             "with every other node out of reach, the primary can be back first"
         );
     }
@@ -386,11 +454,11 @@ mod tests {
     #[test]
     fn given_one_node_when_it_refuses_should_name_no_other() {
         let known = KnownNodes::default();
-        assert_eq!(known.second_opinion("iggy:8090", "iggy:8090"), None);
+        assert_eq!(known.second_opinion("iggy:8090"), None);
 
         known.learn(&roster(vec![node(0, "10.0.0.1", 8090)]));
         assert_eq!(
-            known.second_opinion("iggy:8090", "iggy:8090"),
+            known.second_opinion("iggy:8090"),
             None,
             "both addresses name the only node"
         );

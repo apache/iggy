@@ -32,13 +32,13 @@ use iggy::prelude::{
     AutoLogin, Client, Credentials, Identifier, IggyError, Permissions, TcpClient,
     TcpClientConfigBuilder, UserClient, UserInfoDetails, UserStatus,
 };
-use iggy_common::with_binary_deadline;
+use iggy_common::without_transient_retries;
 use tokio::sync::SemaphorePermit;
 use tokio::time::error::Elapsed;
 use tracing::{debug, warn};
 
 use crate::bridge::config::{DEFAULT_IGGY_ADDR, IggyTls};
-use crate::bridge::nodes::{KnownNodes, is_unreachable};
+use crate::bridge::nodes::{KnownNodes, SecondOpinion, is_unreachable};
 use crate::bridge::sign_ins::SignIns;
 use crate::protocol::acl::PrincipalPermissions;
 use crate::protocol::sasl::PlainCredentials;
@@ -65,12 +65,11 @@ pub use credential_cache::{CachedAuthenticator, DEFAULT_CREDENTIAL_CACHE_LIFETIM
 /// `docs/MANUAL_TESTING.md` were taken against one node and therefore never exercise that path.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a second node gets to confirm that the credentials are wrong.
+/// How long the other nodes of a cluster get together to confirm that the credentials are wrong.
 ///
-/// Much shorter than [`VERIFY_TIMEOUT`], because a wrong password can use all of it. With an
-/// external authentication service, only the metadata primary checks a user that Iggy does not
-/// know. Every other node then answers that the client has to try again, and the SDK does so until
-/// this time is up.
+/// Much shorter than [`VERIFY_TIMEOUT`], because a wrong password can use all of it while nodes are
+/// down, and the check holds a slot of the sign-in gate for that long. Each node gets an equal
+/// share of the time that is left, so one that does not answer leaves time for the next one.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Retries the dial makes before giving up, not the SDK's unlimited default.
@@ -206,7 +205,7 @@ fn throttle_key(peer: IpAddr) -> IpAddr {
 pub enum AuthError {
     /// Iggy rejected the credentials.
     Rejected,
-    /// One node rejected the credentials and no second node confirmed it, so that node can be
+    /// A node rejected the credentials and no two nodes of the cluster did, so that node can be
     /// behind the others. It counts as a failed login of the peer all the same: without that, a
     /// peer could guess passwords with no delay while a node is down.
     Unconfirmed,
@@ -344,9 +343,9 @@ pub trait PrincipalResolver: Send + Sync + std::fmt::Debug {
 ///
 /// Every verification opens its own connection, logs in, and shuts down again. That is one Argon2
 /// verify, one replicated `Register` and one replicated `Logout` per verification, which is the
-/// cost `docs/AUTHENTICATION.md` describes and does not hide. A refused login costs a second verify
-/// on another node instead. [`CachedAuthenticator`] in front of it keeps that to one verification
-/// per user while the change log shows no change of the user.
+/// cost `docs/AUTHENTICATION.md` describes and does not hide. In a cluster, a refused login costs
+/// one or two more verifies on other nodes instead. [`CachedAuthenticator`] in front of it keeps
+/// that to one verification per user while the change log shows no change of the user.
 #[derive(Debug)]
 pub struct IggyAuthenticator {
     address: String,
@@ -377,11 +376,6 @@ impl Attempt {
     /// Whether the node said that the credentials are wrong.
     const fn is_refused(&self) -> bool {
         matches!(&self.signed_in, Ok(Err(error)) if is_refusal(error))
-    }
-
-    /// Whether the node said that it cannot tell, and that the client has to try again.
-    const fn is_undecided(&self) -> bool {
-        matches!(&self.signed_in, Ok(Err(IggyError::TransientNotAccepted)))
     }
 }
 
@@ -494,46 +488,52 @@ impl IggyAuthenticator {
             .and_then(|config| TcpClient::create(Arc::new(config)))
     }
 
-    /// Checks `credentials` at the first node that answers. Its refusal counts only once a second
-    /// node confirms it: a node that is behind does not know a new user or password yet, and a
-    /// Kafka client gives up on a refusal.
+    /// Checks `credentials` at the first node that answers. In a cluster, a refusal counts only
+    /// once two nodes of the roster gave it: a node that is behind does not know a new user or
+    /// password yet, and a Kafka client gives up on a refusal.
     ///
-    /// The second node is the metadata primary, which knows every user. It is another node if the
-    /// primary itself refused, since the roster can be a minute old, and a primary that lost its
-    /// role can be behind too.
+    /// So the other nodes are asked in turn, the metadata primary first, because it knows every
+    /// user. Its refusal needs a second one too: the roster can be a minute old, and a primary that
+    /// lost its role can be behind.
     async fn check(&self, credentials: &PlainCredentials) -> Result<Attempt, AuthError> {
         let first = self.dial(credentials).await?;
         if !first.is_refused() {
             return Ok(first);
         }
-        let Some(other) = self.nodes.second_opinion(&self.address, &first.address) else {
+        let Some(SecondOpinion {
+            nodes,
+            mut refusals_needed,
+        }) = self.nodes.second_opinion(&first.address)
+        else {
             return Ok(first);
         };
-        // The deadline makes the SDK hand over the last answer of a node that cannot tell.
-        let second = with_binary_deadline(
-            tokio::time::Instant::now() + CONFIRM_TIMEOUT,
-            self.sign_in_at(other, credentials, CONFIRM_TIMEOUT),
-        )
-        .await?;
-        if second.is_refused() {
-            return Ok(second);
+        let until = tokio::time::Instant::now() + CONFIRM_TIMEOUT;
+        let mut nodes_left = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+        for address in nodes {
+            let share = until.duration_since(tokio::time::Instant::now()) / nodes_left;
+            nodes_left -= 1;
+            // A node that cannot tell asks the client to try again. Each retry would cost it
+            // another password hash, while the next node can answer at once.
+            let next =
+                without_transient_retries(self.sign_in_at(address, credentials, share)).await?;
+            if next.is_accepted() {
+                warn!(
+                    refused_by = %first.address,
+                    accepted_by = %next.address,
+                    "one Iggy node refused a login and another one accepted it: the first one can \
+                     be behind the others"
+                );
+                return Ok(next);
+            }
+            if next.is_refused() {
+                refusals_needed -= 1;
+                if refusals_needed == 0 {
+                    return Ok(next);
+                }
+            }
         }
-        if second.is_undecided() && self.nodes.is_primary(&first.address) {
-            return Ok(first);
-        }
-        let accepted = second.is_accepted();
-        warn!(
-            refused_by = %first.address,
-            asked_next = %second.address,
-            accepted,
-            "one Iggy node refused a login and the next one did not: the first one can be behind \
-             the others"
-        );
-        if accepted {
-            Ok(second)
-        } else {
-            Err(AuthError::Unconfirmed)
-        }
+        debug!(refused_by = %first.address, "no second Iggy node confirmed a refused login");
+        Err(AuthError::Unconfirmed)
     }
 
     /// Signs in to the configured node first, then the others, with `credentials`, until one
