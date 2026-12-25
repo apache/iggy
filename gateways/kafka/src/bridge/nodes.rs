@@ -36,6 +36,9 @@ use iggy::prelude::{ClusterMetadata, IggyError};
 /// How long an address that a dial could not reach stays at the back of the dial order.
 const UNREACHABLE_FOR: Duration = Duration::from_secs(30);
 
+/// The cluster name that a server without a cluster reports in its roster.
+const UNCLUSTERED_NAME: &str = "single-node";
+
 /// The nodes of the last roster that the bridge read. Clones share one list.
 #[derive(Debug, Clone, Default)]
 pub struct KnownNodes(Arc<Mutex<Known>>);
@@ -47,6 +50,8 @@ struct Known {
     /// How many nodes the last roster listed, the ones without an address among them. 0 until
     /// the bridge reads one.
     node_count: usize,
+    /// Whether the last roster came from a server without a cluster.
+    unclustered: bool,
     /// The replication factor Iggy gives a topic that names none, from its last answer.
     default_replication_factor: Option<u32>,
     /// Until when each address that a dial could not reach stays at the back.
@@ -65,12 +70,21 @@ impl KnownNodes {
         let mut known = self.known();
         known.roster = roster;
         known.node_count = metadata.nodes.len();
+        known.unclustered = metadata.nodes.len() == 1 && metadata.name == UNCLUSTERED_NAME;
     }
 
     /// How many nodes the last roster listed, or `None` before the bridge reads one.
     #[must_use]
     pub fn node_count(&self) -> Option<usize> {
         Some(self.known().node_count).filter(|count| *count > 0)
+    }
+
+    /// Whether Iggy runs without a cluster, so one node takes every write. `false` before the
+    /// bridge reads a roster. Also `false` for a cluster of one node, because it can grow long
+    /// before the bridge reads the next roster.
+    #[must_use]
+    pub fn is_unclustered(&self) -> bool {
+        self.known().unclustered
     }
 
     /// Records the replication factor Iggy gives a topic that names none.
@@ -227,6 +241,23 @@ mod tests {
     #[test]
     fn given_no_roster_yet_should_know_no_node_count() {
         assert_eq!(KnownNodes::default().node_count(), None);
+        assert!(!KnownNodes::default().is_unclustered());
+    }
+
+    #[test]
+    fn given_one_node_when_learning_should_tell_a_server_without_a_cluster_from_a_cluster() {
+        let known = KnownNodes::default();
+        let of_one = |name: &str| ClusterMetadata {
+            name: name.to_string(),
+            nodes: vec![node(0, "10.0.0.1", 8090)],
+        };
+
+        known.learn(&of_one(UNCLUSTERED_NAME));
+        assert!(known.is_unclustered());
+
+        known.learn(&of_one("iggy-cluster"));
+        assert!(!known.is_unclustered(), "a cluster of one node can grow");
+        assert_eq!(known.node_count(), Some(1));
     }
 
     #[test]

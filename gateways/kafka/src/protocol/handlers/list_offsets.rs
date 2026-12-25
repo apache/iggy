@@ -327,9 +327,9 @@ struct PendingLookup {
 /// the newest end. Everything else is left [`PartitionAnswer::Pending`] for
 /// [`Lookups::answer_pending`].
 ///
-/// The one node of a single-node Iggy serves the probe from the counters that its writes update.
-/// In a cluster, or before the bridge knows the nodes, the probe can be old. See
-/// [`IggyBridge::partition_end`].
+/// The node of an Iggy without a cluster serves the probe from the counters that its writes update.
+/// In a cluster, also one of a single node, or before the bridge knows the nodes, the probe can be
+/// old. See [`IggyBridge::partition_end`].
 async fn resolve_all_topics(
     bridge: &IggyBridge,
     loading: &Mutex<Spells>,
@@ -339,7 +339,7 @@ async fn resolve_all_topics(
     let (order, partitions_by_name) = group_requested_topics(requested_topics);
     let lookups =
         resolve_topic_lookups(bridge, loading, &order, &partitions_by_name, deadline).await;
-    let newest_ends = bridge.iggy_node_count() == Some(1);
+    let newest_ends = bridge.iggy_is_unclustered();
 
     requested_topics
         .iter()
@@ -584,9 +584,10 @@ impl Lookups<'_> {
                 slot,
                 topic,
                 ends_at,
+                PollKind::End,
                 |bridge, client, topic, deadline| async move {
                     bridge
-                        .partition_end(&client, &topic, partition, deadline)
+                        .partition_end(&client, &topic, partition, probed, deadline)
                         .await
                 },
             )
@@ -645,6 +646,7 @@ impl Lookups<'_> {
             slot,
             topic,
             ends_at,
+            PollKind::Read,
             |bridge, client, topic, deadline| async move {
                 bridge
                     .locate_record(&client, &topic, partition, lookup, deadline)
@@ -665,6 +667,7 @@ impl Lookups<'_> {
         slot: &LookupSlot,
         topic: &str,
         (partition, end): (u32, u64),
+        kind: PollKind,
         call: Call,
     ) -> LookupPoll<T>
     where
@@ -699,8 +702,7 @@ impl Lookups<'_> {
                 Err(BridgeError::Timeout) => None,
                 _ => Some(now.saturating_duration_since(asked)),
             };
-            let poll = PollKind::Read;
-            record_poll(&records, &topic, partition, poll, asked, answered, now);
+            record_poll(&records, &topic, partition, kind, asked, answered, now);
             Some(polled)
         });
         // A partition whose pages took long keeps its own time, so its record still comes.

@@ -514,6 +514,12 @@ impl IggyBridge {
         self.config.nodes.node_count()
     }
 
+    /// Whether Iggy runs without a cluster. See [`KnownNodes::is_unclustered`].
+    #[must_use]
+    pub(crate) fn iggy_is_unclustered(&self) -> bool {
+        self.config.nodes.is_unclustered()
+    }
+
     /// The replication factor Iggy gives a topic that names none, or `None` before the bridge
     /// reads it.
     #[must_use]

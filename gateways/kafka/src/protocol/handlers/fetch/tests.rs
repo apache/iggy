@@ -837,6 +837,32 @@ fn given_slow_pages_when_they_answer_should_give_the_next_poll_twice_their_time_
 }
 
 #[test]
+fn given_slow_pages_when_the_end_is_looked_up_should_leave_the_time_of_the_next_page_alone() {
+    let records = Mutex::default();
+    let start = Instant::now();
+    let took = Duration::from_secs(3);
+    let page = start + took;
+    report(&records, PollKind::Read, start, Some(took), page);
+    let slow = Admit::Poll(2 * took);
+
+    let answered = page + MILLI;
+    report(&records, PollKind::End, page, Some(MILLI), answered);
+    assert_eq!(admit(&records, "a", 0, answered), slow, "a fast answer");
+
+    let missed = answered + POLL_DEADLINE;
+    report(&records, PollKind::End, answered, None, missed);
+    let due = missed + recheck_pause(1);
+    assert_eq!(
+        admit(&records, "a", 0, due),
+        Admit::Stalled { recheck_due: true },
+        "no answer stalls the partition"
+    );
+    assert!(claim_recheck(&records, "a", 0, due));
+    report(&records, PollKind::Recheck, due, Some(MILLI), due + MILLI);
+    assert_eq!(admit(&records, "a", 0, due + MILLI), slow);
+}
+
+#[test]
 fn given_pages_that_miss_while_iggy_answers_when_re_checked_should_double_their_time_up_to_the_cap()
 {
     let records = Mutex::default();
