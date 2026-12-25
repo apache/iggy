@@ -25,6 +25,7 @@ use super::*;
 use crate::geo_commits::COMMIT_HOLD_TIMEOUT;
 use crate::geo_link_positions::LinkPositions;
 use crate::geo_positions::GeoPositionSettings;
+use crate::shards_table::PartitionShards;
 use crate::{ShardMesh, shard_mesh_channels};
 use consensus::build_reply_message_with;
 use iggy_common::{GeoMode, TopicType};
@@ -50,20 +51,35 @@ const CREATED_REVISION: u64 = 1;
 /// checkpoint holds it.
 fn partition_shard() -> (IoTestShard, ShardMesh) {
     let bus = Rc::new(IggyMessageBus::new(0));
-    let mut mesh = shard_mesh_channels(SHARDS, 64, 64);
-    let owner = test_owner_in_node(&bus, (PARTITION_SHARD, true), &mut mesh, |inner| {
-        let topic = &mut inner
-            .items
-            .make_mut(0, WITHOUT_OP)
-            .expect("the stream")
-            .topics[0];
-        topic.resolved.topic_type = TopicType::Geo;
-        topic.resolved.geo_mode = Some(GeoMode::Geo);
-        topic.consumer_groups.insert(
-            u64::from(GROUP),
-            Box::new(ConsumerGroup::new(u64::from(GROUP), Arc::from("billing"))),
-        );
-    });
+    let (mut owner, _) = test_owner_with_slots(
+        &bus,
+        None,
+        (None, None),
+        |inner| {
+            let topic = &mut inner
+                .items
+                .make_mut(0, WITHOUT_OP)
+                .expect("the stream")
+                .topics[0];
+            topic.resolved.topic_type = TopicType::Geo;
+            topic.resolved.geo_mode = Some(GeoMode::Geo);
+            topic.consumer_groups.insert(
+                u64::from(GROUP),
+                Box::new(ConsumerGroup::new(u64::from(GROUP), Arc::from("billing"))),
+            );
+        },
+        Some((
+            ShardId::new(PARTITION_SHARD),
+            partitions::TransferSlots::new(1),
+        )),
+    );
+    let (senders, mut inboxes, mut reply_inboxes) = shard_mesh_channels(SHARDS, 64, 64);
+    let own = usize::from(PARTITION_SHARD);
+    owner.id = PARTITION_SHARD;
+    owner.senders = senders.clone();
+    owner.partition_shards = PartitionShards::new(SHARDS, true);
+    owner.inbox = inboxes[own].take().expect("the shard's inbox");
+    owner.reply_inbox = reply_inboxes[own].take().expect("the shard's reply inbox");
     {
         let partitions = owner.plane.partitions();
         let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
@@ -83,7 +99,7 @@ fn partition_shard() -> (IoTestShard, ShardMesh) {
         InlineTierExecutor::new(MemoryStore::new()),
         layout(),
     )) as Rc<dyn TopicObjects>));
-    (owner, mesh)
+    (owner, (senders, inboxes, reply_inboxes))
 }
 
 #[compio::test]
