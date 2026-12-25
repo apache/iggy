@@ -107,7 +107,7 @@ use journal::superblock::SuperblockContents;
 use message_bus::{BusMessage, ConnectionLostFn, JoinHandle, ReplicaForwardFn, SendError};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Frozen;
-use server_common::sharding::MAX_STREAMS;
+use server_common::sharding::{IggyNamespace, MAX_STREAMS};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -122,6 +122,7 @@ use std::time::{Duration, Instant};
 mod admission;
 mod checkpoint_jobs;
 mod commit_walk;
+mod durable_appends;
 mod logouts;
 mod placement;
 mod prepares;
@@ -131,6 +132,7 @@ mod segment_roots;
 mod segment_transfers;
 mod sessions;
 mod snapshots;
+mod stale_receivers;
 mod topic_options;
 mod transfers;
 
@@ -189,7 +191,7 @@ fn register_reply(client: u128, session: u64) -> Message<ReplyHeader> {
 
 /// No-op bus: `prepare_request` builds a prepare without ever sending, so
 /// every method is an unused stub.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct NoopBus;
 
 #[expect(
@@ -1214,6 +1216,7 @@ impl SegmentedCheckpoint {
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 op,
                 op,
+                0,
             )
             .await
     }
@@ -1752,6 +1755,7 @@ async fn install_offer(
             ClientTable::decode(table).unwrap(),
             table_entry.frontier,
             offer.commit_op,
+            0,
         )
         .await
 }

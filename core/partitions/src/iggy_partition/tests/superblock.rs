@@ -109,6 +109,76 @@ async fn pending_wal_acks_wait_for_the_superblock_prepass() {
 }
 
 #[compio::test]
+async fn given_a_primary_whose_view_is_not_durable_when_a_client_sends_should_refuse_until_it_is() {
+    let mut consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        IggyNamespace::new(1, 1, 0).inner(),
+        IggyMessageBus::new(0),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(3);
+    consensus.set_log_view(3);
+    consensus.init();
+    let partition: IggyPartition<_, RecordingSuperblock> = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    );
+    assert!(!partition.consensus().is_follower());
+    assert!(partition.consensus().needs_superblock_persist());
+    assert!(partition.refuses_requests());
+
+    assert!(partition.persist_superblock_if_needed().await);
+
+    assert!(!partition.refuses_requests());
+}
+
+#[compio::test]
+async fn given_a_queued_request_when_the_view_is_not_durable_should_not_promote_until_it_is() {
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        IggyNamespace::new(1, 1, 0).inner(),
+        IggyMessageBus::new(0),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut partition: IggyPartition<_, RecordingSuperblock> =
+        IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            IggyByteSize::from(1024 * 1024),
+        );
+    let mut request = checksumless_send_request(partition.namespace(), 1);
+    request.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
+        .copy_from_slice(&build_segment_record(partition.namespace(), 0));
+    let queued = consensus::RequestEntry::new(request);
+    assert!(partition.consensus.push_queued_request(queued).is_ok());
+    partition.consensus.set_view(3);
+    partition.consensus.set_log_view(3);
+    assert!(partition.consensus().is_primary() && partition.consensus().needs_superblock_persist());
+    assert!(
+        !partition.queued_requests_ready(),
+        "the IO lane must not schedule a queue drain while the view is not durable"
+    );
+
+    partition.drain_request_queue_into_prepares(1).await;
+    assert_eq!(
+        partition.consensus().request_queue_len(),
+        1,
+        "a queued request must stay queued while the view is not durable"
+    );
+
+    assert!(partition.persist_superblock_if_needed().await);
+    assert!(partition.queued_requests_ready());
+    partition.drain_request_queue_into_prepares(1).await;
+    assert_eq!(partition.consensus().request_queue_len(), 0);
+}
+
+#[compio::test]
 async fn pending_prepare_ack_uses_topic_durability_after_superblock_completion() {
     for durability in [
         iggy_common::Durability::Replicated,
