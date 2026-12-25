@@ -2089,9 +2089,16 @@ For each partition of each `geo_link` topic that the lost cluster held:
   it takes the first in `[[geo.peers]]`. A shadow serves the origin's own batches, so the tail
   comes back byte for byte, at the origin's offsets and with its timestamps and producers. A
   peer that answers without a shadow, or with one that ends at the segments' end, holds
-  nothing more. The recovery takes the whole tail, whatever its size: it stores it in the
-  bucket next to the plan in pages of 16 MiB, one partition after the other, so it holds one
-  page in memory at a time, and each replica installs it page by page too. A tail that the
+  nothing more, except after a walk that stopped before a segment the bucket still lists. A
+  peer that also reads the bucket can then still take that segment and the ones after it into
+  its shadow, past the segments' end, until the rebuilt cluster claims the bucket. In that one
+  case the recovery takes a shadow that ends at the segments' end as no answer and waits
+  instead of finishing: it gives up finishing for never diverging from that shadow. It goes
+  on once the shadow passes the segments' end, and waits for good when the peer cannot take
+  that segment either, so set `recover_accept_link_loss = true` then. The recovery takes the
+  whole tail, whatever its size: it stores it in the bucket next to the plan in pages of
+  16 MiB, one partition after the other, so it holds one page in memory at a time, and each
+  replica installs it page by page too. A tail that the
   peer gives only in part stops the recovery, which asks again at the next check.
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that

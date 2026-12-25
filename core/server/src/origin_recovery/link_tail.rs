@@ -31,7 +31,9 @@
 //! hold the longest tail, and a partition that restarts below what a shadow
 //! holds writes other messages at offsets that shadow already took. Until
 //! then the recovery waits, unless the operator accepts the loss of what the
-//! unknown peers hold.
+//! unknown peers hold. A peer whose shadow holds nothing past the store's end
+//! counts as one that gave no answer while the store lists segments past it
+//! that the recovery does not take, see [`holds_nothing_past`].
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -71,6 +73,10 @@ pub(super) struct TailTarget {
     pub shadow: GetShadowPartitionRequest,
     /// Where the tail starts.
     pub store_end: u64,
+    /// Whether the walk of the store's segments stopped before a segment
+    /// that the store still lists, see `StoreWalk::stopped_at`: the store
+    /// holds segments past `store_end` that the recovery does not take.
+    pub walk_stopped: bool,
 }
 
 /// Where a peer holds the shadow of a partition: the ids of its stream and
@@ -301,7 +307,7 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
             match verified.link().fetch(&request).await {
                 Ok(partitions) => partitions.first().map_or_else(
                     || PeerAnswer::NoAnswer("the peer answered for no partition".to_owned()),
-                    |partition| answer_of(partition, target.store_end, shadow),
+                    |partition| answer_of(partition, target, shadow),
                 ),
                 Err(error) => {
                     links.note_failure(origin, &error);
@@ -464,7 +470,12 @@ where
 /// on. The read holds at most one [`READ_BYTES`] of the shadow, so a copy
 /// that breaks past it answers [`PeerAnswer::Holds`] here, and the pull
 /// finds the break, see [`PullError::Break`].
-fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartition) -> PeerAnswer {
+fn answer_of(
+    partition: &FetchedPartition,
+    target: &TailTarget,
+    shadow: ShadowPartition,
+) -> PeerAnswer {
+    let store_end = target.store_end;
     if let Err(error) = &partition.status {
         // The recovery's read is a non-waiting read named by offset, alone
         // in its request. A peer leaves the section of such a read out of
@@ -474,10 +485,7 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
         // read the quota refused fails the whole request, which the link
         // gives every partition as a transient error.
         if matches!(error, LinkError::NotRead) {
-            return PeerAnswer::Holds {
-                end: store_end,
-                shadow: Some(shadow),
-            };
+            return holds_nothing_past(target, shadow);
         }
         return failed(error, store_end);
     }
@@ -492,10 +500,7 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
                 partition.current_offset
             ));
         }
-        return PeerAnswer::Holds {
-            end: store_end,
-            shadow: Some(shadow),
-        };
+        return holds_nothing_past(target, shadow);
     }
     // The read gives the shadow's batches from the store's end in order. The
     // recovery can take them only while they continue the log from the
@@ -529,13 +534,41 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
     }
 }
 
+/// What a peer answers whose shadow holds nothing past the store's end of
+/// `target`: a lost section of the probe's read, or a read that found
+/// nothing there.
+///
+/// After a walk that stopped early, see [`TailTarget::walk_stopped`], such
+/// a peer gives no answer. The store lists segments past `store_end` that
+/// the recovery does not take, and a peer that also reads the retired
+/// cluster's store can still take them into its shadow, until this cluster
+/// replaces the store's identity. A partition that restarts at `store_end`
+/// would then write other messages at offsets that shadow took. So in this
+/// one case the recovery waits instead of finishing, unless the operator
+/// accepts the loss: it gives up finishing for not diverging from such a
+/// shadow. A shadow whose catch-up passes `store_end` gives a tail at a
+/// later attempt.
+fn holds_nothing_past(target: &TailTarget, shadow: ShadowPartition) -> PeerAnswer {
+    if target.walk_stopped {
+        return PeerAnswer::NoAnswer(format!(
+            "its shadow holds nothing past {}, and the store lists segments past it that the \
+             recovery does not take, which the peer may still take from the store",
+            target.store_end
+        ));
+    }
+    PeerAnswer::Holds {
+        end: target.store_end,
+        shadow: Some(shadow),
+    }
+}
+
 /// A shadow that went after the peer named it holds nothing past the
 /// store's end. Any other failure leaves what it holds unknown: one of the
 /// whole read, as a request the link could not send or the peer refused,
 /// which the link also gives as the status of its partition, or an error
 /// section of the partition. [`answer_of`] takes a lost section,
 /// [`LinkError::NotRead`], as the shadow ending at the store's end before
-/// it calls this.
+/// it calls this, see [`holds_nothing_past`].
 fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
     let holds_nothing = match error {
         LinkError::Rejected(refusal) => matches!(
@@ -628,6 +661,7 @@ mod tests {
                 partition_id: 0,
             },
             store_end: STORE_END,
+            walk_stopped: false,
         }
     }
 
@@ -955,18 +989,25 @@ mod tests {
         };
 
         assert_eq!(
-            answer_of(&read(STORE_END - 1), STORE_END, SHADOW),
+            answer_of(&read(STORE_END - 1), &target(), SHADOW),
             PeerAnswer::Holds {
                 end: STORE_END,
                 shadow: Some(SHADOW)
             }
         );
         assert!(matches!(
-            answer_of(&read(STORE_END + 5), STORE_END, SHADOW),
+            answer_of(&read(STORE_END + 5), &target(), SHADOW),
             PeerAnswer::NoAnswer(_)
         ));
         assert_eq!(
-            answer_of(&read(0), 0, SHADOW),
+            answer_of(
+                &read(0),
+                &TailTarget {
+                    store_end: 0,
+                    ..target()
+                },
+                SHADOW
+            ),
             PeerAnswer::Holds {
                 end: 0,
                 shadow: Some(SHADOW)
@@ -983,7 +1024,7 @@ mod tests {
         };
 
         assert_eq!(
-            answer_of(&read, STORE_END, SHADOW),
+            answer_of(&read, &target(), SHADOW),
             PeerAnswer::Holds {
                 end: STORE_END,
                 shadow: Some(SHADOW)
@@ -993,11 +1034,63 @@ mod tests {
     }
 
     #[test]
+    fn given_a_walk_that_stopped_early_when_a_peer_holds_nothing_past_the_store_should_wait_unless_the_operator_accepts_the_loss()
+     {
+        // The store lists segments past the store's end that the walk did not
+        // take, and the peer may still take them into its shadow from the
+        // store.
+        let stopped = TailTarget {
+            walk_stopped: true,
+            ..target()
+        };
+        let lost_section = FetchedPartition {
+            status: Err(LinkError::NotRead),
+            ..read_with(Vec::new(), 0)
+        };
+        let empty_read = read_with(Vec::new(), STORE_END - 1);
+        for (case, read) in [
+            ("a lost section", lost_section),
+            ("an empty read", empty_read),
+        ] {
+            let answer = answer_of(&read, &stopped, SHADOW);
+
+            assert!(
+                matches!(answer, PeerAnswer::NoAnswer(_)),
+                "{case}: {answer:?}"
+            );
+            assert_eq!(
+                choose(std::slice::from_ref(&answer), STORE_END, false),
+                TailChoice::Wait,
+                "{case}: the recovery waits rather than restart at the store's end"
+            );
+            assert_eq!(
+                choose(&[answer], STORE_END, true),
+                TailChoice::AcceptLoss,
+                "{case}"
+            );
+            assert_eq!(
+                answer_of(&read, &target(), SHADOW),
+                holds(STORE_END),
+                "{case}: after a whole walk the shadow holds nothing more"
+            );
+        }
+        assert_eq!(
+            answer_of(
+                &read_with(vec![whole_batch(STORE_END, 10)], STORE_END + 9),
+                &stopped,
+                SHADOW
+            ),
+            holds(STORE_END + 10),
+            "a shadow that holds a tail still gives it"
+        );
+    }
+
+    #[test]
     fn given_a_shadow_that_continues_the_log_whole_when_judging_should_answer_holds() {
         let batches = vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 10, 5)];
 
         assert_eq!(
-            answer_of(&read_with(batches, STORE_END + 14), STORE_END, SHADOW),
+            answer_of(&read_with(batches, STORE_END + 14), &target(), SHADOW),
             holds(STORE_END + 15)
         );
     }
@@ -1008,7 +1101,7 @@ mod tests {
         // then holds 120..130.
         let batches = vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 20, 10)];
 
-        let answer = answer_of(&read_with(batches, STORE_END + 29), STORE_END, SHADOW);
+        let answer = answer_of(&read_with(batches, STORE_END + 29), &target(), SHADOW);
 
         assert_eq!(
             answer,
@@ -1042,7 +1135,7 @@ mod tests {
             whole_batch(STORE_END + 30, 10),
         ];
 
-        let answer = answer_of(&read_with(batches, STORE_END + 39), STORE_END, SHADOW);
+        let answer = answer_of(&read_with(batches, STORE_END + 39), &target(), SHADOW);
 
         assert_eq!(
             answer,
@@ -1086,7 +1179,7 @@ mod tests {
                 STORE_END + 10,
             ),
         ] {
-            let answer = answer_of(&read_with(batches, STORE_END + 19), STORE_END, SHADOW);
+            let answer = answer_of(&read_with(batches, STORE_END + 19), &target(), SHADOW);
 
             assert_eq!(
                 answer,
@@ -1126,7 +1219,7 @@ mod tests {
             )
         };
         assert_eq!(
-            answer_of(&first_read(), STORE_END, SHADOW),
+            answer_of(&first_read(), &target(), SHADOW),
             holds(STORE_END + 40)
         );
         for (case, second_read) in [

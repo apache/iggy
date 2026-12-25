@@ -619,6 +619,7 @@ impl OriginRecovery {
                 partition_id,
             },
             store_end,
+            walk_stopped: walk.stopped_at.is_some(),
         };
         let mut peers = Vec::new();
         for origin in links.origins() {
