@@ -413,11 +413,12 @@ public final class PartitionReader implements AutoCloseable {
 
     /**
      * The offset that this reader last stored for {@code partitionId}. It is empty until the reader stores, and a
-     * delete or a seek to offset 0 empties it. The value is kept locally and sends no request, so stores by other
-     * readers do not change it. Under {@code OnRead} it can be ahead of the batches that {@link #next()} returned,
-     * because each read stores the end of its batch before the reader hands that batch over. The server answers such
-     * a read before it replicates the offset that the read stored, so a failover of the primary can lose that offset.
-     * A write whose outcome is unknown never moves it forward, and can empty it.
+     * delete empties it. Under {@code OnRead} a seek to offset 0 deletes the stored offset and empties it too. Under
+     * {@code Manual} and {@code Auto} a seek writes nothing, so it stays. It is kept locally and sends no request, so
+     * stores by other readers do not change it. Under {@code OnRead} it can be ahead of the batches that
+     * {@link #next()} returned, because each read stores the end of its batch before the reader hands that batch
+     * over. The server answers such a read before it replicates the offset that the read stored, so a failover of
+     * the primary can lose that offset. A write whose outcome is unknown never moves it forward, and can empty it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return offsetTracker.lastStoredOffset(partitionId);

@@ -132,4 +132,24 @@ class PartitionReaderLastStoredOffsetTest {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
     }
+
+    @Test
+    void shouldKeepTheCommittedOffsetOnASeekToOffsetZeroUnderManual() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        try {
+            transport.nextRead().answer(section(1, 0, 1, 2));
+            PolledMessages batch = next(reader);
+            reader.commit(batch.checkpointAt(2).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+
+            reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.deleted).isEmpty();
+            assertThat(transport.offsets).containsEntry(1L, 2L);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
 }

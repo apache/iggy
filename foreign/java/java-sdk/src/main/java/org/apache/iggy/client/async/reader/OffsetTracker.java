@@ -46,10 +46,11 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  * succeeds, and a committing read records the end of each section that returned messages. Both record before their
  * future completes, so whoever sees the reply also sees the offset. A delete forgets the offset unless the server
  * refused it. A cancelled read and a store or read with an unknown outcome record nothing. A lookup records nothing,
- * except the lookup of the close, which calls {@link #forget} when the server holds no offset. A seek to offset 0 also
- * calls it, since the server then holds none. Any thread can read the offsets. A batch records nothing when the reader
- * hands it over, because its read already recorded it. So under {@code OnRead} the value can be ahead of the batches
- * handed over.
+ * except the lookup of the close, which calls {@link #forget} when the server holds no offset. Under {@code OnRead} a
+ * seek to offset 0 also calls it, since the server then holds none. Under {@code Manual} and {@code Auto} a seek writes
+ * nothing, so the tracked offset stays. Any thread can read the offsets. A batch records nothing when the reader hands
+ * it over, because its read already recorded it. So under {@code OnRead} the value can be ahead of the batches handed
+ * over.
  */
 final class OffsetTracker {
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
