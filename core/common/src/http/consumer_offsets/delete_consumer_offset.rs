@@ -25,7 +25,7 @@ pub struct DeleteConsumerOffset {
     /// The kind of the consumer, a single consumer when absent.
     #[serde(default)]
     pub consumer_kind: ConsumerKind,
-    /// The partition of the offset, partition 0 when absent.
+    /// The partition of the offset. The server refuses a request without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_id: Option<u32>,
 }

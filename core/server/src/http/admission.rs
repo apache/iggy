@@ -35,7 +35,7 @@ const MAX_IN_FLIGHT_WRITES_PER_SESSION: u32 = 32;
 
 /// Shard-0-global budget for concurrently awaited partition writes, across all
 /// sessions. Every admitted write parks a handler for up to
-/// [`PARTITION_WRITE_REPLY_TIMEOUT`] while pinning its buffered body, and its
+/// [`PARTITION_REQUEST_DEADLINE`] while pinning its buffered body, and its
 /// decode/encode/HS256 CPU runs on the same single-threaded core that pumps
 /// consensus. The budget therefore bounds both starvation terms: budget x
 /// `max_request_size` bounds the worst-case buffered bytes, and budget x

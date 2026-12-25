@@ -116,9 +116,12 @@ pub struct AdmitClusterNode {
     pub expires_at: IggyTimestamp,
 }
 
-/// Cancel a pending or expired admission and revoke its grant, or cancel a
-/// placement operation that still runs. The server refuses the id of any other
-/// operation.
+/// Cancel a cluster operation that has not taken effect yet.
+///
+/// That is a pending or expired admission, whose grant is revoked, a placement
+/// operation that still runs, a partition move or metadata voter change that
+/// has not cut over, or a release activation whose dispatch is not authorised
+/// yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelClusterOperation {
     /// Identity of the request, kept across its retries.

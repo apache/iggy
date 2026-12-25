@@ -160,7 +160,8 @@ impl<'de> Deserialize<'de> for MigrationId {
 /// Freeze the catalog and begin exporting to an independent cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeginMigration {
-    /// Public key pinned for the destination preparation proof.
+    /// Public key pinned for the destination preparation proof. The server
+    /// refuses a new export without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier: Option<MigrationDigest>,
     /// Identity shared by all retries of this request.
@@ -223,7 +224,7 @@ pub struct DecideMigration {
     pub decision: MigrationDecision,
 }
 
-/// Open a closed import of an independent cluster's state.
+/// Begin a closed import of an independent cluster's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeginImport {
     /// Identity shared by all retries of this request.
@@ -513,7 +514,7 @@ pub struct MigrationAttestation {
     /// Checksum of the decision prepare.
     #[serde(with = "u128_text")]
     pub decision_checksum: u128,
-    /// Metadata configuration epoch the node applied it under.
+    /// Metadata configuration epoch the node runs when it answers.
     pub configuration_epoch: u64,
     /// Digest of the decision record.
     pub decision_digest: MigrationDigest,

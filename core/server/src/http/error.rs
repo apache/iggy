@@ -375,7 +375,7 @@ pub(in crate::http) enum PartitionWriteError {
     /// consensus-unavailable body) so an operator can tell admission shedding
     /// from a consensus outage.
     ServerBusy,
-    /// No committed reply within [`PARTITION_WRITE_REPLY_TIMEOUT`], the
+    /// No committed reply within [`PARTITION_REQUEST_DEADLINE`], the
     /// session's reply target was torn down mid-wait, or the relay lost the
     /// write's verdict (`TransientNotCommitted`, see
     /// [`classify_partition_reply`]). 504: the commit may
