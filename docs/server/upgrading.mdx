@@ -258,6 +258,8 @@ Revision 21 changes how a partition move decides that a new copy is ready. The s
 
 Revision 22 changes how a shadow partition follows its origin's manifests. Each command names the cluster that wrote the manifest. After an origin recovery, a command can also drop the segments that the successor replaced from the end of the shadow's log. Earlier builds refuse both, so their copy of the shadow partition would stop at the first such command. The stored formats and the client protocols stay the same as in revision 21.
 
+A shadow partition whose last committed manifest came from revision 21 names no writer for it. It records the writer when it commits the next manifest that its origin stores, as after the origin's next segment of that partition reaches the object store. Until then it cannot drop the lost cluster's segments at an origin recovery. If the lost cluster stored segments past what its successor took, the shadow refuses the successor's manifests, keeps serving the lost cluster's messages, and `geo_peer_manifests_refused_total` grows for its origin. A partition that its origin no longer writes to keeps this gap.
+
 At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.16 on revision 22 from these builds.
 
 | Source version | Replica wire revision | Maximum client protocol |
