@@ -406,14 +406,28 @@ async fn given_a_denied_capture_when_aborting_should_release_both_guards_without
         IggyError::InvalidCommand,
         IggyError::ClusterHistoryFull,
         IggyError::ClusterRevisionChanged,
-        IggyError::ClusterMigrated,
     ] {
-        assert_capture_refusal_releases_guards(refusal).await;
+        let code = refusal.as_code();
+        assert!(matches!(
+            refuse_capture_and_release_guards(refusal).await,
+            MigrationError::CaptureRejected(error) if error.as_code() == code
+        ));
     }
 }
 
-async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
-    let code = refusal.as_code();
+#[tokio::test]
+async fn given_a_source_that_granted_an_earlier_migration_when_capturing_should_say_it_stays_sealed()
+ {
+    let error = refuse_capture_and_release_guards(IggyError::ClusterMigrated).await;
+    assert!(matches!(error, MigrationError::SourceMigrated));
+    let text = error.to_string();
+    assert!(text.contains("never be restored"));
+    assert!(!text.contains("start a new migration"));
+}
+
+/// Refuse the first capture with `refusal`, check that the plan closed and
+/// released both reservations, and return the error the drive reported.
+async fn refuse_capture_and_release_guards(refusal: IggyError) -> MigrationError {
     let directory = tempdir().expect("directory");
     let source = deployment(directory.path(), "source");
     let target = deployment(directory.path(), "target");
@@ -437,10 +451,9 @@ async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
         capture_failure: Some(refusal),
         ..Fake::default()
     };
-    assert!(matches!(
-        drive(&mut journal, &mut world, false).await,
-        Err(MigrationError::CaptureRejected(error)) if error.as_code() == code
-    ));
+    let error = drive(&mut journal, &mut world, false)
+        .await
+        .expect_err("refused capture");
     drop(journal);
     let (reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).unwrap();
     assert!(reopened.state().open_plan().is_none());
@@ -455,6 +468,7 @@ async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
     assert_eq!(world.captures, 1);
     ensure_available(&source).expect("source");
     ensure_available(&target).expect("target");
+    error
 }
 
 #[tokio::test]
@@ -498,15 +512,33 @@ async fn given_a_resent_capture_when_refused_by_a_catalog_change_should_keep_the
     };
     assert!(matches!(
         drive(&mut reopened, &mut resent, false).await,
-        Err(MigrationError::Client(error))
+        Err(MigrationError::CaptureHeld(error))
             if error.as_code() == IggyError::ClusterMigrationUnsupportedProfile.as_code()
     ));
     assert_eq!(resent.captures, 1);
     // Keep the plan open and both deployments reserved: releasing now could
     // strand a first copy that still commits.
     assert!(reopened.state().open_plan().is_some());
+    assert!(
+        summary(&source)
+            .unwrap()
+            .unwrap()
+            .contains("Both reservations stay held until the capture settles")
+    );
     assert!(ensure_available(&source).is_err());
     assert!(ensure_available(&target).is_err());
+    // Once the source cluster revision moves, the re-sent request can never
+    // commit, so an abort settles the capture and releases both reservations.
+    resent.capture_failure = Some(IggyError::ClusterRevisionChanged);
+    assert!(matches!(
+        drive(&mut reopened, &mut resent, true).await,
+        Err(MigrationError::CaptureRejected(
+            IggyError::ClusterRevisionChanged
+        ))
+    ));
+    assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
+    ensure_available(&source).expect("source");
+    ensure_available(&target).expect("target");
 }
 
 #[tokio::test]

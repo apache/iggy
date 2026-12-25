@@ -101,6 +101,17 @@ pub enum MigrationError {
         "the source refused capture: {0}. Both reservations are released. Correct the cause and start a new migration"
     )]
     CaptureRejected(IggyError),
+    /// The source refused capture because an earlier migration granted it.
+    #[error(
+        "the source refused capture because an earlier migration granted its writes to another cluster. Both reservations are released. A grant is permanent: this source stays sealed and must never be restored from a backup"
+    )]
+    SourceMigrated,
+    /// The source refused a re-sent capture for a cause a client can clear,
+    /// so an earlier copy of the same request can still commit.
+    #[error(
+        "the source refused the re-sent capture: {0}. Both reservations stay held, because an earlier copy of the request may still commit. Clear the cause on the source, then run resume. migrate --abort releases them only after the source cluster revision changes"
+    )]
+    CaptureHeld(IggyError),
     /// The grant may already be committed, so an abort could contradict it.
     #[error("the source granted the migration. Run resume to complete the transfer")]
     GrantRequested,
@@ -494,6 +505,11 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
         " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if it can never be delivered, such as a wiped or rebuilt destination or a close that resume can no longer find."
     } else if plan.outstanding_migration().is_some() && plan.migration_prepared {
         " Not sent yet. Run resume to continue it."
+    } else if plan
+        .outstanding_migration()
+        .is_some_and(|intent| intent.effect == MigrationEffect::Capture)
+    {
+        " Outcome pending. Both reservations stay held until the capture settles. Run resume to reconcile it."
     } else if plan.outstanding_migration().is_some() {
         " Outcome pending. Run resume to reconcile it."
     } else {
@@ -1657,11 +1673,7 @@ async fn execute_intent(
             // release both reservations while an earlier copy still commits, so
             // leave the plan open for the operator to resume.
             if uncertain && !MigrationError::capture_refusal_is_final(&error) {
-                tracing::warn!(
-                    %error,
-                    "Both reservations stay held while this capture is dispatched. migrate --abort cannot release them yet. Clear the refused cause on the source, then resume"
-                );
-                return Err(MigrationError::Client(error));
+                return Err(MigrationError::CaptureHeld(error));
             }
             let cancelling = current.cancel_requested;
             let id = current.plan.id;
@@ -1675,7 +1687,7 @@ async fn execute_intent(
             }
             remove_signing_key(journal.directory(), id)?;
             let _finished = journal.append(JournalEntry::CancellationApplied { generation })?;
-            Err(MigrationError::CaptureRejected(error))
+            Err(MigrationError::closed_capture(error))
         }
         Err(error) if error.should_abort(intent.effect) => {
             tracing::warn!(%error, effect = ?intent.effect, "The migration cannot continue. Requesting a source abort");
@@ -1924,6 +1936,17 @@ impl MigrationError {
             Self::CaptureRejected(error)
         } else {
             Self::Client(error)
+        }
+    }
+
+    /// The error that reports a final capture refusal once the plan closed. A
+    /// source that granted an earlier migration stays sealed for good, so it
+    /// gets its own error rather than the advice to correct the cause.
+    fn closed_capture(error: IggyError) -> Self {
+        if matches!(error, IggyError::ClusterMigrated) {
+            Self::SourceMigrated
+        } else {
+            Self::CaptureRejected(error)
         }
     }
 

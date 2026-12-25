@@ -363,11 +363,13 @@ impl CommandError {
             return match error.as_ref() {
                 MigrationError::Pending
                 | MigrationError::CloseMissing
+                | MigrationError::CaptureHeld(_)
                 | MigrationError::CopyLagging { .. }
                 | MigrationError::PauseBudget { .. } => ExitCode::from(HALTED),
                 MigrationError::Window { .. }
                 | MigrationError::Deadline(_)
                 | MigrationError::CaptureRejected(_)
+                | MigrationError::SourceMigrated
                 | MigrationError::GrantRequested
                 | MigrationError::Reserved
                 | MigrationError::GuardHeld { .. }
@@ -1716,6 +1718,11 @@ http="http://127.0.0.1:3000"
             (
                 MigrationError::CaptureRejected(IggyError::ClusterRevisionChanged),
                 REFUSED,
+            ),
+            (MigrationError::SourceMigrated, REFUSED),
+            (
+                MigrationError::CaptureHeld(IggyError::ClusterMigrationUnsupportedProfile),
+                HALTED,
             ),
             (MigrationError::GrantRequested, REFUSED),
             (
