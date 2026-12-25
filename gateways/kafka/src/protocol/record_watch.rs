@@ -260,9 +260,9 @@ struct Group {
     /// The next wait goes out then, after a failure or an early end with nothing.
     paused_until: Option<Instant>,
     pause: Duration,
-    /// Each partition that Iggy refused, or read from a history older than the one that its
-    /// Fetches wait on, when it can wait again, and its pause, which doubles each time in a row.
-    /// Its route stands, so it stays in the group.
+    /// Each partition that Iggy refused, or read from an older history than one that a Fetch waits
+    /// on there, when it can wait again, and its pause, which doubles each time in a row. Its route
+    /// stands, so it stays in the group.
     held: HashMap<u32, (Instant, Duration)>,
     /// When a Fetch last waited on one of its partitions.
     waited_at: Instant,
@@ -506,18 +506,15 @@ impl Watcher {
         let ended_early = match answer {
             Ok(arrivals) => {
                 self.learn(&arrivals);
-                if !arrivals.records.is_empty() {
-                    // The records first, so each Fetch that the ends wake finds them.
-                    watch.deliver(&arrivals.pages);
-                    watch.observe(&arrivals.records);
-                }
+                // The records first, so each Fetch that the ends wake finds them.
+                watch.deliver(&arrivals.pages);
+                let outdated = watch.observe(&arrivals.records);
                 let answers = self.answers;
                 let served = arrivals
                     .records
                     .iter()
                     .map(|record| (record.partition, answers));
                 self.groups[at].served.extend(served);
-                let outdated = watch.outdated(&arrivals.records);
                 self.groups[at].hold(&arrivals, &outdated, now);
                 if !arrivals.moved.is_empty() {
                     let client = self.groups[at].place.as_ref().map_or(0, Place::client);
@@ -619,7 +616,7 @@ impl Group {
 
     /// Holds back each partition that `arrivals` refused, and each `outdated` one, for a pause that
     /// doubles each time in a row, and lets each other one that Iggy served wait again. See
-    /// [`TopicWatch::outdated`].
+    /// [`TopicWatch::observe`].
     fn hold(&mut self, arrivals: &Arrivals, outdated: &[u32], now: Instant) {
         for (partition, _) in &arrivals.histories {
             if !outdated.contains(partition) {
