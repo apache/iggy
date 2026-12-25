@@ -22,6 +22,9 @@
 //! at any time. Only a reply to a heartbeat of the pass counts, and of those
 //! the one to the latest heartbeat.
 
+use consensus::VsrConsensus;
+use iggy_binary_protocol::{CommitEntry, CommitReplyEntry};
+use message_bus::MessageBus;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 
@@ -30,39 +33,110 @@ pub struct HeartbeatAnswers {
     partitions: BTreeMap<IggyNamespace, PartitionAnswers>,
 }
 
-/// The heartbeats that a partition sent during the pass as primary of `view`,
-/// which numbers them upwards, and the replies to them.
+/// The group that numbers the heartbeats of a partition: one incarnation of
+/// it, under one voter set, led in one view. A move to other voters starts
+/// the count again and can keep the view, so the view alone does not tell an
+/// old heartbeat from a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeartbeatTerm {
+    pub(super) partition_incarnation: u64,
+    pub(super) configuration_epoch: u64,
+    pub(super) view: u32,
+}
+
+impl From<&CommitEntry> for HeartbeatTerm {
+    fn from(entry: &CommitEntry) -> Self {
+        Self {
+            partition_incarnation: entry.partition_incarnation,
+            configuration_epoch: entry.configuration_epoch,
+            view: entry.view,
+        }
+    }
+}
+
+impl From<&CommitReplyEntry> for HeartbeatTerm {
+    fn from(entry: &CommitReplyEntry) -> Self {
+        Self {
+            partition_incarnation: entry.partition_incarnation,
+            configuration_epoch: entry.configuration_epoch,
+            view: entry.view,
+        }
+    }
+}
+
+impl<B: MessageBus> From<&VsrConsensus<B>> for HeartbeatTerm {
+    fn from(consensus: &VsrConsensus<B>) -> Self {
+        Self {
+            partition_incarnation: consensus.partition_incarnation(),
+            configuration_epoch: consensus.configuration_epoch(),
+            view: consensus.view(),
+        }
+    }
+}
+
+/// What a reply to a heartbeat says about a handoff of its partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandoffAnswer {
+    /// The sender holds no copy that it could lead or vote with: it recovers
+    /// its storage, misses commits or shuts down.
+    Unavailable,
+    /// The sender turns the partition down, but its copy still votes in the
+    /// view change of a handoff.
+    Declines,
+    Takes,
+}
+
+impl From<&CommitReplyEntry> for HandoffAnswer {
+    fn from(entry: &CommitReplyEntry) -> Self {
+        if entry.storage_recovering() || entry.copy_unavailable() {
+            Self::Unavailable
+        } else if entry.leaving() {
+            Self::Declines
+        } else {
+            Self::Takes
+        }
+    }
+}
+
+/// The heartbeats that a partition sent during the pass in `term`, which
+/// numbers them upwards, and the replies to them.
 #[derive(Debug)]
 struct PartitionAnswers {
-    view: u32,
+    term: HeartbeatTerm,
+    /// `u64::MAX` until the term sends its first heartbeat of the pass.
     first_sent: u64,
     last_sent: u64,
     replies: BTreeMap<u8, Reply>,
+    /// The tick from which the pass waits for answers in a term that began
+    /// after the pass did, so its own wait did not cover it. `None` for the
+    /// term that the pass began in.
+    awaited_since: Option<u64>,
 }
 
 /// What a node said last about taking the partition, and to which heartbeat.
 #[derive(Debug, Clone, Copy)]
 struct Reply {
     heartbeat: u64,
-    verdict: Verdict,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    /// The partition registered another life of the node since it replied.
-    Forgotten,
-    Declined,
-    Accepted,
+    /// `None` once the partition registered another life of the node.
+    answer: Option<HandoffAnswer>,
 }
 
 impl HeartbeatAnswers {
-    pub(super) fn note_sent(&mut self, namespace: IggyNamespace, view: u32, heartbeat: u64) {
+    /// Note the heartbeat `heartbeat` of `namespace` in `term`, which left on
+    /// tick `now`.
+    pub(super) fn note_sent(
+        &mut self,
+        namespace: IggyNamespace,
+        term: HeartbeatTerm,
+        heartbeat: u64,
+        now: u64,
+    ) {
         let answers = self
             .partitions
             .entry(namespace)
-            .or_insert_with(|| PartitionAnswers::new(view, heartbeat));
-        if answers.view != view {
-            *answers = PartitionAnswers::new(view, heartbeat);
+            .or_insert_with(|| PartitionAnswers::new(term, None));
+        if answers.term != term {
+            *answers = PartitionAnswers::new(term, Some(now));
         }
         answers.first_sent = answers.first_sent.min(heartbeat);
         answers.last_sent = answers.last_sent.max(heartbeat);
@@ -72,29 +146,49 @@ impl HeartbeatAnswers {
         &mut self,
         namespace: IggyNamespace,
         node: u8,
-        view: u32,
+        term: HeartbeatTerm,
         heartbeat: u64,
-        takes_handoff: bool,
+        answer: HandoffAnswer,
     ) {
         let Some(answers) = self
             .partitions
             .get_mut(&namespace)
-            .filter(|answers| answers.view == view && answers.first_sent <= heartbeat)
+            .filter(|answers| answers.term == term && answers.first_sent <= heartbeat)
         else {
             return;
         };
         let reply = Reply {
             heartbeat,
-            verdict: if takes_handoff {
-                Verdict::Accepted
-            } else {
-                Verdict::Declined
-            },
+            answer: Some(answer),
         };
         let latest = answers.replies.entry(node).or_insert(reply);
         if latest.heartbeat <= heartbeat {
             *latest = reply;
         }
+    }
+
+    /// Drop the replies of `namespace` unless they belong to `term`, the group
+    /// that the partition runs now, and wait for its answers from tick `now`.
+    /// Until the group sends its first heartbeat, only the replies of the one
+    /// before it would be left.
+    pub(super) fn follow(&mut self, namespace: IggyNamespace, term: HeartbeatTerm, now: u64) {
+        if let Some(answers) = self
+            .partitions
+            .get_mut(&namespace)
+            .filter(|answers| answers.term != term)
+        {
+            *answers = PartitionAnswers::new(term, Some(now));
+        }
+    }
+
+    /// Whether the pass still waits for answers in the term of `namespace` at
+    /// tick `now`, when the term began after the pass and members answer
+    /// within `wait` ticks.
+    pub(super) fn awaited(&self, namespace: IggyNamespace, now: u64, wait: u64) -> bool {
+        self.partitions
+            .get(&namespace)
+            .and_then(|answers| answers.awaited_since)
+            .is_some_and(|since| now < since.saturating_add(wait))
     }
 
     /// The partition registered another life of `node`: no reply to a
@@ -105,7 +199,7 @@ impl HeartbeatAnswers {
                 node,
                 Reply {
                     heartbeat: answers.last_sent.saturating_add(1),
-                    verdict: Verdict::Forgotten,
+                    answer: None,
                 },
             );
         }
@@ -113,21 +207,33 @@ impl HeartbeatAnswers {
 
     /// The nodes that take a handoff of `namespace`, one bit per node.
     pub(super) fn takers(&self, namespace: IggyNamespace) -> u32 {
-        self.nodes(namespace, |verdict| verdict == Verdict::Accepted)
+        self.nodes(namespace, |answer| answer == Some(HandoffAnswer::Takes))
+    }
+
+    /// The nodes whose copy of `namespace` votes in the view change of a
+    /// handoff, whether they take it or not, one bit per node.
+    pub(super) fn voters(&self, namespace: IggyNamespace) -> u32 {
+        self.nodes(namespace, |answer| {
+            matches!(answer, Some(HandoffAnswer::Takes | HandoffAnswer::Declines))
+        })
     }
 
     /// The nodes that said whether they take a handoff of `namespace`, one
     /// bit per node.
     pub(super) fn answered(&self, namespace: IggyNamespace) -> u32 {
-        self.nodes(namespace, |verdict| verdict != Verdict::Forgotten)
+        self.nodes(namespace, |answer| answer.is_some())
     }
 
-    fn nodes(&self, namespace: IggyNamespace, counts: impl Fn(Verdict) -> bool) -> u32 {
+    fn nodes(
+        &self,
+        namespace: IggyNamespace,
+        counts: impl Fn(Option<HandoffAnswer>) -> bool,
+    ) -> u32 {
         self.partitions.get(&namespace).map_or(0, |answers| {
             answers
                 .replies
                 .iter()
-                .filter(|(_, reply)| counts(reply.verdict))
+                .filter(|(_, reply)| counts(reply.answer))
                 .filter_map(|(node, _)| 1_u32.checked_shl(u32::from(*node)))
                 .fold(0, |nodes, node| nodes | node)
         })
@@ -135,12 +241,13 @@ impl HeartbeatAnswers {
 }
 
 impl PartitionAnswers {
-    const fn new(view: u32, heartbeat: u64) -> Self {
+    const fn new(term: HeartbeatTerm, awaited_since: Option<u64>) -> Self {
         Self {
-            view,
-            first_sent: heartbeat,
-            last_sent: heartbeat,
+            term,
+            first_sent: u64::MAX,
+            last_sent: 0,
             replies: BTreeMap::new(),
+            awaited_since,
         }
     }
 }
@@ -150,7 +257,23 @@ mod tests {
     use super::*;
 
     const NODE: u8 = 2;
-    const VIEW: u32 = 4;
+    const TERM: HeartbeatTerm = HeartbeatTerm {
+        partition_incarnation: 1,
+        configuration_epoch: 3,
+        view: 4,
+    };
+    const TAKES: HandoffAnswer = HandoffAnswer::Takes;
+    const DECLINES: HandoffAnswer = HandoffAnswer::Declines;
+    /// The tick on which the heartbeats of a test leave.
+    const SENT_AT: u64 = 10;
+    /// The tick on which a pass follows a partition to another group.
+    const FOLLOWED_AT: u64 = 20;
+    /// The ticks that a member takes to answer a heartbeat.
+    const ANSWER_WAIT: u64 = 5;
+
+    const fn answer(takes: bool) -> HandoffAnswer {
+        if takes { TAKES } else { DECLINES }
+    }
 
     fn partition() -> IggyNamespace {
         IggyNamespace::new(1, 1, 0)
@@ -159,22 +282,22 @@ mod tests {
     /// The answers after heartbeats 7 and 8 left during the pass.
     fn pass_answers() -> HeartbeatAnswers {
         let mut answers = HeartbeatAnswers::default();
-        answers.note_sent(partition(), VIEW, 7);
-        answers.note_sent(partition(), VIEW, 8);
+        answers.note_sent(partition(), TERM, 7, SENT_AT);
+        answers.note_sent(partition(), TERM, 8, SENT_AT);
         answers
     }
 
     #[test]
     fn given_a_reply_to_a_heartbeat_from_before_the_pass_when_noted_should_not_count() {
         let mut none_sent = HeartbeatAnswers::default();
-        none_sent.note_answer(partition(), NODE, VIEW, 6, true);
+        none_sent.note_answer(partition(), NODE, TERM, 6, TAKES);
         assert_eq!(none_sent.takers(partition()), 0);
 
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 6, true);
+        answers.note_answer(partition(), NODE, TERM, 6, TAKES);
         assert_eq!(answers.takers(partition()), 0);
 
-        answers.note_answer(partition(), NODE, VIEW, 7, true);
+        answers.note_answer(partition(), NODE, TERM, 7, TAKES);
         assert_eq!(answers.takers(partition()), 1 << NODE);
     }
 
@@ -182,8 +305,8 @@ mod tests {
     fn given_replies_out_of_order_when_noted_should_keep_the_one_to_the_latest_heartbeat() {
         for latest in [false, true] {
             let mut answers = pass_answers();
-            answers.note_answer(partition(), NODE, VIEW, 8, latest);
-            answers.note_answer(partition(), NODE, VIEW, 7, !latest);
+            answers.note_answer(partition(), NODE, TERM, 8, answer(latest));
+            answers.note_answer(partition(), NODE, TERM, 7, answer(!latest));
 
             assert_eq!(answers.takers(partition()) != 0, latest);
         }
@@ -192,20 +315,20 @@ mod tests {
     #[test]
     fn given_another_life_of_a_node_when_a_reply_of_the_earlier_one_arrives_should_not_count_it() {
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 7, true);
+        answers.note_answer(partition(), NODE, TERM, 7, TAKES);
         answers.forget(partition(), NODE);
-        answers.note_answer(partition(), NODE, VIEW, 8, true);
+        answers.note_answer(partition(), NODE, TERM, 8, TAKES);
         assert_eq!(answers.takers(partition()), 0);
 
-        answers.note_sent(partition(), VIEW, 9);
-        answers.note_answer(partition(), NODE, VIEW, 9, true);
+        answers.note_sent(partition(), TERM, 9, SENT_AT);
+        answers.note_answer(partition(), NODE, TERM, 9, TAKES);
         assert_eq!(answers.takers(partition()), 1 << NODE);
     }
 
     #[test]
     fn given_a_decline_when_noted_should_answer_without_taking_until_another_life() {
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 7, false);
+        answers.note_answer(partition(), NODE, TERM, 7, DECLINES);
         assert_eq!(answers.answered(partition()), 1 << NODE);
         assert_eq!(answers.takers(partition()), 0);
 
@@ -216,16 +339,142 @@ mod tests {
     /// A new view numbers its heartbeats on its own.
     #[test]
     fn given_a_new_view_when_it_sends_a_heartbeat_should_start_over() {
+        let next_view = HeartbeatTerm {
+            view: TERM.view + 1,
+            ..TERM
+        };
         let mut answers = pass_answers();
-        answers.note_answer(partition(), NODE, VIEW, 8, true);
+        answers.note_answer(partition(), NODE, TERM, 8, TAKES);
 
-        answers.note_sent(partition(), VIEW + 1, 1);
+        answers.note_sent(partition(), next_view, 1, SENT_AT);
         assert_eq!(answers.takers(partition()), 0);
 
-        answers.note_answer(partition(), NODE, VIEW, 8, true);
+        answers.note_answer(partition(), NODE, TERM, 8, TAKES);
         assert_eq!(answers.takers(partition()), 0);
 
-        answers.note_answer(partition(), NODE, VIEW + 1, 1, true);
+        answers.note_answer(partition(), NODE, next_view, 1, TAKES);
+        assert_eq!(answers.takers(partition()), 1 << NODE);
+    }
+
+    /// A move to other voters, or a partition created again, starts a group
+    /// that numbers its heartbeats anew and can keep the view of the one
+    /// before it.
+    #[test]
+    fn given_a_new_group_in_the_same_view_when_it_sends_a_heartbeat_should_start_over() {
+        let groups = [
+            HeartbeatTerm {
+                configuration_epoch: TERM.configuration_epoch + 1,
+                ..TERM
+            },
+            HeartbeatTerm {
+                partition_incarnation: TERM.partition_incarnation + 1,
+                ..TERM
+            },
+        ];
+        for group in groups {
+            let mut answers = pass_answers();
+            answers.note_answer(partition(), NODE, TERM, 8, TAKES);
+
+            answers.note_sent(partition(), group, 1, SENT_AT);
+            assert_eq!(answers.takers(partition()), 0, "{group:?}");
+
+            answers.note_answer(partition(), NODE, TERM, 8, TAKES);
+            assert_eq!(answers.takers(partition()), 0, "{group:?}");
+
+            answers.note_answer(partition(), NODE, group, 1, DECLINES);
+            assert_eq!(answers.answered(partition()), 1 << NODE, "{group:?}");
+            assert_eq!(answers.takers(partition()), 0, "{group:?}");
+        }
+    }
+
+    /// A pass can visit a partition after a move and before the new group
+    /// sent a heartbeat.
+    #[test]
+    fn given_replies_of_an_earlier_group_when_the_pass_follows_a_new_one_should_drop_them() {
+        let mut answers = pass_answers();
+        answers.note_answer(partition(), NODE, TERM, 8, TAKES);
+        answers.follow(partition(), TERM, FOLLOWED_AT);
+        assert_eq!(answers.takers(partition()), 1 << NODE);
+
+        answers.follow(
+            partition(),
+            HeartbeatTerm {
+                configuration_epoch: TERM.configuration_epoch + 1,
+                ..TERM
+            },
+            FOLLOWED_AT,
+        );
+        assert_eq!(answers.answered(partition()), 0);
+    }
+
+    /// A member that turns a handoff down still votes in its view change,
+    /// unless its copy could not lead the partition at all.
+    #[test]
+    fn given_replies_with_each_flag_when_counting_voters_should_count_every_healthy_copy() {
+        const UNAVAILABLE: u8 = 5;
+        let reply = |flags| {
+            let mut entry = CommitReplyEntry::new(1, 1, 4, 7, 0, 3);
+            entry.flags = flags;
+            HandoffAnswer::from(&entry)
+        };
+        assert_eq!(reply(0), TAKES);
+        assert_eq!(reply(CommitReplyEntry::LEAVING), DECLINES);
+        for flags in [
+            CommitReplyEntry::STORAGE_RECOVERING,
+            CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING,
+        ] {
+            assert_eq!(reply(flags), HandoffAnswer::Unavailable, "{flags:#04x}");
+        }
+
+        let mut answers = pass_answers();
+        answers.note_answer(partition(), NODE, TERM, 7, TAKES);
+        answers.note_answer(partition(), NODE + 1, TERM, 7, DECLINES);
+        answers.note_answer(
+            partition(),
+            UNAVAILABLE,
+            TERM,
+            7,
+            HandoffAnswer::Unavailable,
+        );
+
+        assert_eq!(answers.takers(partition()), 1 << NODE);
+        assert_eq!(answers.voters(partition()), (1 << NODE) | (1 << (NODE + 1)));
+        assert_eq!(
+            answers.answered(partition()),
+            (1 << NODE) | (1 << (NODE + 1)) | (1 << UNAVAILABLE)
+        );
+    }
+
+    /// The wait of a pass covers the group that each partition ran when the
+    /// pass began. A group that a move or a view change starts later gets a
+    /// wait of its own, or the pass would find no answer and move on.
+    #[test]
+    fn given_a_group_that_began_after_the_pass_when_asked_should_wait_for_its_answers() {
+        let next_view = HeartbeatTerm {
+            view: TERM.view + 1,
+            ..TERM
+        };
+        let moved = HeartbeatTerm {
+            configuration_epoch: TERM.configuration_epoch + 1,
+            ..TERM
+        };
+        let mut answers = pass_answers();
+        assert!(!answers.awaited(partition(), SENT_AT, ANSWER_WAIT));
+
+        answers.follow(partition(), TERM, FOLLOWED_AT);
+        assert!(!answers.awaited(partition(), FOLLOWED_AT, ANSWER_WAIT));
+
+        answers.follow(partition(), moved, FOLLOWED_AT);
+        assert!(answers.awaited(partition(), FOLLOWED_AT, ANSWER_WAIT));
+        assert!(answers.awaited(partition(), FOLLOWED_AT + ANSWER_WAIT - 1, ANSWER_WAIT));
+        assert!(!answers.awaited(partition(), FOLLOWED_AT + ANSWER_WAIT, ANSWER_WAIT));
+
+        let sent_at = FOLLOWED_AT + ANSWER_WAIT;
+        answers.note_sent(partition(), moved, 1, sent_at);
+        assert!(!answers.awaited(partition(), sent_at, ANSWER_WAIT));
+        answers.note_sent(partition(), next_view, 1, sent_at);
+        assert!(answers.awaited(partition(), sent_at, ANSWER_WAIT));
+        answers.note_answer(partition(), NODE, next_view, 1, TAKES);
         assert_eq!(answers.takers(partition()), 1 << NODE);
     }
 }

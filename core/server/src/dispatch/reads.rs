@@ -2011,7 +2011,7 @@ mod tests {
             );
         }
         assert!(!frontier.partition_requests_allowed(std::time::Instant::now()));
-        frontier.finish_storage_verification();
+        frontier.finish_storage_verification(std::time::Instant::now());
         assert_eq!(
             hold_for_frontier(&frontier, 9, pending()).await,
             Ok(FrontierWait::Ready)

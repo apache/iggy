@@ -16,10 +16,19 @@
 // under the License.
 
 use super::handoffs::{
-    answer_heartbeats, insert_led_partition, insert_partition, transfer_to_target,
+    answer_heartbeats, handed_off_transfer, heartbeat_answer_wait, insert_led_partition,
+    insert_partition, transfer_to_target,
 };
 use super::*;
 use crate::primary_rebalance::shedding::SHED_GRANT_TIMEOUT;
+use crate::test_support::grant_quorum_lease;
+use consensus::{PlaneKind, Status};
+use server_common::tracing_capture::logged_events_while;
+
+/// The nodes of the static roster of these tests.
+const STATIC_ROSTER: u32 = 0b111;
+/// The metadata op that opens a maintenance window in these tests.
+const MAINTENANCE_OP: u64 = 100;
 
 /// Mark the pump of this shard overloaded, or recovered.
 pub(super) fn set_overloaded(shard: &TestShard, overloaded: bool) {
@@ -39,6 +48,14 @@ fn transfers_pending(shard: &TestShard, namespaces: &[IggyNamespace]) -> usize {
                 .is_some_and(IggyPartition::primary_transfer_pending)
         })
         .count()
+}
+
+/// Credit the admission of `shard`, then let the credit stay out until the
+/// shards of the node hand their partitions off.
+fn lapse_admission(shard: &TestShard) {
+    credit_admission(shard);
+    let lapsed = shard.bus.monotonic_now() + FRESHNESS_WINDOW + ADMISSION_LAPSE_HANDOFF_AFTER;
+    shard.bus.now.set(Some(lapsed));
 }
 
 fn shedding(shard: &TestShard) -> bool {
@@ -540,6 +557,7 @@ async fn given_an_overloaded_node_when_asked_for_readiness_should_refuse_partiti
     assert_eq!(peer.metadata_ready(), ready_for_http, "the HTTP probe");
 
     let (source, _inbox) = owner();
+    credit_admission(&source);
     let namespace = IggyNamespace::new(1, 1, 0);
     insert_led_partition(&source, namespace);
     let consensus = source.plane.metadata().consensus.as_ref().unwrap();
@@ -579,4 +597,302 @@ async fn given_an_overloaded_node_when_asked_for_readiness_should_refuse_partiti
         1,
         "the partition probe of a source"
     );
+}
+
+/// A drained voter takes no primary but still votes in the view change of a
+/// handoff. With four voters and one down, an overloaded primary hands its
+/// partition to the one member that takes it, as long as the drained voter
+/// holds a copy that it could vote with.
+#[test]
+fn given_four_voters_with_one_down_and_one_drained_when_shedding_should_count_the_drained_voter() {
+    const VOTERS: u8 = 4;
+    const OFFLINE: u8 = 3;
+    for (drained_answer, expected) in [
+        (CommitReplyEntry::LEAVING, 1),
+        (
+            CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING,
+            0,
+        ),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        shard.bus.links_down.set(1 << OFFLINE);
+        set_overloaded(&shard, true);
+        shard.tick_primary_shedding();
+        answer_heartbeats(&shard, &[TARGET], 0);
+        answer_heartbeats(&shard, &[SOURCE], drained_answer);
+        shard.tick_primary_handoff();
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            expected,
+            "drained answer {drained_answer:#04x}"
+        );
+    }
+}
+
+/// Placement can drain a member after it took the partition in its answer.
+/// The pass gives the partition to another member that takes it, although
+/// an election would pick the drained one.
+#[test]
+fn given_a_member_that_drains_after_it_took_a_partition_when_handing_off_should_pick_another() {
+    for overloaded in [true, false] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        if overloaded {
+            set_overloaded(&shard, true);
+            shard.tick_primary_shedding();
+        } else {
+            shard.begin_primary_handoff();
+        }
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        shard.plane.metadata().mux_stm.streams().seed_maintenance(
+            SOURCE,
+            STATIC_ROSTER,
+            MAINTENANCE_OP,
+        );
+
+        shard.tick_primary_handoff();
+
+        assert_eq!(
+            handed_off_transfer(&shard).target,
+            TARGET,
+            "overloaded={overloaded}"
+        );
+    }
+}
+
+/// A handoff names why the node gives its partition up, in the request and
+/// in the log of its transfer.
+#[compio::test]
+async fn given_a_shedding_pass_when_it_hands_off_should_name_the_overload_or_the_lapse_as_its_origin()
+ {
+    for (overloaded, origin, logged) in [
+        (true, PrimaryTransferOrigin::Overload, "overload"),
+        (
+            false,
+            PrimaryTransferOrigin::AdmissionLapse,
+            "admission lapse",
+        ),
+    ] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        if overloaded {
+            set_overloaded(&shard, true);
+        } else {
+            lapse_admission(&shard);
+        }
+        shard.tick_primary_shedding();
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        shard.tick_primary_handoff();
+        let request = handed_off_transfer(&shard);
+        assert_eq!(request.origin, origin);
+        // The drain ends as it would before the transfer applies.
+        let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.cancel_primary_transfer_of(&request));
+
+        // A view change sends votes that this bus does not record.
+        shard.bus.disconnected.set(true);
+        let ((), events) =
+            logged_events_while(shard.apply_primary_transfer(namespace, request)).await;
+
+        let origins: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.field("origin"))
+            .collect();
+        assert_eq!(origins, [logged]);
+    }
+}
+
+/// A handoff of a node whose credit stayed out can expire in its drain, for
+/// example while the log writes of its partition hang with shard 0. The node
+/// serves no request to the partition, so the partition stops its
+/// heartbeats and lets the backups elect another primary. An overloaded node
+/// still serves the partition and keeps it.
+#[compio::test]
+async fn given_a_handoff_that_expires_in_its_drain_when_the_credit_stays_out_should_probe_the_view()
+{
+    for (overloaded, status) in [(true, Status::Normal), (false, Status::Recovering)] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        if overloaded {
+            set_overloaded(&shard, true);
+        } else {
+            lapse_admission(&shard);
+        }
+        shard.tick_primary_shedding();
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        shard.tick_primary_handoff();
+        let request = handed_off_transfer(&shard);
+        shard.bus.now.set(Some(request.expires_at));
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        let step = partition.resume_io(partitions.config()).await;
+        assert!(!matches!(
+            step,
+            partitions::PartitionIoStep::PrimaryTransfer(_)
+        ));
+
+        shard.tick_primary_handoff();
+
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        assert_eq!(consensus.status(), status, "overloaded={overloaded}");
+        assert_eq!(consensus.view(), 0, "overloaded={overloaded}");
+    }
+}
+
+/// The shards of a node whose credit stayed out hand their partitions off,
+/// and the coordinator counts such a loss as asked for only after an answer
+/// as not ready. Shard 0 answers so while the lapse lasts, also to the probe
+/// that brings the credit back.
+#[compio::test]
+async fn given_a_lapsed_credit_when_a_metadata_probe_arrives_should_answer_not_ready_until_it_returns()
+ {
+    let (peer, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = peer.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    let answer = async |probe| {
+        peer.on_primary_rebalance(probe, Vec::new()).await;
+        peer.bus.sent.borrow().last().unwrap().1.ready
+    };
+    assert_eq!(answer(probe).await, 1);
+    probe.nonce += 1;
+    assert_eq!(answer(probe).await, 1);
+    assert!(peer.partition_admission_open(), "a second probe credits");
+
+    peer.bus.now.set(Some(
+        peer.bus.monotonic_now() + FRESHNESS_WINDOW + ADMISSION_LAPSE_HANDOFF_AFTER,
+    ));
+    probe.nonce += 1;
+    assert_eq!(answer(probe).await, 0, "the lapse lasts");
+    probe.nonce += 1;
+    assert_eq!(answer(probe).await, 0, "the lapse lasted until this probe");
+    assert!(
+        peer.partition_admission_open(),
+        "the probe brought the credit back"
+    );
+    probe.nonce += 1;
+    assert_eq!(answer(probe).await, 1);
+}
+
+/// A drained voter still counts toward the quorum of a move, so it answers
+/// the probe of a move as ready. The coordinator and the source refuse a
+/// drained target on their own. A node whose credit is out serves no
+/// partition request and answers as not ready.
+#[compio::test]
+async fn given_a_drained_voter_when_a_move_probes_it_should_answer_ready_unless_its_credit_is_out()
+{
+    let (voter, _inbox) = owner();
+    credit_admission(&voter);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&voter, namespace);
+    let consensus = voter.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.kind = PrimaryRebalanceKind::PartitionProbe;
+    probe.replica = TARGET;
+    probe.namespace = namespace.inner();
+    probe.created_revision = voter
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    probe.partition_view = 0;
+    voter
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .seed_maintenance(0, STATIC_ROSTER, MAINTENANCE_OP);
+    voter.refresh_primary_declines();
+    assert!(voter.declines_partition_primaries());
+
+    voter.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+    assert_eq!(
+        voter.bus.sent.borrow().last().unwrap().1.ready,
+        1,
+        "a drained voter"
+    );
+
+    voter
+        .bus
+        .now
+        .set(Some(voter.bus.monotonic_now() + FRESHNESS_WINDOW));
+    voter.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+    assert_eq!(
+        voter.bus.sent.borrow().last().unwrap().1.ready,
+        0,
+        "a voter whose credit is out"
+    );
+}
+
+/// A node whose credit stayed out serves no request to the partitions it
+/// leads, and its heartbeats keep the backups from electing another primary.
+/// When every member in sync declines a partition, the node still gives it to
+/// the one that an election would pick, but once per lapse: when the credits
+/// of every node lapse at once, a partition would otherwise go around on
+/// every pass.
+#[test]
+fn given_a_lapsed_primary_whose_members_all_decline_when_handing_off_should_force_one_handoff_per_lapse()
+ {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let wait = heartbeat_answer_wait(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    let pass = || {
+        // The members confirm the copies they hold by their answers to the
+        // heartbeats of the partition.
+        grant_quorum_lease(
+            partitions.get_by_ns(&namespace).unwrap().consensus(),
+            PlaneKind::Partitions,
+        );
+        shard.tick_primary_shedding();
+        assert!(shedding(&shard));
+        answer_heartbeats(&shard, &[SOURCE, TARGET], CommitReplyEntry::LEAVING);
+        for _ in 0..=wait {
+            shard.tick_primary_handoff();
+            partitions.tick_clock().advance();
+        }
+    };
+    let cancel = |request: &PreparedPrimaryTransfer| {
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.cancel_primary_transfer_of(request));
+    };
+
+    lapse_admission(&shard);
+    pass();
+    let forced = handed_off_transfer(&shard);
+    assert_eq!(forced.target, SOURCE, "the member an election would pick");
+    assert_eq!(forced.origin, PrimaryTransferOrigin::AdmissionLapse);
+
+    // The view change did not happen, so the node still leads the partition.
+    cancel(&forced);
+    shard.tick_primary_handoff();
+    assert_eq!(transfers_pending(&shard, &[namespace]), 0);
+    assert!(!shedding(&shard), "the pass ends without another handoff");
+    shard
+        .bus
+        .now
+        .set(Some(shard.bus.monotonic_now() + SHED_PASS_INTERVAL));
+    pass();
+    assert_eq!(
+        transfers_pending(&shard, &[namespace]),
+        0,
+        "a later pass of the same lapse"
+    );
+
+    lapse_admission(&shard);
+    shard
+        .bus
+        .now
+        .set(Some(shard.bus.monotonic_now() + SHED_PASS_INTERVAL));
+    pass();
+    assert_eq!(handed_off_transfer(&shard).target, SOURCE, "another lapse");
 }

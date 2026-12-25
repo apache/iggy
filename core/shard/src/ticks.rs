@@ -24,7 +24,7 @@ use super::{
     dispatch_partition_wire_actions_batched, drive_group_gap_debounce, gap_repair_peer,
     group_is_gap_stopped, group_is_walk_stalled, metrics, next_stalled_repair_peer,
     partition_gap_probe, partition_repair_retry_due, refresh_partition_dvc_suffix,
-    rotate_sweep_to_cursor, spent_repair_ring_transfer_peer, split_local_actions, status_entry,
+    rotate_sweep_to_cursor, spent_repair_ring_transfer_peer, split_local_actions,
     superblock_wedged,
 };
 use crate::prepare_repair::PreparesRequest;
@@ -2010,6 +2010,34 @@ pub const fn delivers_in_order(
     match (previous_head, head) {
         (Some(previous), Some(head)) => head > previous && head <= commit_min,
         _ => false,
+    }
+}
+
+/// The status of `partition` at `view` with its counters as they are now. No
+/// node in sync makes it a retraction.
+fn status_entry<B, SB>(
+    namespace: IggyNamespace,
+    partition: &IggyPartition<B, SB>,
+    configuration_epoch: u64,
+    view: u32,
+    in_sync_nodes: u32,
+) -> PartitionStatusEntry
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let stats = &partition.stats;
+    PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision: partition.created_revision(),
+        configuration_epoch,
+        view,
+        commit: partition.consensus().commit_min(),
+        current_offset: stats.current_offset(),
+        messages_count: stats.messages_count_inconsistent(),
+        size_bytes: stats.size_bytes_inconsistent(),
+        segments_count: stats.segments_count_inconsistent(),
+        in_sync_nodes,
     }
 }
 

@@ -728,6 +728,7 @@ where
         self.metrics.record_pump_tick_lateness(lateness);
         self.record_pump_tick(lateness);
         self.tick_metadata().await;
+        self.refresh_primary_declines();
         self.tick_primary_shedding();
         self.drive_handovers().await;
         if let Some(fault) = self.tick_partitions(namespace_scratch).await {
