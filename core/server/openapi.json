@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Apache Iggy HTTP API",
-    "version": "0.10.1-edge.14",
+    "version": "0.10.1-edge.16",
     "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: an access token from a login or refresh route, a raw personal access token, or a token from an issuer listed in `http.jwt.trusted_issuers`. A path segment that names a stream, topic, consumer group, user or consumer is read as a numeric ID when it parses as an unsigned 32-bit integer, and as a name otherwise, so a resource whose name parses that way, such as `42`, `007` or `+42`, can only be addressed by its ID. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them, access tokens work only on the node that issued them, and a node that is not the primary answers 503 to those writes, sends, polls and offset calls. It still serves reads from its own state, and redirects a `linearizable` read to the primary with 307, or answers 503 when it has no address for the primary. The web UI routes under `/ui` and the internal node-to-node route `GET /cluster/metadata-floor` are not described here.",
     "license": {
       "name": "Apache-2.0",
@@ -1056,7 +1056,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest change that was confirmed or cancelled, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An empty or repeated `nodes` list, and a `primary_node` outside the new voters, answer 400. A node that is already a voter, that is not a bound learner, that is leaving or whose certificate is not pinned answers 409, and so does a request while another metadata voter change, a release activation, or a cross-cluster export or import runs. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale. A node whose disk was removed from the voters answers 409 `cluster_metadata_voter_removed`. The primary first probes the new voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`.",
+        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, the server drops a change that was confirmed or cancelled, except the newest one that has cut and the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An empty or repeated `nodes` list, and a `primary_node` outside the new voters, answer 400. A node that is already a voter, that is not a bound learner, that is leaving or whose certificate is not pinned answers 409, and so does a request while another metadata voter change, a release activation, or a cross-cluster export or import runs. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale. A node whose disk was removed from the voters answers 409 `cluster_metadata_voter_removed`. The primary first probes the new voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1111,7 +1111,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest change that was confirmed or cancelled, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a voter, that still stores a copy or holds a duty in the object store, or that is the last voter answers 409. A `primary_node` that is not one of the remaining voters answers 400. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. The primary first probes the remaining voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`. The disk of the removed node cannot vote again, serve as a spare or take redistributed copies.",
+        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, the server drops a change that was confirmed or cancelled, except the newest one that has cut and the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a voter, that still stores a copy or holds a duty in the object store, or that is the last voter answers 409. A `primary_node` that is not one of the remaining voters answers 400. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. The primary first probes the remaining voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`. The disk of the removed node cannot vote again, serve as a spare or take redistributed copies.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4448,6 +4448,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           }
         }
       }
@@ -4578,7 +4581,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll streams the primary's reply whatever its size, and cuts it only when no data arrives for 35 seconds. The primary may already have stored the offset when a relay answers 502, the body is cut or the client gives up, so the next poll can skip messages this caller never received. Bound the wait for data rather than the whole request. To lose none, poll with `auto_commit=false` and store the offset after processing.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll streams the primary's reply whatever its size, and cuts it only when no data arrives for 35 seconds. The primary may already have stored the offset when the request answers 502 or 504, the body is cut or the client gives up, so the next poll can skip messages this caller never received. Bound the wait for data rather than the whole request. To lose none, poll with `auto_commit=false` and store the offset after processing.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4947,7 +4950,7 @@
         "name": "consistency",
         "in": "query",
         "required": false,
-        "description": "`serializable` reads from this node's local state, which may lag the primary. A serializable read first waits for the metadata writes the same user made through this node, relayed writes included, and answers 503 if they do not apply in time. Message polls, consumer offset reads and `/snapshot` are the exception and do not wait, so right after the same user creates a topic they can answer 404 until this node applies it. `linearizable` reads at the primary. On a follower that forwards requests, reads of streams, topics, partitions, consumer groups, users, personal access tokens and cluster members and operations are relayed to the primary, and message and offset reads wait for the primary's commit point. `/stats`, `/snapshot`, `/cluster/migrations/attest`, `/clients` and `/clients/{client_id}` describe the node that serves them and are never relayed: a follower redirects them with 307 even when it forwards requests. A follower that does not forward redirects every linearizable read. A redirect needs the primary's address; without it the follower answers 503. Unknown values are rejected with 400.",
+        "description": "`serializable` reads from this node's local state, which may lag the primary. A serializable read first waits for the metadata writes the same user made through this node, relayed writes included, and answers 503 if they do not apply in time. Message polls, consumer offset reads and `/snapshot` are the exception and do not wait, so right after the same user creates a topic they can answer 404 until this node applies it. `linearizable` reads at the primary, which answers 503 while it has no quorum. On a follower that forwards requests, reads of streams, topics, partitions, consumer groups, users, personal access tokens and cluster members and operations are relayed to the primary, and message and offset reads wait for the primary's commit point. `/stats`, `/snapshot`, `/cluster/migrations/attest`, `/clients` and `/clients/{client_id}` describe the node that serves them and are never relayed: a follower redirects them with 307 even when it forwards requests. A follower that does not forward redirects every linearizable read. A redirect needs the primary's address; without it the follower answers 503. Unknown values are rejected with 400.",
         "schema": {
           "type": "string",
           "enum": [
@@ -5491,6 +5494,21 @@
       },
       "GatewayTimeout": {
         "description": "No reply arrived in time. Message and offset requests other than deferred polls have 10 seconds, so set client timeouts above that. For writes the outcome is unknown and the write may still commit. A relayed message or offset request, `POST .../messages/deferred` included, streams its body once the primary starts a successful reply, and the node cuts it only when no data arrives for 35 seconds. Such a body can arrive after these limits.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "InsufficientStorage": {
+        "description": "The batch would leave less free space on the data disk of the partition's primary than `[node] free_space_reserve`: `free_space_reserve_reached` (id 4109). The partition commits nothing of it, so send it again after `Retry-After`. A smaller batch may still fit. Resend only when the body carries id 4109, because a proxy can answer 507 after the server stored the send. A topic in the `geo` mode stores the batch in the object store before this check, so an origin recovery with `[geo] recover_unproven` can take back both the refused batch and its resend.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
@@ -8788,7 +8806,7 @@
                 "items": {
                   "$ref": "#/components/schemas/ClusterNodeId"
                 },
-                "description": "Voters of the new group, kept ones included, that the metadata primary has not freshly confirmed, in ascending order, the target primary included when it is not ready."
+                "description": "Voters of the new group, kept ones included, that the metadata primary has not freshly confirmed, in ascending order. A restarted learner that answers but waits for other voters is listed only when no other voter is missing."
               }
             },
             "required": [
@@ -8991,7 +9009,7 @@
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
-            "description": "The node the operation names: the slot an admission admits, the primary node of a move's target, the evacuated, replaced or maintained node, the lowest node of a redistribution, the lowest node that joins or leaves the metadata voters, or the first voter of the frozen metadata group of a release activation, a migration export or an import."
+            "description": "The node the operation names: the slot an admission admits, the primary node of a move's target, the evacuated, replaced or maintained node, the lowest node of a redistribution, the lowest node that joins or leaves the metadata voters (while the blocker is `store_duty`, the leaving voter that holds the duty), or the first voter of the frozen metadata group of a release activation, a migration export or an import."
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -9031,7 +9049,7 @@
               "store_duty",
               "configuration_epoch_exhausted"
             ],
-            "description": "The first thing the operation waits for. An admission reports only `awaiting_joiner`, `expired` or `none`. Release activations, exports and imports always report `none`: an activation names its wait in `activation.blocker`, and an export in `migration.blocker`. An import names none. While a partition move stages, it reports `awaiting_metadata_membership` when a target node is not an eligible metadata voter, or else `store_duty` when a store check failed. It reports `awaiting_moves` while it is being cancelled, and otherwise `none`. A metadata voter change that has not cut yet reports `unavailable_voter` when the metadata primary answers and the new voters lack a live quorum or a ready primary. Otherwise it reports `none`. A placement operation read from a node that is not the metadata primary reports only `awaiting_metadata_membership` or `none`. For a placement operation, `placement.blocked_group` and `placement.blocked_node` name the group or node the blocker concerns."
+            "description": "The first thing the operation waits for. An admission reports only `awaiting_joiner`, `expired` or `none`. Release activations, exports and imports always report `none`: an activation names its wait in `activation.blocker`, and an export in `migration.blocker`. An import names none. While a partition move stages, it reports `awaiting_metadata_membership` when a target node is not an eligible metadata voter, or else `store_duty` when a store check failed. It reports `awaiting_moves` while it is being cancelled, and otherwise `none`. A metadata voter change that has not cut yet reports `store_duty` while a voter it removes still holds a duty in the object store. If none does, it reports `unavailable_voter` when the metadata primary answers and the new voters lack a live quorum or a ready primary. Otherwise it reports `none`. A placement operation read from a node that is not the metadata primary reports only `awaiting_metadata_membership` or `none`. For a placement operation, `placement.blocked_group` and `placement.blocked_node` name the group or node the blocker concerns."
           },
           "observation": {
             "$ref": "#/components/schemas/ClusterObservation"
