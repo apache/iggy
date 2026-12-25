@@ -1051,8 +1051,7 @@ impl Mirror {
     }
 
     /// The Kafka name of topic `key`, when the mirror holds that incarnation and `mapping` lists
-    /// it. A topic of a shadow stream goes by `TopicMapping::shadow_kafka_topic`. A topic whose
-    /// name a shadow of `shadows` takes is not listed.
+    /// it. See [`TopicMapping::listed_kafka_topic`].
     fn kafka_topic_of<'a>(
         &'a self,
         key: TopicKey,
@@ -1067,14 +1066,7 @@ impl Mirror {
             .topics
             .get(&(key.stream_id, key.topic_id))
             .filter(|topic| topic.key == key)?;
-        if let Some(origin) = &stream.shadow_origin {
-            return mapping
-                .shadow_kafka_topic(&stream.name, origin, &topic.name)
-                .map(Cow::Owned);
-        }
-        let kafka_topic = mapping.kafka_topic_of(&stream.name, &topic.name)?;
-        let shadowed = mapping.resolve_name(kafka_topic, shadows).origin.is_some();
-        (!shadowed).then_some(Cow::Borrowed(kafka_topic))
+        mapping.listed_kafka_topic(&stream.name, &topic.name, shadows)
     }
 
     /// The shadow streams that the mirror holds, with their topics.
