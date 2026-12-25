@@ -143,7 +143,7 @@ pub fn fenced_owner_refusal(
     if !reporter_verified {
         return Some(FencedOwnerRefusal::SuccessorUnverified);
     }
-    if let Err(refusal) = cluster.fenced_owner_duty(streams, owner, owner_disk, successor) {
+    if let Err(refusal) = cluster.fenced_owner_release(streams, owner, owner_disk, successor) {
         return Some(refusal);
     }
     if !owner_unreachable {
@@ -356,6 +356,78 @@ mod tests {
         assert_eq!(
             fenced_owner_refusal(&successor_left, &StreamsInner::default(), release()),
             Some(FencedOwnerRefusal::SuccessorLeaving)
+        );
+    }
+
+    #[test]
+    fn given_an_owner_that_sweeps_for_another_node_when_fenced_should_accept_other_successor_and_refuse_donor()
+     {
+        let sweeps_for_peer = ClusterState {
+            store: StoreDuties {
+                claim: Some(StoreClaim {
+                    node: 1,
+                    incarnation: disk(1),
+                    successor: None,
+                    revision: TRANSFER,
+                }),
+                releases: BTreeMap::from([(
+                    1,
+                    StoreRelease {
+                        incarnation: disk(1),
+                        successor: Some(OWNER),
+                    },
+                )]),
+            },
+            ..fenced_cluster()
+        };
+        assert_eq!(
+            fenced_owner_refusal(&sweeps_for_peer, &StreamsInner::default(), release()),
+            None
+        );
+
+        let sweeps_for_successor = ClusterState {
+            store: StoreDuties {
+                claim: Some(StoreClaim {
+                    node: 1,
+                    incarnation: disk(1),
+                    successor: None,
+                    revision: TRANSFER,
+                }),
+                releases: BTreeMap::from([(
+                    SUCCESSOR,
+                    StoreRelease {
+                        incarnation: disk(SUCCESSOR),
+                        successor: Some(OWNER),
+                    },
+                )]),
+            },
+            ..fenced_cluster()
+        };
+        assert_eq!(
+            fenced_owner_refusal(&sweeps_for_successor, &StreamsInner::default(), release()),
+            Some(FencedOwnerRefusal::SuccessorReleased)
+        );
+
+        let claim_owner_sweeps_for_successor = ClusterState {
+            store: StoreDuties {
+                releases: BTreeMap::from([(
+                    SUCCESSOR,
+                    StoreRelease {
+                        incarnation: disk(SUCCESSOR),
+                        successor: Some(OWNER),
+                    },
+                )]),
+                ..claim(OWNER, disk(OWNER), Some(SUCCESSOR))
+            },
+            ..fenced_cluster()
+        };
+        assert_eq!(
+            fenced_owner_refusal(
+                &claim_owner_sweeps_for_successor,
+                &StreamsInner::default(),
+                release()
+            ),
+            Some(FencedOwnerRefusal::SuccessorReleased)
         );
     }
 

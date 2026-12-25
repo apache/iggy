@@ -19,7 +19,7 @@ use crate::args::CliOptions;
 use crate::error::{CmdToolError, IggyCmdError};
 use anyhow::{Context, bail};
 use iggy::clients::client::IggyClient;
-use iggy::prelude::{IdentityInfo, IggyError, PersonalAccessTokenClient, UserClient};
+use iggy::prelude::{IggyError, PersonalAccessTokenClient, UserClient};
 use iggy_cli::commands::binary_system::session::{ServerSession, ensure_default_store};
 use passterm::{Stream, isatty, prompt_password_tty};
 use secrecy::{ExposeSecret, SecretString};
@@ -195,24 +195,26 @@ impl<'a> IggyCredentials<'a> {
             let credentials = self.credentials.as_ref().unwrap();
             match credentials {
                 Credentials::UserNameAndPassword(username_and_password) => {
-                    let _: IdentityInfo = client
+                    if let Err(error) = client
                         .login_user(
                             &username_and_password.username,
                             username_and_password.password.expose_secret(),
                         )
                         .await
-                        .with_context(|| {
-                            format!(
-                                "Problem with server login for username: {}",
-                                username_and_password.username
-                            )
-                        })?;
+                    {
+                        let context =
+                            password_login_failure(&username_and_password.username, &error);
+                        return Err(error).context(context);
+                    }
                 }
                 Credentials::PersonalAccessToken(token_value, _) => {
-                    let _: IdentityInfo = client
+                    if let Err(error) = client
                         .login_with_personal_access_token(token_value.expose_secret())
                         .await
-                        .with_context(|| "Problem with server login with token".to_string())?;
+                    {
+                        let context = token_login_failure(&error);
+                        return Err(error).context(context);
+                    }
                 }
                 Credentials::SessionWithToken(token_value, server_address) => {
                     let login_result = client
@@ -232,7 +234,8 @@ impl<'a> IggyCredentials<'a> {
                                 "Login session expired for Iggy server: {server_address}, please login again or use other authentication method"
                             );
                         }
-                        bail!("Problem with server login with token");
+                        let context = token_login_failure(&err);
+                        return Err(err).context(context);
                     }
                 }
             }
@@ -294,9 +297,58 @@ impl<'a> IggyCredentials<'a> {
     }
 }
 
+/// A server that forwards unknown credentials to external authentication
+/// answers every unknown login as retryable on a backup, mistyped or external,
+/// so the bare error points at neither cause.
+fn password_login_failure(username: &str, error: &IggyError) -> String {
+    if matches!(error, IggyError::TransientNotAccepted) {
+        format!(
+            "Problem with server login for username: {username}. The server did not accept the \
+             login. If the server forwards unknown usernames to external authentication, make \
+             sure that the username is correct and connect to the metadata primary, or try \
+             another node"
+        )
+    } else {
+        format!("Problem with server login for username: {username}")
+    }
+}
+
+const fn token_login_failure(error: &IggyError) -> &'static str {
+    if matches!(error, IggyError::TransientNotAccepted) {
+        "Problem with server login with token. The server did not accept the token. \
+         If the server forwards unknown tokens to external authentication, make sure \
+         that the token is correct and connect to the metadata primary, or try another node"
+    } else {
+        "Problem with server login with token"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_password_login_failure_when_it_is_not_accepted_should_hint_at_the_username() {
+        let hint = password_login_failure("alice", &IggyError::TransientNotAccepted);
+        assert!(hint.contains("alice"));
+        assert!(hint.contains("username is correct"));
+        assert!(hint.contains("metadata primary"));
+        assert_eq!(
+            password_login_failure("alice", &IggyError::InvalidCredentials),
+            "Problem with server login for username: alice"
+        );
+    }
+
+    #[test]
+    fn given_a_token_login_failure_when_it_is_not_accepted_should_hint_at_the_token() {
+        let hint = token_login_failure(&IggyError::TransientNotAccepted);
+        assert!(hint.contains("token is correct"));
+        assert!(hint.contains("metadata primary"));
+        assert_eq!(
+            token_login_failure(&IggyError::InvalidPersonalAccessToken),
+            "Problem with server login with token"
+        );
+    }
 
     #[test]
     fn given_the_credentials_of_a_command_when_it_deletes_a_token_should_relax_the_sign_out_only_for_its_own()

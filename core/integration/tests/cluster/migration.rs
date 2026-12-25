@@ -719,8 +719,8 @@ async fn given_a_source_that_expired_only_its_first_message_when_migrating_shoul
 
 /// Migrate a source whose three voters expired every message that
 /// [`expire_leading_segments`] sent with `large_batches`, after `suffix` was
-/// sent to it, and check that the destination takes the next message at
-/// the offset after it.
+/// sent to it, and check that the destination serves `suffix` at the source's
+/// offsets and takes the next message at the offset after it.
 async fn migrate_expired_source(large_batches: usize, suffix: Range<u32>) {
     let directory = tempfile::tempdir().expect("deployment directory");
     let path = directory.path();
@@ -760,6 +760,11 @@ async fn migrate_expired_source(large_batches: usize, suffix: Range<u32>) {
             }
         }
     }
+    // The fence resumes the destination at the source's next offset whether
+    // or not the suffix was copied, so only a read proves the copy.
+    if !suffix.is_empty() {
+        expect_imported_suffix(&target_client, &stream, &topic, suffix.clone()).await;
+    }
     send(
         &target_client,
         &stream,
@@ -774,6 +779,52 @@ async fn migrate_expired_source(large_batches: usize, suffix: Range<u32>) {
         .unwrap()
         .unwrap();
     assert_eq!(imported.partitions[0].current_offset, u64::from(suffix.end));
+}
+
+/// Poll partition 0 until it serves `suffix`, the messages [`send`] gave the
+/// source after its trim, at the offsets the source assigned them.
+async fn expect_imported_suffix(
+    client: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    suffix: Range<u32>,
+) {
+    let sent = suffix
+        .clone()
+        .map(|index| (u64::from(index), format!("0-{index}").into_bytes()))
+        .collect::<Vec<_>>();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let polled = client
+            .poll_messages(
+                stream,
+                topic,
+                0,
+                &Consumer::default(),
+                &PollingStrategy::offset(u64::from(suffix.start)),
+                PollOptions {
+                    count: suffix.end - suffix.start + 1,
+                    ..PollOptions::default()
+                },
+            )
+            .await;
+        if let Ok(polled) = polled
+            && !polled.messages.is_empty()
+        {
+            let served = polled
+                .messages
+                .iter()
+                .map(|message| (message.header.offset, message.payload.to_vec()))
+                .collect::<Vec<_>>();
+            assert_eq!(served, sent, "the destination serves the source's suffix");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the destination never served the suffix {suffix:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Send one small message and then `large_batches` batches of about one

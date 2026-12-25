@@ -273,16 +273,37 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
 ///
-/// Revision 22 adds the `RetentionStart` cluster transition report, by
-/// which a voter tells the metadata primary the first offset it still retains
-/// after local retention trimmed its prefix. The metadata primary raises the
-/// partition's deletion floor to the offset below the lowest start every
-/// voter reports, so a source that retention trimmed equally on all voters
-/// covers its promised range. An earlier build cannot decode the report. It carries no snapshot
-/// state, so metadata and partition transfer formats are unchanged. Revision 22
-/// also refuses to begin an export whose catalog holds a topic with a finite
-/// message expiry or size limit, which an earlier build freezes.
-pub const REPLICA_WIRE_REVISION: u32 = 22;
+/// Revision 22 adds transition kind 35, which releases the donors of an abandoned
+/// move whose partition is gone, and kind 36, which drops a closed metadata voter
+/// change from a full history. Kind 37 records a disk that its slot released for
+/// good, and kind 38 drops a store duty release that a cancelled evacuation left
+/// behind. The metadata primary proposes all four, and older operations replay
+/// with their original results. The recorded disks extend the metadata snapshot
+/// under format 31 only once there is one. A member of the directory can ask a
+/// seed for the current voters with a join request of operation 0, and a seed
+/// refuses a released disk with code 9. A learner that restarted on its disk sets bit 126
+/// of the nonce in its answer to a voter readiness probe, which a revision 21
+/// primary discards. Revisions 21 and 22 refuse replica links in both directions.
+///
+/// Revision 23 sets bit 7 on the kind byte of `ShadowTopic` follow operations
+/// (`CreateStream`, `RenameStream`, `AdoptTopic`, `DetachTopic`,
+/// `FollowSuccessor`, `ProveTopics` and `FollowProvenSuccessor`) so they are
+/// refused once their origin is retired. Legacy journal entries without bit 7
+/// replay under the original rules so replicas with different checkpoints
+/// converge to the same state. Earlier builds reject the flagged kinds and
+/// apply unflagged operations after retirement.
+///
+/// Revision 24 adds transition kind 39, `RetentionStart`, by which a voter
+/// tells the metadata primary the first offset it still retains after local
+/// retention trimmed its prefix. The metadata primary raises the partition's
+/// deletion floor to the offset below the lowest start every voter reports, so
+/// a source that retention trimmed equally on all voters covers its promised
+/// range. An earlier build cannot decode the report. It carries no snapshot
+/// state, so metadata and partition transfer formats are unchanged. Revisions
+/// 23 and 24 refuse replica links in both directions. Revision 24 also refuses
+/// to begin an export whose catalog holds a topic with a finite message expiry
+/// or size limit, which an earlier build freezes.
+pub const REPLICA_WIRE_REVISION: u32 = 24;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
