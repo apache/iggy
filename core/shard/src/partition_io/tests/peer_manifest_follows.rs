@@ -645,6 +645,74 @@ async fn given_a_shadow_of_a_retired_writer_when_the_successor_manifest_is_liste
     assert_eq!(applied.and_then(|applied| applied.floor), Some(34));
 }
 
+/// The retired cluster trimmed its first segment after its successor read
+/// the store, so the shadow commits the successor's manifest without it.
+/// The commit still counts as the successor's etag, so the next listing of
+/// that etag reads nothing.
+#[compio::test]
+async fn given_a_shadow_of_a_retired_writer_that_trimmed_further_when_the_successor_manifest_is_listed_should_commit_it_trimmed_and_read_it_once()
+ {
+    let (owner, store, status) = follower_through(|store| store as Rc<dyn RemoteObjects>);
+    let trimmed_at_9 = |manifest: PartitionManifest| PartitionManifest {
+        trim_point: Some(9),
+        ..manifest
+    };
+    let retired = trimmed_at_9(written(PEER_CLUSTER, &[(10, 19), (20, 29)]));
+    let successor = written(OTHER_CLUSTER, &[(0, 9), (10, 19), (20, 24), (25, 34)]);
+    let held = trimmed_at_9(written(OTHER_CLUSTER, &[(10, 19), (20, 24), (25, 34)]));
+    publish(&store, &retired).await;
+
+    pumped(&owner, async {
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e1"),
+        );
+        until(&owner, |owner| committed(owner).is_some()).await;
+
+        StoreIdentity {
+            cluster_uid: OTHER_CLUSTER,
+        }
+        .replace(&*store, &peer_layout())
+        .await
+        .unwrap();
+        publish(&store, &successor).await;
+        status.set_succession(Some(Arc::new(Succession::new(OTHER_CLUSTER, [takeover()]))));
+        status.set(PeerStatus {
+            identity: PeerIdentity::Verified {
+                cluster_uid: OTHER_CLUSTER,
+            },
+            ..PeerStatus::default()
+        });
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e2"),
+        );
+        until(&owner, |owner| committed(owner).as_ref() == Some(&held)).await;
+        let reads = counts(&owner).1;
+
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e2"),
+        );
+        compio::time::sleep(TASK_POLL_INTERVAL * 20).await;
+        assert_eq!(
+            counts(&owner).1,
+            reads,
+            "the committed etag is not read again"
+        );
+    })
+    .await;
+
+    assert_eq!(counts(&owner).2, 0, "nothing is refused");
+    assert_eq!(committed(&owner), Some(held));
+}
+
 /// Without the record, the successor's manifest contradicts the retired
 /// writer's log, and the shadow keeps serving the retired writer's
 /// messages past the cutover.

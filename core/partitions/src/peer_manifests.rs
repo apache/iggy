@@ -44,6 +44,14 @@
 //! one of the log it holds, so a rewind committed twice drops nothing of the
 //! successor's.
 //!
+//! The trim point that a partition committed never goes down, since its
+//! consumers moved past the offsets it trims. The retired writer can also
+//! have trimmed segments after its successor read the store, which the
+//! successor still lists. Until the successor trims as far, the primary
+//! commits the successor's manifest without the segments that end at or
+//! below the committed trim point, so the committed manifest differs from
+//! the fetched one for that while.
+//!
 //! The machine holds the last applied manifest whole. The partition's peer
 //! log follows it after every change, and again whenever the partition
 //! starts to follow its peer.
@@ -428,6 +436,44 @@ fn shared_prefix(applied: &PartitionManifest, fetched: &PartitionManifest) -> us
             .count()
 }
 
+/// `fetched` trimmed up to the trim point of `committed` when that one is
+/// higher, `None` when `fetched` trims as far, and for a manifest of another
+/// incarnation.
+///
+/// A committed trim point never goes down: consumers moved past the offsets
+/// it trims, and committing a lower one would serve those segments again.
+/// The successor of a writer that an origin recovery retired lists the
+/// segments it took as they were when it read the store, and the retired
+/// writer can have trimmed some of them since, a trim the shadow committed.
+/// The successor's manifest is newer all the same, so the shadow commits it
+/// without the segments that end at or below the committed trim point,
+/// rather than refusing it and holding the retired writer's log until the
+/// successor trims as far. The committed manifest then differs from the
+/// fetched one, and agrees with it again once the successor's own trim
+/// point reaches the committed one. A segment that the successor merged
+/// across the committed trim point starts at or below it, so the peer log
+/// refuses the result until the successor trims that segment as well.
+///
+/// An older manifest of the committed writer trims less too, and stays
+/// older once trimmed: the peer log refuses it, or it lists what the
+/// committed manifest lists.
+fn trimmed_as_committed(
+    committed: Option<&PartitionManifest>,
+    fetched: &PartitionManifest,
+) -> Option<PartitionManifest> {
+    let trim_point = committed
+        .filter(|committed| committed.prefix == fetched.prefix)?
+        .trim_point
+        .filter(|&trim_point| fetched.trim_point < Some(trim_point))?;
+    let mut trimmed = fetched.clone();
+    trimmed
+        .segments
+        .retain(|segment| segment.end_offset > trim_point);
+    trimmed.trim_point = Some(trim_point);
+    trimmed.floor = fetched.floor.max(Some(trim_point));
+    Some(trimmed)
+}
+
 /// Whether the log of `rewound` takes `fetched`, or lists the same already.
 fn takes(rewound: &PartitionManifest, fetched: &PartitionManifest) -> bool {
     lists_the_same(rewound, fetched)
@@ -565,10 +611,28 @@ where
             .and_then(PeerManifests::applied)
     }
 
+    /// What the commands of [`Self::peer_manifest_requests`] and
+    /// [`Self::peer_rewind_requests`] for `fetched` commit, when that is not
+    /// `fetched` itself: while the committed trim point is above the one of
+    /// `fetched`, `fetched` without the segments that end at or below it.
+    /// The trim point of a partition never goes down, so the segments that
+    /// the retired writer of an origin recovery trimmed do not come back
+    /// from its successor's manifest. `None` when the commands commit
+    /// `fetched`.
+    #[must_use]
+    pub fn peer_manifest_trimmed_as_committed(
+        &self,
+        fetched: &PartitionManifest,
+    ) -> Option<PartitionManifest> {
+        trimmed_as_committed(self.committed_peer_manifest(), fetched)
+    }
+
     /// The requests that commit `fetched`, for the primary's `on_request`,
     /// numbered from `first_request`. Empty when the committed manifest
     /// lists the same as `fetched`, whatever it says of the time it was
-    /// published.
+    /// published. While the committed trim point is above the one of
+    /// `fetched`, they commit `fetched` trimmed up to it instead, see
+    /// [`Self::peer_manifest_trimmed_as_committed`].
     ///
     /// # Errors
     /// See [`PeerManifestCommitError`]. The peer log refuses `fetched`, or it
@@ -580,11 +644,13 @@ where
     ) -> Result<Vec<Message<RoutedRequestHeader>>, PeerManifestCommitError> {
         let peer = self.peer_log().ok_or(PeerManifestRefusal::NotFollowing)?;
         let committed = self.committed_peer_manifest();
-        if committed.is_some_and(|committed| lists_the_same(committed, fetched)) {
+        let trimmed = trimmed_as_committed(committed, fetched);
+        let target = trimmed.as_ref().unwrap_or(fetched);
+        if committed.is_some_and(|committed| lists_the_same(committed, target)) {
             return Ok(Vec::new());
         }
-        peer.check(fetched)?;
-        deltas(committed, fetched)?
+        peer.check(target)?;
+        deltas(committed, target)?
             .iter()
             .zip(first_request..)
             .map(|(delta, request)| {
@@ -599,10 +665,12 @@ where
     /// rewound log takes it, numbered from `first_request`. When the kept
     /// segments do not take `fetched`, as after the retired writer merged
     /// some of them, the rewind drops every segment from the first one that
-    /// `fetched` lists otherwise, if the log that leaves takes it. `None`
-    /// when the rewind would drop no segment, and when `fetched` names no
-    /// writer or the one of the committed manifest, whose rewind the machine
-    /// refuses.
+    /// `fetched` lists otherwise, if the log that leaves takes it. The rewind
+    /// keeps the committed trim point, and while it is above the one of
+    /// `fetched`, the requests commit `fetched` trimmed up to it, see
+    /// [`Self::peer_manifest_trimmed_as_committed`]. `None` when the rewind
+    /// would drop no segment, and when `fetched` names no writer or the one
+    /// of the committed manifest, whose rewind the machine refuses.
     ///
     /// The caller passes a `keep_below` only for a committed manifest of a
     /// writer that an origin recovery retired, and a `fetched` of its
@@ -628,18 +696,20 @@ where
         if writer == 0 || writer == committed.writer.cluster_uid {
             return Ok(None);
         }
-        let Some((rewind, rewound)) = rewind_toward(committed, fetched, keep_below) else {
+        let trimmed = trimmed_as_committed(Some(committed), fetched);
+        let target = trimmed.as_ref().unwrap_or(fetched);
+        let Some((rewind, rewound)) = rewind_toward(committed, target, keep_below) else {
             return Ok(None);
         };
         let mut requests =
             vec![self.command_request(FOLLOW_PEER_MANIFEST, &rewind.encode(), first_request)?];
-        let follows = if lists_the_same(&rewound, fetched) {
+        let follows = if lists_the_same(&rewound, target) {
             Ok(Vec::new())
         } else {
             PeerLog::of_manifest(rewound.prefix, Some(&rewound))
-                .check(fetched)
+                .check(target)
                 .map_err(PeerManifestCommitError::from)
-                .and_then(|()| deltas(Some(&rewound), fetched))
+                .and_then(|()| deltas(Some(&rewound), target))
         };
         let refused = match follows {
             Ok(steps) => {
