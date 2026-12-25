@@ -569,6 +569,69 @@ fn given_a_backup_that_knows_a_lost_commit_when_the_group_restarts_should_commit
     }
 }
 
+/// The same loss on an idle group: no client write follows the restart. The
+/// backup that knows the lost commit must still join the view the others
+/// start, or the group runs one replica short until a write happens to land.
+#[test]
+fn given_a_backup_that_knows_a_lost_commit_when_the_group_stays_idle_should_join_the_view() {
+    const PRIMARY: u8 = 0;
+    const KNOWER: u8 = 1;
+    const ACKER: u8 = 2;
+    /// Ten times the steps that the other tests give a view to settle.
+    const IDLE_STEPS: usize = 10 * SETTLE_STEPS;
+    let namespace = namespace();
+    let (mut sim, client) = cluster(SEED);
+    sim.register_client_with_primary(&client);
+    sim.set_partition_durability(namespace, iggy_common::Durability::Replicated);
+    sim.seed_stream_topic_partition(namespace);
+    for replica in &sim.replicas {
+        materialise_partition(replica, namespace, sim.consumer_offsets_max);
+    }
+    step_until(&mut sim, "the fresh group never elected replica 0", |sim| {
+        group(sim, PRIMARY).is_some_and(|group| group.status == Status::Normal && group.is_primary)
+    });
+    let first_view = group(&sim, PRIMARY).unwrap().view;
+
+    for holder in [PRIMARY, ACKER] {
+        set_link_drops(&mut sim, holder, KNOWER, Some(is_group_prepare));
+        set_link_drops(&mut sim, KNOWER, holder, Some(is_group_repair_request));
+    }
+    let reply = send(&mut sim, &client, PRIMARY, b"lost");
+    assert_eq!(reply.header().status, 0);
+    let lost_op = reply.header().commit;
+    step_until(&mut sim, "the backup never learned of the commit", |sim| {
+        group(sim, KNOWER).is_some_and(|group| group.commit_max == lost_op)
+    });
+    assert_eq!(
+        group(&sim, KNOWER).map(|group| group.head),
+        Some(lost_op - 1)
+    );
+
+    for holder in [PRIMARY, ACKER] {
+        sim.replica_crash(holder);
+    }
+    for holder in [PRIMARY, ACKER] {
+        sim.replica_restart_losing_unsynced_messages(holder);
+        set_link_drops(&mut sim, holder, KNOWER, None);
+        set_link_drops(&mut sim, KNOWER, holder, None);
+    }
+
+    let joined = (0..IDLE_STEPS).any(|_| {
+        sim.step();
+        group(&sim, KNOWER)
+            .is_some_and(|group| group.status == Status::Normal && group.view > first_view)
+            && [PRIMARY, ACKER]
+                .into_iter()
+                .any(|leader| settled_above(&sim, leader, first_view, true))
+    });
+    assert!(
+        joined,
+        "backup {KNOWER} never joined the view the restarted replicas started without op \
+         {lost_op}: {:?}",
+        groups(&sim)
+    );
+}
+
 /// Send `payload` to `replica` and step until its reply arrives. A commit can
 /// wait for a resend of the prepare, which takes more steps than
 /// `tests::submit_and_wait_for_reply` allows.

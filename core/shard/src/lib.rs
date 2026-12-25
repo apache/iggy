@@ -3170,8 +3170,8 @@ where
     parked_votes: RefCell<BTreeMap<(u64, u8, u128), ParkedVote>>,
     /// Retirements of lost voters shard 0 decided and has not persisted yet.
     retirement_changes: Cell<RetirementChanges>,
-    /// Nodes whose refused retirement this shard already logged.
-    retirement_refusals_logged: Cell<u32>,
+    /// What shard 0 noted about retirements in this boot.
+    retirement_notes: Cell<retirement::RetirementNotes>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -4917,8 +4917,15 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    let op_head = pending.map_or_else(
+        || partition.consensus().sequencer().current_sequence(),
+        |pending| pending.op_head,
+    );
+    // Nothing is cut for a head below the fence floor: a merged log that ends
+    // there is forfeited when its view would start (`start_pending_view`).
     if !partition.consensus().view_log_unproven()
         || partition.consensus().view_log_repair_op().is_some()
+        || op_head < partition.fence_floor()
     {
         return None;
     }
@@ -4926,12 +4933,6 @@ where
     let committed_floor = partition
         .fence_floor()
         .max(partition.log.journal().inner.evicted_through());
-    let op_head = pending.map_or_else(
-        || partition.consensus().sequencer().current_sequence(),
-        |pending| pending.op_head,
-    );
-    // An adopted head never omits a known commit (`handle_start_view`).
-    debug_assert!(op_head >= partition.fence_floor());
     let above_head = op_head.max(committed_floor).checked_add(1)?;
     partition
         .log

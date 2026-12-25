@@ -572,6 +572,74 @@ fn given_a_lost_voter_and_a_restarted_voter_when_the_restarted_one_retires_it_sh
     );
 }
 
+/// `waiting` restarts while `lost` is down and hears from every live voter
+/// before any of them retired `lost`. Then `retiring` restarts with
+/// `--lost-voter lost`, so every live voter retires it. `waiting` must bind
+/// without a second restart, and the live voters commit again.
+fn rejoin_after_a_late_retirement(replicas: u8, waiting: u8, retiring: u8, lost: u8) {
+    let members: Vec<u8> = (0..replicas).collect();
+    let live: Vec<u8> = members
+        .iter()
+        .copied()
+        .filter(|&member| member != lost)
+        .collect();
+    let (mut sim, client) = sized_cluster(LOST_VOTER_SEED, replicas, 1);
+    sim.register_client_with_primary(&client);
+    let warm_op = create_stream(&mut sim, &client, "warmup");
+    step_until(&mut sim, "a replica never applied the warmup", |sim| {
+        metadata_committed(sim, &members, warm_op).then_some(())
+    });
+
+    sim.replica_crash(lost);
+    sim.replica_crash(waiting);
+    sim.replica_restart(waiting);
+    step_until(
+        &mut sim,
+        "the live voters never answered the probe",
+        |sim| {
+            sim.metadata_consensus(usize::from(waiting))
+                .is_some_and(|consensus| consensus.recovery_view_awaited() == 1 << lost)
+                .then_some(())
+        },
+    );
+
+    sim.replica_crash(retiring);
+    sim.replica_restart_retiring(retiring, &[lost]);
+    step_until(&mut sim, "the waiting voter never bound its view", |sim| {
+        sim.metadata_consensus(usize::from(waiting))
+            .is_some_and(|consensus| !consensus.awaits_recovery_view())
+            .then_some(())
+    });
+    let leader = step_until(
+        &mut sim,
+        "the live voters never elected",
+        Simulator::metadata_leader,
+    );
+    let request = client.create_stream("after the retirement");
+    let reply = submit_and_wait_for_reply(&mut sim, client.client_id(), leader, request);
+    assert_eq!(result_code(reply.body()), Some(0));
+    let op = sim
+        .metadata_consensus(usize::from(leader))
+        .expect("the primary hosts the metadata plane")
+        .sequencer()
+        .current_sequence();
+    step_until(&mut sim, "the live voters never committed", |sim| {
+        metadata_committed(sim, &live, op).then_some(())
+    });
+}
+
+#[test]
+fn given_three_voters_when_the_lost_one_is_retired_after_the_probe_was_answered_should_bind_and_commit()
+ {
+    rejoin_after_a_late_retirement(3, HOLDER, OLD_PRIMARY, ABSENT);
+}
+
+#[test]
+fn given_four_voters_when_the_lost_one_is_retired_after_the_probe_was_answered_should_bind_and_commit()
+ {
+    rejoin_after_a_late_retirement(4, HOLDER, ABSENT, 3);
+}
+
 /// A restarted voter asks to retire a voter that is in fact running. The
 /// survivor refuses, the restarted voter binds on that voter's own answer, and
 /// no node is retired.

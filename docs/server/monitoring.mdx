@@ -122,7 +122,7 @@ While votes wait, each shard reports the two hold counts, `partition_io_wait_dep
 
 For slow restarts, set `RUST_LOG=info,iggy.recovery=trace`. The disk load reports time spent opening consensus files and reading the WAL, loading the checkpoint and segments, opening persistence and finishing the copy.
 
-For a restarted voter in a replicated partition, match `namespace_raw` across the disk load, first recovery probe and the info entry that records when the replica binds its view. The `awaited` bitmask identifies members that still owe a reply by their index in the partition's replica set.
+For a restarted voter in a replicated partition, match `namespace_raw` across the disk load, first recovery probe and the info entry that records when the replica binds its view. The `awaited` bitmask identifies members that still owe a reply by their index in the partition's replica set. The `targets` bitmask identifies the members that the probe goes to. It also includes members that answered before a lost voter was retired and are asked again.
 
 To follow redistribution, enable debug logging for `iggy.placement` for planner decisions and the number of moves in flight. At trace level, match the placement ID to each move's `operation_id`, then follow its `namespace_raw` through handover and source release. Limit tracing to a diagnostic run on large clusters. Each active move can generate many events.
 

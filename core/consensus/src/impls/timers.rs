@@ -107,6 +107,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // A merge parked for the superseded view may describe a different log, so
         // drop it and let the new attempt re-derive from the DVCs it collects.
         *self.pending_view_log.borrow_mut() = None;
+        self.release_waiters();
+    }
+
+    /// Wake every client waiting on this replica's pipeline with `Canceled`,
+    /// drop the requests it queued, and forget the acknowledgements and commit
+    /// announcements of the view it leaves. The prepare queue stays for the
+    /// `DoViewChange`.
+    pub(super) fn release_waiters(&self) {
         self.loopback_queue.borrow_mut().clear();
         self.commit_announcements.borrow_mut().reset();
         let mut pipeline = self.pipeline.borrow_mut();
@@ -383,6 +391,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 "heartbeat timed out behind a newer view; probing to catch up"
             );
             self.begin_view_probe();
+            // Normal in its view until now, so its journal holds every op it
+            // acknowledged there, unless a repair is still filling the log.
+            self.probing_acknowledged_log
+                .set(!self.view_log_unproven.get());
             return Vec::new();
         }
 
@@ -412,8 +424,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             && self.sequencer.current_sequence() == 0
             && self.log_view() == 0
             && self
-                .recovery_view
-                .get()
+                .recovery_view()
                 .is_some_and(|recovery| recovery.established && recovery.trusted == 0)
         {
             // A fresh static roster elects its configured first primary after every disk reports.
@@ -523,6 +534,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn joins_view_change_vote(&self, voter: u8, view: u32) -> bool {
         let current = self.view.get();
         view >= self.start_view_change_view.get()
+            // In a view below one this life voted in, every ack is fenced.
+            && view >= self.vote_view.get()
             && !self.has_observed_newer_view()
             && (self.status.get() == Status::ViewChange
                 || self.votes_to_leave_view()
@@ -630,6 +643,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         self.view.set(new_view);
         self.status.set(Status::ViewChange);
+        self.probing_acknowledged_log.set(false);
         self.reset_view_change_state();
         self.unprove_superseded_merge();
         self.sent_own_start_view_change.set(true);
@@ -641,6 +655,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             let mut timeouts = self.timeouts.borrow_mut();
             timeouts.stop(TimeoutKind::NormalHeartbeat);
+            // Nothing is resent until a primary of the new view rebuilds its
+            // pipeline.
+            timeouts.stop(TimeoutKind::Prepare);
             timeouts.start(TimeoutKind::StartViewChangeMessage);
             timeouts.start_view_change_status();
             timeouts.start(TimeoutKind::RequestStartViewMessage);

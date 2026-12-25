@@ -127,7 +127,8 @@ pub fn remove(storage: &SimStorage, namespace: IggyNamespace, incarnation: u64) 
 /// holds, and return the head that survives. A crash takes what the WAL had not
 /// synced, so an op above the applied prefix that the WAL lost is lost here too.
 /// Production recovers that suffix from the WAL itself, so an entry the journal
-/// does not hold at the same op is truncated from the WAL by the caller.
+/// does not hold at the same op is truncated from the WAL by the caller. The
+/// append counter follows the cut, as a boot derives it from what it kept.
 fn fit_to_wal(retained: &mut RetainedPartitionState, persistence: &PartitionPersistence) -> u64 {
     let journal = &retained.log.journal().inner;
     let held = |op: u64| journal.repair_header(op).map(|header| header.checksum);
@@ -146,6 +147,7 @@ fn fit_to_wal(retained: &mut RetainedPartitionState, persistence: &PartitionPers
             .or_else(|| persistence.checksum(kept))
             .unwrap_or_default();
         let mut write_offset = retained.durable_offset;
+        let mut journal_holds_messages = false;
         for op in retained.applied_op + 1..=kept {
             if journal
                 .repair_header(op)
@@ -156,12 +158,13 @@ fn fit_to_wal(retained: &mut RetainedPartitionState, persistence: &PartitionPers
             {
                 write_offset = write_offset
                     .max(batch.header.base_offset + u64::from(batch.header.message_count) - 1);
+                journal_holds_messages = true;
             }
         }
         block_on(journal.remove_range(kept + 1..=u64::MAX))
             .expect("the retained journal drops a suffix");
         retained.head_op = kept;
-        retained.write_offset = write_offset;
+        retained.cut_append_counter(write_offset, journal_holds_messages);
     }
     first_divergent.map_or(kept, |op| op - 1)
 }

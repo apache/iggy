@@ -20,8 +20,9 @@
 //! settles that suffix's fate may move it, and only downward.
 
 use super::*;
-use crate::LocalPipeline;
 use crate::test_bus::{NoopBus, make_start_view};
+use crate::{HistoryRecovery, LocalPipeline, ViewChangeReason};
+use iggy_binary_protocol::DoViewChangeHeader;
 use server_common::sharding::METADATA_GROUP;
 
 /// Recovered at head 120, proven committed only through 100, in view 7.
@@ -127,6 +128,68 @@ fn given_a_zero_head_when_redeciding_should_leave_the_barrier_armed() {
         consensus.recovery_barrier(),
         120,
         "a zero head must not disarm the gate"
+    );
+}
+
+/// A view that kept no op of the recovered suffix while nothing is committed
+/// must not keep the barrier armed: the replica could never admit a request
+/// once it leads.
+#[test]
+fn given_an_armed_barrier_when_an_empty_view_is_adopted_and_the_replica_leads_again_should_admit_requests()
+ {
+    let plane = PlaneKind::Metadata;
+    // Replica 0 restarted with op 1 journaled and never committed.
+    let mut consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
+    consensus.restore_view(ViewRestore {
+        durable_view: Some((0, 0)),
+        view_fallback: None,
+        seed_view: None,
+    });
+    consensus.restore_history(
+        HistoryRecovery::Certified {
+            view: 0,
+            truncate_from: None,
+        },
+        (1, 0),
+        None,
+    );
+    consensus.init_as_backup();
+    consensus.sequencer().set_sequence(1);
+    consensus.set_recovery_barrier(1);
+    // Replicas 1 and 2 started view 1 without op 1.
+    let _: Vec<VsrAction> =
+        consensus.handle_start_view(plane, make_start_view(1, 0, 0, 1, 0).header(), &[]);
+    assert_eq!(consensus.sequencer().current_sequence(), 0);
+
+    // Leadership comes back to replica 0 in view 3.
+    let _: Vec<VsrAction> =
+        consensus.enter_view_change(plane, 3, ViewChangeReason::ReceivedStartViewChange);
+    for peer in [1, 2] {
+        let vote = Message::<DoViewChangeHeader>::new(size_of::<DoViewChangeHeader>())
+            .transmute_header(|_, header: &mut DoViewChangeHeader| {
+                header.command = Command::DoViewChange;
+                header.cluster = 1;
+                header.replica = peer;
+                header.view = 3;
+                header.log_view = 1;
+                header.group = METADATA_GROUP;
+                header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+                header.size = u32::try_from(size_of::<DoViewChangeHeader>()).unwrap();
+            });
+        let _: Vec<VsrAction> = consensus.handle_do_view_change(plane, vote.header(), &[]);
+    }
+    let _: Vec<VsrAction> = consensus.start_pending_view(plane);
+    assert!(consensus.is_acting_primary());
+    // Admission also waits until the superblock holds the view.
+    let written = consensus.vsr_state(0, 0);
+    consensus.mark_superblock_durable(written.view, written.log_view);
+    consensus.mark_adopted_view_durable(written.adopted_view.as_ref());
+    consensus.mark_history_certificate_durable(written.history_certificate());
+    assert!(
+        crate::is_caught_up_primary(&consensus),
+        "the primary of view 3 admits nothing: recovery barrier {} above commit_max {}",
+        consensus.recovery_barrier(),
+        consensus.commit_max()
     );
 }
 

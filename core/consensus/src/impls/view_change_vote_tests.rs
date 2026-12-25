@@ -27,7 +27,7 @@ use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_commit, make_start_view_change};
 use crate::vsr_timeout::TimeoutKind;
 use crate::{LocalPipeline, RecoveryReply, ViewChangeReason};
-use iggy_binary_protocol::DoViewChangeHeader;
+use iggy_binary_protocol::{DoViewChangeHeader, StartViewChangeHeader, StartViewHeader};
 use server_common::sharding::METADATA_GROUP;
 
 const REPLICA_COUNT: u8 = 3;
@@ -40,6 +40,8 @@ const CANDIDATE: u8 = 1;
 const BACKUP: u8 = 2;
 /// The third view after `VIEW`, which `PRIMARY` leads again.
 const STARTED_VIEW: u32 = VIEW + 3;
+/// The partition group of the barred copy in the vote-view tests.
+const PARTITION: u64 = 7;
 const PLANE: PlaneKind = PlaneKind::Metadata;
 
 fn replica(replica: u8) -> VsrConsensus<NoopBus, LocalPipeline> {
@@ -491,6 +493,118 @@ fn given_an_empty_vote_for_the_next_view_should_keep_the_primary_in_its_view() {
     assert!(consensus.is_primary());
     assert_eq!(consensus.status(), Status::Normal);
     assert_eq!(consensus.view(), VIEW);
+}
+
+/// A barred partition copy that voted empty in view `NEXT_VIEW + 1`, then
+/// adopted the late answer to its probe in view `VIEW`, where its vote fences
+/// every ack.
+fn fenced_in_a_lower_view() -> VsrConsensus<NoopBus, LocalPipeline> {
+    let plane = PlaneKind::Partitions;
+    let consensus = VsrConsensus::new(
+        1,
+        CANDIDATE,
+        REPLICA_COUNT,
+        PARTITION,
+        NoopBus,
+        LocalPipeline::new(),
+    );
+    consensus.set_recovery_election_allowed(false);
+    consensus.set_recovered_log_complete(false);
+    consensus.join(JoinMode::ProbeAsBackup {
+        await_state_transfer: false,
+    });
+    assert_eq!(consensus.status(), Status::Recovering);
+
+    // A peer's vote for view 2 draws the empty vote, which stamps vote_view 2.
+    let vote = make_start_view_change(NEXT_VIEW + 1, PRIMARY).transmute_header(
+        |old, header: &mut StartViewChangeHeader| {
+            *header = StartViewChangeHeader {
+                group: PARTITION,
+                ..old
+            };
+        },
+    );
+    let empty_vote = consensus.handle_start_view_change(plane, vote.header());
+    assert!(
+        matches!(
+            empty_vote.as_slice(),
+            [VsrAction::SendDoViewChange { view, .. }] if *view == NEXT_VIEW + 1
+        ),
+        "{empty_vote:?}"
+    );
+    // The answer to its probe arrives late: it adopts view 0, fenced.
+    let answer = test_bus::make_start_view(VIEW, 0, 0, PRIMARY, 0).transmute_header(
+        |old, header: &mut StartViewHeader| {
+            *header = StartViewHeader {
+                group: PARTITION,
+                ..old
+            };
+        },
+    );
+    let _ = consensus.handle_start_view(plane, answer.header(), &[]);
+    assert_eq!(
+        (consensus.status(), consensus.view()),
+        (Status::Normal, VIEW)
+    );
+    assert!(consensus.acks_fenced());
+    consensus
+}
+
+/// A replica that voted in a view above its own must neither enter nor lead
+/// a lower view, where it may acknowledge nothing.
+#[test]
+fn given_a_replica_that_voted_in_a_higher_view_when_a_do_view_change_pulls_it_lower_should_not_lead_fenced()
+ {
+    let plane = PlaneKind::Partitions;
+    let consensus = fenced_in_a_lower_view();
+
+    // The last voter retransmits its DoViewChange for view 1.
+    let retransmit = Message::<DoViewChangeHeader>::new(size_of::<DoViewChangeHeader>())
+        .transmute_header(|_, header: &mut DoViewChangeHeader| {
+            header.command = Command::DoViewChange;
+            header.cluster = 1;
+            header.replica = BACKUP;
+            header.view = NEXT_VIEW;
+            header.group = PARTITION;
+            header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+            header.size = u32::try_from(size_of::<DoViewChangeHeader>()).unwrap();
+        });
+    let _ = consensus.handle_do_view_change(plane, retransmit.header(), &[]);
+    let _ = consensus.start_pending_view(plane);
+    assert!(
+        !(consensus.is_acting_primary() && consensus.acks_fenced()),
+        "replica {CANDIDATE} leads view {} in normal status, but its vote in view {} fences \
+         every PrepareOk it would send",
+        consensus.view(),
+        NEXT_VIEW + 1
+    );
+}
+
+/// The same replica hears the primary of its view vote for the next one.
+/// Joining would enter a view below its vote, where it refuses every
+/// `DoViewChange`, and the change would wait out one more status timeout.
+#[test]
+fn given_a_replica_that_voted_in_a_higher_view_when_a_start_view_change_pulls_it_lower_should_stay_in_its_view()
+ {
+    let consensus = fenced_in_a_lower_view();
+    let vote = make_start_view_change(NEXT_VIEW, PRIMARY).transmute_header(
+        |old, header: &mut StartViewChangeHeader| {
+            *header = StartViewChangeHeader {
+                group: PARTITION,
+                ..old
+            };
+        },
+    );
+
+    let actions = consensus.handle_start_view_change(PlaneKind::Partitions, vote.header());
+
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(
+        (consensus.status(), consensus.view()),
+        (Status::Normal, VIEW),
+        "replica {CANDIDATE} voted in view {} and must not enter view {NEXT_VIEW}",
+        NEXT_VIEW + 1
+    );
 }
 
 /// With 4 replicas f = (4 - 1) / 2 is 1, but a view-change quorum is 3. A

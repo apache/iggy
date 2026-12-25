@@ -34,7 +34,7 @@ use crate::view_change_quorum::{
 };
 use crate::vsr_timeout::TimeoutKind;
 use crate::{
-    HistoryRecovery, LocalPipeline, MergeOutcome, RepairEvidence, ViewChangeReason,
+    HistoryRecovery, LocalPipeline, MergeOutcome, RecoveryReply, RepairEvidence, ViewChangeReason,
     merge_dvc_quorum,
 };
 use iggy_binary_protocol::{DoViewChangeHeader, StartViewChangeHeader, StartViewHeader};
@@ -347,10 +347,11 @@ fn given_a_head_above_the_checkpoint_when_the_checkpoint_passes_the_adopted_head
     assert_eq!(backup.sequencer().current_sequence(), LIVE_HEAD);
 }
 
-/// A primary-elect starts its view from the merge it parked. A checkpoint
-/// above the merged head must not drop that log, or the view never starts.
+/// A primary-elect keeps the merge it parked when a checkpoint passes the
+/// merged head. Starting the view from it would stamp ops the replica already
+/// applied, so the elect forfeits the view instead.
 #[test]
-fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_keep_the_parked_log() {
+fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_forfeit_the_view() {
     const PASSED: u64 = HEAD + 3;
     let history = history_in(PARTITION_GROUP);
     let plane = plane_of(PARTITION_GROUP);
@@ -391,18 +392,218 @@ fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_keep_th
     assert!(elect.is_primary_elect());
     assert!(elect.view_log_unproven());
 
-    // Known gap: the start takes the merged head as it is and compares
-    // nothing with the commit point, so the view opens below the checkpoint.
     let actions = elect.start_pending_view(plane);
     assert!(
         matches!(
             actions.first(),
-            Some(VsrAction::SendStartView { op: HEAD, .. })
+            Some(VsrAction::SendStartViewChange { view, .. }) if *view == MERGED_VIEW + 1
         ),
-        "view {MERGED_VIEW} must start from the parked log: {actions:?}"
+        "view {MERGED_VIEW} must not start below the checkpoint: {actions:?}"
     );
-    assert_eq!(elect.sequencer().current_sequence(), HEAD);
+    assert!(!elect.is_primary_elect());
+    assert_ne!(elect.status(), Status::Normal);
     assert_eq!(elect.commit_min(), PASSED);
+}
+
+/// A backup that probes behind a newer view without a restart keeps the ops
+/// it acknowledged in its own view.
+#[test]
+fn given_a_live_backup_probing_behind_a_newer_view_when_a_stale_start_view_of_its_view_arrives_should_keep_its_head()
+ {
+    const ACKED_HEAD: u64 = 10;
+    const COMMIT: u64 = 5;
+    let backup = backup_at(OLD_VIEW, OLD_VIEW, ACKED_HEAD, COMMIT);
+    backup.set_incarnation(0xbeef);
+    backup.observe_newer_view(OLD_VIEW + 1);
+    backup.handle_normal_heartbeat_timeout(PlaneKind::Metadata, false);
+    assert_eq!(backup.status(), Status::Recovering);
+
+    // The primary of the view sent it before it prepared op 6.
+    let stale = make_start_view(OLD_VIEW, COMMIT, COMMIT, OLD_PRIMARY, 0);
+    backup.handle_start_view(PlaneKind::Metadata, stale.header(), &[]);
+    assert_eq!(
+        backup.sequencer().current_sequence(),
+        ACKED_HEAD,
+        "a StartView sent earlier in view {OLD_VIEW} rewound the acknowledged head"
+    );
+}
+
+/// A restarted replica whose own durable view is above every answer to its
+/// probe accepts a `StartView` of that view only when it echoes this boot's
+/// incarnation.
+#[test]
+fn given_a_replica_bound_at_its_own_view_when_an_unsolicited_start_view_of_that_view_arrives_should_keep_its_head()
+ {
+    const ACKED_HEAD: u64 = 3;
+    const COMMIT: u64 = 2;
+    let mut restarted =
+        VsrConsensus::new(1, BACKUP, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
+    restarted.restore_view(ViewRestore {
+        durable_view: Some((OLD_VIEW, OLD_VIEW)),
+        view_fallback: None,
+        seed_view: None,
+    });
+    restarted.restore_history(
+        HistoryRecovery::Certified {
+            view: OLD_VIEW,
+            truncate_from: None,
+        },
+        (ACKED_HEAD, 0),
+        None,
+    );
+    restarted.sequencer().set_sequence(ACKED_HEAD);
+    restarted.restore_commit_state(COMMIT, COMMIT);
+    restarted.set_incarnation(0x1234);
+    restarted.require_recovery_view();
+    // Both other voters answer from a view below this replica's own view.
+    for member in [OLD_PRIMARY, ADOPTED_VIEW_PRIMARY] {
+        restarted.record_recovery_view(RecoveryReply {
+            member,
+            view: 0,
+            trusted: true,
+            history: CopyHistory::Recorded,
+            unserved: false,
+            retired: 0,
+        });
+    }
+    assert!(!restarted.awaits_recovery_view());
+    assert_eq!(restarted.view(), OLD_VIEW);
+
+    // The primary of the view sent it before this replica restarted.
+    let stale = make_start_view(OLD_VIEW, COMMIT, COMMIT, OLD_PRIMARY, 0);
+    restarted.handle_start_view(PlaneKind::Metadata, stale.header(), &[]);
+    assert_eq!(
+        restarted.sequencer().current_sequence(),
+        ACKED_HEAD,
+        "a StartView of view {OLD_VIEW} sent before the restart truncated op {ACKED_HEAD}"
+    );
+}
+
+/// A `StartView` of `ADOPTED_VIEW` with an empty log, in the partition group.
+fn empty_partition_view() -> Message<StartViewHeader> {
+    let start_view = make_start_view(ADOPTED_VIEW, 0, 0, ADOPTED_VIEW_PRIMARY, 0);
+    let original = *start_view.header();
+    start_view.transmute_header(|_, header: &mut StartViewHeader| {
+        *header = StartViewHeader {
+            group: PARTITION_GROUP,
+            ..original
+        };
+    })
+}
+
+/// Under `replicated` durability a view change can drop an op with every
+/// copy of it. A backup that heard of its commit and never held the op
+/// adopts the view and forgets the commit.
+#[test]
+fn given_a_backup_that_knows_a_lost_commit_when_the_view_starts_below_it_should_adopt_the_view() {
+    let plane = PlaneKind::Partitions;
+    let knower = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, 0, 0);
+    knower.set_recovered_log_complete(false);
+    knower.advance_commit_max(1);
+    knower.enter_view_change(
+        plane,
+        ADOPTED_VIEW,
+        ViewChangeReason::ReceivedStartViewChange,
+    );
+
+    knower.handle_start_view(plane, empty_partition_view().header(), &[]);
+    assert_eq!(
+        knower.status(),
+        Status::Normal,
+        "no replica holds op 1 any more, so refusing the view keeps the backup out"
+    );
+    assert_eq!(
+        knower.commit_max(),
+        0,
+        "a commit the view lost must not apply the op that reuses its number"
+    );
+}
+
+/// A late `StartView` of the log's own view can end below a commit that came
+/// later in that view. It names no lost op, so it must not lower the commit
+/// point, even while the log is unproven.
+#[test]
+fn given_an_unproven_log_when_a_late_start_view_of_its_view_ends_below_a_known_commit_should_keep_the_commit()
+ {
+    const HELD: u64 = 1;
+    let plane = PlaneKind::Partitions;
+    let knower = backup_in(PARTITION_GROUP, ADOPTED_VIEW, ADOPTED_VIEW, HELD, HELD);
+    knower.set_recovered_log_complete(false);
+    knower.advance_commit_max(HELD + 1);
+    knower.view_log_unproven.set(true);
+    let late = make_start_view(ADOPTED_VIEW, HELD, HELD, ADOPTED_VIEW_PRIMARY, 0);
+    let original = *late.header();
+    let late = late.transmute_header(|_, header: &mut StartViewHeader| {
+        *header = StartViewHeader {
+            group: PARTITION_GROUP,
+            ..original
+        };
+    });
+
+    let _: Vec<VsrAction> = knower.handle_start_view(plane, late.header(), &[]);
+
+    assert_eq!(
+        knower.commit_max(),
+        HELD + 1,
+        "a StartView of view {ADOPTED_VIEW} cannot drop an op that view committed"
+    );
+}
+
+/// Where every acknowledged prepare survives a restart, no valid view change
+/// starts below a known commit, so the backup refuses the view.
+#[test]
+fn given_complete_logs_when_the_view_starts_below_a_known_commit_should_refuse_it() {
+    let plane = PlaneKind::Partitions;
+    let knower = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, 0, 0);
+    knower.advance_commit_max(1);
+    knower.enter_view_change(
+        plane,
+        ADOPTED_VIEW,
+        ViewChangeReason::ReceivedStartViewChange,
+    );
+
+    knower.handle_start_view(plane, empty_partition_view().header(), &[]);
+    assert_eq!(knower.status(), Status::ViewChange);
+    assert_eq!(knower.commit_max(), 1);
+}
+
+/// A `StartView` can install another log at the head and commit point this
+/// backup already holds, with the journal untouched. The snapshot of the old
+/// log still matches those numbers, and the next vote would present the old
+/// head under the adopted view, where the merge reads it as canonical.
+#[test]
+fn given_a_snapshot_when_a_start_view_replaces_the_head_at_the_same_numbers_should_drop_it() {
+    let history = history();
+    let backup = backup_at(OLD_VIEW, OLD_VIEW, HEAD, HEAD - 1);
+    backup.set_local_dvc_suffix(held(&history, HEAD - 1, HEAD));
+    assert!(!backup.local_dvc_suffix_stale());
+
+    let mut replaced = PrepareHeader {
+        timestamp: at(&history, HEAD).timestamp + 1,
+        view: ADOPTED_VIEW,
+        ..at(&history, HEAD)
+    };
+    replaced.checksum = replaced.identity_checksum();
+    let start_view = make_start_view(ADOPTED_VIEW, HEAD, HEAD - 1, ADOPTED_VIEW_PRIMARY, 0);
+    backup.handle_start_view(
+        PlaneKind::Metadata,
+        start_view.header(),
+        bytemuck::cast_slice(&[replaced, at(&history, HEAD - 1)]),
+    );
+    assert_eq!(backup.log_view(), ADOPTED_VIEW);
+
+    assert!(
+        backup.local_dvc_suffix_stale(),
+        "the snapshot of the replaced log still reads as fresh"
+    );
+    assert!(
+        dvc_of(&backup)
+            .suffix
+            .headers()
+            .iter()
+            .all(|header| header.checksum != at(&history, HEAD).checksum),
+        "the vote presents the replaced head under view {ADOPTED_VIEW}"
+    );
 }
 
 #[test]

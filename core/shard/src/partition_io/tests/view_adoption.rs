@@ -1539,6 +1539,123 @@ async fn given_deferred_view_truncation_when_resuming_should_settle_proof_only_a
     }
 }
 
+/// The primary of `CUT_VIEW` in a group of three.
+const CUT_PRIMARY: u8 = 0;
+const CUT_VIEW: u32 = 3;
+const CUT_APPLIED: u64 = 2;
+/// The head of the `StartView` of `CUT_VIEW`.
+const CUT_HEAD: u64 = 4;
+/// Op 5 sits above the head of the view and must go.
+const CUT_LOCAL_HEAD: u64 = 5;
+
+/// The `PrepareOk` frames a backup sends the primary of `CUT_VIEW` while it
+/// adopts the view's `StartView` (head 4, commit 2) over a journal that holds
+/// ops 1 to 5, with `applied` of them applied. With `deferred`, the partition
+/// has an IO lane, so the cut of op 5 runs there.
+async fn acks_after_adoption(deferred: bool, applied: u64) -> usize {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let sent: TargetedFrames = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    bus.set_replica_forward_fn(Box::new(move |target, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        captured.borrow_mut().push((target, message));
+        Ok(())
+    }));
+    for peer in [CUT_PRIMARY, REPAIR_PRIMARY] {
+        connect_replica_on(&bus, peer, 1);
+    }
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, CUT_LOCAL_HEAD).await;
+    let mut partition =
+        repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+    partition.set_repair(None);
+    for prepare in prepares
+        .iter()
+        .take(usize::try_from(CUT_LOCAL_HEAD).unwrap())
+    {
+        partition.on_replicate(prepare.clone()).await;
+    }
+    if applied > 0 {
+        partition.consensus().advance_commit_max(applied);
+        partition
+            .commit_journal(owner.plane.partitions().config())
+            .await;
+    }
+    let partitions = owner.plane.partitions();
+    partitions.remove(&namespace).unwrap();
+    partitions.insert(namespace, partition);
+    if deferred {
+        partitions.set_io_notifier(
+            owner.partition_io.notifier(),
+            owner.partition_io.limits.bytes_max(),
+        );
+    }
+    sent.borrow_mut().clear();
+
+    let suffix: Vec<PrepareHeader> = (CUT_APPLIED..=CUT_HEAD)
+        .rev()
+        .map(|op| *prepares[usize::try_from(op - 1).unwrap()].header())
+        .collect();
+    owner
+        .on_start_view(start_view_suffix(
+            namespace,
+            CUT_VIEW,
+            CUT_HEAD,
+            CUT_APPLIED,
+            &suffix,
+        ))
+        .await;
+    let truncation_pending = || {
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .view_truncation_pending()
+    };
+    assert_eq!(truncation_pending(), deferred);
+    for _ in 0..crate::router::COOPERATIVE_EVENT_BUDGET {
+        owner.service_partition_io().await;
+        if !truncation_pending() {
+            break;
+        }
+    }
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(!partition.view_truncation_pending());
+    assert_eq!(partition.consensus().view(), CUT_VIEW);
+    assert_eq!(partition.consensus().status(), consensus::Status::Normal);
+    sent.borrow()
+        .iter()
+        .filter(|(target, message)| {
+            *target == CUT_PRIMARY
+                && message.header().command == Command::PrepareOk
+                && message.header().view == CUT_VIEW
+        })
+        .count()
+}
+
+#[compio::test]
+async fn given_an_in_place_view_truncation_when_adopting_should_ack_the_uncommitted_ops() {
+    assert_eq!(Box::pin(acks_after_adoption(false, 0)).await, 2);
+}
+
+#[compio::test]
+async fn given_an_applied_commit_point_when_the_cut_is_deferred_should_ack_the_uncommitted_ops() {
+    assert_eq!(Box::pin(acks_after_adoption(true, CUT_APPLIED)).await, 2);
+}
+
+/// The adoption that finishes after a deferred cut owes the same
+/// `PrepareOk`s as the in-place one.
+#[compio::test]
+async fn given_a_deferred_view_truncation_when_adoption_finishes_should_ack_the_uncommitted_ops() {
+    assert_eq!(
+        Box::pin(acks_after_adoption(true, 0)).await,
+        2,
+        "the backup adopted view {CUT_VIEW} after the deferred cut and withheld the PrepareOks \
+         for ops 3 and 4"
+    );
+}
+
 #[compio::test]
 async fn given_commit_only_start_view_when_entries_are_acked_should_keep_the_running_suffix() {
     const FIRST_HEAD: u64 = 4;

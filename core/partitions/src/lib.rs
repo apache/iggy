@@ -357,6 +357,19 @@ impl RetainedPartitionState {
         );
         state
     }
+
+    /// Cut the append counter to the log that a restart kept, as a boot derives
+    /// it from the segments and the prepares that its WAL replays.
+    /// `write_offset` is the highest offset that log names, and
+    /// `journal_holds_messages` tells whether a kept prepare above the applied
+    /// prefix holds a message. A journal suffix that the WAL lost takes its
+    /// offsets with it, so the copy expects the next batch where the kept log
+    /// ends.
+    pub const fn cut_append_counter(&mut self, write_offset: u64, journal_holds_messages: bool) {
+        self.write_offset = write_offset;
+        self.offset_space.append_live =
+            self.offset_space.committed_seeded || journal_holds_messages;
+    }
 }
 
 /// Partition-level data plane operations.

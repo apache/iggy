@@ -25,6 +25,7 @@ use super::*;
 use crate::ViewChangeReason;
 use crate::test_bus::{NoopBus, advance_and_tick};
 use crate::vsr_timeout::TimeoutKind;
+use futures::FutureExt as _;
 use iggy_binary_protocol::CommitReplyEntry;
 use server_common::sharding::METADATA_GROUP;
 use server_common::tracing_capture::{LoggedEvent, logged_events};
@@ -407,6 +408,36 @@ fn given_a_quorum_member_that_stops_answering_when_the_primary_steps_down_should
                 ("view", "0".to_owned()),
             ],
         }]
+    );
+}
+
+/// A primary that gives up leadership through the view probe wakes the
+/// clients waiting on its pipeline.
+#[test]
+fn given_a_primary_with_a_waiting_client_when_it_loses_its_heartbeat_quorum_should_cancel_the_wait()
+{
+    let leader = primary(3);
+    let message = Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
+        |_, header: &mut PrepareHeader| {
+            *header = PrepareHeader {
+                command: Command::Prepare,
+                size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
+                op: 1,
+                ..PrepareHeader::default()
+            };
+        },
+    );
+    let receiver = leader.pipeline_message_with_subscriber(PlaneKind::Metadata, &message);
+
+    let mut ticks = 0;
+    while leader.status() != Status::Recovering && ticks < 1_000 {
+        advance_and_tick(&leader, PlaneKind::Metadata);
+        ticks += 1;
+    }
+    assert_eq!(leader.status(), Status::Recovering);
+    assert!(
+        matches!(receiver.now_or_never(), Some(Err(crate::oneshot::Canceled))),
+        "the primary stepped down after {ticks} ticks and its client still waits"
     );
 }
 

@@ -812,6 +812,19 @@ where
             if partition.consensus().view_log_unproven() {
                 let _: bool = self.maybe_request_partition_repair(partition, peer).await;
             } else {
+                // As `on_partition_start_view` does after it reconciles: the
+                // fence armed for the view's window withholds the PrepareOks
+                // that this adoption owes until a proof lifts it.
+                if partition.view_fenced() {
+                    let truncating = partition.view_truncation_pending();
+                    let _: Option<partitions::ViewWindowVerdict> =
+                        partition.prove_view_window().await;
+                    if !truncating && partition.view_truncation_pending() {
+                        partition.defer_view_adoption(actions, peer);
+                        self.partition_io.continue_ready(namespace, incarnation);
+                        return;
+                    }
+                }
                 self.finish_partition_view_adoption(namespace, peer, actions)
                     .await;
             }
