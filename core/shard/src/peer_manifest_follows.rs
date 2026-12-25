@@ -256,6 +256,9 @@ fn listed_segment(
 
 struct ProposedManifest {
     etag: String,
+    /// What the proposed commands commit: the manifest of `etag`, or that
+    /// manifest trimmed up to a higher committed trim point. A commit counts
+    /// as the etag's once it lists the same.
     manifest: PartitionManifest,
     listed_at: u64,
 }
@@ -766,6 +769,8 @@ where
     /// records `read_succession`, and note in `follow` what they lead to.
     /// `None` when there is nothing to send, otherwise the commands and the
     /// manifest they commit whole, `None` for commands that stop short of it.
+    /// That is `manifest` trimmed up to the committed trim point while that
+    /// one is higher, see [`IggyPartition::peer_manifest_trimmed_as_committed`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the pieces of one finished read and the partition it moves"
@@ -808,10 +813,12 @@ where
                     follow.refused = Some(refused);
                     None
                 } else {
-                    let taken = manifest.clone();
+                    let taken = partition
+                        .peer_manifest_trimmed_as_committed(&manifest)
+                        .unwrap_or(manifest);
                     follow.proposed = Some(ProposedManifest {
                         etag,
-                        manifest,
+                        manifest: taken.clone(),
                         listed_at,
                     });
                     Some(taken)

@@ -757,6 +757,134 @@ async fn given_a_retired_writer_that_merged_below_the_published_end_when_rewindi
     );
 }
 
+/// The retired writer trimmed its first segment after the successor read
+/// the store, the shadow committed that trim, and the successor still lists
+/// the segment. The trim point never goes down, so the shadow commits the
+/// successor's manifests without that segment until the successor trims as
+/// far, and from then on commits them as they are.
+#[compio::test]
+async fn given_a_retired_writer_that_trimmed_further_than_the_successor_when_rewinding_should_keep_the_trim_point_until_the_successor_passes_it()
+ {
+    let retired = written_by(RETIRED_WRITER, manifest_of(Some(9), &[(10, 19), (20, 29)]));
+    let (_directory, mut partition) = committed_follower(&retired);
+    let successor = successor_manifest();
+    let trim_point = |partition: &IggyPartition<IggyMessageBus>| {
+        partition
+            .committed_peer_manifest()
+            .and_then(|committed| committed.trim_point)
+    };
+    let remote = |start, end| (start, end, SegmentLocation::Remote);
+
+    let rewind = partition
+        .peer_rewind_requests(&successor, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rewind.dropped, rewind.refused),
+        (1, None),
+        "the successor's manifest does not go back once trimmed as the shadow is"
+    );
+    assert_eq!(rewind.requests.len(), 2, "the rewind, then one delta");
+    commit_requests(&mut partition, 10, &rewind.requests);
+
+    let held = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(Some(9), &[(10, 19), (20, 24), (25, 34)]),
+    );
+    assert_eq!(partition.committed_peer_manifest(), Some(&held));
+    assert_eq!(
+        partition.peer_manifest_trimmed_as_committed(&successor),
+        Some(held)
+    );
+    let (segments, offset, _) = log_shape(&partition);
+    assert_eq!(
+        segments[..3],
+        [remote(10, 19), remote(20, 24), remote(25, 34)]
+    );
+    assert_eq!(offset, 34);
+
+    let appended = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(None, &[(0, 9), (10, 19), (20, 24), (25, 34), (35, 44)]),
+    );
+    let requests = partition.peer_manifest_requests(&appended, 3).unwrap();
+    assert_eq!(requests.len(), 1);
+    commit_requests(&mut partition, 12, &requests);
+    assert_eq!(trim_point(&partition), Some(9), "the trim point stays");
+    assert_eq!(
+        partition
+            .committed_peer_manifest()
+            .and_then(|committed| committed.floor),
+        Some(44)
+    );
+    assert!(
+        partition
+            .peer_manifest_requests(&appended, 4)
+            .unwrap()
+            .is_empty(),
+        "the trimmed manifest is the committed one"
+    );
+
+    let passed = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(Some(19), &[(20, 24), (25, 34), (35, 44)]),
+    );
+    assert_eq!(partition.peer_manifest_trimmed_as_committed(&passed), None);
+    let requests = partition.peer_manifest_requests(&passed, 4).unwrap();
+    commit_requests(&mut partition, 13, &requests);
+    assert_eq!(partition.committed_peer_manifest(), Some(&passed));
+    let (segments, offset, _) = log_shape(&partition);
+    assert_eq!(
+        segments[..3],
+        [remote(20, 24), remote(25, 34), remote(35, 44)]
+    );
+    assert_eq!(offset, 44);
+}
+
+/// A segment that the successor merged across the shadow's trim point
+/// would bring trimmed offsets back. The rewind still drops the retired
+/// writer's tail, and the shadow follows the successor once it trims that
+/// segment.
+#[compio::test]
+async fn given_a_successor_that_merged_across_the_committed_trim_point_when_rewinding_should_drop_the_retired_tail_and_wait_for_its_trim()
+ {
+    let retired = written_by(RETIRED_WRITER, manifest_of(Some(9), &[(10, 19), (20, 29)]));
+    let (_directory, mut partition) = committed_follower(&retired);
+    let merged = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(None, &[(0, 19), (20, 24), (25, 34)]),
+    );
+
+    let rewind = partition
+        .peer_rewind_requests(&merged, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rewind.dropped, 1);
+    assert_eq!(rewind.requests.len(), 1, "the rewind alone");
+    assert!(matches!(
+        rewind.refused,
+        Some(PeerManifestCommitError::Refused(PeerManifestRefusal::Gap {
+            start_offset: 0
+        }))
+    ));
+    commit_requests(&mut partition, 10, &rewind.requests);
+    assert_eq!(
+        partition.committed_peer_manifest(),
+        Some(&written_by(
+            SUCCESSOR_WRITER,
+            manifest_of(Some(9), &[(10, 19)])
+        ))
+    );
+
+    let passed = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(Some(19), &[(20, 24), (25, 34)]),
+    );
+    let requests = partition.peer_manifest_requests(&passed, 2).unwrap();
+    commit_requests(&mut partition, 11, &requests);
+    assert_eq!(partition.committed_peer_manifest(), Some(&passed));
+}
+
 /// A rewind that the primary proposed twice commits once: the second finds
 /// the log of the writer it hands the log to, and keeps the successor's
 /// segments. A rewind that lists or changes segments is no rewind.
