@@ -430,9 +430,9 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 and 23. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 and 23. Server 0.10.1-edge.17 uses revision 24. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22 and 23 use the formats below.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22, 23 and 24 use the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
@@ -443,7 +443,7 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 22 keeps the formats of revision 21. A voter reports the first offset it still holds after local retention in a `ReportClusterTransition` of kind 35, `RetentionStart`. Once every voter of a partition has reported under its committed configuration, the metadata primary commits a retention truncation up to the offset below the lowest reported start. The report carries no snapshot state. Revision 21 cannot decode it. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-22).
+Revision 24 keeps the formats of revision 23. A voter reports the first offset it still holds after local retention in a `ReportClusterTransition` of kind 39, `RetentionStart`. Once every voter of a partition has reported under its committed configuration, the metadata primary commits a retention truncation up to the offset below the lowest reported start. The report carries no snapshot state. Revision 23 cannot decode it. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-24).
 
 Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
 

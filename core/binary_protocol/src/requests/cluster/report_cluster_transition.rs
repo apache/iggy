@@ -1500,7 +1500,7 @@ mod tests {
 
         let start = retention_start.to_bytes();
         assert_eq!(start.len(), 34);
-        assert_eq!(start[0], 35);
+        assert_eq!(start[0], 39);
         assert_eq!(&start[1..9], &[4, 3, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&start[9..17], &6u64.to_le_bytes());
         assert_eq!(&start[17..25], &7u64.to_le_bytes());
