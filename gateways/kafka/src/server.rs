@@ -2374,7 +2374,105 @@ pub fn init_tracing() -> WorkerGuard {
     reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
-    use super::{CloseCause, Closing, Disconnect, Unchecked, sdk_quieted_filter};
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        AuthError, AuthenticatedPrincipal, BrokerAdvertise, CloseCause, Closing, Connection,
+        Disconnect, GatewayConfig, GatewayState, GroupCoordinator, GroupCoordinatorConfig,
+        IggyBridge, Listener, Observability, PrincipalResolver, SecurityProtocol, SharedAuth,
+        Unchecked, handle_connection, sdk_quieted_filter,
+    };
+    use crate::auth::UserKey;
+    use crate::bridge::UserAccess;
+    use crate::protocol::acl::PrincipalPermissions;
+
+    const ALICE: UserKey = UserKey {
+        user_id: 7,
+        created_at: 1_000,
+    };
+
+    /// Answers each lookup of a certificate's user as a node does that is behind the change log.
+    #[derive(Debug)]
+    struct NodeBehind;
+
+    #[async_trait]
+    impl PrincipalResolver for NodeBehind {
+        async fn resolve(
+            &self,
+            username: &str,
+        ) -> std::result::Result<AuthenticatedPrincipal, AuthError> {
+            Ok(AuthenticatedPrincipal {
+                username: username.to_owned(),
+                user: Some(ALICE),
+                permissions: PrincipalPermissions::default(),
+                topic_reads: Arc::default(),
+                permissions_known: true,
+                cached_login: None,
+            })
+        }
+    }
+
+    /// A connection to an `SSL` listener that reads the user of each certificate from
+    /// [`NodeBehind`], and follows the board of `bridge`.
+    fn certificate_connection(bridge: IggyBridge) -> Connection {
+        let groups =
+            GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new());
+        Connection {
+            peer: (Ipv4Addr::LOCALHOST, 50_000).into(),
+            listener: Arc::new(Listener {
+                protocol: SecurityProtocol::Ssl,
+                broker: BrokerAdvertise::default(),
+                brokers: Arc::default(),
+                networks: Vec::new(),
+                acls_enabled: true,
+                anonymous_without_principal: false,
+            }),
+            config: Arc::new(GatewayConfig::default()),
+            state: Arc::new(GatewayState::new(
+                Some(Arc::new(bridge)),
+                1024 * 1024,
+                0,
+                groups,
+            )),
+            auth: Arc::new(SharedAuth::new(None, Some(Arc::new(NodeBehind)), 1)),
+            cancel: CancellationToken::new(),
+            tls: None,
+            observability: Arc::new(Observability::new()),
+        }
+    }
+
+    /// The change log showed the deletion before the certificate came, and the node that answers
+    /// the lookup did not read that far. The first request already closes the connection.
+    #[tokio::test]
+    async fn given_a_certificate_of_a_deleted_user_when_a_node_behind_the_log_shows_it_should_close()
+     {
+        // The size, then ApiVersions v0 with correlation id 1 and no client id.
+        const API_VERSIONS: [u8; 14] = [0, 0, 0, 10, 0, 18, 0, 0, 0, 0, 0, 1, 0xff, 0xff];
+        let bridge = IggyBridge::offline();
+        let board = bridge.permission_board();
+        board.show_user(ALICE, "alice", UserAccess::Revoked);
+        board.show_following_for(Duration::from_hours(1));
+        let (mut client, stream) = tokio::io::duplex(1024);
+        client
+            .write_all(&API_VERSIONS)
+            .await
+            .expect("the gateway reads the request");
+
+        let closed = handle_connection(
+            stream,
+            certificate_connection(bridge),
+            Some("alice".to_owned()),
+        )
+        .await;
+
+        assert_eq!(closed.cause(), CloseCause::UserRevoked, "{closed:?}");
+    }
 
     /// The log line of an unchecked login says why. A shutdown is not a fault, so it counts and
     /// logs as one.

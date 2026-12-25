@@ -403,8 +403,10 @@ ungated.
 
 The principal a certificate yields is the same `AuthenticatedPrincipal` a SASL login yields, with its
 permissions read at admission. It is a snapshot. Unlike a SASL login, it is read again for each
-connection, because the credential cache answers SASL logins only. Nothing acts as it on the data plane
-yet ([#4518](https://github.com/apache/iggy/issues/4518)).
+connection, because the credential cache answers SASL logins only. The Iggy node that answers the read can
+be behind the others. So the connection compares the permissions with the metadata change log before the
+first request.
+Nothing acts as it on the data plane yet ([#4518](https://github.com/apache/iggy/issues/4518)).
 
 The snapshot follows Iggy's metadata change log when the bridge's Iggy user can read it, which needs root
 or the global `manage_servers` permission. A connection then takes each permission change of its user

@@ -190,6 +190,12 @@ If a login did not read its user, the connection knows only the name. It has no 
 the bridge read the log past the login. Then it takes the active user of that name. When a user of
 that name is revoked or renamed before that, the connection closes.
 
+A client certificate names a user without a login. One Iggy node answers the lookup of that user,
+and this node can be behind the others. So the connection also takes the permissions that the log
+shows for the user, before its first request. If the log shows that the user was deleted or
+deactivated, the connection closes. If the bridge read the log past the lookup and the log does not
+show the user, the connection closes too.
+
 The bridge reads all users at its start, and again after a gap in the log. If that read does not list
 the user of a connection, the connection closes. A connection that still knows only the name closes
 too. The client then signs in again. So a user that Iggy creates during such a read can lose its
