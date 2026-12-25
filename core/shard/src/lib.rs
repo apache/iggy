@@ -79,6 +79,7 @@ mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
 mod release_activation;
+mod retention_starts;
 mod retirement;
 pub mod rewrite_pacing;
 mod router;
@@ -122,6 +123,7 @@ pub use primary_rebalance::{
     ClusterDiscovery, MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation,
     PeerReachability, SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
 };
+pub use retention_starts::RETENTION_START_DRAINS;
 pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
 pub use sender_binding::FrameOrigin;
@@ -3071,6 +3073,8 @@ where
     target_probe_lock: futures::lock::Mutex<()>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
+    /// Shard 0 of the metadata primary: the retention starts to commit.
+    retention_starts: RefCell<retention_starts::RetentionStartQueue>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
     migration_seal: RefCell<migration_seal::MigrationSealCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.

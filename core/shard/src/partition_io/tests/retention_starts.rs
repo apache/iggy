@@ -53,6 +53,53 @@ async fn given_a_committed_floor_at_the_start_when_the_pass_ends_should_report_n
     assert_eq!(reported_starts(&owner), Vec::<u64>::new());
 }
 
+/// A topic that dropped its policy stages no pass, so the cleaner asks for
+/// the start an earlier policy left directly.
+#[compio::test]
+async fn given_a_trimmed_voter_without_a_policy_when_the_cleaner_asks_should_report_its_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(trimmed_owner(directory.path(), 0)).await;
+
+    owner.report_unretained_start(namespace());
+
+    assert_eq!(reported_starts(&owner), [SEALED_SEGMENTS]);
+}
+
+/// A state transfer can install segments below a start the voter reported.
+/// Peers that report later must not raise the floor over what it holds.
+#[compio::test]
+async fn given_a_recorded_start_above_the_retained_one_when_the_pass_ends_should_retract_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(trimmed_owner(directory.path(), SEALED_SEGMENTS - 1)).await;
+    let streams = owner.plane.metadata().mux_stm.streams();
+    streams.seed_cluster_report(start_report(SEALED_SEGMENTS + 3), 99);
+    assert_eq!(recorded_start(&owner), Some(SEALED_SEGMENTS + 3));
+
+    clean(&owner).await;
+
+    assert_eq!(reported_starts(&owner), [SEALED_SEGMENTS]);
+    assert_eq!(recorded_start(&owner), None);
+    clean(&owner).await;
+    assert_eq!(reported_starts(&owner), Vec::<u64>::new());
+}
+
+#[compio::test]
+async fn given_a_recorded_start_when_an_install_finishes_should_retract_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(trimmed_owner(directory.path(), 0)).await;
+    let streams = owner.plane.metadata().mux_stm.streams();
+    streams.seed_cluster_report(start_report(SEALED_SEGMENTS), 99);
+
+    {
+        let partitions = owner.plane.partitions();
+        let partition = partitions.get_by_ns(&namespace()).unwrap();
+        owner.retract_retention_start(namespace(), partition);
+    }
+
+    assert_eq!(reported_starts(&owner), [0]);
+    assert_eq!(recorded_start(&owner), None);
+}
+
 /// A single-voter primary of [`namespace`] that expires its own segments,
 /// whose [`SEALED_SEGMENTS`] sealed segments of one message each retention
 /// removed, with the committed floor at `deleted_up_to_offset`.
@@ -174,4 +221,24 @@ fn reported_starts(owner: &IoTestShard) -> Vec<u64> {
         }
     }
     starts
+}
+
+/// The retention start of this voter for the fixture's incarnation.
+fn start_report(start_offset: u64) -> ReportClusterTransitionRequest {
+    ReportClusterTransitionRequest::RetentionStart {
+        namespace: namespace().inner(),
+        incarnation: INCARNATION,
+        configuration_epoch: 0,
+        node: 0,
+        start_offset,
+    }
+}
+
+/// The start the metadata of this voter records for it.
+fn recorded_start(owner: &IoTestShard) -> Option<u64> {
+    owner.plane.metadata().mux_stm.streams().read(|inner| {
+        inner
+            .retention_starts
+            .recorded(namespace().inner(), INCARNATION, 0, 0)
+    })
 }

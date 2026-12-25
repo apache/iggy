@@ -124,6 +124,27 @@ fn given_a_newer_configuration_epoch_when_recording_should_discard_the_earlier_s
 }
 
 #[test]
+fn given_a_retraction_when_recording_should_drop_only_that_voter_of_its_epoch() {
+    let mut starts = RetentionStarts::default();
+    for node in MEMBERS {
+        starts.record(NAMESPACE, INCARNATION, 1, node, 20);
+    }
+    starts.retract(NAMESPACE, INCARNATION, 0, 1);
+    assert_eq!(starts.recorded(NAMESPACE, INCARNATION, 1, 1), Some(20));
+
+    starts.retract(NAMESPACE, INCARNATION, 1, 1);
+    assert_eq!(starts.recorded(NAMESPACE, INCARNATION, 1, 1), None);
+    assert_eq!(starts.recorded(NAMESPACE, INCARNATION, 1, 0), Some(20));
+    assert_eq!(
+        starts.ready_watermark(NAMESPACE, INCARNATION, 1, &MEMBERS, None),
+        None
+    );
+
+    starts.retract(NAMESPACE, INCARNATION, 2, 0);
+    assert_eq!(starts.reported_incarnations().count(), 0);
+}
+
+#[test]
 fn given_reports_of_another_epoch_when_reading_should_not_raise_the_floor() {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
@@ -228,6 +249,47 @@ fn given_a_recorded_start_when_the_same_report_repeats_should_take_no_prepare() 
     // A restored state holds no reports, so the voter's next repeat is news.
     inner.retention_starts = RetentionStarts::default();
     assert!(inner.retention_start_is_news(&first));
+}
+
+/// A state transfer can install segments below a start the voter reported,
+/// and peers that report later must not raise the floor past what it holds.
+#[test]
+fn given_a_recorded_start_when_the_voter_reports_one_at_the_floor_should_retract_it() {
+    let mut inner = learner_fixture();
+    let incarnation = partition(&inner, 0).created_revision;
+    let retraction = start_report(incarnation, 0, 1, 0);
+    assert!(
+        !inner.retention_start_is_news(&retraction),
+        "nothing is recorded to retract"
+    );
+    for node in 0..NODES {
+        assert_eq!(
+            report(&mut inner, start_report(incarnation, 0, node, 20), 30).code,
+            0
+        );
+    }
+
+    assert!(inner.retention_start_is_news(&retraction));
+    assert_eq!(report(&mut inner, retraction, 31).code, 0);
+
+    let namespace = IggyNamespace::new(0, 0, 0).inner();
+    assert_eq!(
+        inner
+            .retention_starts
+            .recorded(namespace, incarnation, 0, 1),
+        None
+    );
+    assert_eq!(
+        inner
+            .retention_starts
+            .recorded(namespace, incarnation, 0, 0),
+        Some(20)
+    );
+    assert_eq!(
+        inner.ready_retention_floors(NODES),
+        Vec::<RetentionFloor>::new()
+    );
+    assert!(!inner.retention_start_is_news(&retraction));
 }
 
 #[test]

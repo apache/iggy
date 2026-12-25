@@ -28,7 +28,6 @@ use crossfire::TrySendError;
 use futures::FutureExt;
 use futures::future::{Fuse, poll_fn};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
-use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, ConsensusError,
     GenericHeader, Operation, PrepareHeader,
@@ -44,9 +43,7 @@ use message_bus::{
 };
 use metadata::impls::metadata::PartitionPlacementView;
 use metadata::stm::migration::MigrationGate;
-use partitions::{
-    FatalCommit, IggyPartition, LocalEnvelope, PartitionIncarnation, PersistenceCompletion,
-};
+use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::collections::{BTreeMap, VecDeque};
@@ -1940,55 +1937,6 @@ where
         } else {
             self.report_retention_start(namespace, partition);
         }
-    }
-
-    /// Report this voter's first retained offset to the metadata primary when
-    /// local retention has trimmed past the committed deletion floor, so the
-    /// primary can raise the floor to the prefix every voter already dropped.
-    /// A migration source that retention trimmed equally on all voters then
-    /// covers its promised range. Nothing is reported until the physical start
-    /// passes the committed floor, and the floor rises only once every voter
-    /// has reported, so a source whose copies diverge is still refused.
-    ///
-    /// The report repeats on every pass while the start stays above the
-    /// floor. The metadata primary drops a repeat it already recorded, and
-    /// the repeat is what rebuilds its record after a restore.
-    fn report_retention_start(&self, namespace: IggyNamespace, partition: &IggyPartition<B, SB>)
-    where
-        M: RestorableMetadataStm,
-    {
-        let consensus = partition.consensus();
-        if consensus.is_learner() || !partition.expires_own_segments() {
-            return;
-        }
-        let created_revision = partition.created_revision();
-        let start_offset = partition.migration_start_offset();
-        let Some((committed_revision, committed_start)) = self
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .with_committed_partition(namespace, |committed| {
-                (
-                    committed.created_revision,
-                    committed.migration_start_offset(),
-                )
-            })
-        else {
-            return;
-        };
-        if committed_revision != created_revision || start_offset <= committed_start {
-            return;
-        }
-        self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
-            ReportClusterTransitionRequest::RetentionStart {
-                namespace: namespace.inner(),
-                incarnation: created_revision,
-                configuration_epoch: consensus.configuration_epoch(),
-                node: consensus.node_id(),
-                start_offset,
-            },
-        ));
     }
 
     fn on_evict_partition(
