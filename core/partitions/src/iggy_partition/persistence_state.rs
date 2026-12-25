@@ -1428,10 +1428,27 @@ where
     /// fence lower it, which is the whole defect the field exists to prevent.
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
+    ///
+    /// The adopted view comes back only from a record of the configuration
+    /// epoch that consensus runs. Views count within one epoch, and a crash
+    /// while entering the target of a move leaves the record of the source,
+    /// whose adopted view can lie above the first view of the target. Kept,
+    /// it would reach the first record of the target, which then does not
+    /// decode.
     pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
         self.recovered_log_view = recovered.map(|state| state.log_view);
-        self.consensus
-            .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
+        let installed_epoch = self.consensus.configuration_epoch();
+        self.consensus.restore_adopted_view(
+            recovered
+                .filter(|state| {
+                    state
+                        .configuration
+                        .as_ref()
+                        .map_or(0, |record| u64::from(record.configuration.epoch()))
+                        == installed_epoch
+                })
+                .and_then(|state| state.adopted_view.as_ref()),
+        );
         self.superblock = Some(superblock);
         self.durable_offset_frontier
             .set(recovered.map_or(0, |state| state.offset_frontier));
