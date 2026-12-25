@@ -83,14 +83,22 @@ impl OperationDriver {
         let Some(rack) = self.client_rack.as_deref() else {
             return Arc::from([]);
         };
+        let cached = self
+            .racks()
+            .cached_balanced(stream_id, topic_id, count, Instant::now());
+        if let Some(balanced) = cached {
+            return balanced;
+        }
         within_refresh_budget(self.refresh_node_racks()).await;
+        let fence = self.session.fence();
+        let watermark = self.session.metadata_watermark();
         let now = Instant::now();
         let routes = self.routes();
         let primaries = routes.primaries(stream_id, topic_id);
         let balanced =
             self.racks()
                 .balanced_partitions(rack, stream_id, topic_id, count, now, |partition| {
-                    primaries.fresh_primary(partition, RACKS_TTL, now)
+                    primaries.fresh_primary(partition, fence, watermark, RACKS_TTL, now)
                 });
         drop(routes);
         balanced
@@ -104,6 +112,12 @@ impl OperationDriver {
         let Some(rack) = self.client_rack.as_deref() else {
             return;
         };
+        if !self
+            .racks()
+            .refresh_due(rack, stream_id, topic_id, Instant::now())
+        {
+            return;
+        }
         within_refresh_budget(async {
             self.refresh_node_racks().await;
             // No node sits in the rack of the client, so every read goes to a
@@ -296,6 +310,44 @@ impl RackCache {
         self.nodes.values().any(|node| node == rack)
     }
 
+    /// Whether a client in `rack` that reads the topic owes a rack lookup at
+    /// `now`: of the racks of the nodes, or of the in-sync replicas of the
+    /// topic while a node sits in `rack`. A lookup that another caller
+    /// claimed is not owed, so a steady read takes one lock and returns.
+    pub fn refresh_due(
+        &self,
+        rack: &str,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        now: Instant,
+    ) -> bool {
+        !held(self.nodes_due, now)
+            || (self.has_rack(rack)
+                && !self
+                    .topic(stream_id, topic_id)
+                    .is_some_and(|topic| held(topic.in_sync_due, now)))
+    }
+
+    /// The partitions of a topic of `count` that a balanced send prefers, as
+    /// [`Self::balanced_partitions`] last kept them, while neither they nor
+    /// the racks of the nodes are due, else `None`.
+    pub fn cached_balanced(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        count: u32,
+        now: Instant,
+    ) -> Option<Arc<[u32]>> {
+        if !held(self.nodes_due, now) {
+            return None;
+        }
+        self.topic(stream_id, topic_id)?
+            .balanced
+            .as_ref()
+            .filter(|balanced| balanced.count == count && now < balanced.due)
+            .map(|balanced| Arc::clone(&balanced.partitions))
+    }
+
     /// Whether the in-sync replicas of the topic need a lookup, which the
     /// caller then owes, as [`Self::claim_nodes`].
     pub fn claim_topic(
@@ -308,7 +360,7 @@ impl RackCache {
         // path neither clones the identifiers nor allocates a cache entry.
         if self
             .topic(stream_id, topic_id)
-            .is_some_and(|topic| topic.in_sync_due.is_some_and(|due| now < due))
+            .is_some_and(|topic| held(topic.in_sync_due, now))
         {
             return false;
         }
@@ -540,11 +592,17 @@ pub fn balanced_partitions(count: u32, in_rack: impl Fn(u32) -> Option<bool>) ->
 
 /// Takes the due lookup of `due` for [`RACKS_RETRY`].
 fn claim(due: &mut Option<Instant>, now: Instant) -> bool {
-    if due.is_some_and(|due| now < due) {
+    if held(*due, now) {
         return false;
     }
     *due = Some(now + RACKS_RETRY);
     true
+}
+
+/// Whether a lookup of `due` is not owed at `now`: it is fresh, or another
+/// caller claimed it.
+fn held(due: Option<Instant>, now: Instant) -> bool {
+    due.is_some_and(|due| now < due)
 }
 
 #[cfg(test)]
@@ -730,6 +788,59 @@ mod tests {
         assert_eq!(balanced([Some(1), Some(0), Some(3), Some(0)]), [0]);
         // Every primary is known, so the set stands for the TTL.
         assert_eq!(balanced([Some(0); 4]), [0]);
+    }
+
+    #[test]
+    fn given_fresh_or_claimed_lookups_when_checking_a_refresh_should_owe_one_only_once_due() {
+        let (stream_id, topic_id) = ids();
+        let other = Identifier::numeric(9).unwrap();
+        let mut empty = RackCache::default();
+        let now = Instant::now();
+        assert!(empty.refresh_due(RACK, &stream_id, &topic_id, now));
+        assert!(empty.claim_nodes(now));
+        assert!(
+            !empty.refresh_due(RACK, &stream_id, &topic_id, now),
+            "another caller looks the racks up, and no node is known in the rack"
+        );
+
+        let cache = cache();
+        let listed = Instant::now();
+        assert!(!cache.refresh_due(RACK, &stream_id, &topic_id, listed));
+        assert!(
+            cache.refresh_due(RACK, &stream_id, &other, listed),
+            "a topic not listed yet"
+        );
+        assert!(
+            !cache.refresh_due("zone-d", &stream_id, &other, listed),
+            "no node in the rack, so no in-sync replicas to list"
+        );
+        assert!(cache.refresh_due(RACK, &stream_id, &topic_id, listed + RACKS_TTL));
+    }
+
+    #[test]
+    fn given_a_kept_balanced_set_when_reading_it_should_serve_until_it_or_the_racks_are_due() {
+        let (stream_id, topic_id) = ids();
+        let mut cache = cache();
+        let now = Instant::now();
+        assert_eq!(cache.cached_balanced(&stream_id, &topic_id, 4, now), None);
+        let balanced = cache.balanced_partitions(RACK, &stream_id, &topic_id, 4, now, |_| Some(1));
+        assert_eq!(
+            cache.cached_balanced(&stream_id, &topic_id, 4, now),
+            Some(balanced)
+        );
+        assert_eq!(cache.cached_balanced(&stream_id, &topic_id, 5, now), None);
+        assert_eq!(
+            cache.cached_balanced(&stream_id, &topic_id, 4, now + BALANCED_PARTITIONS_TTL),
+            None
+        );
+
+        let mut due = cache;
+        due.nodes_due = Some(now);
+        assert_eq!(
+            due.cached_balanced(&stream_id, &topic_id, 4, now),
+            None,
+            "the racks of the nodes need a lookup first"
+        );
     }
 
     #[test]

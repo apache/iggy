@@ -1729,14 +1729,18 @@ impl OperationDriver {
     }
 
     /// Keeps the routes of the primary that answered `call` on `hop` usable,
-    /// and the route of the partition of the call a fresh hint.
+    /// and, for a client with a rack, whose balanced sends read it, the route
+    /// of the partition of the call a fresh hint.
     fn confirm_route(&self, call: &Call, hop: &Hop) {
         if let Some(partition) = &call.partition
             && let Some(route) = &hop.route
         {
+            let now = Instant::now();
             let mut routes = self.routes();
-            routes.confirm(route.primary_replica);
-            routes.confirm_partition(&partition.key, route.primary_replica);
+            routes.confirm(route.primary_replica, now);
+            if self.client_rack.is_some() {
+                routes.confirm_partition(&partition.key, route.primary_replica, now);
+            }
         }
     }
 
