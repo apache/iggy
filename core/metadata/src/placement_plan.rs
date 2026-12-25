@@ -659,8 +659,10 @@ pub fn placement_status(
         )),
         (_, _, None) => None,
     };
+    let cancellable = record.is_active() && !inner.cluster.placement_cancel_closed(record);
     let choices = if record.is_active() {
-        choices::CANCEL | blocker.map_or(0, |blocker| blocker_choices(blocker.reason))
+        let cancel = if cancellable { choices::CANCEL } else { 0 };
+        cancel | blocker.map_or(0, |blocker| blocker_choices(blocker.reason))
     } else {
         0
     };
@@ -684,7 +686,7 @@ pub fn placement_status(
         blocked_group: blocker.and_then(|blocker| blocker.group),
         blocked_node: blocker.and_then(|blocker| blocker.node).unwrap_or(NO_NODE),
         choices,
-        cancellable: record.is_active(),
+        cancellable,
         stop,
     };
     (

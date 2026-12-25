@@ -20,7 +20,7 @@ use super::{
     StoredConfiguration, node_mask,
 };
 use crate::cluster_evidence::TargetVoters;
-use crate::stm::placement_operation::{PlacementPhase, PlacementRecord};
+use crate::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::stream::StreamsInner;
 use consensus::BootstrapPhase;
@@ -473,17 +473,7 @@ impl ClusterState {
             return None;
         };
         let placement = self.placements.get(&operation_id)?;
-        let change = self
-            .metadata_transitions
-            .values()
-            .rev()
-            // A request id is free again once its records were pruned, so an
-            // older change can carry it. A placement starts its own changes
-            // after its first op.
-            .find(|record| {
-                record.request_id == placement.request_id
-                    && record.operation_id > placement.operation_id
-            })?;
+        let change = self.placement_voter_change(placement)?;
         let redirected = ManageClusterRequest {
             action: WireClusterAction::CancelOperation {
                 operation_id: change.operation_id,
@@ -493,15 +483,17 @@ impl ClusterState {
         let redirect = if self.requests.contains_key(&request.request_id) {
             self.matches_legacy_request(&redirected)
         } else {
-            let removed = node_mask(&change.source.members) & !node_mask(&change.target.members);
-            placement.is_active() && (change.is_open() || (change.is_confirmed() && removed != 0))
+            placement.is_active()
+                && (change.is_open() || (change.is_confirmed() && change.removed_nodes() != 0))
         };
         redirect.then_some(change.operation_id)
     }
 
-    /// Whether a cancel of `request` could race the step that starts the
-    /// voter change of its placement, so it waits until that step leaves the
-    /// metadata pipeline.
+    /// Whether a first cancel of `request` could commit right after a step
+    /// of its placement that the primary did not commit yet, such as the one
+    /// that starts its voter change or confirms it, so it waits until that
+    /// step leaves the metadata pipeline. A primary that took over can have
+    /// those steps pending while its committed phase is still `Moving`.
     #[must_use]
     pub fn placement_cancel_races_voter_change(&self, request: &ManageClusterRequest) -> bool {
         let WireClusterAction::CancelOperation { operation_id } = request.action else {
@@ -509,10 +501,32 @@ impl ClusterState {
         };
         !self.requests.contains_key(&request.request_id)
             && self.placement(operation_id).is_some_and(|placement| {
-                matches!(
-                    placement.phase,
-                    PlacementPhase::AwaitingMetadataMembership { .. }
-                )
+                placement.is_active() && !matches!(placement.kind, PlacementKind::Maintain { .. })
+            })
+    }
+
+    /// Whether no cancel stops `placement` any more: the cut of its voter
+    /// change that removes a voter committed, so the placement completes.
+    #[must_use]
+    pub fn placement_cancel_closed(&self, placement: &PlacementRecord) -> bool {
+        self.placement_voter_change(placement)
+            .is_some_and(|change| change.is_cut() && change.removed_nodes() != 0)
+    }
+
+    /// The newest metadata voter change that `placement` started.
+    fn placement_voter_change(
+        &self,
+        placement: &PlacementRecord,
+    ) -> Option<&MetadataTransitionRecord> {
+        self.metadata_transitions
+            .values()
+            .rev()
+            // A request id is free again once its records were pruned, so an
+            // older change can carry it. A placement starts its own changes
+            // after its first op.
+            .find(|record| {
+                record.request_id == placement.request_id
+                    && record.operation_id > placement.operation_id
             })
     }
 

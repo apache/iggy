@@ -2187,6 +2187,12 @@ impl MetadataTransitionRecord {
         node_mask(&self.target.members) & !node_mask(&self.source.members)
     }
 
+    /// Bit `n` for each node the source holds and the target does not.
+    #[must_use]
+    pub fn removed_nodes(&self) -> u32 {
+        node_mask(&self.source.members) & !node_mask(&self.target.members)
+    }
+
     /// The disk the target binds to `node`.
     #[must_use]
     pub fn target_incarnation(&self, node: u8) -> Option<StorageIncarnation> {

@@ -149,32 +149,50 @@ where
     /// Name in a cancel of a placement the metadata voter change that the
     /// placement started, so that both stop in one step, see
     /// [`crate::stm::cluster::ClusterState::placement_voter_change_to_cancel`].
-    /// A cancel that could commit right after the step that starts the change
-    /// waits for that step.
+    /// A first cancel waits while a cluster transition report is uncommitted:
+    /// the step that starts the change or confirms it would commit right
+    /// before the cancel, which was decided on the state before that step.
     pub(super) fn redirect_placement_cancel(
         &self,
         request: &mut ManageClusterRequest,
     ) -> Result<(), IggyError> {
         let (redirect, races) = self.mux_stm.streams().read(|inner| {
-            let redirect = inner.cluster.placement_voter_change_to_cancel(request);
-            let races =
-                redirect.is_none() && inner.cluster.placement_cancel_races_voter_change(request);
-            (redirect, races)
+            (
+                inner.cluster.placement_voter_change_to_cancel(request),
+                inner.cluster.placement_cancel_races_voter_change(request),
+            )
         });
+        if races {
+            let consensus = self
+                .consensus
+                .as_ref()
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if has_pending(consensus, |header| {
+                header.operation == Operation::ReportClusterTransition
+            })? {
+                return Err(IggyError::TransientNotAccepted);
+            }
+        }
         if let Some(operation_id) = redirect {
             request.action = WireClusterAction::CancelOperation { operation_id };
-        } else if races {
-            self.check_pending_placement_changes()?;
         }
         Ok(())
     }
 
-    /// Refuse a new placement operation or metadata voter change while this
-    /// node recovers the geo topics of a lost cluster. Only one node may run
-    /// that recovery, and only while it leads the metadata, so such a change
-    /// can stop it for good, or leave a restored topic too few nodes to
-    /// place it on.
-    pub(super) fn refuse_during_origin_recovery(
+    /// Refuse a new placement operation or metadata voter change while the
+    /// geo topics of a lost cluster wait for their recovery, as
+    /// [`crate::AppliedFrontier::origin_recovery_pending`] records it. Only the
+    /// store claimer runs that recovery, and only while it leads the
+    /// metadata, so such a change can stop it for good, or leave a restored
+    /// topic too few nodes to place it on. A primary that is not the claimer
+    /// still admits what
+    /// [`crate::stm::cluster::ClusterState::admits_during_origin_recovery`]
+    /// lets through, so a lost claimer can be replaced and the lead can move
+    /// to the claimer.
+    ///
+    /// # Errors
+    /// [`IggyError::ClusterOriginRecoveryPending`] for a refused change.
+    pub fn refuse_during_origin_recovery(
         &self,
         request: &ManageClusterRequest,
     ) -> Result<(), IggyError> {

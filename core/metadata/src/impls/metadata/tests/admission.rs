@@ -1516,9 +1516,19 @@ fn given_a_placement_waiting_for_its_voter_change_when_admitting_its_cancel_shou
         )
         .expect("the promotion starts");
     for (streams, pending, expected) in [
-        (streams.clone(), false, Ok(20)),
-        (streams, true, Err(IggyError::TransientNotAccepted)),
-        (promoting, true, Ok(21)),
+        (streams.clone(), None, Ok(20)),
+        (
+            streams.clone(),
+            Some(Operation::ReportClusterTransition),
+            Err(IggyError::TransientNotAccepted),
+        ),
+        (streams, Some(Operation::CreateStream), Ok(20)),
+        (promoting.clone(), None, Ok(21)),
+        (
+            promoting,
+            Some(Operation::ReportClusterTransition),
+            Err(IggyError::TransientNotAccepted),
+        ),
     ] {
         let metadata = primary_with_clients(
             NoopBus,
@@ -1532,8 +1542,8 @@ fn given_a_placement_waiting_for_its_voter_change_when_admitting_its_cancel_shou
         let consensus = metadata.consensus.as_ref().unwrap();
         consensus.sequencer().set_sequence(1);
         consensus.restore_commit_state(1, 1);
-        if pending {
-            leave_pending(consensus, Operation::ReportClusterTransition);
+        if let Some(operation) = pending {
+            leave_pending(consensus, operation);
         }
 
         let cancelled = metadata
@@ -1553,7 +1563,7 @@ fn given_a_placement_waiting_for_its_voter_change_when_admitting_its_cancel_shou
                 operation_id
             });
 
-        assert_eq!(cancelled, expected, "pending: {pending}");
+        assert_eq!(cancelled, expected, "pending: {pending:?}");
     }
 }
 

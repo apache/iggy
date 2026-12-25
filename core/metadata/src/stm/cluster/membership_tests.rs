@@ -399,6 +399,73 @@ fn given_an_evacuation_whose_voter_removal_confirmed_when_cancelling_it_should_n
 }
 
 #[test]
+fn given_a_placement_voter_change_when_its_removal_is_cut_should_close_the_cancel() {
+    let leaving = confirmed_evacuation();
+    let with_phase = |inner: &StreamsInner, phase| {
+        let mut cluster = inner.cluster.clone();
+        cluster.metadata_transitions.get_mut(&21).unwrap().phase = phase;
+        cluster
+    };
+    let cut = BootstrapPhase::Cut {
+        cut_op: 22,
+        cut_view: 0,
+        target_view: 1,
+    };
+    let closed = |cluster: &ClusterState| cluster.placement_cancel_closed(&cluster.placements[&20]);
+
+    assert!(closed(&leaving.cluster), "the removal confirmed");
+    assert!(closed(&with_phase(&leaving, cut)), "the removal is cut");
+    assert!(!closed(&with_phase(&leaving, BootstrapPhase::Authorized)));
+
+    let mut joining = learner_fixture();
+    let redistribution = resolved_request(
+        20,
+        joining.cluster.revision,
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+    );
+    let _started = reply(&apply_at(&mut joining, &redistribution, client(20)));
+    joining
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the promotion starts");
+    assert!(
+        !closed(&with_phase(&joining, cut)),
+        "a promotion takes no vote, so a cancel works again once it confirms"
+    );
+}
+
+#[test]
+fn given_an_active_placement_when_a_first_cancel_arrives_should_race_only_a_placement_that_changes_voters()
+ {
+    let mut maintained = movable();
+    let window = resolved_request(
+        20,
+        maintained.cluster.revision,
+        WireClusterAction::MaintainNode { node: 1 },
+    );
+    let _opened = reply(&apply_at(&mut maintained, &window, client(20)));
+    let mut moving = confirmed_evacuation();
+    moving.cluster.placements.get_mut(&20).unwrap().phase = PlacementPhase::Moving;
+
+    assert!(
+        moving
+            .cluster
+            .placement_cancel_races_voter_change(&placement_cancel(20)),
+        "a new primary may hold its voter change uncommitted"
+    );
+    assert!(
+        !maintained
+            .cluster
+            .placement_cancel_races_voter_change(&placement_cancel(20))
+    );
+}
+
+#[test]
 fn given_an_older_voter_change_with_the_request_id_of_a_placement_when_cancelling_it_should_name_the_placement()
  {
     let mut cluster = confirmed_evacuation().cluster;

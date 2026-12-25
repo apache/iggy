@@ -327,6 +327,8 @@ iggy cluster cancel 42
 
 `members` and `operation` take the page flags of the other lists: `--limit N` prints at most N rows and ends with a `next: <CURSOR>` line when more follow, `--after <CURSOR>` prints the rows after that cursor, and without `--limit` the command reads every row. `members` also takes `--desc`. `operation` refuses it, because the partition groups of an operation follow in ascending namespace order only.
 
+`cancel` of an evacuation, redistribution or replacement whose metadata voter change is authorized cancels that change too, and prints its ID after the one you gave.
+
 `admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings.
 
 The host given to `admit` is the node's replica-plane address. Once the node is promoted to a metadata voter, cluster metadata and HTTP redirects hand that host to clients, and the node's `advertised_address` and `advertised_addresses` settings do not apply, so it must be reachable by clients too.

@@ -108,8 +108,15 @@ impl CliCommand for CancelClusterAdmissionCmd {
         } else {
             "admission"
         };
+        // A cancel of a placement whose voter change is open cancels that
+        // change too, and the answer names the change.
+        let named = if committed.operation_id == self.operation_id {
+            String::new()
+        } else {
+            format!(" with metadata voter change {}", committed.operation_id)
+        };
         event!(target: PRINT_TARGET, Level::INFO,
-            "Cluster {kind} {} cancelled{}",
+            "Cluster {kind} {} cancelled{named}{}",
             self.operation_id,
             if committed.existing { ", cancelled before" } else { "" }
         );

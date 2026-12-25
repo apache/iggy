@@ -252,11 +252,15 @@ pub struct ActivateRelease {
 /// What a membership change committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMutation {
-    /// Id of the operation that the request started or names.
+    /// Id of the operation that the request started or names. A cancel of
+    /// an evacuation, redistribution or replacement whose own metadata voter
+    /// change is open names that voter change instead, which it cancelled
+    /// with the operation.
     pub operation_id: u64,
     /// The membership revision after the change.
     pub revision: u64,
-    /// The slot of the operation's node.
+    /// The slot of the operation's node. For a metadata voter change, the
+    /// voter that leads its target.
     pub node_id: ClusterNodeId,
     /// The request was applied before, and this is the operation it started.
     pub existing: bool,
