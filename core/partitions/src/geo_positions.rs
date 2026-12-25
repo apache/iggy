@@ -724,8 +724,20 @@ where
     /// is gone. A group's external offsets get an entry once it stores one
     /// or a peer publishes one, so a group that never stores them takes no
     /// room for them.
+    ///
+    /// `next_group_id` is the topic's next consumer group id, read with
+    /// `groups` from the same metadata. The partition replicates its
+    /// bindings apart from the metadata, so a new primary can hold an entry
+    /// bound to a group that its metadata has not created yet. Only a group
+    /// whose id is below `next_group_id` and that `groups` lacks is gone, as
+    /// the partition reconciler proves a group deleted before it deletes its
+    /// offsets.
     #[must_use]
-    pub fn geo_notes(&self, groups: &[LocalGroup]) -> Vec<(PositionHolder, GeoNote)> {
+    pub fn geo_notes(
+        &self,
+        groups: &[LocalGroup],
+        next_group_id: u64,
+    ) -> Vec<(PositionHolder, GeoNote)> {
         let Some(positions) = self.geo_positions() else {
             return Vec::new();
         };
@@ -783,9 +795,10 @@ where
             let (Some(bound), Some(name)) = (entry.bound, holder.group_name()) else {
                 continue;
             };
-            if !groups
-                .iter()
-                .any(|group| group.group_id == bound || group.name == name)
+            if u64::from(bound) < next_group_id
+                && !groups
+                    .iter()
+                    .any(|group| group.group_id == bound || group.name == name)
             {
                 notes.push((holder.clone(), GeoNote::Gone));
             }

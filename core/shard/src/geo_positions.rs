@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{Consensus, MetadataHandle, PartitionsHandle};
 use crossfire::RecvError;
 use futures::future::join_all;
 use iggy_binary_protocol::{GenericHeader, PrepareHeader};
@@ -159,6 +159,11 @@ pub struct GeoPositionsReport {
     /// The partitions of the logs of `geo_link` topics that the shard
     /// leads, whose positions go to [`LinkPositions`] instead of the store.
     pub linked: Vec<PartitionPositions>,
+    /// The logs of `geo_link` topics that the shard read every replica of:
+    /// on verified storage, each replica that the shard owns of them is
+    /// built at the log's revision, and is the primary of a running view or
+    /// a backup in one, see [`LinkPositions::record`].
+    pub(crate) read_links: BTreeSet<LinkLog>,
 }
 
 /// What the store took of a round.
@@ -195,6 +200,8 @@ struct LedPositions {
     stored: Vec<PartitionPositions>,
     /// Of the logs of `geo_link` topics, which [`LinkPositions`] takes.
     linked: Vec<PartitionPositions>,
+    /// See [`GeoPositionsReport::read_links`].
+    read_links: BTreeSet<LinkLog>,
 }
 
 /// The positions that a geo peer publishes, for the partitions of one shard.
@@ -297,6 +304,20 @@ impl Round {
             }
         }
         (summary, linked)
+    }
+
+    /// The logs of `geo_link` topics that every shard read, see
+    /// [`GeoPositionsReport::read_links`]. A log that a shard did not scan,
+    /// as one that its metadata did not hold yet, is not among them.
+    fn take_read_links(&mut self) -> BTreeSet<LinkLog> {
+        let mut reports = self.reports.iter_mut().flatten();
+        let mut read = reports
+            .next()
+            .map_or_default(|report| std::mem::take(&mut report.read_links));
+        for report in reports {
+            read.retain(|link| report.read_links.contains(link));
+        }
+        read
     }
 }
 
@@ -949,6 +970,7 @@ where
                         shard: self.id,
                         partitions: led.stored,
                         linked: led.linked,
+                        read_links: led.read_links,
                         carries_held_commits,
                     }),
                 )))
@@ -969,63 +991,78 @@ where
     {
         let own_cluster_uid = self.own_cluster_uid();
         let (logs, groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
-            let logs: Vec<(LocalLog, bool)> = local_logs(inner, &settings.origin)
+            let logs: Vec<(LocalLog, Option<LinkLog>)> = local_logs(inner, &settings.origin)
                 .into_iter()
-                .map(|local| (local, false))
+                .map(|local| (local, None))
                 .chain(
                     link_logs(inner, &settings.origin, own_cluster_uid)
                         .into_iter()
-                        .map(|linked| (linked.local, true)),
+                        .map(|linked| (linked.local, Some(linked.link))),
                 )
                 .collect();
-            let groups: BTreeMap<(usize, usize), Vec<LocalGroup>> = logs
+            let groups: BTreeMap<(usize, usize), (Vec<LocalGroup>, u64)> = logs
                 .iter()
-                .filter_map(|(local, linked)| {
+                .filter_map(|(local, link)| {
                     let topic = inner
                         .items
                         .get(local.stream_id)?
                         .topics
                         .get(local.topic_id)?;
                     let mut groups = topic_groups(topic);
-                    if *linked {
+                    if link.is_some() {
                         groups.retain(|group| !is_link_group_name(&group.name));
                     }
-                    Some(((local.stream_id, local.topic_id), groups))
+                    Some((
+                        (local.stream_id, local.topic_id),
+                        (groups, topic.next_consumer_group_id),
+                    ))
                 })
                 .collect();
             (logs, groups)
         });
+        // A replica may hold less than the cluster until the storage of the
+        // node is verified.
+        let storage_verified = self.plane.metadata().applied_frontier().storage_verified();
         let mut led = LedPositions::default();
         let mut proposals = Vec::new();
         let partitions = self.plane.partitions();
         let in_flight = self.geo_positions.in_flight.borrow();
-        for (local, linked) in &logs {
+        for (local, link) in &logs {
             if scope.is_some_and(|topics| !topics.contains(&(local.stream_id, local.topic_id))) {
                 continue;
             }
-            let local_groups = groups
+            let (local_groups, next_group_id) = groups
                 .get(&(local.stream_id, local.topic_id))
-                .map_or(&[][..], Vec::as_slice);
+                .map_or((&[][..], 0), |(groups, next_group_id)| {
+                    (groups.as_slice(), *next_group_id)
+                });
+            let mut read = storage_verified;
             for (partition_id, namespace, created_revision) in &local.partitions {
                 let Some(partition) = partitions
                     .get_by_ns(namespace)
                     .filter(|partition| partition.created_revision() == *created_revision)
                 else {
+                    // Boot builds the replicas once the storage is verified,
+                    // and a replica of another revision is replaced later.
+                    read = read && (link.is_none() || !self.mounts_replica(*namespace));
                     continue;
                 };
                 let Some(positions) = partition.geo_positions() else {
                     continue;
                 };
                 if !partition.state_machines_current() {
+                    // A replica that looks for its view, as after a restart,
+                    // may lead the partition once it finds it.
+                    read = read && partition.consensus().is_normal_backup();
                     continue;
                 }
                 if !in_flight.contains(namespace) {
-                    let notes = partition.geo_notes(local_groups);
+                    let notes = partition.geo_notes(local_groups, next_group_id);
                     if !notes.is_empty() {
                         proposals.push((*namespace, NOTE_GEO_POSITIONS, encode_notes(&notes)));
                     }
                 }
-                let found = if *linked {
+                let found = if link.is_some() {
                     &mut led.linked
                 } else {
                     &mut led.stored
@@ -1041,8 +1078,21 @@ where
                         .collect(),
                 });
             }
+            if read && let Some(link) = link {
+                let _: bool = led.read_links.insert(link.clone());
+            }
         }
         (led, proposals)
+    }
+
+    /// Whether this shard mounts a replica of the partition of `namespace`:
+    /// the partition hashes here and this node stores it.
+    fn mounts_replica(&self, namespace: IggyNamespace) -> bool
+    where
+        M: StreamsFrontend,
+    {
+        self.partition_shards.shard_for(&namespace) == self.id
+            && self.stored_partition_revision(namespace).is_some()
     }
 
     /// Fold what the groups of the partition of `namespace` committed, now:
@@ -1060,14 +1110,14 @@ where
         {
             return;
         }
-        let Some(groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
+        let Some((groups, next_group_id)) = self.plane.metadata().mux_stm.streams().read(|inner| {
             let stream = inner.items.get(namespace.stream_id())?;
             let topic = stream.topics.get(namespace.topic_id())?;
             let mut groups = topic_groups(topic);
             if holds_link_log(stream, topic) {
                 groups.retain(|group| !is_link_group_name(&group.name));
             }
-            Some(groups)
+            Some((groups, topic.next_consumer_group_id))
         }) else {
             return;
         };
@@ -1079,7 +1129,7 @@ where
             else {
                 return;
             };
-            partition.geo_notes(&groups)
+            partition.geo_notes(&groups, next_group_id)
         };
         if !notes.is_empty() {
             self.propose_geo_commands(
@@ -1330,6 +1380,7 @@ where
         if reporting_round.reports.iter().any(Option::is_none) {
             return;
         }
+        let read_links = reporting_round.take_read_links();
         let (summary, linked) = reporting_round.take_positions();
         let round_id = reporting_round.id;
         let now = reporting_round.now;
@@ -1360,9 +1411,10 @@ where
         // A round of every log reads every partition the node leads, so only
         // its positions replace what a peer reads of this node.
         if every_log && let Some(settings) = &settings {
+            let unread: BTreeSet<LinkLog> = held_links.difference(&read_links).cloned().collect();
             settings
                 .link_positions
-                .record(link_round(linked, &held_links), &held_links);
+                .record(link_round(linked, &held_links), &held_links, &unread);
         }
         publisher.seen.extend(held.iter().cloned());
         let (mut puts, mut deletes) =

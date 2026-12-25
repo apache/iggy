@@ -206,7 +206,7 @@ impl PositionsSource for VerifiedLink {
 /// [`IggyError::Unauthorized`] when the user may not read the consumer
 /// offsets of the topic that holds the log here, and
 /// [`IggyError::TransientNotAccepted`] until the node read the positions of
-/// its partitions once since it started.
+/// its partitions of the log once since it started.
 pub fn build_geo_positions_response<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
@@ -296,7 +296,7 @@ pub fn held_link_log(
 ///
 /// # Errors
 /// What `permitted` refuses, and [`IggyError::TransientNotAccepted`] until
-/// `board` is ready.
+/// `board` read the log.
 pub fn answer(
     held: Option<(usize, usize, LinkLog)>,
     permitted: impl FnOnce(usize, usize) -> Result<(), IggyError>,
@@ -672,7 +672,7 @@ impl State {
                         metrics.record_peer_position_request(&peer, "link", false);
                     }
                     self.note_other_cluster(&peer, &pass.other_cluster);
-                    hand_out(shard, &peer, &pass.covered, &logs, place.partition_shards);
+                    hand_out(shard, &peer, &pass, &logs, place.partition_shards);
                     let _: Option<NodeAnswers> = self.answers.insert(peer, pass.answers);
                 }
                 Err(error) => {
@@ -730,11 +730,11 @@ impl State {
 }
 
 /// Hand every shard the positions of the peer `origin` for the partitions it
-/// owns of the logs in `covered`.
+/// owns of the logs that `pass` covered, see [`handed_positions`].
 fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
-    covered: &BTreeMap<LinkLog, LogPositions>,
+    pass: &PeerPass,
     logs: &[LinkLocalLog],
     partition_shards: PartitionShards,
 ) where
@@ -747,17 +747,16 @@ fn hand_out<B, MJ, S, SB>(
     type Owned = Vec<(IggyNamespace, u64, BTreeMap<PositionHolder, GeoPosition>)>;
     let mut by_shard: Vec<Owned> = vec![Vec::new(); usize::from(partition_shards.shard_count())];
     for linked in logs {
-        let Some(positions) = covered.get(&linked.link) else {
+        let Some(positions) = pass.covered.get(&linked.link) else {
             continue;
         };
+        let held = peer_holds(&pass.answers, &linked.link);
         for (partition_id, namespace, created_revision) in &linked.local.partitions {
             let owner = partition_shards.shard_for(namespace);
-            if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
-                owned.push((
-                    *namespace,
-                    *created_revision,
-                    positions.get(partition_id).cloned().unwrap_or_default(),
-                ));
+            if let Some(owned) = by_shard.get_mut(usize::from(owner))
+                && let Some(handed) = handed_positions(positions, held, *partition_id)
+            {
+                owned.push((*namespace, *created_revision, handed));
             }
         }
     }
@@ -777,6 +776,32 @@ fn hand_out<B, MJ, S, SB>(
             },
         );
     }
+}
+
+/// The positions of the partition `partition_id` of a log to hand out, from
+/// `positions`, what the peer's nodes answered of the log. `held` tells
+/// whether a node of the peer holds the log, see [`peer_holds`]. `None`
+/// leaves the partition out, so its resume wait goes on.
+///
+/// A node of the peer answers for each partition it leads, also one without
+/// positions. A partition that no node answers for was read by none of them,
+/// as after a start of the whole peer, and may hold positions. A peer whose
+/// nodes all hold no such log has no positions of it.
+fn handed_positions(
+    positions: &LogPositions,
+    held: bool,
+    partition_id: u32,
+) -> Option<BTreeMap<PositionHolder, GeoPosition>> {
+    positions
+        .get(&partition_id)
+        .cloned()
+        .or_else(|| (!held).then(BTreeMap::new))
+}
+
+/// Whether a node of the peer answered `link` with positions, so it holds
+/// the log, from what the nodes last answered, `answers`.
+fn peer_holds(answers: &NodeAnswers, link: &LinkLog) -> bool {
+    answers_of(answers, link).next().is_some()
 }
 
 #[cfg(test)]
@@ -1039,6 +1064,7 @@ mod tests {
                 BTreeMap::from([(0, BTreeMap::from([(billing(), at(4))]))]),
             )]),
             &BTreeSet::from([link.clone()]),
+            &BTreeSet::new(),
         );
         board
     }
@@ -1398,6 +1424,47 @@ mod tests {
             .unwrap();
 
         assert_eq!(pass.covered[&shadow_link()], LogPositions::new());
+    }
+
+    #[compio::test]
+    async fn given_a_partition_that_no_node_answered_for_when_handing_out_should_leave_it_out() {
+        let peer = FakePeer::new(|address, _| {
+            if address == node(1) {
+                Ok(positions(11, 5))
+            } else {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 22,
+                    partitions: Vec::new(),
+                    next_partition_id: None,
+                })
+            }
+        });
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        let covered = &pass.covered[&shadow_link()];
+        let held = peer_holds(&pass.answers, &shadow_link());
+
+        assert_eq!(
+            handed_positions(covered, held, 0),
+            Some(BTreeMap::from([(billing(), at(5))]))
+        );
+        assert_eq!(
+            handed_positions(covered, held, 1),
+            None,
+            "no node read the partition since it started"
+        );
+
+        let peer = FakePeer::new(|_, _| Ok(GeoPositionsResponse::NotHeld));
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        assert!(!peer_holds(&pass.answers, &shadow_link()));
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()], false, 1),
+            Some(BTreeMap::new()),
+            "the peer holds no positions of the log"
+        );
     }
 
     #[compio::test]
