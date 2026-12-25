@@ -518,7 +518,7 @@ async fn given_a_released_placing_partition_and_an_inherited_namespace_when_swee
             2,
             "a rolled-back disk has no deletion authority"
         );
-        frontier.finish_storage_verification();
+        frontier.finish_storage_verification(owner.bus.monotonic_now());
         sweep(&owner, past_grace(now)).await;
         sweep(&owner, past_grace(now)).await;
     })

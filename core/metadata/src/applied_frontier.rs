@@ -81,6 +81,10 @@ struct PartitionFreshness {
     epoch: Instant,
     window: Duration,
     until_ns: AtomicU64,
+    /// Since when the node waits for its first credit: the last clear or the
+    /// end of the last storage verification, 0 for the arming. Read only
+    /// while `until_ns` is 0.
+    awaited_since_ns: AtomicU64,
 }
 
 impl Default for AppliedFrontier {
@@ -151,10 +155,14 @@ impl AppliedFrontier {
         self.storage_verified.store(false, Ordering::Release);
     }
 
-    /// Mark the storage of this node verified again. The partition reconciler
-    /// calls it once the metadata replica committed through its storage
-    /// recovery head, or a learner through the head of the view it adopted.
-    pub fn finish_storage_verification(&self) {
+    /// Mark the storage of this node verified again at `now`, on the clock
+    /// that armed admission. The partition reconciler calls it once the
+    /// metadata replica committed through its storage recovery head, or a
+    /// learner through the head of the view it adopted.
+    pub fn finish_storage_verification(&self, now: Instant) {
+        if let Some(freshness) = &self.partition_freshness {
+            freshness.await_credit_from(now);
+        }
         self.storage_verified.store(true, Ordering::Release);
     }
 
@@ -261,6 +269,7 @@ impl AppliedFrontier {
             epoch,
             window: heartbeat_timeout.saturating_add(Self::PARTITION_FRESHNESS_MARGIN),
             until_ns: AtomicU64::new(0),
+            awaited_since_ns: AtomicU64::new(0),
         });
         self
     }
@@ -283,15 +292,27 @@ impl AppliedFrontier {
             })
     }
 
-    /// How long ago the last quorum credit ran out. `None` while it lasts,
-    /// on an unarmed frontier, and on one with no credit since it was armed
-    /// or last cleared, which has no end of a credit to count from.
+    /// How long ago the last quorum credit ran out. `None` while it lasts and
+    /// on an unarmed frontier. With no credit since the frontier was armed,
+    /// cleared or its storage verified, the credit counts as run out one
+    /// freshness window after that, and `None` while the storage is still
+    /// unverified.
     #[must_use]
     pub fn partition_freshness_lapsed_for(&self, now: Instant) -> Option<Duration> {
         let freshness = self.partition_freshness.as_ref()?;
         let until = freshness.until_ns.load(Ordering::Acquire);
+        let ran_out = if until != 0 {
+            until
+        } else if self.storage_verified() {
+            freshness
+                .awaited_since_ns
+                .load(Ordering::Acquire)
+                .saturating_add(duration_ns(freshness.window))
+        } else {
+            return None;
+        };
         let elapsed = duration_ns(now.saturating_duration_since(freshness.epoch));
-        (until != 0 && until <= elapsed).then(|| Duration::from_nanos(elapsed - until))
+        (ran_out <= elapsed).then(|| Duration::from_nanos(elapsed - ran_out))
     }
 
     /// Publish only after the metadata represented by the evidence is applied.
@@ -319,12 +340,13 @@ impl AppliedFrontier {
         previous <= duration_ns(elapsed)
     }
 
-    /// Drop the quorum credit, so partition requests stay closed until the
-    /// next [`Self::credit_partition_freshness`]. Shard 0 calls it when the
-    /// metadata group installs a new configuration. No-op on an unarmed
-    /// frontier.
-    pub fn clear_partition_freshness(&self) {
+    /// Drop the quorum credit at `now`, so partition requests stay closed
+    /// until the next [`Self::credit_partition_freshness`]. Shard 0 calls it
+    /// when the metadata group installs a new configuration. No-op on an
+    /// unarmed frontier.
+    pub fn clear_partition_freshness(&self, now: Instant) {
         if let Some(freshness) = &self.partition_freshness {
+            freshness.await_credit_from(now);
             freshness.until_ns.store(0, Ordering::Release);
         }
     }
@@ -461,6 +483,18 @@ impl AppliedFrontier {
     }
 }
 
+impl PartitionFreshness {
+    /// Count the wait for the next credit from `now`. Stored before the
+    /// release that publishes the reason, so a reader that sees the reason
+    /// also sees when the wait began.
+    fn await_credit_from(&self, now: Instant) {
+        self.awaited_since_ns.store(
+            duration_ns(now.saturating_duration_since(self.epoch)),
+            Ordering::Release,
+        );
+    }
+}
+
 fn duration_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
@@ -592,11 +626,56 @@ mod tests {
             Some(Duration::from_secs(2))
         );
 
-        frontier.clear_partition_freshness();
-        assert_eq!(frontier.partition_freshness_lapsed_for(end), None);
         assert_eq!(
             AppliedFrontier::default().partition_freshness_lapsed_for(end),
             None
+        );
+    }
+
+    /// A voter change clears the credit and storage recovery keeps it
+    /// closed. Shard 0 can hang before the next credit, so the node counts
+    /// the credit as run out one window after either, as after a credit.
+    #[test]
+    fn given_no_credit_since_a_clear_or_a_verification_when_asked_should_count_one_window_after_it()
+    {
+        let epoch = Instant::now();
+        let window = Duration::from_secs(8);
+        let lapse = Duration::from_secs(2);
+        let armed =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        assert_eq!(
+            armed.partition_freshness_lapsed_for(epoch + window),
+            Some(Duration::ZERO)
+        );
+
+        let cleared =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        cleared.credit_partition_freshness(epoch, Duration::ZERO);
+        let clear = epoch + Duration::from_secs(4);
+        cleared.clear_partition_freshness(clear);
+        assert_eq!(
+            cleared.partition_freshness_lapsed_for(
+                (clear + window)
+                    .checked_sub(Duration::from_nanos(1))
+                    .unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            cleared.partition_freshness_lapsed_for(clear + window + lapse),
+            Some(lapse)
+        );
+
+        let verified =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        verified.begin_storage_verification();
+        let verification = epoch + Duration::from_secs(30);
+        assert_eq!(verified.partition_freshness_lapsed_for(verification), None);
+        verified.finish_storage_verification(verification);
+        assert_eq!(verified.partition_freshness_lapsed_for(verification), None);
+        assert_eq!(
+            verified.partition_freshness_lapsed_for(verification + window + lapse),
+            Some(lapse)
         );
     }
 
@@ -642,7 +721,7 @@ mod tests {
             AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
         frontier.begin_storage_verification();
         assert!(!frontier.credit_partition_freshness(epoch, Duration::ZERO));
-        frontier.finish_storage_verification();
+        frontier.finish_storage_verification(epoch);
         assert!(!frontier.partition_requests_allowed(epoch));
         let credited = epoch + Duration::from_secs(1);
         assert!(frontier.credit_partition_freshness(credited, Duration::ZERO));
@@ -822,7 +901,7 @@ mod tests {
         );
         assert!(frontier.partition_requests_allowed(now));
 
-        frontier.clear_partition_freshness();
+        frontier.clear_partition_freshness(now);
         assert!(!frontier.partition_requests_allowed(now));
         assert!(
             frontier.credit_partition_freshness(now, Duration::ZERO),

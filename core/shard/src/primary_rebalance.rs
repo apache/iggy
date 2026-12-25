@@ -1960,7 +1960,7 @@ where
             self.plane
                 .metadata()
                 .applied_frontier()
-                .clear_partition_freshness();
+                .clear_partition_freshness(self.bus.monotonic_now());
         }
     }
 
