@@ -612,9 +612,14 @@ where
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
-        // An isolated caller must resume its owned job before handing work
-        // to the lane. The lane never submits a second copy of that job.
-        if self.inline_install_io_pending() || self.inline_retention_io_pending() {
+        if self.inline_install_io_pending() {
+            if !self.has_io_dispatcher() {
+                return Ok(self.drive_install_io().await);
+            }
+            // The dispatcher cannot submit a second copy of an isolated job.
+            return Ok(crate::PartitionIoStep::Pending);
+        }
+        if self.inline_retention_io_pending() {
             return Ok(crate::PartitionIoStep::Pending);
         }
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
