@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 and 23. Check the build identity if you used an earlier development build of one of these versions.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 24. Check `iggy-server --build-identity` to identify the wire revision of the build you are running.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -89,7 +89,7 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":2,"server":"0.10.1-edge.16","replica_wire_revision":23,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
+{"format":2,"server":"0.10.1-edge.16","replica_wire_revision":24,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12295`, is `client_protocol=0.12.7` in the log.
@@ -309,6 +309,10 @@ At activation level 1, the `iggy-upgrade` catalog lists direct coordinated resta
 | 0.10.1-edge.15 | 21 | 0.12.7 |
 
 The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
+
+## Upgrade from replica wire revision 23 to 24
+
+Revision 24 changes the partition transfer format and refuses replica links from revision 23. Follow the [manual coordinated restart](#coordinated-restart-for-replica-wire-revisions-19-through-24). Use the target build's storage preflight on every stopped copy before reusing its data directory. The catalog's qualified restart paths to revision 23 still apply to that historical target.
 
 ## Coordinated restart for replica wire revisions 19 through 24
 
@@ -534,7 +538,7 @@ If a coordinated controller is still running, stop it before using `cancel`. The
 
 ## Move to an independent cluster
 
-Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run revision 23 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
+Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run replica wire revision 24 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
 
 Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).
 
