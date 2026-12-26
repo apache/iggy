@@ -32,11 +32,14 @@
 mod api;
 mod auth;
 mod changes;
+mod charts;
 mod components;
 mod config;
 mod decode;
 mod format;
 mod forms;
+mod listener;
+mod metrics;
 mod models;
 mod pages;
 mod permissions;
@@ -46,7 +49,7 @@ mod storage;
 use dioxus::prelude::*;
 
 use crate::auth::Session;
-use crate::components::RefreshTick;
+use crate::components::{MetricsPath, RefreshTick};
 use crate::config::{ConfigError, RuntimeConfig};
 pub(crate) use crate::route::Route;
 use crate::settings::UiSettings;
@@ -83,8 +86,8 @@ mod route {
     use dioxus::prelude::*;
 
     use crate::pages::{
-        Changes, DashboardLayout, MessageOrder, Messages, NotFound, Overview, SignIn, SignOut,
-        StreamPage, Streams, TopicPage, Users, WebUiSettings,
+        Changes, DashboardLayout, MessageOrder, Messages, Metrics, NotFound, Overview, SignIn,
+        SignOut, StreamPage, Streams, TopicPage, Users, WebUiSettings,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq, Routable)]
@@ -99,6 +102,8 @@ mod route {
             #[redirect("/dashboard", || Route::Overview {})]
             #[route("/dashboard/overview")]
             Overview {},
+            #[route("/dashboard/metrics")]
+            Metrics {},
             #[route("/dashboard/streams")]
             Streams {},
             #[route("/dashboard/streams/:stream_id")]
@@ -132,9 +137,11 @@ fn App() -> Element {
     let _: RefreshTick = use_context_provider(|| RefreshTick(Signal::new(0)));
     let settings = use_context_provider(|| Signal::new(UiSettings::restore()));
     use_hook(move || settings::follow_other_tabs(settings));
+    let MetricsPath(mut metrics_path) = use_context_provider(|| MetricsPath(Signal::new(None)));
     // Nothing calls the API until the base URL is known.
-    let mut configured = use_resource(|| async {
+    let mut configured = use_resource(move || async move {
         let config = RuntimeConfig::load().await?;
+        metrics_path.set(config.metrics_path().map(str::to_owned));
         api::set_api_base_url(config.api_url());
         Ok::<(), ConfigError>(())
     });

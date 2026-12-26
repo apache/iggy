@@ -273,6 +273,16 @@ validate() {
   test "$(grep -c '^kind: Service$' "$HELM_RENDER_DIR/ui-only.yaml")" -eq 1
 
   helm template iggy "$CHART_DIR" \
+    --set 'ui.env[0].name=PUBLIC_IGGY_METRICS_PATH,ui.env[0].value=/custom' \
+    --set 'ui.env[1].name=PUBLIC_IGGY_METRICS_ENABLED' \
+    --set-string 'ui.env[1].value=false' \
+    > "$HELM_RENDER_DIR/ui-env.yaml"
+  # At the indent of the variable that the chart sets itself.
+  grep -q '^            - name: PUBLIC_IGGY_API_URL$' "$HELM_RENDER_DIR/ui-env.yaml"
+  test "$(grep -A1 '^            - name: PUBLIC_IGGY_METRICS_PATH$' "$HELM_RENDER_DIR/ui-env.yaml" | tail -n 1)" = '              value: /custom'
+  test "$(grep -A1 '^            - name: PUBLIC_IGGY_METRICS_ENABLED$' "$HELM_RENDER_DIR/ui-env.yaml" | tail -n 1)" = '              value: "false"'
+
+  helm template iggy "$CHART_DIR" \
     --set server.users.root.createSecret=false \
     --set server.users.root.existingSecret.name=supersecret \
     > "$HELM_RENDER_DIR/existing-secret.yaml"

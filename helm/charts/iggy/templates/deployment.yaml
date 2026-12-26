@@ -463,7 +463,7 @@ spec:
   {{- else }}
               value: http://{{ include "iggy.fullname" . }}:{{ int (include "iggy.servicePorts" . | fromJson).http }}{{- end }}
     {{- with .Values.ui.env }}
-          {{ . | toYaml | nindent 10 }}
+            {{- toYaml . | nindent 12 }}
     {{- end }}
     {{- with .Values.ui.nodeSelector }}
       nodeSelector:

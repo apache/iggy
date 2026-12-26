@@ -857,10 +857,10 @@ pre-commit install
 | serviceAccount.annotations | object | `{}` | Service account annotations |
 | serviceAccount.create | bool | `true` | Create a service account |
 | serviceAccount.name | string | `""` | Service account name (generated if not set) |
-| ui | object | `{"affinity":{},"enabled":true,"env":{},"image":{"pullPolicy":"Always","repository":"apache/iggy-web-ui","tag":"edge"},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"nodeSelector":{},"podSecurityContext":{},"ports":{"http":3050},"replicaCount":1,"resources":{},"securityContext":{},"server":{"endpoint":""},"service":{"port":3050,"type":"ClusterIP"},"tolerations":[]}` | Iggy web UI configuration |
+| ui | object | `{"affinity":{},"enabled":true,"env":[],"image":{"pullPolicy":"Always","repository":"apache/iggy-web-ui","tag":"edge"},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"nodeSelector":{},"podSecurityContext":{},"ports":{"http":3050},"replicaCount":1,"resources":{},"securityContext":{},"server":{"endpoint":""},"service":{"port":3050,"type":"ClusterIP"},"tolerations":[]}` | Iggy web UI configuration |
 | ui.affinity | object | `{}` | Affinity rules for UI pods |
 | ui.enabled | bool | `true` | Enable the web UI deployment |
-| ui.env | object | `{}` | Extra environment variables for UI container |
+| ui.env | list | `[]` | Extra environment variables for UI container, a list of `name` and `value` like `server.env` |
 | ui.image.pullPolicy | string | `"Always"` | UI image pull policy |
 | ui.image.repository | string | `"apache/iggy-web-ui"` | UI image repository |
 | ui.image.tag | string | `"edge"` | UI image tag (overrides chart appVersion) |

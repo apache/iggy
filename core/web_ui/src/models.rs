@@ -24,7 +24,6 @@
 //! into each mirror, so a renamed field fails on the host.
 
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +43,18 @@ pub struct IdentityInfo {
 pub struct TokenInfo {
     pub token: String,
     pub expiry: u64,
+}
+
+/// The nodes of the cluster. A server without a cluster names itself alone.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClusterMetadata {
+    pub nodes: Vec<ClusterNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClusterNode {
+    pub replica_id: u8,
+    pub name: String,
 }
 
 /// The server's built-in root user always has this ID, and the server refuses
@@ -91,21 +102,6 @@ impl UserStatus {
         }
     }
 }
-
-impl FromStr for UserStatus {
-    type Err = UnknownUserStatus;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|status| status.as_str() == text)
-            .ok_or_else(|| UnknownUserStatus(text.to_owned()))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("unknown user status {0}")]
-pub struct UnknownUserStatus(String);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateUser {
@@ -601,6 +597,27 @@ mod tests {
     }
 
     #[test]
+    fn given_server_cluster_metadata_should_decode_its_nodes() {
+        let server = iggy_common::ClusterMetadata {
+            name: "cluster".to_owned(),
+            nodes: vec![iggy_common::ClusterNode {
+                replica_id: 2,
+                name: "iggy-2".to_owned(),
+                ip: "127.0.0.1".to_owned(),
+                endpoints: iggy_common::TransportEndpoints::new(1, 2, 3, 4),
+                role: iggy_common::ClusterNodeRole::Follower,
+                status: iggy_common::ClusterNodeStatus::Healthy,
+            }],
+        };
+        let mirror: ClusterMetadata = decode(&server);
+        let node = ClusterNode {
+            replica_id: 2,
+            name: "iggy-2".to_owned(),
+        };
+        assert_eq!(mirror.nodes, [node]);
+    }
+
+    #[test]
     fn given_server_stats_should_decode_overview_fields() {
         let server = iggy_common::Stats {
             process_id: 42,
@@ -835,17 +852,6 @@ mod tests {
         server
             .to_patch()
             .expect("the server accepts the user update the form sends");
-    }
-
-    #[test]
-    fn given_status_name_should_round_trip() {
-        for status in UserStatus::ALL {
-            assert_eq!(status.as_str().parse(), Ok(status));
-        }
-        assert_eq!(
-            "banned".parse::<UserStatus>(),
-            Err(UnknownUserStatus("banned".to_owned()))
-        );
     }
 
     #[test]
