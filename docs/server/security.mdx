@@ -121,6 +121,8 @@ Each transport configures TLS in its own section, and the `self_signed` semantic
 | QUIC | `[quic.certificate]` | TLS is mandatory (part of the QUIC spec). `self_signed = true` **always** generates an ephemeral certificate and ignores `cert_file`/`key_file`, logging a warning if the files exist. |
 | HTTP | `[http.tls]` | No `self_signed` option: HTTPS requires certificate and key files in `cert_file`/`key_file`. |
 
+The TCP listener can also verify client certificates. See [Client certificates](#client-certificates).
+
 For production deployments, provide proper certificates via `cert_file` and `key_file`. Ephemeral certificates change on every start, so a trust configuration pinned to one generated certificate does not survive a restart. See [Networking](/docs/server/networking) for the surrounding transport configuration.
 
 ### Client certificates
@@ -142,7 +144,7 @@ A client certificate only decides whether the connection is accepted. The client
 
 Revocation lists are not checked, and a connection that is already open keeps running until it closes. To stop trusting a CA, remove it from `ca_file` and restart the server. A single certificate cannot be revoked, so use short-lived certificates or a dedicated issuing CA per trust group.
 
-Client certificates apply to the TCP listener only. None of the shipped SDKs present a client certificate yet (the Rust SDK cannot), so with `mode = "required"` they cannot connect. This setting only verifies certificates a client presents. Mapping a certificate to a user will follow.
+Client certificates apply to the TCP listener only. None of the shipped SDKs present a client certificate yet (the Rust SDK cannot), so with `mode = "required"` they cannot connect.
 
 ## Data encryption at rest
 

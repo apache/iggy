@@ -537,12 +537,17 @@ impl ServerConfig {
         if client_auth.mode == ClientAuthMode::Disabled {
             return Ok(());
         }
-        if !self.tcp.enabled || !self.tcp.tls.enabled {
-            eprintln!(
-                "{COMPONENT} - tcp.tls.client_auth.mode = \"{}\" needs tcp.enabled = true and tcp.tls.enabled = true",
-                client_auth.mode
-            );
-            return Err(ConfigurationError::InvalidConfigurationValue);
+        for (key, enabled) in [
+            ("tcp.enabled", self.tcp.enabled),
+            ("tcp.tls.enabled", self.tcp.tls.enabled),
+        ] {
+            if !enabled {
+                eprintln!(
+                    "{COMPONENT} - tcp.tls.client_auth.mode = \"{}\" needs {key} = true",
+                    client_auth.mode
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
         }
         if client_auth.ca_file.trim().is_empty() {
             eprintln!(
