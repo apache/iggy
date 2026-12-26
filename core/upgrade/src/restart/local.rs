@@ -1838,8 +1838,35 @@ fn check_transports(
                 }
             )));
         }
+        // The supervisor reaches every node through the Rust SDK, which cannot
+        // present a client certificate. A target that requires one passes the
+        // check above and only fails once every voter has stopped.
+        if transport == "tcp" && tls && requires_client_certificate(launch, config) {
+            return Err(unavailable(format!(
+                "cannot verify {} over TCP with TLS while it requires client certificates",
+                launch.slot
+            )));
+        }
     }
     Ok(())
+}
+
+fn requires_client_certificate(launch: &SlotLaunch, config: &toml::Table) -> bool {
+    launch
+        .environment
+        .get("IGGY_TCP_TLS_CLIENT_AUTH_MODE")
+        .map_or_else(
+            || {
+                config
+                    .get("tcp")
+                    .and_then(|section| section.get("tls"))
+                    .and_then(|tls| tls.get("client_auth"))
+                    .and_then(|client_auth| client_auth.get("mode"))
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("required"))
+            },
+            |mode| mode.eq_ignore_ascii_case("required"),
+        )
 }
 
 fn rehearsal_roster(

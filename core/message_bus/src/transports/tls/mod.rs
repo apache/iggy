@@ -38,11 +38,15 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
-use rustls::server::danger::ClientCertVerifier;
-use rustls::{ConfigBuilder, DigitallySignedStruct, WantsVerifier};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    CertificateError, ConfigBuilder, DigitallySignedStruct, DistinguishedName, SignatureScheme,
+    WantsVerifier,
+};
 use std::io::{self, BufReader};
 use std::path::Path;
 use std::sync::Arc;
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 /// ALPN protocol id for the replica plane.
 ///
@@ -225,9 +229,10 @@ pub enum ClientCertPolicy {
 /// certificate.
 ///
 /// A certificate is accepted when its chain ends in `roots`, it is inside
-/// its validity period and it may be used for client authentication, and the
-/// client proves that it holds the private key during the handshake.
-/// Revocation is not checked.
+/// its validity period, it may be used for client authentication and, if it
+/// declares Key Usage, that includes `digitalSignature`, and the client
+/// proves that it holds the private key during the handshake. Revocation is
+/// not checked.
 ///
 /// # Errors
 ///
@@ -243,12 +248,84 @@ pub fn client_cert_verifier(
         ClientCertPolicy::Required => builder,
         ClientCertPolicy::Optional => builder.allow_unauthenticated(),
     };
-    builder.build().map_err(|error| {
+    let inner = builder.build().map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("client certificate verifier build failed: {error}"),
         )
-    })
+    })?;
+    Ok(Arc::new(SigningKeyUsageVerifier { inner }))
+}
+
+/// Adds the Key Usage check that [`WebPkiClientVerifier`] leaves out. A TLS
+/// client signs the handshake with its key, so RFC 5280 section 4.2.1.12
+/// requires `digitalSignature` of a certificate that declares Key Usage.
+/// `clientAuth` in Extended Key Usage does not stand in for it.
+#[derive(Debug)]
+struct SigningKeyUsageVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+}
+
+impl ClientCertVerifier for SigningKeyUsageVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let (_, certificate) = X509Certificate::from_der(end_entity.as_ref())
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let key_usage = certificate
+            .key_usage()
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        if key_usage.is_some_and(|extension| !extension.value.digital_signature()) {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::InvalidPurpose,
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
 }
 
 /// A [`ServerCertVerifier`] that accepts ANY server certificate.

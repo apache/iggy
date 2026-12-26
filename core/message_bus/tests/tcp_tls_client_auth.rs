@@ -81,6 +81,11 @@ enum ClientCertFlaw {
     None,
     Expired,
     ServerAuthOnly,
+    /// Key Usage names `keyEncipherment` and not `digitalSignature`, which a
+    /// TLS client needs to sign the handshake.
+    KeyUsageWithoutSignature,
+    /// Key Usage names `digitalSignature`.
+    KeyUsageWithSignature,
 }
 
 fn test_ca(common_name: &str) -> TestCa {
@@ -104,8 +109,20 @@ fn client_identity(ca: &TestCa, flaw: ClientCertFlaw) -> ClientIdentity {
     let mut params = CertificateParams::new(vec!["client.test".to_owned()]).unwrap();
     params.extended_key_usages = vec![match flaw {
         ClientCertFlaw::ServerAuthOnly => ExtendedKeyUsagePurpose::ServerAuth,
-        ClientCertFlaw::None | ClientCertFlaw::Expired => ExtendedKeyUsagePurpose::ClientAuth,
+        ClientCertFlaw::None
+        | ClientCertFlaw::Expired
+        | ClientCertFlaw::KeyUsageWithoutSignature
+        | ClientCertFlaw::KeyUsageWithSignature => ExtendedKeyUsagePurpose::ClientAuth,
     }];
+    match flaw {
+        ClientCertFlaw::KeyUsageWithoutSignature => {
+            params.key_usages = vec![KeyUsagePurpose::KeyEncipherment];
+        }
+        ClientCertFlaw::KeyUsageWithSignature => {
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        }
+        ClientCertFlaw::None | ClientCertFlaw::Expired | ClientCertFlaw::ServerAuthOnly => {}
+    }
     if matches!(flaw, ClientCertFlaw::Expired) {
         params.not_before = date_time_ymd(2000, 1, 1);
         params.not_after = date_time_ymd(2001, 1, 1);
@@ -195,8 +212,24 @@ fn start_listener(client_auth: Option<(&TestCa, ClientCertPolicy)>) -> TestListe
     }
 }
 
-/// Connect, send one request and report whether the reply came back.
-async fn request_gets_a_reply(listener: &TestListener, identity: Option<ClientIdentity>) -> bool {
+/// What a client saw after it sent one request.
+#[derive(Debug, PartialEq, Eq)]
+enum ClientOutcome {
+    Replied,
+    /// The connection ended without a reply: the server turned the client away.
+    Closed,
+    /// Neither a reply nor the end of the connection came in time.
+    TimedOut,
+    UnexpectedFrame,
+}
+
+/// Connect, send one request and report what the client saw. The client is
+/// shut down only after it has seen its outcome, so a connection that closed
+/// was closed by the server.
+async fn request_outcome(
+    listener: &TestListener,
+    identity: Option<ClientIdentity>,
+) -> ClientOutcome {
     let mut roots = RootCertStore::empty();
     for certificate in &listener.server_chain {
         roots.add(certificate.clone()).unwrap();
@@ -233,20 +266,31 @@ async fn request_gets_a_reply(listener: &TestListener, identity: Option<ClientId
     // judged its certificate, so a refusal shows up only as a missing reply.
     let request = header_only(Command::Request, 42, 0).into_frozen();
     let _sent = out_tx.send(request.into()).await;
-    let replied = matches!(
-        compio::time::timeout(REPLY_TIMEOUT, in_rx.recv()).await,
-        Ok(Ok(reply)) if reply.header().command == Command::Reply
-    );
+    let outcome = match compio::time::timeout(REPLY_TIMEOUT, in_rx.recv()).await {
+        Ok(Ok(reply)) if reply.header().command == Command::Reply => ClientOutcome::Replied,
+        Ok(Ok(_)) => ClientOutcome::UnexpectedFrame,
+        Ok(Err(_)) => ClientOutcome::Closed,
+        Err(_) => ClientOutcome::TimedOut,
+    };
 
     client_shutdown.trigger();
     let _joined = compio::time::timeout(SHUTDOWN_TIMEOUT, client_handle).await;
-    replied
+    outcome
+}
+
+async fn assert_replied(listener: &TestListener, identity: Option<ClientIdentity>) {
+    assert_eq!(
+        request_outcome(listener, identity).await,
+        ClientOutcome::Replied,
+        "the client must get its reply"
+    );
 }
 
 async fn assert_refused(listener: &TestListener, identity: Option<ClientIdentity>) {
-    assert!(
-        !request_gets_a_reply(listener, identity).await,
-        "the client must not get a reply"
+    assert_eq!(
+        request_outcome(listener, identity).await,
+        ClientOutcome::Closed,
+        "the server must end the connection, with no reply and no silence"
     );
     // The client gives up before the server has judged it, so wait for the
     // server to take the connection, see it registered, and then see it go.
@@ -290,7 +334,7 @@ async fn given_required_client_auth_when_the_certificate_chains_to_the_ca_should
 
     let identity = client_identity(&ca, ClientCertFlaw::None);
 
-    assert!(request_gets_a_reply(&listener, Some(identity)).await);
+    assert_replied(&listener, Some(identity)).await;
     assert_eq!(listener.requests_seen.get(), 1);
     shut_down(listener).await;
 }
@@ -343,7 +387,7 @@ async fn given_optional_client_auth_when_the_client_has_no_certificate_should_se
     let ca = test_ca("trusted ca");
     let listener = start_listener(Some((&ca, ClientCertPolicy::Optional)));
 
-    assert!(request_gets_a_reply(&listener, None).await);
+    assert_replied(&listener, None).await;
     assert_eq!(listener.requests_seen.get(), 1);
     shut_down(listener).await;
 }
@@ -356,7 +400,7 @@ async fn given_optional_client_auth_when_the_certificate_chains_to_the_ca_should
 
     let identity = client_identity(&ca, ClientCertFlaw::None);
 
-    assert!(request_gets_a_reply(&listener, Some(identity)).await);
+    assert_replied(&listener, Some(identity)).await;
     shut_down(listener).await;
 }
 
@@ -394,6 +438,40 @@ async fn given_optional_client_auth_when_the_certificate_is_not_for_clients_shou
     shut_down(listener).await;
 }
 
+#[compio::test]
+async fn given_required_client_auth_when_the_key_usage_lacks_a_signature_should_refuse_it() {
+    let ca = test_ca("trusted ca");
+    let listener = start_listener(Some((&ca, ClientCertPolicy::Required)));
+
+    let identity = client_identity(&ca, ClientCertFlaw::KeyUsageWithoutSignature);
+
+    assert_refused(&listener, Some(identity)).await;
+    shut_down(listener).await;
+}
+
+#[compio::test]
+async fn given_required_client_auth_when_the_key_usage_allows_a_signature_should_serve_the_client()
+{
+    let ca = test_ca("trusted ca");
+    let listener = start_listener(Some((&ca, ClientCertPolicy::Required)));
+
+    let identity = client_identity(&ca, ClientCertFlaw::KeyUsageWithSignature);
+
+    assert_replied(&listener, Some(identity)).await;
+    shut_down(listener).await;
+}
+
+#[compio::test]
+async fn given_optional_client_auth_when_the_key_usage_lacks_a_signature_should_refuse_it() {
+    let ca = test_ca("trusted ca");
+    let listener = start_listener(Some((&ca, ClientCertPolicy::Optional)));
+
+    let identity = client_identity(&ca, ClientCertFlaw::KeyUsageWithoutSignature);
+
+    assert_refused(&listener, Some(identity)).await;
+    shut_down(listener).await;
+}
+
 #[test]
 fn given_a_certificate_when_the_key_does_not_match_should_fail_to_build_the_client_config() {
     install_default_crypto_provider();
@@ -419,6 +497,6 @@ async fn given_no_client_auth_when_the_client_offers_a_certificate_should_serve_
 
     let identity = client_identity(&ca, ClientCertFlaw::None);
 
-    assert!(request_gets_a_reply(&listener, Some(identity)).await);
+    assert_replied(&listener, Some(identity)).await;
     shut_down(listener).await;
 }

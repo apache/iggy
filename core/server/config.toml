@@ -254,11 +254,15 @@ key_file = "core/certs/iggy_key.pem"
 # against ca_file ends the connection, and a client without one connects as
 # before.
 # `required` refuses a client that has no certificate verifying against
-# ca_file.
+# ca_file. The Rust SDK cannot present one, so anything built on it cannot
+# connect: the Kafka bridge, iggy-upgrade and direct geo links, which dial this
+# listener. Origin recovery that needs those links then waits.
 # Revocation lists are not checked and open connections stay open. To stop
-# trusting a CA, remove it from ca_file and restart the server. A single
+# trusting a CA, replace ca_file with a bundle that is not empty and has no
+# path left to the retired issuer, then restart the server. A single
 # certificate cannot be revoked, so use short-lived certificates or a
-# dedicated issuing CA per trust group.
+# dedicated issuing CA per trust group. Resumed TLS sessions are not checked
+# against the certificate again, so expiry applies to full handshakes only.
 mode = "disabled"
 
 # Path to the PEM file with the CA certificates that client certificates must

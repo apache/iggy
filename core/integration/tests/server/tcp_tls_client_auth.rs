@@ -18,13 +18,16 @@
 //! End-to-end proof that `[tcp.tls.client_auth]` reaches the live TCP-TLS
 //! listener. The bus tests drive the listener directly; only a booted server
 //! shows that the config key, the boot wiring and the listener agree. The
-//! probe stops at the TLS handshake: no SDK presents a client certificate yet,
-//! and the check happens before any login frame.
+//! probe is a raw rustls client, because the Rust SDK cannot present a client
+//! certificate yet. It sends one `PING`, which needs no login, so an admitted
+//! client gets a reply and a refused one sees the connection end.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iggy_binary_protocol::codes::PING_CODE;
+use iggy_binary_protocol::{Command, HEADER_SIZE};
 use integration::harness::{TestHarness, TestServerConfig, TlsConfig};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -34,15 +37,16 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
-/// A refused client sees the connection end right after the handshake. An
-/// admitted one waits for the server to answer a request that never comes, so
-/// the read below outlasts this window.
-const ADMITTED_WINDOW: Duration = Duration::from_secs(2);
+use crate::server::raw_tcp::{frame_command, non_replicated_header};
+
+const REPLY_WAIT: Duration = Duration::from_secs(5);
+const CLIENT_ID: u128 = 0x7C5_A07;
+const PING_REQUEST: u64 = 1;
 const SERVER_NAME: &str = "localhost";
 
 struct TestCa {
@@ -58,8 +62,13 @@ struct ClientIdentity {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Outcome {
+    /// The connection ended without a reply.
     Refused,
+    /// The server answered the `PING`.
     Admitted,
+    /// The server neither answered nor ended the connection in time, or sent
+    /// something other than a reply. Matches no expectation.
+    Stalled,
 }
 
 fn test_ca(common_name: &str) -> TestCa {
@@ -113,8 +122,7 @@ fn server_with_client_auth(mode: &str, ca_file: &Path) -> TestHarness {
         .expect("the harness")
 }
 
-/// Dials the live listener and reports whether the server kept the
-/// connection.
+/// Dials the live listener, sends a `PING` and reports what came back.
 async fn probe(harness: &TestHarness, identity: Option<&ClientIdentity>) -> Outcome {
     let server = harness.server();
     let address = server.tcp_addr().expect("the TCP address");
@@ -146,11 +154,17 @@ async fn probe(harness: &TestHarness, identity: Option<&ClientIdentity>) -> Outc
     };
 
     // TLS 1.3 completes the client side of the handshake before the server
-    // judges the client certificate, so the verdict arrives on the first read.
-    let mut byte = [0_u8; 1];
-    match timeout(ADMITTED_WINDOW, tls.read(&mut byte)).await {
-        Ok(Ok(0) | Err(_)) => Outcome::Refused,
-        Ok(Ok(_)) | Err(_) => Outcome::Admitted,
+    // judges the client certificate, so a refusal can show up on the write or
+    // on the read that follows it.
+    let ping = non_replicated_header(CLIENT_ID, 0, PING_REQUEST, PING_CODE);
+    if tls.write_all(bytemuck::bytes_of(&ping)).await.is_err() {
+        return Outcome::Refused;
+    }
+    let mut header = [0_u8; HEADER_SIZE];
+    match timeout(REPLY_WAIT, tls.read_exact(&mut header)).await {
+        Ok(Ok(_)) if frame_command(&header) == Command::Reply as u8 => Outcome::Admitted,
+        Ok(Ok(_)) | Err(_) => Outcome::Stalled,
+        Ok(Err(_)) => Outcome::Refused,
     }
 }
 

@@ -343,3 +343,79 @@ fn given_conflicting_settings_when_rehearsing_should_honor_the_child_environment
     let _default = launch.environment.remove("IGGY_TCP_TLS_ENABLED");
     assert!(isolate_nodes(&mut launch, &ports, None).is_err());
 }
+
+fn tcp_tls_launch(root: &TempDir, client_auth_mode: Option<&str>) -> SlotLaunch {
+    let config = root.path().join("config.toml");
+    let client_auth = client_auth_mode.map_or_else(String::new, |mode| {
+        format!("[tcp.tls.client_auth]\nmode='{mode}'\nca_file='ca.pem'\n")
+    });
+    fs::write(&config, format!("[tcp.tls]\nenabled=true\n{client_auth}")).unwrap();
+    SlotLaunch {
+        slot: NodeSlot(0),
+        executable: root.path().join("server"),
+        data_directory: root.path().to_owned(),
+        working_directory: root.path().to_owned(),
+        log_file: root.path().join("log"),
+        environment: BTreeMap::new(),
+        configuration: Some(config),
+        arguments: Vec::new(),
+    }
+}
+
+fn tcp_tls_endpoint() -> ClusterEndpoint {
+    ClusterEndpoint {
+        slot: NodeSlot(0),
+        tcp: "127.0.0.1:8090".to_owned(),
+        http: None,
+        metrics_path: String::new(),
+        tcp_tls: Some(TlsSettings {
+            server_name: "localhost".to_owned(),
+            ca_file: None,
+        }),
+        http_tls: None,
+    }
+}
+
+fn transports_pass(launch: &SlotLaunch) -> bool {
+    let config = launch_config(launch).unwrap();
+    check_transports(launch, &config, Some(&tcp_tls_endpoint())).is_ok()
+}
+
+#[test]
+fn given_a_restart_that_only_changes_the_client_auth_mode_when_checking_transports_should_refuse_required()
+ {
+    let root = TempDir::new().unwrap();
+
+    let source = tcp_tls_launch(&root, None);
+    let optional = tcp_tls_launch(&root, Some("optional"));
+    let disabled = tcp_tls_launch(&root, Some("disabled"));
+    assert!(transports_pass(&source));
+    assert!(transports_pass(&optional));
+    assert!(transports_pass(&disabled));
+
+    let target = tcp_tls_launch(&root, Some("required"));
+    assert!(
+        !transports_pass(&target),
+        "a target that requires client certificates must be refused before any voter stops"
+    );
+}
+
+#[test]
+fn given_a_client_auth_mode_in_the_environment_when_checking_transports_should_prefer_it_to_the_file()
+ {
+    let root = TempDir::new().unwrap();
+
+    let mut required_by_environment = tcp_tls_launch(&root, Some("disabled"));
+    let _disabled_in_file = required_by_environment.environment.insert(
+        "IGGY_TCP_TLS_CLIENT_AUTH_MODE".to_owned(),
+        "required".to_owned(),
+    );
+    assert!(!transports_pass(&required_by_environment));
+
+    let mut disabled_by_environment = tcp_tls_launch(&root, Some("required"));
+    let _required_in_file = disabled_by_environment.environment.insert(
+        "IGGY_TCP_TLS_CLIENT_AUTH_MODE".to_owned(),
+        "disabled".to_owned(),
+    );
+    assert!(transports_pass(&disabled_by_environment));
+}
