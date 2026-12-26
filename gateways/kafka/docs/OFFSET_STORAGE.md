@@ -68,6 +68,9 @@ leaves it behind.
   because the consumer then resets its position. A read that its owning shard does not answer in
   time, or that finds the partition not loaded there, comes back from the server as
   `TransientNotAccepted`, not as "no offset".
+- After its start, the gateway first reads which topics are shadows of another datacenter. Until
+  then it cannot resolve a name that a shadow can have, such as `orders.events`. OffsetFetch and
+  OffsetCommit answer 14 for it, and not -1 or 3.
 - Null topic list (OffsetFetch v2+): read every Kafka topic that has group `kafka.cg.<group>`. Only
   the partitions with an offset come back. A topic deleted during the read is skipped.
 - A failure that a retry can fix goes back as `COORDINATOR_LOAD_IN_PROGRESS` (14). The Java client
