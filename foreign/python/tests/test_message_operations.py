@@ -39,7 +39,13 @@ from apache_iggy import (
 )
 from apache_iggy import SendMessage as Message
 
-from .utils import wait_for_consumer_group_assignment
+from .utils import (
+    get_quic_server_config,
+    get_server_config,
+    wait_for_consumer_group_assignment,
+    wait_for_ping,
+    wait_for_server,
+)
 
 INVALID_CONFIGURATION = 2
 INVALID_COMMAND = 3
@@ -468,8 +474,6 @@ class TestMessageOperations:
         self, scheme: str, unique_name
     ):
         """Test cancelling an OnRead poll over TCP or QUIC settles without panicking."""
-        from .utils import get_quic_server_config, get_server_config, wait_for_ping, wait_for_server
-
         if scheme == "tcp":
             host, port = get_server_config()
             wait_for_server(host, port)
