@@ -32,7 +32,8 @@ export type GetOffset = {
   /** Consumer identifier (single or group) */
   consumer: Consumer,
   /** Partition ID. A missing partition reads partition zero. */
-  partitionId: number | null
+  partitionId: number | null,
+  signal?: AbortSignal
 };
 
 
@@ -67,4 +68,4 @@ export const GET_OFFSET = {
 /**
  * Executable get offset command function.
  */
-export const getOffset = wrapCommand<GetOffset, OffsetResponse | null>(GET_OFFSET);
+export const getOffset = wrapCommand<GetOffset, OffsetResponse | null>(GET_OFFSET, ({ signal }) => ({ signal }));

@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { RawClient } from '../client/client.type.js';
+import { COMMAND_CODE } from '../wire/command.code.js';
 import { Checkpoint, continuation } from '../wire/message/checkpoint.js';
 import { PollingStrategy, PollingStrategyKind, type Message } from '../wire/message/poll.utils.js';
 import { ResponseError, responseError } from '../wire/error.utils.js';
@@ -27,7 +28,14 @@ import {
   GeoReadError, GeoSources, IggyGeoConsumer, openGeoConsumerGroup,
   type GeoCatalog, type GeoConsumerMessage, type GeoLogConsumer, type GeoOrigin
 } from './iggy-geo-consumer.js';
-import { ReadError } from './partition-reader.js';
+import { IggyConsumer } from './iggy-consumer.js';
+import { PartitionReader, ReadError } from './partition-reader.js';
+import { CommitPolicy } from '../wire/message/poll-options.js';
+import { encodeMessagesBatch } from '../wire/message/message.utils.js';
+import {
+  FETCH_SECTION_FIELD, FETCH_TARGET_FIELD, FETCH_TARGET_SIZE, fetchReplyHeadSize
+} from '../wire/message/fetch-messages.command.js';
+import { u128ToBuf } from '../wire/number.utils.js';
 
 const DISCOVERY_MS = 5;
 const WAIT_MS = 5_000;
@@ -326,6 +334,89 @@ describe('IggyGeoConsumer', () => {
     assert.equal((await receive(consumer, 1))[0].origin.kind, 'local');
   });
 
+  it('cancels the open committing read of a paused topic when another topic delivers under OnRead', async () => {
+    const makeReply = (partitionId: number, offset: bigint) => {
+      const batch = encodeMessagesBatch([{
+        id: u128ToBuf(offset + 1n), payload: Buffer.from(`m${offset}`), userHeaders: Buffer.alloc(0), originTimestamp: 0n
+      }]);
+      batch.writeBigUInt64LE(offset, 8);
+      const head = Buffer.alloc(fetchReplyHeadSize(1));
+      head.writeUInt32LE(1, 0);
+      const at = fetchReplyHeadSize(0);
+      head.writeUInt32LE(partitionId, at + FETCH_SECTION_FIELD.partitionId);
+      head.writeUInt32LE(0, at + FETCH_SECTION_FIELD.status);
+      head.writeUInt32LE(1, at + FETCH_SECTION_FIELD.messagesCount);
+      head.writeBigUInt64LE(offset, at + FETCH_SECTION_FIELD.currentOffset);
+      head.writeBigUInt64LE(1n, at + FETCH_SECTION_FIELD.context);
+      head.writeBigUInt64LE(1n, at + FETCH_SECTION_FIELD.context + 8);
+      head.writeBigUInt64LE(1n, at + FETCH_SECTION_FIELD.context + 16);
+      head.writeBigUInt64LE(offset + 1n, at + FETCH_SECTION_FIELD.nextOffset);
+      head.writeUInt32LE(batch.length, at + FETCH_SECTION_FIELD.recordsLength);
+      return { status: 0, length: head.length + batch.length, data: Buffer.concat([head, batch]) };
+    };
+    let shadowSignal: AbortSignal | undefined;
+    let releaseLocal!: () => void;
+    const localReady = new Promise<void>((resolve) => { releaseLocal = resolve; });
+    const makeReaderClient = (isShadow: boolean) => ({
+      isAuthenticated: true,
+      sessionState: 'active' as const,
+      sendCommand: async (code: number, _payload: Buffer, options?: { signal?: AbortSignal }) => {
+        if (code === COMMAND_CODE.GetOffset)
+          return { status: 0, length: 0, data: Buffer.alloc(0) };
+        if (code === COMMAND_CODE.FetchMessages) {
+          if (isShadow) {
+            shadowSignal = options?.signal;
+            await new Promise<void>((_, reject) => {
+              options?.signal?.addEventListener('abort', () => reject(options.signal!.reason), { once: true });
+            });
+          }
+          await localReady;
+          return makeReply(0, 0n);
+        }
+        return { status: 0, length: 0, data: Buffer.alloc(0) };
+      },
+      readinessGroups: async () => [[0]],
+      authenticate: async () => true,
+      destroy: () => {},
+      on: () => {},
+      once: () => {},
+      off: () => {},
+      getReadStream: () => { throw new Error('unused'); }
+    }) as unknown as RawClient;
+    const localReader = await PartitionReader.open(async () => makeReaderClient(false), {
+      streamId: 1, topicId: 1, consumer: { kind: 1, id: 1 }, partitions: [0],
+      start: PollingStrategy.Offset(0n), options: { commit: CommitPolicy.OnRead, maxWait: 5_000 }
+    });
+    const shadowReader = await PartitionReader.open(async () => makeReaderClient(true), {
+      streamId: 2, topicId: 1, consumer: { kind: 1, id: 1 }, partitions: [0],
+      start: PollingStrategy.Offset(0n), options: { commit: CommitPolicy.OnRead, maxWait: 5_000 }
+    });
+    const localConsumer = new IggyConsumer(localReader);
+    const shadowConsumer = new IggyConsumer(shadowReader);
+    const catalog: GeoCatalog = {
+      findLocal: async () => ({ stream: 'orders', topic: 'payments', shadowOrigin: null, geo: true }),
+      openLocal: async () => localConsumer,
+      findNames: async () => ({ stream: 'orders', topic: 'payments' }),
+      shadowStreams: async () => [{ id: 2, name: '__shadow_dc-b_orders', origin: 'dc-b' }],
+      findTopic: async () => ({ id: 1, createdAt: 0 }),
+      openShadow: async () => shadowConsumer
+    };
+    const geo = await IggyGeoConsumer.open(catalog, {
+      discoveryInterval: DISCOVERY_MS, options: { commit: CommitPolicy.OnRead }
+    });
+    opened.push(geo);
+    await until(() => geo.origins().length === 2);
+    const iter = geo[Symbol.asyncIterator]();
+    const nextMsg = iter.next();
+    await until(() => shadowSignal !== undefined);
+    releaseLocal();
+    const result = await nextMsg;
+    assert.equal(result.done, false);
+    assert.equal(result.value.origin.kind, 'local');
+    await until(() => shadowSignal!.aborted);
+    assert.equal(shadowSignal!.aborted, true, 'expected paused shadow committing fetch to be aborted');
+  });
+
   it('checks the options of the readers before it looks for shadows', async () => {
     const openGroup = openGeoConsumerGroup(() => assert.fail('a request went out'));
     const request = { name: 'billing', streamId: 1, topicId: 2, sources: GeoSources.ShadowsOnly };
@@ -372,6 +463,132 @@ describe('IggyGeoConsumer', () => {
     });
 
     assert.equal((await receive(consumer, 1))[0].partitionId, 3);
+  });
+
+  it('does not leave a session listener after a failed open', async () => {
+    const catalog = new FakeCatalog();
+    catalog.geo = false;
+    let listeners = 0;
+    await assert.rejects(IggyGeoConsumer.open(Object.assign(catalog, {
+      watchSession: () => {
+        listeners += 1;
+        return () => { listeners -= 1; };
+      }
+    })));
+    assert.equal(listeners, 0);
+  });
+
+  it('starts one discovery when sign-in resumes during open', async () => {
+    const catalog = new FakeCatalog();
+    const consumer = await IggyGeoConsumer.open(Object.assign(catalog, {
+      watchSession: (listener: Parameters<NonNullable<GeoCatalog['watchSession']>>[0]) => {
+        listener({ state: 'disconnected', signedIn: false });
+        listener({ state: 'active', signedIn: true });
+        return () => {};
+      }
+    }));
+    opened.push(consumer);
+    assert.equal(catalog.listings, 1);
+  });
+
+  it('keeps the terminal error of another partition across a seek', async () => {
+    const local = new FakeLog();
+    const { consumer } = await open(new FakeCatalog(local), GeoSources.LocalOnly);
+    await consumer.seek({ kind: 'local' }, 1, PollingStrategy.Next);
+    const failure = new ReadError(2, new Error('stopped'), undefined, true);
+    local.push(failure);
+    local.push(1);
+    await assert.rejects(receive(consumer, 1), (error) => error instanceof GeoReadError && error.error === failure);
+  });
+
+  it('does not replay a stale decode error after seeking past an undecodable message', async () => {
+    const makeBatch = (offset: bigint, bad: boolean) => {
+      const userHeaders = bad ? Buffer.from([1, 0, 0, 0, 0]) : Buffer.alloc(0);
+      const batch = encodeMessagesBatch([{
+        id: u128ToBuf(offset + 1n), payload: Buffer.from(`m${offset}`), userHeaders, originTimestamp: 0n
+      }]);
+      batch.writeBigUInt64LE(offset, 8);
+      return batch;
+    };
+    const makeFetchReply = (offset: bigint, bad: boolean) => {
+      const batch = makeBatch(offset, bad);
+      const head = Buffer.alloc(fetchReplyHeadSize(1));
+      head.writeUInt32LE(1, 0);
+      const at = fetchReplyHeadSize(0);
+      head.writeUInt32LE(0, at + FETCH_SECTION_FIELD.partitionId);
+      head.writeUInt32LE(0, at + FETCH_SECTION_FIELD.status);
+      head.writeUInt32LE(1, at + FETCH_SECTION_FIELD.messagesCount);
+      head.writeBigUInt64LE(1n, at + FETCH_SECTION_FIELD.currentOffset);
+      head.writeBigUInt64LE(1n, at + FETCH_SECTION_FIELD.context);
+      head.writeBigUInt64LE(1n, at + FETCH_SECTION_FIELD.context + 8);
+      head.writeBigUInt64LE(1n, at + FETCH_SECTION_FIELD.context + 16);
+      head.writeBigUInt64LE(offset + 1n, at + FETCH_SECTION_FIELD.nextOffset);
+      head.writeUInt32LE(batch.length, at + FETCH_SECTION_FIELD.recordsLength);
+      return { status: 0, length: head.length + batch.length, data: Buffer.concat([head, batch]) };
+    };
+    const makePollReply = (offset: bigint, bad: boolean) => {
+      const batch = makeBatch(offset, bad);
+      const head = Buffer.alloc(4 + 8 + 4 + 24);
+      head.writeUInt32LE(0, 0);
+      head.writeBigUInt64LE(1n, 4);
+      head.writeUInt32LE(1, 12);
+      head.writeBigUInt64LE(1n, 16);
+      head.writeBigUInt64LE(1n, 24);
+      head.writeBigUInt64LE(1n, 32);
+      return { status: 0, length: head.length + batch.length, data: Buffer.concat([head, batch]) };
+    };
+    const readerClient = {
+      isAuthenticated: true,
+      sessionState: 'active' as const,
+      sendCommand: async (code: number, payload: Buffer) => {
+        if (code === COMMAND_CODE.FetchMessages) {
+          const offset = payload.readBigUInt64LE(payload.length - FETCH_TARGET_SIZE + FETCH_TARGET_FIELD.value);
+          return makeFetchReply(offset, offset === 0n);
+        }
+        if (code === COMMAND_CODE.PollMessages || code === COMMAND_CODE.PollMessagesDeferred) {
+          const tail = code === COMMAND_CODE.PollMessagesDeferred ? 24 : 0;
+          const offset = payload.readBigUInt64LE(payload.length - tail - 14 + 1);
+          return makePollReply(offset, offset === 0n);
+        }
+        return { status: 0, length: 0, data: Buffer.alloc(0) };
+      },
+      readinessGroups: async () => [[0]],
+      authenticate: async () => true,
+      destroy: () => {},
+      on: () => {},
+      once: () => {},
+      off: () => {},
+      getReadStream: () => { throw new Error('unused'); }
+    } as unknown as RawClient;
+    const reader = await PartitionReader.open(async () => readerClient, {
+      streamId: 1, topicId: 1, consumer: { kind: 1, id: 1 }, partitions: [0],
+      start: PollingStrategy.Offset(0n), options: { commit: CommitPolicy.Manual, maxWait: 0 }, retryInterval: 10
+    });
+    const localConsumer = new IggyConsumer(reader);
+    const catalog: GeoCatalog = {
+      findLocal: async () => ({ stream: 'orders', topic: 'payments', shadowOrigin: null, geo: true }),
+      openLocal: async () => localConsumer,
+      findNames: async () => ({ stream: 'orders', topic: 'payments' }),
+      shadowStreams: async () => [],
+      findTopic: async () => undefined,
+      openShadow: async () => { throw new Error('unused'); }
+    };
+    const geo = await IggyGeoConsumer.open(catalog, {
+      sources: GeoSources.LocalOnly, discoveryInterval: DISCOVERY_MS
+    });
+    opened.push(geo);
+    let caught: GeoReadError | undefined;
+    try {
+      await receive(geo, 1);
+    } catch (error) {
+      caught = error as GeoReadError;
+    }
+    assert.ok(caught instanceof GeoReadError && caught.error instanceof ReadError && caught.error.skip !== undefined);
+    // Wait long enough for a background retry to queue a second error if take() resumed prematurely.
+    await sleep(40);
+    await geo.seek(caught.origin!, caught.error.partitionId!, caught.error.skip);
+    const [next] = await receive(geo, 1);
+    assert.equal(next.message.headers.offset, 1n);
   });
 
   it('gives an error that the reader retries to onError and reads on', async () => {
@@ -555,5 +772,80 @@ describe('IggyGeoConsumer', () => {
 
     assert.deepEqual(await receiving, []);
     assert.deepEqual([local.shutdowns, shadow.shutdowns], [1, 1]);
+  });
+
+  it('aborts an in-flight search on shutdown() and sends no further catalog requests', async () => {
+    const catalog = new FakeCatalog(new FakeLog());
+    let holdSearch = false;
+    let searchStarted = false;
+    let releaseSearch: (() => void) | undefined;
+    let searchSignalAborted = false;
+    let shadowCallsAfterShutdown = 0;
+    let shutdownCalled = false;
+    const origFindNames = catalog.findNames.bind(catalog);
+    const origShadowStreams = catalog.shadowStreams.bind(catalog);
+    catalog.findNames = async (signal?: AbortSignal) => {
+      if (holdSearch) {
+        holdSearch = false;
+        searchStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseSearch = resolve;
+          signal?.addEventListener('abort', () => {
+            searchSignalAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        signal?.throwIfAborted();
+      }
+      return origFindNames();
+    };
+    catalog.shadowStreams = async () => {
+      if (shutdownCalled) shadowCallsAfterShutdown += 1;
+      return origShadowStreams();
+    };
+    const { consumer } = await open(catalog);
+    holdSearch = true;
+    await until(() => searchStarted);
+    shutdownCalled = true;
+    const shuttingDown = consumer.shutdown();
+    await sleep(20);
+    releaseSearch?.();
+    await shuttingDown;
+    await sleep(20);
+    assert.equal(searchSignalAborted, true);
+    assert.equal(shadowCallsAfterShutdown, 0);
+  });
+
+  it('forwards shutdown({ signal }) to a shadow topic that already started closing', async () => {
+    const shadow = new FakeLog();
+    let shadowShutdownStarted = false;
+    let shadowSignalAborted = false;
+    shadow.shutdown = async ({ signal }: { signal?: AbortSignal } = {}) => {
+      shadowShutdownStarted = true;
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          shadowSignalAborted = true;
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, 2_000);
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          shadowSignalAborted = true;
+          resolve();
+        }, { once: true });
+      });
+      shadow.shutdowns += 1;
+    };
+    const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': shadow });
+    const { consumer, origins } = await open(catalog);
+    await until(() => origins().length === 2);
+    // Rename topic so the old shadow begins shutting down before consumer.shutdown({ signal }).
+    catalog.topic = 'invoices';
+    await until(() => shadowShutdownStarted);
+    const startedAt = Date.now();
+    await consumer.shutdown({ signal: AbortSignal.abort(new Error('cancel close')) });
+    assert.equal(shadowSignalAborted, true);
+    assert.ok(Date.now() - startedAt < 500, 'shutdown waited for already-closing shadow');
   });
 });

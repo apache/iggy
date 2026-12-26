@@ -342,7 +342,11 @@ export class MutationLanes {
           this.operations.set(operation.id, operation);
           return operation;
         }
-        if (head) this.capacityWaiting.add(waiting);
+        if (head) {
+          const woke = this.capacityWaiting.has(waiting);
+          this.capacityWaiting.add(waiting);
+          if (woke) this.wakeWaiting();
+        }
         await waitWithin(waiting.changed.promise, deadline, signal);
       }
     } catch (error) {
@@ -382,13 +386,14 @@ export class MutationLanes {
     operation.context = context;
     operation.frame = this.freeze(bytes, size);
     this.operations.set(operation.id, operation);
+    this.wakeWaiting();
   }
 
   private freeze(bytes: Buffer, size: number): FrozenFrame {
     return new FrozenFrame(bytes, () => {
       this.bytes -= size;
-      this.wakeWaiting();
       this.changed.pulse();
+      this.wakeWaiting();
     });
   }
 

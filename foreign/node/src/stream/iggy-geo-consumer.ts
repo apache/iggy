@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import type { ClientProvider } from '../client/client.type.js';
+import type { ClientProvider, SendCommandOptions, SessionChange } from '../client/client.type.js';
 import { debug } from '../client/client.debug.js';
 import type { Checkpoint } from '../wire/message/checkpoint.js';
 import type { Message, PollingStrategy } from '../wire/message/poll.utils.js';
@@ -142,19 +142,21 @@ export type GeoCatalog = {
   findLocal(): Promise<TopicNames & { shadowOrigin: string | null, geo: boolean }>,
   openLocal(): Promise<GeoLogConsumer>,
   /** The current names of the stream and the topic. */
-  findNames(): Promise<TopicNames>,
+  findNames(signal: AbortSignal): Promise<TopicNames>,
   /** Every shadow stream that the user may list. */
-  shadowStreams(): Promise<ShadowStream[]>,
+  shadowStreams(signal: AbortSignal): Promise<ShadowStream[]>,
   /**
    * The topic named `topic` in `shadow`, undefined when the stream of that id
    * has another name or origin, or holds none.
    */
-  findTopic(shadow: ShadowStream, topic: string): Promise<ShadowTopic | undefined>,
+  findTopic(shadow: ShadowStream, topic: string, signal: AbortSignal): Promise<ShadowTopic | undefined>,
   /**
    * Opens the consumer of the topic that `findTopic` found. After a lost session the consumer joins again only while
    * `findTopic` still returns it.
    */
-  openShadow(shadow: ShadowStream, topic: string, found: ShadowTopic): Promise<GeoLogConsumer>
+  openShadow(shadow: ShadowStream, topic: string, found: ShadowTopic): Promise<GeoLogConsumer>,
+  /** Watches client session transitions so discovery pauses on disconnect and stops on destroy. */
+  watchSession?: (listener: (change: SessionChange) => void) => () => void
 };
 
 /** One topic that a geo consumer reads, through its own consumer. */
@@ -170,6 +172,8 @@ type GeoLog = {
   readonly consumer: GeoLogConsumer,
   dropped: boolean,
   checking: boolean,
+  seekGeneration: number,
+  readonly seeks: Map<number, number>,
   /** Set while the log waits, with a message, an error or nothing, until the loop needs more of it. */
   resume?: (signal?: AbortSignal) => void,
   /** Ends a wait for messages whose reads store offsets. */
@@ -229,7 +233,15 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private changed = resolvers();
   private timer?: NodeJS.Timeout;
   private closing?: Promise<void>;
-  private closeSignal?: AbortSignal;
+  /** Aborted when shutdown starts, ending discovery searches and shadow checks without cutting offset stores. */
+  private readonly discovery = new AbortController();
+  /** Aborted when the caller's shutdown signal aborts, reaching topics that already started closing too. */
+  private readonly closeCancel = new AbortController();
+  private paused = false;
+  private endedError?: Error;
+  private detachSession?: () => void;
+  private discovers = false;
+  private searching?: Promise<void>;
 
   private constructor(
     private readonly catalog: GeoCatalog,
@@ -254,17 +266,43 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       throw responseError(0, INVALID_CONFIGURATION,
         `discoveryInterval must be 1 to ${MAX_DISCOVERY_INTERVAL_MS} ms, not ${discoveryInterval}`);
     const consumer = new IggyGeoConsumer(catalog, discoveryInterval, options?.commit?.kind === 'onRead', onError);
-    if (sources === GeoSources.ShadowsOnly) {
-      consumer.names = await catalog.findNames();
-    } else {
-      const { stream, topic, shadowOrigin, geo } = await catalog.findLocal();
-      if (shadowOrigin !== null) throw responseError(0, INVALID_CONFIGURATION, `stream ${stream} is a shadow stream`);
-      if (!geo) throw responseError(0, INVALID_CONFIGURATION, `topic ${topic} is not a geo topic`);
-      consumer.names = { stream, topic };
-      consumer.addLog({ origin: { kind: 'local' }, stream, topic, consumer: await catalog.openLocal() });
+    if (catalog.watchSession) {
+      consumer.detachSession = catalog.watchSession((change) => {
+        if (change.state === 'destroyed') {
+          consumer.endedError = new Error('client destroyed');
+          consumer.discovery.abort(consumer.endedError);
+          clearTimeout(consumer.timer);
+          consumer.timer = undefined;
+          consumer.detachSession?.();
+          consumer.detachSession = undefined;
+          consumer.broadcast();
+        } else if (change.state === 'disconnected') {
+          consumer.paused = true;
+          clearTimeout(consumer.timer);
+          consumer.timer = undefined;
+        } else if (change.state === 'active' && consumer.paused && !consumer.closing && !consumer.endedError) {
+          consumer.paused = false;
+          if (consumer.discovers && !consumer.timer) consumer.startSearch();
+        }
+      });
     }
-    if (sources !== GeoSources.LocalOnly) await consumer.search();
-    return consumer;
+    try {
+      if (sources === GeoSources.ShadowsOnly) {
+        consumer.names = await catalog.findNames(consumer.discovery.signal);
+      } else {
+        const { stream, topic, shadowOrigin, geo } = await catalog.findLocal();
+        if (shadowOrigin !== null) throw responseError(0, INVALID_CONFIGURATION, `stream ${stream} is a shadow stream`);
+        if (!geo) throw responseError(0, INVALID_CONFIGURATION, `topic ${topic} is not a geo topic`);
+        consumer.names = { stream, topic };
+        consumer.addLog({ origin: { kind: 'local' }, stream, topic, consumer: await catalog.openLocal() });
+      }
+      consumer.discovers = sources !== GeoSources.LocalOnly;
+      if (consumer.discovers) await consumer.startSearch();
+      return consumer;
+    } catch (error) {
+      await consumer.shutdown();
+      throw error;
+    }
   }
 
   /** The origins of the topics that the consumer reads now, the topic in this cluster first. */
@@ -278,7 +316,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       let message: GeoConsumerMessage | undefined;
       let demanded = false;
       try {
-        while (!this.closing && !(message = this.take())) {
+        while (!this.closing && !this.endedError && !(message = this.take())) {
           demanded = this.demand() || demanded;
           await this.changed.promise;
         }
@@ -286,6 +324,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         // Otherwise a read could store offsets after the loop got its message.
         if (demanded) this.pause();
       }
+      if (this.endedError) throw this.endedError;
       if (!message) return;
       yield message;
     }
@@ -315,6 +354,10 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       && candidate.origin.kind === origin.kind);
     if (!log) throw responseError(0, INVALID_COMMAND, `the consumer reads no topic of origin ${nameOf(origin)}`);
     await log.consumer.seek(partitionId, start);
+    log.seeks.set(partitionId, ++log.seekGeneration);
+    if (log.failure?.error instanceof ReadError && log.failure.error.partitionId === partitionId)
+      log.failure = undefined;
+    if (!this.onRead) this.resume(log);
   }
 
   /**
@@ -325,8 +368,18 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
    */
   shutdown({ signal }: { signal?: AbortSignal } = {}): Promise<void> {
     if (!this.closing) {
-      this.closeSignal = signal;
-      this.closing = Promise.resolve().then(() => this.shutdownOnce());
+      let onAbort: (() => void) | undefined;
+      if (signal) {
+        if (signal.aborted) {
+          this.closeCancel.abort(signal.reason);
+        } else {
+          onAbort = () => this.closeCancel.abort(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+      this.closing = Promise.resolve().then(() => this.shutdownOnce()).finally(() => {
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      });
       this.broadcast();
     }
     return this.closing;
@@ -334,6 +387,10 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
 
   private async shutdownOnce(): Promise<void> {
     clearTimeout(this.timer);
+    this.timer = undefined;
+    this.discovery.abort();
+    this.detachSession?.();
+    this.detachSession = undefined;
     const logs = this.logs.splice(0);
     if (this.lastHanded?.dropped) logs.push(this.lastHanded);
     this.lastHanded = undefined;
@@ -347,19 +404,31 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     if (failure) throw failure;
   }
 
+  private startSearch(): Promise<void> | undefined {
+    if (this.closing || this.paused || this.endedError) return;
+    if (!this.searching) {
+      this.searching = this.search().finally(() => { this.searching = undefined; });
+      this.track(this.searching);
+    }
+    return this.searching;
+  }
+
   private async search(): Promise<void> {
+    const signal = this.discovery.signal;
     try {
-      const names = await this.catalog.findNames();
-      const shadows = await this.catalog.shadowStreams();
+      const names = await this.catalog.findNames(signal);
+      if (this.closing || signal.aborted) return;
+      const shadows = await this.catalog.shadowStreams(signal);
       this.listingFailed = false;
-      if (!this.closing) this.follow(names, shadows);
+      if (!this.closing && !signal.aborted) this.follow(names, shadows);
     } catch (error) {
-      if (!this.closing && !this.listingFailed) {
+      if (!this.closing && !signal.aborted && !this.listingFailed) {
         this.listingFailed = true;
         this.report(new GeoReadError(error));
       }
     }
-    if (!this.closing) this.timer = setTimeout(() => this.search(), this.discoveryInterval);
+    if (!this.closing && !this.paused && !this.endedError && !signal.aborted)
+      this.timer = setTimeout(() => this.startSearch(), this.discoveryInterval);
   }
 
   private follow(names: TopicNames, found: ShadowStream[]): void {
@@ -383,7 +452,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       opened.add(shadow.id);
       // A reader that owns no partition never reads, so only a check finds that its topic is gone while another topic
       // keeps the shadow stream.
-      if (!log.checking) void this.check(log, log.shadow, shadow, log.missing !== undefined);
+      if (!log.checking) this.track(this.check(log, log.shadow, shadow, log.missing !== undefined));
     }
     for (const shadow of shadows) {
       const { id } = shadow;
@@ -412,27 +481,29 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private async join(shadow: ShadowStream, topic: string): Promise<void> {
     const { id, name } = shadow;
     const origin: GeoOrigin = { kind: 'shadow', name: shadow.origin };
+    const signal = this.discovery.signal;
     try {
-      const found = await this.catalog.findTopic(shadow, topic);
-      if (!found || this.closing) return;
+      const found = await this.catalog.findTopic(shadow, topic, signal);
+      if (!found || this.closing || signal.aborted) return;
       const consumer = await this.catalog.openShadow(shadow, topic, found);
       const log = { origin, stream: name, topic, consumer, shadow: { streamId: id, topic: found } };
       // Another stream or topic can have taken the id before the consumer joined.
       let joined: ShadowTopic | undefined;
       try {
-        joined = await this.catalog.findTopic(shadow, topic);
+        joined = await this.catalog.findTopic(shadow, topic, signal);
       } catch (error) {
         this.retire(log);
         throw error;
       }
-      if (!isSame(joined, found) || this.closing || !this.isCurrent(shadow, topic)) {
+      if (!isSame(joined, found) || this.closing || signal.aborted || !this.isCurrent(shadow, topic)) {
         this.retire(log);
       } else {
         this.refused.delete(id);
         this.addLog(log);
       }
     } catch (error) {
-      if (!this.closing && this.isCurrent(shadow, topic) && !isMissing(error)) this.refuse(origin, shadow, error);
+      if (!this.closing && !signal.aborted && this.isCurrent(shadow, topic) && !isMissing(error))
+        this.refuse(origin, shadow, error);
     } finally {
       this.joining.delete(id);
     }
@@ -469,12 +540,12 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     log.checking = true;
     let holds: boolean;
     try {
-      holds = isSame(await this.catalog.findTopic(stream, log.topic), topic);
+      holds = isSame(await this.catalog.findTopic(stream, log.topic, this.discovery.signal), topic);
     } catch (error) {
       holds = !isMissing(error);
     }
     log.checking = false;
-    if (log.dropped) return;
+    if (log.dropped || this.closing || this.discovery.signal.aborted) return;
     if (!holds) {
       this.drop(log);
     } else if (reports && log.missing) {
@@ -486,7 +557,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   }
 
   private addLog(opened: Pick<GeoLog, 'origin' | 'stream' | 'topic' | 'consumer' | 'shadow'>): void {
-    const log: GeoLog = { ...opened, token: {}, dropped: false, checking: false };
+    const log: GeoLog = { ...opened, token: {}, dropped: false, checking: false, seekGeneration: 0, seeks: new Map() };
     this.logs.push(log);
     void this.hold(log);
   }
@@ -507,12 +578,18 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         if (log.dropped) return;
       }
       waits = true;
+      const seekGen = log.seekGeneration;
       let failure: GeoReadError | undefined;
       try {
         if (!await log.consumer.hold({ signal })) return;
         log.missing = undefined;
       } catch (error) {
         if (signal?.aborted && error === signal.reason) continue;
+        if (error instanceof ReadError && error.partitionId !== undefined &&
+            (log.seeks.get(error.partitionId) ?? 0) > seekGen) {
+          waits = this.onRead;
+          continue;
+        }
         failure = new GeoReadError(error, log.origin, log.stream);
       }
       if (log.dropped) return;
@@ -587,12 +664,12 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         this.handed.set(checkpoint, log.token);
         return { origin: log.origin, partitionId: received.partitionId, message: received.message, checkpoint };
       }
-      this.resume(log);
       if (failure) {
         this.turn = index + 1;
         log.failure = undefined;
         throw failure;
       }
+      this.resume(log);
     }
     return undefined;
   }
@@ -620,7 +697,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     { origin, stream, consumer, shadow }: Pick<GeoLog, 'origin' | 'stream' | 'consumer' | 'shadow'>
   ): Promise<void> {
     try {
-      await consumer.shutdown({ signal: this.closeSignal });
+      await consumer.shutdown({ signal: this.closeCancel.signal });
     } catch (error) {
       const failure = new GeoReadError(error, origin, stream);
       if (this.closing) this.closeFailures.push(failure);
@@ -675,43 +752,69 @@ const isMissing = (error: unknown): boolean => {
   return cause instanceof ResponseError && MISSING_LOG.has(cause.errorCode);
 };
 
+const withSignal = (getClient: ClientProvider, signal?: AbortSignal): ClientProvider => {
+  if (!signal) return getClient;
+  return async () => {
+    signal.throwIfAborted();
+    const client = await getClient();
+    return new Proxy(client, {
+      get(target, prop, receiver) {
+        if (prop !== 'sendCommand') return Reflect.get(target, prop, receiver);
+        return (code: number, payload: Buffer, options?: SendCommandOptions) =>
+          target.sendCommand(code, payload, {
+            ...options,
+            signal: options?.signal ? AbortSignal.any([options.signal, signal]) : signal
+          });
+      }
+    });
+  };
+};
+
 const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest): GeoCatalog => {
   const { name, streamId, topicId, start, options, createGroup } = request;
   const open = openCheckedConsumerGroup(getClient);
-  const stream = async () => {
-    const found = await getStream(getClient)({ streamId });
+  const stream = async (provider: ClientProvider) => {
+    const found = await getStream(provider)({ streamId });
     if (!found) throw responseError(0, STREAM_ID_NOT_FOUND, String(streamId));
     return found;
   };
-  const topic = async () => {
-    const found = await getTopic(getClient)({ streamId, topicId });
+  const topic = async (provider: ClientProvider) => {
+    const found = await getTopic(provider)({ streamId, topicId });
     if (!found) throw responseError(0, TOPIC_ID_NOT_FOUND, String(topicId));
     return found;
   };
   const nameOfId = async (id: Id, find: () => Promise<{ name: string }>) =>
     typeof id === 'string' ? id : (await find()).name;
-  const findTopic = async (shadow: ShadowStream, topicName: string): Promise<ShadowTopic | undefined> => {
+  const findTopic = async (
+    shadow: ShadowStream, topicName: string, signal?: AbortSignal
+  ): Promise<ShadowTopic | undefined> => {
+    const provider = withSignal(getClient, signal);
     // Another stream can take the id of a deleted one.
-    const holder = await getStream(getClient)({ streamId: shadow.id });
+    const holder = await getStream(provider)({ streamId: shadow.id });
     if (holder?.name !== shadow.name || holder.shadowOrigin !== shadow.origin) return undefined;
     let found: { id: number, createdAt: Date } | null | undefined = holder.topics.find(({ name }) => name === topicName);
     if (!found && holder.topics.length < holder.topicsCount)
-      found = await getTopic(getClient)({ streamId: shadow.id, topicId: topicName });
+      found = await getTopic(provider)({ streamId: shadow.id, topicId: topicName });
     return found ? { id: found.id, createdAt: found.createdAt.getTime() } : undefined;
   };
   return {
     findLocal: async () => {
-      const { name: streamName, shadowOrigin } = await stream();
-      const { name: topicName, topicType } = await topic();
+      const { name: streamName, shadowOrigin } = await stream(getClient);
+      const { name: topicName, topicType } = await topic(getClient);
       return { stream: streamName, topic: topicName, shadowOrigin, geo: topicType === TopicType.Geo };
     },
     openLocal: () => open({ name, streamId, topicId, start, options, createGroup }),
-    findNames: async () => ({ stream: await nameOfId(streamId, stream), topic: await nameOfId(topicId, topic) }),
-    shadowStreams: async () => {
+    findNames: async (signal) => {
+      const provider = withSignal(getClient, signal);
+      return { stream: await nameOfId(streamId, () => stream(provider)),
+        topic: await nameOfId(topicId, () => topic(provider)) };
+    },
+    shadowStreams: async (signal) => {
+      const provider = withSignal(getClient, signal);
       const shadows: ShadowStream[] = [];
       let cursor: PageCursor | undefined;
       do {
-        const page = await getStreamsPage(getClient)({ name: SHADOW_STREAM_PREFIX, limit: MAX_PAGE_LIMIT, cursor });
+        const page = await getStreamsPage(provider)({ name: SHADOW_STREAM_PREFIX, limit: MAX_PAGE_LIMIT, cursor });
         for (const { id, name, shadowOrigin } of page.items)
           if (shadowOrigin !== null) shadows.push({ id, name, origin: shadowOrigin });
         cursor = page.next ?? undefined;
@@ -725,7 +828,29 @@ const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest):
       open({ name, streamId: shadow.id, topicId: found.id, start, options }, async () => {
         const current = await findTopic(shadow, topicName);
         if (!isSame(current, found)) throw responseError(0, TOPIC_ID_NOT_FOUND, `${topicName} of ${shadow.name}`);
-      })
+      }),
+    watchSession: (listener) => {
+      let detached = false;
+      let detach: (() => void) | undefined;
+      void getClient().then((client) => {
+        if (detached) return;
+        if (client.sessionState === 'destroyed') {
+          listener({ state: 'destroyed', signedIn: false });
+          return;
+        }
+        if (client.sessionState === 'disconnected')
+          listener({ state: 'disconnected', signedIn: false });
+        const onSession = (event?: unknown) => {
+          if (event && typeof event === 'object' && 'state' in event) listener(event as SessionChange);
+        };
+        client.on('session', onSession);
+        detach = () => client.off?.('session', onSession);
+      }).catch(() => undefined);
+      return () => {
+        detached = true;
+        detach?.();
+      };
+    }
   };
 };
 

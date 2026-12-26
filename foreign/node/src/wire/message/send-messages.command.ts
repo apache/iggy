@@ -20,7 +20,9 @@ import { xxh32 } from '@node-rs/xxhash';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
 import { serializeSendMessages, type CreateMessage } from './message.utils.js';
 import { Partitioning, PartitionKind, serializeMessageKey } from './partitioning.utils.js';
-import type { ClientProvider, CommandResponse, RawClient, SendCommandOptions } from '../../client/client.type.js';
+import type {
+  ClientProvider, CommandResponse, RawClient, SendCommandOptions, SessionChange
+} from '../../client/client.type.js';
 import { DeserializeError, ResponseError, responseError } from '../error.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
 import { deserializePartitionRoute, serializePartitionRoute } from '../partition/partition-route.js';
@@ -126,14 +128,37 @@ export const SEND_MESSAGES = {
 const MESSAGE_KEY_SEED = 0;
 const TOPIC_ID_NOT_FOUND = 2010;
 const PARTITION_NOT_FOUND = 3007;
+const HISTORY_UNAVAILABLE = 87;
 const SEND_TIMEOUT_MS = 30_000;
+const PARTITION_COUNT_TTL_MS = 30_000;
 const ROUTE_RETRY_INTERVAL_MS = 50;
 const TRANSIENT_NOT_ACCEPTED = 58;
 const NOT_PRIMARY = 89;
 
-type TopicPartitions = { count?: number, cursor: number };
+type TopicPartitions = {
+  count?: number,
+  metadataOp?: bigint,
+  updatedAt?: number,
+  refreshing?: Promise<void>,
+  routeEvents: number,
+  cursor: number
+};
 
 const topicPartitions = new WeakMap<RawClient, Map<string, TopicPartitions>>();
+
+const setTopicCount = (topic: TopicPartitions, count: number, metadataOp?: bigint): void => {
+  if (metadataOp !== undefined && topic.metadataOp !== undefined && metadataOp < topic.metadataOp)
+    return;
+  topic.count = count;
+  if (metadataOp !== undefined) topic.metadataOp = metadataOp;
+  topic.updatedAt = Date.now();
+};
+
+const clearTopicCount = (topic: TopicPartitions): void => {
+  topic.count = undefined;
+  topic.metadataOp = undefined;
+  topic.updatedAt = undefined;
+};
 
 const getTopicPartitions = (client: RawClient, streamId: Id, topicId: Id): TopicPartitions => {
   let topics = topicPartitions.get(client);
@@ -144,20 +169,28 @@ const getTopicPartitions = (client: RawClient, streamId: Id, topicId: Id): Topic
     // count, as it drops the Rust SDK's topic discovery.
     client.on('topicDiscoveryReset', () => {
       for (const topic of created.values())
-        topic.count = undefined;
+        clearTopicCount(topic);
+    });
+    client.on('session', (event) => {
+      const change = event as SessionChange | undefined;
+      if (change?.state !== 'active')
+        for (const [key, topic] of created)
+          created.set(key, { cursor: topic.cursor, routeEvents: 0 });
     });
     client.on('partitionRoute', (event) => {
-      const { topic, count } = event as { topic: string, count: number };
+      const { topic, count, metadataOp } = event as { topic: string, count: number, metadataOp: bigint };
       const cached = created.get(topic);
-      if (cached)
-        cached.count = count;
+      if (cached) {
+        cached.routeEvents += 1;
+        setTopicCount(cached, count, metadataOp);
+      }
     });
     topics = created;
   }
   const key = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex');
   let topic = topics.get(key);
   if (!topic) {
-    topic = { cursor: 0 };
+    topic = { cursor: 0, routeEvents: 0 };
     topics.set(key, topic);
   }
   return topic;
@@ -175,25 +208,40 @@ const resolvePartitioning = async (
   if (partition?.kind === PartitionKind.PartitionId)
     return partition;
   const topic = getTopicPartitions(client, streamId, topicId);
-  if (!topic.count) {
-    for (;;) {
-      try {
-        if (client.partitionCount) {
-          topic.count = await client.partitionCount(streamId, topicId, call);
-          break;
+  const fresh = topic.count !== undefined && topic.count > 0 &&
+    topic.updatedAt !== undefined && Date.now() - topic.updatedAt < PARTITION_COUNT_TTL_MS;
+  if (!fresh) {
+    let pending = topic.refreshing;
+    if (!pending) {
+      const refresh = (async () => {
+        for (;;) {
+          try {
+            if (client.partitionCount) {
+              const prevEvents = topic.routeEvents;
+              const count = await client.partitionCount(streamId, topicId, call);
+              if (topic.routeEvents === prevEvents) setTopicCount(topic, count);
+              else if (topic.count !== undefined) topic.updatedAt = Date.now();
+              break;
+            }
+            const response = await client.sendCommand(COMMAND_CODE.GetPartitionRoute,
+              serializePartitionRoute(streamId, topicId, 0), call);
+            const route = deserializePartitionRoute(response.data);
+            setTopicCount(topic, route.partitionsCount, route.context.metadataOp);
+            break;
+          } catch (error) {
+            if (!(error instanceof ResponseError) ||
+                (error.errorCode !== TRANSIENT_NOT_ACCEPTED && error.errorCode !== NOT_PRIMARY) ||
+                call.deadline - Date.now() <= ROUTE_RETRY_INTERVAL_MS)
+              throw error;
+            await delay(ROUTE_RETRY_INTERVAL_MS);
+          }
         }
-        const response = await client.sendCommand(COMMAND_CODE.GetPartitionRoute,
-          serializePartitionRoute(streamId, topicId, 0), call);
-        topic.count = deserializePartitionRoute(response.data).partitionsCount;
-        break;
-      } catch (error) {
-        if (!(error instanceof ResponseError) ||
-            (error.errorCode !== TRANSIENT_NOT_ACCEPTED && error.errorCode !== NOT_PRIMARY) ||
-            call.deadline - Date.now() <= ROUTE_RETRY_INTERVAL_MS)
-          throw error;
-        await delay(ROUTE_RETRY_INTERVAL_MS);
-      }
+      })().finally(() => {
+        if (topic.refreshing === refresh) topic.refreshing = undefined;
+      });
+      topic.refreshing = pending = refresh;
     }
+    await pending;
   }
   if (!topic.count)
     throw responseError(COMMAND_CODE.SendMessages, TOPIC_ID_NOT_FOUND);
@@ -213,25 +261,28 @@ export const sendMessages = (getClient: ClientProvider) =>
   async (request: SendMessages): Promise<SendMessagesResponse> => {
     const client = await getClient();
     const release = client.hold?.();
+    // No command of the call runs under a session that the caller opened after it started.
+    const call = { deadline: Date.now() + SEND_TIMEOUT_MS, lineage: client.lineage };
     try {
-      // No command of the call runs under a session that the caller opened after it started.
-      const call = { deadline: Date.now() + SEND_TIMEOUT_MS, lineage: client.lineage };
+      const computed = request.partition?.kind !== PartitionKind.PartitionId;
+      const sendCall: SendCommandOptions = computed ? { ...call, skipHistoryRetry: true } : call;
       for (let attempt = 0; ; attempt += 1) {
         const partition = await resolvePartitioning(client, request, call);
         try {
           return SEND_MESSAGES.deserialize(await client.sendCommand(
-            SEND_MESSAGES.code, SEND_MESSAGES.serialize({ ...request, partition }), call));
+            SEND_MESSAGES.code, SEND_MESSAGES.serialize({ ...request, partition }), sendCall));
         } catch (error) {
-          if (attempt !== 0 || request.partition?.kind === PartitionKind.PartitionId ||
-              !(error instanceof ResponseError) || error.errorCode !== PARTITION_NOT_FOUND)
+          if (attempt !== 0 || !computed ||
+              !(error instanceof ResponseError) ||
+              (error.errorCode !== PARTITION_NOT_FOUND && error.errorCode !== HISTORY_UNAVAILABLE))
             throw error;
-          getTopicPartitions(client, request.streamId, request.topicId).count = undefined;
+          clearTopicCount(getTopicPartitions(client, request.streamId, request.topicId));
         }
       }
     } catch (error) {
       // A refusal can mean the topic changed shape since its count was read.
-      if (error instanceof ResponseError)
-        getTopicPartitions(client, request.streamId, request.topicId).count = undefined;
+      if (error instanceof ResponseError && client.lineage === call.lineage)
+        clearTopicCount(getTopicPartitions(client, request.streamId, request.topicId));
       throw error;
     } finally {
       release?.();
