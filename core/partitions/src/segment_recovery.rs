@@ -34,10 +34,10 @@ use crate::io::ReadWindow;
 use crate::segment::SegmentLocation;
 use crate::segment_anchor::ANCHOR_EXTENSION;
 use crate::segment_chain::{
-    Chain, ChainRecord, ObjectPrefix, SegmentRecord, chain_path, object_prefix, sync_chain_file,
-    truncate_chain,
+    Chain, ChainRecord, ObjectPrefix, SegmentHasher, SegmentHashes, SegmentRecord, chain_path,
+    object_prefix, sync_chain_file, truncate_chain,
 };
-use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
+use crate::state_transfer::{ChunkHasher, STAGING_SUFFIX, segment_dir_entries};
 use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
 
 use compio::fs;
@@ -70,9 +70,12 @@ pub use inspection::{
     SegmentInspection, SegmentInspectionError, SegmentRepair, inspect_segments,
     inspect_wal_segments,
 };
-use plan::{SegmentLoad, SegmentPlan, plan_segments};
+use plan::{SegmentLoad, SegmentPlan, plan_segments, verify_checkpoint_prefix};
 use trimmed::sweep_trimmed_local_segments;
-use wal::{RecoveryCheckpoint, RecoveryInput, open_recovered_segments, plan_active_tail};
+use wal::{
+    RecoveryCheckpoint, RecoveryInput, checkpoint_seal_for_repair, open_recovered_segments,
+    plan_active_tail,
+};
 pub use wal::{WalRecoveryEvidence, load_wal_segments};
 
 const LOG_EXTENSION: &str = "log";
@@ -1107,13 +1110,19 @@ async fn load_segments(
         max_size: segment_size,
         overlay: None,
     };
+    let checkpoint_seal = checkpoint_seal_for_repair(
+        &load,
+        &evidence,
+        wal.as_deref(),
+        replicated_prepares.is_some(),
+    );
     let SegmentPlan {
         mut planned,
         stems_without_log,
         trimmed,
         mut scratch,
         ..
-    } = plan_segments(config, namespace, files, &load, &evidence).await?;
+    } = plan_segments(config, namespace, files, &load, &evidence, checkpoint_seal).await?;
     let roll = plan_active_tail(
         &load,
         &evidence.live,
@@ -1121,8 +1130,8 @@ async fn load_segments(
         wal.as_deref(),
         evidence.committed_frontier,
         replicated_prepares,
-    )
-    .await?;
+        scratch.sealed_checkpoint_hashes,
+    )?;
     // Pass C: the chain is accepted; make disk match the bounds and open
     // storage over them.
     sync_recovered_chain(
@@ -1184,6 +1193,7 @@ async fn plan_local_segment(
     load: &SegmentLoad<'_>,
     start_offset: u64,
     previous_end: Option<u64>,
+    checkpoint_seal: Option<&SegmentRecord>,
     scratch: &mut ScanScratch,
 ) -> Result<PlannedSegment, PartitionRecoveryError> {
     let SegmentLoad {
@@ -1211,6 +1221,12 @@ async fn plan_local_segment(
     }
     let placed = either_shape
         && first_batch_placed(identity, &messages_path, messages_size, scratch).await?;
+    let mut seal_hasher = segment_checkpoint
+        .zip(checkpoint_seal)
+        .filter(|(cursor, seal)| {
+            cursor.length != 0 && cursor.length == seal.size && raw_messages_size == seal.size
+        })
+        .map(|_| Box::<SegmentHasher>::default());
     let bounds = if messages_size == 0 && checkpoint_segment && load.overlay.is_some() {
         None
     } else if placed {
@@ -1222,6 +1238,7 @@ async fn plan_local_segment(
             &messages_path,
             start_offset,
             messages_size,
+            seal_hasher.as_deref_mut(),
         )
         .await?
     } else if checkpoint_segment {
@@ -1234,6 +1251,7 @@ async fn plan_local_segment(
             start_offset,
             messages_size,
             RewriteCause::Checkpoint,
+            seal_hasher.as_deref_mut(),
         )
         .await?
     } else {
@@ -1258,6 +1276,10 @@ async fn plan_local_segment(
         )?;
     }
 
+    if let Some(hasher) = seal_hasher {
+        scratch.sealed_checkpoint_hashes = Some(hasher.finalize());
+    }
+
     let mut plan = plan_walked_segment(
         load,
         start_offset,
@@ -1270,36 +1292,6 @@ async fn plan_local_segment(
     .await?;
     mark_local_segment(identity, &mut plan, placed, previous_end, scratch).await?;
     Ok(plan)
-}
-
-fn verify_checkpoint_prefix(
-    identity: PartitionIdentity<'_>,
-    checkpoint: journal::partition_journal::SegmentPosition,
-    bounds: Option<(u64, u64)>,
-) -> Result<(), PartitionRecoveryError> {
-    let validated_bytes = bounds.map_or(0, |(size, _)| size);
-    if validated_bytes != checkpoint.length {
-        return Err(
-            identity.refusal(PartitionRecoveryRefusal::CheckpointSizeMismatch {
-                start_offset: checkpoint.start_offset,
-                validated_bytes,
-                expected_bytes: checkpoint.length,
-            }),
-        );
-    }
-    if let Some((_, end_offset)) = bounds
-        && validated_bytes > 0
-        && end_offset.checked_add(1) != Some(checkpoint.next_offset)
-    {
-        return Err(
-            identity.refusal(PartitionRecoveryRefusal::CheckpointOffsetMismatch {
-                start_offset: checkpoint.start_offset,
-                end_offset,
-                next_offset: checkpoint.next_offset,
-            }),
-        );
-    }
-    Ok(())
 }
 
 /// Record on `plan` whether its segment holds placed batches, and where the
@@ -1826,6 +1818,7 @@ struct ScanScratch {
     window: ReadWindow,
     spill: ReadWindow,
     probe_budget: ProbeBudget,
+    sealed_checkpoint_hashes: Option<SegmentHashes>,
 }
 
 /// Contiguity guard: recovery takes every `.log` stem in the directory, so a
@@ -2690,6 +2683,7 @@ async fn recover_segment_bounds(
                 start_offset,
                 messages_size,
                 RewriteCause::Damage,
+                None,
             )
             .await
         }
@@ -2756,6 +2750,7 @@ async fn recover_indexed_bounds(
             start_offset,
             messages_size,
             RewriteCause::Damage,
+            None,
         )
         .await;
     }
@@ -2913,6 +2908,7 @@ async fn rebuild_index_from_log(
         start_offset,
         messages_size,
         RewriteCause::Damage,
+        None,
     )
     .await?;
     if durable_segments {
@@ -2981,6 +2977,7 @@ async fn recover_by_full_walk(
         start_offset,
         messages_size,
         RewriteCause::Damage,
+        None,
     )
     .await
 }
@@ -3025,6 +3022,7 @@ async fn recover_by_walking_log(
     start_offset: u64,
     messages_size: u64,
     cause: RewriteCause,
+    mut seal_hasher: Option<&mut SegmentHasher>,
 ) -> Result<Option<WalkedBounds>, PartitionRecoveryError> {
     let mut position = 0u64;
     let mut walked = WalkedBatches::default();
@@ -3040,11 +3038,14 @@ async fn recover_by_walking_log(
         };
         let total_size = header.total_size();
         let extent = position.saturating_add(total_size as u64);
-        if extent > messages_size
-            || !batch_verifies(identity, scanner, messages_path, position, total_size).await?
-        {
+        let Some(batch) = scanner
+            .slice_at(position, total_size)
+            .await
+            .map_err(|source| scan_read_failure(identity, messages_path, &source))?
+            .filter(|batch| decode_batch_slice(batch).is_ok())
+        else {
             break;
-        }
+        };
         if header.partition_id != identity.partition_id as u64 {
             // Verified above, so this is a real record minted for another
             // partition (a misdirected write, an operator copy), not damage:
@@ -3087,6 +3088,9 @@ async fn recover_by_walking_log(
                 );
                 last_indexed_position = Some(position);
             }
+        }
+        if let Some(hasher) = seal_hasher.as_deref_mut() {
+            hasher.update(batch);
         }
         walked.record(header.message_count);
         position = extent;
@@ -3178,6 +3182,7 @@ async fn recover_placed_by_walking_log(
     messages_path: &str,
     start_offset: u64,
     messages_size: u64,
+    mut seal_hasher: Option<&mut SegmentHasher>,
 ) -> Result<Option<WalkedBounds>, PartitionRecoveryError> {
     let read_failure = |source: io::Error| scan_read_failure(identity, messages_path, &source);
     let mut position = 0u64;
@@ -3189,11 +3194,15 @@ async fn recover_placed_by_walking_log(
     let mut rebuilt_index = Vec::new();
     let mut last_indexed_position: Option<u64> = None;
     while position < messages_size {
-        let Some(header) = scanner
+        let Some(batch) = scanner
             .slice_at(position, PLACED_BATCH_SIZE)
             .await
             .map_err(read_failure)?
-            .and_then(|placed| PlacedBatch::decode(placed).ok())
+        else {
+            break;
+        };
+        let Some(header) = PlacedBatch::decode(batch)
+            .ok()
             .map(|placed| placed.header)
             .filter(|header| header.message_count > 0)
         else {
@@ -3232,6 +3241,9 @@ async fn recover_placed_by_walking_log(
                 position,
             );
             last_indexed_position = Some(position);
+        }
+        if let Some(hasher) = seal_hasher.as_deref_mut() {
+            hasher.update(batch);
         }
         walked.record(header.message_count);
         position += PLACED_BATCH_SIZE as u64;

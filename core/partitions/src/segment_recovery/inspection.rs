@@ -224,7 +224,7 @@ pub async fn inspect_segments(
         overlay: Some((storage, Path::new(&directory))),
     };
     let evidence = WalRecoveryEvidence::read_for(load.identity, None, 0).await?;
-    let plan = plan_segments(config, namespace, files, &load, &evidence).await?;
+    let plan = plan_segments(config, namespace, files, &load, &evidence, None).await?;
     inspect_plan(&load, files, &evidence, plan).await
 }
 
@@ -267,7 +267,14 @@ pub async fn inspect_wal_segments(
         max_size: runtime.effective_segment_size(),
         overlay: Some((storage, Path::new(&directory))),
     };
-    let mut plan = plan_segments(config, namespace, files, &load, &evidence).await?;
+    let checkpoint_seal = super::checkpoint_seal_for_repair(
+        &load,
+        &evidence,
+        Some(wal),
+        replicated_prepares.is_some(),
+    );
+    let mut plan =
+        plan_segments(config, namespace, files, &load, &evidence, checkpoint_seal).await?;
     let roll = plan_active_tail(
         &load,
         &evidence.live,
@@ -275,8 +282,8 @@ pub async fn inspect_wal_segments(
         Some(wal),
         evidence.committed_frontier,
         replicated_prepares,
-    )
-    .await?;
+        plan.scratch.sealed_checkpoint_hashes,
+    )?;
     if roll.is_none()
         && let Some((mint_frontier, tiered_floor)) = empty_reanchor
         && let Some(chain) = &evidence.chain

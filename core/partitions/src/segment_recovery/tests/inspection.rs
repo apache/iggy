@@ -20,6 +20,7 @@ use super::segment_recovery_tests::{
     prepare_partition_dir, test_config, write_segment,
 };
 use super::*;
+use iggy_binary_protocol::placement::Placement;
 use journal::partition_journal::SegmentPosition;
 use server_common::disk_io::direct_test_supported;
 use std::fs;
@@ -112,6 +113,75 @@ async fn given_direct_io_when_inspecting_should_verify_unaligned_batches_without
 }
 
 #[compio::test]
+async fn given_a_sealed_placed_checkpoint_when_planning_should_hash_every_stored_batch() {
+    let fixture = Fixture::new();
+    let placed: Vec<u8> = (0..2)
+        .flat_map(|offset| {
+            let whole = encoded_batch(offset, 1);
+            let mut header = BatchHeader::decode(&whole).unwrap();
+            header.batch_checksum = 0;
+            let placement = Placement::of(7, offset * 4096, &whole[COMMAND_HEADER_SIZE..], 0);
+            let mut bytes = [0; PLACED_BATCH_SIZE];
+            PlacedBatch::new(header, placement).encode_into(&mut bytes);
+            bytes
+        })
+        .collect();
+    let path = fixture.messages_path(SEALED_START);
+    fs::write(&path, &placed).unwrap();
+    let size = placed.len() as u64;
+    let identity = PartitionIdentity {
+        disk_io: fixture.config.disk_io,
+        partition_path: &fixture.directory,
+        stream_id: STREAM_ID,
+        topic_id: TOPIC_ID,
+        partition_id: PARTITION_ID,
+    };
+    let hashes = crate::segment_chain::hash_segment_file(&path, size, identity.disk_io)
+        .await
+        .unwrap();
+    let seal = SegmentRecord {
+        start_offset: SEALED_START,
+        end_offset: 1,
+        start_timestamp: FIXTURE_TIMESTAMP,
+        end_timestamp: FIXTURE_TIMESTAMP,
+        max_timestamp: FIXTURE_TIMESTAMP,
+        size,
+        incarnation: 0,
+        hash: hashes.blake3,
+        crc32c: hashes.crc32c,
+        source: crate::segment_chain::HashSource::Disk,
+        starts_after_gap: false,
+    };
+    let storage = ReadOnlyStorage::new(Path::new(&fixture.directory)).unwrap();
+    let before = fixture.files();
+    for overlay in [Some((&storage, Path::new(&fixture.directory))), None] {
+        let load = SegmentLoad {
+            identity,
+            checkpoint: Some(SegmentPosition {
+                start_offset: SEALED_START,
+                length: size,
+                next_offset: 2,
+                ..Default::default()
+            }),
+            either_shape: true,
+            durable_segments: true,
+            max_size: fixture.config.segment_size,
+            overlay,
+        };
+        let mut scratch = ScanScratch::default();
+        let plan = plan_local_segment(&load, SEALED_START, None, Some(&seal), &mut scratch)
+            .await
+            .unwrap();
+        assert!(plan.segment.holds_placed);
+        assert_eq!(plan.segment.end_offset, 1);
+        assert_eq!(scratch.sealed_checkpoint_hashes, Some(hashes));
+        if overlay.is_some() {
+            assert_eq!(fixture.files(), before);
+        }
+    }
+}
+
+#[compio::test]
 async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_walk() {
     let fixture = Fixture::new();
     let identity = PartitionIdentity {
@@ -134,7 +204,7 @@ async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_wal
             )),
         };
         let mut scratch = ScanScratch::default();
-        let plan = plan_local_segment(&load, SEALED_START, None, &mut scratch)
+        let plan = plan_local_segment(&load, SEALED_START, None, None, &mut scratch)
             .await
             .expect("plan the segment");
         assert_eq!(
