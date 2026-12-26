@@ -75,7 +75,7 @@ pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
 pub(crate) use group_offsets::LISTING_CALLS;
 use group_offsets::OffsetPool;
 pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing, OffsetWrite};
-pub(crate) use offsets::{LocatedRecord, RecordLookup};
+pub(crate) use offsets::{LocatedRecord, PartitionEnd, RecordLookup};
 use produce::ProducePool;
 pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
@@ -512,6 +512,12 @@ impl IggyBridge {
     #[must_use]
     pub fn iggy_node_count(&self) -> Option<usize> {
         self.config.nodes.node_count()
+    }
+
+    /// Whether Iggy runs without a cluster. See [`KnownNodes::is_unclustered`].
+    #[must_use]
+    pub(crate) fn iggy_is_unclustered(&self) -> bool {
+        self.config.nodes.is_unclustered()
     }
 
     /// The replication factor Iggy gives a topic that names none, or `None` before the bridge

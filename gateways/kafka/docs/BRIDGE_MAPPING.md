@@ -303,10 +303,19 @@ Produce takes the base offset from the send confirmation
 example for a request it classifies as a duplicate, in which case the response carries `-1`
 rather than a guessed offset; Kafka clients surface that as an unknown offset.
 
-ListOffsets LATEST is the high watermark of the topic probe `IggyBridge::partition_probes` reads
-on the bridge's probe client. EARLIEST has no
-server-side field today (`Partition` carries no log start offset), so it answers `0`. The
-`(messages_count, current_offset) == (0, 0)` ambiguity documented on `high_watermark` in
+ListOffsets LATEST answers the offset after the last record. If Iggy runs without a cluster, that is
+the high watermark of the topic probe that `IggyBridge::partition_probes` reads on the bridge's probe
+client. In a cluster, the node that answers the probe learns the end of a partition that it does not
+store from reports, about one a second, and knows none before the first. So there the gateway also
+polls the node that takes the partition's writes (`IggyBridge::partition_end`). It does so for a
+cluster of one node too, because a cluster can grow before the gateway reads its nodes again. The
+poll starts past every offset. It returns no record, and its reply names the last committed offset.
+The answer is the higher one of the two ends, or the polled one alone if the topic was deleted and
+created again after the probe. A partition whose node does not answer gets 6 or 7, as in a lookup by
+time.
+
+EARLIEST has no server-side field today (`Partition` carries no log start offset), so it answers
+`0`. The `(messages_count, current_offset) == (0, 0)` ambiguity documented on `high_watermark` in
 `src/bridge/iggy_bridge/offsets.rs` applies to LATEST.
 
 ListOffsets by timestamp ([#4516](https://github.com/apache/iggy/issues/4516)) polls one record
@@ -356,14 +365,14 @@ as an empty one, and the probe cannot tell them apart without a server-side sign
 time in that window still polls, and answers `-1` only when the polls come back empty as well. A
 reset by time there then moves to LATEST.
 
-The lookups by time of one request share one Fetch read slot, however many partitions the request
-names, and up to 8 run at once. Each poll gets the time of a Fetch poll, 2 s or more for a
-partition whose pages took long. Lookups start only in the first 2 s after the request takes its
-slot. The request waits no longer for them, apart from a partition whose pages took long. A lookup
-with no answer by then answers `REQUEST_TIMED_OUT` (7). Clients retry 7. A poll with no
-answer in its time stalls its partition, as in Fetch. The lookups of a stalled partition answer
-`NOT_LEADER_OR_FOLLOWER` (6) with no poll until a re-check answers. Repeated entries for one
-partition and time are looked up once.
+The lookups of one request, by time or for the end of a partition, share one Fetch read slot,
+however many partitions the request names, and up to 8 run at once. Each poll gets the time of a
+Fetch poll, 2 s or more for a partition whose pages took long. Lookups start only in the first 2 s
+after the request takes its slot. The request waits no longer for them, apart from a partition whose
+pages took long. A lookup with no answer by then answers `REQUEST_TIMED_OUT` (7). Clients retry 7. A
+poll with no answer in its time stalls its partition, as in Fetch. The lookups of a stalled
+partition answer `NOT_LEADER_OR_FOLLOWER` (6) with no poll until a re-check answers. Repeated
+entries for one partition and time are looked up once.
 
 ### Header order
 

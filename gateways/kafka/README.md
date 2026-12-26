@@ -809,7 +809,7 @@ records, in request order. One uncompressed batch per partition.
 | Field | Gateway |
 | ----- | ------- |
 | Partition, offset | As sent. Both systems count from 0. |
-| Iggy replica | The one on the node each bridge client is on. Every client signs in at the metadata leader, and a view change or a refused call can move it. So in a cluster, a probe and a poll can read nodes that are not at the same offset. |
+| Iggy replica | A poll reads the node that takes the writes of the partition. A probe reads the node that leads the metadata. In a cluster, that node learns the end of a partition that it does not store from reports, about one a second. So a probe can show an older end than a poll. |
 | Offset below the oldest kept one | Reads from the oldest kept one. If none is kept, no records until the next write, because a cluster replica that lost records after a crash reads the same. Kafka answers `1` here, so `auto.offset.reset=none` gets no error. |
 | Recreated topic | Iggy starts each partition at offset 0 again, and Fetch cannot see it. Seek consumers to 0 after you recreate a topic. Otherwise writes past a consumer's old offset make it skip the records below. |
 | `high_watermark` | One past the last committed offset. |
@@ -1135,17 +1135,16 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
 - `IGGY_KAFKA_PRODUCE_SESSIONS=0`: all producers share one client, one request at a time.
 - Metadata, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs and
   IncrementalAlterConfigs share 1 more client, one Iggy request at a time. Fetch polls use
-  `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot, and a `ListOffsets` request with lookups
-  by time borrows one of those slots. The re-checks of stalled partitions run on the same clients,
-  at most 32 at once on each, with no slot. Topic probes use 1
-  more. Record waits use 1 more for each 32 waits in use, each opened at its first wait. With
-  auto topic creation on, creations
-  use 1 more, opened at the first one.
-  Offset calls use 8 more: a commit client and a read client per offset slot. Reading Iggy's
-  metadata change log uses 1 more, opened at startup. It reads the log every 250 ms. The listing of
-  `DeleteGroups` uses 1 more, opened at the first one. Without `manage_servers`, the scan for the
-  groups that hold offsets shares that client. The coordinator log uses 6 more, opened at
-  startup: the lease client, a read client and 4 append clients.
+  `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot. A `ListOffsets` request with lookups by
+  time, or in a cluster for `LATEST`, borrows one of those slots. The re-checks of stalled
+  partitions run on the same clients, at most 32 at once on each, with no slot. Topic probes use 1
+  more. Record waits use 1 more for each 32 waits in use, each opened at its first wait. With auto
+  topic creation on, creations use 1 more, opened at the first one. Offset calls use 8 more: a
+  commit client and a read client per offset slot. Reading Iggy's metadata change log uses 1 more,
+  opened at startup. It reads the log every 250 ms. The listing of `DeleteGroups` uses 1 more,
+  opened at the first one. Without `manage_servers`, the scan for the groups that hold offsets
+  shares that client. The coordinator log uses 6 more, opened at startup: the lease client, a read
+  client and 4 append clients.
 - CreateTopics, DeleteTopics and CreatePartitions writes also take one gateway-wide lock, so a
   CreatePartitions can read a topic's count and add to it with nothing in between. A
   CreatePartitions whose write outcome is unknown keeps the lock while it re-reads the topic, for
