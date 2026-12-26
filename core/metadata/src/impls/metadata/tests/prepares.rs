@@ -23,7 +23,10 @@ use super::topic_options::prepare_topic_with;
 use super::*;
 use crate::impls::metadata::placement_admission::pending_headers;
 use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, ManageClusterResolvedRequest};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, ManageClusterResolvedRequest, WireImportCatalog, WireImportStep,
+    WireImportUsers,
+};
 
 #[test]
 fn given_create_user_when_building_prepare_should_not_store_body_hash_as_request_identifier() {
@@ -153,6 +156,38 @@ fn given_no_manage_servers_when_preparing_cluster_actions_should_deny_before_che
             result.err()
         );
     }
+}
+
+#[test]
+fn given_an_import_when_preparing_should_enforce_root_before_catalog_decoding() {
+    let metadata = placement_metadata();
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(4, 42, [0x5a; 32], register_reply(4, 1))
+        .unwrap();
+    let request = ManageClusterRequest {
+        request_id: 4,
+        expected_revision: 10,
+        action: WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id: 1,
+            generation: 1,
+            step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
+        }),
+    }
+    .to_bytes();
+    for body in [request.as_ref(), &request[..request.len() - 1]] {
+        let denied = metadata.prepare_request(pat_request(4, 1, Operation::ManageCluster, body));
+        assert_eq!(denied.err(), Some(IggyError::Unauthorized));
+    }
+    let invalid = metadata.prepare_request(pat_request(
+        1,
+        1,
+        Operation::ManageCluster,
+        &request[..request.len() - 1],
+    ));
+    assert_eq!(invalid.err(), Some(IggyError::InvalidCommand));
 }
 
 #[test]
@@ -811,11 +846,15 @@ fn given_a_membership_change_when_preparing_should_replicate_it_with_the_static_
             .err(),
         Some(IggyError::TransientNotAccepted)
     );
+    let expected = ManageClusterRequest {
+        action: WireClusterAction::CancelOperation { operation_id: 12 },
+        ..request
+    };
     assert_eq!(
         ManageClusterResolvedRequest::decode_from(prepare.body()).unwrap(),
         ManageClusterResolvedRequest {
             static_roster: 0b111,
-            request,
+            request: expected,
         }
     );
 }
@@ -1163,4 +1202,76 @@ async fn given_retention_truncates_when_submitted_in_process_should_report_wheth
         );
     }
     assert_eq!(metadata.consensus.as_ref().unwrap().commit_min(), 2);
+}
+
+#[test]
+fn given_begin_migration_without_verifier_or_root_when_projecting_should_refuse_new_requests() {
+    let metadata = placement_metadata();
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    let without_verifier = ManageClusterRequest {
+        request_id: 71,
+        expected_revision: 0,
+        action: WireClusterAction::BeginMigration {
+            verifier: None,
+            migration_id: 1,
+            generation: 1,
+            target_cluster: 2,
+        },
+    };
+    assert_eq!(
+        metadata
+            .prepare_request(pat_request(
+                1,
+                1,
+                Operation::ManageCluster,
+                &without_verifier.to_bytes(),
+            ))
+            .unwrap_err(),
+        IggyError::InvalidCommand
+    );
+
+    let with_verifier = ManageClusterRequest {
+        request_id: 72,
+        expected_revision: 0,
+        action: WireClusterAction::BeginMigration {
+            verifier: Some([0x11; 32]),
+            migration_id: 1,
+            generation: 1,
+            target_cluster: 2,
+        },
+    };
+    assert!(
+        metadata
+            .prepare_request(pat_request(
+                1,
+                2,
+                Operation::ManageCluster,
+                &with_verifier.to_bytes(),
+            ))
+            .is_ok()
+    );
+
+    // Non-root user with ManageServers permission is still refused at projection.
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(9, 42, [0x77; 32], register_reply(9, 1))
+        .unwrap();
+    let non_root_prepare = metadata.prepare_request(pat_request(
+        9,
+        1,
+        Operation::ManageCluster,
+        &with_verifier.to_bytes(),
+    ));
+    assert_eq!(non_root_prepare.unwrap_err(), IggyError::Unauthorized);
+}
+
+#[test]
+fn given_removed_voter_admission_refusal_when_checking_classification_should_reply_not_evict() {
+    for refusal in [
+        IggyError::ClusterMetadataVoterRemoved,
+        IggyError::ClusterStoreObjectsHeld,
+    ] {
+        assert!(super::super::is_admission_refusal(&refusal), "{refusal}");
+    }
 }

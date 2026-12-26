@@ -190,12 +190,62 @@ async fn given_58_89_and_a_dropped_link_when_retrying_should_resend_the_same_hea
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_primary_below_its_free_space_reserve_when_space_returns_should_resend_the_same_frame_to_it()
+ {
+    let f = Fixture::new().await;
+    f.script_sends(repeat_n(
+        Answer::Refuse(IggyError::FreeSpaceReserveReached),
+        2,
+    ));
+
+    f.send_messages().await.unwrap();
+
+    let sends = f.sends();
+    assert_eq!(endpoints(&sends), vec![endpoint(PRIMARY); 3]);
+    for send in &sends {
+        assert_eq!(
+            bytemuck::bytes_of(&send.header),
+            bytemuck::bytes_of(&sends[0].header)
+        );
+        assert_eq!(send.body, PAYLOAD);
+    }
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_primary_below_its_free_space_reserve_when_the_deadline_passes_should_return_4109()
+{
+    let f = Fixture::new().await;
+    f.script_sends(repeat_n(
+        Answer::Refuse(IggyError::FreeSpaceReserveReached),
+        ENDLESS,
+    ));
+    let started = Instant::now();
+
+    let result = f.send_messages().await;
+
+    assert_eq!(result.unwrap_err(), IggyError::FreeSpaceReserveReached);
+    assert!(started.elapsed() <= OPERATION_TIMEOUT);
+    let sends = f.sends();
+    assert!(sends.len() > 1, "the call retries before its deadline");
+    assert!(
+        endpoints(&sends)
+            .iter()
+            .all(|sent| *sent == endpoint(PRIMARY))
+    );
+    let op = sends[0].header.request;
+    assert!(ops(&sends).iter().all(|sent| *sent == op));
+    assert!(!f.driver.session.retains_operation(op));
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_an_uncertain_57_when_later_attempts_fail_should_return_operation_uncertain() {
-    // 58 and 89 keep the call going until its deadline. Every other
+    // 58, 89 and 4109 keep the call going until its deadline. Every other
     // refusal ends it at once.
     let refusals = [
         IggyError::TransientNotAccepted,
         IggyError::NotPrimary,
+        IggyError::FreeSpaceReserveReached,
         IggyError::HistoryUnavailable,
         IggyError::ConsumerGroupPartitionNotOwned(1, 1),
         IggyError::InvalidCredentials,
@@ -789,6 +839,30 @@ async fn given_metadata_calls_when_the_same_link_is_lost_should_share_one_backup
     assert_ne!(requests[reads].endpoint, endpoint(0));
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_single_attempt_when_a_replica_refuses_should_report_the_first_refusal() {
+    for refusal in [
+        IggyError::TransientNotAccepted,
+        IggyError::TransientNotCommitted,
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.cluster.script(
+            &endpoint(2),
+            GET_STREAMS_CODE,
+            [Answer::Refuse(refusal.clone())],
+        );
+        let result = fixture
+            .driver
+            .send_to_replica_once(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), 2)
+            .await;
+        assert_eq!(result, Err(refusal));
+        assert_eq!(
+            endpoints(&fixture.cluster.received(GET_STREAMS_CODE)),
+            [endpoint(2)]
+        );
+    }
+}
+
 /// Discovery asks replica 1 first once the link to the metadata primary is lost.
 #[tokio::test(start_paused = true)]
 async fn given_a_first_replica_that_knows_no_new_primary_when_the_link_is_lost_should_ask_the_next_one()
@@ -816,4 +890,18 @@ async fn given_a_first_replica_that_knows_no_new_primary_when_the_link_is_lost_s
             started.elapsed()
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_single_attempt_when_the_fresh_roster_omits_the_replica_should_reject_its_id() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    let result = fixture
+        .driver
+        .send_to_replica_once(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), REPLICAS)
+        .await;
+
+    assert_eq!(result, Err(IggyError::InvalidIdentifier));
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+    assert!(fixture.cluster.received(GET_STREAMS_CODE).is_empty());
 }

@@ -96,6 +96,9 @@ type config struct {
 	maxPendingOperations int
 	maxPendingBytes      int
 	heartbeatInterval    time.Duration
+	// silenceTimeout is how long a link that the heartbeat pings may hear
+	// nothing from its peer before the heartbeat closes it.
+	silenceTimeout time.Duration
 }
 
 func defaultTcpClientConfig() config {
@@ -110,6 +113,7 @@ func defaultTcpClientConfig() config {
 		maxPendingOperations: DefaultMaxPendingOperations,
 		maxPendingBytes:      DefaultMaxPendingOperationBytes,
 		heartbeatInterval:    5 * time.Second,
+		silenceTimeout:       linkSilenceTimeout,
 	}
 }
 
@@ -290,31 +294,89 @@ const (
 	maxDeferredRequests = 64
 )
 
-// operationScope marks the context of a call. Its value is the sign-in epoch
-// that the call started in, which every request inside the call keeps.
-type operationScope struct{}
+// operationScope marks the context of a call of client. Its value is the
+// sign-in epoch that the call started in, which every request inside the call
+// keeps.
+type operationScope struct{ client *IggyTcpClient }
 
 func (c *IggyTcpClient) operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx.Value(operationScope{}) != nil {
+	if ctx.Value(operationScope{c}) != nil {
 		return ctx, func() {}
 	}
 	timed, cancel := context.WithTimeout(ctx, responseReadTimeout)
-	return context.WithValue(timed, operationScope{}, c.epoch.Load()), cancel
+	return context.WithValue(timed, operationScope{c}, c.epoch.Load()), cancel
+}
+
+// OperationContext starts a call before the client gets it, for a wrapper
+// that has work to do first, such as encrypting the messages. A call made with
+// the returned context keeps the sign-in that was current here and the request
+// timeout that starts here. Call cancel once the call returns.
+func (c *IggyTcpClient) OperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return c.operationContext(ctx)
+}
+
+// DeferredContext is OperationContext for a poll, which has a request timeout
+// of its own.
+func (c *IggyTcpClient) DeferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return c.deferredContext(ctx, timeout)
+}
+
+// SessionErr is ierror.ErrUnauthenticated once the sign-in that the call of ctx
+// started in has ended, and nil before.
+func (c *IggyTcpClient) SessionErr(ctx context.Context) error {
+	return c.callEpoch(ctx).err()
+}
+
+// SessionDone closes when the sign-in that the call started in ends.
+func (c *IggyTcpClient) SessionDone(ctx context.Context) <-chan struct{} {
+	return c.callEpoch(ctx).ended
+}
+
+// PayloadCompression is the compression that SendMessages applies to payloads.
+func (c *IggyTcpClient) PayloadCompression() iggcon.IggyMessageCompression {
+	return c.MessageCompression
+}
+
+// CheckSendSize fails as SendMessages does for a batch that is too long for
+// one request. payloads and userHeaders are the total bytes of those fields as
+// they are sent, so after compression.
+func (c *IggyTcpClient) CheckSendSize(
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	partitioning iggcon.Partitioning,
+	messagesCount int,
+	payloads uint64,
+	userHeaders uint64,
+) error {
+	// SendMessages resolves every other kind to a partition id.
+	partitioningLength := partitionIdSize
+	if partitioning.Kind == iggcon.PartitionIdKind {
+		partitioningLength = len(partitioning.Value)
+	}
+	size := vsr.HeaderSize + command.SendMessagesFixedSize(streamId, topicId, partitioningLength, messagesCount) +
+		payloads + userHeaders
+	if size > uint64(c.config.maxPendingBytes) {
+		return ierror.ErrInvalidSizeBytes
+	}
+	if size > vsr.MaxFrameSize {
+		return ierror.ErrInvalidConfiguration
+	}
+	return nil
 }
 
 // deferredContext bounds a deferred poll or a fetch by its
 // own request timeout instead of the default operation budget.
 func (c *IggyTcpClient) deferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	timed, cancel := context.WithTimeout(ctx, timeout)
-	if ctx.Value(operationScope{}) != nil {
+	if ctx.Value(operationScope{c}) != nil {
 		return timed, cancel
 	}
-	return context.WithValue(timed, operationScope{}, c.epoch.Load()), cancel
+	return context.WithValue(timed, operationScope{c}, c.epoch.Load()), cancel
 }
 
 // callEpoch is the sign-in epoch that the call of ctx started in.
 func (c *IggyTcpClient) callEpoch(ctx context.Context) *signInEpoch {
-	if epoch, ok := ctx.Value(operationScope{}).(*signInEpoch); ok {
+	if epoch, ok := ctx.Value(operationScope{c}).(*signInEpoch); ok {
 		return epoch
 	}
 	return c.epoch.Load()
@@ -530,7 +592,7 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 	stop := context.AfterFunc(epoch.ctx, cancel)
 	defer cancel()
 	defer stop()
-	ctx = context.WithValue(ctx, operationScope{}, epoch)
+	ctx = context.WithValue(ctx, operationScope{c}, epoch)
 	c.connectMu.Lock()
 	if attempt := c.connectionAttempt; attempt != nil {
 		c.connectMu.Unlock()
@@ -552,7 +614,7 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 		if lifetime == nil {
 			err = ierror.ErrNotConnected
 		} else {
-			sessionCtx, endSignIn := signInContext(ctx, epoch)
+			sessionCtx, endSignIn := c.signInContext(ctx, epoch)
 			stop := context.AfterFunc(lifetime, endSignIn)
 			err = c.establishSession(sessionCtx, link)
 			stop()

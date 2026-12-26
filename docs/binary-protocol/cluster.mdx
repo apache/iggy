@@ -61,13 +61,15 @@ The frame MAC is a keyed BLAKE3 hash under the replica authentication key of the
 
 An IP endpoint is `[family: u8][address: 16 bytes][port: u16]` with family 4 or 6. An IPv4 address fills the first four bytes and leaves the rest zero. A DNS endpoint is `[0: u8][length: u8][name: ASCII bytes][port: u16]`. Names occupy 1 to 253 bytes. The port must be nonzero. `slot` is the joiner's `--replica-id`. The operation and the storage incarnation come from the JoinHello block.
 
-The answer body starts with a kind byte. Kind 0 means the binding is not committed yet, has no further bytes, and the joiner asks again later. Kind 2 is a refusal followed by a reason byte: 1 unknown operation, 2 secret mismatch, 3 operation bound to another disk, 4 expired, 5 cancelled, 6 the seed cannot decide admissions now, 7 endpoint mismatch, and 8 slot mismatch followed by the slot the operation reserved. Kind 1 accepts the binding:
+The answer body starts with a kind byte. Kind 0 means the binding is not committed yet, has no further bytes, and the joiner asks again later. Kind 2 is a refusal followed by a reason byte: 1 unknown operation, 2 secret mismatch, 3 operation bound to another disk, 4 expired, 5 cancelled, 6 the seed cannot decide admissions now, 7 endpoint mismatch, 8 slot mismatch followed by the slot the operation reserved, and 9 a disk that the slot released before. Kind 1 accepts the binding:
 
 ```text
 [slot: u8][endpoint: variable][directory_revision: u64][member_count: u8][members]
 ```
 
 Each member is `[slot: u8][storage_incarnation: u128][endpoint: variable]`. A kind 1 answer lists up to 32 distinct slots and occupies at most 9036 bytes. Once the metadata voters change, kind 3 appends the released roster slot mask (u32, bit per slot), configuration epoch (u64), voter count (u8), one record per ordered voter, and the original formation as a JSON array. Each voter record contains the slot, disk identity, replica endpoint, a one-byte certificate presence flag and a 32-byte SHA-256 digest. The digest is zero when the flag is zero.
+
+A node that already holds its slot sends the same request with operation 0 and a zero secret to learn where it stands. If a voter change removed its disk, the deciding metadata primary answers with kind 4 followed by the evidence of the change. If the disk still holds its slot after the metadata voters changed, any seed answers with kind 3 and the current voters, leaving out the asking node. Any other disk is refused.
 
 ## Command discriminants
 
@@ -228,7 +230,7 @@ Each batched `CommitReplyEntry` is 40 bytes. Offsets are relative to the start o
 | 30 | 2 | Reserved, zero |
 | 32 | 8 | Configuration epoch |
 
-Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) excludes a departing sender from handoff while its heartbeat still counts toward quorum if it can acknowledge. Receivers reject unknown bits.
+Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) declines a primary handoff, including during overload or primary probation. Bit 3 (`COPY_UNAVAILABLE`) excludes a partition copy from in-sync reports while it lacks known commits, needs repair or transfer, or its node is shutting down. Bits 2 and 3 allow the reply to count toward write quorum unless bit 1 is set. Receivers reject unknown bits.
 
 ### PrepareProgressHeader
 
@@ -249,7 +251,9 @@ Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENC
 | 208 | 4 | `retired_nodes` |
 | 212 | 44 | `reserved` |
 
-Kinds 0 and 1 carry a replication progress probe and reply. Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation.
+Kinds 0 and 1 carry a replication progress probe and reply. During a partition move, a learner also sends kind 1 without a probe to confirm its history to the source primary. It sets `replica = 255`, `ready = 1` and both `held_op` and `received_op` to the last operation it has applied and made durable.
+
+Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation.
 
 A mounted sender uses its nonzero boot `incarnation`. A refused copy answers with a stable nonzero incarnation for that copy, its verified durable view (at least the creation view) or the creation view when the record cannot be trusted, `ready = 0` and only bit 1 set. It counts as a responder and may still hold history.
 
@@ -420,20 +424,34 @@ A partition can elect with an empty history after every voter reports a missing 
 
 RequestPrepares asks for a retained operation range. RepairPrepare sends the original prepares. RepairDone terminates the stream, and RangeEvicted reports history that is no longer retained. Requests are bounded by `repair_chunk_max` and the peer queue capacity.
 
-A metadata voter behind a configuration cut can request its next source operation from a voter that entered the target. For that single operation the donor returns the full source prepare in the body of a sealed RepairDone, identifying the sender and request nonce. The receiver verifies the source epoch, contiguous op and parent identity before journal replay.
+A metadata voter or learner behind a configuration cut can request its next source operation from a node that entered a newer epoch, even one that its own configuration does not name. For that single operation the donor returns the full source prepare in the body of a sealed RepairDone, identifying the sender and request nonce. The receiver verifies the source epoch, contiguous op and parent identity before journal replay.
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. No build uses revision 11: it was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 17 uses the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
+
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 and 23. Check the build identity before selecting a restart path.
+
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22 and 23 use the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 25 before the metadata barrier and 26 after it, readers accept 21 through 26 |
+| 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, 30 with a migration record, and 31 with a released disk. Readers accept 21 through 31 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9 before activation and 10 with a release floor, readers accept 8 through 10 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
+
+Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
+
+Revision 22 adds four `ReportClusterTransition` kinds that the metadata primary proposes. The body of kinds 35 and 36 is the kind followed by a u64 `operation_id`. Kind 35 releases the donors that an abandoned move retains for a partition that is gone. Kind 36 drops a closed metadata voter change from a full history. The body of kinds 37 and 38 is the kind followed by a u8 `node` and a u128 `incarnation`. Kind 37 records a disk that its slot released for good. Kind 38 drops the store duty release of a node whose evacuation was cancelled. The metadata snapshot lists the disks of kind 37 in a trailing field, which it writes only when there is one. A learner that restarted on its disk also sets bit 126 of the nonce in its `PrimaryRebalance` answer to a voter readiness probe. Revision 21 cannot decode the new kinds. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22).
+
+Revision 21 keeps the formats of revision 20. A node that receives a partition copy now confirms its durable applied prefix to the source, and the source cuts only after that. Earlier builds never send this confirmation. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 18 adds bit 3 to the `CommitReplyEntry` flags. Revision 17 rejects that bit. The two revisions keep the same transfer formats and require a [coordinated restart](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18).
 
 Revision 17 records the initial segment count in `CreateTopicWithAssignments` for client requests. Older entries omit the count and replay with zero segments per partition. `AdoptTopic` and `RestoreTopic` still omit the count because they use only the status code. Revision 16 cannot replay entries that include the count. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-16-to-17).
 

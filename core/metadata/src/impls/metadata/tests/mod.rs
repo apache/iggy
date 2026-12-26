@@ -107,7 +107,7 @@ use journal::superblock::SuperblockContents;
 use message_bus::{BusMessage, ConnectionLostFn, JoinHandle, ReplicaForwardFn, SendError};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Frozen;
-use server_common::sharding::MAX_STREAMS;
+use server_common::sharding::{IggyNamespace, MAX_STREAMS};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -122,6 +122,7 @@ use std::time::{Duration, Instant};
 mod admission;
 mod checkpoint_jobs;
 mod commit_walk;
+mod durable_appends;
 mod logouts;
 mod placement;
 mod prepares;
@@ -131,6 +132,7 @@ mod segment_roots;
 mod segment_transfers;
 mod sessions;
 mod snapshots;
+mod stale_receivers;
 mod topic_options;
 mod transfers;
 
@@ -189,7 +191,7 @@ fn register_reply(client: u128, session: u64) -> Message<ReplyHeader> {
 
 /// No-op bus: `prepare_request` builds a prepare without ever sending, so
 /// every method is an unused stub.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct NoopBus;
 
 #[expect(
@@ -211,6 +213,9 @@ impl MessageBus for NoopBus {
         _data: Frozen<MESSAGE_ALIGN>,
     ) -> Result<(), SendError> {
         Ok(())
+    }
+    fn monotonic_micros(&self) -> u64 {
+        0
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
@@ -570,6 +575,40 @@ fn create_topic_request_with_options(
     message
 }
 
+/// Grant a fresh heartbeat quorum lease to a multi-voter metadata primary fixture.
+fn grant_metadata_quorum_lease<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    if consensus.replica_count() <= 1 || !consensus.is_primary() {
+        return;
+    }
+    for _ in 0..16 {
+        consensus.tick_clock().advance();
+        for action in consensus.tick(consensus::PlaneKind::Metadata) {
+            if let consensus::VsrAction::SendCommit {
+                view,
+                group,
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                for peer in (0..consensus.replica_count()).filter(|&r| r != consensus.replica()) {
+                    consensus.handle_commit_reply(&iggy_binary_protocol::CommitReplyEntry::new(
+                        group,
+                        consensus.partition_incarnation(),
+                        view,
+                        timestamp_monotonic,
+                        peer,
+                        consensus.configuration_epoch(),
+                    ));
+                }
+            }
+        }
+        if consensus.has_quorum_lease() {
+            return;
+        }
+    }
+    panic!("backup heartbeat replies must establish a fresh quorum lease");
+}
+
 fn placement_metadata() -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
     placement_metadata_with_bus(NoopBus)
 }
@@ -586,6 +625,7 @@ fn placement_metadata_with_bus<B: MessageBus>(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_metadata_quorum_lease(&consensus);
     let metadata = IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None);
     for client in 1..=3 {
         metadata
@@ -625,6 +665,9 @@ impl MessageBus for ClientSendSpyBus {
         _data: Frozen<MESSAGE_ALIGN>,
     ) -> Result<(), SendError> {
         Ok(())
+    }
+    fn monotonic_micros(&self) -> u64 {
+        0
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
@@ -881,6 +924,7 @@ async fn job_metadata(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_metadata_quorum_lease(&consensus);
     let md = Rc::new(IggyMetadata::new(
         Some(consensus),
         Some(journal),
@@ -1172,6 +1216,7 @@ impl SegmentedCheckpoint {
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 op,
                 op,
+                0,
             )
             .await
     }
@@ -1329,8 +1374,7 @@ async fn checkpoint_at<C, J, S>(
 ) -> Result<u128, SnapshotError> {
     let capture = capture_at(metadata, op);
     let coordinator = metadata.coordinator.as_ref().unwrap();
-    coordinator
-        .persist_capture(capture, false)
+    Box::pin(coordinator.persist_capture(capture, false))
         .await
         .map(|(checksum, _)| checksum)
 }
@@ -1711,6 +1755,7 @@ async fn install_offer(
             ClientTable::decode(table).unwrap(),
             table_entry.frontier,
             offer.commit_op,
+            0,
         )
         .await
 }

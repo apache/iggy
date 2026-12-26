@@ -16,7 +16,41 @@
 // under the License.
 
 use super::*;
+use crate::migration_seal::MigrationSealTarget;
 use server_common::disk_io::{DiskIo, direct_test_supported};
+
+#[compio::test]
+async fn given_a_migration_seal_replicated_before_commit_when_the_backup_leads_should_refuse_sends()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let (_, mut primary) = Box::pin(replica_with_prepare_history(directory.path(), 0)).await;
+    primary
+        .register_builtin_state_machines()
+        .expect("seal machine");
+    let target = MigrationSealTarget {
+        operation_id: 40,
+        namespace: primary.namespace().inner(),
+        incarnation: primary.created_revision(),
+        configuration_epoch: primary.consensus.configuration_epoch(),
+    };
+    let request = primary
+        .migration_seal_request(target, 1)
+        .expect("seal request");
+    Box::pin(primary.on_request(request, None)).await;
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup
+        .register_builtin_state_machines()
+        .expect("seal machine");
+    Box::pin(backup.on_replicate(retained_prepare(&primary, 1))).await;
+    assert_eq!(backup.consensus.sequencer().current_sequence(), 1);
+    backup.consensus.set_view(1);
+    backup.consensus.set_log_view(1);
+    assert!(backup.consensus.is_primary());
+    assert_eq!(backup.consensus.commit_min(), 0);
+    assert_eq!(backup.migration_seal(), None);
+    let send = checksumless_send_request(backup.namespace(), 1);
+    assert!(backup.migration_seal_refusal(&send).is_some());
+}
 
 #[compio::test]
 async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle() {
@@ -823,6 +857,36 @@ async fn given_unflushed_wal_when_reporting_replication_progress_should_honor_to
             backup.replication_progress(),
             expected,
             "{durability:?}: ordinary materialization does not replace the held history"
+        );
+        assert_eq!(backup.durable_applied_op(), Some(0), "idle learner");
+        backup.consensus().advance_commit_max(header.op);
+        backup.consensus().advance_commit_min(header.op);
+        assert_eq!(backup.durable_applied_op(), None, "applied before WAL sync");
+        persistence.sync();
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        assert_eq!(backup.durable_applied_op(), Some(header.op));
+
+        let next = checksummed_segment_prepare(2, header.checksum, 1, b"unsynced");
+        let op = next.header().op;
+        backup.consensus().sequencer().set_sequence(op);
+        backup
+            .log
+            .journal()
+            .inner
+            .append(next.clone().into_frozen())
+            .await
+            .unwrap();
+        persistence.append(next.into_frozen(), false).unwrap();
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        backup.consensus().advance_commit_max(op);
+        backup.consensus().advance_commit_min(op);
+        assert_eq!(persistence.durable_op(), header.op);
+        assert_eq!(
+            backup.durable_applied_op(),
+            Some(header.op),
+            "the unsynced tail cannot hide the durable prefix"
         );
     }
 }

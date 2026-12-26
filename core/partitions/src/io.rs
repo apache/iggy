@@ -364,10 +364,11 @@ impl PartitionIoQuiescence {
 
     /// No job, no local work, and no retirement or interruption under way.
     pub(crate) const fn is_idle(&self) -> bool {
-        self.active.get().is_none()
-            && self.local_work.get() == 0
-            && !self.retiring.get()
-            && !self.interrupted.get()
+        !self.has_work() && !self.retiring.get() && !self.interrupted.get()
+    }
+
+    pub(crate) const fn has_work(&self) -> bool {
+        self.active.get().is_some() || self.local_work.get() != 0
     }
 
     pub(crate) fn set(&self, active: Option<PartitionIoIdentity>) {
@@ -425,7 +426,7 @@ impl PartitionIoQuiescence {
                     "partition writer was interrupted",
                 )));
             }
-            if self.active.get().is_none() && self.local_work.get() == 0 {
+            if !self.has_work() {
                 return Poll::Ready(Ok(()));
             }
             *self.waiter.borrow_mut() = Some(context.waker().clone());
@@ -490,12 +491,27 @@ pub struct PartitionIoPlan {
     pub allocation_charge: usize,
 }
 
+/// What asked for a primary transfer.
+///
+/// A shedding handoff and a coordinator grant can line up on every other field
+/// on a discrete clock, so the origin keeps them apart: shedding recovery then
+/// cancels only its own handoffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryTransferOrigin {
+    /// A grant from the metadata primary that coordinates the rebalance.
+    Coordinator,
+    /// A handoff this node started because it is overloaded.
+    Overload,
+    /// A handoff this node started because it is leaving.
+    Shutdown,
+}
+
 /// A coordinator grant issued only after fresh target readiness.
 ///
 /// The source node sets the deadline on its own clock when the grant arrives,
 /// so no coordinator, stalled or replaced, can extend it. The shard rechecks it
 /// and the captured history/view after draining, before election.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreparedPrimaryTransfer {
     /// The created revision of the partition the grant is for.
     pub created_revision: u64,
@@ -507,6 +523,8 @@ pub struct PreparedPrimaryTransfer {
     pub target: u8,
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
+    /// What asked for this transfer, so two that coincide otherwise differ.
+    pub origin: PrimaryTransferOrigin,
 }
 
 impl PreparedPrimaryTransfer {

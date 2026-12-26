@@ -18,15 +18,12 @@
 mod authority;
 mod record;
 
-pub(crate) use authority::ServerJoinAuthority;
-pub(crate) use record::JOIN_RECORD_FILE;
-pub use record::JoinRecord;
-
 use crate::STORAGE_FORMAT;
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::replica_credentials::{load_replica_auth, replica_tls_client};
 use crate::shell::heartbeat_timings;
-use crate::storage_identity::{self, STORAGE_IDENTITY_FILE, StorageIdentityError};
+use crate::storage_identity::{self, LoadedIdentity, STORAGE_IDENTITY_FILE, StorageIdentityError};
+pub(crate) use authority::ServerJoinAuthority;
 use configs::ConfigurationError;
 use configs::server::ServerConfig;
 use consensus::ConfigurationInstallError;
@@ -37,6 +34,8 @@ use message_bus::replica::auth;
 use message_bus::replica::handshake::{CompatibleRelease, binary_identity};
 use message_bus::replica::join::{JoinAcceptance, JoinDecision, JoinRefusal, JoinRequest};
 use message_bus::replica::join_handshake::{JoinerCtx, join_seed};
+pub(crate) use record::JOIN_RECORD_FILE;
+pub use record::JoinRecord;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -156,6 +155,18 @@ pub enum JoinError {
         operation_id: u64,
         /// Why the seed refused.
         refusal: JoinRefusal,
+    },
+    /// An evacuation or a replacement released this disk from the slot.
+    #[error(
+        "admission operation {operation_id} cannot bind the disk in {directory}: slot {slot} released it before. Join with an empty data directory"
+    )]
+    DiskReleased {
+        /// The admission operation of the request.
+        operation_id: u64,
+        /// The slot that the disk left.
+        slot: u8,
+        /// The data directory that holds the released disk.
+        directory: PathBuf,
     },
     /// The admission operation reserved another slot than `--replica-id`.
     #[error(
@@ -283,7 +294,10 @@ async fn join_with(
     }
     let secret = cluster.join.secret.parse().map_err(JoinError::Secret)?;
     let ctx = joiner_ctx(config)?;
-    let identity = storage_identity::load_or_mint(&directory, cluster_id, slot).await?;
+    let LoadedIdentity {
+        identity,
+        minted: disk_minted,
+    } = storage_identity::load_or_mint(&directory, cluster_id, slot).await?;
     let request = JoinRequest {
         operation_id: cluster.join.operation_id,
         slot,
@@ -301,6 +315,16 @@ async fn join_with(
                 configured: slot,
                 admitted,
                 identity: directory.join(STORAGE_IDENTITY_FILE),
+            });
+        }
+        Err(JoinError::Refused {
+            refusal: JoinRefusal::DiskReleased,
+            ..
+        }) => {
+            return Err(JoinError::DiskReleased {
+                operation_id: request.operation_id,
+                slot,
+                directory,
             });
         }
         outcome => outcome?,
@@ -325,6 +349,7 @@ async fn join_with(
             .filter(|member| !member.storage_incarnation.is_bound())
             .map(|member| (member.slot, member.endpoint))
             .collect(),
+        disk_minted,
     };
     if !voters_match(config, &record) {
         return Err(JoinError::SeedVoterMismatch {
@@ -468,6 +493,13 @@ async fn admit(
                         seed: seed.clone(),
                         operation_id,
                         refusal,
+                    });
+                }
+                Ok(JoinDecision::Removed(_)) => {
+                    return Err(JoinError::Refused {
+                        seed: seed.clone(),
+                        operation_id,
+                        refusal: JoinRefusal::Cancelled,
                     });
                 }
                 Err(error) => warn!(

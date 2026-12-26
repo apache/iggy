@@ -40,6 +40,11 @@ use twox_hash::XxHash3_64;
 /// [`TickClock`] at this cadence.
 pub const TICK_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Wall-clock length of one consensus tick, in microseconds.
+pub const TICK_INTERVAL_MICROS: u64 = 10_000;
+
+const _: () = assert!(TICK_INTERVAL.as_micros() == TICK_INTERVAL_MICROS as u128);
+
 /// Deadline of a stopped timeout. No tick reaches it.
 const STOPPED: u64 = u64::MAX;
 
@@ -177,6 +182,8 @@ pub struct TimeoutManager {
     /// see [`Self::end_view_change_rounds`]. Each one after the first doubles
     /// the status timeout.
     view_change_rounds: u32,
+    /// Scheduling hint for this heartbeat interval only. No vote is retained.
+    pub(crate) early_view_change: bool,
 }
 
 impl TimeoutManager {
@@ -230,6 +237,7 @@ impl TimeoutManager {
             request_start_view_message: Timeout::new(Self::REQUEST_START_VIEW_MESSAGE_TICKS),
             prepare_attempts: 0,
             view_change_rounds: 0,
+            early_view_change: false,
         }
     }
 
@@ -238,6 +246,7 @@ impl TimeoutManager {
     /// already in flight is discarded: call before the replica starts
     /// ticking (i.e. before `init` / `init_as_backup`).
     pub const fn set_normal_heartbeat_ticks(&mut self, ticks: u64) {
+        self.early_view_change = false;
         self.normal_heartbeat = Timeout::new(ticks);
         self.check_quorum = Timeout::new(ticks);
     }
@@ -325,6 +334,12 @@ impl TimeoutManager {
         self.get(kind).fired(self.clock.now())
     }
 
+    pub(crate) fn expired_heartbeat_tick(&self) -> Option<u64> {
+        self.normal_heartbeat
+            .fired(self.clock.now())
+            .then_some(self.normal_heartbeat.deadline)
+    }
+
     /// The earliest deadline of the timeouts, `u64::MAX` when every one is
     /// stopped. A fired timeout keeps its deadline, so the result is then at
     /// or before the current tick.
@@ -377,18 +392,18 @@ impl TimeoutManager {
     pub(crate) fn start(&mut self, kind: TimeoutKind) {
         let now = self.clock.now();
         self.get_mut(kind).start(now);
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
     pub(crate) fn start_with(&mut self, kind: TimeoutKind, ticks: u64) {
         let now = self.clock.now();
         self.get_mut(kind).start_with(now, ticks);
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
     pub(crate) const fn stop(&mut self, kind: TimeoutKind) {
         self.get_mut(kind).stop();
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
     /// Restart the interval of the running timer of `kind`.
@@ -399,7 +414,7 @@ impl TimeoutManager {
     pub(crate) fn reset(&mut self, kind: TimeoutKind) {
         let now = self.clock.now();
         self.get_mut(kind).reset(now);
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
     /// Re-arm the running prepare timeout after the backoff of its next
@@ -479,9 +494,11 @@ impl TimeoutManager {
         self.view_change_status.after.saturating_mul(1 << shift)
     }
 
-    const fn clear_backoff(&mut self, kind: TimeoutKind) {
+    const fn clear_interval_state(&mut self, kind: TimeoutKind) {
         if matches!(kind, TimeoutKind::Prepare) {
             self.prepare_attempts = 0;
+        } else if matches!(kind, TimeoutKind::NormalHeartbeat) {
+            self.early_view_change = false;
         }
     }
 }
@@ -587,6 +604,13 @@ impl HeartbeatSchedule {
         } else {
             self.busy_timeout_ticks
         }
+    }
+
+    /// Wall-clock microseconds of the primary's quorum window.
+    #[must_use]
+    pub const fn quorum_window_micros(self, idle: bool) -> u64 {
+        self.quorum_window_ticks(idle)
+            .saturating_mul(TICK_INTERVAL_MICROS)
     }
 }
 

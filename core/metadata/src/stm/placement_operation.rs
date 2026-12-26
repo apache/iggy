@@ -19,7 +19,7 @@
 //! replacements and maintenance windows, and the partition moves they start
 //! one coordinator step at a time.
 
-use crate::stm::cluster::{ClusterState, MAX_CLUSTER_OPERATIONS, MovePhase, node_mask};
+use crate::stm::cluster::{ClusterState, MovePhase, cluster_history_limit, node_mask};
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::SnapshotError;
 use crate::stm::stream::{Partition, StreamsInner, find_partition};
@@ -288,7 +288,13 @@ impl ClusterState {
 
     /// Nodes in maintenance, leaving placement, or departing the metadata voter set take no new copies or primary duties.
     pub(crate) fn draining_nodes(&self) -> u32 {
-        self.leaving_nodes() | self.maintained_nodes() | self.departing_voters()
+        self.outgoing_nodes() | self.maintained_nodes()
+    }
+
+    /// Nodes that take over no store duty: each leaves its placement, or the
+    /// metadata voters once the open transition cuts.
+    pub(crate) fn outgoing_nodes(&self) -> u32 {
+        self.leaving_nodes() | self.departing_voters()
     }
 
     pub(crate) fn departing_voters(&self) -> u32 {
@@ -362,10 +368,19 @@ impl ClusterState {
             WireClusterAction::ReplaceNode { node, spare } => node_mask(&[*node, *spare]),
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
+            | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => 0,
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ImportCatalog(_) => 0,
         };
         if self
             .active_placements()
@@ -374,7 +389,7 @@ impl ClusterState {
             return Err(ManageClusterResult::OperationActive);
         }
         let kind = self.placement_kind(action, static_roster, partitions)?;
-        if self.placements.len() >= MAX_CLUSTER_OPERATIONS {
+        if self.placements.len() >= cluster_history_limit() {
             let oldest = self
                 .oldest_prunable_placement()
                 .ok_or(ManageClusterResult::HistoryFull)?;
@@ -509,12 +524,19 @@ impl ClusterState {
             }
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
+            | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => {
-                Err(ManageClusterResult::InvalidCommand)
-            }
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ImportCatalog(_) => Err(ManageClusterResult::InvalidCommand),
         }
     }
 
@@ -541,7 +563,7 @@ impl ClusterState {
             .map(|record| record.operation_id)
     }
 
-    fn is_member(&self, node: u8, static_roster: u32) -> bool {
+    pub(super) fn is_member(&self, node: u8, static_roster: u32) -> bool {
         static_roster & node_mask(&[node]) != 0
             || self
                 .bound_nodes()
@@ -826,29 +848,7 @@ impl StreamsInner {
             return Err(ReportClusterTransitionResult::PlacementStale);
         }
         match step {
-            WirePlacementStep::Settle => {
-                let settlement = self
-                    .placement_settlement(placement)
-                    .ok_or(ReportClusterTransitionResult::PlacementRefused)?;
-                let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
-                    return Err(ReportClusterTransitionResult::OperationNotFound);
-                };
-                for (move_id, abandoned) in settlement.finished {
-                    let _: bool = record.inflight.remove(&move_id);
-                    if abandoned {
-                        record.moves_abandoned += 1;
-                    } else {
-                        record.moves_completed += 1;
-                    }
-                }
-                record.phase = settlement.phase;
-                record.revision = metadata_op;
-                if settlement.phase == PlacementPhase::Completed
-                    && let Some((node, disk)) = record.kind.leaving_disk()
-                {
-                    self.cluster.release_admission(node, disk, metadata_op);
-                }
-            }
+            WirePlacementStep::Settle => self.settle_placement(operation_id, metadata_op)?,
             WirePlacementStep::Move {
                 namespace,
                 partition_incarnation,
@@ -856,38 +856,16 @@ impl StreamsInner {
                 to,
                 primary,
             } => {
-                let (request_id, static_roster) = (placement.request_id, placement.static_roster);
-                let movement = self.placement_move(
-                    placement,
+                self.start_placement_move(
+                    operation_id,
                     IggyNamespace::from_raw(namespace),
                     partition_incarnation,
                     from,
                     to,
                     primary,
-                )?;
-                let mut cluster = mem::take(&mut self.cluster);
-                let started = cluster.start_move(
-                    request_id,
-                    &movement,
-                    static_roster,
-                    self,
                     metadata_op,
                     now_us,
-                );
-                self.cluster = cluster;
-                let _: u64 =
-                    started.map_err(|_| ReportClusterTransitionResult::PlacementRefused)?;
-                self.set_partition_transition(
-                    IggyNamespace::from_raw(namespace),
-                    partition_incarnation,
-                    Some(metadata_op),
-                );
-                let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
-                    return Err(ReportClusterTransitionResult::OperationNotFound);
-                };
-                let _: bool = record.inflight.insert(metadata_op);
-                record.moves_started += 1;
-                record.revision = metadata_op;
+                )?;
             }
             WirePlacementStep::MetadataVoters { primary } => {
                 let placement = placement.clone();
@@ -901,6 +879,17 @@ impl StreamsInner {
                 if placement.kind.leaving_node() != Some(node) {
                     return Err(ReportClusterTransitionResult::PlacementRefused);
                 }
+                self.waive_leaving_node_legacy(move_id, node, metadata_op)
+                    .map_err(|_| ReportClusterTransitionResult::PlacementRefused)?;
+                let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
+                    return Err(ReportClusterTransitionResult::OperationNotFound);
+                };
+                record.revision = metadata_op;
+            }
+            WirePlacementStep::WaiveMoveWait { move_id, node } => {
+                if placement.kind.leaving_node() != Some(node) {
+                    return Err(ReportClusterTransitionResult::PlacementRefused);
+                }
                 self.waive_leaving_node(move_id, node, metadata_op)
                     .map_err(|_| ReportClusterTransitionResult::PlacementRefused)?;
                 let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
@@ -908,8 +897,111 @@ impl StreamsInner {
                 };
                 record.revision = metadata_op;
             }
+            WirePlacementStep::ReplaceWaivedTarget {
+                move_id,
+                from,
+                to,
+                primary,
+            } => {
+                self.replace_waived_target(
+                    operation_id,
+                    move_id,
+                    from,
+                    to,
+                    primary,
+                    metadata_op,
+                    now_us,
+                )?;
+            }
+            WirePlacementStep::CancelStagedMove { move_id, node } => {
+                self.cancel_staged_move(operation_id, move_id, node, metadata_op)?;
+            }
         }
         self.cluster.revision = metadata_op;
+        Ok(())
+    }
+
+    fn settle_placement(
+        &mut self,
+        operation_id: u64,
+        metadata_op: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let placement = self
+            .cluster
+            .placements
+            .get(&operation_id)
+            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
+        let settlement = self
+            .placement_settlement(placement)
+            .ok_or(ReportClusterTransitionResult::PlacementRefused)?;
+        let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
+            return Err(ReportClusterTransitionResult::OperationNotFound);
+        };
+        for (move_id, abandoned) in settlement.finished {
+            let _: bool = record.inflight.remove(&move_id);
+            if abandoned {
+                record.moves_abandoned += 1;
+            } else {
+                record.moves_completed += 1;
+            }
+        }
+        record.phase = settlement.phase;
+        record.revision = metadata_op;
+        if settlement.phase == PlacementPhase::Completed
+            && let Some((node, disk)) = record.kind.leaving_disk()
+        {
+            self.cluster.release_admission(node, disk, metadata_op);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards wire move step fields with metadata op and clock"
+    )]
+    fn start_placement_move(
+        &mut self,
+        operation_id: u64,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+        from: u8,
+        to: u8,
+        primary: u8,
+        metadata_op: u64,
+        now_us: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let placement = self
+            .cluster
+            .placements
+            .get(&operation_id)
+            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
+        let (request_id, static_roster) = (placement.request_id, placement.static_roster);
+        let movement = self.placement_move(
+            placement,
+            namespace,
+            partition_incarnation,
+            from,
+            to,
+            primary,
+        )?;
+        let mut cluster = mem::take(&mut self.cluster);
+        let started = cluster.start_move(
+            request_id,
+            &movement,
+            static_roster,
+            self,
+            metadata_op,
+            now_us,
+        );
+        self.cluster = cluster;
+        let _: u64 = started.map_err(|_| ReportClusterTransitionResult::PlacementRefused)?;
+        self.set_partition_transition(namespace, partition_incarnation, Some(metadata_op));
+        let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
+            return Err(ReportClusterTransitionResult::OperationNotFound);
+        };
+        let _: bool = record.inflight.insert(metadata_op);
+        record.moves_started += 1;
+        record.revision = metadata_op;
         Ok(())
     }
 
@@ -1013,6 +1105,152 @@ impl StreamsInner {
         })
     }
 
+    fn cancel_staged_move(
+        &mut self,
+        operation_id: u64,
+        move_id: u64,
+        node: u8,
+        metadata_op: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let refused = ReportClusterTransitionResult::PlacementRefused;
+        let placement = self
+            .cluster
+            .placements
+            .get(&operation_id)
+            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
+        let leaving = placement.kind.leaving_node().ok_or(refused)?;
+        if placement.phase != PlacementPhase::Moving {
+            return Err(refused);
+        }
+        let movement = self.cluster.moves.get_mut(&move_id).ok_or(refused)?;
+        if movement.phase != MovePhase::Staging
+            || movement.retained_donors.is_empty()
+            || !movement.source.members.contains(&leaving)
+            || movement.incoming_nodes() & node_mask(&[node]) == 0
+        {
+            return Err(refused);
+        }
+        movement.phase = MovePhase::Cancelling;
+        movement.updated_op = metadata_op;
+        if let Some(record) = self.cluster.placements.get_mut(&operation_id) {
+            record.revision = metadata_op;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "applies one ReplaceWaivedTarget placement step with its metadata op context"
+    )]
+    fn replace_waived_target(
+        &mut self,
+        operation_id: u64,
+        move_id: u64,
+        from: u8,
+        to: u8,
+        primary: u8,
+        metadata_op: u64,
+        now_us: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let refused = ReportClusterTransitionResult::PlacementRefused;
+        let placement = self
+            .cluster
+            .placements
+            .get(&operation_id)
+            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
+        // A replaced move keeps its slot until a settle frees it, so the new
+        // move needs a slot of its own.
+        if placement.phase != PlacementPhase::Moving
+            || placement.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
+        {
+            return Err(refused);
+        }
+        let fits_kind = match &placement.kind {
+            PlacementKind::Evacuate { node, .. } => from == *node,
+            PlacementKind::Replace { node, spare, .. } => from == *node && to == *spare,
+            PlacementKind::Redistribute { .. } | PlacementKind::Maintain { .. } => false,
+        };
+        let excluded = self.cluster.leaving_nodes() | self.cluster.maintained_nodes();
+        if !fits_kind || excluded & node_mask(&[to]) != 0 {
+            return Err(refused);
+        }
+        let (request_id, static_roster) = (placement.request_id, placement.static_roster);
+        let prior = self.cluster.moves.get(&move_id).ok_or(refused)?;
+        if !prior.waived_target(from) && !prior.abandoned_replacement(from) {
+            return Err(refused);
+        }
+        let namespace = IggyNamespace::from_raw(prior.namespace);
+        let partition_incarnation = prior.partition_incarnation;
+        let group = self
+            .placement_group(namespace, static_roster)
+            .filter(|group| {
+                group.partition_incarnation == partition_incarnation
+                    && group.transition == Some(move_id)
+                    && !group.busy
+            })
+            .ok_or(refused)?;
+        let position = group
+            .members
+            .iter()
+            .position(|member| *member == from)
+            .ok_or(refused)?;
+        if group.members.contains(&to) {
+            return Err(refused);
+        }
+        let mut target_nodes = group.members;
+        target_nodes[position] = to;
+        if !target_nodes.contains(&primary) {
+            return Err(refused);
+        }
+        let unreleased = prior.unreleased_donors();
+        if unreleased & node_mask(&[to]) != 0 {
+            return Err(refused);
+        }
+        let retained_donors = if prior.phase == MovePhase::Abandoned {
+            prior.retained_donors.clone()
+        } else {
+            let mut donors = BTreeMap::new();
+            for donor in 0..CLUSTER_NODE_SLOTS {
+                if unreleased & node_mask(&[donor]) == 0 || target_nodes.contains(&donor) {
+                    continue;
+                }
+                let incarnation = prior
+                    .source_incarnation(donor, &self.cluster)
+                    .ok_or(refused)?;
+                let _previous = donors.insert(donor, incarnation);
+            }
+            donors
+        };
+        let movement = WireMovePartition {
+            stream_id: u32::try_from(namespace.stream_id()).map_err(|_| refused)?,
+            topic_id: u32::try_from(namespace.topic_id()).map_err(|_| refused)?,
+            partition_id: u32::try_from(namespace.partition_id()).map_err(|_| refused)?,
+            target_nodes,
+            primary_node: primary,
+        };
+        let mut cluster = mem::take(&mut self.cluster);
+        let started = cluster.start_move_with_donors(
+            request_id,
+            &movement,
+            static_roster,
+            self,
+            metadata_op,
+            now_us,
+            Some(move_id),
+            retained_donors,
+        );
+        self.cluster = cluster;
+        let _: u64 = started.map_err(|_| refused)?;
+        self.set_partition_transition(namespace, partition_incarnation, Some(metadata_op));
+        let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
+            return Err(ReportClusterTransitionResult::OperationNotFound);
+        };
+        let _: bool = record.inflight.insert(metadata_op);
+        record.moves_started += 1;
+        record.revision = metadata_op;
+        Ok(())
+    }
+
     /// Whether the copies the operation moves are where it wants them.
     fn moved_everything(&self, record: &PlacementRecord) -> bool {
         match &record.kind {
@@ -1035,15 +1273,24 @@ impl StreamsInner {
 mod tests {
     use super::*;
     use crate::placement_plan::{PlacementContext, PlacementPlan, PlacementWalk, plan_slice};
-    use crate::stm::cluster::BootstrapPhase;
+    use crate::stm::ApplyContext;
     use crate::stm::cluster::tests::{
-        START_US, STATIC_ROSTER, apply_at, assert_refused, client, learner_fixture, movable,
-        partition, promote, reply, report, resolved_request,
+        START_US, STATIC_ROSTER, admission_request, apply_at, assert_refused, client, endpoint,
+        learner_fixture, movable, partition, promote, reply, report, resolved_request,
     };
+    use crate::stm::cluster::{BootstrapPhase, MAX_CLUSTER_OPERATIONS, MoveRecord};
+    use crate::stm::lifecycle::apply_with_lifecycle_completion;
     use crate::stm::result::ApplyReply;
     use crate::stm::store_duties::StoreClaim;
-    use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-    use iggy_common::IggyError;
+    use iggy_binary_protocol::WireIdentifier;
+    use iggy_binary_protocol::requests::cluster::{
+        BindClusterNodeRequest, ReportClusterTransitionRequest,
+    };
+    use iggy_binary_protocol::requests::partitions::{
+        CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, CreatedPartitionAssignment,
+    };
+    use iggy_binary_protocol::requests::topics::DeleteTopicRequest;
+    use iggy_common::{IggyError, IggyTimestamp};
 
     #[test]
     fn given_an_evacuation_when_starting_should_record_it_and_replay_the_request() {
@@ -1097,21 +1344,31 @@ mod tests {
         let target = movement.target.clone();
         let namespace = IggyNamespace::new(0, 0, 0);
         inner.reconfigure_partition(namespace, 1, &target, 1, Some(21));
-        let planned = |inner: &StreamsInner, available: &[u8]| {
+        let planned = |inner: &StreamsInner,
+                       available: &[u8],
+                       unreachable: &[u8],
+                       sustained_unreachable: &[u8]| {
             let context = PlacementContext {
                 available: node_mask(available),
+                reachable: node_mask(&[0, 1, 2, 3]) & !node_mask(unreachable),
+                unreachable: node_mask(unreachable),
+                sustained_unreachable: node_mask(sustained_unreachable),
                 racks: Vec::new(),
                 primaries: [0; CLUSTER_NODE_SLOTS as usize],
                 metadata_primary: Some(0),
                 revisions: (inner.revision, inner.cluster.revision),
+                report_cutoff: None,
             };
             let record = inner.cluster.placement(20).expect("the evacuation");
             plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
         };
-        let waive = |node| WirePlacementStep::WaiveLeavingNode { move_id: 21, node };
+        let waive = |node| WirePlacementStep::WaiveMoveWait { move_id: 21, node };
         let refused = ReportClusterTransitionResult::PlacementRefused;
 
-        assert_ne!(planned(&inner, &[0, 1, 3]), PlacementPlan::Step(waive(2)));
+        assert_ne!(
+            planned(&inner, &[0, 1, 3], &[2], &[2]),
+            PlacementPlan::Step(waive(2))
+        );
         assert_refused(&advance(&mut inner, 22, 20, 21, waive(2)), refused);
         assert_refused(&advance(&mut inner, 22, 20, 21, waive(3)), refused);
         inner
@@ -1121,15 +1378,30 @@ mod tests {
             .expect("the move")
             .acked_nodes = node_mask(&[0, 1, 3]);
         assert_ne!(
-            planned(&inner, &[0, 1, 2, 3]),
+            planned(&inner, &[0, 1, 2, 3], &[], &[]),
             PlacementPlan::Step(waive(2))
         );
-        assert_eq!(planned(&inner, &[0, 1, 3]), PlacementPlan::Step(waive(2)));
+        // A reachable source that declines new primaries must still release its copy.
+        assert_ne!(
+            planned(&inner, &[0, 1, 3], &[], &[]),
+            PlacementPlan::Step(waive(2)),
+            "a reachable source that declines new primaries must still release its copy"
+        );
+        // Transiently unreachable (not sustained unreachable) must not waive.
+        assert_ne!(
+            planned(&inner, &[0, 1, 3], &[2], &[]),
+            PlacementPlan::Step(waive(2))
+        );
+        assert_eq!(
+            planned(&inner, &[0, 1, 3], &[2], &[2]),
+            PlacementPlan::Step(waive(2))
+        );
 
         assert_eq!(advance(&mut inner, 22, 20, 21, waive(2)).code, 0);
         let movement = &inner.cluster.moves[&21];
         assert_eq!(movement.phase, MovePhase::Completed);
-        assert_eq!(movement.released_nodes, node_mask(&[2]));
+        assert_eq!(movement.released_nodes, 0);
+        assert_eq!(movement.waived_nodes, node_mask(&[2]));
         assert_eq!(inner.partition_transition(namespace, 1), None);
         assert_eq!(
             inner
@@ -1185,10 +1457,14 @@ mod tests {
         reply(&apply_at(&mut leaving, &promotion, client(21)));
         let context = PlacementContext {
             available: 15,
+            reachable: 15,
+            unreachable: 0,
+            sustained_unreachable: 0,
             racks: Vec::new(),
             primaries: [0; CLUSTER_NODE_SLOTS as usize],
             metadata_primary: Some(0),
             revisions: (leaving.revision, leaving.cluster.revision),
+            report_cutoff: None,
         };
         let record = leaving.cluster.placement(20).unwrap();
         assert!(matches!(
@@ -1699,5 +1975,696 @@ mod tests {
         let namespace = IggyNamespace::new(0, 0, partition_id);
         inner.reconfigure_partition(namespace, 1, &target, 0, None);
         inner.cluster.moves.get_mut(&operation_id).unwrap().phase = MovePhase::Completed;
+    }
+
+    #[test]
+    fn given_a_legacy_waive_leaving_node_when_replaying_should_keep_legacy_ack_and_release_rule() {
+        let mut inner = movable();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let revision = inner.cluster.revision;
+        assert_eq!(manage(&mut inner, 20, revision, evacuate(2)).code, 0);
+        assert_eq!(
+            advance(&mut inner, 21, 20, 20, move_step(0, 2, 3, 0)).code,
+            0
+        );
+        let target = inner.cluster.moves[&21].target.clone();
+        inner.reconfigure_partition(namespace, 1, &target, 0, Some(21));
+        let movement = inner.cluster.moves.get_mut(&21).expect("move");
+        movement.phase = MovePhase::Confirmed {
+            cut_op: 10,
+            cut_checksum: 5,
+            target_view: 1,
+            confirm_op: 11,
+        };
+        movement.acked_nodes = node_mask(&[0, 1, 3]);
+
+        let legacy_waive = WirePlacementStep::WaiveLeavingNode {
+            move_id: 21,
+            node: 2,
+        };
+        assert_eq!(advance(&mut inner, 22, 20, 21, legacy_waive).code, 0);
+        let movement = &inner.cluster.moves[&21];
+        assert_eq!(movement.phase, MovePhase::Completed);
+        assert_eq!(movement.released_nodes, node_mask(&[2]));
+        assert_eq!(movement.waived_nodes, 0);
+        assert_eq!(inner.partition_transition(namespace, 1), None);
+    }
+
+    fn confirmed_move_with_dead_target() -> (StreamsInner, IggyNamespace, PlacementContext) {
+        let mut inner = movable();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        // Admit and bind a 5th voter (node 4) so evacuating dead target node 3 has a replacement target.
+        let mut admit_four =
+            admission_request(15, inner.cluster.revision, Some(4), START_US + 1_000_000);
+        if let WireClusterAction::AdmitNode(admission) = &mut admit_four.request.action {
+            admission.endpoint = endpoint("10.0.0.10");
+        }
+        reply(&apply_at(&mut inner, &admit_four, client(15)));
+        reply(&inner.cluster.bind(
+            &BindClusterNodeRequest {
+                certificate: None,
+                operation_id: 15,
+                storage_incarnation: 0x14,
+            },
+            &ApplyContext {
+                metadata_op: 16,
+                ..ApplyContext::default()
+            },
+            IggyTimestamp::from(START_US),
+        ));
+        let mut config = inner
+            .cluster
+            .metadata_configuration
+            .clone()
+            .expect("metadata config");
+        config.members.push(4);
+        config.incarnations.push(StorageIncarnation::from(0x14));
+        inner.cluster.metadata_configuration = Some(config);
+
+        // Start a confirmed move [0, 1, 2] -> [0, 1, 3] where targets [0, 1] acked, target 3 died.
+        let revision = inner.cluster.revision;
+        assert_eq!(manage(&mut inner, 20, revision, evacuate(2)).code, 0);
+        assert_eq!(
+            advance(&mut inner, 21, 20, 20, move_step(0, 2, 3, 0)).code,
+            0
+        );
+        let target = inner.cluster.moves[&21].target.clone();
+        inner.reconfigure_partition(namespace, 1, &target, 0, Some(21));
+        {
+            let movement = inner.cluster.moves.get_mut(&21).expect("move");
+            movement.phase = MovePhase::Confirmed {
+                cut_op: 10,
+                cut_checksum: 5,
+                target_view: 1,
+                confirm_op: 11,
+            };
+            movement.acked_nodes = node_mask(&[0, 1]);
+        }
+        let rev = inner.cluster.revision;
+        assert_eq!(manage(&mut inner, 30, rev, evacuate(3)).code, 0);
+        let context = PlacementContext {
+            available: node_mask(&[0, 1, 2, 4]),
+            reachable: node_mask(&[0, 1, 2, 4]),
+            unreachable: node_mask(&[3]),
+            sustained_unreachable: node_mask(&[3]),
+            racks: Vec::new(),
+            primaries: [0; 32],
+            metadata_primary: Some(0),
+            revisions: (inner.revision, inner.cluster.revision),
+            report_cutoff: None,
+        };
+        (inner, namespace, context)
+    }
+
+    #[test]
+    fn given_a_confirmed_move_with_a_waived_target_when_replacing_should_keep_donors_and_finish_evacuation()
+     {
+        let (mut inner, namespace, context) = confirmed_move_with_dead_target();
+        let record = inner.cluster.placement(30).expect("evacuate 3");
+        assert_eq!(
+            plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8),
+            PlacementPlan::Step(WirePlacementStep::WaiveMoveWait {
+                move_id: 21,
+                node: 3,
+            })
+        );
+        assert_eq!(
+            advance(
+                &mut inner,
+                31,
+                30,
+                30,
+                WirePlacementStep::WaiveMoveWait {
+                    move_id: 21,
+                    node: 3,
+                },
+            )
+            .code,
+            0
+        );
+        assert!(matches!(
+            inner.cluster.moves[&21].phase,
+            MovePhase::Confirmed { .. }
+        ));
+        assert!(!inner.cluster.moves[&21].targets_settled());
+
+        // Next plan_slice emits ReplaceWaivedTarget to replace dead 3 with 4.
+        let record = inner.cluster.placement(30).expect("evacuate 3");
+        let step = plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8);
+        let PlacementPlan::Step(WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 21,
+            from: 3,
+            to,
+            primary,
+        }) = step
+        else {
+            panic!("expected ReplaceWaivedTarget, got {step:?}");
+        };
+        assert_eq!(to, 4);
+        assert_eq!(
+            advance(
+                &mut inner,
+                32,
+                30,
+                31,
+                WirePlacementStep::ReplaceWaivedTarget {
+                    move_id: 21,
+                    from: 3,
+                    to,
+                    primary,
+                },
+            )
+            .code,
+            0
+        );
+        assert_eq!(inner.cluster.moves[&21].phase, MovePhase::Completed);
+        assert_eq!(inner.cluster.moves[&21].superseded_by, Some(32));
+        let replacement = &inner.cluster.moves[&32];
+        assert_eq!(replacement.target.members, vec![0, 1, 4]);
+        assert_eq!(
+            replacement.retained_donors.get(&2),
+            Some(&StorageIncarnation::from(0x12)),
+            "node 2's source donor copy must stay retained until replacement move 32 settles"
+        );
+        assert!(inner.cluster.stores_copies(2, STATIC_ROSTER, &inner));
+        assert_eq!(inner.partition_transition(namespace, 1), Some(32));
+        inner.cluster.validate().expect("valid cluster state");
+        confirm_and_finish_replacement(&mut inner, namespace);
+    }
+
+    fn confirm_and_finish_replacement(inner: &mut StreamsInner, namespace: IggyNamespace) {
+        let target2 = inner.cluster.moves[&32].target.clone();
+        inner.reconfigure_partition(namespace, 1, &target2, 1, Some(32));
+        {
+            let m2 = inner.cluster.moves.get_mut(&32).expect("move 32");
+            m2.phase = MovePhase::Confirmed {
+                cut_op: 20,
+                cut_checksum: 9,
+                target_view: 2,
+                confirm_op: 21,
+            };
+            m2.acked_nodes = node_mask(&[0, 1, 4]);
+        }
+        assert_eq!(
+            report(
+                inner,
+                ReportClusterTransitionRequest::Released {
+                    operation_id: 32,
+                    node: 2,
+                    incarnation: 0x12,
+                },
+                33,
+            )
+            .code,
+            0
+        );
+        assert_eq!(
+            advance(
+                inner,
+                34,
+                30,
+                32,
+                WirePlacementStep::WaiveMoveWait {
+                    move_id: 32,
+                    node: 3,
+                },
+            )
+            .code,
+            0
+        );
+        assert_eq!(inner.cluster.moves[&32].phase, MovePhase::Completed);
+        assert!(!inner.cluster.stores_copies(3, STATIC_ROSTER, inner));
+        assert_eq!(
+            advance(inner, 35, 30, 34, WirePlacementStep::Settle).code,
+            0
+        );
+        assert_eq!(
+            inner.cluster.placement(30).expect("evacuate 3").phase,
+            PlacementPhase::AwaitingMetadataMembership {
+                include: 0,
+                exclude: node_mask(&[3]),
+            }
+        );
+        inner.cluster.validate().expect("valid final state");
+    }
+
+    #[test]
+    fn given_an_unreleased_donor_when_replacing_waived_target_should_exclude_donor() {
+        let (mut inner, _, mut context) = confirmed_move_with_dead_target();
+        // Cancel evacuation 20 so node 2 is no longer draining, while still holding
+        // its unreleased source donor copy from confirmed move 21.
+        inner
+            .cluster
+            .placements
+            .get_mut(&20)
+            .expect("evacuate 2")
+            .phase = PlacementPhase::Cancelled;
+        assert_eq!(
+            advance(
+                &mut inner,
+                31,
+                30,
+                30,
+                WirePlacementStep::WaiveMoveWait {
+                    move_id: 21,
+                    node: 3,
+                },
+            )
+            .code,
+            0
+        );
+        // Make node 4 unavailable so donor 2 would be picked if unreleased donors were allowed.
+        context.available = node_mask(&[0, 1, 2]);
+        context.reachable = node_mask(&[0, 1, 2]);
+        context.unreachable = node_mask(&[3, 4]);
+        let record = inner.cluster.placement(30).expect("evacuate 3");
+        let plan = plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8);
+        assert!(
+            matches!(plan, PlacementPlan::Blocked(_)),
+            "expected node 2 to be excluded as an unreleased donor, got {plan:?}"
+        );
+        assert_eq!(
+            advance(
+                &mut inner,
+                32,
+                30,
+                31,
+                WirePlacementStep::ReplaceWaivedTarget {
+                    move_id: 21,
+                    from: 3,
+                    to: 2,
+                    primary: 0,
+                },
+            )
+            .code,
+            u32::from(ReportClusterTransitionResult::PlacementRefused)
+        );
+    }
+
+    fn add_bound_voter(inner: &mut StreamsInner, op: u64, slot: u8, disk: u128, ip: &str) {
+        let mut admit = admission_request(
+            u128::from(op),
+            inner.cluster.revision,
+            Some(slot),
+            START_US + 1_000_000,
+        );
+        if let WireClusterAction::AdmitNode(admission) = &mut admit.request.action {
+            admission.endpoint = endpoint(ip);
+        }
+        reply(&apply_at(inner, &admit, client(op)));
+        reply(&inner.cluster.bind(
+            &BindClusterNodeRequest {
+                certificate: None,
+                operation_id: op,
+                storage_incarnation: disk,
+            },
+            &ApplyContext {
+                metadata_op: op + 1,
+                ..ApplyContext::default()
+            },
+            IggyTimestamp::from(START_US),
+        ));
+        let mut config = inner
+            .cluster
+            .metadata_configuration
+            .clone()
+            .expect("metadata config");
+        config.members.push(slot);
+        config.incarnations.push(StorageIncarnation::from(disk));
+        inner.cluster.metadata_configuration = Some(config);
+    }
+
+    #[test]
+    fn given_a_staged_replacement_move_when_its_target_dies_should_abandon_and_replace_preserving_donors()
+     {
+        let (mut inner, namespace, mut context) = confirmed_move_with_dead_target();
+        add_bound_voter(&mut inner, 17, 5, 0x15, "10.0.0.11");
+
+        let waive = WirePlacementStep::WaiveMoveWait {
+            move_id: 21,
+            node: 3,
+        };
+        assert_eq!(advance(&mut inner, 31, 30, 30, waive).code, 0);
+        let replace_four = WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 21,
+            from: 3,
+            to: 4,
+            primary: 0,
+        };
+        assert_eq!(advance(&mut inner, 32, 30, 31, replace_four).code, 0);
+
+        // Node 4 now dies while replacement move 32 is still in Staging.
+        context.available = node_mask(&[0, 1, 2, 5]);
+        context.reachable = node_mask(&[0, 1, 2, 5]);
+        context.unreachable = node_mask(&[3, 4]);
+        context.sustained_unreachable = node_mask(&[3, 4]);
+        let cancel_step = WirePlacementStep::CancelStagedMove {
+            move_id: 32,
+            node: 4,
+        };
+        let record = inner.cluster.placement(30).expect("evacuate 3");
+        assert_eq!(
+            plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8),
+            PlacementPlan::Step(cancel_step)
+        );
+        assert_eq!(advance(&mut inner, 33, 30, 32, cancel_step).code, 0);
+        assert_eq!(inner.cluster.moves[&32].phase, MovePhase::Cancelling);
+        assert!(inner.cluster.stores_copies(2, STATIC_ROSTER, &inner));
+
+        // Partition source commits GroupAbandon for move 32; retained donor 2 stays held.
+        let abandoned = ReportClusterTransitionRequest::MoveAbandoned {
+            operation_id: 32,
+            namespace: namespace.inner(),
+            partition_incarnation: 1,
+            source_epoch: 1,
+            abandon_op: 15,
+            abandon_checksum: 99,
+        };
+        assert_eq!(report(&mut inner, abandoned, 34).code, 0);
+        assert_eq!(inner.cluster.moves[&32].phase, MovePhase::Abandoned);
+        assert!(inner.cluster.moves[&32].holds_retained_donors());
+        assert_eq!(inner.partition_transition(namespace, 1), Some(32));
+        assert!(inner.cluster.stores_copies(2, STATIC_ROSTER, &inner));
+
+        // Settle drops abandoned move 32 from inflight while keeping placement Moving.
+        let record = inner.cluster.placement(30).expect("evacuate 3");
+        assert_eq!(
+            plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8),
+            PlacementPlan::Step(WirePlacementStep::Settle)
+        );
+        assert_eq!(
+            advance(&mut inner, 35, 30, 33, WirePlacementStep::Settle).code,
+            0
+        );
+        assert_eq!(
+            inner.cluster.placement(30).expect("evacuate 3").phase,
+            PlacementPhase::Moving
+        );
+
+        // Next planner tick supersedes abandoned move 32 with healthy node 5 and keeps donor 2.
+        let record = inner.cluster.placement(30).expect("evacuate 3");
+        let step = plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8);
+        let PlacementPlan::Step(WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 32,
+            from: 3,
+            to,
+            primary,
+        }) = step
+        else {
+            panic!("expected ReplaceWaivedTarget, got {step:?}");
+        };
+        assert_eq!(to, 5);
+        let replace_five = WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 32,
+            from: 3,
+            to,
+            primary,
+        };
+        assert_eq!(advance(&mut inner, 36, 30, 35, replace_five).code, 0);
+        assert_eq!(inner.cluster.moves[&32].phase, MovePhase::Abandoned);
+        assert_eq!(inner.cluster.moves[&32].superseded_by, Some(36));
+        assert!(!inner.cluster.moves[&32].holds_retained_donors());
+        let move36 = &inner.cluster.moves[&36];
+        assert_eq!(move36.target.members, vec![0, 1, 5]);
+        assert_eq!(
+            move36.retained_donors.get(&2),
+            Some(&StorageIncarnation::from(0x12))
+        );
+        assert_eq!(inner.partition_transition(namespace, 1), Some(36));
+        inner.cluster.validate().expect("valid cluster state");
+    }
+
+    #[test]
+    fn given_a_replacement_move_when_its_partition_is_deleted_should_let_go_of_its_donor_in_a_step()
+    {
+        for (abandoned_first, donor_released) in [(false, false), (true, false), (true, true)] {
+            let (mut inner, namespace, context) = confirmed_move_with_dead_target();
+            let waive = WirePlacementStep::WaiveMoveWait {
+                move_id: 21,
+                node: 3,
+            };
+            assert_eq!(advance(&mut inner, 31, 30, 30, waive).code, 0);
+            let replace = WirePlacementStep::ReplaceWaivedTarget {
+                move_id: 21,
+                from: 3,
+                to: 4,
+                primary: 0,
+            };
+            assert_eq!(advance(&mut inner, 32, 30, 31, replace).code, 0);
+            if abandoned_first {
+                let cancel = WirePlacementStep::CancelStagedMove {
+                    move_id: 32,
+                    node: 4,
+                };
+                assert_eq!(advance(&mut inner, 33, 30, 32, cancel).code, 0);
+                let abandoned = ReportClusterTransitionRequest::MoveAbandoned {
+                    operation_id: 32,
+                    namespace: namespace.inner(),
+                    partition_incarnation: 1,
+                    source_epoch: 1,
+                    abandon_op: 15,
+                    abandon_checksum: 99,
+                };
+                assert_eq!(report(&mut inner, abandoned, 34).code, 0);
+            }
+            if donor_released {
+                // A confirmed move records the release of its donor the same way.
+                let movement = inner.cluster.moves.get_mut(&32).expect("replacement move");
+                movement.released_nodes = node_mask(&[2]);
+                inner.cluster.validate().expect("a donor that released");
+            }
+            assert!(inner.cluster.moves[&32].holds_retained_donors());
+            assert_eq!(
+                inner.cluster_cleanup(),
+                None,
+                "the partition is still there"
+            );
+            let before = inner.cluster.moves[&32].clone();
+            let revision = inner.cluster.revision;
+
+            let delete = DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+            };
+            inner.apply_context = client(40);
+            let deleted =
+                apply_with_lifecycle_completion(&delete, &mut inner, IggyTimestamp::from(START_US));
+            assert_eq!(deleted.code, 0);
+            let (updated_op, revision) = if abandoned_first {
+                (before.updated_op, revision)
+            } else {
+                let deleted_op = inner.apply_context.metadata_op;
+                (deleted_op, deleted_op)
+            };
+            let logged = MoveRecord {
+                phase: MovePhase::Abandoned,
+                updated_op,
+                ..before
+            };
+            assert_eq!(inner.cluster.moves[&32], logged, "a logged delete");
+            assert_eq!(inner.cluster.revision, revision);
+
+            let step = ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 32 };
+            assert_eq!(inner.cluster_cleanup(), Some(step));
+            assert_eq!(report(&mut inner, step, 50).code, 0);
+            assert_eq!(inner.cluster_cleanup(), None);
+            assert_ne!(report(&mut inner, step, 51).code, 0, "released once");
+            let released = MoveRecord {
+                retained_donors: BTreeMap::new(),
+                released_nodes: 0,
+                waived_nodes: 0,
+                updated_op: 50,
+                ..logged
+            };
+            assert_eq!(inner.cluster.moves[&32], released);
+            assert!(!inner.cluster.stores_copies(2, STATIC_ROSTER, &inner));
+            let record = inner.cluster.placement(30).expect("evacuate 3");
+            let plan = plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8);
+            assert_eq!(plan, PlacementPlan::Step(WirePlacementStep::Settle));
+            let revision = inner.cluster.placement(30).expect("evacuate 3").revision;
+            assert_eq!(
+                advance(&mut inner, 60, 30, revision, WirePlacementStep::Settle).code,
+                0
+            );
+            assert_eq!(inner.cluster.oldest_prunable_move(), Some(32));
+            inner.cluster.validate().expect("valid cluster state");
+        }
+    }
+
+    /// The planner settles an abandoned replacement before it replaces it, so
+    /// the new replacement takes the slot that the settle frees.
+    #[test]
+    fn given_four_moves_in_flight_with_an_abandoned_replacement_when_planning_should_settle_before_replacing()
+     {
+        let (mut inner, context) = four_moves_with_an_abandoned_replacement();
+        let plan = |inner: &StreamsInner| {
+            let record = inner.cluster.placement(30).expect("evacuate 3");
+            plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
+        };
+
+        let first = plan(&inner);
+        assert_eq!(
+            advance(&mut inner, 38, 30, 36, WirePlacementStep::Settle).code,
+            0
+        );
+        let step = plan(&inner);
+        let PlacementPlan::Step(
+            replace @ WirePlacementStep::ReplaceWaivedTarget { move_id: 32, .. },
+        ) = step
+        else {
+            panic!("expected a replacement of abandoned move 32, got {step:?}");
+        };
+        let replaced = advance(&mut inner, 39, 30, 38, replace).code;
+
+        assert_eq!(
+            (
+                first,
+                replaced,
+                inner
+                    .cluster
+                    .placement(30)
+                    .map(|record| record.inflight.len()),
+                inner
+                    .cluster
+                    .validate()
+                    .err()
+                    .map(|error| format!("{error:?}")),
+            ),
+            (
+                PlacementPlan::Step(WirePlacementStep::Settle),
+                0,
+                Some(MAX_PLACEMENT_MOVES_IN_FLIGHT),
+                None,
+            ),
+            "(first plan, result code of the replacement, moves in flight, why the cluster state \
+             is invalid)"
+        );
+    }
+
+    /// A replacement step that comes before that settle must not push the
+    /// placement past the cap of moves in flight, though the move it replaces
+    /// is one of them. A placement past the cap contradicts itself, so no
+    /// snapshot of the cluster state loads.
+    #[test]
+    fn given_four_moves_in_flight_with_an_abandoned_replacement_when_replacing_it_before_settling_should_refuse()
+     {
+        let (mut inner, _) = four_moves_with_an_abandoned_replacement();
+        let replace = WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 32,
+            from: 3,
+            to: 5,
+            primary: 0,
+        };
+
+        let code = advance(&mut inner, 38, 30, 36, replace).code;
+
+        assert_eq!(
+            (
+                code,
+                inner
+                    .cluster
+                    .placement(30)
+                    .map(|record| record.inflight.len()),
+                inner
+                    .cluster
+                    .validate()
+                    .err()
+                    .map(|error| format!("{error:?}")),
+            ),
+            (
+                u32::from(ReportClusterTransitionResult::PlacementRefused),
+                Some(MAX_PLACEMENT_MOVES_IN_FLIGHT),
+                None,
+            ),
+            "(result code, moves in flight, why the cluster state is invalid)"
+        );
+    }
+
+    /// Evacuation 30 of node 3 on six voters, at revision 36 with four moves
+    /// in flight. Replacement move 32 of waived move 21 lost its target node 4,
+    /// so its source abandoned it, and it waits for a settle. Moves 33 to 35
+    /// started while move 32 staged, and take partitions 2 to 4 from node 3 to
+    /// node 4. Ops from 38 on are free.
+    fn four_moves_with_an_abandoned_replacement() -> (StreamsInner, PlacementContext) {
+        const ADDED: std::ops::Range<usize> = 2..5;
+        let (mut inner, namespace, mut context) = confirmed_move_with_dead_target();
+        add_bound_voter(&mut inner, 17, 5, 0x15, "10.0.0.11");
+        let grow = CreatePartitionsWithAssignmentsRequest {
+            request: CreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count: u32::try_from(ADDED.len()).expect("few partitions"),
+            },
+            partitions: (0..)
+                .zip(ADDED)
+                .map(|(offset, partition_id)| CreatedPartitionAssignment {
+                    partition_id: offset,
+                    consensus_group_id: IggyNamespace::new(0, 0, partition_id).inner(),
+                    initial_view: 0,
+                    members: vec![0, 1, 2],
+                })
+                .collect(),
+        };
+        let grow_context = ApplyContext {
+            metadata_op: 19,
+            ..ApplyContext::default()
+        };
+        assert_eq!(apply_at(&mut inner, &grow, grow_context).code, 0);
+        // Where move 21 put partition 0, members 0, 1 and 3.
+        let with_node_3 = inner.cluster.moves[&21].target.clone();
+        for partition_id in ADDED {
+            let incarnation = partition(&inner, partition_id).created_revision;
+            let namespace = IggyNamespace::new(0, 0, partition_id);
+            inner.reconfigure_partition(namespace, incarnation, &with_node_3, 1, None);
+        }
+
+        let waive = WirePlacementStep::WaiveMoveWait {
+            move_id: 21,
+            node: 3,
+        };
+        assert_eq!(advance(&mut inner, 31, 30, 30, waive).code, 0);
+        let replace = WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 21,
+            from: 3,
+            to: 4,
+            primary: 0,
+        };
+        assert_eq!(advance(&mut inner, 32, 30, 31, replace).code, 0);
+        for (op, partition_id) in (33..).zip(ADDED) {
+            let step = WirePlacementStep::Move {
+                namespace: IggyNamespace::new(0, 0, partition_id).inner(),
+                partition_incarnation: partition(&inner, partition_id).created_revision,
+                from: 3,
+                to: 4,
+                primary: 0,
+            };
+            assert_eq!(advance(&mut inner, op, 30, op - 1, step).code, 0);
+        }
+        context.available = node_mask(&[0, 1, 2, 5]);
+        context.reachable = node_mask(&[0, 1, 2, 5]);
+        context.unreachable = node_mask(&[3, 4]);
+        context.sustained_unreachable = node_mask(&[3, 4]);
+        let cancel = WirePlacementStep::CancelStagedMove {
+            move_id: 32,
+            node: 4,
+        };
+        assert_eq!(advance(&mut inner, 36, 30, 35, cancel).code, 0);
+        let abandoned = ReportClusterTransitionRequest::MoveAbandoned {
+            operation_id: 32,
+            namespace: namespace.inner(),
+            partition_incarnation: 1,
+            source_epoch: 1,
+            abandon_op: 15,
+            abandon_checksum: 99,
+        };
+        assert_eq!(report(&mut inner, abandoned, 37).code, 0);
+        assert_eq!(
+            inner
+                .cluster
+                .placement(30)
+                .map(|record| record.inflight.len()),
+            Some(MAX_PLACEMENT_MOVES_IN_FLIGHT)
+        );
+        (inner, context)
     }
 }

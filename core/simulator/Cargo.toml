@@ -53,11 +53,16 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+blake3 = { workspace = true }
 # Test-only feature on a crate this package already depends on: the fault
 # hooks the partition-driver tests arm must not compile into anything that
 # ships. See `partitions/Cargo.toml`.
 partitions = { workspace = true, features = ["fault-injection"] }
+server_common = { workspace = true, features = ["tracing-capture"] }
+tokio = { workspace = true, features = ["test-util"] }
 twox-hash = { workspace = true }
+upgrade = { workspace = true, features = ["simulator"] }
 
 [lints]
 workspace = true

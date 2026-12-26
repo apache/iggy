@@ -66,8 +66,8 @@ internal sealed class Agent
                 "create" when request.Kind == "client" => await CreateClientAsync(Name(request.Entity), request.Args,
                     scope),
                 "create" => new Reply.Unsupported($"creating a {request.Kind} with create"),
-                "call" => await CallAsync(Name(request.Entity), Name(request.Method), request.Args, request.SaveAs,
-                    scope),
+                "call" => await AnswerCallAsync(Name(request.Entity), Name(request.Method), request.Args,
+                    request.SaveAs, scope),
                 "start" => Start(Name(request.Task), Name(request.Entity), Name(request.Method), request.Args, scope),
                 "await" => await AwaitAsync(Name(request.Task)),
                 "cancel" => Cancel(Name(request.Task)),
@@ -167,7 +167,16 @@ internal sealed class Agent
         return Reply.Null;
     }
 
-    private async Task<Reply> CallAsync(string name, string method, JsonElement args, string? saveAs,
+    private async Task<Reply> AnswerCallAsync(string name, string method, JsonElement args, string? saveAs,
+        CancellationToken scope)
+    {
+        var polls = new Polls();
+        var reply = await CallAsync(name, method, args, saveAs, polls, scope);
+        polls.Keep();
+        return reply;
+    }
+
+    private async Task<Reply> CallAsync(string name, string method, JsonElement args, string? saveAs, Polls polls,
         CancellationToken token)
     {
         Entity? entity;
@@ -178,7 +187,7 @@ internal sealed class Agent
 
         return entity switch
         {
-            ClientEntity client => await Calls.CallAsync(this, client.Client, method, args, saveAs, token),
+            ClientEntity client => await Calls.CallAsync(this, client, method, args, saveAs, polls, token),
             ReaderEntity reader when method == "next" => await NextAsync(args, async () =>
                 Canonical.Node(PolledMessagesResult.From(await reader.NextAsync(token)))),
             ConsumerEntity consumer when method == "next" => await NextAsync(args, async () =>
@@ -214,17 +223,18 @@ internal sealed class Agent
     private Reply Start(string task, string entity, string method, JsonElement args, CancellationToken scope)
     {
         var cancellation = CancellationTokenSource.CreateLinkedTokenSource(scope);
+        var polls = new Polls();
         var answer = Task.Run(async () =>
         {
             var began = Stopwatch.GetTimestamp();
-            var reply = await CallAsync(entity, method, args, null, cancellation.Token);
+            var reply = await CallAsync(entity, method, args, null, polls, cancellation.Token);
             return (Reply)new Reply.Timed(reply, Stopwatch.GetElapsedTime(began));
         });
         RunningTask? previous;
         lock (_gate)
         {
             _tasks.Remove(task, out previous);
-            _tasks[task] = new RunningTask(cancellation, answer);
+            _tasks[task] = new RunningTask(cancellation, answer, polls);
         }
 
         previous?.Cancellation.Cancel();
@@ -239,7 +249,14 @@ internal sealed class Agent
             _tasks.Remove(task, out running);
         }
 
-        return running is null ? new Reply.Failure($"no task {task}") : await running.Answer;
+        if (running is null)
+        {
+            return new Reply.Failure($"no task {task}");
+        }
+
+        var reply = await running.Answer;
+        running.Polls.Keep();
+        return reply;
     }
 
     private Reply Cancel(string task)
@@ -292,7 +309,38 @@ internal sealed class Agent
         return name ?? throw new InvalidOperationException("The request lacks a name.");
     }
 
-    private sealed record RunningTask(CancellationTokenSource Cancellation, Task<Reply> Answer);
+    // A cancel takes the task away, so no await keeps the polls of a cancelled task.
+    private sealed record RunningTask(CancellationTokenSource Cancellation, Task<Reply> Answer, Polls Polls);
+}
+
+/// <summary>
+///     The polls that a call made. They become the last polls of their clients when the orchestrator takes the answer
+///     of the call: at once for a call, and at the await for a started call. A cancelled call keeps none, and the poll
+///     of a closed client does not reach a new client of the same name.
+/// </summary>
+internal sealed class Polls
+{
+    private readonly Lock _gate = new();
+    private readonly List<(ClientEntity Client, PolledMessages Batch)> _made = [];
+
+    internal void Add(ClientEntity client, PolledMessages batch)
+    {
+        lock (_gate)
+        {
+            _made.Add((client, batch));
+        }
+    }
+
+    internal void Keep()
+    {
+        lock (_gate)
+        {
+            foreach (var (client, batch) in _made)
+            {
+                client.KeepPoll(batch);
+            }
+        }
+    }
 }
 
 internal abstract class Entity
@@ -302,7 +350,23 @@ internal abstract class Entity
 
 internal sealed class ClientEntity(IIggyClient client) : Entity
 {
+    // The SDK builds a checkpoint only from a read, so a position call takes it from the last poll of the client. The
+    // poll goes away with the entity on close and on reset.
+    private volatile PolledMessages? _lastPoll;
+
     internal IIggyClient Client => client;
+
+    internal void KeepPoll(PolledMessages polled)
+    {
+        _lastPoll = polled;
+    }
+
+    /// <summary>The checkpoint of message <paramref name="message" />, counted from 0, of the last poll.</summary>
+    internal Checkpoint CheckpointAt(uint message)
+    {
+        return (message <= int.MaxValue ? _lastPoll?.CheckpointAt((int)message) : null)
+               ?? throw new InvalidOperationException($"The last poll of the client has no message {message}.");
+    }
 
     internal override ValueTask CloseAsync()
     {

@@ -21,7 +21,10 @@ use super::*;
 use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_request};
 use crate::stm::stream::PlacementIndex;
 use consensus::ReplicaSet;
-use iggy_binary_protocol::requests::cluster::WireClusterAction;
+use iggy_binary_protocol::primitives::cluster::WireReachability;
+use iggy_binary_protocol::requests::cluster::{
+    WireClusterAction, WireImportCatalog, WireImportStep, WireImportTopic,
+};
 use message_bus::{IggyMessageBus, MessageBusConfig};
 
 pub(super) fn placement_request(
@@ -178,7 +181,13 @@ fn given_a_promoted_node_when_placing_new_partitions_should_use_its_admission_ra
     for partition in request.partitions {
         assert!(partition.members.contains(&1), "{:?}", partition.members);
     }
-    let snapshot = metadata.placement_context(15).unwrap();
+    let snapshot = metadata
+        .placement_context(
+            (0..4).map(|node| (node, WireReachability::Reachable, true)),
+            0,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
     assert!(snapshot.is_current(&inner));
     inner.cluster.revision += 1;
     assert!(!snapshot.is_current(&inner));
@@ -215,9 +224,29 @@ fn given_named_racks_when_admitting_a_create_should_put_a_copy_in_each_rack() {
 }
 
 #[test]
+fn given_a_live_receiver_without_capacity_when_planning_should_require_its_release() {
+    let snapshot = placement_metadata()
+        .placement_context(
+            [
+                (0, WireReachability::Reachable, true),
+                (1, WireReachability::Reachable, false),
+                (2, WireReachability::Unreachable, false),
+                (3, WireReachability::Unknown, false),
+            ],
+            0b0110,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
+    assert_eq!(snapshot.available, 0b0001);
+    assert_eq!(snapshot.reachable, 0b0011);
+    assert_eq!(snapshot.unreachable, 0b0100);
+    assert_eq!(snapshot.sustained_unreachable, 0b0100);
+}
+
+#[test]
 fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive_replicas() {
     let metadata = placement_metadata();
-    metadata.observe_replica_readiness(&[false, true, true]);
+    metadata.observe_replica_readiness(&[false, true, true], 0, 0, None);
     let first = metadata
         .prepare_request(placement_request(1, "first", 4))
         .unwrap();
@@ -231,11 +260,56 @@ fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive
         .prepare_request(placement_request(2, "second", 2))
         .unwrap();
     assert_eq!(assigned_views(&second), [1, 2]);
-    metadata.observe_replica_readiness(&[true; 3]);
+    metadata.observe_replica_readiness(&[true; 3], 0, 0, None);
     let returned = metadata
         .prepare_request(placement_request(3, "returned", 2))
         .unwrap();
     assert_eq!(assigned_views(&returned), [0, 0]);
+}
+
+#[test]
+fn given_a_partition_cap_when_importing_should_count_pending_topics_and_allow_retries() {
+    let inner = stream_with_one_partition();
+    let existing = inner.items[0].topics[0].created_at.as_micros();
+    let users = Users::default();
+    users.ensure_root_user("iggy", "password");
+    let metadata = primary_with_clients(NoopBus, users, inner, 0, []);
+    let import = |topic_id, name: &str, count| {
+        let action = WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id: 1,
+            generation: 1,
+            step: WireImportStep::Topic(WireImportTopic {
+                topic_id,
+                created_at_us: existing,
+                request: WireCreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    name: WireName::new(name).unwrap(),
+                    partitions_count: count,
+                    options: WireOptions::empty(),
+                },
+                deleted_up_to_offsets: vec![0; count as usize],
+                derived_options: WireOptions::empty(),
+                partitions: Vec::new(),
+            }),
+        });
+        let body = resolved_request(1, 0, action).request.to_bytes();
+        metadata.prepare_request(pat_request(1, 1, Operation::ManageCluster, &body))
+    };
+    metadata.set_partitions_max(1);
+    assert!(matches!(
+        import(1, "new", 1),
+        Err(IggyError::PartitionsLimitReached)
+    ));
+    assert!(import(0, "existing", 1).is_ok());
+    metadata.set_partitions_max(3);
+    let first = import(1, "first", 2).unwrap();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    assert_eq!(metadata.pending_partitions().unwrap(), 2);
+    assert!(matches!(
+        import(2, "second", 1),
+        Err(IggyError::TransientNotAccepted)
+    ));
 }
 
 #[test]
@@ -386,6 +460,158 @@ fn given_a_pending_create_topic_when_admitting_create_partitions_should_refuse_t
         metadata.prepare_request(add_partitions()),
         Err(IggyError::TransientNotAccepted)
     ));
+}
+
+#[test]
+fn given_a_committed_topic_being_deleted_when_admitting_create_partitions_should_refuse_transiently()
+ {
+    let add_partitions = || {
+        let body = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::named("existing").unwrap(),
+            partitions_count: 1,
+        }
+        .to_bytes();
+        pat_request(2, 1, Operation::CreatePartitions, &body)
+    };
+    let with_topic = || {
+        let mut metadata = placement_metadata();
+        metadata.mux_stm = Rc::new(TestMux::new((
+            users_with_topic_manager(),
+            (stream_with_one_partition().into(), ()),
+        )));
+        metadata
+    };
+
+    let metadata = with_topic();
+    assert!(
+        metadata.prepare_request(add_partitions()).is_ok(),
+        "a committed topic that nobody is deleting takes new partitions"
+    );
+
+    // A delete of that same topic is in flight. A recreate with another factor
+    // follows it, so the committed factor is about to change and placing new
+    // partitions against it would commit a factor the topic no longer has.
+    let metadata = with_topic();
+    let delete_body = DeleteTopicRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::named("existing").unwrap(),
+    }
+    .to_bytes();
+    let delete = metadata
+        .prepare_request(pat_request(1, 1, Operation::DeleteTopic, &delete_body))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &delete);
+    assert!(matches!(
+        metadata.prepare_request(add_partitions()),
+        Err(IggyError::TransientNotAccepted)
+    ));
+}
+
+/// A header-only prepare that carries `operation`, enough for the admission
+/// scanners that read only an op from each pipeline entry.
+fn lifecycle_prepare(op: u64, operation: Operation) -> Message<PrepareHeader> {
+    Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
+        |_, header: &mut PrepareHeader| {
+            header.command = Command::Prepare;
+            header.operation = operation;
+            header.op = op;
+            header.checksum = u128::from(op) << 64;
+            header.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
+        },
+    )
+}
+
+fn create_partitions_on(topic: &str) -> Message<RoutedRequestHeader> {
+    let body = WireCreatePartitionsRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::named(topic).unwrap(),
+        partitions_count: 1,
+    }
+    .to_bytes();
+    pat_request(2, 1, Operation::CreatePartitions, &body)
+}
+
+#[test]
+fn given_an_unrelated_create_topic_in_flight_when_admitting_create_partitions_on_a_committed_topic_should_place_it()
+ {
+    let mut metadata = placement_metadata();
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (stream_with_one_partition().into(), ()),
+    )));
+    // A create of an unrelated topic cannot overwrite the committed "existing"
+    // topic, so it must not hold a create of that topic's partitions.
+    let unrelated = metadata
+        .prepare_request(placement_request(1, "unrelated", 2))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &unrelated);
+    assert!(
+        metadata
+            .prepare_request(create_partitions_on("existing"))
+            .is_ok(),
+        "an unrelated topic create must not block partitions on a committed topic"
+    );
+}
+
+#[test]
+fn given_a_pending_rename_or_shadow_restore_when_admitting_create_partitions_on_a_committed_topic_should_refuse_transiently()
+ {
+    for operation in [
+        Operation::UpdateTopicResolved,
+        Operation::UpdateStreamResolved,
+        Operation::ShadowTopic,
+    ] {
+        let mut metadata = placement_metadata();
+        metadata.mux_stm = Rc::new(TestMux::new((
+            users_with_topic_manager(),
+            (stream_with_one_partition().into(), ()),
+        )));
+        metadata
+            .consensus
+            .as_ref()
+            .unwrap()
+            .pipeline_message(PlaneKind::Metadata, &lifecycle_prepare(1, operation));
+        assert!(
+            matches!(
+                metadata.prepare_request(create_partitions_on("existing")),
+                Err(IggyError::TransientNotAccepted)
+            ),
+            "a pending {operation:?} may change the factor the create reads"
+        );
+    }
+}
+
+#[test]
+fn given_a_pending_rename_or_shadow_restore_when_admitting_create_partitions_on_an_absent_topic_should_refuse_transiently()
+ {
+    for operation in [
+        Operation::UpdateTopicResolved,
+        Operation::UpdateStreamResolved,
+        Operation::ShadowTopic,
+    ] {
+        let metadata = placement_metadata();
+        metadata
+            .consensus
+            .as_ref()
+            .unwrap()
+            .pipeline_message(PlaneKind::Metadata, &lifecycle_prepare(1, operation));
+        assert!(
+            matches!(
+                metadata.prepare_request(create_partitions_on("absent")),
+                Err(IggyError::TransientNotAccepted)
+            ),
+            "a pending {operation:?} may resolve the absent target to a topic with a factor"
+        );
+    }
 }
 
 #[test]

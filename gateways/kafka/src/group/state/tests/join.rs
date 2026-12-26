@@ -135,25 +135,26 @@ fn given_a_parked_join_waiter_when_its_own_session_passes_should_stay_a_member()
     let now = Instant::now();
 
     // Kafka's own default shape: the session is far shorter than the rebalance window.
-    let leader = member_id_of(&join_step(
+    let _ = join_step(
+        &mut groups,
+        &config,
+        &request_with("", &["x"], 600, 300),
+        now,
+    );
+    let parked = join_step(
         &mut groups,
         &config,
         &request_with("", &["x"], 10, 300),
         now,
-    ));
-    let _follower = member_id_of(&join_step(
-        &mut groups,
-        &config,
-        &request_with("", &["x"], 10, 300),
-        now,
-    ));
+    );
+    let follower = member_id_of(&parked);
 
-    // The leader is parked, waiting for the barrier. Its session lapses while it waits.
+    // The follower waits for the leader to rejoin. Its session lapses while it waits.
     let woken = now + Duration::from_secs(11);
-    let step = join_resume_step(&mut groups, &group_id(), &leader, None, woken);
+    let step = join_resume_step(&mut groups, &group_id(), &follower, None, woken);
 
     assert!(
-        groups[&group_id()].members.contains_key(&leader),
+        groups[&group_id()].members.contains_key(&follower),
         "a member parked on the barrier must not be evicted for not heartbeating"
     );
     assert!(
@@ -166,6 +167,42 @@ fn given_a_parked_join_waiter_when_its_own_session_passes_should_stay_a_member()
         group.wake_at(woken) <= woken + Duration::from_secs(10),
         "the park must stay bounded by the session timeout, or it pins a connection for the \
          whole rebalance window"
+    );
+}
+
+/// Waiters wake together at the group's next deadline, so the first one to resume finds the
+/// sessions of the others past too.
+#[test]
+fn given_two_parked_join_waiters_when_both_sessions_pass_should_keep_each_while_it_waits() {
+    let config = config();
+    let mut groups = Groups::new();
+    let now = Instant::now();
+    let _ = join_step(
+        &mut groups,
+        &config,
+        &request_with("", &["x"], 600, 300),
+        now,
+    );
+    let waiter = request_with("", &["x"], 10, 300);
+    let first_parked = join_step(&mut groups, &config, &waiter, now);
+    let second_parked = join_step(&mut groups, &config, &waiter, now);
+    let first = member_id_of(&first_parked);
+    let second = member_id_of(&second_parked);
+
+    let woken = now + Duration::from_secs(11);
+    let resumed = join_resume_step(&mut groups, &group_id(), &first, None, woken);
+
+    assert!(matches!(resumed, Step::Wait { .. }));
+    assert!(groups[&group_id()].members.contains_key(&first));
+    assert!(groups[&group_id()].members.contains_key(&second));
+
+    drop(second_parked);
+    sweep(&mut groups, woken + Duration::from_secs(11));
+
+    assert!(groups[&group_id()].members.contains_key(&first));
+    assert!(
+        !groups[&group_id()].members.contains_key(&second),
+        "a member whose request no longer waits owes heartbeats again"
     );
 }
 

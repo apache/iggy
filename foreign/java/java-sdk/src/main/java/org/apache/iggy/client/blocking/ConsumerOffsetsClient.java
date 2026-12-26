@@ -21,6 +21,7 @@ package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Checkpoint;
@@ -85,4 +86,33 @@ public interface ConsumerOffsetsClient {
 
     Optional<ConsumerOffsetInfo> getConsumerOffset(
             StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer);
+
+    default void deleteConsumerOffset(Long streamId, Long topicId, Optional<Long> partitionId, Long consumerId) {
+        deleteConsumerOffset(StreamId.of(streamId), TopicId.of(topicId), partitionId, Consumer.of(consumerId));
+    }
+
+    /**
+     * Deletes a stored consumer offset. The partition id is required. The server refuses to delete an offset that does
+     * not exist, and deletes a consumer group offset only for the member that owns the partition.
+     *
+     * <p>Over HTTP, the server refuses a consumer group delete, because group membership can change between requests.
+     * A stream, topic or consumer name that the server would read as a numeric id is refused before sending. A delete
+     * whose answer is lost or times out on the server is not resent, because the resend could delete a newer offset.
+     * It fails with error 57 (transient not committed), and the delete can still take effect later.
+     */
+    default void deleteConsumerOffset(
+            StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
+        throw new IggyOperationNotSupportedException(
+                "deleteConsumerOffset", getClass().getSimpleName());
+    }
+
+    /**
+     * Deletes the offset of the partition of {@code checkpoint}, under the history of that partition, so the delete is
+     * refused once the partition was deleted and recreated or its owner changed. The offset of the checkpoint is not
+     * used. HTTP sends no context with a delete, so there the server deletes the offset of the partition it holds.
+     */
+    default void deleteConsumerPosition(StreamId streamId, TopicId topicId, Consumer consumer, Checkpoint checkpoint) {
+        throw new IggyOperationNotSupportedException(
+                "deleteConsumerPosition", getClass().getSimpleName());
+    }
 }

@@ -18,9 +18,13 @@
 use super::{
     COMMIT_WALK_OPS_MAX, CommitWalkStop, IggyMetadata, StreamsFrontend, build_prepare_message,
     resolve_acting_user_id, resolve_manage_cluster, resolve_replication_factor,
-    resolve_update_resource,
+    resolve_update_resource, validate_partitions_limit,
 };
 use crate::stm::cluster::AdmissionState;
+use crate::stm::import::{
+    IMPORT_REPLICATION_FACTOR, import_partitions_to_assign, import_topic_is_retry,
+    imported_consensus_group_ceiling, set_import_assignments,
+};
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::{StateMachine, partitions_per_prepare};
 use consensus::{
@@ -42,6 +46,7 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
 };
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     HeaderKey, IggyError, OptionAdmissionContext, OptionKey, OptionOperation, OptionValue,
@@ -51,7 +56,7 @@ use iggy_common::{
     validate_read_cache, validate_segment_max_age, validate_topic_segment_size,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use server_common::Message;
 use std::mem::size_of;
@@ -199,8 +204,21 @@ where
         self.mux_stm
             .users()
             .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
+        let (_, _, kind) = ManageClusterRequest::decode_header(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        if kind.is_migration() && header.user_id != DEFAULT_ROOT_USER_ID {
+            return Err(IggyError::Unauthorized);
+        }
         let request = ManageClusterRequest::decode_from(request_body)
             .map_err(|_| IggyError::InvalidCommand)?;
+        if let WireClusterAction::BeginMigration { verifier: None, .. } = &request.action
+            && !self
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.has_request(request.request_id))
+        {
+            return Err(IggyError::InvalidCommand);
+        }
         if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
             (self.pinned_slots.get(), &request.action)
             && self.mux_stm.streams().read(|inner| {
@@ -222,11 +240,40 @@ where
         {
             return Err(IggyError::ClusterVoterCertificateUnpinned);
         }
+        let mut request = request;
+        self.upgrade_legacy_manage_action(&mut request);
         let roster = self
             .static_roster
             .get()
             .unwrap_or_else(|| consensus.replica_count());
-        let resolved = resolve_manage_cluster(request, roster);
+        let mut resolved = resolve_manage_cluster(request, roster);
+        if let Some(partitions_count) =
+            import_partitions_to_assign(&resolved, consensus.message_bus().max_message_size())?
+            && !self
+                .mux_stm
+                .streams()
+                .read(|state| import_topic_is_retry(state, &resolved))
+        {
+            let limit = self.partitions_max.get();
+            if limit != 0 {
+                let committed =
+                    u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
+                validate_partitions_limit(limit, partitions_count, committed)?;
+                let pending = self.pending_partitions()?;
+                validate_partitions_limit(
+                    limit,
+                    partitions_count,
+                    committed.saturating_add(pending),
+                )
+                .map_err(|_| IggyError::TransientNotAccepted)?;
+            }
+            let partitions = self.assign_partitions(
+                consensus.view(),
+                partitions_count,
+                Some(IMPORT_REPLICATION_FACTOR),
+            )?;
+            set_import_assignments(&mut resolved, partitions);
+        }
         if let WireClusterAction::MovePartition(movement) = &resolved.request.action {
             self.check_pending_placement_changes()?;
             self.mux_stm
@@ -237,6 +284,7 @@ where
             WireClusterAction::ReplaceNode { .. }
                 | WireClusterAction::EvacuateNode { .. }
                 | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RemoveMetadataVoter { .. }
                 | WireClusterAction::RedistributeNodes { .. }
         ) {
             self.check_pending_placement_changes()?;
@@ -251,6 +299,63 @@ where
             Operation::ManageClusterResolved,
             &body,
         ))
+    }
+
+    /// Rewrites newly admitted legacy `CancelAdmission` and `DecideMigration`
+    /// actions to their revision-20 variants so WAL replay applies the new
+    /// rules deterministically while keeping retries of pre-upgrade requests
+    /// matched against their stored records.
+    fn upgrade_legacy_manage_action(&self, request: &mut ManageClusterRequest) {
+        match &request.action {
+            WireClusterAction::CancelAdmission { operation_id } => {
+                let operation_id = *operation_id;
+                let keep_legacy = self
+                    .mux_stm
+                    .streams()
+                    .read(|inner| inner.cluster.matches_legacy_request(request));
+                if !keep_legacy {
+                    request.action = WireClusterAction::CancelOperation { operation_id };
+                }
+            }
+            WireClusterAction::DecideMigration {
+                proof,
+                operation_id,
+                decision,
+            } => {
+                let (proof, operation_id, decision) = (*proof, *operation_id, *decision);
+                let keep_legacy = self.mux_stm.streams().read(|inner| {
+                    inner
+                        .cluster
+                        .migration
+                        .operation_of_request(request.request_id)
+                        .is_some()
+                });
+                if !keep_legacy {
+                    request.action = WireClusterAction::DecideSignedMigration {
+                        proof,
+                        operation_id,
+                        decision,
+                    };
+                }
+            }
+            WireClusterAction::AdmitNode(_)
+            | WireClusterAction::CancelOperation { .. }
+            | WireClusterAction::MovePartition(_)
+            | WireClusterAction::EvacuateNode { .. }
+            | WireClusterAction::RedistributeNodes { .. }
+            | WireClusterAction::ReplaceNode { .. }
+            | WireClusterAction::MaintainNode { .. }
+            | WireClusterAction::PromoteMetadataVoters(_)
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => {}
+        }
     }
 
     /// Project a `CreateTopic` request into a `CreateTopicWithAssignments`
@@ -575,6 +680,7 @@ where
             consensus.advance_commit_min(op);
             self.start_checkpoint_job_if_due(consensus, journal);
             self.advance_applied_frontier(op);
+            self.refresh_applied_settled_primary_hint();
             debug!(target: "metadata::impls::metadata", "commit_journal: committed op={op}");
         }
         CommitWalkStop::CaughtUp
@@ -626,7 +732,7 @@ where
             Operation::ShadowTopic => {
                 let request = ShadowTopicRequest::decode_from(body)
                     .expect("shadow topic prepare must decode");
-                let partitions = match &request {
+                let partitions = match request.operation() {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => &create.partitions,
                     ShadowTopicRequest::AddPartitions { create, .. }
@@ -639,13 +745,22 @@ where
                     | ShadowTopicRequest::RestoreStream { .. }
                     | ShadowTopicRequest::SetReadCache { .. }
                     | ShadowTopicRequest::FollowSuccessor { .. }
-                    | ShadowTopicRequest::SetGeoMode { .. } => return,
+                    | ShadowTopicRequest::SetGeoMode { .. }
+                    | ShadowTopicRequest::StartTiering { .. }
+                    | ShadowTopicRequest::ProveTopics { .. }
+                    | ShadowTopicRequest::FinishRecovery { .. }
+                    | ShadowTopicRequest::LegacyUnchecked(_) => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions
                     .iter()
                     .map(|partition| partition.consensus_group_id)
                     .max()
                 {
+                    self.allocator.observe(highest_consensus_group_id);
+                }
+            }
+            Operation::ManageClusterResolved => {
+                if let Some(highest_consensus_group_id) = imported_consensus_group_ceiling(body) {
                     self.allocator.observe(highest_consensus_group_id);
                 }
             }
@@ -678,9 +793,9 @@ where
         // and acking it would vouch durability for bytes this replica never
         // journaled. Checksum equality withholds the ack; the primary's
         // retransmit re-drives it once the right prepare lands.
-        let journal = self.journal.as_ref().unwrap();
+        let journal = self.journal.as_ref().unwrap().handle();
+        stop_on_poisoned_journal(journal);
         let persisted = journal
-            .handle()
             .header(header.op as usize)
             .is_some_and(|stored| stored.checksum == header.checksum);
         // A withheld ack is driven again by the retransmit of the primary.

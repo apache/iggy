@@ -15,19 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::time::Duration;
-
-use iggy::prelude::*;
-use iggy_common::{ClusterNodeId, link_group_name};
-use integration::harness::{
-    Bucket, BucketWatch, GeoClusterPair, GeoSide, TestHarness, TestServerConfig, partition_primary,
-    resolve_config_paths,
-};
-use tokio::time::{Instant, sleep};
-
 use super::common_move::{
     self, FirstPrimary, PlannedMove, admit_move, await_move, create_topic, expect_messages,
     expect_offset,
@@ -44,6 +31,19 @@ use crate::server::tiered_storage_fs::{
     MESSAGES, PARTITION_ID, POLL_INTERVAL, STREAM, TOPIC, create_tiered_topic_with, files,
     fs_store_envs, read_every_message, segment_logs, send_every_message, tiered_topic_options,
 };
+use iggy::prelude::*;
+use iggy_common::{ClusterNodeId, link_group_name};
+use integration::harness::{
+    Bucket, BucketWatch, GeoClusterPair, GeoSide, TestHarness, TestServerConfig, partition_primary,
+    resolve_config_paths,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::str::FromStr;
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
 
 const NODES: usize = 4;
 const COPIES: u32 = 3;
@@ -989,22 +989,182 @@ async fn await_stdout(harness: &TestHarness, node: usize, marker: &str, count: u
 #[serial_test::parallel]
 #[ignore = "requires two historical server builds"]
 async fn audit_stopped_three_voter_cluster() {
-    restart_three_voter_cluster(false).await;
+    restart_three_voter_cluster(false, None).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires revision 12 and candidate server builds"]
-async fn given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true).await;
+#[ignore = "requires source and destination server builds"]
+async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, None).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn restart_three_voter_cluster(preflight: bool) {
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires the wire 18 edge.11 and edge.12 server builds"]
+async fn given_wire_18_voters_on_edge_11_when_restarting_on_edge_12_should_reopen_all_three_disks()
+{
+    restart_three_voter_cluster(true, Some((11, 18))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 17 edge.4 and wire 23 edge.16 server builds"]
+async fn given_edge_4_wire_17_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((4, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.11 and wire 23 edge.16 server builds"]
+async fn given_edge_11_wire_18_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((11, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.12 and wire 23 edge.16 server builds"]
+async fn given_edge_12_wire_18_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((12, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 19 edge.13 and wire 23 edge.16 server builds"]
+async fn given_edge_13_wire_19_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((13, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 20 edge.14 and wire 23 edge.16 server builds"]
+async fn given_edge_14_wire_20_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((14, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 21 edge.15 and wire 23 edge.16 server builds"]
+async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((15, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+struct RestartBuild {
+    wire: u32,
+    executable: blake3::Hash,
+    configuration: String,
+    config_digest: blake3::Hash,
+}
+
+#[cfg(target_os = "linux")]
+impl RestartBuild {
+    fn pin(side: &str, build: &ServerBuild, edge: u32, wire: u32) -> Self {
+        let version = Command::new(&build.executable)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        let release = format!("0.10.1-edge.{edge}");
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout)
+                .split_whitespace()
+                .last(),
+            Some(release.as_str())
+        );
+        if edge != 4 {
+            let output = Command::new(&build.executable)
+                .arg("--build-identity")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let identity: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(identity["server"], release);
+            assert_eq!(identity["replica_wire_revision"], wire);
+            assert_eq!(identity["checkpoint_written"], 9);
+            assert_eq!(identity.get("snapshot_migration").is_some(), wire >= 19);
+            assert_eq!(
+                identity["protocol_maximum"],
+                match edge {
+                    11 => 0x3005,
+                    12 | 13 => 0x3006,
+                    14..=16 => 0x3007,
+                    _ => panic!("unexpected server release {release}"),
+                }
+            );
+            assert_eq!(identity["snapshot_written"], 25);
+            assert_eq!(identity["activation_level"], 2);
+        }
+        let configuration = std::env::var(format!("AUDIT_{side}_CONFIG")).unwrap();
+        Self {
+            wire,
+            executable: Self::digest(Path::new(&build.executable)),
+            config_digest: Self::digest(Path::new(&configuration)),
+            configuration,
+        }
+    }
+
+    fn digest(path: &Path) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        let _updated = hasher
+            .update_reader(std::fs::File::open(path).unwrap())
+            .unwrap();
+        hasher.finalize()
+    }
+
+    fn check(&self, node: &integration::harness::ServerHandle) {
+        let pid = node.process_id().expect("a running voter");
+        let root = PathBuf::from(format!("/proc/{pid}"));
+        assert_eq!(Self::digest(&root.join("exe")), self.executable);
+        let config = format!("IGGY_CONFIG_PATH={}", self.configuration);
+        assert!(
+            std::fs::read(root.join("environ"))
+                .unwrap()
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == config.as_bytes())
+        );
+        assert_eq!(
+            Self::digest(Path::new(&self.configuration)),
+            self.config_digest
+        );
+        assert!(node.stdout_contains(&format!("replica_wire_revision={}", self.wire)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_restart_builds(
+    (edge, wire): (u32, u32),
+    old_build: &ServerBuild,
+    new_build: &ServerBuild,
+) -> (RestartBuild, RestartBuild) {
+    let source_wire = match edge {
+        4 => 17,
+        11 | 12 => 18,
+        13 => 19,
+        14 => 20,
+        15 => 21,
+        _ => panic!("unexpected source edge {edge}"),
+    };
+    (
+        RestartBuild::pin("OLD", old_build, edge, source_wire),
+        RestartBuild::pin("NEW", new_build, if wire == 23 { 16 } else { 12 }, wire),
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn restart_three_voter_cluster(preflight: bool, pair: Option<(u32, u32)>) {
     let old_build = ServerBuild::from_env("OLD");
     let new_build = ServerBuild::from_env("NEW");
     old_build.assert_distinct(&new_build);
+    let pinned = pair.map(|pair| pin_restart_builds(pair, &old_build, &new_build));
     let settings = HashMap::from([
         ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
         ("IGGY_METADATA_JOURNAL_SLOTS".to_owned(), "256".to_owned()),
@@ -1024,6 +1184,9 @@ async fn restart_three_voter_cluster(preflight: bool) {
     harness.start().await.expect("start the source cluster");
     for (slot, node) in harness.all_servers().iter().enumerate() {
         old_build.assert_running(node, slot);
+        if let Some((source, _)) = &pinned {
+            source.check(node);
+        }
     }
     let old = harness.tcp_root_client().await.unwrap();
     let options = TopicCreateOptions {
@@ -1050,16 +1213,16 @@ async fn restart_three_voter_cluster(preflight: bool) {
     write_checkpoint_and_tail(&harness, &old).await;
     drop(old);
     harness.stop_all_at_once().await.unwrap();
-    check_stopped_voters(
-        &harness,
-        preflight.then(|| Path::new(&new_build.executable)),
-    );
     for slot in 0..harness.cluster_size() {
         new_build.select(harness.node_mut(slot));
     }
+    check_stopped_voters(&harness, preflight.then_some(&new_build));
     harness.start().await.expect("reopen the stopped cluster");
     for (slot, node) in harness.all_servers().iter().enumerate() {
         new_build.assert_running(node, slot);
+        if let Some((_, target)) = &pinned {
+            target.check(node);
+        }
     }
     for index in 0..3 {
         let reader = harness.root_client_for_node(index).await.unwrap();
@@ -1092,6 +1255,24 @@ async fn restart_three_voter_cluster(preflight: bool) {
     );
 }
 
+/// A fourth roster entry that only the target configuration lists.
+#[cfg(target_os = "linux")]
+pub(super) fn extra_static_voter() -> HashMap<String, String> {
+    [
+        ("NAME", "node-3"),
+        ("IP", "127.0.0.1"),
+        ("REPLICA_ID", "3"),
+        ("PORTS_TCP", "1"),
+        ("PORTS_TCP_REPLICA", "2"),
+        ("PORTS_HTTP", "3"),
+        ("PORTS_QUIC", "4"),
+        ("PORTS_WEBSOCKET", "5"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (format!("IGGY_CLUSTER_NODES_3_{key}"), value.to_owned()))
+    .collect()
+}
+
 #[cfg(target_os = "linux")]
 async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
     for index in 0..140 {
@@ -1120,20 +1301,36 @@ async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
 }
 
 #[cfg(target_os = "linux")]
-fn check_stopped_voters(harness: &TestHarness, preflight: Option<&Path>) {
+pub(super) fn assert_storage_preflight(
+    build: &ServerBuild,
+    node: &integration::harness::ServerHandle,
+    slot: usize,
+) -> String {
+    let refused = build.storage_preflight(node, slot, &extra_static_voter());
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && diagnostic.contains("superblock replica_count in ")
+            && diagnostic.contains(" is 3 but this replica is configured with 4"),
+        "replica {slot} must refuse a target roster it did not form with: {diagnostic}"
+    );
+    let output = build.storage_preflight(node, slot, &HashMap::new());
+    assert!(
+        output.status.success(),
+        "replica {slot}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).expect("preflight report");
+    assert!(report.contains(&format!("Replica {slot}, storage marker")));
+    report
+}
+
+#[cfg(target_os = "linux")]
+fn check_stopped_voters(harness: &TestHarness, preflight: Option<&ServerBuild>) {
     for (slot, node) in harness.all_servers().iter().enumerate() {
         assert_stopped_cleanly(node);
-        if let Some(executable) = preflight {
-            let output = node.storage_preflight(executable, slot).unwrap();
-            assert!(
-                output.status.success(),
-                "replica {slot}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout)
-                    .contains(&format!("Replica {slot}, storage marker"))
-            );
+        if let Some(build) = preflight {
+            assert_storage_preflight(build, node, slot);
         }
         let meta = node.data_path().join("metadata");
         assert!(meta.join("snapshot.bin").is_file() && meta.join("journal.wal").is_file());
@@ -1262,6 +1459,7 @@ async fn given_a_direct_geo_link_when_an_origin_partition_moves_should_follow_th
         replication_factor: Some(COPIES),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
         ..Default::default()
     };
     let create_deadline = Instant::now() + Duration::from_secs(60);
@@ -1568,6 +1766,7 @@ async fn create_linked_topic(
         replication_factor: Some(COPIES),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
         segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
         ..TopicCreateOptions::default()
     };

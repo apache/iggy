@@ -313,6 +313,40 @@ func TestPollMessagesDeferred_RetriesACapacityRefusalWithinItsBudget(t *testing.
 	assert.GreaterOrEqual(t, secondTimeout-secondWait, iggcon.MinDeferredPollReplyMargin)
 }
 
+// A poll refused for capacity until its budget runs out ends with that
+// refusal, as in the Rust SDK, not with TransientNotAccepted.
+func TestPollMessagesDeferred_EndsWithTheCapacityRefusalWhenItsBudgetRunsOut(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+		return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.DeferredPollCapacityExceededCode), nil)
+	})
+
+	_, err := pollDeferred(context.Background(), t, client, 1, deferredOptions(0, 1500*time.Millisecond))
+
+	require.ErrorIs(t, err, ierror.ErrDeferredPollCapacityExceeded)
+}
+
+// A fetch stops before its deadline, once less than the reply margin is left,
+// and ends with the refusal of its last attempt too.
+func TestFetchMessages_EndsWithTheCapacityRefusalWhenNoOtherAttemptFits(t *testing.T) {
+	for _, autoCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto_commit_%t", autoCommit), func(t *testing.T) {
+			client, serverConn := newPipeClient(t)
+			server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+				return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.DeferredPollCapacityExceededCode), nil)
+			})
+			calls := newLaneCalls(t)
+			targets := []iggcon.FetchMessagesTarget{{PartitionId: 1, Strategy: iggcon.NextPollingStrategy()}}
+
+			_, err := client.FetchMessages(context.Background(), calls.stream, calls.topic, calls.consumer, targets, 10,
+				autoCommit, deferredOptions(0, iggcon.MinDeferredPollReplyMargin+500*time.Millisecond))
+
+			require.ErrorIs(t, err, ierror.ErrDeferredPollCapacityExceeded)
+			assert.Positive(t, requestCount(server.recorded(), command.FetchMessagesCode))
+		})
+	}
+}
+
 func TestPollMessagesDeferred_EndsAtItsRequestTimeoutAndCancelsThePoll(t *testing.T) {
 	client, serverConn := newPipeClient(t)
 	parked := make(chan request, 1)

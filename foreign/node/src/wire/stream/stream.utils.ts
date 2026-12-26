@@ -18,6 +18,7 @@
 import { toDate } from '../serialize.utils.js';
 import { deserializePrefixedOptions, type ParsedOptions } from '../options.utils.js';
 import { deserializeBaseTopic, type Topic } from '../topic/topic.utils.js';
+import { deserializeError } from '../error.utils.js';
 import { EncryptionKeySource } from './stream-options.js';
 
 /**
@@ -40,7 +41,10 @@ export type Stream = {
   options: ParsedOptions,
   /** Options the server filled or computes, such as the encryption key source */
   derivedOptions: ParsedOptions,
-  /** Who chose the stream's at-rest key, `null` when the server reported none */
+  /**
+   * Who chose the stream's at-rest key. `None` for a plaintext stream, `null` when
+   * the server sent no value the enum recognizes
+   */
   encryptionKeySource: EncryptionKeySource | null,
   /** Fingerprint of the stream's data key, `null` for a plaintext stream */
   encryptionKeyFingerprint: string | null,
@@ -72,6 +76,10 @@ type StreamDeserialized = {
   data: Stream
 };
 
+// id (u32), created_at (u64), topics_count (u32), size_bytes (u64),
+// messages_count (u64), name length (u8)
+const STREAM_FIXED_SIZE = 33;
+
 /**
  * Deserializes a stream from a buffer.
  *
@@ -79,29 +87,40 @@ type StreamDeserialized = {
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and deserialized stream data
  * @throws Error if the buffer is empty (stream does not exist)
+ * @throws DeserializeError if the buffer ends inside the fixed part or the name
  */
 export const deserializeToStream = (r: Buffer, pos = 0): StreamDeserialized => {
   if (r.length === 0)
     throw new Error('Stream does not exist');
+
+  // Two guards, as deserializeClient does: the fixed part, then the name, so a
+  // reply cut inside the name names the stream rather than its options block.
+  const remaining = r.length - pos;
+  if (remaining < STREAM_FIXED_SIZE)
+    deserializeError('stream', pos, r.length, STREAM_FIXED_SIZE);
+
+  const nameLength = r.readUInt8(pos + 32);
+  const named = STREAM_FIXED_SIZE + nameLength;
+  if (remaining < named)
+    deserializeError('stream', pos, r.length, named, { nameLength });
 
   const id = r.readUInt32LE(pos);
   const createdAt = toDate(r.readBigUint64LE(pos + 4));
   const topicsCount = r.readUInt32LE(pos + 12);
   const sizeBytes = r.readBigUint64LE(pos + 16);
   const messagesCount = r.readBigUint64LE(pos + 24);
-  const nameLength = r.readUInt8(pos + 32);
-  const name = r.subarray(pos + 33, pos + 33 + nameLength).toString();
-  const explicit = deserializePrefixedOptions(r, pos + 33 + nameLength);
-  const derived = deserializePrefixedOptions(r, pos + 33 + nameLength + explicit.bytesRead);
+  const name = r.subarray(pos + STREAM_FIXED_SIZE, pos + named).toString();
+  const explicit = deserializePrefixedOptions(r, pos + named);
+  const derived = deserializePrefixedOptions(r, pos + named + explicit.bytesRead);
   const text = (key: string) => {
-    const value = derived.options[key] ?? explicit.options[key];
+    const value = explicit.options[key] ?? derived.options[key];
     return typeof value === 'string' ? value : null;
   };
   const source = text('encryption_key_source');
   const keks = text('encryption_kek_fingerprint');
 
   return {
-    bytesRead: 33 + nameLength + explicit.bytesRead + derived.bytesRead,
+    bytesRead: named + explicit.bytesRead + derived.bytesRead,
     data: {
       id, name, topicsCount, messagesCount, sizeBytes, createdAt,
       options: explicit.options,

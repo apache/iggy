@@ -25,7 +25,7 @@ mod logging;
 use crate::args::{
     Command, IggyConsoleArgs,
     client::ClientAction,
-    cluster::ClusterAction,
+    cluster::{ClusterAction, ClusterMigrationAction},
     connector::{ConnectorAction, ConnectorConfigAction, ConnectorKind},
     consumer_group::ConsumerGroupAction,
     consumer_offset::ConsumerOffsetAction,
@@ -49,8 +49,9 @@ use clap::Parser;
 use iggy::client_provider::{self, ClientProviderConfig};
 use iggy::clients::client::IggyClient;
 use iggy::prelude::{
-    Aes256GcmEncryptor, ClientError, ClusterNodeEndpoint, EncryptorKind, MetadataChangesQuery,
-    PersonalAccessTokenExpiry, StreamUpdateOptions, TopicUpdateOptions, TransportProtocol,
+    Aes256GcmEncryptor, AttestMigration, ClientError, ClusterNodeEndpoint, EncryptorKind,
+    MetadataChangesQuery, MigrationDecision, PersonalAccessTokenExpiry, StreamUpdateOptions,
+    TopicUpdateOptions, TransportProtocol,
 };
 use iggy_cli::commands::binary_context::common::{
     ContextConfig, ContextManager, validate_transport,
@@ -73,6 +74,7 @@ use iggy_cli::commands::{
         get_cluster_members::GetClusterMembersCmd,
         get_cluster_metadata::GetClusterMetadataCmd,
         get_cluster_operation::GetClusterOperationCmd,
+        migrate_cluster::{AttestClusterMigrationCmd, ClusterMigrationStep, MigrateClusterCmd},
         place_cluster_partitions::{ClusterPlacement, PlaceClusterPartitionsCmd},
     },
     binary_connectors::{
@@ -483,7 +485,64 @@ fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn 
             args.request_id,
             cli_options.quiet,
         )),
+        ClusterAction::Migration(action) => migration_command(action, cli_options.quiet),
     }
+}
+
+fn migration_command(action: ClusterMigrationAction, quiet: bool) -> Box<dyn CliCommand> {
+    let (step, retry) = match action {
+        ClusterMigrationAction::Begin(args) => (
+            ClusterMigrationStep::Begin {
+                verifier: args.verifier,
+                target_cluster: args.target_cluster,
+                generation: args.generation,
+                migration_id: args.migration_id,
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Seal(args) => (
+            ClusterMigrationStep::Seal {
+                operation_id: args.operation_id,
+                deadline_us: args.deadline_us,
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Grant(args) => (
+            ClusterMigrationStep::Decide {
+                proof: Some(args.proof),
+                operation_id: args.operation_id,
+                decision: MigrationDecision::Grant {
+                    evidence: args.evidence,
+                    final_manifest: args.final_manifest,
+                    target_root: args.target_root,
+                },
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Abort(args) => (
+            ClusterMigrationStep::Decide {
+                proof: None,
+                operation_id: args.operation_id,
+                decision: MigrationDecision::Abort,
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Attest(args) => {
+            return Box::new(AttestClusterMigrationCmd::new(
+                args.node,
+                AttestMigration {
+                    operation_id: args.operation_id,
+                    challenge: args.challenge,
+                },
+            ));
+        }
+    };
+    Box::new(MigrateClusterCmd::new(
+        step,
+        retry.request_id,
+        retry.expected_revision,
+        quiet,
+    ))
 }
 
 fn geo_command(command: GeoAction) -> Box<dyn CliCommand> {

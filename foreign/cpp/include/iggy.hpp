@@ -1935,7 +1935,7 @@ constexpr std::string_view to_string(const TopicType topic_type) {
 enum class GeoMode : std::uint8_t {
     Geo,        ///< A batch goes to the object store before it commits.
     GeoTiered,  ///< A batch is replicated first, and sealed segments are uploaded later.
-    GeoLink,    ///< Like GeoTiered, and the other datacenters pull it over a link between the clusters.
+    GeoLink,    ///< A batch is replicated first, and the other datacenters pull it over a link.
 };
 
 constexpr std::string_view to_string(const GeoMode geo_mode) {
@@ -4389,12 +4389,12 @@ class TopicCreateOptions final {
      * @brief Sets how a geo topic writes its messages.
      * @param geo_mode GeoMode::Geo uploads a batch to the object store before
      *        it commits. GeoMode::GeoTiered replicates it first and uploads
-     *        sealed segments later. GeoMode::GeoLink does the same, and the
-     *        other datacenters pull the messages over a link between the
+     *        sealed segments later. GeoMode::GeoLink replicates it first, and
+     *        the other datacenters pull the messages over a link between the
      *        clusters.
      * @return Reference to this options object.
-     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
-     *       tiered storage to on. Every mode fixes both durability policies
+     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and alone
+     *       takes tiered storage. Every mode fixes both durability policies
      *       to Durability::Persisted. A topic update switches a geo topic
      *       between GeoMode::Geo and GeoMode::GeoTiered. The server refuses
      *       any mode on a normal topic.
@@ -7752,6 +7752,7 @@ class Checkpoint final {
     friend class PartitionReader;
     friend class ReceivedMessage;
     friend class IggyConsumer;
+    friend class IggyGeoConsumer;
     friend class IggyBlockingClient;
 
     rust::Box<ffi::Checkpoint> inner_;
@@ -7787,6 +7788,7 @@ class Continuation final {
     friend class PolledMessages;
     friend class PartitionReader;
     friend class IggyConsumer;
+    friend class IggyGeoConsumer;
     friend class ReadException;
     friend class IggyBlockingClient;
 
@@ -7839,7 +7841,7 @@ class PolledMessages final {
  * @brief A failed read of a PartitionReader. The reader stays usable after it
  *        and retries by itself.
  */
-class ReadException final : public IggyException {
+class ReadException : public IggyException {
   public:
     /** @return The partition of the error, or `std::nullopt` for an error of the whole reader. */
     [[nodiscard]] std::optional<std::uint32_t> PartitionId() const noexcept { return partition_id_; }
@@ -7871,9 +7873,10 @@ class ReadException final : public IggyException {
      */
     [[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>> Lost() const noexcept { return lost_; }
 
-  private:
+  protected:
     ReadException(const std::string &message, ffi::ReadErrorInfo &error);
 
+  private:
     friend class PartitionReader;
     friend class IggyConsumer;
     // The unit tests have no server to fail a read, so they build one through this class.
@@ -8073,6 +8076,7 @@ class ReceivedMessage final {
     // Copies the checkpoint, since a Box cannot leave a rust::Vec.
     explicit ReceivedMessage(ffi::ReceivedMessage &received);
 
+    friend class GeoReceivedMessage;
     friend class IggyConsumer;
 
     std::uint32_t partition_id_;
@@ -8222,6 +8226,209 @@ class IggyConsumer final {
     friend class IggyBlockingClient;
 
     rust::Box<ffi::Consumer> consumer_;
+};
+
+/**
+ * @brief The topics of a geo topic that an IggyGeoConsumer reads.
+ */
+enum class GeoSources : std::uint8_t {
+    /** The topic in this cluster and each of its shadow topics. */
+    Both,
+    /** Only the topic in this cluster: the messages written in this datacenter. */
+    LocalOnly,
+    /** Only the shadow topics: the messages written in the other datacenters. */
+    ShadowsOnly,
+};
+
+/**
+ * @brief Where a message of an IggyGeoConsumer was written: the topic in this
+ *        cluster, or the shadow topic that serves the log of another datacenter.
+ */
+class GeoOrigin final {
+  public:
+    GeoOrigin(const GeoOrigin &other) : inner_(other.inner_->copy()) {}
+    GeoOrigin(GeoOrigin &&) noexcept = default;
+    GeoOrigin &operator=(const GeoOrigin &other) {
+        if (this != &other) {
+            inner_ = other.inner_->copy();
+        }
+        return *this;
+    }
+    GeoOrigin &operator=(GeoOrigin &&) noexcept = default;
+    ~GeoOrigin()                                = default;
+
+    /**
+     * @return The origin of the datacenter that wrote the message, or
+     *         `std::nullopt` for the topic in this cluster, because a client
+     *         cannot read the origin of the cluster it is connected to.
+     */
+    [[nodiscard]] std::optional<std::string> Name() const {
+        return IsLocal() ? std::nullopt : std::make_optional(std::string(inner_->name()));
+    }
+
+    [[nodiscard]] bool IsLocal() const { return inner_->is_local(); }
+
+    [[nodiscard]] bool IsShadow() const { return !IsLocal(); }
+
+    friend bool operator==(const GeoOrigin &left, const GeoOrigin &right) { return left.inner_->equals(*right.inner_); }
+    friend bool operator!=(const GeoOrigin &left, const GeoOrigin &right) { return !(left == right); }
+
+  private:
+    explicit GeoOrigin(rust::Box<ffi::GeoOrigin> inner) : inner_(std::move(inner)) {}
+
+    friend class GeoReadException;
+    friend class GeoReceivedMessage;
+    friend class IggyGeoConsumer;
+
+    rust::Box<ffi::GeoOrigin> inner_;
+};
+
+/**
+ * @brief A failed read of one topic of an IggyGeoConsumer, or of its search for
+ *        shadow topics. The consumer stays usable after it, and the other
+ *        topics read on.
+ */
+class GeoReadException final : public ReadException {
+  public:
+    /**
+     * @return The origin of the topic of the error, to pass to
+     *         IggyGeoConsumer::Seek(), or `nullptr` for an error of the consumer
+     *         itself, such as a listing of the streams that failed.
+     */
+    [[nodiscard]] const GeoOrigin *Origin() const noexcept { return origin_.get(); }
+
+    /** @return The stream of that topic, which can be a shadow stream. `nullptr` when Origin() is. */
+    [[nodiscard]] const std::string *Stream() const noexcept { return stream_.get(); }
+
+  private:
+    GeoReadException(const std::string &message, ffi::GeoReadErrorInfo &error);
+
+    friend class IggyGeoConsumer;
+    friend class ReadExceptionTestPeer;
+
+    // Shared, so that copying the exception cannot throw.
+    std::shared_ptr<const GeoOrigin> origin_;
+    std::shared_ptr<const std::string> stream_;
+};
+
+/**
+ * @brief One message that an IggyGeoConsumer handed over. Its offset, its
+ *        partition and the order hold within one origin.
+ */
+class GeoReceivedMessage final {
+  public:
+    [[nodiscard]] std::uint32_t PartitionId() const noexcept { return received_.PartitionId(); }
+
+    /** @return The offset of the newest message of the partition when it was polled. */
+    [[nodiscard]] std::uint64_t CurrentOffset() const noexcept { return received_.CurrentOffset(); }
+
+    [[nodiscard]] const IggyMessagePolled &Message() const noexcept { return received_.Message(); }
+
+    /** @return The position after the message, to commit or mark it. */
+    [[nodiscard]] const ::iggy::Checkpoint &Checkpoint() const noexcept { return received_.Checkpoint(); }
+
+    [[nodiscard]] const GeoOrigin &Origin() const noexcept { return origin_; }
+
+  private:
+    explicit GeoReceivedMessage(ffi::GeoReceivedMessage &received);
+
+    friend class IggyGeoConsumer;
+
+    ReceivedMessage received_;
+    GeoOrigin origin_;
+};
+
+/**
+ * @brief The settings of an IggyGeoConsumer that an IggyConsumer does not have.
+ */
+class GeoConsumerOptions final {
+  public:
+    GeoConsumerOptions() = default;
+
+    /** @param sources The topics to read. Default GeoSources::Both. */
+    GeoConsumerOptions &SetSources(GeoSources sources) noexcept {
+        sources_ = sources;
+        return *this;
+    }
+
+    /**
+     * @param interval How often the consumer looks for shadow topics that appeared or went away. Default five seconds.
+     * @throws IggyException when @p interval is not positive.
+     */
+    GeoConsumerOptions &SetDiscoveryInterval(std::chrono::microseconds interval) {
+        if (interval <= std::chrono::microseconds::zero()) {
+            throw IggyException("Discovery interval must be positive");
+        }
+        discovery_interval_ = interval;
+        return *this;
+    }
+
+  private:
+    [[nodiscard]] ffi::GeoConsumerOptions ToFfi() const;
+
+    friend class IggyBlockingClient;
+
+    GeoSources sources_ = GeoSources::Both;
+    std::optional<std::chrono::microseconds> discovery_interval_;
+};
+
+/**
+ * @brief Reads a geo topic and its shadow topics as one consumer, through one
+ *        consumer group name.
+ *
+ * IggyBlockingClient::GeoGroupConsumer() builds one. Each topic is a separate
+ * log with its own group of that name, its own offsets and its own partition
+ * assignment. Order holds within one origin and partition only. The consumer
+ * starts reading a shadow topic that appears and stops reading one that is gone
+ * during its calls of Next().
+ *
+ * Its calls are safe from several threads and run one at a time. Destroying it
+ * stops its work without waiting and stores nothing: call Close().
+ */
+class IggyGeoConsumer final {
+  public:
+    IggyGeoConsumer(IggyGeoConsumer &&) noexcept            = default;
+    IggyGeoConsumer &operator=(IggyGeoConsumer &&) noexcept = default;
+    IggyGeoConsumer(const IggyGeoConsumer &)                = delete;
+    IggyGeoConsumer &operator=(const IggyGeoConsumer &)     = delete;
+
+    /**
+     * @brief Waits up to `timeout` for the next message of any topic, as IggyConsumer::Next() does.
+     * @return The message, or `std::nullopt` when the time ran out.
+     * @throws GeoReadException for a failed read of one topic or a failed search for shadow topics, and after Close().
+     */
+    std::optional<GeoReceivedMessage> Next(std::chrono::microseconds timeout);
+
+    /**
+     * @brief Stores the offset of a checkpoint in the topic that handed it over, as IggyConsumer::Commit() does.
+     * @throws IggyException also for a checkpoint of a shadow topic that is gone.
+     */
+    void Commit(const Checkpoint &checkpoint);
+
+    /** @brief Counts a checkpoint under CommitPolicy::Auto, as IggyConsumer::Mark() does. */
+    void Mark(const Checkpoint &checkpoint);
+
+    /**
+     * @brief Sets the next read position of a partition in the topic of @p origin, as IggyConsumer::Seek() does.
+     *
+     * Take the origin from the GeoReadException that stopped the partition.
+     * @throws IggyException also when the consumer reads no topic of @p origin.
+     */
+    void Seek(const GeoOrigin &origin, std::uint32_t partition_id, const PollingStrategy &start);
+    void Seek(const GeoOrigin &origin, std::uint32_t partition_id, const Continuation &continuation);
+
+    /**
+     * @brief Closes the consumer of each topic, as IggyConsumer::Close() does. A second call does nothing.
+     * @throws IggyException with the first error. Every topic closes whatever the others return.
+     */
+    void Close();
+
+  private:
+    explicit IggyGeoConsumer(rust::Box<ffi::GeoConsumer> consumer) : consumer_(std::move(consumer)) {}
+
+    friend class IggyBlockingClient;
+
+    rust::Box<ffi::GeoConsumer> consumer_;
 };
 
 /**
@@ -8544,6 +8751,23 @@ class IggyBlockingClient final {
     LoginInfo Login(std::string username, std::string password);
 
     /**
+     * @brief Authenticates with a personal access token.
+     *
+     * For TCP, QUIC, and WebSocket, call Connect() first. A successful login
+     * leaves the transport connected and marks the session authenticated as
+     * the owner of the token. For HTTP, the returned access token is stored by
+     * the client and used for subsequent authenticated requests.
+     *
+     * @param token Personal access token that CreatePersonalAccessToken()
+     *        returned.
+     * @return Information about the authenticated session.
+     * @throws IggyException if authentication fails, for example for a token
+     *         that was deleted or that expired.
+     * @see Builder::WithPersonalAccessToken()
+     */
+    LoginInfo LoginWithPersonalAccessToken(const std::string &token);
+
+    /**
      * @brief Ends the current authenticated session.
      *
      * Logout does not disconnect the transport. For binary transports, the
@@ -8566,12 +8790,13 @@ class IggyBlockingClient final {
      * target user's optional permission assignment.
      *
      * @param user User to retrieve, addressed by numeric ID or name.
-     * @return Details for the requested user.
+     * @return Details for the requested user, or std::nullopt when the user
+     *         does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the identifier is invalid; the user does not exist; the caller
-     *         lacks permission; or the request fails.
+     *         the identifier is invalid; the caller lacks permission; or the
+     *         request fails.
      */
-    UserInfoDetails GetUser(const Identifier &user);
+    std::optional<UserInfoDetails> GetUser(const Identifier &user);
 
     /**
      * @brief Lists user summaries visible to the authenticated caller, in ID order.
@@ -9357,10 +9582,30 @@ class IggyBlockingClient final {
                                const ConsumerOptions &options = ConsumerOptions());
 
     /**
+     * @brief Builds and initializes a member of the consumer group `name` that
+     *        reads a geo topic together with its shadow topics, the topics in
+     *        this cluster that serve the logs of the other datacenters.
+     *
+     * @p stream and @p topic name the topic in this cluster. @p options apply
+     * to the consumer of each topic. The call waits for the group of the topic
+     * in this cluster and not for those of the shadow topics. It always
+     * creates a missing group on a shadow topic.
+     *
+     * @throws IggyException with invalid_configuration (2) when the consumer
+     *         reads the topic in this cluster and that is not a geo topic or
+     *         its stream is a shadow stream, with feature_unavailable (5) over
+     *         HTTP, and for the errors of GroupConsumer().
+     */
+    IggyGeoConsumer GeoGroupConsumer(const std::string &name,
+                                     const Identifier &stream,
+                                     const Identifier &topic,
+                                     const GeoConsumerOptions &geo_options = GeoConsumerOptions(),
+                                     const ConsumerOptions &options        = ConsumerOptions());
+
+    /**
      * @brief Retrieves the stored offset for a consumer or consumer group.
      *
-     * This method throws IggyException when no offset has been stored. A
-     * consumer group offset can be read by an authenticated caller with poll
+     * A consumer group offset can be read by an authenticated caller with poll
      * permission even when that client is not a member of the group.
      *
      * An offset created by an auto-commit poll is visible through this method.
@@ -9374,16 +9619,20 @@ class IggyBlockingClient final {
      *        `std::nullopt` to omit the partition from the request. The
      *        maximum `std::uint32_t` value is rejected because it is reserved
      *        by the FFI representation.
-     * @return Partition state and the stored consumer offset.
+     * @return Partition state and the stored consumer offset, or std::nullopt
+     *         when no offset has been stored, also for a consumer group that
+     *         does not exist. Over HTTP, also when the stream, topic or
+     *         partition does not exist, because the server answers each of
+     *         them with the same status, 404.
      * @throws IggyException if an identifier or partition is invalid; the
-     *         resource or stored offset does not exist; the client is
-     *         unauthenticated; the caller lacks permission; or the request
-     *         fails.
+     *         stream, topic or partition does not exist, except over HTTP; the
+     *         client is unauthenticated; the caller lacks permission; or the
+     *         request fails.
      */
-    ConsumerOffsetInfo GetConsumerOffset(const Consumer &consumer,
-                                         const Identifier &stream,
-                                         const Identifier &topic,
-                                         std::optional<std::uint32_t> partition_id = std::nullopt);
+    std::optional<ConsumerOffsetInfo> GetConsumerOffset(const Consumer &consumer,
+                                                        const Identifier &stream,
+                                                        const Identifier &topic,
+                                                        std::optional<std::uint32_t> partition_id = std::nullopt);
 
     /**
      * @brief Deletes the stored offset for a consumer or consumer group.
@@ -9445,12 +9694,13 @@ class IggyBlockingClient final {
      * request completes.
      *
      * @param client_id Server-assigned connection ID.
-     * @return Details for the requested client connection.
+     * @return Details for the requested client connection, or std::nullopt
+     *         when no connection has the ID.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the requested connection does not exist; the caller lacks
-     *         read-servers or manage-servers permission; or the request fails.
+     *         the caller lacks read-servers or manage-servers permission; or
+     *         the request fails.
      */
-    ClientInfoDetails GetClient(std::uint32_t client_id);
+    std::optional<ClientInfoDetails> GetClient(std::uint32_t client_id);
 
     /**
      * @brief Lists client connections currently known to the server.

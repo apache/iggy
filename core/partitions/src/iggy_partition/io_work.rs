@@ -19,15 +19,18 @@ use super::{
     CommitPhase, CommitStep, IggyPartition, JournaledMessages, MaterializationPhase,
     MaterializationStep, NoAckPhase, NoAckStep, PartitionShutdownPhase, PendingCheckpoint,
     PendingPartitionTransition, QuarantinePhase, SuperblockIntent, deferred_view_order,
-    prepare_is_placed,
+    prepare_is_linked, prepare_is_placed,
 };
 use crate::PartitionsConfig;
+use crate::migration_import::mark_import_resumption;
 use crate::placed_read::prepare_allocation;
 use crate::poll_plan::PartitionDirResolution;
 use crate::state_transfer::{PartitionTransferUnavailable, TransferPlanSlot};
 use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
+use consensus::Consensus;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError};
+use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -36,16 +39,36 @@ use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-use consensus::Consensus;
-use journal::Journal;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// How long a primary transfer waits for the prepares in the pipeline to
 /// commit. The transfer refuses new requests meanwhile, and a starved primary
 /// commits late. Past the wait, the view change leaves the prepares to the next
 /// primary, as a failover does, and a client sends the same request there.
 const PRIMARY_TRANSFER_PIPELINE_WAIT: Duration = Duration::from_millis(500);
+
+/// Why a deferred primary transfer ends without a view change.
+#[derive(Debug, Clone, Copy)]
+pub enum TransferCancel {
+    /// The shard asked for it.
+    Requested,
+    /// A view frame waits for the history writes to drain.
+    ViewFrame,
+    /// A view change cuts the log of this replica.
+    ViewTruncation,
+    /// The grant expired, or the partition no longer matches it.
+    NotCurrent,
+    /// The link to the target went down.
+    TargetDown,
+    /// The partition drains for a replica move, or the cut of one is open.
+    MoveDrain,
+    /// The I/O work of the partition failed.
+    IoFailure,
+    /// A state transfer replaces the history of this replica.
+    StateInstall,
+    /// The partition goes into quarantine.
+    Quarantine,
+}
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -60,7 +83,7 @@ where
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
         }
-        if self.linked {
+        if self.linked || (self.migration_import && prepare_is_linked(&message)) {
             return self.append_linked_messages(message).await;
         }
 
@@ -85,9 +108,16 @@ where
         if !self.holds_batches_of(prepare_is_placed(&message)) {
             return Err(IggyError::CannotAppendMessage);
         }
-        let (message, batch, batch_messages_count) =
-            stamp_prepare_for_persistence(message, dirty_offset, batch_timestamp)
-                .map_err(|_| IggyError::CannotAppendMessage)?;
+        let resumes_at = self.import_fence_resumes_at(dirty_offset);
+        let (mut message, mut batch, batch_messages_count) = stamp_prepare_for_persistence(
+            message,
+            resumes_at.unwrap_or(dirty_offset),
+            batch_timestamp,
+        )
+        .map_err(|_| IggyError::CannotAppendMessage)?;
+        if resumes_at.is_some() {
+            batch = mark_import_resumption(&mut message, dirty_offset)?;
+        }
 
         debug_assert_eq!(batch.message_count, batch_messages_count);
         self.append_stamped_messages(message, batch).await
@@ -240,7 +270,11 @@ where
     pub fn defer_primary_transfer(&mut self, request: crate::PreparedPrimaryTransfer) -> bool {
         if self.transition.is_some()
             || !self.deferred_views.is_empty()
-            || !self.primary_transfer_is_current(&request)
+            || self.primary_transfer_refusal(&request).is_some()
+            // A cut journaled above the commit point was proposed in a
+            // drain, which each lane turn checks, so only a grant scans the
+            // journal for one.
+            || self.open_cut().is_some()
         {
             return false;
         }
@@ -255,6 +289,30 @@ where
         true
     }
 
+    /// Only the pump can cancel the receiver. Keep its lease until even
+    /// detached reads and writes have stopped using the partition files.
+    pub fn cancel_retired_transfer(&mut self) {
+        if !self.io_active.is_retiring() {
+            return;
+        }
+        self.transfer_rearm = None;
+        if self.io_active.has_work() {
+            if let Some(session) = self.transfer_mut() {
+                session.scan = None;
+                session.spill = None;
+                session.seed = None;
+            }
+            return;
+        }
+        self.transfer = None;
+        if matches!(
+            self.transition,
+            Some(PendingPartitionTransition::Install(_))
+        ) {
+            self.transition = None;
+        }
+    }
+
     /// Whether a deferred primary transfer still waits for its drain.
     #[must_use]
     pub const fn primary_transfer_pending(&self) -> bool {
@@ -264,8 +322,25 @@ where
         )
     }
 
-    fn primary_transfer_is_current(&self, request: &crate::PreparedPrimaryTransfer) -> bool {
-        request.is_active_at(self.consensus.message_bus().monotonic_now())
+    /// Whether this primary refuses a transfer only until it applies the start
+    /// of its view and commits up to its recovery barrier, as a new primary
+    /// does once a write quorum acknowledges those ops.
+    #[must_use]
+    pub fn view_start_refuses_transfer(&self) -> bool {
+        self.consensus.is_primary()
+            && self.consensus.is_normal()
+            && !self.consensus.has_ceded_primaryship()
+            && (!self.consensus.applied_view_start()
+                || self.consensus.commit_max() < self.consensus.recovery_barrier())
+    }
+
+    /// Why the partition refuses the transfer of `request` now, `None` while
+    /// it can start.
+    fn primary_transfer_refusal(
+        &self,
+        request: &crate::PreparedPrimaryTransfer,
+    ) -> Option<TransferCancel> {
+        let current = request.is_active_at(self.consensus.message_bus().monotonic_now())
             && request.created_revision == self.created_revision()
             // A grant computed before a move names a view of the old voter set.
             && request.configuration_epoch == self.consensus.configuration_epoch()
@@ -282,21 +357,102 @@ where
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()
             && !self.consensus.view_log_unproven()
+            // The same proofs `request_primary_transfer` needs, so the drain
+            // never starts for a grant the election would refuse: a newer view,
+            // an unapplied view start or a commit short of the recovery barrier.
+            && !self.consensus.has_observed_newer_view()
+            && self.consensus.applied_view_start()
+            && self.consensus.commit_max() >= self.consensus.recovery_barrier()
             && self.fatal.is_none()
             && !self.materialization_missing
             && !self.io_active.is_retiring()
-            && !self.is_shutting_down()
+            && !self.is_shutting_down();
+        if !current {
+            return Some(TransferCancel::NotCurrent);
+        }
+        // The view the transfer would enter must not overflow the view counter.
+        let view = self.consensus.view();
+        let primary = self.consensus.primary_index(view);
+        let view_overflows =
+            self.consensus
+                .members()
+                .member(request.target)
+                .is_some_and(|target| {
+                    let replicas = u32::from(self.consensus.replica_count());
+                    let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
+                    view.checked_add(distance).is_none()
+                });
+        if view_overflows {
+            return Some(TransferCancel::NotCurrent);
+        }
+        // A view change aimed at a node that went away holds the group until
+        // its status timeout, so the drain ends at once instead.
+        if !self.consensus.message_bus().replica_is_up(request.target) {
+            return Some(TransferCancel::TargetDown);
+        }
+        // A transfer would end the drain or the cut of a move early, and the
+        // next primary would start the staging of the move again.
+        if self.handover_drain.is_some()
+            || self
+                .handover()
+                .is_some_and(|handover| handover.open_cut().is_some())
+        {
+            return Some(TransferCancel::MoveDrain);
+        }
+        None
     }
 
-    pub(crate) fn cancel_primary_transfer(&mut self) {
+    /// Cancels the deferred primary transfer if it is still `request`, so a
+    /// grant deferred after it keeps its drain. Returns whether it did.
+    pub fn cancel_primary_transfer_of(&mut self, request: &crate::PreparedPrimaryTransfer) -> bool {
+        if !matches!(
+            &self.transition,
+            Some(PendingPartitionTransition::PrimaryTransfer { request: pending, .. })
+                if **pending == *request
+        ) {
+            return false;
+        }
+        self.cancel_primary_transfer(TransferCancel::Requested);
+        true
+    }
+
+    pub(crate) fn cancel_primary_transfer(&mut self, cause: TransferCancel) {
+        let Some(PendingPartitionTransition::PrimaryTransfer { request, drain, .. }) =
+            self.transition.take_if(|transition| {
+                matches!(
+                    transition,
+                    PendingPartitionTransition::PrimaryTransfer { .. }
+                )
+            })
+        else {
+            return;
+        };
+        debug!(
+            target: "partitions::iggy_partition",
+            namespace_raw = self.namespace().inner(),
+            created_revision = request.created_revision,
+            previous_view = request.expected_view,
+            target = request.target,
+            ?cause,
+            "cancelled a deferred primary transfer"
+        );
+        if let (Some(persistence), Some(drain)) = (&self.persistence, drain) {
+            persistence.finish_drain(&drain);
+        }
+        self.notify_io();
+    }
+
+    /// Both incoming votes and outgoing actions name members of the old epoch.
+    pub(crate) fn drop_old_epoch_views(&mut self) {
+        *self.pending_wire_actions.get_mut() = None;
+        self.deferred_views.clear();
         if !matches!(
             self.transition,
-            Some(PendingPartitionTransition::PrimaryTransfer { .. })
+            Some(PendingPartitionTransition::View { .. })
         ) {
             return;
         }
-        if let Some(PendingPartitionTransition::PrimaryTransfer { drain, .. }) =
-            self.transition.take()
+        if let Some(PendingPartitionTransition::View { drain }) = self.transition.take()
             && let (Some(persistence), Some(drain)) = (&self.persistence, drain)
         {
             persistence.finish_drain(&drain);
@@ -312,7 +468,7 @@ where
         if sender >= self.consensus.replica_count() {
             return;
         }
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(TransferCancel::ViewFrame);
         if let Some(pending) = self.deferred_views.iter_mut().find(|pending| {
             deferred_view_order(pending).is_some_and(|(_, pending_phase, pending_sender)| {
                 pending_phase == phase && pending_sender == sender
@@ -345,7 +501,7 @@ where
         actions: Vec<consensus::VsrAction>,
         peer: Option<u8>,
     ) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(TransferCancel::ViewTruncation);
         self.transition = Some(PendingPartitionTransition::Truncate {
             ops,
             drain: None,
@@ -395,7 +551,7 @@ where
         let step = match self.resume_io_inner(config).await {
             Ok(step) => step,
             Err(error) => {
-                self.cancel_primary_transfer();
+                self.cancel_primary_transfer(TransferCancel::IoFailure);
                 self.fail_io_work(&error, false);
                 if self.maintenance.shutdown.is_some() {
                     self.maintenance.shutdown = Some(PartitionShutdownPhase::Complete);
@@ -414,9 +570,9 @@ where
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
-            && !self.primary_transfer_is_current(request)
+            && let Some(cause) = self.primary_transfer_refusal(request)
         {
-            self.cancel_primary_transfer();
+            self.cancel_primary_transfer(cause);
         }
         if self.transition.is_none() && !self.deferred_views.is_empty() {
             self.transition = Some(PendingPartitionTransition::View { drain: None });
@@ -438,6 +594,9 @@ where
                     return self.io_plan(crate::PartitionIoContinuation::Superblock);
                 }
                 return Ok(self.drive_quarantine_io().await);
+            }
+            if !self.io_active.has_work() && !self.io_active.is_deleting() {
+                self.finish_shutdown_without_flush();
             }
             return Ok(crate::PartitionIoStep::Pending);
         }
@@ -502,8 +661,7 @@ where
         if has_pending_wire_actions && self.persist_superblock_if_needed().await {
             let pending = self.pending_wire_actions.borrow_mut().take();
             if let Some(pending) = pending
-                && pending.view == self.consensus.view()
-                && pending.log_view == self.consensus.log_view()
+                && pending.matches(&self.consensus)
             {
                 return Ok(crate::PartitionIoStep::WireActions(pending.actions));
             }
@@ -518,7 +676,7 @@ where
                 CommitStep::Pending => Ok(crate::PartitionIoStep::Pending),
                 CommitStep::Ready => self.io_plan(crate::PartitionIoContinuation::Commit),
                 CommitStep::Publish => {
-                    self.finish_pending_commit().await;
+                    self.finish_pending_commit(config).await;
                     Ok(crate::PartitionIoStep::Progress)
                 }
             };
@@ -1404,7 +1562,7 @@ where
         match self.drain_wal_for_shutdown() {
             None => return,
             Some(Err(error)) => {
-                warn!(target: "partitions::iggy_partition", %error, "fatal partition could not drain its WAL on shutdown");
+                warn!(target: "partitions::iggy_partition", %error, "partition could not drain its WAL on shutdown");
             }
             Some(Ok(())) => {}
         }
@@ -1473,7 +1631,7 @@ where
         true
     }
 
-    pub(super) async fn finish_pending_commit(&mut self) {
+    pub(super) async fn finish_pending_commit(&mut self, config: &PartitionsConfig) {
         if let Some(committed) = self.publish_pending_commit() {
             let committed_count = committed.len();
             self.deliver_commit_replies(committed).await;
@@ -1481,6 +1639,60 @@ where
             self.drain_request_queue_into_prepares(committed_count)
                 .await;
         }
+        self.flush_held_by_checkpoint(config).await;
+    }
+
+    /// Runs the flush that a commit left for the end of the checkpoint, since
+    /// no later commit may come to find it due. The I/O lane runs it where
+    /// there is one.
+    pub(super) async fn flush_held_by_checkpoint(&mut self, config: &PartitionsConfig) {
+        if self.has_io_dispatcher() {
+            self.schedule_held_flush();
+            return;
+        }
+        let Some(through) = self.take_held_flush() else {
+            return;
+        };
+        match self.commit_messages_inner(config, true, through).await {
+            Ok(true) => {}
+            Ok(false) => self.maintenance.flush_after_checkpoint = Some(through),
+            Err(error) => {
+                warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), %error, "flush after a checkpoint failed");
+                self.fence_flush_failure();
+            }
+        }
+    }
+
+    /// Hands a held flush to the I/O lane. The shard tick calls this too,
+    /// because a full inbox drops the notice that the checkpoint ended.
+    pub(super) fn schedule_held_flush(&mut self) {
+        if self.has_io_dispatcher()
+            && let Some(through) = self.take_held_flush()
+        {
+            self.defer_flush(through);
+            self.notify_io();
+        }
+    }
+
+    /// The op to flush through, once neither a checkpoint nor a commit is in
+    /// the way. `None` as well when another flush covered it meanwhile, and
+    /// during an install, which takes the segments away before the journal.
+    fn take_held_flush(&mut self) -> Option<u64> {
+        // Through the shared borrow, since a mutable one boxes idle state.
+        let through = self.maintenance.flush_after_checkpoint?;
+        if self.fatal.is_some()
+            || matches!(
+                self.transition,
+                Some(PendingPartitionTransition::Install(_))
+            )
+            || self.pending_commit.is_some()
+            || self.persistence_checkpoint_pending()
+        {
+            return None;
+        }
+        self.maintenance.flush_after_checkpoint = None;
+        // The shutdown flushes on its own.
+        (!self.is_shutting_down() && self.materializable_prefix_len(through) > 0).then_some(through)
     }
 
     pub(crate) fn invalidate_workerless_offset_files(&self) {
@@ -1535,6 +1747,13 @@ where
                 operation: Some(Operation::SendMessages),
             });
         }
+    }
+
+    /// Whether this partition is backed by an on-disk directory rather than
+    /// purely in-memory storage.
+    #[must_use]
+    pub const fn has_partition_dir(&self) -> bool {
+        self.partition_dir.is_some()
     }
 
     pub(crate) fn partition_dir(&self) -> Option<String> {

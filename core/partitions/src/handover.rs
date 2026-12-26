@@ -24,12 +24,15 @@
 //! target primary commits a [`GroupConfirm`], the first command of the
 //! target configuration.
 
-use std::fmt;
-use std::time::{Duration, Instant};
-
+use crate::state_machine::{
+    Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
+    PartitionStateMachine,
+};
+use crate::{IggyPartition, SegmentLocation};
+use consensus::le_cursor::LeCursor;
 use consensus::{
-    ConfigurationEpoch, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX, ReplicaSet,
-    Sequencer,
+    ConfigurationEpoch, Consensus, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX,
+    ReplicaSet, Sequencer,
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
@@ -37,12 +40,8 @@ use iggy_common::StorageIncarnation;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-
-use crate::state_machine::{
-    Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
-    PartitionStateMachine,
-};
-use crate::{IggyPartition, SegmentLocation};
+use std::fmt;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +55,9 @@ pub const CUT_GROUP: CommandKind = CommandKind(10);
 /// The command kind of a [`GroupConfirm`], stable within a storage format.
 pub const CONFIRM_GROUP: CommandKind = CommandKind(11);
 
+/// The command kind of a [`GroupAbandon`], stable within a storage format.
+pub const ABANDON_MOVE: CommandKind = CommandKind(16);
+
 /// How long the source primary waits for accepted work to settle before it
 /// gives up a drain and admits writes again.
 pub const HANDOVER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
@@ -66,6 +68,15 @@ const CUT_FIXED_SIZE: usize = 3 * size_of::<u64>() + 2;
 const CUT_MEMBER_SIZE: usize = 1 + size_of::<u128>();
 /// `authorized_op u64 | target_epoch u64`, little-endian.
 pub const CONFIRM_PAYLOAD_SIZE: usize = 2 * size_of::<u64>();
+/// Authorization, source epoch, namespace, incarnation and target digest.
+pub const ABANDON_PAYLOAD_SIZE: usize = 4 * size_of::<u64>() + size_of::<u128>();
+const APPLIED_ABANDON_SIZE: usize = ABANDON_PAYLOAD_SIZE + size_of::<u64>() + size_of::<u128>();
+const CUT_PROOF_SIZE: usize = size_of::<u32>() + size_of::<u128>();
+const SNAPSHOT_FLAG_CUT_PROOF: u8 = 0x08;
+/// Snapshot flag bit indicating an extended handover snapshot with abandonment records.
+const SNAPSHOT_FLAG_EXTENDED: u8 = 0x04;
+/// Snapshot flag bit indicating the recorded cut is confirmed.
+const SNAPSHOT_FLAG_CONFIRMED: u8 = 0x01;
 
 /// The last command of a source configuration. No op of the source group
 /// follows it, and the target configuration starts from it.
@@ -215,6 +226,65 @@ impl TryFrom<&[u8]> for GroupConfirm {
     }
 }
 
+/// An explicit abandonment of an authorized move in the source group's log.
+/// Mutually exclusive with [`GroupCut`] for the same `authorized_op`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupAbandon {
+    /// Metadata authorization of the move.
+    pub authorized_op: u64,
+    /// Epoch of the source voters deciding this request.
+    pub source_epoch: ConfigurationEpoch,
+    /// Partition to which this decision applies.
+    pub namespace: u64,
+    /// Partition creation revision.
+    pub incarnation: u64,
+    /// Digest of the ordered target disks, epoch and first primary.
+    pub target_digest: u128,
+}
+
+impl GroupAbandon {
+    /// Encode the decision for the source log.
+    #[must_use]
+    pub fn encode(&self) -> [u8; ABANDON_PAYLOAD_SIZE] {
+        let mut payload = [0; ABANDON_PAYLOAD_SIZE];
+        for (slot, value) in payload[..32].as_chunks_mut::<8>().0.iter_mut().zip([
+            self.authorized_op,
+            u64::from(self.source_epoch),
+            self.namespace,
+            self.incarnation,
+        ]) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        payload[32..].copy_from_slice(&self.target_digest.to_le_bytes());
+        payload
+    }
+}
+
+impl TryFrom<&[u8]> for GroupAbandon {
+    type Error = HandoverDecodeError;
+
+    fn try_from(payload: &[u8]) -> Result<Self, Self::Error> {
+        let malformed = HandoverDecodeError {
+            kind: ABANDON_MOVE,
+            length: payload.len(),
+        };
+        let payload: &[u8; ABANDON_PAYLOAD_SIZE] = payload.try_into().map_err(|_| malformed)?;
+        let read =
+            |at: usize| u64::from_le_bytes(payload[at..at + 8].try_into().unwrap_or_default());
+        let target_digest = u128::from_le_bytes(payload[32..].try_into().map_err(|_| malformed)?);
+        if read(0) == 0 || target_digest == 0 {
+            return Err(malformed);
+        }
+        Ok(Self {
+            authorized_op: read(0),
+            source_epoch: ConfigurationEpoch::from(read(8)),
+            namespace: read(16),
+            incarnation: read(24),
+            target_digest,
+        })
+    }
+}
+
 /// A handover command payload that does not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandoverDecodeError {
@@ -280,13 +350,26 @@ pub struct AppliedCut {
     pub cut: GroupCut,
 }
 
-/// Which configuration the group's committed history runs in, and the cut
-/// that ends it while a move is open.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// An abandonment the source group committed, with the op it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedAbandon {
+    /// The op of the source group's log that holds the abandonment.
+    pub op: u64,
+    /// The abandonment as its command carried it.
+    pub abandon: GroupAbandon,
+    /// Checksum of the committed prepare, retained after log compaction.
+    pub checksum: u128,
+}
+
+/// Which configuration the group's committed history runs in, the cut
+/// that ends it while a move is open, and durable move-abandonment fences.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Handover {
     epoch: ConfigurationEpoch,
     cut: Option<AppliedCut>,
     confirmed: bool,
+    abandoned: Option<AppliedAbandon>,
+    cut_proof: Option<(u128, u32)>,
 }
 
 impl Handover {
@@ -314,6 +397,24 @@ impl Handover {
     pub fn confirmed_cut(&self) -> Option<AppliedCut> {
         self.cut.filter(|_| self.confirmed)
     }
+
+    /// The committed abandonment for `authorized_op`, if this group abandoned it.
+    #[must_use]
+    pub fn abandoned_move(&self, authorized_op: u64) -> Option<AppliedAbandon> {
+        self.abandoned
+            .filter(|applied| applied.abandon.authorized_op == authorized_op)
+    }
+
+    fn accepts(&self, authorized_op: u64) -> bool {
+        authorized_op != 0
+            && self.open_cut().is_none()
+            && self
+                .cut
+                .is_none_or(|record| record.cut.authorized_op < authorized_op)
+            && self
+                .abandoned
+                .is_none_or(|record| record.abandon.authorized_op < authorized_op)
+    }
 }
 
 impl PartitionStateMachine for Handover {
@@ -322,7 +423,7 @@ impl PartitionStateMachine for Handover {
     }
 
     fn command_kinds(&self) -> &[CommandKind] {
-        &[CUT_GROUP, CONFIRM_GROUP]
+        &[CUT_GROUP, CONFIRM_GROUP, ABANDON_MOVE]
     }
 
     fn apply(&mut self, op: u64, command: MachineCommand<'_>) -> Applied {
@@ -330,12 +431,17 @@ impl PartitionStateMachine for Handover {
             let Ok(cut) = GroupCut::try_from(command.payload) else {
                 return Applied::Refused;
             };
-            if self.open_cut().is_some() || cut.source_epoch != self.epoch {
+            if cut.source_epoch != self.epoch || !self.accepts(cut.authorized_op) {
                 return Applied::Refused;
             }
             self.cut = Some(AppliedCut { op, cut });
             self.confirmed = false;
+            self.cut_proof = None;
+            self.abandoned = None;
             return Applied::Changed;
+        }
+        if command.kind != CONFIRM_GROUP {
+            return Applied::Refused;
         }
         let Ok(confirm) = GroupConfirm::try_from(command.payload) else {
             return Applied::Refused;
@@ -350,16 +456,51 @@ impl PartitionStateMachine for Handover {
         }
     }
 
+    fn apply_prepared(&mut self, header: &PrepareHeader, command: MachineCommand<'_>) -> Applied {
+        if header.op == 0
+            || header.checksum == 0
+            || header.operation != Operation::StateMachineCommand
+        {
+            return Applied::Refused;
+        }
+        if command.kind == ABANDON_MOVE {
+            let Ok(abandon) = GroupAbandon::try_from(command.payload) else {
+                return Applied::Refused;
+            };
+            if abandon.namespace != header.group
+                || abandon.incarnation != header.partition_incarnation
+                || u64::from(abandon.source_epoch) != header.configuration_epoch
+                || abandon.source_epoch != self.epoch
+                || !self.accepts(abandon.authorized_op)
+            {
+                return Applied::Refused;
+            }
+            self.abandoned = Some(AppliedAbandon {
+                op: header.op,
+                abandon,
+                checksum: header.checksum,
+            });
+            return Applied::Changed;
+        }
+        let outcome = self.apply(header.op, command);
+        if outcome == Applied::Changed && command.kind == CUT_GROUP {
+            self.cut_proof = Some((header.checksum, header.view));
+        }
+        outcome
+    }
+
     fn snapshot_size(&self) -> usize {
         if !self.holds_state() {
             return 0;
         }
+        let cut_size = self
+            .cut
+            .map_or(0, |record| size_of::<u64>() + record.cut.encoded_size());
         size_of::<u64>()
             + 1
-            + self
-                .cut
-                .as_ref()
-                .map_or(0, |applied| size_of::<u64>() + applied.cut.encoded_size())
+            + cut_size
+            + usize::from(self.abandoned.is_some()) * APPLIED_ABANDON_SIZE
+            + usize::from(self.cut_proof.is_some()) * CUT_PROOF_SIZE
     }
 
     fn snapshot_into(&self, out: &mut Vec<u8>) {
@@ -367,44 +508,112 @@ impl PartitionStateMachine for Handover {
             return;
         }
         out.extend_from_slice(&u64::from(self.epoch).to_le_bytes());
-        out.push(u8::from(self.confirmed));
-        if let Some(applied) = &self.cut {
-            out.extend_from_slice(&applied.op.to_le_bytes());
-            out.extend_from_slice(&applied.cut.encode());
+        let flags = u8::from(self.confirmed)
+            | if self.abandoned.is_some() {
+                SNAPSHOT_FLAG_EXTENDED
+            } else {
+                0
+            }
+            | if self.cut_proof.is_some() {
+                SNAPSHOT_FLAG_CUT_PROOF
+            } else {
+                0
+            };
+        out.push(flags);
+        if let Some(record) = self.abandoned {
+            out.extend_from_slice(&record.op.to_le_bytes());
+            out.extend_from_slice(&record.checksum.to_le_bytes());
+            out.extend_from_slice(&record.abandon.encode());
+        }
+        if let Some((checksum, view)) = self.cut_proof {
+            out.extend_from_slice(&checksum.to_le_bytes());
+            out.extend_from_slice(&view.to_le_bytes());
+        }
+        if let Some(record) = self.cut {
+            out.extend_from_slice(&record.op.to_le_bytes());
+            out.extend_from_slice(&record.cut.encode());
         }
     }
 
     fn holds_state(&self) -> bool {
-        self.epoch != ConfigurationEpoch::STATIC || self.cut.is_some()
+        self.epoch != ConfigurationEpoch::STATIC || self.cut.is_some() || self.abandoned.is_some()
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), MachineRestoreError> {
-        let malformed = MachineRestoreError {
-            reason: "a handover snapshot holds an epoch, a confirmation flag and an optional cut",
-        };
         if snapshot.is_empty() {
-            *self = Self::default();
+            self.reset();
             return Ok(());
         }
-        let (epoch, rest) = snapshot.split_first_chunk::<8>().ok_or(malformed)?;
-        let (confirmed, rest) = rest.split_first().ok_or(malformed)?;
-        let cut = match rest {
-            [] => None,
-            rest => {
-                let (op, cut) = rest.split_first_chunk::<8>().ok_or(malformed)?;
-                Some(AppliedCut {
-                    op: u64::from_le_bytes(*op),
-                    cut: GroupCut::try_from(cut).map_err(|_| malformed)?,
-                })
-            }
+        let malformed = MachineRestoreError {
+            reason: "invalid handover decision or epoch",
         };
-        if *confirmed > 1 || (cut.is_none() && *confirmed == 1) {
+        let mut reader = LeCursor::new(snapshot);
+        let epoch = ConfigurationEpoch::from(reader.u64().map_err(|_| malformed)?);
+        let flags = reader.u8().map_err(|_| malformed)?;
+        if flags & !(SNAPSHOT_FLAG_CONFIRMED | SNAPSHOT_FLAG_EXTENDED | SNAPSHOT_FLAG_CUT_PROOF)
+            != 0
+        {
             return Err(malformed);
         }
+        let confirmed = flags & SNAPSHOT_FLAG_CONFIRMED != 0;
+        let abandoned = if flags & SNAPSHOT_FLAG_EXTENDED != 0 {
+            let op = reader.u64().map_err(|_| malformed)?;
+            let checksum = reader.u128().map_err(|_| malformed)?;
+            let abandon =
+                GroupAbandon::try_from(reader.take(ABANDON_PAYLOAD_SIZE).map_err(|_| malformed)?)
+                    .map_err(|_| malformed)?;
+            if op == 0 || checksum == 0 || abandon.source_epoch != epoch {
+                return Err(malformed);
+            }
+            Some(AppliedAbandon {
+                op,
+                abandon,
+                checksum,
+            })
+        } else {
+            None
+        };
+        let cut_proof = if flags & SNAPSHOT_FLAG_CUT_PROOF != 0 {
+            let checksum = reader.u128().map_err(|_| malformed)?;
+            if checksum == 0 {
+                return Err(malformed);
+            }
+            Some((checksum, reader.u32().map_err(|_| malformed)?))
+        } else {
+            None
+        };
+        let cut = if reader.remaining().is_empty() {
+            if confirmed || cut_proof.is_some() {
+                return Err(malformed);
+            }
+            None
+        } else {
+            let op = reader.u64().map_err(|_| malformed)?;
+            let cut = GroupCut::try_from(reader.remaining()).map_err(|_| malformed)?;
+            let installed = if confirmed {
+                cut.target.epoch()
+            } else {
+                cut.source_epoch
+            };
+            if op == 0
+                || cut.authorized_op == 0
+                || epoch != installed
+                || abandoned.is_some_and(|record| {
+                    !confirmed
+                        || record.op <= op
+                        || record.abandon.authorized_op <= cut.authorized_op
+                })
+            {
+                return Err(malformed);
+            }
+            Some(AppliedCut { op, cut })
+        };
         *self = Self {
-            epoch: ConfigurationEpoch::from(u64::from_le_bytes(*epoch)),
+            epoch,
             cut,
-            confirmed: *confirmed == 1,
+            confirmed,
+            abandoned,
+            cut_proof,
         };
         Ok(())
     }
@@ -447,14 +656,54 @@ where
             })
     }
 
-    /// The latest committed cut with the header of its prepare, which carries
-    /// the checksum and view a report names. `None` when the journal no
-    /// longer holds the prepare, as after a state transfer.
+    /// Whether [`Self::open_cut`] would find a cut, without decoding the one
+    /// it finds or collecting the uncommitted ops it scans. A send asks it on
+    /// every pass, where the allocation of the full scan would show.
     #[must_use]
-    pub fn committed_cut(&self) -> Option<(AppliedCut, PrepareHeader)> {
-        let applied = self.handover()?.last_cut()?;
-        let header = self.log.journal().inner.header_by_op(applied.op)?;
-        Some((applied, header))
+    pub(crate) fn has_open_cut(&self) -> bool {
+        if self
+            .handover()
+            .is_some_and(|handover| handover.open_cut().is_some())
+        {
+            return true;
+        }
+        let matches = |body: &[u8]| {
+            MachineCommand::decode(body).is_ok_and(|command| {
+                command.kind == CUT_GROUP && GroupCut::try_from(command.payload).is_ok()
+            })
+        };
+        self.log
+            .journal()
+            .inner
+            .any_command(self.consensus().commit_min().saturating_add(1), matches)
+    }
+
+    /// Return the operation and its authenticated checksum and view across checkpoint installation.
+    #[must_use]
+    pub fn committed_cut(&self) -> Option<(AppliedCut, u128, u32)> {
+        let handover = self.handover()?;
+        let applied = handover.last_cut()?;
+        let (checksum, view) = handover.cut_proof.or_else(|| {
+            let header = self.log.journal().inner.header_by_op(applied.op)?;
+            Some((header.checksum, header.view))
+        })?;
+        Some((applied, checksum, view))
+    }
+
+    /// Whether a restarted copy would still prove the committed cut. This is
+    /// what an ack of the cut promises, but a copy can apply the cut before
+    /// it acks it.
+    #[must_use]
+    pub fn cut_survives_restart(&self) -> bool {
+        self.wal_keeps_log_view()
+            && self
+                .handover()
+                .and_then(Handover::open_cut)
+                .is_some_and(|cut| {
+                    self.persistence
+                        .as_ref()
+                        .is_none_or(|wal| wal.is_durable_through(cut.op))
+                })
     }
 
     /// Advance the commit point to `cut_op` unless an op this copy journaled
@@ -482,7 +731,7 @@ where
         &self,
         message: &Message<RoutedRequestHeader>,
     ) -> Option<&'static str> {
-        let _: &Handover = self.handover()?;
+        let handover = self.handover()?;
         let command = (message.header().operation == Operation::StateMachineCommand)
             .then(|| MachineCommand::decode(message.body()).ok())
             .flatten();
@@ -497,7 +746,26 @@ where
             }
             return Some("partition group sealed its configuration for a move");
         }
+        if let Some(command) = command
+            && command.kind == ABANDON_MOVE
+        {
+            let accepted = GroupAbandon::try_from(command.payload).is_ok_and(|abandon| {
+                abandon.namespace == self.consensus().group()
+                    && abandon.incarnation == self.created_revision()
+                    && abandon.source_epoch == epoch
+                    && handover.accepts(abandon.authorized_op)
+            });
+            return (!accepted).then_some("invalid or obsolete move cancellation");
+        }
         let cuts = command.is_some_and(|command| command.kind == CUT_GROUP);
+        if let Some(command) = command
+            && cuts
+            && GroupCut::try_from(command.payload)
+                .ok()
+                .is_none_or(|cut| cut.source_epoch != epoch || !handover.accepts(cut.authorized_op))
+        {
+            return Some("invalid or obsolete partition cut");
+        }
         match (self.handover_drain, cuts) {
             (Some(_), false) => Some("partition group drains for a move"),
             (Some(deadline), true)
@@ -527,6 +795,17 @@ where
     #[must_use]
     pub const fn handover_drain_deadline(&self) -> Option<Instant> {
         self.handover_drain
+    }
+
+    /// Whether this primary refuses a transfer of its primary only until its
+    /// move goes on: the drain runs, or the cut is open.
+    #[must_use]
+    pub fn move_refuses_transfer(&self) -> bool {
+        let consensus = self.consensus();
+        consensus.is_primary()
+            && consensus.is_normal()
+            && !consensus.has_ceded_primaryship()
+            && (self.handover_drain.is_some() || self.open_cut().is_some())
     }
 
     /// # Errors
@@ -587,23 +866,26 @@ where
             })
     }
 
-    /// Records that learner `node` was served this group's history through `op`.
+    /// Whether this copy is a sealed source, see [`Self::sealed_source`], that
+    /// the target of its cut leaves out, so it never leads the partition again.
+    #[must_use]
+    pub fn sealed_source_left_out(&self) -> bool {
+        let own = self.consensus().node_id();
+        self.sealed_source()
+            && self
+                .handover()
+                .and_then(Handover::open_cut)
+                .is_some_and(|open| open.cut.target.members().member(own).is_none())
+    }
+
+    /// Records the applied prefix that learner `node` confirmed.
     pub fn note_staged(&self, node: u8, op: u64) {
         let mut staged = self.staged_learners.borrow_mut();
         let through = staged.get_or_insert_default().entry(node).or_default();
         *through = (*through).max(op);
     }
 
-    /// Records that learner `node` took this group's view. The view carries no
-    /// op, so it is all the committed history only while nothing is committed.
-    pub fn note_view_served(&self, node: u8) {
-        if self.consensus().commit_min() == 0 {
-            self.note_staged(node, 0);
-        }
-    }
-
-    /// Whether learner `node` was served the committed history of this group
-    /// up to at most `lag` ops.
+    /// An empty prefix only confirms an empty group, even within the lag.
     #[must_use]
     pub fn learner_staged(&self, node: u8, lag: u64) -> bool {
         let commit = self.consensus().commit_min();
@@ -611,7 +893,9 @@ where
             .borrow()
             .as_ref()
             .and_then(|staged| staged.get(&node))
-            .is_some_and(|through| through.saturating_add(lag) >= commit)
+            .is_some_and(|through| {
+                commit == 0 || (*through > 0 && through.saturating_add(lag) >= commit)
+            })
     }
 
     /// Forgets the progress of every node `stages` no longer names.
@@ -659,6 +943,19 @@ where
     ) -> Result<Message<RoutedRequestHeader>, CommandEncodeError> {
         self.command_request(CONFIRM_GROUP, &cut.confirm().encode(), request)
     }
+
+    /// A request committing the explicit abandonment of a move in the source
+    /// partition log.
+    ///
+    /// # Errors
+    /// As [`Self::cut_request`].
+    pub fn abandon_request(
+        &self,
+        abandon: &GroupAbandon,
+        request: u64,
+    ) -> Result<Message<RoutedRequestHeader>, CommandEncodeError> {
+        self.command_request(ABANDON_MOVE, &abandon.encode(), request)
+    }
 }
 
 impl<B, SB> IggyPartition<B, SB>
@@ -669,7 +966,11 @@ where
     /// Enter the target of the cut this replica committed, at `target_view`,
     /// the first view of the target that metadata recorded with the cut.
     /// The caller persists the superblock before the replica votes, as for
-    /// any view change.
+    /// any view change. Entry drops what the replica holds for the source:
+    /// the view-change frames that wait for history writes, which count the
+    /// source's views and members, the object store work it began as a
+    /// source primary, whose view can have the number of the target view,
+    /// and the transfers it serves, which name their peers as the source does.
     ///
     /// # Errors
     /// If no cut is open, this replica already left the source, or consensus
@@ -688,8 +989,12 @@ where
         }
         self.consensus_mut()
             .enter_configuration(open.cut.target, target_view)?;
+        self.drop_old_epoch_views();
+        self.drop_tier_work_of_view();
+        self.drop_served_transfers();
         // The open cut seals the group until its confirmation, so the drain is over.
         self.end_handover_drain();
+        self.publish_poll_visibility();
         Ok(open.cut)
     }
 }

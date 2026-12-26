@@ -140,6 +140,18 @@ pub trait MessageClient {
     /// message durability also requires recoverable stable-storage copies on
     /// the quorum.
     ///
+    /// When the free space on the data disk of the partition primary, minus the
+    /// space the batch needs, would be below `[node] free_space_reserve`, the
+    /// primary refuses the batch with `FreeSpaceReserveReached` (4109), and the
+    /// partition commits nothing of it. A topic in the `geo` mode stores the
+    /// batch in the object store before this check, so an origin recovery with
+    /// `[geo] recover_unproven` can take back the refused batch and its resend.
+    /// Binary clients send it again to the same primary until
+    /// the request deadline, and then return that error. HTTP clients send it
+    /// again only when the 507 answer carries 4109, until a 30-second budget
+    /// ends. They report any other 507 as `TransientNotCommitted` (57), because
+    /// a proxy can answer 507 after the server stored the send.
+    ///
     /// Binary clients refresh the partition context once after a definitive
     /// `HistoryUnavailable` (87) refusal. A refusal after an uncertain send
     /// keeps its original context and returns `OperationUncertain(op)`.
@@ -182,13 +194,12 @@ pub trait MessageClient {
         Err(IggyError::FeatureUnavailable)
     }
 
-    /// A producer id that no other client of the cluster gets. It is built
-    /// from this client's session number, the op of its `Register`, so no
-    /// request goes to the server. The ids of a session stay unique after the
-    /// session ends, so a producer can store its id and use it again.
+    /// A random nonzero 63-bit producer id drawn locally without contacting the
+    /// server. An id stays valid after its session ends so a producer can store
+    /// it and use it again.
     ///
-    /// Fails with [`IggyError::ProducerIdsExhausted`] after 2^20 ids from one
-    /// session, and with [`IggyError::Unauthenticated`] before a sign-in.
+    /// Fails with [`IggyError::Unauthenticated`] before a sign-in, and with
+    /// [`IggyError::ProducerIdsExhausted`] if repeated local draws yield zero.
     /// HTTP returns [`IggyError::FeatureUnavailable`].
     async fn next_producer_id(&self) -> Result<u64, IggyError> {
         Err(IggyError::FeatureUnavailable)

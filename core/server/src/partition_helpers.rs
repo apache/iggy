@@ -32,15 +32,18 @@
 //! `CreateTopic` / `CreatePartitions` event has no matching local
 //! partition yet.
 
+mod placement;
+
+use placement::durable_view_for_epoch;
+pub use placement::{GroupPlacement, ResolvedGroup, validate_recorded_group};
+
 use crate::server_error::ServerError;
 use crate::shell::consensus_timers;
 use compio::fs::create_dir_all;
 use configs::server::ServerConfig;
 use consensus::{
-    AuthorizedTransition, ConfigurationEpoch, ConfigurationError, ConfigurationMismatch,
-    FreshGroupStart, GroupAuthority, GroupConfiguration, JoinMode, LearnerSet, LocalPipeline,
-    RecordedConfiguration, ReplicaSet, RestoredRole, VsrConsensus, VsrRestore, VsrState,
-    fresh_group_start,
+    ConfigurationEpoch, FreshGroupStart, JoinMode, LearnerSet, LocalPipeline, VsrConsensus,
+    VsrRestore, VsrState, fresh_group_start,
 };
 use iggy_common::{
     IggyByteSize, IggyError, IggyTimestamp, PartitionStats, StorageIncarnation,
@@ -50,12 +53,8 @@ use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMod
 use journal::partition_journal::SegmentPosition;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::IggyMessageBus;
-use metadata::impls::recovery::IdentityMismatch;
-
-use metadata::stm::cluster::{MovePhase, MoveRecord};
 use metadata::stm::stream::Partition;
 use metadata::{IdentityField, ReplicaIdentity};
-use partitions::handover::Handover;
 use partitions::segment_anchor::{SegmentAnchor, read_anchor};
 use partitions::segment_chain::{Chain, HEADER_SIZE, ObjectPrefix, RECORD_SIZE, write_chain};
 use partitions::{
@@ -68,6 +67,7 @@ use partitions::{
     load_persisted_segments, load_persisted_segments_with_checkpoint, load_tiered_segments,
     read_gap_start, rebuild_front, recover_consumer_offsets,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::sharding::IggyNamespace;
@@ -77,7 +77,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tracing::{error, info, warn};
+use std::time::Instant;
+use tracing::{error, info, trace, warn};
 
 const PARTITION_INITIALIZATION_DIR: &str = "partition-initialization";
 const RETIREMENT_FENCE_FILE: &str = "retirement.fence";
@@ -135,7 +136,7 @@ pub async fn open_partition_superblock(
     Ok((Rc::new(superblock), recovered_state))
 }
 
-fn decode_partition_superblock(
+pub fn decode_partition_superblock(
     latest: SuperblockContents,
     partition_dir: &str,
     identity: ReplicaIdentity,
@@ -201,288 +202,6 @@ fn decode_partition_superblock(
         }
     }
     Ok(recovered_state)
-}
-
-/// The voters a partition copy runs with, as committed metadata names them:
-/// the committed assignment and the move metadata authorized for the group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupPlacement {
-    /// The configuration of the committed assignment.
-    pub committed: GroupConfiguration,
-    /// The first view of `committed` past epoch 0. `None` at epoch 0, where
-    /// the creation view seeds the group.
-    pub committed_view: Option<u32>,
-    /// The open move, with the first view of its target once its cut committed.
-    pub transition: Option<(AuthorizedTransition, Option<u32>)>,
-    singleton_cut: Option<SingletonCut>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SingletonCut {
-    operation: u64,
-    op: u64,
-    checksum: u128,
-}
-
-impl SingletonCut {
-    fn confirmed_by(self, handover: &Handover, target: &GroupConfiguration) -> bool {
-        handover.epoch() == target.epoch()
-            && handover.confirmed_cut().is_some_and(|confirmed| {
-                confirmed.op == self.op
-                    && confirmed.cut.authorized_op == self.operation
-                    && confirmed.cut.target == *target
-            })
-    }
-}
-
-impl From<ReplicaSet> for GroupPlacement {
-    fn from(members: ReplicaSet) -> Self {
-        Self {
-            committed: GroupConfiguration::derived(members),
-            committed_view: None,
-            transition: None,
-            singleton_cut: None,
-        }
-    }
-}
-
-impl GroupPlacement {
-    /// The placement metadata holds for `partition` in a cluster of `nodes`
-    /// static nodes, with `transition` its move in progress.
-    ///
-    /// # Errors
-    /// A stored configuration no group can run.
-    pub fn committed(
-        partition: &Partition,
-        transition: Option<&MoveRecord>,
-        nodes: u8,
-    ) -> Result<Self, ConfigurationError> {
-        let committed = if partition.configuration_epoch == 0 {
-            GroupConfiguration::derived(partition.replica_set(nodes))
-        } else {
-            partition.configuration(nodes)?
-        };
-        let (singleton_cut, transition) = match transition.map(|record| (record, record.phase)) {
-            Some((record, MovePhase::Staging)) => (
-                None,
-                Some((
-                    AuthorizedTransition {
-                        target: GroupConfiguration::try_from(&record.target)?,
-                        cut_committed: false,
-                    },
-                    None,
-                )),
-            ),
-            Some((
-                record,
-                MovePhase::CutCommitted {
-                    target_view,
-                    cut_op,
-                    cut_checksum,
-                    ..
-                },
-            )) => (
-                (record.target.members.len() == 1).then_some(SingletonCut {
-                    operation: record.operation_id,
-                    op: cut_op,
-                    checksum: cut_checksum,
-                }),
-                Some((
-                    AuthorizedTransition {
-                        target: GroupConfiguration::try_from(&record.target)?,
-                        cut_committed: true,
-                    },
-                    Some(target_view),
-                )),
-            ),
-            _ => (None, None),
-        };
-        Ok(Self {
-            committed,
-            singleton_cut,
-            committed_view: (partition.configuration_epoch != 0).then_some(partition.epoch_view),
-            transition,
-        })
-    }
-
-    /// Whether `node` copies the group as a learner of its open move, which
-    /// adds `node` to a committed configuration that does not hold it.
-    /// A singleton target keeps its source-epoch learner after the cut until it confirms the new configuration. It has no other target voter to copy from.
-    #[must_use]
-    pub fn stages(&self, node: u8) -> bool {
-        self.committed.members().member(node).is_none()
-            && self.transition.is_some_and(|(transition, _)| {
-                (!transition.cut_committed || self.singleton_cut.is_some())
-                    && transition.target.members().member(node).is_some()
-            })
-    }
-
-    /// The number of voters of the committed configuration.
-    #[must_use]
-    pub const fn replica_count(&self) -> u8 {
-        self.committed.members().len()
-    }
-
-    /// The configuration this node runs, the first view it starts from,
-    /// `None` for the creation view, and the learners of the group when this
-    /// node stages it, judged against the record it holds.
-    ///
-    /// A static group's record must hold exactly the derived configuration.
-    /// Past epoch 0 or during a move, the record is judged against committed
-    /// metadata only, see [`GroupAuthority::restore`].
-    ///
-    /// # Errors
-    /// A record that committed metadata does not name for this node.
-    pub fn resolve(
-        &self,
-        namespace: IggyNamespace,
-        partition_incarnation: u64,
-        node: u8,
-        storage: StorageIncarnation,
-        recorded: Option<&RecordedConfiguration>,
-    ) -> Result<ResolvedGroup, ConfigurationMismatch> {
-        if self.committed.epoch() == ConfigurationEpoch::STATIC && self.transition.is_none() {
-            RecordedConfiguration {
-                group: namespace.inner(),
-                partition_incarnation,
-                configuration: self.committed,
-            }
-            .check_restored(node, recorded)?;
-            return Ok(ResolvedGroup::voter(&self.committed, None));
-        }
-        let authority = GroupAuthority {
-            group: namespace.inner(),
-            partition_incarnation,
-            committed: self.committed,
-            transition: self.transition.map(|(transition, _)| transition),
-        };
-        let restored = authority.restore(node, storage, recorded)?;
-        let role = if self.singleton_cut.is_some() && self.stages(node) {
-            RestoredRole::Learner(self.committed)
-        } else {
-            restored
-        };
-        match role {
-            RestoredRole::Voter(configuration) if configuration == self.committed => {
-                Ok(ResolvedGroup::voter(&configuration, self.committed_view))
-            }
-            RestoredRole::Voter(configuration) => Ok(ResolvedGroup::voter(
-                &configuration,
-                self.transition.and_then(|(_, target_view)| target_view),
-            )),
-            RestoredRole::Learner(configuration) => {
-                let learners = self
-                    .transition
-                    .and_then(|(transition, _)| {
-                        LearnerSet::incoming(&configuration.members(), &transition.target).ok()
-                    })
-                    .ok_or(ConfigurationMismatch::LocalNodeMissing { node })?;
-                Ok(ResolvedGroup {
-                    configuration,
-                    view_floor: self.committed_view,
-                    learners: Some(learners),
-                })
-            }
-            RestoredRole::Retiring => Err(ConfigurationMismatch::LocalNodeMissing { node }),
-        }
-    }
-
-    /// Resolve a singleton move after the local WAL reopens.
-    #[must_use]
-    pub fn recover_group(
-        &self,
-        resolved: ResolvedGroup,
-        persistence: &PartitionPersistence,
-    ) -> ResolvedGroup {
-        if let Some(cut) = self.singleton_cut
-            && let Some((transition, view)) = self.transition
-            && resolved.learners.is_some()
-            && (persistence.checksum(cut.op) == Some(cut.checksum)
-                || persistence.checkpoint_op() > cut.op)
-        {
-            ResolvedGroup::voter(&transition.target, view)
-        } else {
-            resolved
-        }
-    }
-
-    fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {
-        self.replica_count() == 1
-            && !self.stages(node)
-            && (!first_initialization
-                || self.committed.epoch() != ConfigurationEpoch::STATIC
-                || self
-                    .transition
-                    .is_some_and(|(transition, _)| transition.cut_committed))
-    }
-}
-
-/// What a partition copy runs as, resolved from committed metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedGroup {
-    /// The configuration that this copy votes in, or copies without a vote
-    /// when `learners` is set: the committed one, or the target of the open
-    /// move.
-    pub configuration: GroupConfiguration,
-    /// The first view of `configuration`, `None` for the creation view.
-    pub view_floor: Option<u32>,
-    /// The learners of the group when this copy stages it as one of them.
-    pub learners: Option<LearnerSet>,
-}
-
-impl ResolvedGroup {
-    const fn voter(configuration: &GroupConfiguration, view_floor: Option<u32>) -> Self {
-        Self {
-            configuration: *configuration,
-            view_floor,
-            learners: None,
-        }
-    }
-}
-
-/// Refuse a durable record of another group, or of a configuration the
-/// committed assignment does not name, before consensus is built from it.
-/// The committed assignment is the independent source: the record cannot
-/// vouch for its own member order. Returns the configuration this node runs
-/// and the first view it starts from, `None` for the creation view.
-fn validate_recorded_group(
-    partition_dir: &str,
-    state: Option<&VsrState>,
-    namespace: IggyNamespace,
-    created_revision: u64,
-    self_replica_id: u8,
-    storage: Option<StorageIncarnation>,
-    placement: &GroupPlacement,
-) -> Result<ResolvedGroup, ServerError> {
-    if let Some(state) = state {
-        state
-            .validate_group(namespace.inner(), created_revision)
-            .map_err(|source| ServerError::PartitionSuperblockUndecodable {
-                dir: PathBuf::from(partition_dir),
-                source,
-            })?;
-    }
-    placement
-        .resolve(
-            namespace,
-            created_revision,
-            self_replica_id,
-            storage.unwrap_or_default(),
-            state.and_then(|state| state.configuration.as_deref()),
-        )
-        .map_err(|mismatch| {
-            let IdentityMismatch {
-                field,
-                expected,
-                found,
-            } = mismatch.into();
-            ServerError::PartitionSuperblockIdentityMismatch {
-                dir: PathBuf::from(partition_dir),
-                field,
-                expected,
-                found,
-            }
-        })
 }
 
 /// The consensus of a partition copy that runs `resolved`. A static voter
@@ -612,7 +331,7 @@ impl StorageDates {
             .is_some_and(|epoch| created_at_us.saturating_add(STORAGE_EPOCH_SKEW_US) < epoch)
     }
 
-    fn missing_copy_needs_recovery(
+    pub(crate) fn missing_copy_needs_recovery(
         self,
         created_op: u64,
         created_at_us: u64,
@@ -633,7 +352,7 @@ pub struct PartitionLoad<'a> {
     pub namespace: IggyNamespace,
     pub partition_stats: Arc<PartitionStats>,
     pub partition_metadata: &'a Partition,
-    pub topic_runtime: TopicRuntimeOptions,
+    pub topic_runtime: PartitionRuntimeOptions,
     pub cluster_id: u128,
     pub self_replica_id: u8,
 }
@@ -707,15 +426,10 @@ async fn load_or_fence(
     else {
         return Ok(None);
     };
-    let prepares_dir = Path::new(&config.get_partition_path(
-        namespace.stream_id(),
-        namespace.topic_id(),
-        namespace.partition_id(),
-    ))
-    .join(format!("prepares-{created_revision}"));
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_path = config.get_partition_path(stream_id, topic_id, namespace.partition_id());
+    let prepares_dir = Path::new(&partition_path).join(format!("prepares-{created_revision}"));
     let ControlFlow::Continue(marker) = scope
         .read_marker(&partition_path, initialization.is_some())
         .await?
@@ -751,8 +465,11 @@ async fn load_or_fence(
             partitions.config(),
         )
         .await?;
-        if topic_runtime.durability.is_persisted()
-            || topic_runtime.consumer_offset_durability.is_persisted()
+        if topic_runtime.topic.durability.is_persisted()
+            || topic_runtime
+                .topic
+                .consumer_offset_durability
+                .is_persisted()
         {
             persist_partition_hierarchy(&partition_path, &config.get_system_path()).await?;
         }
@@ -1226,10 +943,11 @@ impl LoadScope<'_> {
             })) => self.rebuild_refused_chain(dir, reason, bus, chain).await,
             // No guess about a damaged history mark is safe. One lets a copy that
             // lost its history acknowledge, the other lets its group start empty.
-            Err(ref error @ ServerError::PartitionCreatedRevisionIo { ref source, .. })
-                if source.kind() == std::io::ErrorKind::InvalidData =>
-            {
-                error!(%error, namespace_raw = namespace.inner(), "unreadable history mark; refusing partition");
+            Err(
+                ref error @ (ServerError::PartitionCreatedRevisionIo { ref source, .. }
+                | ServerError::PartitionHistoryIo { ref source, .. }),
+            ) if source.kind() == std::io::ErrorKind::InvalidData => {
+                error!(%error, %source, namespace_raw = namespace.inner(), "unreadable history mark, refusing partition");
                 self.load.partition_stats.zero_out_all();
                 self.refuse().await?;
                 Ok(None)
@@ -1476,23 +1194,18 @@ async fn load_partition(
     bus: Rc<IggyMessageBus>,
     store_view: Option<&StoreView>,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-    let PartitionLoad {
-        config,
-        namespace,
-        partition_metadata,
-        ..
-    } = load;
+    let started = Instant::now();
+    let config = load.config;
+    let namespace = load.namespace;
+    let revision = load.partition_metadata.created_revision;
     let placement: GroupPlacement = placement.into();
     let replica_count = placement.replica_count();
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
-    let first_initialization =
-        partition_needs_initialization(config, namespace, partition_metadata.created_revision)
-            .await?;
+    let first_initialization = partition_needs_initialization(config, namespace, revision).await?;
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
-    let wal_directory =
-        Path::new(&partition_dir).join(format!("prepares-{}", partition_metadata.created_revision));
+    let wal_directory = Path::new(&partition_dir).join(format!("prepares-{revision}"));
     let unbuilt_learner = check_loaded_history(
         &load,
         partitions_config,
@@ -1512,6 +1225,7 @@ async fn load_partition(
         bus,
     )
     .await?;
+    let opened = Instant::now();
 
     // No prepare-timestamp floor is restored here: the partition consensus
     // journal is non-durable today, so there is no persisted head to observe
@@ -1558,36 +1272,51 @@ async fn load_partition(
         history_published,
     )
     .await?;
+    let log_loaded = Instant::now();
 
     open_partition_persistence(&mut partition, config, Some(recovered_persistence)).await?;
+    let replayed = Instant::now();
     if unbuilt_learner {
         partition.consensus().set_recovery_election_allowed(false);
     }
     if let Some(lost) = lost_chain {
         settle_lost_chain(&partition, &partition_dir, &lost, store_view).await?;
     }
-    ensure_initial_segment(&mut partition, partitions_config, namespace, true, None).await?;
+    finish_loaded_copy(&load, &mut partition, partitions_config, replica_count).await?;
+    partition.fence_restarted_copy(prior_life);
+    trace!(
+        target: "iggy.recovery",
+        namespace_raw = namespace.inner(),
+        open_us = (opened - started).as_micros(),
+        log_us = (log_loaded - opened).as_micros(),
+        persistence_us = (replayed - log_loaded).as_micros(),
+        finish_us = replayed.elapsed().as_micros(),
+        "Loaded partition from disk"
+    );
+    Ok(partition)
+}
+
+async fn finish_loaded_copy(
+    load: &PartitionLoad<'_>,
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    partitions_config: &PartitionsConfig,
+    replica_count: u8,
+) -> Result<(), ServerError> {
+    let namespace = load.namespace;
+    ensure_initial_segment(partition, partitions_config, namespace, true, None).await?;
     if replica_count == 1 && !partition.durability().is_persisted() {
         partition
             .reanchor_to_offset_frontier(partitions_config)
-            .await
-            .map_err(|error| ServerError::Iggy(Box::new(error)))?;
+            .await?;
     }
-    // Only now does the ceiling see the replayed data and the re-anchored reservation. An offset
-    // whose store the replay does not restore would otherwise stay clamped below its data.
-    if let Err(error) = clamp_consumer_offsets(&partition, namespace).await {
-        partition.stats.zero_out_all();
-        return Err(error.into());
-    }
-    if let Err(error) =
-        record_partition_initialization(config, namespace, partition_metadata.created_revision)
-            .await
-    {
-        partition.stats.zero_out_all();
-        return Err(error);
-    }
-    partition.fence_restarted_copy(prior_life);
-    Ok(partition)
+    // The ceiling must see replayed data and the re-anchored reservation.
+    clamp_consumer_offsets(partition, namespace)
+        .await
+        .inspect_err(|_| partition.stats.zero_out_all())?;
+    let revision = load.partition_metadata.created_revision;
+    record_partition_initialization(load.config, namespace, revision)
+        .await
+        .inspect_err(|_| partition.stats.zero_out_all())
 }
 
 async fn restore_loaded_checkpoint(
@@ -1597,14 +1326,7 @@ async fn restore_loaded_checkpoint(
     checkpoint_op: u64,
 ) -> std::io::Result<()> {
     partition.restore_retry_checkpoint(checkpoint_op).await?;
-    if let Some(cut) = placement.singleton_cut
-        && let Some((transition, _)) = placement.transition
-        && transition.target.members().member(node).is_some()
-        && checkpoint_op > cut.op
-        && !partition
-            .handover()
-            .is_some_and(|handover| cut.confirmed_by(handover, &transition.target))
-    {
+    if placement.singleton_checkpoint_missing_cut(node, checkpoint_op, partition.handover()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "singleton checkpoint does not confirm the committed partition move",
@@ -1643,14 +1365,14 @@ async fn check_loaded_history(
     // Before the prepare WAL opens and recreates the `.log` its frontier ends
     // in: the refusal holds only while no `.log` stands in the directory, and
     // the store may extend a local log backwards but never stands in for one.
-    if keeps_chain(load.topic_runtime)
+    if keeps_chain(load.topic_runtime.topic)
         && !first_initialization
         && !unbuilt_learner
         && holds_neither_chain_nor_log(partitions_config, namespace).await?
     {
         let local = LocalFront {
             front: None,
-            watermark: load.partition_metadata.deleted_up_to_offset,
+            watermark: load.partition_metadata.delete_watermark(),
             floor: None,
             stems_without_log: &[],
         };
@@ -1723,6 +1445,8 @@ async fn load_consensus(
     let resolved = placement.recover_group(resolved, &recovered.0);
     let staging_learner = resolved.learners.is_some();
     let view_floor = resolved.view_floor;
+    let durable_view =
+        durable_view_for_epoch(recovered_state.as_ref(), resolved.configuration.epoch());
 
     // WAL replay can restore local prepares, but a clustered replica still needs to learn the current view.
     let join = if replica_count > 1 {
@@ -1745,9 +1469,7 @@ async fn load_consensus(
         LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
         VsrRestore {
             timers: &timers,
-            durable_view: recovered_state
-                .as_ref()
-                .map(|state| (state.view, state.log_view)),
+            durable_view,
             view_fallback: Some(view_floor.unwrap_or(partition_metadata.created_view)),
             seed_view: None,
             incarnation: Some(rand::random::<u128>() | 1),
@@ -1815,6 +1537,7 @@ async fn recover_prepare_wal(
         partitions::WalStorage::new(config.partition.disk_io),
         config.partition.wal_bytes_max.as_bytes_u64(),
         runtime_options
+            .topic
             .preallocate_segments
             .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
     )
@@ -1833,38 +1556,43 @@ async fn recover_prepare_wal(
     Ok((persistence, prepares))
 }
 
+/// Boot can quarantine a replica with missing or malformed WAL history.
+/// A filesystem error leaves the files in place for another attempt.
+#[must_use]
+pub const fn prepare_history_missing(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotFound
+    )
+}
+
 /// The error of the prepare WAL in `wal_directory` that failed with
 /// `source`: a refusal of the recovery when the WAL holds bad or missing
 /// data, an I/O error otherwise.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "io::ErrorKind is non-exhaustive, and every kind not named here is an I/O failure of the prepare WAL"
-)]
 fn prepare_wal_error(
     partition_dir: &str,
     namespace: IggyNamespace,
     wal_directory: &Path,
     source: std::io::Error,
 ) -> ServerError {
-    match source.kind() {
-        std::io::ErrorKind::InvalidData
-        | std::io::ErrorKind::UnexpectedEof
-        | std::io::ErrorKind::NotFound => {
-            ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
-                dir: PathBuf::from(partition_dir),
-                stream_id: namespace.stream_id(),
-                topic_id: namespace.topic_id(),
-                partition_id: namespace.partition_id(),
-                reason: PartitionRecoveryRefusal::PrepareWal {
-                    directory: wal_directory.to_path_buf(),
-                    source,
-                },
-            })
-        }
-        _ => ServerError::PartitionPrepareWalIo {
+    if prepare_history_missing(source.kind()) {
+        ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
+            dir: PathBuf::from(partition_dir),
+            stream_id: namespace.stream_id(),
+            topic_id: namespace.topic_id(),
+            partition_id: namespace.partition_id(),
+            reason: PartitionRecoveryRefusal::PrepareWal {
+                directory: wal_directory.to_path_buf(),
+                source,
+            },
+        })
+    } else {
+        ServerError::PartitionPrepareWalIo {
             dir: wal_directory.to_path_buf(),
             source,
-        },
+        }
     }
 }
 
@@ -1892,7 +1620,7 @@ fn new_loaded_partition(
     partition.set_runtime_options(runtime_options);
     // The chain file comes with the partition of a tiered topic, and a chain
     // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
+    if runtime_options.topic.tiered_storage {
         partition.enable_tiering(partitions::object_prefix(
             namespace,
             partition_metadata.created_revision,
@@ -1929,27 +1657,26 @@ async fn recover_loaded_log(
     let recovered = recover_partition_segments(
         partitions_config,
         namespace,
-        runtime_options,
+        runtime_options.topic,
         &load.partition_stats,
         segment_checkpoint,
     )
     .await?;
     // Only a directory this incarnation initialized and wrote history to:
     // the store may extend a local log backwards, and never stands in for one.
-    let lost_chain = (keeps_chain(runtime_options)
-        && recovered.chain.is_none()
-        && history_published)
-        .then(|| LostChain {
-            front: recovered
-                .segments
-                .first()
-                .map(|recovered| recovered.segment.start_offset),
-            stems_without_log: recovered.stems_without_log.clone(),
-            watermark: partition_metadata.deleted_up_to_offset,
-            checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
-            namespace,
-            prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
-        });
+    let lost_chain =
+        (keeps_chain(runtime_options.topic) && recovered.chain.is_none() && history_published)
+            .then(|| LostChain {
+                front: recovered
+                    .segments
+                    .first()
+                    .map(|recovered| recovered.segment.start_offset),
+                stems_without_log: recovered.stems_without_log.clone(),
+                watermark: partition_metadata.delete_watermark(),
+                checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
+                namespace,
+                prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+            });
     hydrate_partition_log(
         partition,
         partition_dir,
@@ -2012,7 +1739,7 @@ async fn settle_lost_chain(
 /// Whether the partitions of a topic with `runtime_options` keep a chain file
 /// that lists their evicted segments. A partition that keeps the long-term
 /// log keeps that instead.
-const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
+pub const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
     runtime_options.tiered_storage && !runtime_options.keeps_long_term_log()
 }
 
@@ -2021,7 +1748,7 @@ struct LostChain {
     /// The first offset of the first `.log` segment loading found.
     front: Option<u64>,
     stems_without_log: Vec<u64>,
-    watermark: u64,
+    watermark: Option<u64>,
     /// The first offset of the segment the WAL checkpoint names.
     checkpoint_start: Option<u64>,
     namespace: IggyNamespace,
@@ -2156,7 +1883,7 @@ async fn rebuild_lost_chain(
 
 /// The anchors beside the segments starting at `stems` and at `front`, by
 /// the start offset of the segment each stands beside.
-async fn read_anchors(
+pub async fn read_anchors(
     partition_dir: &str,
     stems: &[u64],
     front: u64,
@@ -2354,7 +2081,7 @@ pub struct FreshPartition {
     pub created_revision: u64,
     pub created_op: u64,
     pub created_at_us: u64,
-    pub runtime_options: TopicRuntimeOptions,
+    pub runtime_options: PartitionRuntimeOptions,
     pub cluster_id: u128,
     pub self_replica_id: u8,
 }
@@ -2419,7 +2146,7 @@ pub async fn build_partition_fresh(
         partitions_config,
         namespace,
         created_revision,
-        runtime_options,
+        runtime_options.topic,
         placement.requires_singleton_frontier(self_replica_id, history.first_initialization),
     )
     .await?;
@@ -2447,9 +2174,8 @@ pub async fn build_partition_fresh(
     // The external initialization record, including after directory loss,
     // distinguishes a prior participant from a fresh group member. Prior
     // participants probe before counting toward quorums.
-    let durable_view = recovered_state
-        .as_ref()
-        .map(|state| (state.view, state.log_view));
+    let durable_view =
+        durable_view_for_epoch(recovered_state.as_ref(), resolved.configuration.epoch());
     // Shared with the simulator's `init_partition`, which cannot call this
     // builder; see `fresh_group_start`.
     let FreshGroupStart {
@@ -2493,7 +2219,7 @@ pub async fn build_partition_fresh(
     partition.set_runtime_options(runtime_options);
     // The chain file comes with the partition of a tiered topic, and a chain
     // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
+    if runtime_options.topic.tiered_storage {
         partition.enable_tiering(partitions::object_prefix(namespace, created_revision));
     }
     partition.set_superblock(superblock, recovered_state.as_ref());
@@ -2507,7 +2233,7 @@ pub async fn build_partition_fresh(
         "fresh partition must not carry recovered segments"
     );
 
-    finish_fresh_partition(
+    Box::pin(finish_fresh_partition(
         &mut partition,
         config,
         partitions_config,
@@ -2515,7 +2241,7 @@ pub async fn build_partition_fresh(
         created_revision,
         recovered_state.as_ref(),
         &history,
-    )
+    ))
     .await?;
     Ok(partition)
 }
@@ -2842,7 +2568,7 @@ async fn mark_history_pending(
 }
 
 /// Whether a lost build marked this incarnation's copy and the mark stands.
-async fn history_record_pending(
+pub async fn history_record_pending(
     config: &ServerConfig,
     namespace: IggyNamespace,
     created_revision: u64,
@@ -2851,7 +2577,7 @@ async fn history_record_pending(
     partitions::read_revision_record(&directory, HISTORY_PENDING_FILE)
         .await
         .map(|marked| marked.is_some_and(|marked| marked.revision == created_revision))
-        .map_err(|source| ServerError::PartitionCreatedRevisionIo {
+        .map_err(|source| ServerError::PartitionHistoryIo {
             dir: PathBuf::from(directory),
             source,
         })
@@ -2882,7 +2608,7 @@ pub async fn clear_history_pending(
         .map_err(io_error)
 }
 
-fn partition_initialization_path(system_path: &str, namespace: IggyNamespace) -> String {
+pub fn partition_initialization_path(system_path: &str, namespace: IggyNamespace) -> String {
     format!(
         "{system_path}/{PARTITION_INITIALIZATION_DIR}/{}",
         namespace.inner()

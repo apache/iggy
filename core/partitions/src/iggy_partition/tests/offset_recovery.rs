@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::requests::partitions::TransitionPartitionHistoryRequest;
 
 /// A kind directory whose presence boot cannot check may hold offsets, so
 /// the load fails instead of starting that kind empty.
@@ -445,6 +446,7 @@ async fn given_ack_scan_before_deferred_truncation_when_resynchronizing_should_r
         assert_eq!(discarded_op, installed_op + 1);
 
         partition.consensus.set_view(1);
+        partition.consensus.mark_superblock_durable(1, 0);
         let stale_ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
             .transmute_header(|_, header: &mut PrepareOkHeader| {
                 header.command = Command::PrepareOk;
@@ -500,6 +502,65 @@ async fn given_ack_scan_before_deferred_truncation_when_resynchronizing_should_r
             partition.consumer_group_owner(GROUP_ID),
             Some(successor.owner),
             "uncertain {uncertain}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_ack_scan_before_deferred_truncation_when_resynchronizing_should_release_discarded_history_transition()
+ {
+    let config = repair_config();
+    for uncertain in [false, true] {
+        let mut partition = test_partition();
+        let committed_op = install_test_owner(&mut partition, 7, 42).await;
+        let discarded = TransitionPartitionHistoryRequest {
+            incarnation: partition.created_revision(),
+            metadata_op: 10,
+        };
+        partition
+            .on_request(
+                partition_control_request(
+                    &partition,
+                    Operation::TransitionPartitionHistory,
+                    &discarded.to_bytes(),
+                    discarded.metadata_op,
+                ),
+                None,
+            )
+            .await;
+        let discarded_op = partition.consensus.sequencer().current_sequence();
+        assert_eq!(discarded_op, committed_op + 1);
+
+        partition.consensus.set_view(1);
+        let stale_ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
+            .transmute_header(|_, header: &mut PrepareOkHeader| {
+                header.command = Command::PrepareOk;
+                header.cluster = TEST_CLUSTER;
+                header.group = partition.consensus.group();
+                header.op = committed_op;
+                header.operation = Operation::InstallConsumerGroupOwner;
+                header.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+            });
+        partition.on_ack(stale_ack, &config).await;
+        assert_eq!(partition.pending_history_transition.get(), Some(discarded));
+
+        partition.defer_view_truncation(discarded_op..=u64::MAX, Vec::new(), None);
+        assert!(matches!(
+            partition.resume_io(&config).await,
+            crate::PartitionIoStep::ViewApplied { .. }
+        ));
+        partition.consensus.sequencer().set_sequence(committed_op);
+        partition.consensus.with_pipeline_mut(LocalPipeline::clear);
+        if uncertain {
+            for capacity in &partition.consumer_offset_capacities {
+                capacity.mark_uncertain();
+            }
+        }
+        partition.commit_journal(&config).await;
+        assert_eq!(
+            partition.pending_history_transition.get(),
+            None,
+            "uncertain {uncertain}: the latch still names the dropped history transition"
         );
     }
 }
@@ -1328,6 +1389,12 @@ async fn shutdown_ignores_commit_heartbeats_beyond_the_local_journal() {
 
 #[compio::test]
 async fn shutdown_with_missing_materialization_drains_wal_without_collapsing_reservation() {
+    for retired in [false, true] {
+        Box::pin(shutdown_missing_copy(retired)).await;
+    }
+}
+
+async fn shutdown_missing_copy(retired: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut partition = partition_at_view(1, 1);
     let store = Rc::new(RecordingSuperblock::default());
@@ -1344,9 +1411,19 @@ async fn shutdown_with_missing_materialization_drains_wal_without_collapsing_res
         Rc::new(|_, _| {}),
         crate::largest_legal_job_charge().unwrap(),
     );
+    if retired {
+        assert!(partition.io_active.begin_local_work());
+        partition.teardown_handle().retire();
+    }
     partition.begin_shutdown_io();
     settle_partition_io(&mut partition, &repair_config()).await;
     assert!(!partition.shutdown_io_complete());
+    if retired {
+        assert!(partition.maintenance.shutdown_drain.is_none());
+        partition.io_active.settle_local_work();
+        settle_partition_io(&mut partition, &repair_config()).await;
+        assert!(!partition.shutdown_io_complete());
+    }
     Rc::clone(&persistence).run().await;
     settle_partition_io(&mut partition, &repair_config()).await;
     assert!(partition.shutdown_io_complete());

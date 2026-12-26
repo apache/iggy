@@ -21,7 +21,7 @@
 ///
 /// Before listing a pair, verify both directions of replica traffic, state transfer (metadata snapshots, client tables, manifests and partition transfers), object storage formats, replicated operations and the HTTP relay between nodes, including route headers, relay proofs and the metadata floor endpoint. Check defaults that affect peers, such as the metadata journal capacity. When defaults change, pin a common supported value across the cluster before the first replacement and change it only after the last node rejoins. For a larger metadata journal, increase the backups first and the metadata primary last. If the releases cannot interoperate under that configuration, omit the pair.
 ///
-/// At each stable release, freeze the row (including an empty one), client protocol, replica wire revision, storage marker and metadata transfer formats in the test's published release records. Use the version in `core/server/Cargo.toml` at the release commit. Never add, edit or remove a row retroactively. Carry published records and rows from release branches into master and reconcile sibling branches before publishing another pair.
+/// At each stable release, freeze the row (including an empty one), client protocol, replica wire revision, storage marker and state transfer formats in the test's published release records. Use the version in `core/server/Cargo.toml` at the release commit. Never add, edit or remove a row retroactively. Carry published records and rows from release branches into master and reconcile sibling branches before publishing another pair.
 ///
 /// For example, `ReleaseCompatibility { release: "1.2.1", compatible_with: &["1.2.0"] }` lets the two releases link in either direction.
 pub const RELEASE_COMPATIBILITY: ReleaseCompatibilityTable = ReleaseCompatibilityTable(&[]);
@@ -53,6 +53,7 @@ pub struct ReleaseCompatibility {
 mod tests {
     use super::*;
     use message_bus::replica::handshake::MAX_COMPATIBLE_RELEASES;
+    use partitions::segment_chain::{Chain, ChainRecord, HEADER_SIZE, ObjectPrefix, RECORD_SIZE};
     use semver::Version;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,9 +63,18 @@ mod tests {
         replica_wire_revision: u32,
         storage_marker: &'static [u8],
         min_readable_snapshot_version: u32,
-        snapshot_version: u32,
+        snapshot_written_version: u32,
+        snapshot_movement_version: u32,
+        snapshot_activated_version: u32,
+        snapshot_migration_version: u32,
+        snapshot_released_disks_version: u32,
+        checkpoint_min_readable: u8,
+        checkpoint_written: u8,
+        checkpoint_handover: u8,
+        checkpoint_activated: u8,
         client_table_magic: [u8; 4],
         state_manifest_magic: [u8; 4],
+        state_manifest_entry_len: u8,
     }
 
     const BUILD_FORMATS: Formats = Formats {
@@ -73,9 +83,19 @@ mod tests {
         storage_marker: crate::STORAGE_FORMAT,
         min_readable_snapshot_version:
             metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-        snapshot_version: metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+        snapshot_written_version: metadata::stm::snapshot::SNAPSHOT_FORMAT_VERSION,
+        snapshot_movement_version: metadata::stm::snapshot::MOVEMENT_SNAPSHOT_FORMAT_VERSION,
+        snapshot_activated_version: metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+        snapshot_migration_version: metadata::stm::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION,
+        snapshot_released_disks_version:
+            metadata::stm::snapshot::RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION,
+        checkpoint_min_readable: partitions::state_transfer::CONSUMER_OFFSETS_VERSION_MIN,
+        checkpoint_written: partitions::state_transfer::CONSUMER_OFFSETS_VERSION,
+        checkpoint_handover: partitions::state_transfer::CONSUMER_OFFSETS_HANDOVER_VERSION,
+        checkpoint_activated: partitions::state_transfer::CONSUMER_OFFSETS_ACTIVATED_VERSION,
         client_table_magic: consensus::client_table::CLIENT_TABLE_MAGIC,
         state_manifest_magic: consensus::state_manifest::STATE_MANIFEST_MAGIC,
+        state_manifest_entry_len: consensus::state_manifest::STATE_MANIFEST_ENTRY_LEN,
     };
 
     #[derive(Clone, Copy)]
@@ -93,9 +113,18 @@ mod tests {
         replica_wire_revision: 5,
         storage_marker: b"IGGY-TIERED-SEGMENT-CHAIN-2\n",
         min_readable_snapshot_version: 21,
-        snapshot_version: 21,
+        snapshot_written_version: 21,
+        snapshot_movement_version: 21,
+        snapshot_activated_version: 21,
+        snapshot_migration_version: 21,
+        snapshot_released_disks_version: 21,
+        checkpoint_min_readable: 8,
+        checkpoint_written: 9,
+        checkpoint_handover: 9,
+        checkpoint_activated: 9,
         client_table_magic: *b"ICT6",
         state_manifest_magic: *b"ISM1",
+        state_manifest_entry_len: 25,
     };
     const RELEASES: [PublishedRelease; 3] = [
         PublishedRelease {
@@ -270,24 +299,57 @@ mod tests {
     }
 
     #[test]
-    fn metadata_transfer_formats_match_replica_wire_revision() {
+    fn state_transfer_formats_match_replica_wire_revision() {
         assert_eq!(
-            (
-                iggy_binary_protocol::REPLICA_WIRE_REVISION,
-                metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-                metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
-                consensus::client_table::CLIENT_TABLE_MAGIC,
-                consensus::state_manifest::STATE_MANIFEST_MAGIC
-            ),
-            (17, 21, 26, *b"ICT6", *b"ISM1")
+            BUILD_FORMATS,
+            Formats {
+                client_protocol: iggy_binary_protocol::version::pack_protocol_version(0, 12, 7),
+                replica_wire_revision: 23,
+                storage_marker: b"IGGY-METADATA-SEGMENTS-1\n",
+                min_readable_snapshot_version: 21,
+                snapshot_written_version: 25,
+                snapshot_movement_version: 28,
+                snapshot_activated_version: 29,
+                snapshot_migration_version: 30,
+                snapshot_released_disks_version: 31,
+                checkpoint_min_readable: 8,
+                checkpoint_written: 9,
+                checkpoint_handover: 11,
+                checkpoint_activated: 12,
+                client_table_magic: *b"ICT6",
+                state_manifest_magic: *b"ISM1",
+                state_manifest_entry_len: 25,
+            },
+            "bump REPLICA_WIRE_REVISION before changing any state transfer format constant"
+        );
+        let chain = Chain {
+            prefix: ObjectPrefix {
+                stream_id: 1,
+                topic_id: 2,
+                partition_id: 3,
+                created_revision: 4,
+            },
+            records: vec![ChainRecord::TrimPoint(5)],
+            valid_len: 152,
+            torn_tail: false,
+        }
+        .encode();
+        assert_eq!(
+            (&chain[..8], HEADER_SIZE, RECORD_SIZE, chain.len()),
+            (b"IGGYCHN1".as_slice(), 48, 104, 152),
+            "bump REPLICA_WIRE_REVISION before changing the segment chain layout"
         );
         assert_eq!(
             (
                 consensus::artifact_kind::METADATA_SNAPSHOT,
                 consensus::artifact_kind::CLIENT_TABLE,
-                consensus::artifact_kind::METADATA_STREAM_SEGMENT
+                consensus::artifact_kind::SEGMENT_LOG,
+                consensus::artifact_kind::CONSUMER_OFFSETS,
+                consensus::artifact_kind::SEGMENT_CHAIN,
+                consensus::artifact_kind::METADATA_STREAM_SEGMENT,
             ),
-            (0, 1, 5)
+            (0, 1, 2, 3, 4, 5),
+            "bump REPLICA_WIRE_REVISION before changing any state transfer artifact kind"
         );
     }
 
@@ -360,7 +422,35 @@ mod tests {
                 ..RELEASE_FORMATS
             },
             Formats {
-                snapshot_version: 22,
+                snapshot_written_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                snapshot_movement_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                snapshot_activated_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                snapshot_migration_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_min_readable: 7,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_written: 10,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_handover: 10,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_activated: 10,
                 ..RELEASE_FORMATS
             },
             Formats {
@@ -369,6 +459,10 @@ mod tests {
             },
             Formats {
                 state_manifest_magic: *b"ISM2",
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                state_manifest_entry_len: 26,
                 ..RELEASE_FORMATS
             },
         ] {

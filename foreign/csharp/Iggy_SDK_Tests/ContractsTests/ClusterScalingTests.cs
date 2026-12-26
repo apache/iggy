@@ -85,6 +85,8 @@ public sealed class ClusterScalingTests
         Assert.Equal(CommandCodes.GET_CLUSTER_MEMBERS_CODE, commands.GetProperty("cluster_members").GetInt32());
         Assert.Equal(CommandCodes.GET_CLUSTER_OPERATION_CODE, commands.GetProperty("cluster_operation").GetInt32());
         Assert.Equal(CommandCodes.MANAGE_CLUSTER_CODE, commands.GetProperty("manage_cluster").GetInt32());
+        Assert.Equal(CommandCodes.ATTEST_MIGRATION_CODE, commands.GetProperty("attest_migration").GetInt32());
+        Assert.Equal(CommandCodes.IMPORT_PARTITION_CODE, commands.GetProperty("import_partition").GetInt32());
         Assert.Equal(VsrOperation.ManageCluster, VsrOperations.ForCode(702));
         Assert.False(VsrOperations.IsReplaySafeRead(702, []));
         foreach (var code in new[] { 105, 110, 700, 701 })
@@ -162,6 +164,46 @@ public sealed class ClusterScalingTests
     }
 
     [Fact]
+    public void given_migration_status_when_decoding_should_refuse_binary_and_read_http_as_an_unknown_kind()
+    {
+        var operations = Fixture.GetProperty("operations");
+        var migrations = operations.EnumerateObject().Where(vector => vector.Name.StartsWith("migration_",
+            StringComparison.Ordinal)).ToList();
+        var binary = migrations.Where(vector => vector.Name.EndsWith("_hex", StringComparison.Ordinal)).ToList();
+        Assert.Equal(11, binary.Count);
+        foreach (var vector in binary)
+        {
+            var bytes = Convert.FromHexString(vector.Value.GetString()!);
+            foreach (var protocol in new[] { LoginRegister.PROTOCOL_VERSION | LoginRegister.ROUTES_BY_EPOCH,
+                         Fixture.GetProperty("protocol").GetProperty("migration").GetUInt32() })
+            {
+                Assert.Throws<MalformedResponseException>(() => ClusterMapper.Operation(bytes, protocol));
+            }
+        }
+        var unknownKind = Hex(operations, "admission_0_12_5");
+        unknownKind[24] = 0;
+        Assert.Throws<MalformedResponseException>(() =>
+            ClusterMapper.Operation(unknownKind, LoginRegister.PROTOCOL_VERSION));
+
+        var http = migrations.Where(vector => vector.Name.EndsWith("_http_json", StringComparison.Ordinal)).ToList();
+        Assert.Equal(10, http.Count);
+        foreach (var vector in http)
+        {
+            var status = vector.Value.Deserialize<ClusterOperation>(Json)!;
+            Assert.Equal(ClusterOperationKind.Unknown, status.Kind);
+            Assert.Equal(vector.Value.GetProperty("state").GetString(),
+                JsonNamingPolicy.SnakeCaseLower.ConvertName(status.State.ToString()));
+            Assert.Equal(vector.Value.GetProperty("operation_id").GetUInt64(), status.OperationId);
+            Assert.True(status.OperationId > Revision);
+            Assert.Equal(Id, status.RequestId);
+            Assert.Null(status.Placement);
+            Assert.Null(status.Metadata);
+            Assert.Null(status.Activation);
+            Assert.Empty(status.Groups.Items);
+        }
+    }
+
+    [Fact]
     public void given_cluster_actions_when_encoding_should_preserve_order_and_unsigned_values()
     {
         var vectors = Fixture.GetProperty("mutations");
@@ -174,6 +216,7 @@ public sealed class ClusterScalingTests
         Check("move_partition", new MoveClusterPartition(Id, Revision, 3, 4, 5, [31, 1, 2], 31));
         Check("evacuate", new EvacuateClusterNode(Id, Revision, 2));
         Check("redistribute", new RedistributeClusterNodes(Id, Revision, [3, 31]));
+        Check("redistribute_all_slots", new RedistributeClusterNodes(Id, Revision, Enumerable.Range(0, 32).Select(slot => (byte)slot).ToArray()));
         Check("replace", new ReplaceClusterNode(Id, Revision, 2, 31));
         Check("maintain", new MaintainClusterNode(Id, Revision, 1));
         Check("promote_voters", new PromoteMetadataVoters(Id, Revision, [31, 4], 31));
@@ -331,6 +374,22 @@ public sealed class ClusterScalingTests
         Assert.Equal(HighBit, handler.Body.GetProperty("expected_revision").GetUInt64());
     }
 
+    [Theory]
+    [InlineData("migration_export_granted", ClusterOperationState.Completed)]
+    [InlineData("migration_future_kind", ClusterOperationState.InProgress)]
+    public async Task given_an_http_migration_status_when_reading_the_active_operation_should_report_an_unknown_kind(
+        string name, ClusterOperationState state)
+    {
+        var handler = new ClusterHandler(name);
+        using var client = new HttpMessageStream(new HttpClient(handler) { BaseAddress = new Uri("http://localhost") });
+        var operation = await client.GetClusterOperationAsync(ClusterOperationSelector.Active,
+            token: TestContext.Current.CancellationToken);
+        Assert.StartsWith("/cluster/operations/active?", handler.Path);
+        Assert.Equal(ClusterOperationKind.Unknown, operation.Kind);
+        Assert.Equal(state, operation.State);
+        Assert.Equal(Id, operation.RequestId);
+    }
+
     private static byte[] Hex(JsonElement source, string key) =>
         Convert.FromHexString(source.GetProperty($"{key}_hex").GetString()!);
 
@@ -344,7 +403,7 @@ public sealed class ClusterScalingTests
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expected.GetRawText()), value), value.ToJsonString());
     }
 
-    private sealed class ClusterHandler : HttpMessageHandler
+    private sealed class ClusterHandler(string operation = "activation_nonempty") : HttpMessageHandler
     {
         internal string Path { get; private set; } = "";
         internal JsonElement Body { get; private set; }
@@ -360,7 +419,7 @@ public sealed class ClusterScalingTests
                 ? Fixture.GetProperty("mutations").GetProperty("response_http_json")
                 : Path.StartsWith("/cluster/members", StringComparison.Ordinal)
                     ? Fixture.GetProperty("members").GetProperty("http_json")
-                    : Fixture.GetProperty("operations").GetProperty("activation_nonempty_http_json");
+                    : Fixture.GetProperty("operations").GetProperty($"{operation}_http_json");
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(json.GetRawText(), Encoding.UTF8, "application/json")

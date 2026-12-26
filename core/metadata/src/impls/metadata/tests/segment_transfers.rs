@@ -28,7 +28,7 @@ async fn given_a_reference_that_lists_segments_when_a_state_transfer_writes_its_
     assert_eq!(checkpoint.segment_ids_on_disk(), checkpoint.segment_ids());
 
     receiver
-        .install_state_transfer(&snapshot, Vec::new(), table, INSTALLED, INSTALLED)
+        .install_state_transfer(&snapshot, Vec::new(), table, INSTALLED, INSTALLED, 0)
         .await
         .unwrap();
 
@@ -58,6 +58,7 @@ async fn given_a_reference_that_lists_segments_when_a_state_transfer_keeps_the_d
             table,
             SEGMENTED_CHECKPOINT_OP,
             SEGMENTED_CHECKPOINT_OP,
+            0,
         )
         .await
         .unwrap();
@@ -1115,6 +1116,7 @@ async fn given_segment_payloads_that_are_not_the_listed_ones_when_installing_sho
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 INSTALLED,
                 INSTALLED,
+                0,
             )
             .await;
 

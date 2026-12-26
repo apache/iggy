@@ -17,9 +17,10 @@
 
 use crate::cluster_meta::ClusterRoster;
 use crate::dispatch::authz::authorize_uid;
+use crate::dispatch::migration::migration_operation;
 use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
-use consensus::{Consensus, GroupRole, MetadataHandle};
+use consensus::{BootstrapPhase, Consensus, GroupRole, MetadataHandle};
 use futures::future::{Either, select};
 use iggy_binary_protocol::codes::GET_CLUSTER_MEMBERS_CODE;
 use iggy_binary_protocol::primitives::cluster::{
@@ -41,7 +42,9 @@ use iggy_binary_protocol::{PrepareHeader, WireDecode, WireEncode, WireName};
 use iggy_common::{ClusterOperationState, IggyError, PageQuery, StorageIncarnation};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use metadata::cluster_evidence::{ClusterEvidence, NodeEvidence};
+use metadata::cluster_evidence::{
+    ClusterEvidence, MetadataTargetProbe, NodeEvidence, TargetVoters,
+};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use metadata::placement_plan::{
@@ -51,8 +54,9 @@ use metadata::placement_plan::{
 use metadata::stm::activation::{ActivationOperation, ActivationPhase};
 use metadata::stm::cluster::{
     AdmissionRecord, AdmissionState, ClusterState, MetadataTransitionRecord, MovePhase, MoveRecord,
-    node_mask,
+    metadata_target_quorum_check, node_mask,
 };
+use metadata::stm::migration::MigrationOperation;
 use metadata::stm::partition_directory::{PartitionDirectory, ReportProgress};
 use metadata::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
 use metadata::stm::stream::StreamsInner;
@@ -230,6 +234,7 @@ where
             nodes: Vec::new(),
             activation_readiness_blocker: None,
             placement: None,
+            metadata_target_probes: Vec::new(),
         });
     };
     let metadata_role = if consensus.is_learner() {
@@ -257,6 +262,7 @@ where
     );
     if metadata_role == WireObserverRole::Primary {
         evidence.activation_readiness_blocker = shard.release_activation_readiness_blocker();
+        evidence.metadata_target_probes = shard.metadata_target_probes();
         let metadata = shard.plane.metadata();
         if with_placement
             && metadata
@@ -264,13 +270,18 @@ where
                 .streams()
                 .read(|inner| inner.cluster.active_placements().next().is_some())
         {
-            let available = evidence
+            let peers = evidence
                 .nodes
                 .iter()
-                .filter(|node| node.ready && node.reachability == WireReachability::Reachable)
-                .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
-                .fold(0, |mask, bit| mask | bit);
-            evidence.placement = metadata.placement_context(available).map(Box::new);
+                .map(|node| (node.node, node.reachability, node.ready));
+            let sustained_unreachable = shard.sustained_unreachable_nodes_mask();
+            evidence.placement = metadata
+                .placement_context(
+                    peers,
+                    sustained_unreachable,
+                    shard.partition_report_cutoff(),
+                )
+                .map(Box::new);
         }
     }
     Ok(evidence)
@@ -309,6 +320,7 @@ fn observed_evidence(
         nodes,
         activation_readiness_blocker: None,
         placement: None,
+        metadata_target_probes: Vec::new(),
     }
 }
 
@@ -401,7 +413,9 @@ fn members_response(
         };
         members.push(member_response(
             node,
-            WireNodeEndpoint::try_from(&admission.endpoint)?,
+            WireNodeEndpoint::try_from(
+                crate::boot::rehearsal::advertised(node, &admission.endpoint).as_ref(),
+            )?,
             admission.rack.as_deref(),
             intent,
             role,
@@ -447,6 +461,7 @@ enum SelectedOperation<'a> {
     Placement(&'a PlacementRecord),
     Metadata(&'a MetadataTransitionRecord),
     Activation(&'a ActivationOperation),
+    Migration(&'a MigrationOperation),
 }
 
 impl SelectedOperation<'_> {
@@ -457,6 +472,7 @@ impl SelectedOperation<'_> {
             Self::Placement(record) => record.operation_id,
             Self::Metadata(record) => record.operation_id,
             Self::Activation(record) => record.generation,
+            Self::Migration(record) => record.operation_id,
         }
     }
 }
@@ -504,6 +520,7 @@ fn operation_response(
                 placement: None,
                 metadata: None,
                 activation: None,
+                migration: None,
                 groups,
             }
         }
@@ -515,6 +532,7 @@ fn operation_response(
                 MovePhase::Completed => WireClusterOperationState::Completed,
                 MovePhase::Abandoned => WireClusterOperationState::Abandoned,
                 MovePhase::Staging
+                | MovePhase::Cancelling
                 | MovePhase::CutCommitted { .. }
                 | MovePhase::Confirmed { .. } => WireClusterOperationState::InProgress,
             },
@@ -524,11 +542,12 @@ fn operation_response(
             expires_at_us: 0,
             updated_op: movement.updated_op,
             bound_incarnation: 0,
-            blocker: WireClusterBlocker::None,
+            blocker: move_blocker(movement, cluster),
             observation,
             placement: None,
             metadata: None,
             activation: None,
+            migration: None,
             groups,
         },
         SelectedOperation::Placement(record) => {
@@ -536,10 +555,11 @@ fn operation_response(
             if context.is_some_and(|snapshot| !snapshot.is_current(inner)) {
                 return Err(IggyError::TransientNotAccepted);
             }
-            placement_operation(record, inner, context, observation, groups)
+            let probes = evidence.metadata_target_probes.as_slice();
+            placement_operation(record, inner, (context, probes), observation, groups)
         }
         SelectedOperation::Metadata(record) => {
-            metadata_operation(record, cluster.revision, observation, groups)
+            metadata_operation(record, inner, observation, groups, evidence)
         }
         SelectedOperation::Activation(record) => activation_operation(
             record,
@@ -548,17 +568,44 @@ fn operation_response(
             groups,
             evidence.activation_readiness_blocker,
         ),
+        SelectedOperation::Migration(record) => {
+            migration_operation(record, cluster.revision, observation, groups)
+        }
     })
+}
+
+fn move_blocker(movement: &MoveRecord, cluster: &ClusterState) -> WireClusterBlocker {
+    match movement.phase {
+        MovePhase::Cancelling => WireClusterBlocker::AwaitingMoves,
+        MovePhase::Staging
+            if movement
+                .target
+                .members
+                .iter()
+                .zip(&movement.target.incarnations)
+                .any(|(node, disk)| cluster.target_voter_eligible(*node, *disk).is_err()) =>
+        {
+            WireClusterBlocker::AwaitingMetadataMembership
+        }
+        MovePhase::Staging if movement.store_checks.values().any(Option::is_some) => {
+            WireClusterBlocker::StoreDuty
+        }
+        MovePhase::Staging
+        | MovePhase::CutCommitted { .. }
+        | MovePhase::Confirmed { .. }
+        | MovePhase::Completed
+        | MovePhase::Abandoned => WireClusterBlocker::None,
+    }
 }
 
 fn placement_operation(
     record: &PlacementRecord,
     inner: &StreamsInner,
-    context: Option<&PlacementContext>,
+    (context, probes): (Option<&PlacementContext>, &[MetadataTargetProbe]),
     observation: WireClusterObservation,
     groups: PageResponse<WireOperationGroup>,
 ) -> ClusterOperationResponse {
-    let (status, blocker) = placement_status(inner, record, context);
+    let (status, blocker) = placement_status(inner, record, context, probes);
     ClusterOperationResponse {
         operation_id: record.operation_id,
         request_id: record.request_id,
@@ -586,6 +633,7 @@ fn placement_operation(
         placement: Some(status),
         metadata: None,
         activation: None,
+        migration: None,
         groups,
     }
 }
@@ -645,6 +693,7 @@ fn activation_operation(
             remaining_bytes: capacity.remaining_bytes as u64,
             blocker,
         }),
+        migration: None,
         groups,
     }
 }
@@ -689,11 +738,67 @@ fn activation_readiness_blocker(
 
 fn metadata_operation(
     record: &MetadataTransitionRecord,
-    revision: u64,
+    inner: &StreamsInner,
     observation: WireClusterObservation,
     groups: PageResponse<WireOperationGroup>,
+    evidence: &ClusterEvidence,
 ) -> ClusterOperationResponse {
-    let status = metadata_transition_status(record);
+    let revision = inner.cluster.revision;
+    let mut status = metadata_transition_status(record);
+    let departing = status.source_voters & !status.target_voters;
+    let duty_holder = if record.phase == BootstrapPhase::Authorized && departing != 0 {
+        let roster = if record.source.epoch == 0 {
+            status.source_voters
+        } else {
+            inner
+                .cluster
+                .static_bindings
+                .keys()
+                .fold(0, |mask, node| mask | node_mask(&[*node]))
+        };
+        record.source.members.iter().copied().find(|node| {
+            departing & node_mask(&[*node]) != 0
+                && inner
+                    .cluster
+                    .retained_store_duty(*node, roster, inner)
+                    .is_some()
+        })
+    } else {
+        None
+    };
+    let shortfall = if record.phase == BootstrapPhase::Authorized
+        && evidence.observer_role == WireObserverRole::Primary
+    {
+        let target_mask = node_mask(&record.target.members);
+        let voters = evidence
+            .metadata_target_probes
+            .iter()
+            .find(|probe| {
+                probe.operation_id == Some(record.operation_id)
+                    && probe.target_mask == target_mask
+                    && probe.revision == revision
+                    && probe.view == evidence.metadata_view
+            })
+            .map_or_else(
+                || {
+                    TargetVoters::ready(
+                        evidence
+                            .nodes
+                            .iter()
+                            .filter(|node| node.reachability == WireReachability::Reachable)
+                            .fold(0, |mask, node| mask | node_mask(&[node.node])),
+                    )
+                },
+                |probe| probe.voters,
+            );
+        metadata_target_quorum_check(&record.target.members, record.primary_node, voters).err()
+    } else {
+        None
+    };
+    if let Some(shortfall) = &shortfall {
+        status.required_voters = u8::try_from(shortfall.required_quorum).unwrap_or(u8::MAX);
+        status.missing_voters = shortfall.unavailable_nodes();
+    }
     let changed = status.source_voters ^ status.target_voters;
     ClusterOperationResponse {
         operation_id: record.operation_id,
@@ -701,23 +806,34 @@ fn metadata_operation(
         kind: WireClusterOperationKind::MetadataMembership,
         state: if record.is_confirmed() {
             WireClusterOperationState::Completed
+        } else if record.is_cancelled() {
+            WireClusterOperationState::Cancelled
         } else {
             WireClusterOperationState::InProgress
         },
         revision,
-        node_id: u8::try_from(changed.trailing_zeros())
-            .ok()
-            .filter(|_| changed != 0)
-            .unwrap_or(record.primary_node),
+        node_id: duty_holder.unwrap_or_else(|| {
+            u8::try_from(changed.trailing_zeros())
+                .ok()
+                .filter(|_| changed != 0)
+                .unwrap_or(record.primary_node)
+        }),
         created_at_us: record.created_at_us,
         expires_at_us: 0,
         updated_op: record.updated_op,
         bound_incarnation: 0,
-        blocker: WireClusterBlocker::None,
+        blocker: if duty_holder.is_some() {
+            WireClusterBlocker::StoreDuty
+        } else if shortfall.is_some() {
+            WireClusterBlocker::UnavailableVoter
+        } else {
+            WireClusterBlocker::None
+        },
         observation,
         placement: None,
         metadata: Some(status),
         activation: None,
+        migration: None,
         groups,
     }
 }
@@ -774,7 +890,7 @@ fn operation_groups(
                 .collect();
             (groups, next)
         }
-        SelectedOperation::Metadata(_) => (Vec::new(), None),
+        SelectedOperation::Metadata(_) | SelectedOperation::Migration(_) => (Vec::new(), None),
         SelectedOperation::Activation(record) => {
             let mut candidates = record
                 .groups
@@ -819,6 +935,12 @@ fn select_operation(
             .map(SelectedOperation::Activation)
             .or_else(|| {
                 cluster
+                    .migration
+                    .operation(operation_id)
+                    .map(SelectedOperation::Migration)
+            })
+            .or_else(|| {
+                cluster
                     .admission(operation_id)
                     .map(SelectedOperation::Admission)
             })
@@ -841,9 +963,15 @@ fn select_operation(
     };
     match selector {
         WireClusterOperationSelector::Active => cluster
-            .activation
+            .migration
             .active()
-            .map(SelectedOperation::Activation)
+            .map(SelectedOperation::Migration)
+            .or_else(|| {
+                cluster
+                    .activation
+                    .active()
+                    .map(SelectedOperation::Activation)
+            })
             .or_else(|| {
                 cluster
                     .active_operation(now_us)
@@ -872,6 +1000,12 @@ fn select_operation(
             .activation
             .operation_of_request(request_id)
             .map(SelectedOperation::Activation)
+            .or_else(|| {
+                cluster
+                    .migration
+                    .operation_of_request(request_id)
+                    .map(SelectedOperation::Migration)
+            })
             .or_else(|| {
                 cluster
                     .requests
@@ -1054,16 +1188,22 @@ fn micros(duration: Duration) -> u64 {
 mod tests {
     use super::*;
     use configs::cluster::{ClusterNodeConfig, ResolvedClusterNode, TransportPorts};
-    use iggy_binary_protocol::primitives::cluster::WireGroupMovePhase;
+    use iggy_binary_protocol::primitives::cluster::{WireGroupMovePhase, WireMigrationPhase};
     use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
     use iggy_binary_protocol::requests::cluster::{
         ManageClusterRequest, ManageClusterResolvedRequest, WireAdmitNode, WireClusterAction,
     };
-    use iggy_binary_protocol::responses::cluster::WireMetadataTransitionStatus;
-    use iggy_binary_protocol::version::{IGGY_PROTOCOL_VERSION, pack_protocol_version};
+    use iggy_binary_protocol::responses::cluster::{
+        WireMetadataTransitionStatus, WireMigrationStatus,
+    };
+    use iggy_binary_protocol::version::{
+        IGGY_PROTOCOL_VERSION, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL,
+        ROUTES_BY_EPOCH, pack_protocol_version,
+    };
     use iggy_common::{Durability, IggyTimestamp, JoinGrantSecret};
     use metadata::stm::ApplyContext;
-    use metadata::stm::cluster::{BootstrapPhase, RequestRecord, StoredConfiguration};
+    use metadata::stm::cluster::{RequestRecord, StoredConfiguration};
+    use metadata::stm::store_duties::StoreClaim;
     use metadata::stm::stream::Streams;
     use std::sync::atomic::AtomicU8;
 
@@ -1230,6 +1370,7 @@ mod tests {
             metadata_view: VIEW,
             ready: true,
             role: GroupRole::Voter { member: node },
+            sustained_unreachable: reachability == PeerReachability::Unreachable,
         }
     }
 
@@ -1564,6 +1705,75 @@ mod tests {
     }
 
     #[test]
+    fn given_a_client_below_0_12_6_when_reading_a_migration_should_refuse_as_needing_a_newer_protocol()
+     {
+        let mut inner = StreamsInner::new();
+        inner.cluster = admitted_cluster();
+        let directory = PartitionDirectory::default();
+        let now = Instant::now();
+        let backup = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Backup, &[], now);
+        let request = GetClusterOperationRequest {
+            selector: WireClusterOperationSelector::Operation(30),
+            page: WirePageQuery::default(),
+        };
+        let admission = operation_response(&inner, &backup, &directory, &request, (NOW_US, now))
+            .expect("pending admission");
+        let status = WireMigrationStatus {
+            migration_id: 7,
+            generation: 1,
+            peer_cluster: 9,
+            phase: WireMigrationPhase::Capturing,
+            catalog_revision: 3,
+            groups_total: 1,
+            groups_sealed: 0,
+            groups_unsealed: 0,
+            receipts_total: 3,
+            receipts_present: 0,
+            manifest: [0; 32],
+            target_root: [0; 32],
+            evidence: [0; 32],
+            decision: None,
+            blocker: None,
+        };
+        for (kind, phase) in [
+            (
+                WireClusterOperationKind::MigrationExport,
+                WireMigrationPhase::Capturing,
+            ),
+            (
+                WireClusterOperationKind::MigrationImport,
+                WireMigrationPhase::Closed,
+            ),
+        ] {
+            let migration = ClusterOperationResponse {
+                kind,
+                state: WireClusterOperationState::InProgress,
+                blocker: WireClusterBlocker::None,
+                migration: Some(WireMigrationStatus { phase, ..status }),
+                ..admission.clone()
+            };
+
+            for older in [
+                pack_protocol_version(0, 12, 3),
+                PLACEMENT_STATUS_PROTOCOL | ROUTES_BY_EPOCH,
+                RELEASE_ACTIVATION_PROTOCOL | ROUTES_BY_EPOCH,
+            ] {
+                assert!(matches!(
+                    operation_reply(&migration, older),
+                    Err(IggyError::ReplyNeedsNewerProtocol)
+                ));
+            }
+            let current = IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH;
+            let reply = operation_reply(&migration, current).expect("0.12.6 reply");
+            assert_eq!(
+                ClusterOperationResponse::decode_for_protocol(&reply, current)
+                    .expect("0.12.6 decode"),
+                migration
+            );
+        }
+    }
+
+    #[test]
     fn given_a_metadata_voter_change_when_reading_the_operation_should_report_its_phase_and_voters()
     {
         let mut inner = StreamsInner::new();
@@ -1620,6 +1830,8 @@ mod tests {
             staged_nodes: 0,
             cut_op: 0,
             confirm_op: 0,
+            required_voters: 0,
+            missing_voters: 0,
         };
         assert_eq!(
             (staged.kind, staged.state, staged.node_id, staged.metadata),
@@ -1659,6 +1871,111 @@ mod tests {
             read(&inner, WireClusterOperationSelector::Active),
             Err(IggyError::ClusterOperationNotFound)
         ));
+    }
+
+    #[test]
+    fn given_an_authorized_metadata_change_when_target_voters_are_unconfirmed_should_report_required_and_missing_voters()
+     {
+        let mut inner = StreamsInner::new();
+        let record = MetadataTransitionRecord {
+            operation_id: 40,
+            request_id: 6,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: [0x10, 0x11, 0x12, 0x13]
+                    .map(StorageIncarnation::from)
+                    .to_vec(),
+            },
+            primary_node: 1,
+            staged_nodes: 0b1000,
+            phase: BootstrapPhase::Authorized,
+            created_at_us: NOW_US,
+            updated_op: 40,
+        };
+        inner.cluster.metadata_transitions.insert(40, record);
+        inner.cluster.requests.insert(
+            6,
+            RequestRecord {
+                fingerprint: [0; 32],
+                operation_id: 40,
+            },
+        );
+        let directory = PartitionDirectory::default();
+        let now = Instant::now();
+        let request = GetClusterOperationRequest {
+            selector: WireClusterOperationSelector::Operation(40),
+            page: WirePageQuery::default(),
+        };
+
+        let query = |role: WireObserverRole, peers: &[PeerObservation]| {
+            let evidence = observed_evidence(1, 0, VIEW, 0, role, peers, now);
+            let response =
+                operation_response(&inner, &evidence, &directory, &request, (NOW_US, now)).unwrap();
+            let metadata = response.metadata.expect("metadata status");
+            (
+                response.blocker,
+                metadata.required_voters,
+                metadata.missing_voters,
+            )
+        };
+
+        // Only nodes 0 and 2 are reachable: quorum for 4 voters needs 3, and
+        // designated primary 1 plus promoted voter 3 are missing.
+        assert_eq!(
+            query(
+                WireObserverRole::Primary,
+                &[
+                    voter(0, Some(now), PeerReachability::Reachable),
+                    voter(1, Some(now), PeerReachability::Unreachable),
+                    voter(2, Some(now), PeerReachability::Reachable),
+                    voter(3, None, PeerReachability::Unknown),
+                ],
+            ),
+            (WireClusterBlocker::UnavailableVoter, 3, (1 << 1) | (1 << 3))
+        );
+
+        // Enough voters (0, 2, 3) are reachable, but designated primary 1 is not.
+        assert_eq!(
+            query(
+                WireObserverRole::Primary,
+                &[
+                    voter(0, Some(now), PeerReachability::Reachable),
+                    voter(1, Some(now), PeerReachability::Unreachable),
+                    voter(2, Some(now), PeerReachability::Reachable),
+                    voter(3, Some(now), PeerReachability::Reachable),
+                ],
+            ),
+            (WireClusterBlocker::UnavailableVoter, 3, 1 << 1)
+        );
+
+        // Once 3 target voters including designated primary 1 are reachable, no shortfall.
+        assert_eq!(
+            query(
+                WireObserverRole::Primary,
+                &[
+                    voter(0, Some(now), PeerReachability::Reachable),
+                    voter(1, Some(now), PeerReachability::Reachable),
+                    voter(2, Some(now), PeerReachability::Reachable),
+                    voter(3, Some(now), PeerReachability::Unreachable),
+                ],
+            ),
+            (WireClusterBlocker::None, 0, 0)
+        );
+
+        // A backup never claims a quorum shortfall.
+        assert_eq!(
+            query(
+                WireObserverRole::Backup,
+                &[voter(0, Some(now), PeerReachability::Reachable)],
+            ),
+            (WireClusterBlocker::None, 0, 0)
+        );
     }
 
     #[test]
@@ -1713,5 +2030,144 @@ mod tests {
         assert_eq!(response.members.items[0].storage_incarnation, 0x1010);
         assert_eq!(response.members.items[1].storage_incarnation, 0x2020);
         assert_eq!(response.members.items[2].storage_incarnation, 0);
+    }
+
+    #[test]
+    fn given_a_removal_when_the_voter_holds_the_store_claim_should_report_the_blocking_node() {
+        let mut inner = StreamsInner::new();
+        inner.cluster.revision = 40;
+        inner.cluster.metadata_transitions.insert(
+            40,
+            MetadataTransitionRecord {
+                operation_id: 40,
+                request_id: 6,
+                source: StoredConfiguration {
+                    epoch: 0,
+                    members: vec![0, 1, 2],
+                    incarnations: Vec::new(),
+                },
+                target: StoredConfiguration {
+                    epoch: 1,
+                    members: vec![0, 1],
+                    incarnations: [0x10, 0x11].map(StorageIncarnation::from).to_vec(),
+                },
+                primary_node: 0,
+                staged_nodes: 0,
+                phase: BootstrapPhase::Authorized,
+                created_at_us: NOW_US,
+                updated_op: 40,
+            },
+        );
+        let now = Instant::now();
+        let peers = [
+            voter(0, Some(now), PeerReachability::Reachable),
+            voter(1, Some(now), PeerReachability::Reachable),
+        ];
+        let evidence = observed_evidence(0, 0, VIEW, 0, WireObserverRole::Primary, &peers, now);
+        let read = |state: &StreamsInner| {
+            operation_response(
+                state,
+                &evidence,
+                state.stats_registry.directory(),
+                &GetClusterOperationRequest {
+                    selector: WireClusterOperationSelector::Active,
+                    page: WirePageQuery::default(),
+                },
+                (NOW_US, now),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(&inner).blocker, WireClusterBlocker::None);
+        inner.cluster.store.claim = Some(StoreClaim {
+            node: 2,
+            incarnation: StorageIncarnation::from(0x12),
+            successor: None,
+            revision: 41,
+        });
+        let response = read(&inner);
+        assert_eq!(response.blocker, WireClusterBlocker::StoreDuty);
+        assert_eq!(response.node_id, 2);
+    }
+
+    #[test]
+    fn given_reachable_voters_failing_target_probe_when_reading_operation_should_report_shortfall()
+    {
+        let mut inner = StreamsInner::new();
+        inner.cluster.revision = 40;
+        let record = MetadataTransitionRecord {
+            operation_id: 40,
+            request_id: 6,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: [0x1010u128, 0x2020, 0x3030, 0x4040]
+                    .map(StorageIncarnation::from)
+                    .to_vec(),
+            },
+            primary_node: 1,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Authorized,
+            created_at_us: NOW_US,
+            updated_op: 40,
+        };
+        inner.cluster.metadata_transitions.insert(40, record);
+        let now = Instant::now();
+        let all_reachable = [
+            voter(0, Some(now), PeerReachability::Reachable),
+            voter(1, Some(now), PeerReachability::Reachable),
+            voter(2, Some(now), PeerReachability::Reachable),
+            voter(3, Some(now), PeerReachability::Reachable),
+        ];
+        let mut evidence = observed_evidence(
+            1,
+            0,
+            VIEW,
+            0,
+            WireObserverRole::Primary,
+            &all_reachable,
+            now,
+        );
+        // Voters 2 and 3 are reachable on heartbeats but failed the target probe.
+        for (waiting, missing) in [
+            (&[][..], &[2, 3][..]),
+            // Learner 3 restarted and waits for voter 2.
+            (&[3], &[2]),
+            (&[2, 3], &[2, 3]),
+        ] {
+            evidence.metadata_target_probes = vec![MetadataTargetProbe {
+                operation_id: Some(40),
+                target_mask: node_mask(&[0, 1, 2, 3]),
+                revision: 40,
+                view: VIEW,
+                voters: TargetVoters {
+                    confirmed: node_mask(&[0, 1]),
+                    waiting: node_mask(waiting),
+                },
+            }];
+            let response = operation_response(
+                &inner,
+                &evidence,
+                inner.stats_registry.directory(),
+                &GetClusterOperationRequest {
+                    selector: WireClusterOperationSelector::Active,
+                    page: WirePageQuery::default(),
+                },
+                (NOW_US, now),
+            )
+            .unwrap();
+            let status = response.metadata.expect("metadata status");
+            assert_eq!(response.blocker, WireClusterBlocker::UnavailableVoter);
+            assert_eq!(status.required_voters, 3);
+            assert_eq!(
+                status.missing_voters,
+                node_mask(missing),
+                "waiting {waiting:?}"
+            );
+        }
     }
 }

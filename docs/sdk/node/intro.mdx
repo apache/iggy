@@ -146,6 +146,40 @@ try {
 
 This loop waits for messages until it is stopped. It stores checkpoints after printing. The group has its own offsets, separate from a standalone consumer.
 
+### Geo topics and their shadow topics
+
+> Unreleased: `apache-iggy` 0.11.0 has no geo consumer. Build the SDK from source until a later release ships it.
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `client.geoConsumerGroup` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```typescript
+const consumer = await client.geoConsumerGroup({
+  name: 'billing',
+  streamId: 'orders',
+  topicId: 'payments',
+  onError: (error) => console.warn(error.message),
+});
+try {
+  for await (const received of consumer) {
+    const { origin } = received;
+    console.log(origin.kind === 'local' ? 'local' : origin.name, received.message.payload.toString('utf8'));
+    await consumer.commit(received.checkpoint);
+  }
+} finally {
+  await consumer.shutdown();
+}
+```
+
+| Parameter | Default | Behavior |
+| --- | --- | --- |
+| `sources` | `GeoSources.Both` | Read the topic in this cluster, its shadow topics, or both |
+| `discoveryInterval` | 5000 ms | How often the consumer looks for shadow topics that appeared or went away |
+| `onError` | None | Receives the errors that end no loop |
+
+The other parameters are those of `client.consumerGroup` and apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer creates a missing group. With `createGroup: false` it still creates the ones on shadow topics.
+
+`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. An error that stops a partition ends the loop with a `GeoReadError`. Pass its `origin` to `seek` to move that partition, and start the loop again. `origin` is `undefined` when the search for shadow topics fails. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+
 ### Running the samples again
 
 All three samples can be run again without changes:
@@ -173,6 +207,12 @@ The client constructor accepts a few options:
 - **Administration**: users, personal access tokens, offsets, partitions, segments, and cluster metadata are all available on the client.
 - **Errors**: the package exports `ResponseError`, `DeserializeError`, `ProtocolFrameError`, and `VsrEvictionError` for precise error handling.
   For example, `client.client.list()` returns `[]` for an empty list and rejects with `DeserializeError` if the reply ends partway through a client record.
+
+> Unreleased: `client.stream.get()` and `client.topic.get()` reject with `DeserializeError` the same way when the reply ends partway through a stream or topic record. On `0.11.0` a reply cut in the fixed part or the name throws `RangeError`, and one cut inside an options block throws a plain `Error`, so catching `RangeError` alone misses it.
+
+> Unreleased: `client.client.getMe()` and `client.client.get({ clientId })` return the consumer groups of the client in `consumerGroups`, in group id order, each with its `streamId`, `topicId` and `groupId`. `client.client.get({ clientId })` returns `null` for an id that no connected client has. The `userId` of a client info is `null` for a client that has not signed in. `0.11.0` returns no consumer groups and gives a client that has not signed in the user id 4294967295.
+
+> Unreleased: `client.user.updatePermissions({ userId })` without `permissions` removes every permission of the user, as the Rust SDK does for `None`. `0.11.0` requires `permissions`.
 
 See the [foreign/node README](https://github.com/apache/iggy/tree/server-0.10.0/foreign/node) for the full API walkthrough.
 

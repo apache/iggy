@@ -21,7 +21,9 @@ A client using the static route (command 105) can still read an untouched partit
 | Replacement | `replace_cluster_node` | `POST /cluster/replacements` | Moves every copy of one node to a spare node that stores nothing yet. |
 | Maintenance | `maintain_cluster_node` | `POST /cluster/maintenance` | Drains the primary duties of one node and assesses whether it may stop. |
 
-`cancel_cluster_operation` and `POST /cluster/operations/{operation_id}/cancel` also cancel a placement operation. A cancelled evacuation, redistribution or replacement starts no more moves. The moves it started run to completion, so a partition is never left between two configurations. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
+Use `cancel_cluster_operation` or `POST /cluster/operations/{operation_id}/cancel` with the ID of the work you want to stop. Cancelling an evacuation, redistribution or replacement stops the coordinator from starting more moves. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
+
+Each move has a separate operation ID. Cancelling the placement leaves its current moves to finish. To stop a move before the cut, cancel the move by ID and follow that ID until the source group decides. If the placement stays active, it can plan another move after the first ends.
 
 A node is the subject of at most one placement operation at a time. A second request naming it fails with `ClusterOperationActive`. A node that is not in the cluster fails with `ClusterNodeUnknown`, a node without a recorded disk with `ClusterNodeStorageUnknown`, and a spare that already stores a copy with `ClusterSpareInUse`.
 
@@ -77,7 +79,19 @@ For a group of n voters, let W be the write quorum, E the election quorum and N 
 
 Redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies and only then removes the node's metadata vote. Replacing a voter first promotes the spare and removes the replaced node's vote last.
 
-An evacuation or replacement can finish even if the departing node stops answering. Once the move commits its target configuration, the coordinator can stop waiting for the departing node to store it. Once every other target node stores it, the coordinator can also stop waiting for the departing node to release its copy.
+### Wait for a move to settle
+
+During `staging`, a bound learner can copy the source history. The source keeps serving writes until the target voters and their disks are eligible for the cut. The cut is the last operation the source accepts. When some of the source voters stay, the move leaves `staging` only after a target node holds the cut on disk. The target starts from that history and commits a confirmation.
+
+From the cut until the target takes over, the partition refuses writes, polls and offset reads with `TransientNotAccepted`. Clients can retry them. A move that waits for a target node to hold the cut still shows `staging` and no cut, although the partition is already unavailable. If the wait passes 10 seconds, the source primary logs a warning that names the target nodes. Restore one of them to let the move continue. The partition serves again once a quorum of the target voters is up.
+
+A cancellation request can race the cut. Only one decision can commit in the source log. If cancellation wins, the move becomes `abandoned` and the source keeps serving. If the cut wins, the target must finish the handover. If the source loses quorum before either decision, restore its voters and query the same operation again. A timeout does not tell you which request won.
+
+### Check witnesses and cleanup
+
+A witness is a target disk that confirmed its copy. A release records that an old source copy was dropped. These facts can arrive after the new primary starts serving. A node can answer a health probe while it drains and still be ineligible to lead a partition.
+
+An evacuation or replacement can finish after sustained loss of contact with the departing node. Once the move commits its target configuration, the coordinator can stop waiting for the departing node to store it. Once every other target node stores it, the coordinator can also waive the departing node's remaining obligation. A node that answers but declines primaries is still reachable and must release its copy. A waiver does not add a witness or prove that a disk deleted its copy. A source disk keeps its repair copy until every target disk reports a real witness. Check the removal receipt before reusing storage.
 
 The metadata primary makes these voter changes itself, one at a time, and reports each as a `metadata_membership` operation. It does not remove the vote of a node that still claims the store root or keeps objects in it, and it hands the metadata primaryship away from a leaving node first. An operator can still change the voters directly, see [Change the metadata voters](/docs/sdk/cluster-membership#change-the-metadata-voters).
 
@@ -99,9 +113,9 @@ When a group's store prevents a move, `store_blocker` names the reporting node. 
 | --- | --- | --- |
 | `no_eligible_destination` | No node can take the group's copy under its factor and rack rules. | Add a node, or cancel. |
 | `failure_budget` | The step would leave the group below its margin. | Restore a node, wait, or cancel. |
-| `unavailable_voter` | A voter the step needs is down. | Restore the node, wait, or cancel. |
-| `group_busy` | Another move, a create or a delete holds the group. | Wait, or cancel. |
-| `awaiting_metadata_membership` | The metadata voters have not reached the set the operation needs. | Wait, or cancel. |
+| `unavailable_voter` | A required voter is unreachable, unready or has an out-of-sync copy. Maintenance reports it for the current voters of a partition or of the metadata group when they cannot spare the node, and no voter change is involved. An operation that changes the metadata voters reports it with the metadata group when the next group cannot write and elect without the named node. That change has not reached its cut yet. | Check the named node and group, wait for recovery or cancel. |
+| `group_busy` | A move, create or delete holds the group, or the stop scan is incomplete or waiting for a current report. | Leave the node running. Wait for fresh evidence or cancel. |
+| `awaiting_metadata_membership` | A metadata voter change that the operation needs is authorized or running, and no voter is known to block it. Maintenance never reports it. | Wait, or cancel. |
 | `awaiting_moves` | Moves the operation started are still running. | Wait, or cancel. |
 | `primary_duties` | The node still leads partitions or the metadata group. | Wait, or cancel. |
 | `rack_loss` | Stopping the node leaves a group on one rack. | Restore a node, wait, or cancel. |
@@ -114,10 +128,14 @@ Only the metadata primary holds fresh evidence of its peers, so read with `consi
 
 ## Stop a node
 
-For evacuation or replacement, wait for `completed` and a `removed` receipt (`ClusterNodeStop::Removed` in Rust) in `placement.stop`. Check its node ID and storage incarnation against the disk you intend to release. This durable receipt applies only to that disk. A later disk in the same slot needs its own receipt. The operation history keeps the newest removal receipt for each node when it drops older operations.
+For evacuation or replacement, wait for `completed` and a `removed` receipt (`ClusterNodeStop::Removed` in Rust) in `placement.stop`. For `removed`, read `placement.stop.decided_op`. Check the receipt’s node ID and storage incarnation against the disk you intend to release. This durable receipt applies only to that disk. A later disk in the same slot needs its own receipt. The operation history keeps the newest removal receipt for each node when it drops older operations.
 
-For maintenance, read the operation from the metadata primary immediately before stopping the node. Require an `assessed` verdict (`ClusterNodeStop::Assessed` in Rust) in `placement.stop` for that node with `safe` set to true at the current revision. If the verdict is missing, stale or unsafe, leave the node running. Wait for any incoming handover to settle and address the reported blocker. Other maintenance windows and unavailable voters can change the verdict.
+For maintenance, read the operation from the metadata primary immediately before stopping the node. Require an `assessed` verdict (`ClusterNodeStop::Assessed` in Rust) for that node with `placement.stop.safe` set to true. For `assessed`, `placement.stop.revision` identifies the membership revision. The revision does not change with every heartbeat or partition report. A previous safe verdict can expire while that revision stays the same.
 
-A safe assessment requires the node to give up all primary duties. Every group must retain its failure budget and a second copy, and a group spanning multiple racks must keep copies on more than one rack.
+If the verdict is missing, stale or unsafe, leave the node running. For `group_busy` without a node, wait for the coordinator to finish its scan or receive a fresh report. A new metadata primary needs reports from its own view. An `unavailable_voter` can name a running node whose copy is out of sync. Inspect the reported partition before trying to replace the node.
+
+The partition primary counts only copies with recent heartbeat replies in its current view. An active move can still require the node, even after its primaries move elsewhere.
+
+A safe assessment requires the node to give up all primary duties. Every affected group must retain a view-change quorum of ready voters and a second copy. If the reachable voters span multiple racks before the stop, the ready survivors must still span multiple racks.
 
 A maintenance assessment permits a temporary stop only. Preserve the disk and bring the node back with the same data. Check its storage incarnation, role and readiness in a fresh members read before closing the window. If the disk is unavailable, restore the required copy or follow the [recovery procedure](/docs/server/upgrading#upgrade-from-replica-wire-revision-13-to-14) for an interrupted activation.

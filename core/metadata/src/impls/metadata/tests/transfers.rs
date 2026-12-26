@@ -306,6 +306,7 @@ async fn given_newer_local_state_when_installing_stale_transfer_should_preserve_
             transferred_table,
             transfer_op,
             transfer_op,
+            0,
         )
         .await
         .unwrap();
@@ -433,7 +434,14 @@ async fn given_ahead_client_table_when_installing_older_transfer_should_preserve
     let snapshot = snapshot.encode().unwrap();
     let expected_table = table.encode();
     metadata
-        .install_state_transfer(&snapshot, Vec::new(), table, TABLE_FRONTIER, TABLE_FRONTIER)
+        .install_state_transfer(
+            &snapshot,
+            Vec::new(),
+            table,
+            TABLE_FRONTIER,
+            TABLE_FRONTIER,
+            0,
+        )
         .await
         .unwrap();
     metadata
@@ -443,6 +451,7 @@ async fn given_ahead_client_table_when_installing_older_transfer_should_preserve
             older_table.unwrap(),
             OLDER_FRONTIER,
             OLDER_FRONTIER,
+            0,
         )
         .await
         .unwrap();
@@ -668,7 +677,7 @@ async fn given_state_recovery_would_refuse_when_persisting_a_checkpoint_should_w
             metadata.change_log.snapshot(),
         )
         .unwrap();
-    let persisted = coordinator.persist_capture(capture, false).await;
+    let persisted = Box::pin(coordinator.persist_capture(capture, false)).await;
 
     assert!(matches!(persisted, Err(SnapshotError::InvalidState(_))));
     assert!(!coordinator.snapshot_path().exists());
@@ -745,6 +754,7 @@ async fn transferred_client_table_waits_for_applied_frontier_before_checkpoint()
             transferred_table,
             TABLE_FRONTIER,
             TABLE_FRONTIER,
+            0,
         )
         .await
         .unwrap();
@@ -878,7 +888,7 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
     // One op per slot is the largest tail that fits.
     let (snapshot, table) = transfer_with_tail(SNAPSHOT_OP, SLOTS as u64);
     metadata
-        .install_state_transfer(&snapshot, Vec::new(), table, FRONTIER, FRONTIER)
+        .install_state_transfer(&snapshot, Vec::new(), table, FRONTIER, FRONTIER, 0)
         .await
         .unwrap();
     for request in 1..=SLOTS as u64 {
@@ -928,7 +938,7 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
     let frontier = NEXT_SNAPSHOT_OP + tail;
     let (snapshot, table) = transfer_with_tail(NEXT_SNAPSHOT_OP, tail);
     let error = metadata
-        .install_state_transfer(&snapshot, Vec::new(), table, frontier, frontier)
+        .install_state_transfer(&snapshot, Vec::new(), table, frontier, frontier, 0)
         .await
         .unwrap_err();
     assert!(
@@ -956,14 +966,14 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
     let (snapshot, table) = transfer_with_tail(FRONTIER, fitting + 1 - FRONTIER);
     assert!(matches!(
         metadata
-            .install_state_transfer(&snapshot, Vec::new(), table, fitting + 1, fitting + 1)
+            .install_state_transfer(&snapshot, Vec::new(), table, fitting + 1, fitting + 1, 0,)
             .await,
         Err(SnapshotError::TransferTailExceedsJournal { .. })
     ));
     assert_eq!(durable_state(), before);
     let (snapshot, table) = transfer_with_tail(FRONTIER, fitting - FRONTIER);
     metadata
-        .install_state_transfer(&snapshot, Vec::new(), table, fitting, fitting)
+        .install_state_transfer(&snapshot, Vec::new(), table, fitting, fitting, 0)
         .await
         .unwrap();
     assert_eq!(metadata.client_table_frontier.get(), fitting);
@@ -1065,7 +1075,8 @@ async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boun
                         Vec::new(),
                         ClientTable::new(CLIENTS_TABLE_MAX),
                         frontier,
-                        frontier
+                        frontier,
+                        0,
                     )
                     .await,
                     Err(SnapshotError::MissingClientTable | SnapshotError::ClientTable(_))
@@ -1124,6 +1135,7 @@ async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boun
             table,
             SNAPSHOT_SEQ,
             SNAPSHOT_SEQ,
+            0,
         )
         .await
         .expect("install succeeds");
@@ -1199,12 +1211,14 @@ async fn given_a_source_superblock_write_when_entering_a_late_view_should_persis
     };
     let written = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
     assert_eq!(written.configuration.unwrap().configuration, target);
-    assert_eq!((written.view, written.log_view), (8, 5));
+    // The target's first view is fixed by the cut. The earlier, higher
+    // source view belongs to a different configuration epoch.
+    assert_eq!((written.view, written.log_view), (5, 5));
 }
 
 /// What a restart from `image` decides about its WAL, and the WAL head left
 /// after that decision.
-async fn restarted_history(image: &Path) -> (HistoryRecovery, Option<u64>) {
+pub(super) async fn restarted_history(image: &Path) -> (HistoryRecovery, Option<u64>) {
     let recovered = recover::<crate::MuxStateMachine<()>>(
         image,
         TRANSFER_RECEIVER,
@@ -1381,6 +1395,7 @@ async fn given_a_crash_after_the_transfer_truncate_when_restarting_should_stay_c
             table,
             TRANSFER_FLOOR,
             TRANSFER_FLOOR,
+            0,
         ));
         let mut image = None;
         let mut outcome = None;
@@ -1505,6 +1520,7 @@ async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_k
                 table,
                 TRANSFER_FLOOR,
                 TRANSFER_FLOOR,
+                0,
             ))
             .await;
             installed.unwrap();
@@ -1621,13 +1637,14 @@ async fn given_a_failed_superblock_write_when_an_install_lowers_the_binding_shou
             table,
             TRANSFER_FLOOR,
             TRANSFER_FLOOR,
+            0,
         )
         .await;
 
     assert!(
         matches!(
             installed,
-            Err(SnapshotError::HistoryBindingNotDurable {
+            Err(SnapshotError::TransferSuperblockNotDurable {
                 snapshot_seq: TRANSFER_FLOOR
             })
         ),
@@ -1677,6 +1694,7 @@ async fn given_a_proven_log_with_a_gap_below_the_snapshot_when_installing_should
         table,
         TRANSFER_FLOOR,
         TRANSFER_FLOOR,
+        0,
     ));
     let mut image = None;
     let mut outcome = None;
@@ -1746,6 +1764,7 @@ async fn given_an_install_error_after_the_binding_moved_when_restarting_should_s
                 table,
                 TRANSFER_FLOOR,
                 TRANSFER_FLOOR,
+                0,
             )
             .await;
         assert!(
@@ -1776,7 +1795,6 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     let consensus = md.consensus.as_ref().unwrap();
     let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
     let wal_path = metadata_dir.join("journal.wal");
-    let saved_wal = metadata_dir.join("journal.saved");
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
     let incoming_state = TestMux::default();
     incoming_state.users().ensure_root_user("restored", "hash");
@@ -1784,15 +1802,13 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
     let bytes = snapshot.encode().unwrap();
 
-    // Keep the open WAL readable but make the truncate's rename fail, after
-    // the new snapshot and its superblock pairing have reached disk.
-    std::fs::rename(&wal_path, &saved_wal).unwrap();
-    std::fs::create_dir(&wal_path).unwrap();
-    let failed = md
-        .install_state_transfer(&bytes, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
-        .await;
-    std::fs::remove_dir(&wal_path).unwrap();
-    std::fs::rename(&saved_wal, &wal_path).unwrap();
+    // The truncate fails after the new snapshot and its superblock pairing have
+    // reached disk.
+    let failed = with_damaged_wal(
+        &wal_path,
+        md.install_state_transfer(&bytes, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0),
+    )
+    .await;
     assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
     assert_eq!(consensus.commit_min(), 0);
     assert_eq!(
@@ -1812,6 +1828,7 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
             older_table,
             OLDER,
             OLDER,
+            0,
         )
         .await;
     assert!(
@@ -1852,6 +1869,7 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
                 table,
                 retry_floor,
                 retry_floor,
+                0,
             )
             .await
             .unwrap();
@@ -1885,7 +1903,6 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
     let md = transfer_receiver(directory.path(), true).await;
     let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
     let wal_path = metadata_dir.join("journal.wal");
-    let saved_wal = metadata_dir.join("journal.saved");
     let incoming_state = TestMux::default();
     incoming_state.users().ensure_root_user("restored", "hash");
     let offer = |created_at| {
@@ -1896,16 +1913,14 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
         (snapshot.encode().unwrap(), table)
     };
 
-    // Keep the open WAL readable but make the truncate's rename fail, after
-    // the snapshot and its superblock pairing have reached disk.
+    // The truncate fails after the snapshot and its superblock pairing have
+    // reached disk.
     let (first, table) = offer(1);
-    std::fs::rename(&wal_path, &saved_wal).unwrap();
-    std::fs::create_dir(&wal_path).unwrap();
-    let failed = md
-        .install_state_transfer(&first, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
-        .await;
-    std::fs::remove_dir(&wal_path).unwrap();
-    std::fs::rename(&saved_wal, &wal_path).unwrap();
+    let failed = with_damaged_wal(
+        &wal_path,
+        md.install_state_transfer(&first, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0),
+    )
+    .await;
     assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
     let durable = std::fs::read(metadata_dir.join("snapshot.bin")).unwrap();
 
@@ -1915,7 +1930,14 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
     // A crash once a rewritten snapshot is durable, before its superblock write.
     STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::DirectorySynced));
     let installed = md
-        .install_state_transfer(&second, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
+        .install_state_transfer(
+            &second,
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            0,
+        )
         .await;
     let image = crash_image(directory.path());
     let boundary = STOP_CHECKPOINT_AFTER.take();
@@ -1969,23 +1991,21 @@ async fn given_a_pending_checkpoint_after_failed_transfer_when_retried_should_ke
 
     let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
     let wal_path = metadata_dir.join("journal.wal");
-    let saved_wal = metadata_dir.join("journal.saved");
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
     let mut snapshot = IggySnapshot::create(&TestMux::default(), INSTALLED, 1).unwrap();
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-    std::fs::rename(&wal_path, &saved_wal).unwrap();
-    std::fs::create_dir(&wal_path).unwrap();
-    let failed = md
-        .install_state_transfer(
+    let failed = with_damaged_wal(
+        &wal_path,
+        md.install_state_transfer(
             &snapshot.encode().unwrap(),
             Vec::new(),
             table,
             INSTALLED,
             INSTALLED,
-        )
-        .await;
-    std::fs::remove_dir(&wal_path).unwrap();
-    std::fs::rename(&saved_wal, &wal_path).unwrap();
+            0,
+        ),
+    )
+    .await;
     assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
     assert_eq!(consensus.commit_min(), TRANSFER_FLOOR - 1);
     assert_eq!(coordinator.last_checkpoint().0, INSTALLED);
@@ -2024,6 +2044,7 @@ async fn given_a_pending_checkpoint_after_failed_transfer_when_retried_should_ke
         table,
         INSTALLED,
         INSTALLED,
+        0,
     )
     .await
     .unwrap();
@@ -2059,6 +2080,7 @@ async fn given_a_vouched_suffix_when_commits_walk_during_snapshot_io_should_pres
         table,
         TRANSFER_FLOOR,
         TRANSFER_FLOOR,
+        0,
     ));
     assert!(futures::poll!(&mut install).is_pending());
     consensus.advance_commit_max(TRANSFER_RECEIVER_HEAD);
@@ -2494,4 +2516,21 @@ const fn transfer_restart(coordinated: bool) -> (HistoryRecovery, Option<u64>) {
         },
         Some(TRANSFER_FLOOR - 1),
     )
+}
+
+/// Runs `install` while the first entry of the WAL does not verify. Its truncate
+/// then fails before the rename, which leaves the journal usable for a retry. A
+/// failed rename would poison it.
+async fn with_damaged_wal<F: Future>(wal_path: &Path, install: F) -> F::Output {
+    let intact = std::fs::read(wal_path).unwrap();
+    let mut damaged = intact.clone();
+    damaged[0] ^= DAMAGE_MASK;
+    std::fs::write(wal_path, damaged).unwrap();
+    let output = install.await;
+    assert!(
+        std::fs::read(wal_path).unwrap()[1..] == intact[1..],
+        "the install must fail before it replaces the WAL"
+    );
+    std::fs::write(wal_path, intact).unwrap();
+    output
 }

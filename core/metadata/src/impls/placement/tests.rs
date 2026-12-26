@@ -56,7 +56,10 @@ const VIEW_JUMP: usize = 8;
 const NO_CURSOR_ODDS: usize = 4;
 /// Picks of one round that the full walk judges.
 const ROUND_PICKS: usize = 6;
-const NO_MOVES: BTreeMap<IggyNamespace, PartitionPrimaryTransfer> = BTreeMap::new();
+const NO_MOVES: MovesInflight = MovesInflight {
+    moves: BTreeMap::new(),
+    per_member_max: usize::MAX,
+};
 /// A stream, a topic, or twice as often some partitions.
 const DELETE_KINDS: usize = 4;
 /// Created views of single-partition topics on 3 nodes. Node 0 leads five,
@@ -353,6 +356,32 @@ fn given_unchanged_inputs_when_selecting_again_should_reuse_the_last_scan() {
     );
 }
 
+/// The coordinator reports again for each newer ready answer of a peer. A
+/// scan walks every partition, so a report that moves only the expiry of the
+/// readiness must keep the last scan, and one that changes a flag must not.
+#[test]
+fn given_a_last_scan_when_a_report_moves_only_the_readiness_expiry_should_keep_it() {
+    const NEWER_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let expiry = Instant::now();
+    placement.observe_replicas(0, &[true; 3], 0, 0, Some(expiry));
+    assert!(
+        placement
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .is_some()
+    );
+
+    placement.observe_replicas(0, &[true; 3], 0, 0, Some(expiry + NEWER_ANSWER));
+    let kept = placement.last_scan.is_some();
+    placement.observe_replicas(0, &[true, true, false], 0, 0, Some(expiry + NEWER_ANSWER));
+
+    assert_eq!(
+        (kept, placement.last_scan.is_some()),
+        (true, false),
+        "the last scan after a newer expiry, then after a changed flag"
+    );
+}
+
 #[test]
 fn given_a_new_lifecycle_intent_when_selecting_again_should_scan_again() {
     let (streams, mut placement) = observed_topics(&[0, 0, 1, 2]);
@@ -393,7 +422,10 @@ fn given_unchanged_inputs_when_picking_within_a_round_should_reuse_the_hidden_co
     let first = placement
         .primary_rebalance_candidate(&deleting, 3, &[true; 3], None, &NO_MOVES)
         .unwrap();
-    let inflight = BTreeMap::from([(first.namespace, first)]);
+    let inflight = MovesInflight {
+        moves: BTreeMap::from([(first.namespace, first)]),
+        ..NO_MOVES
+    };
     // A tree at the same revision cannot differ from the counted one, so a
     // changed tree that kept its revision exposes a skipped count.
     let mut inner = deleting.read(Clone::clone);
@@ -447,7 +479,10 @@ fn given_a_new_lifecycle_intent_when_picking_within_a_round_should_count_again()
     let first = placement
         .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
         .unwrap();
-    let inflight = BTreeMap::from([(first.namespace, first)]);
+    let inflight = MovesInflight {
+        moves: BTreeMap::from([(first.namespace, first)]),
+        ..NO_MOVES
+    };
     let deleting = begin_topic_delete(&streams, HIDDEN_TOPIC);
 
     let second = placement
@@ -462,6 +497,76 @@ fn given_a_new_lifecycle_intent_when_picking_within_a_round_should_count_again()
     assert_eq!(
         second.target, 2,
         "the delete hides the only topic node 2 leads"
+    );
+}
+
+/// A move drains and cuts the group of its source, and a primary move in
+/// between ends that drain.
+#[test]
+fn given_a_partition_whose_replicas_move_when_picking_should_skip_it() {
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let moving = IggyNamespace::new(0, 0, 0);
+    let mut inner = streams.read(Clone::clone);
+    let created_revision = inner.committed_partition(moving).unwrap().created_revision;
+    inner.set_partition_transition(moving, created_revision, Some(100));
+    let streams = Streams::from(inner);
+
+    let transfer = placement
+        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+        .unwrap();
+
+    assert_ne!(transfer.namespace, moving);
+}
+
+/// A replica move starts without any primary move in flight, so the scan runs
+/// through the memo. The move bumps the cluster revision but not the partition
+/// tree's, so only that tells the memo its moving partition left the picks.
+#[test]
+fn given_a_replica_move_after_a_cached_scan_when_selecting_again_should_skip_the_moving_partition()
+{
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let first = placement
+        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+        .unwrap();
+    let mut inner = streams.read(Clone::clone);
+    let created_revision = inner
+        .committed_partition(first.namespace)
+        .unwrap()
+        .created_revision;
+    inner.cluster.revision += 1;
+    inner.set_partition_transition(first.namespace, created_revision, Some(100));
+    let moving = Streams::from(inner);
+
+    let next = placement
+        .primary_rebalance_candidate(&moving, 3, &[true; 3], None, &NO_MOVES)
+        .unwrap();
+
+    assert_ne!(
+        next.namespace, first.namespace,
+        "the memo must drop a partition a replica move took out of the picks"
+    );
+}
+
+/// A zero per-member budget moves no primary. It must not store a `None` that a
+/// later positive-budget call reads, nor read a transfer a positive one stored.
+#[test]
+fn given_a_zero_move_budget_when_selecting_should_return_none_without_touching_the_memo() {
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let zero = MovesInflight {
+        per_member_max: 0,
+        ..NO_MOVES
+    };
+    assert!(
+        placement
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &zero)
+            .is_none(),
+        "a zero budget moves no primary"
+    );
+    assert!(
+        placement
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .is_some(),
+        "the zero budget must not poison the memo of a positive one"
     );
 }
 
@@ -579,7 +684,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
 
     let (streams, mut placement) = unbalanced();
     let mut round = Vec::new();
-    let mut inflight = BTreeMap::new();
+    let mut inflight = NO_MOVES;
     while let Some(transfer) = placement.primary_rebalance_candidate(
         &streams,
         NODES,
@@ -593,7 +698,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
             round.len() < views.len(),
             "each move must reduce the imbalance"
         );
-        inflight.insert(transfer.namespace, transfer);
+        inflight.moves.insert(transfer.namespace, transfer);
         round.push(transfer);
     }
 
@@ -627,7 +732,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
         .primary_rebalance_candidate(&streams, NODES, &ELIGIBLE, None, &inflight)
         .expect("node 2 owes node 0 a move");
     assert_eq!(after_the_round.target, 0);
-    assert!(!inflight.contains_key(&after_the_round.namespace));
+    assert!(!inflight.moves.contains_key(&after_the_round.namespace));
 }
 
 #[test]
@@ -640,6 +745,17 @@ fn given_balanced_or_almost_balanced_primaries_when_selecting_should_not_transfe
                 .is_none()
         );
     }
+}
+
+#[test]
+fn given_four_voters_when_a_non_source_is_only_reachable_should_wait_for_a_ready_quorum() {
+    let (streams, mut placement) = observed_topics(&[0, 0, 0, 0]);
+    let candidate = |placement: &mut PlacementState, ready: &[bool], followers| {
+        placement.observe_replicas(0, ready, followers, 0, None);
+        placement.primary_rebalance_candidate(&streams, 4, ready, None, &NO_MOVES)
+    };
+    assert!(candidate(&mut placement, &[true, true, false, false], node_mask(&[2])).is_none());
+    assert!(candidate(&mut placement, &[false, true, true, false], node_mask(&[0])).is_some());
 }
 
 #[test]
@@ -877,6 +993,56 @@ fn given_nodes_in_racks_when_placing_should_spread_each_partition_over_racks() {
 }
 
 #[test]
+fn given_a_full_receiver_in_an_unused_rack_when_placing_should_prefer_it_over_a_shared_rack() {
+    let mut placement = PlacementState::default();
+    placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
+    let select =
+        |placement: &PlacementState| placement.select(&mut PlacementCounts::new(3), 0, Some(2));
+    placement.observe_replicas(0, &[true, true, false], node_mask(&[2]), 0, None);
+    assert_eq!(select(&placement), Ok((vec![0, 2], 0)));
+    placement.observe_replicas(0, &[true, true, false], 0, 0, None);
+    assert_eq!(select(&placement), Ok((vec![0, 1], 0)));
+}
+
+#[test]
+fn given_an_unconfirmed_peer_when_placing_should_prefer_a_ready_follower_even_in_the_same_rack() {
+    let mut placement = PlacementState::default();
+    placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
+    let select =
+        |placement: &PlacementState| placement.select(&mut PlacementCounts::new(3), 0, Some(2));
+    placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]), None);
+    assert_eq!(select(&placement), Ok((vec![0, 1], 0)));
+    placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[2]), None);
+    assert_eq!(select(&placement), Err(IggyError::TransientNotAccepted));
+    placement.observe_replicas(
+        0,
+        &[false, true, false],
+        node_mask(&[0]),
+        node_mask(&[2]),
+        None,
+    );
+    assert_eq!(select(&placement), Ok((vec![0, 1], 1)));
+}
+
+#[test]
+fn given_two_declining_peers_when_a_write_needs_one_should_wait_for_confirmation() {
+    let mut placement = PlacementState::default();
+    placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
+    let mut counts = PlacementCounts::new(3);
+    placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[1, 2]), None);
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Err(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(counts.replicas, [0; 3]);
+    placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]), None);
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Ok((vec![0, 1], 0))
+    );
+}
+
+#[test]
 fn given_replication_factor_when_placing_many_partitions_should_spread_primaries_and_copies() {
     const NODES: u8 = 5;
     let placement = PlacementState::default();
@@ -923,7 +1089,7 @@ fn given_factor_outside_the_cluster_when_placing_should_refuse() {
 #[test]
 fn given_a_down_node_when_placing_should_use_it_only_when_too_few_are_up() {
     let mut placement = PlacementState::default();
-    placement.observe_replicas(0, &[true, false, true]);
+    placement.observe_replicas(0, &[true, false, true], 0, 0, None);
     for _ in 0..4 {
         let mut counts = PlacementCounts::new(3);
         assert_eq!(
@@ -939,6 +1105,81 @@ fn given_a_down_node_when_placing_should_use_it_only_when_too_few_are_up() {
             "a down node never leads"
         );
     }
+}
+
+#[test]
+fn given_a_full_receiver_and_an_offline_node_when_placing_two_copies_should_use_the_reachable_follower()
+ {
+    let mut placement = PlacementState::default();
+    let mut counts = PlacementCounts::new(3);
+    placement.observe_replicas(0, &[false, false, true], node_mask(&[1]), 0, None);
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Ok((vec![1, 2], 1)),
+        "only node 2 can lead, but node 1 can acknowledge writes"
+    );
+    placement.observe_replicas(0, &[false, false, true], node_mask(&[0]), 0, None);
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Ok((vec![0, 2], 1))
+    );
+}
+
+#[test]
+fn given_a_topic_without_a_factor_when_too_few_nodes_are_ready_should_refuse() {
+    let mut placement = PlacementState::default();
+    // Node 2 is down and node 0 is draining, so node 1 is the only node that
+    // can both lead and acknowledge a write.
+    placement.observe_replicas(0, &[true, true, false], 0, 0, None);
+    let mut counts = PlacementCounts::new(3);
+    counts.draining = node_mask(&[0]);
+    assert_eq!(
+        placement.select(&mut counts, 0, None),
+        Err(IggyError::TransientNotAccepted),
+        "an all-nodes topic needs a write quorum of ready or confirmed nodes"
+    );
+}
+
+#[test]
+fn given_a_topic_without_a_factor_when_a_write_quorum_is_ready_should_place_it() {
+    let mut placement = PlacementState::default();
+    placement.observe_replicas(0, &[true, true, false], 0, 0, None);
+    let mut counts = PlacementCounts::new(3);
+    assert_eq!(
+        placement.select(&mut counts, 0, None),
+        Ok((Vec::new(), 0)),
+        "two ready nodes of three meet the write quorum"
+    );
+}
+
+#[test]
+fn given_sparse_voters_after_removal_when_placing_an_all_nodes_topic_should_count_only_the_active_voters()
+ {
+    let mut inner = StreamsInner::default();
+    inner.cluster.metadata_configuration = Some(StoredConfiguration {
+        epoch: 1,
+        members: vec![1, 2, 7],
+        incarnations: vec![11.into(), 12.into(), 17.into()],
+    });
+    let streams = Streams::from(inner);
+    let mut placement = PlacementState::default();
+    // Voters 1 and 2 are ready, voter 7 is not, so two of the three active
+    // voters can acknowledge a write. The write quorum of three voters is two;
+    // counting the five retired slots would raise it above the two ready ones.
+    placement.observe_replicas(
+        3,
+        &[false, true, true, false, false, false, false, false],
+        0,
+        0,
+        None,
+    );
+    let mut counts = placement.committed_counts(&streams, 3);
+    assert_eq!(counts.active_voters, 3, "slots 0, 3, 4, 5 and 6 retired");
+    assert_eq!(
+        placement.select(&mut counts, 3, None),
+        Ok((Vec::new(), 1)),
+        "two ready voters of three meet an all-nodes write quorum over the active voters"
+    );
 }
 
 #[test]
@@ -971,6 +1212,7 @@ fn given_imbalance_outside_a_group_when_rebalancing_should_move_only_to_a_member
             primaries: vec![4, 0, 0, 0, 0],
             replicas: vec![4, 4, 4, 0, 0],
             draining: 0,
+            active_voters: 5,
         }
     );
 
@@ -1049,7 +1291,7 @@ fn given_the_busiest_node_has_no_lighter_member_when_rebalancing_should_move_ano
 fn given_a_maintained_node_when_rebalancing_should_hand_off_its_primary_whatever_the_gap() {
     let first = IggyNamespace::new(0, 0, 0);
     let second = IggyNamespace::new(0, 0, 1);
-    let rebalance = |maintained: bool| {
+    let rebalance = |maintained: bool, eligible: &[bool], followers: u32| {
         let mut inner = learner_fixture();
         if maintained {
             let request = resolved_request(
@@ -1068,16 +1310,32 @@ fn given_a_maintained_node_when_rebalancing_should_hand_off_its_primary_whatever
             view,
         });
         placement.observe(&streams, &views);
+        placement.observe_replicas(0, eligible, followers, 0, None);
         let draining = placement.committed_counts(&streams, 3).draining;
         let transfer =
-            placement.primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES);
+            placement.primary_rebalance_candidate(&streams, 3, eligible, None, &NO_MOVES);
         (
             draining,
             transfer.map(|transfer| (transfer.namespace, transfer.target)),
         )
     };
-    assert_eq!(rebalance(false), (0, None), "a gap of one moves nothing");
-    assert_eq!(rebalance(true), (0b001, Some((first, 2))));
+    assert_eq!(
+        rebalance(false, &[true; 3], 0),
+        (0, None),
+        "a gap of one moves nothing"
+    );
+    assert_eq!(rebalance(true, &[true; 3], 0), (0b001, Some((first, 2))));
+    assert_eq!(
+        rebalance(true, &[false, true, true], node_mask(&[0])),
+        (0b001, Some((first, 2))),
+        "a full receiver can still hand off its primary"
+    );
+    assert_eq!(
+        rebalance(true, &[true, true, false], node_mask(&[2])),
+        (0b001, Some((first, 1))),
+        "a full receiver cannot take the primary"
+    );
+    assert_eq!(rebalance(true, &[false, true, true], 0), (0b001, None));
 }
 
 #[test]
@@ -1091,7 +1349,13 @@ fn given_sparse_voters_after_removal_when_creating_a_partition_should_use_only_t
     });
     let streams = Streams::from(inner);
     let mut placement = PlacementState::default();
-    placement.observe_replicas(3, &[false, true, true, false, false, false, false, false]);
+    placement.observe_replicas(
+        3,
+        &[false, true, true, false, false, false, false, false],
+        0,
+        0,
+        None,
+    );
     let mut counts = placement.committed_counts(&streams, 3);
     assert_eq!(
         placement.select(&mut counts, 3, Some(3)),
@@ -1106,6 +1370,7 @@ fn given_a_draining_node_when_placing_should_give_it_no_new_partition() {
         primaries: vec![0, 5, 5],
         replicas: vec![0, 5, 5],
         draining,
+        active_voters: 3,
     };
     let placement = PlacementState::default();
     assert_eq!(
@@ -1133,6 +1398,7 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
         primaries: vec![0, 5, 5],
         replicas: vec![0; 3],
         draining: 0,
+        active_voters: 3,
     };
     let mut placement = PlacementState::default();
     assert_eq!(
@@ -1140,7 +1406,7 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
         Ok((vec![0, 1], 0)),
         "without a coordinator every node counts as ready"
     );
-    placement.observe_replicas(1, &[false, true, true]);
+    placement.observe_replicas(1, &[false, true, true], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 1, None),
         Ok((Vec::new(), 1))
@@ -1152,18 +1418,18 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
             "evidence from an older view must not place factor {factor:?}"
         );
     }
-    placement.observe_replicas(2, &[false; 3]);
+    placement.observe_replicas(2, &[false; 3], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 2, None),
         Err(IggyError::TransientNotAccepted)
     );
-    placement.observe_replicas(2, &[]);
+    placement.observe_replicas(2, &[], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 2, Some(1)),
         Err(IggyError::TransientNotAccepted),
         "cleared evidence must not presume every node ready"
     );
-    placement.observe_replicas(2, &[true, false, true]);
+    placement.observe_replicas(2, &[true, false, true], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 2, Some(2)),
         Ok((vec![0, 2], 0))
@@ -1209,6 +1475,16 @@ fn given_ready_members_without_a_cluster_majority_when_rebalancing_should_not_mo
         None,
         "two of four nodes are no majority, though both members of each group are ready"
     );
+    let ready = [true, true, false, false];
+    for (followers, unconfirmed) in [(node_mask(&[2]), 0), (0, node_mask(&[2]))] {
+        placement.observe_replicas(0, &ready, followers, unconfirmed, None);
+        assert!(
+            placement
+                .primary_rebalance_candidate(&streams, NODES, &ready, None, &NO_MOVES)
+                .is_none(),
+            "an unrelated voter cannot complete the majority"
+        );
+    }
 }
 
 #[test]
@@ -1315,6 +1591,7 @@ fn given_a_partition_create_in_the_pipeline_when_remembering_should_reserve_unti
         primaries: vec![5, 0, 1],
         replicas: vec![1, 2, 3],
         draining: 0,
+        active_voters: 3,
     };
     placement
         .add_reservation(create_partitions.header(), &mut counts)
@@ -1325,6 +1602,7 @@ fn given_a_partition_create_in_the_pipeline_when_remembering_should_reserve_unti
             primaries: vec![6, 2, 1],
             replicas: vec![3, 4, 5],
             draining: 0,
+            active_voters: 3,
         }
     );
     let mut replaced = *create_partitions.header();
@@ -1373,6 +1651,8 @@ fn given_each_operation_when_remembering_should_reserve_only_the_partitions_it_a
             max_topic_size: u64::MAX,
         },
         geo_mode: GeoMode::Geo,
+        origin_tiers: false,
+        published: false,
     };
     let create_topic = topic_create(vec![assignment(4, 0, &[]), assignment(3, 1, &[])]);
     let rows = [
@@ -1420,6 +1700,7 @@ fn given_each_operation_when_remembering_should_reserve_only_the_partitions_it_a
             primaries: vec![1, 1, 0],
             replicas: vec![2, 2, 2],
             draining: 0,
+            active_voters: 3,
         }
     );
 }
@@ -1567,23 +1848,28 @@ fn assert_pick_matches_scan(
     context: &str,
 ) {
     let nodes = u8::try_from(eligible.len()).unwrap();
-    // A round: each pick joins the moves in flight and moves the cursor.
-    let mut inflight = BTreeMap::new();
-    let mut after = after;
-    for _ in 0..ROUND_PICKS {
-        let picked =
-            placement.primary_rebalance_candidate(streams, nodes, eligible, after, &inflight);
-        let scanned =
-            streams.read(|inner| placement.scan(inner, nodes, eligible, after, &inflight));
-        assert_eq!(
-            picked, scanned,
-            "{context}: eligible {eligible:?}, after {after:?}, in flight {inflight:?}"
-        );
-        let Some(picked) = picked else {
-            break;
+    for per_member_max in [usize::MAX, 2] {
+        // A round: each pick joins the moves in flight and moves the cursor.
+        let mut inflight = MovesInflight {
+            per_member_max,
+            ..NO_MOVES
         };
-        inflight.insert(picked.namespace, picked);
-        after = Some(picked.namespace);
+        let mut after = after;
+        for _ in 0..ROUND_PICKS {
+            let picked =
+                placement.primary_rebalance_candidate(streams, nodes, eligible, after, &inflight);
+            let scanned =
+                streams.read(|inner| placement.scan(inner, nodes, eligible, after, &inflight));
+            assert_eq!(
+                picked, scanned,
+                "{context}: eligible {eligible:?}, after {after:?}, in flight {inflight:?}"
+            );
+            let Some(picked) = picked else {
+                break;
+            };
+            inflight.moves.insert(picked.namespace, picked);
+            after = Some(picked.namespace);
+        }
     }
     if let Some((replicas, classes)) = &placement.classes {
         assert_eq!(
@@ -1603,25 +1889,34 @@ impl PlacementState {
     /// One primary move to a ready member of the same partition leading at
     /// least two fewer partitions, the widest such gap first. A partition
     /// qualifies only while enough of its members are ready to elect. Equal
-    /// gaps go to the lowest source node, then rotate with `after`.
+    /// gaps go to the lowest source node, then rotate with `after`. A member
+    /// at its limit of moves takes part in no more of them.
     fn scan(
         &self,
         inner: &StreamsInner,
         nodes: u8,
         eligible: &[bool],
         after: Option<IggyNamespace>,
-        inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+        inflight: &MovesInflight,
     ) -> Option<PartitionPrimaryTransfer> {
         let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
         let mut counts = vec![0_u64; usize::from(nodes)];
+        let mut member_moves = vec![0; usize::from(nodes)];
         self.for_each_partition(inner, |namespace, partition, report| {
             let view = report.map_or(partition.created_view, |report| report.view);
             // A move in flight leads from its target already.
-            let moving = inflight.get(&namespace).filter(|moving| {
+            let moving = inflight.moves.get(&namespace).filter(|moving| {
                 report.is_some_and(|report| {
                     (report.created_revision, report.view) == (moving.created_revision, moving.view)
                 })
             });
+            if moving.is_some() {
+                for node in partition.replica_set(nodes).nodes() {
+                    if let Some(moves) = member_moves.get_mut(usize::from(*node)) {
+                        *moves += 1;
+                    }
+                }
+            }
             let primary = moving.map_or_else(
                 || partition.primary_node(view, nodes),
                 |moving| Some(moving.target),
@@ -1636,7 +1931,7 @@ impl PlacementState {
             let Some(report) = report else {
                 return;
             };
-            if inflight.contains_key(&namespace) {
+            if inflight.moves.contains_key(&namespace) {
                 return;
             }
             let Some(source) = partition
@@ -1647,7 +1942,13 @@ impl PlacementState {
             };
             let members = partition.replica_set(nodes);
             let ready_members = members.nodes().iter().filter(|node| ready(**node)).count();
-            if ready_members < quorum_view_change(members.len()) {
+            if ready_members < quorum_view_change(members.len())
+                || members
+                    .nodes()
+                    .iter()
+                    .filter_map(|node| member_moves.get(usize::from(*node)))
+                    .any(|&moves| moves >= inflight.per_member_max)
+            {
                 return;
             }
             let Some(target) = members

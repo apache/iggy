@@ -58,6 +58,12 @@ public sealed partial class TcpMessageStream
     private uint? _rememberedUserId;
     private AutoLoginSettings? _configuredLoginOverride;
 
+    /// <summary>
+    ///     When set, turns the drawn pause after a refusal that a call retries into the pause that the call takes, so a
+    ///     test can end a call at its deadline between two attempts.
+    /// </summary>
+    internal Func<TimeSpan, TimeSpan>? RefusalPauseHook { get; set; }
+
     private readonly record struct PartitionRouteKey(Identifier StreamId, Identifier TopicId, uint PartitionId);
     private sealed record CachedRoute(ulong Generation, PartitionRoute Route,
         PartitionRoute Floor, bool Stale, long Sequence, long RefusedAt = 0)
@@ -609,7 +615,8 @@ public sealed partial class TcpMessageStream
                             operation.Uncertain = true;
                         }
                         if (operation is { Uncertain: true } && !status.Committed
-                            && status.StatusCode is not (VsrError.TRANSIENT_NOT_COMMITTED or VsrError.TRANSIENT_NOT_ACCEPTED or VsrError.NOT_PRIMARY))
+                            && status.StatusCode is not (VsrError.TRANSIENT_NOT_COMMITTED or VsrError.TRANSIENT_NOT_ACCEPTED or VsrError.NOT_PRIMARY
+                                or VsrError.FREE_SPACE_RESERVE_REACHED))
                         {
                             throw new VsrRequestOutcomeUnknownException(status, operation.Identity.RequestId);
                         }
@@ -662,7 +669,7 @@ public sealed partial class TcpMessageStream
                 // which one moved, so the caller looks up every route of the call again.
                 catch (IggyInvalidStatusCodeException error) when (error.StatusCode is
                     VsrError.TRANSIENT_NOT_ACCEPTED or VsrError.TRANSIENT_NOT_COMMITTED
-                    or VsrError.DEFERRED_POLL_CAPACITY_EXCEEDED
+                    or VsrError.DEFERRED_POLL_CAPACITY_EXCEEDED or VsrError.FREE_SPACE_RESERVE_REACHED
                     || error.StatusCode == VsrError.NOT_PRIMARY && replica is null
                     && code != CommandCodes.FETCH_MESSAGES_CODE)
                 {
@@ -686,6 +693,7 @@ public sealed partial class TcpMessageStream
                     lastWasNotPrimary = error.StatusCode == VsrError.NOT_PRIMARY;
                     var pause = retryImmediately ? TimeSpan.Zero
                         : PollRoutingRetryDelay(routingRetries++, Random.Shared.NextDouble());
+                    pause = RefusalPauseHook?.Invoke(pause) ?? pause;
                     if (generation != _consensusSession.Generation
                         || Environment.TickCount64 + (long)pause.TotalMilliseconds >= deadline)
                     {
@@ -699,8 +707,11 @@ public sealed partial class TcpMessageStream
                         }
                         throw;
                     }
-                    // A full server refuses a deferred request on the right route, so the route is kept.
-                    if (target is { } failed && error.StatusCode != VsrError.DEFERRED_POLL_CAPACITY_EXCEEDED)
+                    // A full server refuses a deferred request, and a primary below its free-space reserve a send, on
+                    // the right route, so the route is kept.
+                    if (target is { } failed
+                        && error.StatusCode is not (VsrError.DEFERRED_POLL_CAPACITY_EXCEEDED
+                            or VsrError.FREE_SPACE_RESERVE_REACHED))
                     {
                         RemovePartitionRoute(failed.Key, error.StatusCode == VsrError.NOT_PRIMARY ? route : null);
                     }
@@ -712,7 +723,7 @@ public sealed partial class TcpMessageStream
                             await RefreshPartitionRosterAsync(deadline, cancellation.Token);
                         }
                         catch (Exception refreshError) when (retained is null && operation is not { Uncertain: true }
-                            && (refreshError is NotConnectedException || IsSessionFailure(refreshError))
+                            && (refreshError is NotConnectedException || IsSessionFailure(refreshError) || IsSignInRefusal(refreshError))
                             && ResumesUnderNewSession(generation))
                         {
                             // The refused call was never admitted, so the next pass waits for the new session.
@@ -720,7 +731,7 @@ public sealed partial class TcpMessageStream
                     }
                 }
                 catch (Exception error) when (!sending && retained is null && operation is not { Uncertain: true }
-                    && (error is NotConnectedException || IsSessionFailure(error))
+                    && (error is NotConnectedException || IsSessionFailure(error) || IsSignInRefusal(error))
                     && (ResumesUnderNewSession(generation) || _consensusSession.Ended(generation) is not null))
                 {
                     // The session ended before the call was sent. The next pass waits for the new one. A call that no

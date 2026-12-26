@@ -46,6 +46,10 @@ pub enum FatalReason {
     /// example a superblock that stays unwritable for lack of a descriptor
     /// exits 3. Their exit line then gives the time of the first one.
     DescriptorsExhausted = 4,
+    /// The metadata WAL stopped accepting I/O: a rewrite stopped after its
+    /// rename, or a failed append could not be cut off again. Its index no
+    /// longer matches the file, and only a restart opens and scans the WAL again.
+    MetadataJournalPoisoned = 5,
 }
 
 impl FatalReason {

@@ -582,6 +582,24 @@ impl OperationDriver {
         payload: Bytes,
         replica_id: u8,
     ) -> Result<Bytes, IggyError> {
+        self.drive(Self::replica_call(code, payload, replica_id)?)
+            .await
+    }
+
+    pub(crate) async fn send_to_replica_once(
+        &self,
+        code: u32,
+        payload: Bytes,
+        replica_id: u8,
+    ) -> Result<Bytes, IggyError> {
+        let call = Self::replica_call(code, payload, replica_id)?;
+        self.drive_with_retries(call, Attempts::Once)
+            .await
+            .map_err(|failure| failure.error)
+            .map(|reply| reply.body)
+    }
+
+    fn replica_call(code: u32, payload: Bytes, replica_id: u8) -> Result<Call, IggyError> {
         if operation_for_code(code) != Operation::NonReplicated
             || matches!(
                 code,
@@ -594,8 +612,12 @@ impl OperationDriver {
         {
             return Err(IggyError::InvalidCommand);
         }
-        self.send(code, payload, RequestTarget::Replica(replica_id))
-            .await
+        Ok(Call::new(
+            code,
+            payload,
+            RequestTarget::Replica(replica_id),
+            operation_deadline(),
+        ))
     }
 
     /// Sends one request and returns the body of its reply. A poll goes
@@ -647,9 +669,12 @@ impl OperationDriver {
             }
             resumed => resumed?,
         };
-        self.drive_to_end(Call::resumed(ticket, retained, deadline))
-            .await
-            .map(|_| ())
+        self.drive_with_retries(
+            Call::resumed(ticket, retained, deadline),
+            Attempts::UntilDeadline,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Frees the lane of the retained operation `op`. Its outcome stays
@@ -663,12 +688,16 @@ impl OperationDriver {
     }
 
     async fn drive_reply(&self, call: Call) -> Result<CallReply, IggyError> {
-        self.drive_to_end(call)
+        self.drive_with_retries(call, Attempts::UntilDeadline)
             .await
             .map_err(|failure| failure.error)
     }
 
-    async fn drive_to_end(&self, mut call: Call) -> Result<CallReply, CallFailure> {
+    async fn drive_with_retries(
+        &self,
+        mut call: Call,
+        attempts: Attempts,
+    ) -> Result<CallReply, CallFailure> {
         let lineage = self.session.operation_lineage().lineage();
         let started = SessionEpoch {
             lineage,
@@ -693,6 +722,11 @@ impl OperationDriver {
             };
             call.settle_sent();
             match next {
+                Next::Pause | Next::AwaitLink(_) | Next::Again
+                    if matches!(attempts, Attempts::Once) =>
+                {
+                    return Err(call.expire().into());
+                }
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
                 Next::Again => return Err(call.expire().into()),
                 // The reader of the call cancelled it, so its refusal is the answer.
@@ -1350,12 +1384,11 @@ impl OperationDriver {
         call.roster_read = self
             .discover_or_reconnect(Target::Replica(replica), &ready_links, call.deadline)
             .await?;
-        Err(if call.roster_read {
-            Next::Again
-        } else if self.links.has_replica(replica) {
-            Next::AwaitLink(ready_links)
-        } else {
-            Next::Pause
+        Err(match (call.roster_read, self.links.has_replica(replica)) {
+            (true, false) => Next::Fail(IggyError::InvalidIdentifier),
+            (true, true) => Next::Again,
+            (false, true) => Next::AwaitLink(ready_links),
+            (false, false) => Next::Pause,
         })
     }
 
@@ -1408,9 +1441,10 @@ impl OperationDriver {
             }
             // The caller chose the replica, so its refusal is the answer.
             IggyError::NotPrimary if call.replica.is_some() => Err(Next::Fail(error)),
-            IggyError::DeferredPollCapacityExceeded => {
+            // The replica is the right one and can take the request later, so
+            // the route stays.
+            IggyError::DeferredPollCapacityExceeded | IggyError::FreeSpaceReserveReached => {
                 call.refusal = error;
-                call.settle_sent();
                 Err(Next::Pause)
             }
             // The refusal does not name the moved target, so the caller regroups.
@@ -2049,6 +2083,12 @@ impl Drop for ExplicitSignIn<'_> {
                 .fail_sign_in(self.lineage.lineage(), || self.driver.links.disconnect());
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Attempts {
+    Once,
+    UntilDeadline,
 }
 
 /// What a call does after an attempt that did not end it.

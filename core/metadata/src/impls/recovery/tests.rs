@@ -26,13 +26,13 @@ use super::*;
 use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare, checkpoint_checksum};
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-use crate::stm::snapshot::{ACTIVATED_SNAPSHOT_FORMAT_VERSION, Snapshotable};
+use crate::stm::snapshot::{RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION, Snapshotable};
 use crate::stm::stream::{Streams, StreamsSnapshot};
 use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
     PAT_TOKEN_HASH_BYTES, Users,
 };
-use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate};
+use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate, Learner};
 use iggy_binary_protocol::consensus::{Command, Operation};
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeKind;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -51,11 +51,14 @@ use iggy_common::{IggyTimestamp, MetadataChangeClass, StorageIncarnation, UserSt
 use journal::Journal;
 use server_common::iobuf::Owned;
 use std::cell::RefCell;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
 mod create_topic_receipts;
+mod inspection;
 mod reports;
 
 type TestStm = MuxStateMachine<()>;
@@ -253,6 +256,30 @@ async fn recover_empty_state() {
     assert!(recovered.journal.last_op().is_none());
 }
 
+/// A new metadata directory is durable only once its parent is synced, so a
+/// boot that cannot sync the parent must not go on to acknowledge writes.
+#[compio::test]
+async fn given_a_data_directory_that_cannot_be_synced_when_recovering_should_refuse_to_boot() {
+    let dir = tempdir().unwrap();
+    let mode = std::fs::metadata(dir.path()).unwrap().permissions();
+    std::fs::set_permissions(dir.path(), Permissions::from_mode(0o300)).unwrap();
+    // Root reads a directory whatever its mode.
+    let refuses_reads = std::fs::read_dir(dir.path()).is_err();
+
+    let recovered = recover::<TestStm>(
+        dir.path(),
+        CLUSTERED,
+        journal::prepare_journal::DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await;
+
+    std::fs::set_permissions(dir.path(), mode).unwrap();
+    assert_eq!(recovered.is_err(), refuses_reads);
+}
+
 #[compio::test]
 async fn recover_snapshot_only() {
     let dir = tempdir().unwrap();
@@ -283,78 +310,6 @@ async fn recover_snapshot_only() {
         Some(42)
     );
     assert_eq!(recovered.last_applied_op, None);
-}
-
-#[compio::test]
-async fn given_a_journal_only_identity_when_preflighting_should_read_the_committed_first_checksum()
-{
-    let dir = tempdir().unwrap();
-    let metadata_dir = dir.path().join("metadata");
-    std::fs::create_dir(&metadata_dir).unwrap();
-    let path = metadata_dir.join(METADATA_JOURNAL_FILE);
-    let first = make_chained_prepare(1, 0, 0);
-    let checksum = first.header().checksum;
-    let journal = PrepareJournal::open(&path, 0).await.unwrap();
-    journal.append(first).await.unwrap();
-    journal.storage_ref().fsync().await.unwrap();
-    drop(journal);
-    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
-    let solo = inspect_recovery(dir.path(), SOLO.into(), slots)
-        .await
-        .unwrap();
-    assert!(solo.snapshot.is_none());
-    assert_eq!(solo.log_id, Some(checksum));
-    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
-        .await
-        .unwrap();
-    assert_eq!(clustered.log_id, None);
-    let journal = PrepareJournal::open(&path, 0).await.unwrap();
-    journal
-        .append(make_chained_prepare(2, 1, checksum))
-        .await
-        .unwrap();
-    journal.storage_ref().fsync().await.unwrap();
-    drop(journal);
-    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
-        .await
-        .unwrap();
-    assert_eq!(clustered.log_id, Some(checksum));
-}
-
-#[compio::test]
-async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_refuse_without_repairing_it()
- {
-    let dir = tempdir().unwrap();
-    let metadata_dir = dir.path().join("metadata");
-    std::fs::create_dir(&metadata_dir).unwrap();
-    let wal = metadata_dir.join(METADATA_JOURNAL_FILE);
-    let journal = PrepareJournal::open(&wal, 0).await.unwrap();
-    journal.append(make_prepare(1, 32)).await.unwrap();
-    journal.storage_ref().fsync().await.unwrap();
-    drop(journal);
-    let before = std::fs::read(&wal).unwrap();
-    let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-    let mut state = vsr_state_with_checkpoint(0, 0);
-    state.commit_max = 1;
-    superblock.write(&state.to_bytes()).await.unwrap();
-    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
-    assert!(
-        inspect_recovery(dir.path(), CLUSTERED.into(), slots)
-            .await
-            .unwrap()
-            .snapshot
-            .is_none()
-    );
-
-    state.commit_max = 2;
-    superblock.write(&state.to_bytes()).await.unwrap();
-    drop(superblock);
-    let result = inspect_recovery(dir.path(), CLUSTERED.into(), slots).await;
-    assert!(
-        matches!(result, Err(RecoveryError::Journal(JournalError::Io(ref error)))
-        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("through op 2"))
-    );
-    assert_eq!(std::fs::read(wal).unwrap(), before);
 }
 
 #[compio::test]
@@ -1164,6 +1119,7 @@ async fn given_finalization_when_replaying_should_release_only_sessions_ended_at
             cluster: crate::stm::cluster::ClusterState::default(),
             segments: Vec::new(),
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
             items: Vec::new(),
             revision: CURRENT_REVISION,
             namespace_revision: CURRENT_REVISION,
@@ -2614,7 +2570,7 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
     // version.
     const CHECKPOINT_OP: u64 = 42;
     let mut snapshot = protected_snapshot(CHECKPOINT_OP);
-    snapshot.snapshot_mut().version = ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1;
+    snapshot.snapshot_mut().version = RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1;
     let foreign = snapshot.encode().unwrap();
 
     let dir = tempdir().unwrap();
@@ -2643,8 +2599,8 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
             found,
             expected,
         })) => {
-            assert_eq!(found, ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1);
-            assert_eq!(expected, ACTIVATED_SNAPSHOT_FORMAT_VERSION);
+            assert_eq!(found, RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1);
+            assert_eq!(expected, RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION);
         }
         Err(other) => panic!("expected a format-version refusal, got {other}"),
         Ok(_) => panic!("expected a foreign format version to refuse boot"),
@@ -2759,4 +2715,39 @@ async fn recover_accepts_matching_superblock_identity() {
     .await
     .unwrap();
     assert_eq!(recovered.recovered_state, Some(state));
+}
+
+#[compio::test]
+async fn given_a_solo_commit_above_the_wal_when_inspecting_should_refuse_the_gap() {
+    let directory = tempdir().unwrap();
+    let metadata_dir = directory.path().join("metadata");
+    std::fs::create_dir_all(&metadata_dir).unwrap();
+    drop(
+        PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
+            .await
+            .unwrap(),
+    );
+    let state = VsrState {
+        replica_count: 1,
+        commit_max: 1,
+        ..vsr_state_with_checkpoint(0, 0)
+    };
+    let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
+    superblock.write(&state.to_bytes()).await.unwrap();
+    drop(superblock);
+    let failure = inspect_recovery::<TestStm>(
+        directory.path(),
+        SOLO.into(),
+        journal::prepare_journal::DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .err();
+    let message = failure
+        .expect("a solo commit beyond the WAL must fail inspection")
+        .to_string();
+    assert!(message.contains("commit_max 1"), "{message}");
+    assert!(message.contains("watermark 0"), "{message}");
+    assert!(!message.contains("refusing boot"), "{message}");
 }

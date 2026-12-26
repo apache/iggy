@@ -145,9 +145,9 @@ public sealed class TopicOptions
     /// </summary>
     /// <remarks>
     ///     A geo topic needs an object store on every node of the cluster: while one is not ready, the server
-    ///     refuses <see cref="Enums.TopicType.Geo" /> with <c>feature_unavailable</c>. The <see cref="GeoMode" />
-    ///     of a geo topic fixes its tiered storage: on with <see cref="Enums.GeoMode.GeoLink" />, off with the
-    ///     other modes. The server refuses a <see cref="TieredStorage" /> that says otherwise with error code
+    ///     refuses <see cref="Enums.TopicType.Geo" /> with <c>feature_unavailable</c>. With
+    ///     <see cref="Enums.GeoMode.GeoLink" /> only <see cref="TieredStorage" /> needs one. The server refuses
+    ///     <see cref="TieredStorage" /> in the other modes with error code
     ///     4042, <c>invalid_option_value</c>. A geo topic also refuses an encrypted stream, keeps its name and
     ///     options, and can add partitions but never delete one.
     /// </remarks>
@@ -158,8 +158,8 @@ public sealed class TopicOptions
     ///     <see cref="Enums.GeoMode.Geo" />.
     /// </summary>
     /// <remarks>
-    ///     <see cref="Enums.GeoMode.GeoLink" /> needs a cluster with a <c>[geo] origin</c>, and fixes
-    ///     <see cref="TieredStorage" /> to on. Every mode fixes both durabilities to persisted, and the server
+    ///     <see cref="Enums.GeoMode.GeoLink" /> needs a cluster with a <c>[geo] origin</c>, and alone
+    ///     takes <see cref="TieredStorage" />, off by default. Every mode fixes both durabilities to persisted, and the server
     ///     ignores a durability the topic sets. A topic update switches a geo topic between
     ///     <see cref="Enums.GeoMode.Geo" /> and <see cref="Enums.GeoMode.GeoTiered" />. Only a geo topic takes a
     ///     mode: the server refuses one on a normal topic, and any other change of mode, with error code 4042,

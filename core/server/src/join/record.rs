@@ -53,6 +53,9 @@ pub struct JoinRecord {
     pub(crate) endpoint: ReplicaEndpoint,
     pub(crate) directory_revision: u64,
     pub(crate) voters: Vec<(u8, ReplicaEndpoint)>,
+    /// This boot minted the identity of this disk, so the disk has no earlier
+    /// life. Not stored, a record read back is of an earlier boot.
+    pub(crate) disk_minted: bool,
 }
 
 impl JoinRecord {
@@ -65,6 +68,8 @@ impl JoinRecord {
                     operation_id: self.operation_id,
                 }
             })?;
+            crate::boot::rehearsal::remap_nodes(&mut config.cluster.nodes)
+                .map_err(JoinError::Config)?;
             config
                 .validate_formation(group.released_slots)
                 .map_err(JoinError::Config)?;
@@ -115,7 +120,21 @@ impl JoinRecord {
             path: path.clone(),
             source,
         })?;
-        Self::decode(&bytes, &path).map(Some)
+        let mut record = Self::decode(&bytes, &path)?;
+        let remap = |slot, endpoint| {
+            crate::boot::rehearsal::replica(slot, endpoint)
+                .ok_or_else(|| JoinError::RecordCorrupt { path: path.clone() })
+        };
+        record.endpoint = remap(record.slot, record.endpoint)?;
+        for (slot, endpoint) in &mut record.voters {
+            *endpoint = remap(*slot, endpoint.clone())?;
+        }
+        if let Some(configuration) = &mut record.configuration {
+            for peer in &mut configuration.members {
+                peer.endpoint = remap(peer.slot, peer.endpoint.clone())?;
+            }
+        }
+        Ok(Some(record))
     }
 
     /// Write the record to `directory`, durably and whole.
@@ -232,6 +251,7 @@ impl JoinRecord {
             storage_incarnation,
             endpoint,
             voters,
+            disk_minted: false,
         })
     }
 }
@@ -268,6 +288,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            disk_minted: false,
         }
     }
 

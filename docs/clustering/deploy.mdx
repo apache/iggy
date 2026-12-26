@@ -176,7 +176,9 @@ Ask any node for the cluster state with the CLI:
   cluster metadata
 ```
 
-The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. Its status column comes from configuration, not from observation: every configured node reads `healthy`.
+The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. The answering node reports itself as `healthy`, `starting` or `maintenance`. The metadata primary reports each peer from its latest authenticated probe as `healthy`, `maintenance` or `unreachable`, and as `unknown` without a current probe.
+
+A normal backup reports its known primary as `healthy` or `maintenance` and every other peer as `unknown`, and an admitted node outside the roster also reads `unknown`. HTTP and binary clients older than protocol 0.12.7 read `healthy` in place of `unknown`.
 
 ## Check cluster members
 
@@ -192,15 +194,81 @@ A user with the `manage_servers` permission reads what the metadata primary obse
 
 Each node shows the membership it is meant to have, the membership the metadata group committed, and its reachability with the age of its last answer, kept apart. The header names the node that observed, its role and the metadata view. Only the metadata primary holds fresh evidence: ask it, or a backup reports every other node as unknown. Missing or stale evidence reads as unknown. `cluster operation` shows the operation in progress and the first thing it waits for.
 
+## Scale a running cluster
+
+To add capacity, admit a node and redistribute partition copies. To remove capacity, evacuate a node. These operations keep the cluster identity and the replication factor of each partition. Leave the initial `cluster.nodes` list unchanged. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the join settings and [Scale out](/docs/server/helm#scale-out) for Helm.
+
+Use a root account or an account with `manage_servers`. Run `iggy cluster members` against the metadata primary and record the membership revision and node IDs. For each bound disk, record the nonzero `storage_incarnation` from [`GET /cluster/members`](/docs/sdk/cluster-membership#read-members-and-operations). Finish any release activation or conflicting placement change first. Make sure that clients can reach the new node at its admission address and use [routing after a move](/docs/sdk/cluster-placement#routing-after-a-move).
+
+### Add a node
+
+For example, to grow a three-node cluster, reserve slot 3 for the new node. Use the same server build and replica authentication as the current voters.
+
+1. Run [`iggy cluster admit`](/docs/cli/commands#cluster) with the replica address, slot and client ports. Keep the request ID, expiry, operation ID and join secret.
+2. Start the node on an empty disk with `--replica-id 3`. Give it the admission operation ID, its replica endpoint, the current seeds and the secret.
+3. Wait for the admission to reach `bound`. Make sure that node 3 saved `join.record` and appears as a learner with the expected disk.
+4. Run `iggy cluster redistribute 3`. This promotes the learner to a metadata voter before it moves partition copies.
+5. Follow the returned operation ID with `iggy cluster operation --operation-id <id>`. Wait for completion. Read the members again and test client access to the moved partitions.
+
+The request ID identifies a change if the reply is lost. The operation ID tracks its progress. A voter change can temporarily take priority in the default operation view. Keep following the original ID. If you lose a reply, follow the [retry procedure](/docs/sdk/cluster-membership#retry-a-membership-change).
+
+### Remove or replace a node
+
+Keep the departing node online. Make sure that the remaining nodes can hold every copy and preserve the rack spread. For example, a partition with three replicas needs three eligible nodes after the removal.
+
+| Goal | Command for this example | When to release the disk |
+| --- | --- | --- |
+| Remove node 3 | `iggy cluster evacuate 3` | After the operation completes with a removal receipt for node 3 and its disk |
+| Replace node 2 with an unused, bound node 3 | `iggy cluster replace 2 3` | After the operation completes with a removal receipt for node 2 and its disk |
+| Restart node 3 temporarily | `iggy cluster maintain 3` | Keep its disk. Wait for a fresh safe stop assessment before stopping the process. |
+
+Evacuation and replacement move copies before removing the old metadata vote. Removing a vote alone fences the old disk. It does not release the admission or authorize reuse of the slot. Complete evacuation or replacement and keep the receipt.
+
+A removed voter keeps running until enough of the remaining voters to commit entered the new voter group, then its server stops. A returning disk can learn of its removal from the surviving voters over an authenticated connection. The server preserves that disk's data and stops. Keep the disk offline if the surviving voters cannot confirm its removal.
+
+If the operation stalls, read its [placement status](/docs/sdk/cluster-placement#read-the-status). Cancelling the placement stops new moves. Completed moves stay in effect. To cancel one pending move, use that move's operation ID. The source voters must still be able to commit the decision.
+
+### Check the next voter group
+
+Make sure the intended first primary can participate. Both the write quorum and the election quorum must remain available. A quorum is the minimum number of voters needed to decide. A replacement can add a spare before removing the old voter. Check the intermediate group too.
+
+A spare that has restarted on its disk must hear from every other voter in the new group before it can vote. The primary waits for every target voter to confirm readiness unless the current voters that stay can both commit and elect without the spare. A connected voter that is still catching up cannot count toward that quorum.
+
+For example, voter 2 is down and spare 3 has restarted. A direct promotion of 3 fails with `ClusterMetadataQuorumUnavailable` (15047) even when 3 is online. `iggy cluster replace 2 3` and `iggy cluster redistribute 3` are accepted, but they wait before the voter change and no copy moves. Their placement status reports the blocker `unavailable_voter` with the voter to restore, the metadata primary logs the voters that did not confirm, and the learner logs the voters it needs.
+
+Bring the missing voter back, and the operation continues by itself. If that voter is lost, cancel the operation and admit a spare on a new disk. The new spare can vote without the lost voter as long as it does not restart before its promotion. A partition with three replicas still needs three eligible destinations.
+
+| Voters after the next change | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Minimum available voters for both quorums | 1 | 2 | 2 | 3 | 3 | 4 | 5 | 6 |
+
+If one of three voters is offline, removing either healthy voter leaves one of the two remaining voters available. The primary refuses this change. Restore the offline voter or evacuate it while both healthy voters can commit. If the quorum disappears after the old voters close, recover the required original disks. A timeout cannot undo the decision.
+
+### Finish store duties
+
+A departing node can still own the store claim or a namespace of objects. Wait for a verified successor to take over each duty. A missed probe cannot release a claim. A delegated namespace can keep a slot reserved until a complete sweep finds no remaining objects. A voter that is about to be removed takes over no duty, and removing the vote of a node that still holds the objects of another node returns `ClusterStoreObjectsHeld` (15052).
+
+A voter removal that was accepted before its voter got a duty stays authorized while the voter holds it. Cancel it with `iggy cluster cancel <id>` and evacuate the node instead, which settles its objects. If the operation reports `store_duty`, restore access to the same store and check the claim and the successor's readiness before retrying.
+
+Before releasing a disk, match the [removal receipt](/docs/sdk/cluster-placement#stop-a-node) to its node ID and storage incarnation. A maintenance assessment can expire even if the membership revision stays the same. After maintenance, wait for the same disk to rejoin and close the window with `iggy cluster cancel <id>`.
+
 ## Reset a replica
 
-`iggy-server --fresh` deletes the configured data directory before boot, including its [storage identity](/docs/server/storage-engine#storage-identity-and-revision). A static voter can recover data while metadata still names its old disk. Keep `--fresh` out of restart commands. Wiping a quorum of replicas at the same time **destroys committed data**.
+`iggy-server --fresh` deletes **everything inside** the configured data directory on that replica, including its [storage identity](/docs/server/storage-engine#storage-identity-and-revision), metadata and partition copies. The directory itself stays in place. If `IGGY_PATH` points at a mount point, every file on that mount is in scope. Use a directory dedicated to Iggy. Wiping a quorum **destroys committed data**. Keep the flag out of restart commands.
+
+If `IGGY_PATH` is a symlink, the server empties its target. It removes symlinks inside the directory without following them. It refuses to clear the filesystem root. Before deleting files, the server checks that it can list every directory in the tree. A failure during deletion can still leave a partially cleared directory.
+
+Loss of the entire metadata directory is outside the automatic recovery guarantee. A static voter can recover data while metadata still names its old disk. Before considering a reset, check that the other voters hold quorum and that every partition on the disk has another recoverable copy. A partition with `replication_factor = 1` can lose its only copy even when the metadata group has quorum.
+
+Restore an admitted node from a consistent backup of its own disk. A reset erases its admission record and storage identity. See [Metadata recovery](/docs/server/storage-engine#metadata-plane) for the recovery checks.
 
 Start every configured metadata voter for the first bootstrap. The first election retains node 0 as the metadata primary. Once the group establishes its history, live voters can fail over with a quorum. After a full cluster shutdown, bring every voter back for recovery.
 
 For rolling restart checks, quorum requirements and recovery of a refused copy, follow [Release compatibility](/docs/server/upgrading#release-compatibility).
 
 ## Retire a lost voter
+
+`--lost-voter` cannot lower the quorum required by the committed configuration. In a two-voter group both disks must be available. Recover a quorum of authoritative histories before resuming writes. If that is impossible, preserve all disks and establish a separate recovery point with the old writers fenced.
 
 A restarted voter rejoins only after every other voter of its groups answered it. If one voter is lost for good while another restarts, the restarted one waits for the lost one and logs `Node 1 waits for nodes [2]`. Restart the waiting voter with the ID of the lost one:
 

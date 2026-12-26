@@ -353,6 +353,15 @@ struct ResponseVectorTests {
         #expect(metadata.nodes[1].endpoints.quic == 0)
     }
 
+    @Test func clusterMetadataWithoutFreshPeerEvidence() throws {
+        var bytes = Array(body("response.cluster_metadata"))
+        bytes[bytes.count - 1] = 5
+        let metadata = try Responses.clusterMetadata(bytes[...])
+        #expect(metadata.nodes[1].status == .unknown)
+        bytes[bytes.count - 1] = 6
+        #expect(throws: IggyError.self) { try Responses.clusterMetadata(bytes[...]) }
+    }
+
     @Test func clusterIdentity() throws {
         let identity = try Responses.clusterIdentity(body("response.cluster_identity"))
         let uid = ClusterUID(UInt128Value(low: UInt64.max - 2, high: UInt64.max))

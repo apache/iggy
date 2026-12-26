@@ -34,18 +34,17 @@ use crate::poll_plan::DiskReadPlan;
 use crate::poll_plan::DiskSegment;
 use crate::poll_plan::PartitionDirResolution;
 use crate::poll_plan::PollContext;
-
 use crate::poll_plan::PollReadResult;
 use crate::poll_plan::PollTier;
 use crate::poll_plan::{DiskFault, DiskReadOutcome, SealedSegmentHandle, SegmentSource};
 use crate::producer_state::ProducerAdmission;
 use crate::producer_state::StampedBatch;
-
 use crate::state_transfer::PartitionTransferUnavailable;
 use crate::types::COMMIT_WALK_OPS_MAX;
 use crate::types::RepairConclusion;
 use crate::view_fence::ViewWindowVerdict;
 use crate::{IggyIndexWriter, MessagesWriter};
+use crate::{IggyPartition, PartitionsConfig};
 use bytes::{Bytes, BytesMut};
 use compio::io::AsyncWriteAtExt;
 use consensus::AutoCommitRequestContext;
@@ -61,7 +60,6 @@ use iggy_binary_protocol::AckLevel;
 use iggy_binary_protocol::PrepareOkHeader;
 use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE;
-
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
@@ -72,7 +70,6 @@ use iggy_binary_protocol::{
 use iggy_common::Aes256GcmEncryptor;
 use iggy_common::ConsumerGroupId;
 use iggy_common::Durability::{Persisted, Replicated};
-
 use journal::DurableAppend;
 use journal::Journal as _;
 use journal::durable_storage::{DiskStorage, DurableStorage, OpenMode, RegularFiles, StorageEntry};
@@ -82,7 +79,6 @@ use server_common::MESSAGE_ALIGN;
 use server_common::SegmentStorage;
 use server_common::iobuf::Owned;
 use server_common::send_messages::BatchHeader;
-
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
     decode_batch_slice,
@@ -90,14 +86,11 @@ use server_common::send_messages::{
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
-
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt;
-
-use crate::{IggyPartition, PartitionsConfig};
 
 const TEST_CLUSTER: u128 = 1;
 
@@ -106,7 +99,7 @@ const MESSAGE_LESS_GROUP_ID: u64 = 7;
 const MESSAGE_LESS_EXTERNAL_GROUP_ID: u32 = 5;
 const MESSAGE_LESS_EXTERNAL_OFFSET: u64 = 9;
 
-pub(super) fn checksummed_segment_prepare(
+pub fn checksummed_segment_prepare(
     op: u64,
     parent: u128,
     offset: u64,
@@ -515,7 +508,7 @@ fn partition_control_request<B: MessageBus>(
 /// Constructs a result awaiting owner acceptance, without reading messages or
 /// updating progress. `Some` adds a placeholder fragment so completion takes
 /// the nonempty path; these bytes are never decoded. `None` models an empty read.
-fn poll_read_result<B: MessageBus>(
+pub fn poll_read_result<B: MessageBus>(
     partition: &IggyPartition<B>,
     consumer: PollingConsumer,
     auto_commit: bool,
@@ -548,6 +541,7 @@ fn poll_read_result<B: MessageBus>(
         truncated: false,
         read_error: None,
         first_batch_over_limit: false,
+        missing_remote_segment: None,
     }
 }
 
@@ -762,6 +756,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
+        origin: crate::PrimaryTransferOrigin::Coordinator,
     }
 }
 
@@ -1669,6 +1664,9 @@ async fn partition_with_committed_send(
     set_offset_dirs_under(&mut partition, &directory);
     partition.runtime_options.durability = durability;
     partition.runtime_options.consumer_offset_durability = durability;
+    // The WAL keeps the segment size it opens with, which a reboot checks.
+    let segment_size = partition.effective_segment_size();
+    partition.log.active_segment_mut().max_size = segment_size;
     partition.open_persistence().await.unwrap();
     partition.log.retire_front().unwrap();
     partition.install_empty_segment(&config, 0).await.unwrap();
@@ -1775,6 +1773,26 @@ fn store_offset_request(
         header.group = IggyNamespace::new(1, 1, 0).inner();
         header.size = u32::try_from(total).expect("request size fits u32");
     })
+}
+
+/// The prepare of `op` after `parent` that the primary of `partition` builds
+/// from an offset request, with the owner generation that a replay strips.
+fn offset_prepare<B: MessageBus>(
+    partition: &IggyPartition<B>,
+    request: Message<RoutedRequestHeader>,
+    op: u64,
+    parent: u128,
+) -> Message<PrepareHeader> {
+    let consensus = partition.consensus();
+    consensus.sequencer().set_sequence(op - 1);
+    consensus.set_last_prepare_checksum(parent);
+    let prepare = consensus::seal_prepare_capacity(
+        request.project(consensus),
+        consensus::PARTITION_DEDUP_CLIENTS_MAX,
+    );
+    consensus.sequencer().set_sequence(op);
+    consensus.set_last_prepare_checksum(prepare.header().checksum);
+    prepare
 }
 
 pub(super) async fn install_test_owner<B: MessageBus>(
@@ -2182,6 +2200,7 @@ mod floor_eviction;
 mod free_space;
 mod fresh_proofs;
 mod geo_positions;
+mod handover_recovery;
 mod history;
 mod journal_budget;
 mod link_hold;
@@ -2198,6 +2217,7 @@ mod manifest_publish;
 mod materialization;
 mod materialization_io;
 mod materialization_tail;
+mod migration_import;
 mod object_delete;
 mod offset_barriers;
 mod offset_lifecycle;

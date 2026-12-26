@@ -545,6 +545,7 @@ func TestProtocolParity_ClientHeadersCarryNoNamespace(t *testing.T) {
 
 func TestProtocolParity_PackedProtocolVersion(t *testing.T) {
 	sources := loadRustSources(t)
+	// This SDK pins the activation protocol because it does not decode migration status.
 	pattern := regexp.MustCompile(`RELEASE_ACTIVATION_PROTOCOL:\s*u32\s*=\s*pack_protocol_version\((\d+),\s*(\d+),\s*(\d+)\)`)
 	match := pattern.FindStringSubmatch(sources["version"])
 	require.NotNil(t, match, "the explicit activation protocol was not found")
@@ -556,7 +557,9 @@ func TestProtocolParity_PackedProtocolVersion(t *testing.T) {
 	patch, err := strconv.ParseUint(match[3], 10, 32)
 	require.NoError(t, err)
 
-	assert.Contains(t, sources["version"], "IGGY_PROTOCOL_VERSION: u32 = RELEASE_ACTIVATION_PROTOCOL")
+	assert.Contains(t, sources["version"], "IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL")
+	assert.Contains(t, sources["version"], "MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6)")
+	assert.Contains(t, sources["version"], "SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7)")
 	assert.Contains(t, sources["version"], "IGGY_PROTOCOL_VERSION_MIN: u32 = pack_protocol_version(0, 12, 3)")
 	assert.Contains(t, sources["version"], "PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4)")
 	assert.Contains(t, sources["version"], "ROUTES_BY_EPOCH: u32 = 1 << 30")

@@ -132,6 +132,43 @@ try {
 
 `reader()` reads batches from explicit partitions. `groupReader()` reads an existing group's assignment. Close a reader with `close()`. A timeout on `next(timeout_micros)` returns null and keeps a later batch available for the next call.
 
+## Geo topics and their shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `geoConsumerGroup()` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```php
+use Iggy\Exception\GeoReadException;
+use Iggy\GeoSources;
+
+$consumer = $client->geoConsumerGroup('billing', 'orders', 'payments', sources: GeoSources::Both);
+// A signal handler or another stop condition sets it to false.
+$running = true;
+try {
+    $messages = $consumer->iterMessages(idle_timeout_micros: 1_000_000);
+    while ($running) {
+        try {
+            foreach ($messages as $received) {
+                $origin = $received->origin->name ?? 'this datacenter';
+                echo "from {$origin}: {$received->message->payload()}", PHP_EOL;
+                $consumer->commit($received->checkpoint());
+                if (!$running) {
+                    break;
+                }
+            }
+        } catch (GeoReadException $error) {
+            // The consumer reads on after an error of one topic.
+            echo "read error: {$error->getMessage()}", PHP_EOL;
+        }
+    }
+} finally {
+    $consumer->shutdown();
+}
+```
+
+`sources` selects the topic in this cluster, its shadow topics, or both, which is the default. `discovery_interval_micros` sets how often the consumer looks for shadow topics that appeared or went away, five seconds by default. The other arguments are those of `consumerGroup()` and apply to the consumer of each topic.
+
+Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the one on the topic in this cluster. `commit()` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `origin` of a `GeoReadException` to `seek()` to move a stopped partition. It is null when the search for shadow topics fails. When it reads the topic in this cluster, the call refuses a topic that is not a geo topic and a shadow stream. It always refuses an HTTP client. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+
 ## API notes
 
 - Methods are camelCase and classes live in the `Iggy` namespace, for example `Iggy\Client` and `Iggy\SendMessage`.

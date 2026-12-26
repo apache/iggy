@@ -21,9 +21,17 @@
 //! entry, and the wire/domain identifier resolvers the read and data-plane
 //! routes ground their scopes through.
 
-use crate::dispatch::offset_names_link_group;
+use crate::dispatch::ServedReadEffect;
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::reads::{
     FrontierUnreached, FrontierWait, hold_for_frontier, read_needs_metadata_frontier,
+};
+use crate::http::error::{Consistency, ReadError};
+use crate::http::extractor::Identity;
+use crate::http::forward::metadata_floor;
+use crate::http::state::HttpInner;
+use crate::responses::{
+    NonReplicatedResponse, ReadCaller, ReadExtras, build_non_replicated_response,
 };
 use crate::shell::ServerShard;
 use bytes::Bytes;
@@ -31,7 +39,7 @@ use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::GET_STATS_CODE;
 use iggy_binary_protocol::primitives::page::{MAX_PAGE_LIMIT, WirePageQuery};
 use iggy_binary_protocol::responses::PageResponse;
-use iggy_binary_protocol::{WireConsumer, WireDecode, WireIdentifier};
+use iggy_binary_protocol::{IGGY_PROTOCOL_VERSION, WireConsumer, WireDecode, WireIdentifier};
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{Identifier, IggyError, IggyTimestamp};
 use message_bus::MessageBus;
@@ -42,12 +50,6 @@ use server_common::sharding::IggyNamespace;
 use server_common::yield_to_reactor;
 use std::rc::Rc;
 use std::time::Instant;
-
-use crate::http::error::{Consistency, ReadError};
-use crate::http::extractor::Identity;
-use crate::http::forward::metadata_floor;
-use crate::http::state::HttpInner;
-use crate::responses::{NonReplicatedResponse, build_non_replicated_response};
 
 /// The per-op RBAC + consistency check itself, without the waits: run the
 /// route's `rule` against the caller's committed permissions via the live
@@ -87,7 +89,7 @@ pub(in crate::http) fn authorize_read(
             users.authorize(|permissioner| rule(permissioner, identity.user_id))
         })
         .map_err(ReadError::Rejected)?;
-    if consistency == Consistency::Linearizable && !state.is_metadata_primary() {
+    if consistency == Consistency::Linearizable && !state.is_settled_metadata_primary() {
         return Err(state.not_primary_read_error(&identity.path_and_query, identity.client_ip));
     }
     Ok(())
@@ -150,8 +152,14 @@ pub(in crate::http) async fn read_local(
         body,
         Some(identity.user_id),
         &state.roster,
-        identity.client_ip,
-        clients_count,
+        ReadCaller {
+            ip: identity.client_ip,
+            protocol_version: IGGY_PROTOCOL_VERSION,
+        },
+        ReadExtras {
+            clients_count,
+            discovery: None,
+        },
     )
     .map_err(ReadError::Rejected)?
     {
@@ -193,8 +201,11 @@ pub(in crate::http) async fn read_whole_list<W: WireDecode>(
             &request(page.clone()),
             Some(identity.user_id),
             &state.roster,
-            identity.client_ip,
-            0,
+            ReadCaller {
+                ip: identity.client_ip,
+                protocol_version: IGGY_PROTOCOL_VERSION,
+            },
+            ReadExtras::default(),
         )
         .map_err(ReadError::Rejected)?
         else {
@@ -499,6 +510,25 @@ pub(in crate::http) fn resolve_gate_topic_ids(
     resolve_gate_topic(state, &wire_stream, &wire_topic)
 }
 
+pub(in crate::http) fn resolve_read_topic(
+    state: &HttpInner,
+    user_id: u32,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    effect: ReadEffect,
+) -> Result<Option<(usize, usize)>, IggyError> {
+    let (Ok(stream), Ok(topic)) = (identifier_to_wire(stream_id), identifier_to_wire(topic_id))
+    else {
+        return Ok(None);
+    };
+    effect.topic(
+        state.shard.plane.metadata().mux_stm.streams(),
+        user_id,
+        &stream,
+        &topic,
+    )
+}
+
 pub(in crate::http) fn check_partition_freshness(state: &HttpInner) -> Result<(), IggyError> {
     if state
         .shard
@@ -511,6 +541,47 @@ pub(in crate::http) fn check_partition_freshness(state: &HttpInner) -> Result<()
     } else {
         Err(IggyError::TransientNotAccepted)
     }
+}
+
+/// [`check_served_poll_freshness`] and [`authorize_read`] after an HTTP poll
+/// read returns from its owner. A node that stopped leading metadata meanwhile
+/// reports `TransientNotCommitted` (HTTP 504) after a possible auto-commit. A
+/// redirect or a retryable `503` would repeat the poll past the messages of
+/// this one.
+pub(in crate::http) fn authorize_served_poll(
+    state: &HttpInner,
+    identity: &Identity,
+    consistency: Consistency,
+    effect: ServedReadEffect,
+    rule: impl Fn(&Permissioner, u32) -> Result<(), IggyError>,
+) -> Result<(), ReadError> {
+    check_served_poll_freshness(state, effect)?;
+    authorize_read(state, identity, consistency, rule).map_err(|error| {
+        let stopped_leading = matches!(
+            error,
+            ReadError::RedirectToPrimary(_) | ReadError::NotPrimary | ReadError::AwaitingQuorum
+        );
+        if stopped_leading && effect == ServedReadEffect::MayAutoCommit {
+            ReadError::Rejected(IggyError::TransientNotCommitted)
+        } else {
+            error
+        }
+    })
+}
+
+/// Recheck metadata freshness after an HTTP poll read returns from its owner.
+/// Reports `TransientNotCommitted` (HTTP 504) if freshness expired after a
+/// possible auto-commit instead of a retryable `503`.
+fn check_served_poll_freshness(
+    state: &HttpInner,
+    effect: ServedReadEffect,
+) -> Result<(), ReadError> {
+    check_partition_freshness(state).map_err(|error| {
+        ReadError::Rejected(match effect {
+            ServedReadEffect::ReadOnly => error,
+            ServedReadEffect::MayAutoCommit => IggyError::TransientNotCommitted,
+        })
+    })
 }
 
 /// Authorize an HTTP data-plane write (produce / consumer-offset) on (stream,
@@ -555,7 +626,7 @@ pub(in crate::http) fn authorize_offset_write(
     let streams = state.shard.plane.metadata().mux_stm.streams();
     let link_group =
         resolve_gate_topic_ids(state, stream_id, topic_id).is_some_and(|(stream_id, topic_id)| {
-            offset_names_link_group(streams, stream_id, topic_id, consumer)
+            streams.offset_names_link_group(stream_id, topic_id, consumer)
         });
     authorize_data_plane(
         state,
@@ -666,21 +737,42 @@ pub(in crate::http) fn topic_durability(
               step"
 )]
 pub(in crate::http) mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::future::pending;
-    use std::net::Ipv4Addr;
-    use std::pin::pin;
-    use std::rc::Rc;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
+    use super::{
+        BarrierWait, Consistency, FrontierWait, ReadError, authorize_offset_write, authorize_read,
+        authorize_served_poll, barrier_state, hold_for_frontier, read_needs_metadata_frontier,
+    };
+    use crate::cluster_meta::ClusterRoster;
+    use crate::consumer_group::lease::SessionActivity;
+    use crate::dispatch::ServedReadEffect;
+    use crate::dispatch::test_support::{
+        LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER, acknowledge_heartbeat,
+        create_link_group_topics, create_one_partition_in, create_reader_request, prepare_message,
+        recreate_topic_in, register_reply,
+    };
+    use crate::http::error::{AuthError, ConsistencyQuery, WriteError};
+    use crate::http::extractor::{Authenticated, Identity, resolve_credential};
+    use crate::http::forward::metadata_commit_floor;
+    use crate::http::handlers::{
+        attest_cluster_migration, create_pat, get_client, get_clients, get_metadata_changes,
+        get_metrics, get_stats, get_user,
+    };
+    use crate::http::metrics::HttpMetrics;
+    use crate::http::relay_proof::RelayKey;
+    use crate::http::router;
+    use crate::http::session::{FIRST_REQUEST_ID, HttpSession, RegistrationBarrier};
+    use crate::http::state::{HttpInner, HttpState, MetadataWatermarks};
+    use crate::http::wire::encode_send_messages;
+    use crate::shell::{ServerMetadata, ServerMuxStateMachine, ServerShard};
     use axum::Json;
     use axum::body::Body;
     use axum::extract::{FromRequestParts, Path, Query, State};
     use axum::http::{Request, StatusCode, header::AUTHORIZATION};
     use axum::response::IntoResponse;
     use configs::server::ServerConfig;
-    use consensus::{LocalPipeline, MetadataHandle, VsrConsensus};
+    use consensus::{
+        ConfigurationEpoch, Consensus as _, GroupConfiguration, LocalPipeline, MetadataHandle,
+        PlaneKind, ReplicaSet, Sequencer as _, VsrAction, VsrConsensus,
+    };
     use futures::future::{Either, select};
     use futures::poll;
     use hyper::service::Service as _;
@@ -702,16 +794,18 @@ pub(in crate::http) mod tests {
     use iggy_binary_protocol::requests::users::{
         CreateUserRequest, DeleteUserRequest, UpdatePermissionsRequest,
     };
+    use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
     use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
     use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
     use iggy_binary_protocol::{
-        ConsumerSession, Operation, PrepareHeader, WireConsumer, WireDecode, WireEncode,
-        WireIdentifier, WireName, WireOptions,
+        Command, ConsensusHeader as _, ConsumerSession, DoViewChangeHeader, Operation,
+        PrepareHeader, StartViewChangeHeader, WireConsumer, WireDecode, WireEncode, WireIdentifier,
+        WireName, WireOptions,
     };
     use iggy_common::create_personal_access_token::CreatePersonalAccessToken;
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID as ROOT_USER_ID;
     use iggy_common::{
-        Identifier, IggyByteSize, IggyError, IggyTimestamp, MetadataChangeCursor,
+        AttestMigration, Identifier, IggyByteSize, IggyError, IggyTimestamp, MetadataChangeCursor,
         MetadataChangePhase, MetadataChangeStatus, UserStatus,
     };
     use message_bus::installer::conn_info::ClientTransportKind;
@@ -730,38 +824,22 @@ pub(in crate::http) mod tests {
     };
     use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
     use send_wrapper::SendWrapper;
+    use server_common::Message;
     use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
     use shard::shards_table::{PapayaShardsTable, ShardsTable};
     use shard::{
-        ConnectedClientInfo, LifecycleFrame, ListClientsReply, PARTITION_BUILD_HOLD,
-        PartitionConsensusConfig, PartitionRead, PartitionReadReply, ReplicaTopology, ShardFrame,
-        ShardIdentity, TaggedSender, shard_channel,
+        ConnectedClientInfo, LifecycleFrame, ListClientsReply, MetadataSubmit,
+        PARTITION_BUILD_HOLD, PartitionConsensusConfig, PartitionRead, PartitionReadReply,
+        ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, shard_channel,
     };
+    use std::cell::{Cell, RefCell};
+    use std::future::pending;
+    use std::net::Ipv4Addr;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use tokio::sync::Mutex;
-
-    use super::{
-        BarrierWait, FrontierWait, ReadError, authorize_offset_write, barrier_state,
-        hold_for_frontier, read_needs_metadata_frontier,
-    };
-    use crate::cluster_meta::ClusterRoster;
-    use crate::consumer_group::lease::SessionActivity;
-    use crate::dispatch::test_support::{
-        LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER,
-        create_link_group_topics, create_one_partition_in, create_reader_request, prepare_message,
-        recreate_topic_in, register_reply,
-    };
-    use crate::http::error::{AuthError, ConsistencyQuery, WriteError};
-    use crate::http::extractor::{Authenticated, Identity, resolve_credential};
-    use crate::http::handlers::{
-        create_pat, get_client, get_clients, get_metadata_changes, get_metrics, get_stats, get_user,
-    };
-    use crate::http::metrics::HttpMetrics;
-    use crate::http::relay_proof::RelayKey;
-    use crate::http::router;
-    use crate::http::session::{FIRST_REQUEST_ID, HttpSession, RegistrationBarrier};
-    use crate::http::state::{HttpInner, HttpState, MetadataWatermarks};
-    use crate::http::wire::encode_send_messages;
-    use crate::shell::{ServerMetadata, ServerMuxStateMachine, ServerShard};
 
     #[compio::test]
     async fn given_authenticated_read_when_account_replaced_or_password_changed_while_held_should_reject()
@@ -972,6 +1050,59 @@ pub(in crate::http) mod tests {
         assert_eq!(users.phase, MetadataChangePhase::Current);
         assert_eq!(users.items.len(), 2, "root and the reader");
         assert_eq!(users.current_page_token, None);
+    }
+
+    #[compio::test]
+    async fn given_an_http_attestation_when_the_owner_replies_should_recheck_the_account() {
+        for replace in [None, Some(true), Some(false)] {
+            let (sender, inbox, _replies) = shard_channel(0, 1, 1);
+            let mut state = read_state_on(Some(sender), None);
+            Rc::get_mut(&mut Rc::get_mut(&mut *state).unwrap().shard)
+                .unwrap()
+                .id = 1;
+            let mut reader = create_reader_request();
+            reader.permissions.as_mut().unwrap().global.manage_servers = true;
+            commit_user_request(
+                &state,
+                READER_CREATED_AT,
+                Operation::CreateUser,
+                &reader.to_bytes(),
+            );
+            let identity = authenticated_identity(&state, READER_ID, READER_CREATED_AT).await;
+            let mut handler = pin!(attest_cluster_migration(
+                State(state.clone()),
+                identity,
+                Query(ConsistencyQuery::default()),
+                Json(AttestMigration {
+                    operation_id: 7,
+                    challenge: [1; 32].into()
+                }),
+            ));
+            assert!(poll!(handler.as_mut()).is_pending());
+            let Ok(ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                MetadataSubmit::AttestMigration(submit),
+            ))) = inbox.try_recv()
+            else {
+                panic!("the attestation must reach its owner");
+            };
+            let status = replace.map_or(StatusCode::OK, |replace| change_reader(&state, replace));
+            submit
+                .reply
+                .try_send(Ok(MigrationAttestationResponse {
+                    operation_id: 7,
+                    challenge: [1; 32],
+                    slot: 1,
+                    disk: 2,
+                    boot: 3,
+                    decision_op: 4,
+                    decision_checksum: 5,
+                    configuration_epoch: 6,
+                    decision_digest: [8; 32],
+                    mac: [9; 32],
+                }))
+                .unwrap();
+            assert_eq!(handler.await.into_response().status(), status);
+        }
     }
 
     /// The client reads gather from every shard after their gate, and the
@@ -2314,5 +2445,202 @@ pub(in crate::http) mod tests {
                 assert_eq!(outcome.is_ok(), allowed, "{reason}: {outcome:?}");
             }
         }
+    }
+
+    #[compio::test]
+    async fn given_stepped_down_metadata_primary_when_authorizing_linearizable_read_should_fail_closed()
+     {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        assert!(
+            authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())).is_ok()
+        );
+
+        state
+            .shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .expect("metadata consensus exists")
+            .begin_view_probe();
+
+        assert!(
+            matches!(
+                authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())),
+                Err(ReadError::NotPrimary)
+            ),
+            "stepped-down metadata primary must fail closed on linearizable reads"
+        );
+    }
+
+    /// The poll stored an offset before the node stepped down, so an answer
+    /// that asks for a retry would skip its messages.
+    #[compio::test]
+    async fn given_a_served_poll_when_the_node_steps_down_should_answer_by_its_offset_commit() {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        let authorize = |effect, denied: bool| {
+            authorize_served_poll(
+                &state,
+                &identity,
+                Consistency::Linearizable,
+                effect,
+                |_, _| {
+                    if denied {
+                        Err(IggyError::Unauthorized)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        assert!(authorize(ServedReadEffect::MayAutoCommit, false).is_ok());
+        assert!(matches!(
+            authorize(ServedReadEffect::MayAutoCommit, true),
+            Err(ReadError::Rejected(IggyError::Unauthorized))
+        ));
+
+        state
+            .shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .expect("metadata consensus exists")
+            .begin_view_probe();
+
+        assert!(matches!(
+            authorize(ServedReadEffect::ReadOnly, false),
+            Err(ReadError::NotPrimary)
+        ));
+        let error = authorize(ServedReadEffect::MayAutoCommit, false)
+            .expect_err("a node that does not lead metadata must not serve the poll");
+        assert!(matches!(
+            error,
+            ReadError::Rejected(IggyError::TransientNotCommitted)
+        ));
+        assert_eq!(error.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    fn configure_three_voters(state: &HttpInner) -> &VsrConsensus<Rc<IggyMessageBus>> {
+        let consensus = state.shard.plane.metadata().consensus.as_ref().unwrap();
+        let config = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, 2]).unwrap(),
+            &[1, 2, 3].map(iggy_common::StorageIncarnation::from),
+        )
+        .unwrap();
+        consensus.enter_configuration_in_place(config, 0).unwrap();
+        consensus.mark_superblock_durable(0, 0);
+        consensus
+    }
+
+    #[compio::test]
+    async fn given_an_applied_view_when_one_backup_replies_should_allow_reads_and_the_commit_floor()
+    {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        let consensus = configure_three_voters(&state);
+        assert!(consensus::is_settled_primary(consensus));
+        assert!(consensus.applied_view_start());
+        assert!(!consensus.has_quorum_lease());
+        let read = || authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(()));
+        let error = read().expect_err("the local vote alone cannot authorize a read");
+        assert!(matches!(error, ReadError::AwaitingQuorum));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "not_primary");
+        assert!(body["reason"].as_str().unwrap().contains("quorum"));
+        assert_eq!(metadata_commit_floor(&state), None);
+        assert!(matches!(
+            authorize_served_poll(
+                &state,
+                &identity,
+                Consistency::Linearizable,
+                ServedReadEffect::MayAutoCommit,
+                |_, _| Ok(())
+            ),
+            Err(ReadError::Rejected(IggyError::TransientNotCommitted))
+        ));
+        acknowledge_heartbeat(consensus);
+        assert!(read().is_ok());
+        assert_eq!(
+            metadata_commit_floor(&state),
+            Some(state.shard.plane.metadata().applied_frontier().get())
+        );
+    }
+
+    #[compio::test]
+    async fn given_unapplied_view_start_when_authorizing_linearizable_read_should_fail_closed() {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        let consensus = configure_three_voters(&state);
+        consensus.sequencer().set_sequence(1);
+        let prepare = Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
+            |_, h: &mut PrepareHeader| {
+                h.command = Command::Prepare;
+                h.cluster = 1;
+                h.operation = Operation::CreateStream;
+                h.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
+                h.op = 1;
+                h.timestamp = 1;
+                h.group = consensus.group();
+                h.checksum = h.identity_checksum();
+            },
+        );
+        consensus.pipeline_message(PlaneKind::Metadata, &prepare);
+        let svc = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+            .transmute_header(|_, h: &mut StartViewChangeHeader| {
+                h.command = Command::StartViewChange;
+                h.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+                h.view = 3;
+                h.replica = 1;
+                h.group = consensus.group();
+                h.configuration_epoch = 1;
+                h.seal();
+            });
+        let dvc_size = size_of::<DoViewChangeHeader>() + size_of::<PrepareHeader>();
+        let dvc = Message::<DoViewChangeHeader>::new(dvc_size).transmute_header(
+            |_, h: &mut DoViewChangeHeader| {
+                h.command = Command::DoViewChange;
+                h.size = u32::try_from(dvc_size).unwrap();
+                h.view = 3;
+                h.replica = 2;
+                h.op = 1;
+                h.present_bitset = 1;
+                h.group = consensus.group();
+                h.configuration_epoch = 1;
+                h.seal();
+            },
+        );
+        let _: Vec<VsrAction> =
+            consensus.handle_start_view_change(PlaneKind::Metadata, svc.header());
+        let _: Vec<VsrAction> =
+            consensus.handle_do_view_change(PlaneKind::Metadata, dvc.header(), prepare.as_slice());
+        let _: Vec<VsrAction> = consensus.start_pending_view(PlaneKind::Metadata);
+        consensus.mark_superblock_durable(consensus.view(), consensus.log_view());
+        consensus.mark_history_certificate_durable(consensus.history_certificate());
+        acknowledge_heartbeat(consensus);
+        assert!(consensus::is_settled_primary(consensus));
+        assert!(!consensus.applied_view_start());
+        assert!(matches!(
+            authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())),
+            Err(ReadError::NotPrimary)
+        ));
+        consensus.advance_commit_max(1);
+        consensus.advance_commit_min(1);
+        assert!(consensus.applied_view_start());
+        assert!(
+            authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())).is_ok()
+        );
     }
 }

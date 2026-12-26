@@ -25,6 +25,7 @@
 
 mod credentials;
 mod fd_limit;
+mod fresh;
 mod handoff;
 pub(crate) mod ipc;
 mod learners;
@@ -32,18 +33,14 @@ mod listeners;
 mod memory;
 /// Shard 0's driver of the local steps of a metadata voter transition.
 pub mod metadata_transition;
+mod partition_preflight;
 mod recovery;
+pub(crate) mod rehearsal;
 mod storage_preflight;
 #[cfg(feature = "systemd")]
 pub mod systemd;
 mod threads;
 mod topology;
-
-pub use crate::dispatch::host::ServerHost;
-pub use credentials::{apply_default_root_credentials, initialize_root_user};
-pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
-pub use storage_preflight::storage_preflight;
-pub use threads::ShardHandles;
 
 use crate::STORAGE_FORMAT;
 use crate::boot::credentials::{RootCredentials, load_replica_tls_ctx, resolve_root_credentials};
@@ -72,11 +69,12 @@ use crate::boot::topology::{
     warn_listener_bindings,
 };
 use crate::consumer_group::lease::ConsumerGroupLiveness;
+pub use crate::dispatch::host::ServerHost;
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_links::NodeLinks;
 use crate::geo_peers::PeerAuth;
-use crate::join::{JoinRecord, ServerJoinAuthority};
+use crate::join::{JoinError, JoinRecord, ServerJoinAuthority};
 use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
@@ -101,6 +99,8 @@ use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
 use configs::sharding::ShardingConfig;
 use consensus::{Learner, MetadataBootstrap, MetadataHandle, PartitionsHandle};
+pub use credentials::{apply_default_root_credentials, initialize_root_user};
+pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{IggyDuration, StorageIncarnation, Validatable};
@@ -118,7 +118,6 @@ use metadata::{AppliedFrontier, ReplicaIdentity};
 use partitions::{FatalCommit, StoreViewRequest};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
-use server_common::fs_utils::remove_dir_all;
 use server_common::log::{Logging, LoggingSettings, TelemetrySettings};
 use server_common::sharding::IggyNamespace;
 use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
@@ -136,6 +135,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+pub use storage_preflight::storage_preflight;
+pub use threads::ShardHandles;
 use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
@@ -188,6 +189,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
         && config.cluster.enabled
         && let Some(node) = node
     {
+        rehearsal::configure(&mut config, node).map_err(ServerError::Config)?;
         let directory = Path::new(&config.path);
         let cluster = cluster_domain_id(&config.cluster.name);
         if let Some(record) = metadata_bootstrap::load(directory, cluster, node).await? {
@@ -221,6 +223,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                 }
             }
             config.cluster.nodes = formation;
+            rehearsal::remap_nodes(&mut config.cluster.nodes).map_err(ServerError::Config)?;
             if config.cluster.join.enabled
                 && let Some(admission) =
                     crate::join::inspect_join_record(&config, Some(node)).await?
@@ -267,7 +270,7 @@ pub async fn prepare_runtime_dirs(
         .await
         .map_err(ServerError::DiskIoProbe)?;
     if fresh {
-        wipe_system_path(config).await?;
+        fresh::wipe_system_path(config).await?;
     }
     if format == Some(STORAGE_FORMAT) {
         // The boot that published this marker can have stopped between the
@@ -388,39 +391,6 @@ fn persist_storage_format(system_path: &Path) -> Result<(), ServerError> {
         .and_then(|directory| directory.sync_all())
         .map_err(|source| ServerError::StorageFormatIo {
             path: system_path.join(STORAGE_FORMAT_FILE),
-            source,
-        })
-}
-
-/// Delete the configured system path so the server boots on empty state.
-async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
-    let path = config.get_system_path();
-    // `path` is relative by default and IGGY_PATH-overridable,
-    // so report what is actually about to be deleted, not what was configured.
-    let resolved = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
-
-    if config.cluster.enabled {
-        warn!(
-            path = %resolved.display(),
-            "--fresh wipes only this replica; recovery after erasing its entire metadata \
-             directory is outside the automatic recovery guarantee. Wiping a quorum \
-             destroys committed data. Do not keep --fresh in a restart service command"
-        );
-    }
-
-    if !Path::new(&path).exists() {
-        info!(path = %resolved.display(), "--fresh: system path does not exist, nothing to remove");
-        return Ok(());
-    }
-
-    warn!(path = %resolved.display(), "--fresh: removing the system path, ALL local data will be deleted");
-    // A half-removed directory is worse than no removal at all: the surviving
-    // superblock and snapshot no longer pair up, and boot would report the
-    // leftovers as a durability violation rather than as a failed wipe.
-    remove_dir_all(&path)
-        .await
-        .map_err(|source| ServerError::FreshWipeFailed {
-            path: resolved,
             source,
         })
 }
@@ -1382,11 +1352,7 @@ async fn recover_owner_metadata(
         &recovered.restore,
         recorded.map(|record| &record.source),
     )?;
-    let voting_group = match &metadata_group {
-        Some(group) if group.learner.is_some() => None,
-        Some(group) => Some(group.configuration.members().len()),
-        None => Some(topology.replica_count),
-    };
+    let voting_group = metadata_voters(topology, metadata_group.as_ref());
     let snapshot_op = recovered
         .snapshot
         .as_ref()
@@ -1414,6 +1380,7 @@ async fn recover_owner_metadata(
         None => {
             storage_identity::load_or_mint(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
+                .identity
         }
     };
     let storage_incarnation = disk_identity.storage_incarnation;
@@ -1443,6 +1410,17 @@ async fn recover_owner_metadata(
         }),
         root_credentials,
     ))
+}
+
+const fn metadata_voters(
+    topology: &TcpTopology,
+    group: Option<&recovery::RestoredMetadataGroup>,
+) -> Option<u8> {
+    match group {
+        Some(group) if group.learner.is_some() => None,
+        Some(group) => Some(group.configuration.members().len()),
+        None => Some(topology.replica_count),
+    }
 }
 
 /// A learner has no voting group. A sole voter has no peer to answer a
@@ -1764,7 +1742,7 @@ async fn start_shard_tasks(
     senders_for_notifier: Vec<TaggedSender>,
     metrics_for_notifier: ShardMetrics,
     recorded: Option<MetadataBootstrap>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
 ) -> Result<(Option<PumpHandle>, Rc<ReconcilerCtx>, StopSignals), ServerError> {
     let BuiltShard {
@@ -1860,30 +1838,30 @@ async fn wire_metadata_owner(
             node: admission.slot,
             incarnation: admission.storage_incarnation,
         });
+        let seed_directory: learners::SharedSeedDirectory = Rc::new(RefCell::new(
+            topology.admission.as_ref().and_then(|record| {
+                record.configuration.as_ref().map(|group| {
+                    learners::SeedDirectory::new(record.directory_revision, group, |slot| {
+                        record.voters.iter().any(|(voter, _)| *voter == slot)
+                    })
+                })
+            }),
+        ));
         learners::spawn_learner_sync(
             shard,
             bus,
-            learners::LearnerSync::new(
-                own,
-                topology.admission.as_ref().and_then(|record| {
-                    record.configuration.as_ref().map(|group| {
-                        (
-                            record.directory_revision,
-                            group.released_slots,
-                            group
-                                .members
-                                .iter()
-                                .filter(|peer| {
-                                    !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
-                                })
-                                .cloned()
-                                .collect(),
-                        )
-                    })
-                }),
-            ),
+            learners::LearnerSync::new(own, Rc::clone(&seed_directory)),
             Arc::clone(shutdown_flag),
         );
+        let join_seeds = if config.cluster.join.enabled {
+            config
+                .cluster
+                .join
+                .seed_addresses()
+                .map_err(JoinError::Config)?
+        } else {
+            Vec::new()
+        };
         let storage =
             storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
@@ -1922,6 +1900,14 @@ async fn wire_metadata_owner(
                 static_endpoints,
                 recorded,
                 PathBuf::from(config.get_system_path()),
+            )
+            .with_seeds(
+                topology
+                    .admission
+                    .as_ref()
+                    .map(|admission| admission.endpoint.clone()),
+                join_seeds,
+                seed_directory,
             ),
             config.cluster.nodes.clone(),
             Arc::clone(shutdown_flag),
@@ -1971,7 +1957,7 @@ fn spawn_message_pump(
 /// build left unbuilt. Returns its context.
 fn start_reconciler(
     built: &BuiltShard<'_>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
     reconcile_wake_rx: ShardReceiver<()>,
     reconcile_stop_rx: ShardReceiver<()>,

@@ -26,14 +26,19 @@ use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, Wi
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use metadata::placement_plan::{PlacementPlan, PlacementWalk, plan_slice};
+use metadata::cluster_evidence::TargetVoters;
+use metadata::placement_plan::{PlacementPlan, PlacementWalk, group_movement, plan_slice};
+use metadata::stm::cluster::{
+    ClusterState, MetadataTargetQuorumError, metadata_target_quorum_check,
+};
+use metadata::stm::placement_operation::PlacementRecord;
+use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{debug, info, trace, warn};
 
-/// How often the metadata primary plans the next step of each placement
-/// operation.
+/// Fallback for an unfinished walk or changed readiness without a commit.
 pub const PLACEMENT_PLAN_INTERVAL: Duration = Duration::from_millis(200);
 /// Partition groups one plan of one operation visits, so a plan stays short
 /// at any cluster size. The next plan resumes after the last group visited.
@@ -45,16 +50,56 @@ pub const PLACEMENT_STEP_RETRY: Duration = Duration::from_secs(2);
 /// Shard 0 of the metadata primary: the steps it proposed and when.
 #[derive(Debug, Default)]
 pub struct PlacementCoordinator {
-    next_plan: Option<Instant>,
+    /// Cluster revision at the last plan and the fallback deadline.
+    next_plan: Option<(u64, Instant)>,
     /// Per operation, the revision a step was proposed against and when.
     proposed: BTreeMap<u64, ProposedStep>,
     /// Per operation, where its next plan resumes the walk of the groups.
     walks: BTreeMap<u64, PlacementWalk>,
     /// The view a handoff of the metadata primaryship left, and when.
     handoff: Option<(u32, Instant)>,
+    /// The last cleanup step proposed and when.
+    cleanup: Option<(ReportClusterTransitionRequest, Instant)>,
+    /// Per operation, the target voters whose absence was last logged.
+    missing_voters: BTreeMap<u64, Vec<u8>>,
 }
 
 impl PlacementCoordinator {
+    fn plan_due(&mut self, now: Instant, revision: u64) -> bool {
+        if let Some((planned, deadline)) = self.next_plan
+            && planned == revision
+            && now < deadline
+        {
+            return false;
+        }
+        self.next_plan = Some((revision, now + PLACEMENT_PLAN_INTERVAL));
+        true
+    }
+
+    /// Whether `step` is new, or was proposed long enough ago to be lost.
+    fn cleanup_due(&mut self, step: ReportClusterTransitionRequest, now: Instant) -> bool {
+        if self.cleanup.is_some_and(|(proposed, at)| {
+            proposed == step && now.saturating_duration_since(at) < PLACEMENT_STEP_RETRY
+        }) {
+            return false;
+        }
+        self.cleanup = Some((step, now));
+        true
+    }
+
+    /// Whether `missing` differs from the voters last logged for the operation.
+    fn should_log_missing_voters(&mut self, operation_id: u64, missing: &[u8]) -> bool {
+        if self
+            .missing_voters
+            .get(&operation_id)
+            .is_some_and(|logged| logged == missing)
+        {
+            return false;
+        }
+        let _: Option<Vec<u8>> = self.missing_voters.insert(operation_id, missing.to_vec());
+        true
+    }
+
     fn discard(&mut self, operation_id: u64) {
         if let Some(discarded) = self.proposed.remove(&operation_id) {
             let _: Option<PlacementWalk> = self.walks.insert(operation_id, discarded.previous_walk);
@@ -81,9 +126,9 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
-    /// Propose the next step of every active placement operation, each
-    /// against the revision it was planned from, so a step planned before
-    /// another commits never applies.
+    /// Propose the next cleanup step of the cluster state and the next step of
+    /// every active placement operation, each against the revision it was
+    /// planned from, so a step planned before another commits never applies.
     pub(crate) fn tick_placement_coordinator(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
@@ -98,25 +143,64 @@ where
             return;
         }
         let now = self.bus.monotonic_now();
+        // Both a committed step and a terminal movement advance this
+        // revision. Data and namespace writes alone must not trigger a walk.
+        let revision = metadata
+            .mux_stm
+            .streams()
+            .read(|inner| inner.cluster.revision);
+        if !self
+            .placement_coordinator
+            .borrow_mut()
+            .plan_due(now, revision)
         {
-            let mut coordinator = self.placement_coordinator.borrow_mut();
-            if coordinator.next_plan.is_some_and(|next| now < next) {
-                return;
-            }
-            coordinator.next_plan = Some(now + PLACEMENT_PLAN_INTERVAL);
+            return;
         }
-        let available = self
+        if let Some(report) = metadata.mux_stm.streams().read(|state| {
+            state
+                .cluster
+                .migration
+                .expired_export(self.bus.realtime_micros())
+        }) {
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
+            return;
+        }
+        if let Some(step) = metadata
+            .mux_stm
+            .streams()
+            .read(StreamsInner::cluster_cleanup)
+            && self
+                .placement_coordinator
+                .borrow_mut()
+                .cleanup_due(step, now)
+        {
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(step));
+        }
+        self.propose_placement_steps(consensus.node_id(), now);
+    }
+
+    fn propose_placement_steps(&self, node_id: u8, now: Instant) {
+        let metadata = self.plane.metadata();
+        let peers = self
             .peer_observations()
-            .iter()
-            .filter(|peer| peer.ready && peer.reachability == PeerReachability::Reachable)
-            .filter_map(|peer| 1_u32.checked_shl(u32::from(peer.node)))
-            .fold(0, |mask, bit| mask | bit);
-        let Some(context) = metadata.placement_context(available) else {
+            .into_iter()
+            .map(|peer| (peer.node, peer.reachability, peer.ready));
+        let live_metadata = self.live_metadata_nodes_mask();
+        let sustained_unreachable = self.sustained_unreachable_nodes_mask();
+        let Some(context) = metadata.placement_context(
+            peers,
+            sustained_unreachable,
+            self.partition_report_cutoff(),
+        ) else {
             return;
         };
         let mut coordinator = self.placement_coordinator.borrow_mut();
+        let mut shortfalls = Vec::new();
         let PlacementCoordinator {
-            proposed, walks, ..
+            proposed,
+            walks,
+            missing_voters,
+            ..
         } = &mut *coordinator;
         let steps: Vec<ReportClusterTransitionRequest> = metadata.mux_stm.streams().read(|inner| {
             let active: Vec<u64> = inner
@@ -126,24 +210,47 @@ where
                 .collect();
             walks.retain(|operation_id, _| active.contains(operation_id));
             proposed.retain(|operation_id, _| active.contains(operation_id));
+            missing_voters.retain(|operation_id, _| active.contains(operation_id));
             inner
                 .cluster
                 .active_placements()
                 .filter_map(|record| {
                     let operation_id = record.operation_id;
+                    trace_moves(node_id, &inner.cluster, record);
                     // A step waits for its revision to change. Planning
                     // it again would only move the walk past it.
-                    let waiting = proposed.get(&operation_id).is_some_and(|proposal| {
-                        proposal.revision == record.revision
-                            && now.saturating_duration_since(proposal.at) < PLACEMENT_STEP_RETRY
-                    });
-                    if waiting {
+                    if let Some(proposal) = proposed.get(&operation_id)
+                        && proposal.revision == record.revision
+                        && now.saturating_duration_since(proposal.at) < PLACEMENT_STEP_RETRY
+                    {
+                        trace!(
+                            target: "iggy.placement",
+                            node = node_id,
+                            placement_id = operation_id,
+                            revision = record.revision,
+                            step = ?proposal.step,
+                            wait_ms = now.saturating_duration_since(proposal.at).as_millis(),
+                            "Placement waits for proposed step to commit"
+                        );
                         return None;
                     }
                     let walk = walks.entry(operation_id).or_default();
                     let previous_walk = *walk;
-                    match plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK) {
+                    let plan = plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK);
+                    trace_plan(node_id, inner.cluster.revision, record, plan);
+                    match plan {
+                        PlacementPlan::Step(WirePlacementStep::MetadataVoters { .. })
+                            if inner.cluster.metadata_history_full() =>
+                        {
+                            None
+                        }
                         PlacementPlan::Step(step) => {
+                            if let Some(shortfall) =
+                                voter_shortfall(&inner.cluster, record, step, live_metadata)
+                            {
+                                shortfalls.push((operation_id, shortfall));
+                                return None;
+                            }
                             let _: Option<ProposedStep> = proposed.insert(
                                 operation_id,
                                 ProposedStep {
@@ -169,6 +276,9 @@ where
                 .collect()
         });
         drop(coordinator);
+        for (operation_id, shortfall) in shortfalls {
+            self.log_target_shortfall(operation_id, &shortfall);
+        }
         for report in steps {
             self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
         }
@@ -176,15 +286,50 @@ where
 
     /// Whether a proposed move still matches the cluster and namespace revisions it was planned against.
     #[must_use]
-    pub fn placement_step_current(&self, report: &ReportClusterTransitionRequest) -> bool {
+    pub async fn placement_step_current(&self, report: &ReportClusterTransitionRequest) -> bool {
         let ReportClusterTransitionRequest::AdvancePlacement {
             operation_id,
             expected_revision,
-            step: step @ WirePlacementStep::Move { .. },
+            step,
         } = report
         else {
             return true;
         };
+        if let WirePlacementStep::MetadataVoters { primary } = *step {
+            let Some((members, next)) = self.plane.metadata().mux_stm.streams().read(|inner| {
+                inner.cluster.placement(*operation_id).and_then(|record| {
+                    inner
+                        .cluster
+                        .next_metadata_target_for_placement(record, primary)
+                })
+            }) else {
+                return false;
+            };
+            let live = self.probe_metadata_target_voters(&members).await;
+            if let Err(shortfall) = metadata_target_quorum_check(&members, next, live) {
+                // The primary confirms itself unless the probe was cut short.
+                if live.confirmed != 0 {
+                    self.log_target_shortfall(*operation_id, &shortfall);
+                }
+                self.discard_placement_step(report);
+                return false;
+            }
+            let _: Option<Vec<u8>> = self
+                .placement_coordinator
+                .borrow_mut()
+                .missing_voters
+                .remove(operation_id);
+        }
+        if let WirePlacementStep::WaiveLeavingNode { node, .. }
+        | WirePlacementStep::WaiveMoveWait { node, .. }
+        | WirePlacementStep::CancelStagedMove { node, .. } = *step
+            && self.sustained_unreachable_nodes_mask()
+                & 1u32.checked_shl(u32::from(node)).unwrap_or_default()
+                == 0
+        {
+            self.discard_placement_step(report);
+            return false;
+        }
         let mut coordinator = self.placement_coordinator.borrow_mut();
         let Some(proposal) = coordinator.proposed.get(operation_id) else {
             return false;
@@ -200,6 +345,24 @@ where
             coordinator.discard(*operation_id);
         }
         current
+    }
+
+    /// Warn once per set of target voters that `operation_id` misses.
+    fn log_target_shortfall(&self, operation_id: u64, shortfall: &MetadataTargetQuorumError) {
+        if self
+            .placement_coordinator
+            .borrow_mut()
+            .should_log_missing_voters(operation_id, &shortfall.missing_members)
+        {
+            warn!(
+                operation_id,
+                required_quorum = shortfall.required_quorum,
+                missing_members = ?shortfall.missing_members,
+                waiting_members = ?shortfall.waiting_members,
+                primary_ready = shortfall.primary_ready,
+                "Placement {operation_id} holds its metadata voter change: {shortfall}"
+            );
+        }
     }
 
     /// Revisit a move that the metadata pipeline refused before admission.
@@ -291,6 +454,453 @@ where
         dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &local_actions).await;
         if metadata.persist_superblock_if_needed(consensus).await {
             dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &wire_actions).await;
+        }
+    }
+}
+
+/// What a metadata voter `step` of `record` lacks with only the `live` nodes up.
+fn voter_shortfall(
+    cluster: &ClusterState,
+    record: &PlacementRecord,
+    step: WirePlacementStep,
+    live: u32,
+) -> Option<MetadataTargetQuorumError> {
+    let WirePlacementStep::MetadataVoters { primary } = step else {
+        return None;
+    };
+    let (members, next) = cluster.next_metadata_target_for_placement(record, primary)?;
+    metadata_target_quorum_check(&members, next, TargetVoters::ready(live)).err()
+}
+
+fn trace_plan(node: u8, cluster_revision: u64, placement: &PlacementRecord, plan: PlacementPlan) {
+    debug!(
+        target: "iggy.placement",
+        node,
+        request_id = placement.request_id,
+        placement_id = placement.operation_id,
+        revision = placement.revision,
+        cluster_revision,
+        phase = ?placement.phase,
+        started = placement.moves_started,
+        completed = placement.moves_completed,
+        inflight = placement.inflight.len(),
+        ?plan,
+        "Placement plan"
+    );
+}
+
+fn trace_moves(node: u8, cluster: &ClusterState, placement: &PlacementRecord) {
+    if !tracing::enabled!(target: "iggy.placement", tracing::Level::TRACE) {
+        return;
+    }
+    for &operation_id in &placement.inflight {
+        let Some(movement) = cluster.move_record(operation_id) else {
+            continue;
+        };
+        let status = group_movement(movement);
+        trace!(
+            target: "iggy.placement",
+            node,
+            placement_id = placement.operation_id,
+            cluster_revision = cluster.revision,
+            operation_id,
+            namespace_raw = movement.namespace,
+            updated_op = movement.updated_op,
+            phase = ?status.phase,
+            staged_nodes = movement.staged_nodes,
+            missing_nodes = status.missing_nodes,
+            acked_nodes = movement.acked_nodes,
+            source_only_nodes = movement.source_only_nodes(),
+            released_nodes = movement.released_nodes,
+            store_blocker = ?status.store_blocker,
+            "Placement move evidence"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primary_rebalance::tests::{
+        METADATA_VIEW, REPLICAS, SOURCE, TARGET, TestShard, owner, owner_at,
+    };
+    use crate::primary_rebalance::{PROBE_INTERVAL, PROBE_TIMEOUT};
+    use crate::{LifecycleFrame, Receiver, ShardFrame};
+    use consensus::BootstrapPhase;
+    use iggy_binary_protocol::PrimaryRebalanceKind;
+    use iggy_common::StorageIncarnation;
+    use journal::superblock::PingPongSuperblock;
+    use metadata::MuxStateMachine;
+    use metadata::impls::metadata::StreamsFrontend;
+    use metadata::stm::cluster::{
+        ClusterHistoryLimit, MetadataTransitionRecord, StoredConfiguration,
+    };
+    use metadata::stm::placement_operation::{PlacementKind, PlacementPhase};
+    use metadata::stm::user::Users;
+    use std::collections::BTreeSet;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::task::Poll;
+
+    const OPERATION: u64 = 51;
+    const OPERATION_REVISION: u64 = 9;
+    const MOVE: u64 = 47;
+
+    #[test]
+    fn given_a_placement_step_when_the_revision_advances_should_plan_before_the_fallback() {
+        let mut coordinator = PlacementCoordinator::default();
+        let now = Instant::now();
+        let tick = PLACEMENT_PLAN_INTERVAL / 10;
+        assert!(coordinator.plan_due(now, 1));
+        assert!(!coordinator.plan_due(now + tick, 1));
+        assert!(coordinator.plan_due(now + tick, 2));
+        assert!(!coordinator.plan_due(now + PLACEMENT_PLAN_INTERVAL, 2));
+        assert!(coordinator.plan_due(now + tick + PLACEMENT_PLAN_INTERVAL, 2));
+    }
+
+    #[compio::test]
+    async fn given_a_waiver_planned_while_a_node_was_lost_when_the_node_answers_should_discard_the_replayed_step()
+     {
+        let (shard, _inbox) = owner();
+        miss_rounds(&shard, 2).await;
+        let report = propose_waiver(&shard, SOURCE, false);
+        assert!(
+            shard.placement_step_current(&report).await,
+            "a waiver of a node lost for two rounds stays current"
+        );
+
+        answer_probe(&shard, SOURCE, 1).await;
+
+        assert!(!shard.placement_step_current(&report).await);
+        assert!(
+            shard.placement_coordinator.borrow().proposed.is_empty(),
+            "the replayed waiver is discarded"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_waiver_planned_against_another_cluster_revision_when_replayed_should_discard_it()
+     {
+        let (shard, _inbox) = owner();
+        miss_rounds(&shard, 2).await;
+        let report = propose_waiver(&shard, SOURCE, true);
+
+        assert!(!shard.placement_step_current(&report).await);
+        assert!(shard.placement_coordinator.borrow().proposed.is_empty());
+    }
+
+    #[compio::test]
+    async fn given_a_draining_peer_when_it_answers_not_ready_for_many_rounds_should_never_waive_it()
+    {
+        let (shard, _inbox) = owner();
+        let start = shard.bus.monotonic_now();
+        shard.tick_primary_rebalance().await;
+        for round in 1..=12 {
+            answer_probe(&shard, SOURCE, 0).await;
+            shard.bus.now.set(Some(start + PROBE_INTERVAL * round));
+            shard.tick_primary_rebalance().await;
+            let draining = shard
+                .peer_observations()
+                .into_iter()
+                .find(|peer| peer.node == SOURCE)
+                .expect("the draining peer is observed");
+            assert_eq!(
+                (draining.reachability, draining.ready),
+                (PeerReachability::Reachable, false),
+                "round {round}"
+            );
+            assert_eq!(
+                shard.sustained_unreachable_nodes_mask() & (1 << SOURCE),
+                0,
+                "round {round}"
+            );
+        }
+        assert_ne!(
+            shard.sustained_unreachable_nodes_mask() & (1 << TARGET),
+            0,
+            "the silent peer is suspected in the same rounds"
+        );
+
+        let report = propose_waiver(&shard, SOURCE, false);
+
+        assert!(!shard.placement_step_current(&report).await);
+        assert!(shard.placement_coordinator.borrow().proposed.is_empty());
+    }
+
+    #[compio::test]
+    async fn given_a_failover_when_the_new_primary_has_not_heard_its_peers_should_waive_no_node() {
+        let (old_primary, _old_inbox) = owner();
+        miss_rounds(&old_primary, 2).await;
+        assert_eq!(
+            old_primary.sustained_unreachable_nodes_mask(),
+            (1 << SOURCE) | (1 << TARGET)
+        );
+        let (shard, _inbox) =
+            owner_at::<PingPongSuperblock>(None, SOURCE, REPLICAS, METADATA_VIEW + 1);
+        let start = shard.bus.monotonic_now();
+        shard.tick_primary_rebalance().await;
+
+        let unknown: Vec<_> = shard
+            .peer_observations()
+            .into_iter()
+            .filter(|peer| peer.node != SOURCE)
+            .map(|peer| (peer.node, peer.reachability, peer.sustained_unreachable))
+            .collect();
+        assert_eq!(
+            unknown,
+            [
+                (0, PeerReachability::Unknown, false),
+                (TARGET, PeerReachability::Unknown, false)
+            ]
+        );
+        let next_report = propose_waiver(&shard, 0, false);
+        assert!(!shard.placement_step_current(&next_report).await);
+
+        shard
+            .bus
+            .now
+            .set(Some(start + PROBE_TIMEOUT + Duration::from_nanos(1)));
+        shard.tick_primary_rebalance().await;
+        assert_eq!(
+            shard.sustained_unreachable_nodes_mask(),
+            0,
+            "an unanswered first round waives no node"
+        );
+        let after_first_round = propose_waiver(&shard, 0, false);
+        assert!(!shard.placement_step_current(&after_first_round).await);
+
+        answer_probe(&shard, 0, 1).await;
+        answer_probe(&shard, TARGET, 1).await;
+        let healthy: Vec<_> = shard
+            .peer_observations()
+            .into_iter()
+            .map(|peer| (peer.reachability, peer.sustained_unreachable))
+            .collect();
+        assert_eq!(healthy, [(PeerReachability::Reachable, false); 3]);
+        assert_eq!(shard.sustained_unreachable_nodes_mask(), 0);
+    }
+
+    #[compio::test]
+    async fn given_a_full_voter_change_history_when_ticking_should_make_room_before_the_voter_step()
+    {
+        let _limit = ClusterHistoryLimit::new(1);
+        let (mut shard, inbox) = owner();
+        install(&mut shard, leaving_voter(true));
+        let prune = ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 20 };
+        shard.tick_primary_rebalance().await;
+        answer_probe(&shard, SOURCE, 1).await;
+
+        shard.tick_placement_coordinator();
+        assert_eq!(submitted(&inbox), [prune]);
+        advance(&shard, PLACEMENT_PLAN_INTERVAL);
+        shard.tick_placement_coordinator();
+        assert_eq!(
+            submitted(&inbox),
+            [],
+            "a proposed cleanup waits for its commit"
+        );
+        advance(&shard, PLACEMENT_STEP_RETRY);
+        shard.tick_placement_coordinator();
+        assert_eq!(submitted(&inbox), [prune], "a lost cleanup goes again");
+
+        install(&mut shard, leaving_voter(false));
+        shard.tick_primary_rebalance().await;
+        answer_probe(&shard, SOURCE, 1).await;
+        advance(&shard, PLACEMENT_PLAN_INTERVAL);
+        shard.tick_placement_coordinator();
+        assert_eq!(submitted(&inbox), [voter_step()]);
+    }
+
+    #[compio::test]
+    async fn given_a_silent_target_voter_when_probing_for_a_placement_should_log_each_shortfall_once()
+     {
+        let (mut shard, _inbox) = owner();
+        install(&mut shard, leaving_voter(false));
+        {
+            let lost = voter_step();
+            let mut probed = pin!(shard.placement_step_current(&lost));
+            assert_eq!(futures::poll!(&mut probed), Poll::Pending);
+            advance(&shard, PROBE_TIMEOUT);
+            assert!(!probed.await);
+        }
+        let logged =
+            |owner: &TestShard| owner.placement_coordinator.borrow().missing_voters.clone();
+        assert_eq!(logged(&shard), BTreeMap::from([(OPERATION, vec![SOURCE])]));
+        {
+            let mut coordinator = shard.placement_coordinator.borrow_mut();
+            assert!(!coordinator.should_log_missing_voters(OPERATION, &[SOURCE]));
+            assert!(coordinator.should_log_missing_voters(OPERATION, &[SOURCE, TARGET]));
+        }
+
+        let step = propose(
+            &shard,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            false,
+        );
+        let mut probed = pin!(shard.placement_step_current(&step));
+        assert_eq!(futures::poll!(&mut probed), Poll::Pending);
+        let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+        answer.replica = SOURCE;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+        assert!(probed.await);
+        assert_eq!(logged(&shard), BTreeMap::new());
+    }
+
+    /// Node 2 leaves the metadata voters 0 to 2, after a cancelled voter
+    /// change when `closed_change`.
+    fn leaving_voter(closed_change: bool) -> StreamsInner {
+        let disks = [0x10_u128, 0x11, 0x12].map(StorageIncarnation::from);
+        let voters = StoredConfiguration {
+            epoch: 1,
+            members: vec![0, SOURCE, TARGET],
+            incarnations: disks.to_vec(),
+        };
+        let mut inner = StreamsInner::default();
+        if closed_change {
+            let _: Option<MetadataTransitionRecord> = inner.cluster.metadata_transitions.insert(
+                20,
+                MetadataTransitionRecord {
+                    operation_id: 20,
+                    request_id: 1,
+                    source: voters.clone(),
+                    target: StoredConfiguration {
+                        epoch: 2,
+                        members: vec![0, SOURCE],
+                        incarnations: disks[..2].to_vec(),
+                    },
+                    primary_node: 0,
+                    staged_nodes: 0,
+                    phase: BootstrapPhase::Cancelled,
+                    created_at_us: 0,
+                    updated_op: 21,
+                },
+            );
+        }
+        inner.cluster.metadata_configuration = Some(voters);
+        let _: Option<PlacementRecord> = inner.cluster.placements.insert(
+            OPERATION,
+            PlacementRecord {
+                operation_id: OPERATION,
+                request_id: 2,
+                static_roster: 0b111,
+                kind: PlacementKind::Evacuate {
+                    node: TARGET,
+                    incarnation: disks[2],
+                },
+                phase: PlacementPhase::AwaitingMetadataMembership {
+                    include: 0,
+                    exclude: 1 << TARGET,
+                },
+                revision: OPERATION_REVISION,
+                inflight: BTreeSet::new(),
+                moves_started: 0,
+                moves_completed: 0,
+                moves_abandoned: 0,
+                created_at_us: 0,
+            },
+        );
+        inner
+    }
+
+    fn voter_step() -> ReportClusterTransitionRequest {
+        ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id: OPERATION,
+            expected_revision: OPERATION_REVISION,
+            step: WirePlacementStep::MetadataVoters { primary: 0 },
+        }
+    }
+
+    fn install(shard: &mut TestShard, inner: StreamsInner) {
+        shard.plane.inner_mut().0.mux_stm =
+            Rc::new(MuxStateMachine::new((Users::default(), (inner.into(), ()))));
+    }
+
+    fn advance(shard: &TestShard, elapsed: Duration) {
+        shard.bus.now.set(Some(shard.bus.monotonic_now() + elapsed));
+    }
+
+    fn submitted(inbox: &Receiver<ShardFrame>) -> Vec<ReportClusterTransitionRequest> {
+        std::iter::from_fn(|| inbox.try_recv().ok())
+            .filter_map(|frame| {
+                if let ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                    MetadataSubmit::ReportClusterTransition(report),
+                )) = frame
+                {
+                    Some(report)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Tick the coordinator through `rounds` probe rounds that no peer answers.
+    async fn miss_rounds(shard: &TestShard, rounds: u32) {
+        let start = shard.bus.monotonic_now();
+        shard.tick_primary_rebalance().await;
+        for round in 1..=rounds {
+            shard.bus.now.set(Some(
+                start + (PROBE_TIMEOUT + Duration::from_nanos(1)) * round,
+            ));
+            shard.tick_primary_rebalance().await;
+        }
+    }
+
+    /// Answer the newest probe the coordinator sent `node`.
+    async fn answer_probe(shard: &TestShard, node: u8, ready: u8) {
+        let (_, mut reply) = *shard
+            .bus
+            .sent
+            .borrow()
+            .iter()
+            .rfind(|(member, _)| *member == node)
+            .expect("the coordinator probed the peer");
+        reply.replica = node;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        reply.ready = ready;
+        shard.on_primary_rebalance(reply, Vec::new()).await;
+    }
+
+    /// Record a proposed waiver of `node`, planned against another cluster
+    /// revision when `stale`, and return its report.
+    fn propose_waiver(shard: &TestShard, node: u8, stale: bool) -> ReportClusterTransitionRequest {
+        let step = WirePlacementStep::WaiveLeavingNode {
+            move_id: MOVE,
+            node,
+        };
+        propose(shard, step, stale)
+    }
+
+    /// Record `step` as proposed, against another cluster revision when
+    /// `stale`, and return its report.
+    fn propose(
+        shard: &TestShard,
+        step: WirePlacementStep,
+        stale: bool,
+    ) -> ReportClusterTransitionRequest {
+        let (cluster_revision, namespace_revision) = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|inner| (inner.cluster.revision, inner.namespace_revision));
+        let _: Option<ProposedStep> = shard.placement_coordinator.borrow_mut().proposed.insert(
+            OPERATION,
+            ProposedStep {
+                revision: OPERATION_REVISION,
+                at: shard.bus.monotonic_now(),
+                cluster_revision: cluster_revision.wrapping_add(u64::from(stale)),
+                namespace_revision,
+                step,
+                previous_walk: PlacementWalk::default(),
+            },
+        );
+        ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id: OPERATION,
+            expected_revision: OPERATION_REVISION,
+            step,
         }
     }
 }

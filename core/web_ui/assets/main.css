@@ -24,52 +24,60 @@
 
 /* The theme lives on the app wrapper so "system" can follow the OS with a
    media query alone. The light values appear twice for the same reason.
-   Colors follow iggy.apache.org and the benchmarks site. */
+   The tokens are those of the benchmarks site. Surfaces are translucent,
+   so a layer that must hide the page behind it uses --bg. */
 .app {
   --bg: #070c18;
-  --surface: #101318;
-  --surface-raised: #151b28;
-  --border: #2c323a;
+  --surface: rgb(255 255 255 / 3%);
+  --tint: rgb(255 255 255 / 5%);
+  --border: rgb(255 255 255 / 6%);
+  --border-strong: #2c323a;
   --text: #f5f5f5;
   --text-muted: #9ca3af;
   --accent: #ff9103;
-  --accent-hover: #ffb347;
+  --accent-soft: rgb(255 145 3 / 14%);
+  --accent-dim: rgb(255 145 3 / 40%);
+  --accent-strong: var(--accent);
   --on-accent: #0b1220;
-  --danger: #ef4444;
+  --danger: #ff7b72;
+  --on-danger: var(--on-accent);
   color-scheme: dark;
+  /* Checked boxes and radios take the browser's blue without this. */
+  accent-color: var(--accent);
   min-height: 100vh;
   background: var(--bg);
   color: var(--text);
 }
 
-/* The site's orange is too light for text on white, so light themes use a
-   darker shade of it. */
+/* The orange is too light on white for text and outlines (2.3:1), so those
+   use a darker shade there. Fills keep the orange in both themes, under a
+   dark label. */
 .app[data-theme='light'] {
-  --bg: #f5f5f5;
-  --surface: #ffffff;
-  --surface-raised: #ebebeb;
-  --border: #dddddd;
-  --text: #333333;
-  --text-muted: #666666;
-  --accent: #b35600;
-  --accent-hover: #9a4a00;
-  --on-accent: #ffffff;
-  --danger: #dc2626;
+  --bg: #ffffff;
+  --surface: rgb(255 255 255 / 75%);
+  --tint: rgb(0 0 0 / 5%);
+  --border: rgb(0 0 0 / 8%);
+  --border-strong: #dddddd;
+  --text: #0b1220;
+  --text-muted: #6a7280;
+  --accent-strong: #b35600;
+  --danger: #c62a2a;
+  --on-danger: #ffffff;
   color-scheme: light;
 }
 
 @media (prefers-color-scheme: light) {
   .app[data-theme='system'] {
-    --bg: #f5f5f5;
-    --surface: #ffffff;
-    --surface-raised: #ebebeb;
-    --border: #dddddd;
-    --text: #333333;
-    --text-muted: #666666;
-    --accent: #b35600;
-    --accent-hover: #9a4a00;
-    --on-accent: #ffffff;
-    --danger: #dc2626;
+    --bg: #ffffff;
+    --surface: rgb(255 255 255 / 75%);
+    --tint: rgb(0 0 0 / 5%);
+    --border: rgb(0 0 0 / 8%);
+    --border-strong: #dddddd;
+    --text: #0b1220;
+    --text-muted: #6a7280;
+    --accent-strong: #b35600;
+    --danger: #c62a2a;
+    --on-danger: #ffffff;
     color-scheme: light;
   }
 }
@@ -102,12 +110,11 @@ body {
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-strong);
   text-decoration: none;
 }
 
 a:hover {
-  color: var(--accent-hover);
   text-decoration: underline;
 }
 
@@ -135,7 +142,7 @@ button {
 }
 
 button:hover:not(:disabled) {
-  background: var(--accent-hover);
+  filter: brightness(1.08);
 }
 
 button:disabled {
@@ -144,22 +151,20 @@ button:disabled {
 }
 
 button.secondary {
-  background: var(--surface-raised);
+  background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
 }
 
 button.secondary:hover:not(:disabled) {
-  background: var(--border);
+  border-color: var(--accent-dim);
+  color: var(--accent-strong);
+  filter: none;
 }
 
 button.danger {
   background: var(--danger);
-  color: #fff;
-}
-
-button.danger:hover:not(:disabled) {
-  background: #d83236;
+  color: var(--on-danger);
 }
 
 input,
@@ -167,7 +172,7 @@ select {
   width: 100%;
   margin-top: 0.35rem;
   padding: 0.55rem 0.7rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   background: var(--bg);
   color: var(--text);
@@ -180,7 +185,7 @@ input:disabled {
 
 input:focus,
 select:focus {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-strong);
   outline-offset: -1px;
 }
 
@@ -291,13 +296,12 @@ select:focus {
 }
 
 .nav-link:hover {
-  background: var(--surface-raised);
   color: var(--text);
   text-decoration: none;
 }
 
 .nav-link.active {
-  background: var(--surface-raised);
+  background: var(--accent-soft);
   color: var(--text);
 }
 
@@ -395,8 +399,8 @@ th button.sort {
 }
 
 th button.sort:hover:not(:disabled) {
-  background: none;
   color: var(--text);
+  filter: none;
 }
 
 .sort-mark {
@@ -408,7 +412,7 @@ tbody tr:last-child td {
 }
 
 tbody tr:hover {
-  background: var(--surface-raised);
+  background: var(--tint);
 }
 
 .num {
@@ -438,17 +442,18 @@ details summary {
   display: grid;
   place-items: center;
   padding: 1rem;
-  background: rgb(0 0 0 / 60%);
+  background: rgb(7 12 24 / 62%);
 }
 
+/* The soft border does not show on a backdrop of the same color. */
 .modal {
   width: min(460px, 100%);
   max-height: calc(100vh - 2rem);
   overflow: auto;
   padding: 1.5rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 12px;
-  background: var(--surface);
+  background: var(--bg);
 }
 
 .modal h2 {
@@ -585,8 +590,8 @@ td > .badge:only-child {
 }
 
 .badge.active {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--accent-dim);
+  color: var(--accent-strong);
 }
 
 button.small {
@@ -616,7 +621,7 @@ input.search {
   padding: 0.75rem;
   overflow: auto;
   border-radius: 6px;
-  background: var(--bg);
+  background: var(--tint);
   font-size: 0.85rem;
   white-space: pre-wrap;
   word-break: break-all;
@@ -685,7 +690,7 @@ input.search {
   padding: 3px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--bg);
+  background: var(--surface);
 }
 
 .segmented label {
@@ -714,17 +719,17 @@ input.search {
 }
 
 .segmented label:hover span {
-  background: var(--surface-raised);
   color: var(--text);
 }
 
 .segmented input:checked + span {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-dim);
+  color: var(--text);
 }
 
 .segmented input:focus-visible + span {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
 
@@ -772,8 +777,8 @@ td .ordinal {
 }
 
 .record-button:hover:not(:disabled) {
-  background: transparent;
-  color: var(--accent);
+  color: var(--accent-strong);
+  filter: none;
 }
 
 .option-row {

@@ -15,24 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::common_move::{
+    admitted, create_topic, expect_messages, expect_offset, expect_single_move, movement, send,
+};
+use super::metadata_membership::{
+    await_voters, bind_learner, logged_in, metadata_primary, promote,
+};
+use super::replication_factor::root_client;
+use iggy::prelude::*;
+use iggy_binary_protocol::namespace::METADATA_GROUP;
+use integration::harness::{TestBinary, TestHarness};
+use integration::iggy_harness;
 use std::collections::BTreeSet;
 use std::fs;
 use std::ops::Range;
 use std::time::Duration;
-
-use super::common_move::{admitted, create_topic, expect_messages, expect_offset, send};
-use super::metadata_membership::{await_voters, bind_learner, logged_in, promote};
-use super::replication_factor::root_client;
-use iggy::prelude::*;
-use integration::harness::TestHarness;
-use integration::iggy_harness;
 use tokio::time::{Instant, sleep};
 
 const STREAM_NAME: &str = "placement-operations-stream";
 const TOPIC_NAME: &str = "placement-operations-topic";
 const PARTITIONS: u32 = 4;
 const COPIES: usize = 3;
-const NODES: u8 = 6;
 const STATIC_NODES: [u8; 3] = [0, 1, 2];
 const GROWN_NODES: [u8; 5] = [0, 1, 2, 3, 4];
 const JOINED: [u8; 2] = [3, 4];
@@ -116,6 +119,7 @@ async fn given_three_voters_when_growing_to_five_replacing_and_shrinking_back_sh
 
     bind_learner(harness, &client, SPARE).await;
     let held = copies_on(harness, &directories, REPLACED);
+    harness.node_mut(usize::from(REPLACED)).expect_exit();
     let replaced = run(&client, |request_id, expected_revision| {
         ClusterAction::Replace(ReplaceClusterNode {
             request_id,
@@ -136,6 +140,7 @@ async fn given_three_voters_when_growing_to_five_replacing_and_shrinking_back_sh
     let mut receipts = vec![replaced];
     let mut client = client;
     for node in [JOINED[0], SPARE] {
+        harness.node_mut(usize::from(node)).expect_exit();
         let held = copies_on(harness, &directories, node);
         let evacuation = |request_id, expected_revision| {
             ClusterAction::Evacuate(EvacuateClusterNode {
@@ -206,6 +211,62 @@ async fn given_three_voters_when_growing_to_five_replacing_and_shrinking_back_sh
         cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
     )
 )]
+async fn given_a_fourth_node_when_the_metadata_primary_changes_should_finish_redistribution(
+    harness: &mut TestHarness,
+) {
+    const GROUPS: u32 = 100;
+    const JOINER: u8 = 3;
+    const VOTERS: [u8; 4] = [0, 1, 2, JOINER];
+    const SHARE: usize = GROUPS as usize * COPIES / VOTERS.len();
+    let client = root_client(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(GROUPS),
+            replication_factor: Some(u32::try_from(COPIES).expect("copies")),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    let directories: Vec<_> = (0..GROUPS)
+        .map(|partition| format!("streams/{stream_id}/topics/{topic_id}/partitions/{partition}"))
+        .collect();
+    for partition in 0..GROUPS {
+        send(&client, &stream, &topic, partition, 0..1).await;
+    }
+    bind_learner(harness, &client, JOINER).await;
+    let started = start_operation(&client, |request_id, expected_revision| {
+        ClusterAction::Redistribute(RedistributeClusterNodes {
+            request_id,
+            expected_revision,
+            node_ids: vec![node_id(JOINER)],
+        })
+    })
+    .await;
+    interrupt_metadata_primary(harness, started.operation_id).await;
+    let reader = logged_in(harness, 0).await;
+    let completed = finish(&reader, started.operation_id).await;
+    let placement = completed.placement.expect("redistribution status");
+    assert_eq!(placement.moves_completed, u64::try_from(SHARE).unwrap());
+    await_voters(&reader, &VOTERS).await;
+    await_copies(harness, &directories, |holders| holders.len() == COPIES).await;
+    assert_eq!(copies_on(harness, &directories, JOINER), SHARE);
+    send_and_expect(harness, &reader, &directories, &stream, &topic, 1..2).await;
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
 async fn given_a_valid_evacuation_when_capacity_disappears_should_retain_progress_and_resume(
     harness: &mut TestHarness,
 ) {
@@ -233,6 +294,7 @@ async fn given_a_valid_evacuation_when_capacity_disappears_should_retain_progres
     bind_learner(harness, &client, DESTINATION).await;
     promote(&client, &[DESTINATION], 0).await;
     await_voters(&client, &[0, 1, 2, DESTINATION]).await;
+    harness.node_mut(usize::from(LEAVING)).expect_exit();
     let evacuation = start_operation(&client, |request_id, expected_revision| {
         ClusterAction::Evacuate(EvacuateClusterNode {
             request_id,
@@ -319,13 +381,531 @@ async fn given_a_valid_evacuation_when_capacity_disappears_should_retain_progres
     assert_eq!(final_status.moves_completed, u64::from(GROUPS));
     assert_eq!(final_status.moves_abandoned, 0);
     assert_eq!(final_status.groups_remaining, 0);
-    harness
-        .stop_node(usize::from(LEAVING))
-        .expect("stop removed node");
+    let status = harness
+        .node_mut(usize::from(LEAVING))
+        .wait_for_exit(Duration::from_secs(60))
+        .expect("removed node shut down");
+    assert!(status.success(), "removed node failed: {status}");
     let reader = root_client(harness, usize::from(DESTINATION)).await;
     for partition in 0..GROUPS {
         send(&reader, &stream, &topic, partition, 1..2).await;
         expect_messages(&reader, &stream, &topic, partition, 2).await;
+    }
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_voter_stopped_for_good_when_replacing_it_with_a_bound_spare_should_complete_and_keep_every_message(
+    harness: &mut TestHarness,
+) {
+    const LOST: u8 = 2;
+    const REPLACEMENT: u8 = 3;
+    let client = root_client(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(PARTITIONS),
+            replication_factor: Some(u32::try_from(COPIES).expect("copies")),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    for partition_id in 0..PARTITIONS {
+        send(&client, &stream, &topic, partition_id, 0..MESSAGES_BEFORE).await;
+    }
+    bind_learner(harness, &client, REPLACEMENT).await;
+    harness
+        .stop_node(usize::from(LOST))
+        .expect("stop the voter for good");
+
+    let replaced = run(&client, |request_id, expected_revision| {
+        ClusterAction::Replace(ReplaceClusterNode {
+            request_id,
+            expected_revision,
+            node_id: node_id(LOST),
+            spare_node_id: node_id(REPLACEMENT),
+        })
+    })
+    .await;
+
+    assert_removed(&replaced, LOST);
+    await_voters(&client, &[0, 1, REPLACEMENT]).await;
+    let placed = client
+        .get_topic(&stream, &topic)
+        .await
+        .expect("topic")
+        .expect("present");
+    for partition in &placed.partitions {
+        assert!(
+            partition.members.contains(&REPLACEMENT) && !partition.members.contains(&LOST),
+            "partition members after the replacement: {:?}",
+            partition.members
+        );
+    }
+    let reader = root_client(harness, usize::from(REPLACEMENT)).await;
+    let total = MESSAGES_BEFORE + MESSAGES_AFTER;
+    for partition_id in 0..PARTITIONS {
+        send(
+            &client,
+            &stream,
+            &topic,
+            partition_id,
+            MESSAGES_BEFORE..total,
+        )
+        .await;
+        expect_messages(&reader, &stream, &topic, partition_id, total).await;
+    }
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_restarted_spare_when_replacing_a_stopped_voter_should_name_it_and_complete_once_it_returns(
+    harness: &mut TestHarness,
+) {
+    const REPLACEMENT: u8 = 3;
+    let primary = metadata_primary(harness, &STATIC_NODES).await;
+    let down = if primary == 2 { 1 } else { 2 };
+    let client = logged_in(harness, usize::from(primary)).await;
+    bind_learner(harness, &client, REPLACEMENT).await;
+    harness
+        .restart_node(usize::from(REPLACEMENT))
+        .expect("restart the spare on its disk");
+    harness
+        .stop_node(usize::from(down))
+        .expect("stop one voter");
+
+    let started = start_operation(&client, |request_id, expected_revision| {
+        ClusterAction::Replace(ReplaceClusterNode {
+            request_id,
+            expected_revision,
+            node_id: node_id(down),
+            spare_node_id: node_id(REPLACEMENT),
+        })
+    })
+    .await;
+    let deadline = Instant::now() + OPERATION_BUDGET;
+    loop {
+        let operation = client
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(started.operation_id),
+                &PageQuery::default(),
+            )
+            .await
+            .expect("read the operation");
+        let placement = operation.placement.as_ref().expect("a placement status");
+        assert_eq!(placement.moves_started, 0, "no copy moves: {operation:?}");
+        if operation.blocker == ClusterOperationBlocker::UnavailableVoter
+            && placement.blocked_group == Some(METADATA_GROUP)
+            && placement.blocked_node == Some(node_id(down))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replacement never named voter {down}: {operation:?}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    await_voters(&client, &STATIC_NODES).await;
+
+    harness
+        .start_node(usize::from(down))
+        .expect("bring the voter back");
+
+    let replaced = finish(&client, started.operation_id).await;
+    assert_removed(&replaced, down);
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_the_metadata_primary_stopped_for_good_when_replacing_it_with_a_bound_spare_should_complete_and_keep_every_message(
+    harness: &mut TestHarness,
+) {
+    const LOST: u8 = 0;
+    const REPLACEMENT: u8 = 3;
+    let client = root_client(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(PARTITIONS),
+            replication_factor: Some(u32::try_from(COPIES).expect("copies")),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    for partition_id in 0..PARTITIONS {
+        send(&client, &stream, &topic, partition_id, 0..MESSAGES_BEFORE).await;
+    }
+    bind_learner(harness, &client, REPLACEMENT).await;
+    drop(client);
+    harness
+        .stop_node(usize::from(LOST))
+        .expect("stop the metadata primary for good");
+    let client = logged_in(harness, 1).await;
+
+    let replaced = run(&client, |request_id, expected_revision| {
+        ClusterAction::Replace(ReplaceClusterNode {
+            request_id,
+            expected_revision,
+            node_id: node_id(LOST),
+            spare_node_id: node_id(REPLACEMENT),
+        })
+    })
+    .await;
+
+    assert_removed(&replaced, LOST);
+    await_voters(&client, &[1, 2, REPLACEMENT]).await;
+    let reader = root_client(harness, usize::from(REPLACEMENT)).await;
+    let total = MESSAGES_BEFORE + MESSAGES_AFTER;
+    for partition_id in 0..PARTITIONS {
+        send(
+            &client,
+            &stream,
+            &topic,
+            partition_id,
+            MESSAGES_BEFORE..total,
+        )
+        .await;
+        expect_messages(&reader, &stream, &topic, partition_id, total).await;
+    }
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_fourth_voter_stopped_for_good_when_evacuating_it_should_complete_and_keep_every_message(
+    harness: &mut TestHarness,
+) {
+    const LOST: u8 = 3;
+    let client = root_client(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(PARTITIONS),
+            replication_factor: Some(u32::try_from(COPIES).expect("copies")),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    let directories: Vec<_> = (0..PARTITIONS)
+        .map(|partition_id| {
+            format!("streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}")
+        })
+        .collect();
+    for partition_id in 0..PARTITIONS {
+        send(&client, &stream, &topic, partition_id, 0..MESSAGES_BEFORE).await;
+    }
+    bind_learner(harness, &client, LOST).await;
+    let grown = run(&client, |request_id, expected_revision| {
+        ClusterAction::Redistribute(RedistributeClusterNodes {
+            request_id,
+            expected_revision,
+            node_ids: vec![node_id(LOST)],
+        })
+    })
+    .await;
+    assert_eq!(grown.kind, ClusterOperationKind::Redistribution);
+    await_voters(&client, &[0, 1, 2, LOST]).await;
+    assert!(
+        copies_on(harness, &directories, LOST) > 0,
+        "the fourth voter holds copies before it is lost"
+    );
+    harness
+        .stop_node(usize::from(LOST))
+        .expect("stop the fourth voter for good");
+
+    let evacuated = run(&client, |request_id, expected_revision| {
+        ClusterAction::Evacuate(EvacuateClusterNode {
+            request_id,
+            expected_revision,
+            node_id: node_id(LOST),
+        })
+    })
+    .await;
+
+    assert_removed(&evacuated, LOST);
+    await_voters(&client, &STATIC_NODES).await;
+    let total = MESSAGES_BEFORE + MESSAGES_AFTER;
+    for partition_id in 0..PARTITIONS {
+        send(
+            &client,
+            &stream,
+            &topic,
+            partition_id,
+            MESSAGES_BEFORE..total,
+        )
+        .await;
+        expect_messages(&client, &stream, &topic, partition_id, total).await;
+    }
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_voter_replaced_while_offline_when_its_old_disk_returns_should_learn_it_left_and_leave_the_cluster_serving(
+    harness: &mut TestHarness,
+) {
+    const LOST: u8 = 2;
+    const REPLACEMENT: u8 = 3;
+    let client = root_client(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(PARTITIONS),
+            replication_factor: Some(u32::try_from(COPIES).expect("copies")),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    for partition_id in 0..PARTITIONS {
+        send(&client, &stream, &topic, partition_id, 0..MESSAGES_BEFORE).await;
+    }
+    bind_learner(harness, &client, REPLACEMENT).await;
+    harness
+        .stop_node(usize::from(LOST))
+        .expect("stop the voter");
+    let replaced = run(&client, |request_id, expected_revision| {
+        ClusterAction::Replace(ReplaceClusterNode {
+            request_id,
+            expected_revision,
+            node_id: node_id(LOST),
+            spare_node_id: node_id(REPLACEMENT),
+        })
+    })
+    .await;
+    assert_removed(&replaced, LOST);
+    await_voters(&client, &[0, 1, REPLACEMENT]).await;
+
+    harness
+        .start_node(usize::from(LOST))
+        .expect("the replaced voter boots on its old disk");
+    let old = harness.node_mut(usize::from(LOST));
+    old.expect_exit();
+    let exit = old
+        .wait_for_exit(Duration::from_secs(60))
+        .expect("removed voter exits");
+    let (stdout, stderr) = old.collect_logs();
+    assert!(exit.success(), "removed voter failed: {exit}");
+    assert!(
+        stdout.contains("left the metadata group") || stderr.contains("left the metadata group")
+    );
+    await_voters(&client, &[0, 1, REPLACEMENT]).await;
+    let total = MESSAGES_BEFORE + MESSAGES_AFTER;
+    for partition_id in 0..PARTITIONS {
+        send(
+            &client,
+            &stream,
+            &topic,
+            partition_id,
+            MESSAGES_BEFORE..total,
+        )
+        .await;
+        expect_messages(&client, &stream, &topic, partition_id, total).await;
+    }
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_move_to_a_bound_learner_when_the_learner_staged_should_keep_acknowledging_sends(
+    harness: &mut TestHarness,
+) {
+    const LEARNER: u8 = 3;
+    const HOLD: Duration = Duration::from_secs(30);
+    const SEND_BUDGET: Duration = Duration::from_secs(10);
+    let client = root_client(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(u32::try_from(COPIES).expect("copies")),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    send(&client, &stream, &topic, 0, 0..MESSAGES_BEFORE).await;
+    bind_learner(harness, &client, LEARNER).await;
+    let request_id = ClusterRequestId::generate().expect("request id");
+    let moved = admitted(&client, OPERATION_BUDGET, |expected_revision| {
+        let movement = MoveClusterPartition {
+            request_id,
+            expected_revision,
+            stream_id,
+            topic_id,
+            partition_id: 0,
+            target_nodes: [0, 1, LEARNER].into_iter().map(node_id).collect(),
+            primary_node: node_id(0),
+        };
+        let client = &client;
+        async move { client.move_cluster_partition(&movement).await }
+    })
+    .await;
+
+    tokio::time::timeout(OPERATION_BUDGET, async {
+        loop {
+            let progress = movement(&client, moved.operation_id).await;
+            assert_eq!(progress.phase, ClusterGroupMovePhase::Staging);
+            assert_eq!(progress.cut_op, 0);
+            if progress.missing_nodes.is_empty() {
+                break;
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the learner staged the source prefix");
+
+    let hold = Instant::now() + HOLD;
+    let mut sent = MESSAGES_BEFORE;
+    while Instant::now() < hold {
+        tokio::time::timeout(SEND_BUDGET, async {
+            let progress = movement(&client, moved.operation_id).await;
+            assert_eq!(progress.phase, ClusterGroupMovePhase::Staging);
+            assert_eq!(progress.cut_op, 0);
+            send(&client, &stream, &topic, 0, sent..sent + 1).await;
+            sent += 1;
+            expect_messages(&client, &stream, &topic, 0, sent).await;
+        })
+        .await
+        .expect("writes and reads complete while the learner waits for promotion");
+        sleep(Duration::from_secs(1)).await;
+    }
+    promote(&client, &[LEARNER], 0).await;
+    await_voters(&client, &[0, 1, 2, LEARNER]).await;
+    expect_single_move(&client, moved.operation_id).await;
+    send(&client, &stream, &topic, 0, sent..sent + MESSAGES_AFTER).await;
+    expect_messages(&client, &stream, &topic, 0, sent + MESSAGES_AFTER).await;
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_one_voter_down_when_removing_a_healthy_voter_should_keep_the_metadata_group_committing(
+    harness: &mut TestHarness,
+) {
+    const HOLD: Duration = Duration::from_secs(40);
+    const COMMIT_BUDGET: Duration = Duration::from_secs(15);
+    let primary = metadata_primary(harness, &STATIC_NODES).await;
+    let [down, removed] = match primary {
+        0 => [1, 2],
+        1 => [0, 2],
+        _ => [0, 1],
+    };
+    let client = logged_in(harness, usize::from(primary)).await;
+    client
+        .create_stream("before-the-removal", &StreamCreateOptions::default())
+        .await
+        .expect("the full group commits");
+    harness
+        .stop_node(usize::from(down))
+        .expect("stop one voter");
+    let revision = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("read the members")
+        .revision;
+
+    let removal = client
+        .remove_metadata_voter(&RemoveMetadataVoter {
+            request_id: ClusterRequestId::generate().expect("request id"),
+            expected_revision: revision,
+            node: node_id(removed),
+            primary_node: node_id(primary),
+        })
+        .await;
+
+    assert!(
+        matches!(removal, Err(IggyError::ClusterMetadataQuorumUnavailable)),
+        "unsafe removal returned {removal:?}"
+    );
+    await_voters(&client, &STATIC_NODES).await;
+    let hold = Instant::now() + HOLD;
+    let mut round = 0u32;
+    while Instant::now() < hold {
+        let name = format!("after-the-removal-{round}");
+        let committed = tokio::time::timeout(COMMIT_BUDGET, async {
+            loop {
+                let client = logged_in(harness, usize::from(primary)).await;
+                if client
+                    .create_stream(&name, &StreamCreateOptions::default())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await;
+        assert!(
+            committed.is_ok(),
+            "the metadata group stopped committing after removing voter {removed} with voter {down} down, the removal answered {removal:?}"
+        );
+        round += 1;
+        sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -376,13 +956,14 @@ async fn finish(client: &TcpClient, operation_id: u64) -> ClusterOperation {
 
 async fn interrupt_metadata_primary(harness: &mut TestHarness, operation_id: u64) {
     let primary = led_by(harness, operation_id, None, |placement| {
-        placement.moves_started > 0
+        placement.moves_in_flight > 0
     })
     .await;
     harness
         .stop_node(primary)
         .expect("stop the metadata primary");
-    led_by(harness, operation_id, Some(primary), |_| true).await;
+    let successor = led_by(harness, operation_id, Some(primary), |_| true).await;
+    assert_ne!(successor, primary, "the metadata primary must change");
     harness
         .start_node(primary)
         .expect("boot the old metadata primary");
@@ -396,21 +977,32 @@ async fn led_by(
 ) -> usize {
     let deadline = Instant::now() + OPERATION_BUDGET;
     loop {
-        for node in (0..usize::from(NODES)).filter(|node| Some(*node) != stopped) {
-            let Ok(client) = harness.root_client_for_node(node).await else {
+        for node in (0..harness.cluster_size()).filter(|node| Some(*node) != stopped) {
+            if !harness.node(node).is_running() {
                 continue;
+            }
+            let probe = async {
+                let client = harness.root_client_for_node(node).await.ok()?;
+                client
+                    .get_cluster_operation(
+                        ClusterOperationSelector::Operation(operation_id),
+                        &PageQuery::default(),
+                    )
+                    .await
+                    .ok()
             };
-            let selector = ClusterOperationSelector::Operation(operation_id);
-            let Ok(operation) = client
-                .get_cluster_operation(selector, &PageQuery::default())
-                .await
+            let Ok(Some(operation)) = tokio::time::timeout_at(
+                deadline.min(Instant::now() + Duration::from_secs(2)),
+                probe,
+            )
+            .await
             else {
                 continue;
             };
             if operation.observation.observer_role == ClusterObserverRole::Primary
                 && operation.placement.as_ref().is_some_and(&done)
             {
-                return node;
+                return usize::from(operation.observation.observer.get());
             }
         }
         assert!(
@@ -441,7 +1033,7 @@ async fn send_and_expect(
     topic: &Identifier,
     payloads: Range<u32>,
 ) {
-    for (partition_id, directory) in (0..PARTITIONS).zip(directories) {
+    for (partition_id, directory) in (0..).zip(directories) {
         let holders = holders_of(harness, directory);
         let last = holders.last().expect("a partition holder");
         let reader = root_client(harness, usize::from(*last)).await;

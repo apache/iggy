@@ -128,16 +128,24 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// adds `GetPartitions` (404).
 /// Version 0.12.4 adds epoch-aware routes and placement operation status.
 /// Version 0.12.5 adds release activation operation status.
+/// Version 0.12.6 adds `ManageCluster` actions 19 through 25, migration status, the
+/// `AttestMigration` command (703) and the `ImportPartition` command (704).
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = RELEASE_ACTIVATION_PROTOCOL;
+/// Version 0.12.7 carries signed preparation, expiry and producer history.
+pub const IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL;
+/// First client protocol with signed preparation and per-replica range checks.
+pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
 
 /// First client protocol that can represent release activation status.
 pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
+
+/// First client protocol that can represent migration operation status.
+pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 
 /// Revision of what replicas send each other, which clients never see.
 ///
@@ -240,7 +248,51 @@ pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 /// Revision 17 records the initial segment count in `CreateTopicWithAssignments`
 /// so journal replay reproduces the original reply. Older entries omit the count
 /// and replay with zero. Older builds reject the new section as an empty member list.
-pub const REPLICA_WIRE_REVISION: u32 = 17;
+///
+/// Revision 18 separates partition copy health from handoff eligibility.
+/// Earlier replicas reject bit 3 of the `CommitReply` entry flags.
+///
+/// Revision 19 runs migration actions 19 through 25, including `ImportCatalog`,
+/// and serves `AttestMigration` (703) and `ImportPartition` (704). Revision 18
+/// builds with client protocol 0.12.6 can decode these client requests but
+/// cannot apply the replica transitions 30 through 32 or the new partition commands.
+/// Machine 7 seals and unseals with commands 13 and 14. Machine 8 fences imports
+/// with command 15. Imported logs accept linked batches before the fence and
+/// client batches afterwards. Partition checkpoints preserve both machines.
+/// Migration records require metadata snapshot format 27. Revisions 18 and
+/// 19 refuse replica links in both directions.
+///
+/// Revision 20 adds move abandonment, deadline aborts, producer state in import fences
+/// and signed preparation. Metadata formats 28 through 30 and partition formats
+/// 11 and 12 carry the corresponding recovery state.
+///
+/// Revision 21 counts a partition learner as staged only once the learner
+/// confirms its durable applied prefix in a `PrepareProgress` of kind 1 with
+/// `replica = 255`. An earlier learner never sends that frame, so a move to one
+/// would stay in staging, and an earlier source drops it. A
+/// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
+/// move it replaces is one of them, which an earlier build applies.
+///
+/// Revision 22 adds transition kind 35, which releases the donors of an abandoned
+/// move whose partition is gone, and kind 36, which drops a closed metadata voter
+/// change from a full history. Kind 37 records a disk that its slot released for
+/// good, and kind 38 drops a store duty release that a cancelled evacuation left
+/// behind. The metadata primary proposes all four, and older operations replay
+/// with their original results. The recorded disks extend the metadata snapshot
+/// under format 31 only once there is one. A member of the directory can ask a
+/// seed for the current voters with a join request of operation 0, and a seed
+/// refuses a released disk with code 9. A learner that restarted on its disk sets bit 126
+/// of the nonce in its answer to a voter readiness probe, which a revision 21
+/// primary discards. Revisions 21 and 22 refuse replica links in both directions.
+///
+/// Revision 23 sets bit 7 on the kind byte of `ShadowTopic` follow operations
+/// (`CreateStream`, `RenameStream`, `AdoptTopic`, `DetachTopic`,
+/// `FollowSuccessor`, `ProveTopics` and `FollowProvenSuccessor`) so they are
+/// refused once their origin is retired. Legacy journal entries without bit 7
+/// replay under the original rules so replicas with different checkpoints
+/// converge to the same state. Earlier builds reject the flagged kinds and
+/// apply unflagged operations after retirement.
+pub const REPLICA_WIRE_REVISION: u32 = 23;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
@@ -433,7 +485,9 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 3)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 6)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 7)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 8)));
     }
 
     #[test]

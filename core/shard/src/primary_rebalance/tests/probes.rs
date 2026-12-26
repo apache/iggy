@@ -26,6 +26,7 @@ async fn given_pending_target_probe_when_reply_is_stale_or_mismatched_should_not
         "metadata view",
         "namespace",
         "incarnation",
+        "configuration",
         "partition view",
         "commit",
         "target",
@@ -39,6 +40,7 @@ async fn given_pending_target_probe_when_reply_is_stale_or_mismatched_should_not
             "metadata view" => reply.view += 1,
             "namespace" => reply.namespace += 1,
             "incarnation" => reply.created_revision += 1,
+            "configuration" => reply.configuration_epoch += 1,
             "partition view" => reply.partition_view += 1,
             "commit" => reply.commit += 1,
             "target" => reply.replica = 0,
@@ -72,6 +74,141 @@ async fn given_pending_target_probe_when_reply_is_stale_or_mismatched_should_not
                 .is_some_and(|pending| pending.phase == MovePhase::Probe)
         );
     }
+}
+
+#[compio::test]
+async fn given_four_voters_when_only_the_target_confirms_should_wait_for_a_partition_quorum() {
+    const VOTERS: u8 = 4;
+    const WITNESS: u8 = 1;
+    const OFFLINE: u8 = 3;
+    let (shard, inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+    let source = arm(&shard, MovePhase::Capture);
+    assert_eq!(source.replica, 0);
+    shard.primary_rebalance.borrow_mut().eligible[usize::from(OFFLINE)] = false;
+    shard.on_primary_rebalance(source, Vec::new()).await;
+    let mut reply = shard.bus.sent.borrow()[0].1;
+    assert!(shard.bus.sent.borrow().iter().any(|(node, probe)| {
+        *node == WITNESS && probe.kind == PrimaryRebalanceKind::PartitionProbe
+    }));
+    assert!(
+        shard
+            .bus
+            .sent
+            .borrow()
+            .iter()
+            .all(|(node, _)| *node != OFFLINE)
+    );
+    reply.kind = PrimaryRebalanceKind::PartitionReply;
+    reply.replica = TARGET;
+    reply.ready = 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        inbox.try_recv().is_err(),
+        "a duplicate cannot complete the quorum"
+    );
+    reply.replica = WITNESS;
+    reply.ready = 0;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        inbox.try_recv().is_err(),
+        "metadata alone cannot confirm the partition"
+    );
+    reply.ready = 1;
+    let mut stale = reply;
+    stale.partition_view += 1;
+    shard.on_primary_rebalance(stale, Vec::new()).await;
+    assert!(inbox.try_recv().is_err());
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    let ShardFrame::Lifecycle(LifecycleFrame::PrimaryRebalance(frame)) = inbox.try_recv().unwrap()
+    else {
+        panic!("expected a local grant");
+    };
+    assert!(
+        matches!(*frame, LocalRebalance::Wire(grant) if grant.kind == PrimaryRebalanceKind::PrimaryTransfer && grant.target == TARGET)
+    );
+}
+
+#[compio::test]
+async fn given_a_local_witness_when_shutdown_starts_before_the_target_replies_should_cancel_the_move()
+ {
+    const VOTERS: u8 = 4;
+    const COORDINATOR: u8 = 1;
+    const OFFLINE: usize = 3;
+    let (shard, _inbox) =
+        owner_at::<PingPongSuperblock>(None, COORDINATOR, VOTERS, u32::from(COORDINATOR));
+    let target = arm(&shard, MovePhase::Probe);
+    shard.primary_rebalance.borrow_mut().eligible[OFFLINE] = false;
+    let mut witness = target;
+    witness.replica = COORDINATOR;
+    shard.on_primary_rebalance(witness, Vec::new()).await;
+    assert_eq!(
+        shard
+            .primary_rebalance
+            .borrow()
+            .pending
+            .values()
+            .next()
+            .unwrap()
+            .confirmed,
+        (1 << COORDINATOR) | 1,
+        "the source and coordinator have confirmed"
+    );
+
+    shard.begin_primary_handoff();
+    shard.on_primary_rebalance(target, Vec::new()).await;
+    assert!(shard.bus.sent.borrow().is_empty(), "granted after shutdown");
+    assert!(shard.primary_rebalance.borrow().pending.is_empty());
+}
+
+#[compio::test]
+async fn given_a_witness_leaving_before_the_target_replies_should_withdraw_placement_and_the_move()
+{
+    const VOTERS: u8 = 4;
+    const WITNESS: u8 = 1;
+    const OFFLINE: usize = 3;
+    let (shard, inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+    let target = arm(&shard, MovePhase::Probe);
+    let mut witness = target;
+    witness.replica = WITNESS;
+    let mut decline = probe_header(
+        shard.plane.metadata().consensus.as_ref().unwrap(),
+        NONCE + 1,
+    );
+    decline.kind = PrimaryRebalanceKind::MetadataReply;
+    decline.replica = WITNESS;
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        state.eligible[OFFLINE] = false;
+        state.readiness_known = true;
+        state.live_nodes = node_mask(&state.eligible);
+        let peer = &mut state.peers[usize::from(WITNESS)];
+        peer.sent_at = Some(shard.bus.monotonic_now());
+        peer.nonce = Some(decline.nonce);
+    }
+    shard.on_primary_rebalance(witness, Vec::new()).await;
+    let mut stale = decline;
+    stale.nonce -= 1;
+    shard.on_primary_rebalance(stale, Vec::new()).await;
+    {
+        let state = shard.primary_rebalance.borrow();
+        assert!(state.eligible[usize::from(WITNESS)]);
+        assert_eq!(
+            state
+                .pending
+                .values()
+                .next()
+                .unwrap()
+                .confirmed
+                .count_ones(),
+            2
+        );
+    }
+    shard.on_primary_rebalance(decline, Vec::new()).await;
+    assert!(!shard.primary_rebalance.borrow().eligible[usize::from(WITNESS)]);
+    shard.on_primary_rebalance(target, Vec::new()).await;
+    assert!(inbox.try_recv().is_err());
+    assert!(shard.primary_rebalance.borrow().pending.is_empty());
 }
 
 #[compio::test]
@@ -314,6 +451,40 @@ async fn given_a_sent_grant_when_the_new_view_is_unseen_should_hold_the_move_unt
         }
         assert!(!pending(), "shows={shows}");
     }
+}
+
+/// A transfer from the view of `SOURCE` to node 0 asks for the view after the
+/// next one. An election can end the granted view first, and the view it
+/// brings says nothing about node 0.
+#[compio::test]
+async fn given_a_sent_grant_when_an_election_ends_its_view_first_should_not_back_off_the_target() {
+    const ELECTED_VIEW: u32 = PARTITION_VIEW + 1;
+    let (shard, _inbox) = owner();
+    arm(&shard, MovePhase::Transfer);
+    let granted_at = shard.bus.monotonic_now();
+    let plan = {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let pending = state.pending.values_mut().next().unwrap();
+        pending.plan.target = 0;
+        pending.since = granted_at;
+        pending.plan
+    };
+    assert_ne!(
+        shard.partition_primary_node(plan.namespace.inner(), ELECTED_VIEW),
+        Some(plan.target)
+    );
+
+    report_partition_view(&shard, &plan, ELECTED_VIEW);
+    tick_with_ready_peers(&shard, granted_at + PROBE_INTERVAL).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert_eq!(
+        state.backoffs[usize::from(plan.target)].until,
+        None,
+        "the election says nothing about the target"
+    );
+    assert!(state.pending.is_empty(), "the granted view ended");
+    assert!(state.moves.is_empty(), "no transfer to watch");
 }
 
 #[test]
@@ -741,6 +912,7 @@ async fn given_a_failed_move_when_other_moves_to_its_target_wait_should_drop_tho
             state.pending.insert(
                 view.namespace,
                 PendingMove {
+                    confirmed: 0,
                     plan: PartitionPrimaryTransfer {
                         namespace: view.namespace,
                         created_revision: view.created_revision,
@@ -749,6 +921,7 @@ async fn given_a_failed_move_when_other_moves_to_its_target_wait_should_drop_tho
                     probe: template.1,
                     phase,
                     since: moved_at,
+                    source_unready: false,
                 },
             );
         }
@@ -792,6 +965,7 @@ fn given_moves_to_several_failed_targets_when_they_are_canceled_should_keep_the_
         state.pending.insert(
             namespace,
             PendingMove {
+                confirmed: 0,
                 plan: PartitionPrimaryTransfer {
                     namespace,
                     target: partition % REPLICAS,
@@ -800,6 +974,7 @@ fn given_moves_to_several_failed_targets_when_they_are_canceled_should_keep_the_
                 probe: template.probe,
                 phase,
                 since: template.since,
+                source_unready: false,
             },
         );
     }
@@ -864,6 +1039,7 @@ async fn given_a_watched_move_when_the_coordinator_moves_the_partition_again_sho
         let _ = state.pending.insert(
             namespace,
             PendingMove {
+                confirmed: 0,
                 plan: PartitionPrimaryTransfer {
                     view: target_view,
                     target: SOURCE,
@@ -872,14 +1048,16 @@ async fn given_a_watched_move_when_the_coordinator_moves_the_partition_again_sho
                 probe: probe_header(metadata.consensus.as_ref().unwrap(), NONCE + 1),
                 phase: MovePhase::Transfer,
                 since: later,
+                source_unready: false,
             },
         );
     }
+    // The first view after `target_view` that `SOURCE` leads.
     metadata.observe_partition_views(&[PartitionPlacementView {
         namespace,
         created_revision,
         configuration_epoch: 0,
-        view: target_view + 1,
+        view: target_view + 2,
     }]);
     tick_with_ready_peers(&shard, later).await;
 
@@ -931,6 +1109,7 @@ async fn given_a_watched_move_when_a_later_move_of_the_partition_fails_should_st
         let _: Option<PendingMove> = shard.primary_rebalance.borrow_mut().pending.insert(
             namespace,
             PendingMove {
+                confirmed: 0,
                 plan: PartitionPrimaryTransfer {
                     view: target_view,
                     target: SOURCE,
@@ -939,6 +1118,7 @@ async fn given_a_watched_move_when_a_later_move_of_the_partition_fails_should_st
                 probe: probe_header(metadata.consensus.as_ref().unwrap(), NONCE + 1),
                 phase,
                 since: planned_at,
+                source_unready: false,
             },
         );
         tick_with_ready_peers(&shard, planned_at).await;

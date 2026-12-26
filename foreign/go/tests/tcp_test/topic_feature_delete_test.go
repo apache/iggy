@@ -39,7 +39,7 @@ var _ = ginkgo.Describe("DELETE TOPIC:", func() {
 			err := client.DeleteTopic(context.Background(), streamIdentifier, topicIdentifier)
 
 			itShouldNotReturnError(err)
-			itShouldSuccessfullyDeleteTopic(streamId, topicId, client)
+			itShouldNotFindTopic(streamIdentifier, topicIdentifier, client)
 		})
 
 		ginkgo.Context("and tries to delete non-existing topic", func() {

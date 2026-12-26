@@ -20,6 +20,7 @@ use super::{
     TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
 };
 use crate::PartitionsConfig;
+use crate::long_term_rewrite::LongTermRewrites;
 use crate::segment::{Segment, SegmentLocation};
 use consensus::Consensus;
 use iggy_common::{IggyError, IggyTimestamp};
@@ -390,6 +391,19 @@ where
         &mut self.object_deletes
     }
 
+    /// Drop what this replica began against the object store as the primary
+    /// of its view, and cancel those jobs, as a view change does. The job
+    /// numbers keep counting, so a late result never matches a later job.
+    pub(crate) fn drop_tier_work_of_view(&mut self) {
+        self.object_deletes = ObjectDeletes::default();
+        self.long_term_deletes.clear();
+        self.manifest_publishes = None;
+        *self.long_term_rewrites = LongTermRewrites::default();
+        self.reset_topic_object_check(None);
+        self.long_term_merges.clear();
+        self.segment_verifies = None;
+    }
+
     /// Queue the objects of the segment from `start_offset` to `end_offset`
     /// for their delete, when this replica is the one that deletes. Any
     /// other replica keeps nothing: the next primary finds the objects by
@@ -410,11 +424,9 @@ where
 
     /// The last offset a segment may hold for its objects to be deleted: the
     /// lower of the committed truncation watermark and this replica's own
-    /// trim point. `None` while either is missing. A watermark of zero is
-    /// the one metadata starts with, so it proves nothing.
-    pub(super) fn object_delete_bound(&self, committed_up_to: u64) -> Option<u64> {
-        let trim_point = self.chain_trim_point()?;
-        (committed_up_to > 0).then(|| committed_up_to.min(trim_point))
+    /// trim point. `None` while either is missing.
+    pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
+        Some(committed_up_to?.min(self.chain_trim_point()?))
     }
 
     pub(super) fn segment_start_offsets(&self) -> Vec<u64> {
@@ -447,7 +459,7 @@ where
     pub fn begin_object_delete(
         &mut self,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) -> Option<(crate::ObjectDeleteJob, iggy_object_store::TierScopeToken)> {
         if self.keeps_long_term_log() {
             return self.begin_long_term_delete(now);
@@ -693,7 +705,7 @@ where
         };
         if let Some(last_removed) = last_removed
             && last_removed >= next
-            && last_removed > self.committed_truncation
+            && Some(last_removed) > self.committed_truncation
         {
             return None;
         }

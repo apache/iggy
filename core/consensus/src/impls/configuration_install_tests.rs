@@ -18,14 +18,26 @@
 use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_start_view_change};
 use crate::{
-    ConfigurationEpoch, GroupConfiguration, GroupRole, Learner, LearnerSet, LocalPipeline,
+    AuthorizedTransition, ConfigurationEpoch, EvictionContext, GroupAuthority, GroupConfiguration,
+    GroupRole, Learner, LearnerSet, LocalPipeline, RestoredRole, VsrState, build_eviction_message,
+    target_view_after,
 };
+use iggy_binary_protocol::{ConsensusHeader, EvictionReason};
 use iggy_common::StorageIncarnation;
-
 use server_common::sharding::METADATA_GROUP;
 use std::rc::Rc;
 
 const LEARNER_NODE: u8 = 3;
+const CUT_VIEW: u32 = 4;
+const CUT_OP: u64 = 7;
+/// Moves out of [0, 1, 2] that retire slot 0 or slot 1, each seen from a node
+/// whose member index moves and from one whose index stays.
+const DEPARTING_SLOT_MOVES: [([u8; 3], u8); 4] = [
+    ([2, 1, 3], 2),
+    ([2, 1, 3], 1),
+    ([0, 2, 3], 2),
+    ([0, 2, 3], 0),
+];
 
 fn voter(self_node: u8, nodes: &[u8]) -> VsrConsensus<Rc<NoopBus>, LocalPipeline> {
     VsrConsensus::with_members(
@@ -79,6 +91,84 @@ fn learner() -> VsrConsensus<NoopBus, LocalPipeline> {
 fn barred_from_election<B: MessageBus>(consensus: &VsrConsensus<B, LocalPipeline>) {
     consensus.set_recovered_log_complete(false);
     consensus.set_recovery_election_allowed(false);
+}
+
+/// Node `node` of the static group [0, 1, 2] enters `target` at `entry_view`
+/// and writes the superblock that makes the entry durable, then crashes
+/// before it acknowledges anything. Returns the record its disk holds.
+fn durable_target_install(node: u8, target: &GroupConfiguration, entry_view: u32) -> VsrState {
+    let mut source = voter(node, &[0, 1, 2]);
+    source.set_view(CUT_VIEW);
+    source.log_view.set(CUT_VIEW);
+    source.mark_superblock_durable(CUT_VIEW, CUT_VIEW);
+    source.init();
+    source.sequencer.set_sequence(CUT_OP);
+    source.commit_min.set(CUT_OP);
+    source.commit_max.set(CUT_OP);
+
+    source
+        .enter_configuration_in_place(*target, entry_view)
+        .expect("enters the target");
+    assert!(
+        source.needs_superblock_persist(),
+        "node {node} withholds every vote and ack until the target epoch is durable"
+    );
+    let written = source.vsr_state(CUT_OP, 0).to_bytes();
+    VsrState::try_from(written.as_slice()).expect("the written superblock decodes")
+}
+
+/// The boot path of a restarted copy: committed metadata judges the record,
+/// then consensus restores from it as a probing backup.
+fn restart_from(
+    node: u8,
+    target: &GroupConfiguration,
+    record: &VsrState,
+) -> (RestoredRole, VsrConsensus<Rc<NoopBus>, LocalPipeline>) {
+    let authority = GroupAuthority {
+        group: METADATA_GROUP,
+        partition_incarnation: 0,
+        committed: GroupConfiguration::derived(ReplicaSet::all(3)),
+        transition: Some(AuthorizedTransition {
+            target: *target,
+            cut_committed: true,
+        }),
+    };
+    let role = authority
+        .restore(
+            node,
+            StorageIncarnation::from(100 + u128::from(node)),
+            record.configuration.as_deref(),
+        )
+        .expect("metadata authorizes the record");
+    let durable_view = Some((record.view, record.log_view));
+    let start = fresh_group_start(true, durable_view, 0);
+    let timers = ConsensusTimers {
+        heartbeat: HeartbeatSchedule::default(),
+        prepare_ticks: TimeoutManager::PREPARE_TICKS,
+        view_change_retransmit_ticks: TimeoutManager::START_VIEW_CHANGE_MESSAGE_TICKS,
+        view_change_status_ticks: TimeoutManager::VIEW_CHANGE_STATUS_TICKS,
+        request_start_view_ticks: TimeoutManager::REQUEST_START_VIEW_MESSAGE_TICKS,
+        probe_attempts_max: 3,
+    };
+    let restored = VsrConsensus::restored_voter(
+        1,
+        node,
+        *target,
+        LearnerSet::EMPTY,
+        METADATA_GROUP,
+        Rc::new(NoopBus),
+        LocalPipeline::new(),
+        VsrRestore {
+            timers: &timers,
+            durable_view,
+            view_fallback: start.view_fallback,
+            seed_view: start.seed_view,
+            incarnation: None,
+            join: start.join,
+        },
+    )
+    .expect("a voter of the target");
+    (role, restored)
 }
 
 #[test]
@@ -198,6 +288,28 @@ fn given_an_entered_group_when_its_state_is_written_and_its_log_certified_should
     );
     consensus.certify_view_log(0, 0);
     assert!(consensus.history_certified() && !consensus.view_log_unproven());
+}
+
+#[test]
+fn given_a_replica_that_still_installs_a_transfer_when_entering_the_target_should_wait_for_its_end()
+{
+    let mut consensus = voter(0, &[0, 1, 2]);
+    let target = target_configuration(&[0, 1, 3]);
+    for stage in [
+        StateTransferStage::AwaitingTarget,
+        StateTransferStage::Fetching,
+        StateTransferStage::Installing,
+    ] {
+        consensus.set_state_transfer_stage(stage);
+    }
+    assert_eq!(
+        consensus.enter_configuration(target, 1),
+        Err(EntryError::Installing)
+    );
+
+    consensus.set_state_transfer_stage(StateTransferStage::Idle);
+    consensus.enter_configuration(target, 1).expect("enters");
+    assert_eq!(consensus.configuration(), target);
 }
 
 #[test]
@@ -326,6 +438,74 @@ fn given_a_restarted_learner_when_fenced_should_wait_for_no_recovery_view() {
 }
 
 #[test]
+fn given_a_learner_when_entering_as_a_voter_should_fence_only_a_disk_with_an_earlier_life() {
+    for earlier_life in [false, true] {
+        let mut learner = learner();
+        if earlier_life {
+            learner.fence_entry();
+        }
+        learner
+            .enter_configuration(target_configuration(&[0, 1, 2, LEARNER_NODE]), 5)
+            .expect("enter");
+
+        assert_eq!(learner.is_storage_recovering(), earlier_life);
+        assert_eq!(learner.awaits_recovery_view(), earlier_life);
+        assert_eq!(
+            learner.recovery_view_awaited(),
+            if earlier_life { 0b0111 } else { 0 }
+        );
+        assert!(!learner.entry_fenced(), "a voter has entered");
+    }
+}
+
+#[test]
+fn given_a_learner_when_following_a_configuration_should_take_its_voters_without_a_vote() {
+    let learner = learner();
+    learner.fence_entry();
+    let target = target_configuration(&[0, 1]);
+    assert_eq!(
+        voter(1, &[0, 1, 2]).follow_configuration_in_place(target, 5),
+        Err(EntryError::NotInGroup { node: 1 })
+    );
+    assert_eq!(
+        learner.follow_configuration_in_place(target_configuration(&[0, LEARNER_NODE]), 5),
+        Err(EntryError::NotInGroup { node: LEARNER_NODE })
+    );
+    let installed = learner.installed_at();
+
+    learner
+        .follow_configuration_in_place(target, 5)
+        .expect("follow");
+
+    assert!(learner.is_learner());
+    assert_eq!(learner.configuration(), target);
+    assert_eq!(learner.view(), 5);
+    assert_eq!(
+        learner.role_of(LEARNER_NODE),
+        Some(GroupRole::Learner {
+            incarnation: StorageIncarnation::from(100 + u128::from(LEARNER_NODE))
+        })
+    );
+    assert!(learner.installed_at() > installed);
+    assert!(
+        learner.needs_superblock_persist(),
+        "the epoch is not durable"
+    );
+    assert!(learner.entry_fenced(), "a later vote stays fenced");
+    assert!(!learner.is_storage_recovering());
+    assert_eq!(
+        learner.follow_configuration_in_place(target, 5),
+        Err(EntryError::Epoch {
+            installed: u64::from(target.epoch()),
+            target: u64::from(target.epoch())
+        })
+    );
+    for _ in 0..1_000 {
+        assert!(advance_and_tick(&learner, PlaneKind::Metadata).is_empty());
+    }
+}
+
+#[test]
 fn given_a_static_group_when_snapshotting_its_state_should_record_no_configuration() {
     let consensus = voter(1, &[0, 1, 2]);
     assert_eq!(consensus.vsr_state(0, 0).configuration, None);
@@ -362,15 +542,55 @@ fn given_an_invalid_learner_set_when_registering_should_refuse_and_keep_the_lear
 }
 
 #[test]
-fn given_a_source_past_the_target_view_when_entering_should_probe_with_only_the_cut_view() {
+fn given_a_source_past_the_target_view_when_entering_should_enter_target_view_and_require_superblock_persist()
+ {
     let mut group = voter(0, &[0, 1, 2]);
     group.set_view(8);
+    group.log_view.set(8);
+    group.mark_superblock_durable(8, 8);
+    assert!(!group.needs_superblock_persist());
+
     group
         .enter_configuration(target_configuration(&[0, 1, 3]), 5)
         .expect("enter");
-    assert_eq!(group.view(), 8);
+
+    assert_eq!(group.configuration_epoch(), 1);
+    assert_eq!(group.view(), 5);
+    assert_eq!(group.log_view(), 5);
+    assert_eq!(group.status(), Status::Normal);
+    assert!(!group.awaits_recovery_view());
+    assert!(
+        group.needs_superblock_persist(),
+        "new epoch must persist before voting or acknowledging"
+    );
+
+    let state = group.vsr_state(0, 0);
+    group.mark_superblock_durable(state.view, state.log_view);
+    assert!(!group.needs_superblock_persist());
+    assert_eq!(
+        group.enter_configuration(target_configuration(&[0, 1, 3]), 5),
+        Err(EntryError::Epoch {
+            installed: 1,
+            target: 1
+        })
+    );
+}
+
+#[test]
+fn given_a_recovering_source_past_the_target_view_when_entering_should_keep_recovery_fence() {
+    let mut group = voter(0, &[0, 1, 2]);
+    group.set_view(8);
+    group.require_recovery_view();
+
+    group
+        .enter_configuration(target_configuration(&[0, 1, 3]), 5)
+        .expect("enter");
+
+    assert_eq!(group.configuration_epoch(), 1);
+    assert_eq!(group.view(), 5);
     assert_eq!(group.log_view(), 5);
     assert!(group.awaits_recovery_view());
+    assert!(group.is_storage_recovering());
 }
 
 /// A voter keeps its role, so the learners it registers need not name it.
@@ -503,4 +723,140 @@ fn given_a_transitioned_configuration_when_snapshotting_should_record_it() {
             .map(|recorded| recorded.configuration),
         Some(configuration)
     );
+}
+
+#[test]
+fn given_a_target_install_durable_before_its_ack_when_the_node_restarts_should_resume_the_target_epoch_at_the_installed_view()
+ {
+    for (nodes, node) in DEPARTING_SLOT_MOVES {
+        let target = target_configuration(&nodes);
+        let entry_view = target_view_after(CUT_VIEW, &nodes, nodes[0]).expect("a target view");
+        let record = durable_target_install(node, &target, entry_view);
+        assert_eq!(
+            record
+                .configuration
+                .as_ref()
+                .map(|recorded| recorded.configuration),
+            Some(target),
+            "node {node} of {nodes:?}"
+        );
+        assert_eq!((record.view, record.log_view), (entry_view, entry_view));
+
+        let (role, restored) = restart_from(node, &target, &record);
+
+        assert_eq!(
+            role,
+            RestoredRole::Voter(target),
+            "node {node} of {nodes:?}"
+        );
+        assert_eq!(restored.configuration(), target);
+        assert_eq!(restored.configuration_epoch(), 1);
+        assert_eq!(restored.node_id(), node);
+        assert_eq!(Some(restored.replica()), target.members().member(node));
+        assert_eq!(
+            (restored.view(), restored.log_view()),
+            (entry_view, entry_view),
+            "node {node} of {nodes:?} resumes the installed view, not the cut view"
+        );
+        assert!(
+            !restored.needs_superblock_persist(),
+            "node {node} of {nodes:?} holds the target epoch durable"
+        );
+        assert_eq!(restored.status(), Status::Recovering);
+    }
+}
+
+#[test]
+fn given_a_node_restarted_in_the_target_epoch_when_the_entry_repeats_should_refuse_it_and_keep_its_view_and_votes()
+ {
+    for (nodes, node) in DEPARTING_SLOT_MOVES {
+        let target = target_configuration(&nodes);
+        let entry_view = target_view_after(CUT_VIEW, &nodes, nodes[0]).expect("a target view");
+        let record = durable_target_install(node, &target, entry_view);
+        let (_, restored) = restart_from(node, &target, &record);
+        barred_from_election(&restored);
+        let installed_at = restored.installed_at();
+
+        for view in [CUT_VIEW, entry_view, entry_view + 3] {
+            assert_eq!(
+                restored.enter_configuration_in_place(target, view),
+                Err(EntryError::Epoch {
+                    installed: 1,
+                    target: 1
+                }),
+                "node {node} of {nodes:?} at view {view}"
+            );
+        }
+        assert_eq!(
+            restored.enter_configuration_in_place(
+                GroupConfiguration::derived(ReplicaSet::all(3)),
+                entry_view + 1
+            ),
+            Err(EntryError::Epoch {
+                installed: 1,
+                target: 0
+            }),
+            "node {node} of {nodes:?} never returns to the source epoch"
+        );
+        assert_eq!(restored.installed_at(), installed_at, "no second install");
+        assert_eq!(restored.configuration(), target);
+        assert_eq!(
+            (restored.view(), restored.log_view()),
+            (entry_view, entry_view)
+        );
+        assert!(!restored.needs_superblock_persist());
+
+        let peer = (0..3)
+            .find(|member| Some(*member) != target.members().member(node))
+            .expect("a peer member");
+        for view in CUT_VIEW..entry_view {
+            assert!(
+                restored
+                    .handle_start_view_change(
+                        PlaneKind::Metadata,
+                        make_start_view_change(view, peer).header()
+                    )
+                    .is_empty(),
+                "node {node} of {nodes:?} votes in no view below {entry_view}, asked for {view}"
+            );
+        }
+        let later = (entry_view + 1..=entry_view + 16)
+            .find(|view| restored.primary_index(*view) != restored.replica())
+            .expect("a later view this node does not lead");
+        let answer = restored.handle_start_view_change(
+            PlaneKind::Metadata,
+            make_start_view_change(later, peer).header(),
+        );
+        assert!(
+            matches!(
+                answer.as_slice(),
+                [VsrAction::SendDoViewChange {
+                    view,
+                    log_view: 0,
+                    op: 0,
+                    untrusted_log: true,
+                    ..
+                }] if *view == later
+            ),
+            "node {node} of {nodes:?} answers a later vote only with an empty one: {answer:?}"
+        );
+        assert_eq!(restored.view(), entry_view, "an empty vote moves no view");
+    }
+}
+
+#[test]
+fn given_a_learner_when_evicting_a_client_should_build_a_valid_frame() {
+    let consensus = learner();
+    let message = build_eviction_message(
+        EvictionContext::from_consensus(&consensus),
+        7,
+        EvictionReason::NoSession,
+    );
+    let header = message.header();
+    assert_eq!(
+        (header.cluster, header.view, header.replica, header.client),
+        (consensus.cluster(), consensus.view(), 0, 7)
+    );
+    assert_eq!(header.reason, EvictionReason::NoSession);
+    assert!(header.validate().is_ok());
 }

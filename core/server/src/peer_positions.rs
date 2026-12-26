@@ -49,7 +49,6 @@ use std::rc::Rc;
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     GeoLog, GeoPosition, IdentityRead, KeyLayout, MAX_POSITIONS_OBJECT_LEN, ObjectStore,
     ObjectStoreError, PositionHolder, PositionsObject, StoreIdentity, TierExecutor, TierJobClass,
@@ -84,7 +83,7 @@ pub struct PeerPositionLister {
 struct State {
     /// The task in flight. Dropping the scope cancels it.
     running: Option<TierScope>,
-    /// When the next pass may start, in microseconds since the Unix epoch.
+    /// When the next pass can start, in microseconds on the monotonic clock.
     next_pass_at: u64,
     /// Per origin, the listings in a row that failed and when the next one
     /// may start.
@@ -140,7 +139,7 @@ impl PeerPositionLister {
     pub fn pass<B, MJ, S, SB>(
         &self,
         shell: &Rc<ShellShard<B, MJ, S, SB>>,
-        now: IggyTimestamp,
+        monotonic_now: u64,
         place: NodePlace,
     ) where
         B: ShellBus + Unpin,
@@ -156,10 +155,10 @@ impl PeerPositionLister {
             return;
         }
         let mut lister_state = self.state.borrow_mut();
-        if lister_state.running.is_some() || now.as_micros() < lister_state.next_pass_at {
+        if lister_state.running.is_some() || monotonic_now < lister_state.next_pass_at {
             return;
         }
-        lister_state.next_pass_at = now.as_micros().saturating_add(interval);
+        lister_state.next_pass_at = monotonic_now.saturating_add(interval);
         let (leads, retired) = shell.plane.metadata().mux_stm.streams().read(|inner| {
             (
                 leads_geo_partition(inner, &self.origin, place),
@@ -178,7 +177,7 @@ impl PeerPositionLister {
                 || lister_state
                     .backoff
                     .get(&origin)
-                    .is_some_and(|(_, next_at)| now.as_micros() < *next_at)
+                    .is_some_and(|(_, next_at)| monotonic_now < *next_at)
             {
                 continue;
             }
@@ -236,7 +235,7 @@ impl PeerPositionLister {
                 .streams()
                 .read(|inner| local_logs(inner, &origin));
             let mut state_ref = state.borrow_mut();
-            state_ref.settle(failed, now, interval);
+            state_ref.settle(failed, monotonic_now, interval);
             for (peer_origin, objects, adopted) in read {
                 if adopted {
                     hand_out(
@@ -413,7 +412,7 @@ impl State {
     fn settle(
         &mut self,
         listings_failed: BTreeMap<String, bool>,
-        now: IggyTimestamp,
+        monotonic_now: u64,
         interval: u64,
     ) {
         for (origin, failed) in listings_failed {
@@ -429,7 +428,7 @@ impl State {
                     "listing the consumer group positions of a geo peer failed; groups keep the positions they hold"
                 );
             }
-            let next_at = now.as_micros().saturating_add(backoff(interval, failures));
+            let next_at = monotonic_now.saturating_add(backoff(interval, failures));
             let _: Option<(u32, u64)> = self.backoff.insert(origin, (failures, next_at));
         }
         self.running = None;

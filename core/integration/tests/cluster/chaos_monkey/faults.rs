@@ -45,6 +45,7 @@ struct FaultContext<'a> {
     harness: &'a mut TestHarness,
     config: &'a ChaosConfig,
     broken: &'a mut Broken,
+    membership: &'a mut Membership,
     stats: &'a mut FaultStats,
     started: Instant,
     violations: &'a mut Vec<String>,
@@ -66,6 +67,7 @@ pub(super) async fn run_monkey(
     let chaos_end = started + config.duration;
     let mut stats = FaultStats::default();
     let mut broken = Broken::default();
+    let mut membership = Membership::default();
     for step in config.plan() {
         let due = started + step.at;
         let healthy = watch_nodes(
@@ -82,6 +84,7 @@ pub(super) async fn run_monkey(
             harness,
             config,
             broken: &mut broken,
+            membership: &mut membership,
             stats: &mut stats,
             started,
             violations,
@@ -240,7 +243,46 @@ async fn apply(mut cx: FaultContext<'_>, step: Step) -> bool {
         Action::Heal(node) => apply_heal(&mut cx, node),
         Action::KillAll => apply_kill_all(&mut cx),
         Action::RestartAll => return apply_restart_all(&mut cx).await,
+        Action::Admit
+        | Action::Promote
+        | Action::MoveIn
+        | Action::Evacuate
+        | Action::AwaitPlacement => return apply_membership(&mut cx, step.action).await,
     }
+    true
+}
+
+/// Applies a membership or placement change through the cluster API. A
+/// change that is refused or does not finish in its budget ends the plan.
+async fn apply_membership(cx: &mut FaultContext<'_>, action: Action) -> bool {
+    let applying = Instant::now();
+    let result = cx
+        .membership
+        .apply(action, cx.harness, cx.config, &cx.broken.down, cx.report)
+        .await;
+    cx.report
+        .record(
+            action.name(),
+            &json!({
+                "elapsed_ms": applying.elapsed().as_millis(),
+                "error": result.as_ref().err(),
+            }),
+        )
+        .expect("write membership change");
+    if let Err(problem) = result {
+        cx.violations.push(format!(
+            "{} {} failed: {problem}",
+            stamp(cx.started),
+            action.name()
+        ));
+        return false;
+    }
+    println!(
+        "{} {} (done after {:.1}s)",
+        stamp(cx.started),
+        action.name(),
+        applying.elapsed().as_secs_f64()
+    );
     true
 }
 

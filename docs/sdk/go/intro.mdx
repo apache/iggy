@@ -121,7 +121,7 @@ func main() {
 
 `CreateTopic` accepts `*iggcon.TopicOptions`. A nil value selects server defaults. `CreateStream` accepts `*iggcon.StreamOptions`. `UpdateTopic`, `UpdateStream` and `UpdateUser` accept typed patches. `DescribeOptions` lists the keys and mutability flags.
 
-> Unreleased: if the stream does not exist, `GetStream` returns a nil stream and no error, as the Rust SDK returns `None`. `v0.10.0` returns `ierror.ErrStreamIdNotFound` (1009) instead.
+> Unreleased: if the entity does not exist, `GetStream`, `GetTopic`, `GetConsumerGroup`, `GetUser` and `GetClient` return nil and no error, as the Rust SDK returns `None`. If the stream or the topic of a group does not exist, `GetConsumerGroup` returns `ierror.ErrStreamIdNotFound` (1009) or `ierror.ErrTopicIdNotFound` (2010). For a missing entity, `v0.10.0` returns `ierror.ErrStreamIdNotFound` (1009), `ierror.ErrTopicIdNotFound` (2010), `ierror.ErrConsumerGroupIdNotFound` (5000) or `ierror.ErrResourceNotFound` (20) instead, and its `GetClient` panics.
 
 ```go
 stream, err := cli.GetStream(ctx, streamID)
@@ -236,6 +236,26 @@ cli, err := client.NewIggyClient(
 
 `tcp.WithTLSValidateCertificate` controls certificate validation. The client also accepts `client.WithLogger` for a custom `*slog.Logger` and runs a built-in heartbeat loop (every 5 seconds by default) once connected.
 
+## Payload encryption
+
+With the SDK built from source, `client.WithEncryptor` encrypts the payload and user headers of each message before `SendMessages` sends it, and decrypts them after `PollMessages` returns them. The server stores only ciphertext:
+
+```go
+encryptor, err := iggcon.NewAes256GcmEncryptor(key) // 32 bytes; NewAes256GcmEncryptorFromBase64 takes base64
+if err != nil {
+	log.Fatal(err)
+}
+cli, err := client.NewIggyClient(
+	client.WithTcp(tcp.WithServerAddress("localhost:8090")),
+	client.WithEncryptor(encryptor),
+)
+if err != nil {
+	log.Fatal(err)
+}
+```
+
+The output is the 12-byte nonce, then the ciphertext with its 16-byte tag, the format of the Rust SDK's `Aes256GcmEncryptor`. With the same key and without S2 compression, both SDKs read each other's messages. With S2, the Go client compresses the encrypted payload, and the Rust SDK cannot decrypt it. A message that does not decrypt fails the poll with `ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `ErrInvalidConfiguration`, because the server would store the offset before the client decrypts. `reader.NewPartitionReader` and `reader.NewIggyConsumer` refuse such a client with `ErrFeatureUnavailable`.
+
 ## Username and password limits
 
 When built from source, the Go SDK checks field lengths in bytes before it sends a request. `CreateUser` returns `ErrInvalidUsername` for usernames over 50 bytes and `ErrInvalidPassword` for passwords over 100 bytes. `ChangePassword` applies the 100-byte limit to both the current and new passwords.
@@ -255,6 +275,47 @@ The client exposes `CreateConsumerGroup`, `JoinConsumerGroup`, `LeaveConsumerGro
 The reader joins, refreshes assignments and leaves on `Close`. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
 
 > Unreleased: if the group does not exist, the reader fails with `ierror.ErrConsumerGroupNameNotFound` (5003), which wraps the `ierror.ErrConsumerGroupIdNotFound` (5000) of the server. If the group disappears later, `Next` returns that error in a `reader.ReadError`. `v0.10.0` returns the 5000 alone, so `errors.Is(err, ierror.ErrConsumerGroupIdNotFound)` matches in both versions.
+
+## Geo topics and their shadow topics
+
+> Unreleased: `v0.10.0` has no geo consumer. Build the SDK from source until a later release ships it.
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `reader.NewIggyGeoConsumer` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```go
+group, _ := iggcon.NewIdentifier("billing")
+consumer, err := reader.NewIggyGeoConsumer(ctx, client, stream, topic, iggcon.NewGroupConsumer(group),
+    reader.GeoOptions{Sources: reader.GeoSourcesBoth})
+if err != nil {
+    return err
+}
+defer consumer.Shutdown(context.WithoutCancel(ctx))
+for {
+    received, err := consumer.Next(ctx)
+    var readError *reader.GeoReadError
+    if errors.As(err, &readError) {
+        // The consumer reads on after an error of one topic.
+        log.Printf("read error: %v", readError)
+        continue
+    }
+    if err != nil {
+        return err
+    }
+    fmt.Printf("from %s: %s\n", received.Origin, received.Message.Payload)
+    if err := consumer.Commit(ctx, received.Checkpoint); err != nil {
+        return err
+    }
+}
+```
+
+| Field of `GeoOptions` | Default | Behavior |
+| --- | --- | --- |
+| `Sources` | `GeoSourcesBoth` | Read the topic in this cluster, its shadow topics, or both |
+| `DiscoveryInterval` | Five seconds | How often the consumer looks for shadow topics that appeared or went away |
+
+The reader options after `GeoOptions` apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. Create the group on the topic in this cluster first. The consumer creates it on a shadow topic that has none.
+
+`Commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `Origin` of a `GeoReadError` to `Seek` to move a stopped partition. `Origin` is a pointer and is `nil` when the search for shadow topics fails, so check it before you dereference it. The consumer needs a group named by its name. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ## Connection strings and metadata
 

@@ -152,7 +152,7 @@ struct History {
     executor: Shared,
     now: IggyTimestamp,
     op: u64,
-    committed_up_to: u64,
+    committed_up_to: Option<u64>,
     /// A publish whose put is in flight: its number, its manifest, what its
     /// put is conditional on, and when it started.
     held: Option<(u64, PartitionManifest, ManifestBase, IggyTimestamp)>,
@@ -169,7 +169,7 @@ impl History {
             executor: Shared(Rc::new(InlineTierExecutor::new(MemoryStore::new()))),
             now: IggyTimestamp::now(),
             op: 100,
-            committed_up_to: 0,
+            committed_up_to: None,
             held: None,
             steps: Vec::new(),
         }
@@ -201,7 +201,7 @@ impl History {
             Step::Pass => Box::pin(self.pass()).await,
             Step::RefusedPublish => {
                 if let Some((id, _, _, _)) = self.partition.begin_manifest_publish(self.now) {
-                    let refused = Ok(Err(ObjectStoreError::Unavailable("503".to_owned())));
+                    let refused = Ok(Err(ObjectStoreError::Unavailable("503".to_owned()).into()));
                     self.partition
                         .finish_manifest_publish(id, &refused, self.now);
                 }
@@ -279,8 +279,8 @@ impl History {
             .collect();
         Box::pin(self.partition.remove_sealed_segments_up_to(up_to)).await;
         Box::pin(settle_partition_io(&mut self.partition, &repair_config())).await;
-        self.committed_up_to = self.committed_up_to.max(up_to);
-        self.partition.note_committed_truncation(up_to);
+        self.committed_up_to = self.committed_up_to.max(Some(up_to));
+        self.partition.note_committed_truncation(Some(up_to));
         // The partition stamps a removal with the wall clock, which this
         // history runs ahead of, so the grace period of each removed segment
         // starts again on the history's clock.
@@ -340,7 +340,7 @@ impl History {
             started_at.as_micros() + u64::try_from(MANIFEST_REPEAT_AFTER.as_micros()).unwrap();
         let outcome = if self.now.as_micros() <= deadline {
             Ok(put_manifest(
-                self.store(),
+                (self.store(), &layout()),
                 &layout().manifest_key(&manifest.prefix),
                 Bytes::from(manifest.encode()),
                 manifest.writer,
@@ -348,7 +348,9 @@ impl History {
             )
             .await)
         } else {
-            Ok(Err(ObjectStoreError::Transport("timed out".to_owned())))
+            Ok(Err(
+                ObjectStoreError::Transport("timed out".to_owned()).into()
+            ))
         };
         self.partition
             .finish_manifest_publish(id, &outcome, self.now);

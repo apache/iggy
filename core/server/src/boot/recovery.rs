@@ -41,7 +41,7 @@ use consensus::{
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
-    TopicRuntimeOptions, check_critical_options,
+    check_critical_options,
 };
 use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
@@ -54,6 +54,7 @@ use partitions::{
     IggyPartition, IggyPartitions, PartitionsConfig, RepairRingBudget, StoreViewRequest,
     StreamKeyIdentity,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::disk_io::DiskIo;
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::builder::IggyShardBuilder;
@@ -77,7 +78,7 @@ struct OwnedPartition {
     topic_id: usize,
     stats: Arc<PartitionStats>,
     metadata: Partition,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     /// The peer's log that a partition of a shadow topic follows.
     peer_log: Option<(String, iggy_object_store::ObjectPrefix)>,
     identity: StreamKeyIdentity,
@@ -104,7 +105,7 @@ pub(in crate::boot) struct ShardBuild {
     pub shard_handle: ShellShardHandle<Rc<IggyMessageBus>, PrepareJournal, IggySnapshot>,
     /// Owned namespaces left unbuilt, for the reconciler to clean up if their
     /// delete commits before they build.
-    pub unbuilt: Vec<IggyNamespace>,
+    pub unbuilt: Vec<(IggyNamespace, u64)>,
     /// The unbuilt partitions whose segment chain is gone, with what each
     /// asks of the object store, for the reconciler to read.
     pub chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
@@ -222,7 +223,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
 
 /// Refuse a stored topic that still asks for the removed `enforce_fsync`
 /// option.
-fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
     #[expect(
         clippy::expect_used,
         reason = "a header key parses when it has 1 to 255 bytes, and `enforce_fsync` has 13"
@@ -413,7 +414,7 @@ fn collect_owned_partitions(
                             topic_id,
                             stats,
                             metadata: partition.clone(),
-                            runtime: topic.resolved.runtime,
+                            runtime: inner.partition_runtime(topic, partition),
                             peer_log: crate::shadow_topics::peer_log_of(stream, topic, namespace),
                             identity,
                             encryption: encryption
@@ -447,7 +448,13 @@ async fn load_owned_partitions(
     bus: &Rc<IggyMessageBus>,
     metrics: &ShardMetrics,
     shard_id: u16,
-) -> Result<(Vec<IggyNamespace>, Vec<(IggyNamespace, StoreViewRequest)>), ServerError> {
+) -> Result<
+    (
+        Vec<(IggyNamespace, u64)>,
+        Vec<(IggyNamespace, StoreViewRequest)>,
+    ),
+    ServerError,
+> {
     let owned = collect_owned_partitions(streams, topology, store, shard_id);
     // Snapshot totals were zeroed once on shard 0 before the factory
     // bundle was broadcast (see `MetadataHandoff::Owner`). All shards
@@ -471,10 +478,11 @@ async fn load_owned_partitions(
     } in owned
     {
         let namespace = IggyNamespace::new(stream_id, topic_id, partition_metadata.id);
+        let copy = (namespace, partition_metadata.created_revision);
         // Its configuration is judged against the move and the disk identity,
         // which the reconciler reads.
         if partition_metadata.configuration_epoch != 0 || partition_metadata.transition.is_some() {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         let encryptor = match owned_partition_key(
@@ -487,12 +495,12 @@ async fn load_owned_partitions(
         )? {
             OwnedPartitionKey::Build(encryptor) => encryptor,
             OwnedPartitionKey::Defer => {
-                unbuilt.push(namespace);
+                unbuilt.push(copy);
                 continue;
             }
         };
         if storage_recovery_pending {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         let loaded = load_partition_or_fence(
@@ -515,15 +523,8 @@ async fn load_owned_partitions(
         if let Ok((_, ChainRecovery::Refused)) = &loaded {
             metrics.record_chain_rebuild_refusal();
         }
-        let Some(mut partition) = keep_loaded_partition(
-            loaded,
-            namespace,
-            stream_id,
-            topic_id,
-            partition_metadata.id,
-            &mut unbuilt,
-            &mut chain_rebuilds,
-        )?
+        let Some(mut partition) =
+            keep_loaded_partition(loaded, copy, &mut unbuilt, &mut chain_rebuilds)?
         else {
             continue;
         };
@@ -534,7 +535,7 @@ async fn load_owned_partitions(
         if !attach_peer_log(&mut partition, namespace, peer_log)
             || store.partitions.try_insert(namespace, partition).is_err()
         {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         store.shards_table.insert(
@@ -550,13 +551,14 @@ async fn load_owned_partitions(
 /// `chain_rebuilds` when its segment chain is gone.
 fn keep_loaded_partition(
     loaded: Result<LoadedPartition, ServerError>,
-    namespace: IggyNamespace,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
-    unbuilt: &mut Vec<IggyNamespace>,
+    copy: (IggyNamespace, u64),
+    unbuilt: &mut Vec<(IggyNamespace, u64)>,
     chain_rebuilds: &mut Vec<(IggyNamespace, StoreViewRequest)>,
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+    let (namespace, _) = copy;
+    let stream_id = namespace.stream_id();
+    let topic_id = namespace.topic_id();
+    let partition_id = namespace.partition_id();
     match loaded {
         Ok((Some(partition), _)) => Ok(Some(partition)),
         Ok((None, _)) => Ok(None),
@@ -573,7 +575,7 @@ fn keep_loaded_partition(
                  reconciler reads the object store for it"
             );
             chain_rebuilds.push((namespace, *request));
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             Ok(None)
         }
         // A refused claim is a failed superblock write, not damage: the
@@ -589,7 +591,7 @@ fn keep_loaded_partition(
                 "skipping this partition at boot; the reconciler retries its first \
                  offset reservation claim"
             );
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             Ok(None)
         }
         Err(error) => Err(error),
@@ -683,6 +685,11 @@ const _: () = assert!(
 const _: () = assert!(
     configs::partition::PARTITION_CONSUMER_OFFSETS_DEFAULT
         == partitions::DEFAULT_CONSUMER_OFFSETS_MAX
+);
+const _: () = assert!(
+    configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
+        <= iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS,
+    "raise MAX_IMPORT_OFFSETS before raising PARTITION_CONSUMER_OFFSETS_CEILING"
 );
 const _: () = assert!(
     4 * configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
@@ -818,7 +825,7 @@ fn defer_or_refuse_stream_key(
 
 /// A topic whose critical options this build cannot read is never served, the
 /// way unreadable stream state refuses boot.
-fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
     let unreadable = streams.read(|inner| {
         inner.items.iter().find_map(|(_, stream)| {
             stream.topics.iter().find_map(|(topic_id, topic)| {
@@ -1056,6 +1063,14 @@ pub(in crate::boot) fn restore_metadata_consensus(
         restore,
     )?;
     restore_retirements(&consensus, owner, topology.self_replica_id, retired_nodes);
+    // Only a disk minted in this boot cannot be an old copy of one that voted.
+    let first_life = topology
+        .admission
+        .as_ref()
+        .is_some_and(|admission| admission.disk_minted);
+    if !first_life {
+        consensus.fence_entry();
+    }
     if consensus.replica_count() > 1 {
         consensus.require_recovery_view();
     }
@@ -1374,7 +1389,9 @@ fn entering_metadata_role(
 )]
 mod tests {
     use super::*;
+    use crate::boot::topology::resolve_tcp_topology;
     use crate::dispatch::test_support::{TestMux, prepare_message};
+    use crate::join::JoinRecord;
     use consensus::ConfigurationEpoch;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
@@ -1388,9 +1405,64 @@ mod tests {
         HeaderKey, HeaderValue, OptionKey, OptionValue, OptionsProvenance, ResourceOptions,
         StreamEncryptionKey, StreamKeyOrigin, WrapSet,
     };
+    use message_bus::replica::auth;
     use metadata::stm::StateMachine as _;
 
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
+
+    #[compio::test]
+    async fn given_a_join_record_when_restoring_metadata_consensus_should_fence_only_the_reloaded_learner()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.cluster.join.enabled = true;
+        let fresh = JoinRecord {
+            configuration: None,
+            cluster: auth::cluster_domain_id(&config.cluster.name),
+            operation_id: 9,
+            slot: 2,
+            storage_incarnation: StorageIncarnation::from(7),
+            endpoint: "127.0.0.1:18072".parse().unwrap(),
+            directory_revision: 9,
+            voters: Vec::new(),
+            disk_minted: true,
+        };
+        fresh.publish(directory.path()).await.unwrap();
+        let restored = JoinRecord::load(directory.path()).unwrap().unwrap();
+        for (admission, fenced) in [(fresh, false), (restored, true)] {
+            let topology = resolve_tcp_topology(&config, Some(2), Some(admission)).unwrap();
+            let owner = RecoveredOwnerState {
+                journal: PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+                    .await
+                    .unwrap(),
+                snapshot: None,
+                last_applied_op: None,
+                last_journaled_op: None,
+                client_table: ClientTable::new(consensus::CLIENTS_TABLE_MAX),
+                superblock: PingPongSuperblock::open(directory.path()).await.unwrap(),
+                recovered_state: None,
+                snapshot_checkpoint: (0, 0),
+                history: HistoryRecovery::Certified {
+                    view: 0,
+                    truncate_from: None,
+                },
+                retirement_requests: 0,
+                storage_empty: true,
+                metadata_group: resolve_metadata_group(&topology, &MetadataRestore::Static, None)
+                    .unwrap(),
+            };
+            let consensus = restore_metadata_consensus(
+                &owner,
+                &topology,
+                &config,
+                Rc::new(IggyMessageBus::new(0)),
+            )
+            .unwrap();
+            assert!(consensus.is_learner());
+            assert_eq!(consensus.entry_fenced(), fenced);
+        }
+    }
 
     #[test]
     fn given_a_durable_metadata_role_when_restoring_the_group_should_follow_it_over_a_stale_roster()

@@ -153,12 +153,14 @@ where
     // hash directly. A wrong current password is not denied here: it rides
     // consensus and applies as a committed InvalidCredentials no-op, so the only
     // Err returned is a malformed body.
-    let password_rewritten = maybe_rewrite_user_password_request(shard, pat_rewritten, true)
-        .map_err(|error| RewriteDeny {
-            stage: RewriteStage::UserPassword,
-            error,
-        })?;
     let user_id = sessions.borrow().get_user_id(transport_client_id);
+    let password_rewritten =
+        maybe_rewrite_user_password_request(shard, pat_rewritten, true, user_id).map_err(
+            |error| RewriteDeny {
+                stage: RewriteStage::UserPassword,
+                error,
+            },
+        )?;
     let bounded = static_bounds(shard, user_id, cluster, password_rewritten).map_err(|error| {
         RewriteDeny {
             stage: RewriteStage::StaticBounds,
@@ -209,7 +211,8 @@ where
     SB: SuperblockStore + 'static,
 {
     let (pat_rewritten, raw_token) = rewrite_pat_request_for_user(user_id, client_request)?;
-    let password_rewritten = maybe_rewrite_user_password_request(shard, pat_rewritten, false)?;
+    let password_rewritten =
+        maybe_rewrite_user_password_request(shard, pat_rewritten, false, Some(user_id))?;
     let bounded = static_bounds(shard, Some(user_id), cluster, password_rewritten)?;
     let key_context = shard.plane.partitions().key_context();
     let request = maybe_rewrite_secret_options_request(&key_context, bounded, || {
@@ -623,13 +626,20 @@ where
     if manage.request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
-    if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
-        let users = shard.plane.metadata().mux_stm.users();
-        if !user_id.is_some_and(|user_id| {
-            users
-                .authorize(|permissioner| permissioner.manage_cluster(user_id))
-                .is_ok()
-        }) {
+    let authorize = || {
+        let user_id = user_id.ok_or(IggyError::Unauthorized)?;
+        shard
+            .plane
+            .metadata()
+            .mux_stm
+            .users()
+            .authorize(|permissions| permissions.manage_cluster(user_id))
+    };
+    if matches!(manage.action, WireClusterAction::ActivateRelease { .. })
+        || manage.action.is_migration()
+    {
+        authorize()?;
+        if manage.action.is_migration() && user_id != Some(DEFAULT_ROOT_USER_ID) {
             return Err(IggyError::Unauthorized);
         }
         if !cluster.enabled {
@@ -638,6 +648,23 @@ where
         if !cluster.auth.enabled {
             return Err(IggyError::ClusterActivationRequiresAuth);
         }
+        // A replicated transition cannot consult node-local partition state.
+        // Screen new proposals here, and keep the durable receipt check for a racing commit.
+        if matches!(
+            manage.action,
+            WireClusterAction::BeginMigration { .. } | WireClusterAction::SealMigration { .. }
+        ) && shard.plane.metadata().mux_stm.streams().read(|state| {
+            state
+                .cluster
+                .migration
+                .operation_of_request(manage.request_id)
+                .is_none()
+                && state.stats_registry.has_producers()
+                && (matches!(manage.action,WireClusterAction::BeginMigration{verifier:None,..})
+                 ||matches!(manage.action,WireClusterAction::SealMigration{deadline_us,..} if deadline_us.is_none() || !state.cluster.migration.transfers_producers()))
+        }) {
+            return Err(IggyError::ClusterMigrationProducerState);
+        }
         return Ok(());
     }
     let WireClusterAction::AdmitNode(admission) = &manage.action else {
@@ -645,15 +672,7 @@ where
     };
     let target = ReplicaEndpoint::new(admission.endpoint.ip.as_str(), admission.endpoint.replica)
         .map_err(|_| IggyError::InvalidFormat)?;
-    let users = shard.plane.metadata().mux_stm.users();
-    let authorized = user_id.is_some_and(|user_id| {
-        users
-            .authorize(|permissioner| permissioner.manage_cluster(user_id))
-            .is_ok()
-    });
-    if !authorized {
-        return Err(IggyError::Unauthorized);
-    }
+    authorize()?;
     if !cluster.enabled {
         return Err(IggyError::FeatureUnavailable);
     }

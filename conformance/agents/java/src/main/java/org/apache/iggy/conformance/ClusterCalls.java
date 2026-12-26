@@ -24,9 +24,6 @@ import org.apache.iggy.cluster.ClusterNodeEndpoint;
 import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.cluster.ClusterRequestId;
-import org.apache.iggy.system.PageCursor;
-import org.apache.iggy.system.PageOrder;
-import org.apache.iggy.system.PageQuery;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.PropertyNamingStrategies;
 import tools.jackson.databind.json.JsonMapper;
@@ -50,28 +47,15 @@ final class ClusterCalls {
             }
             case "get_cluster_members_page" -> {
                 Args args = Args.of(raw, "limit", "cursor", "descending", "order");
-                yield call.await(() -> client.getClusterMembersPage(page(args)));
+                yield call.await(() -> client.getClusterMembersPage(args.page()));
             }
             case "get_cluster_operation" -> {
                 Args args = Args.of(raw, "selector", "limit", "cursor", "descending", "order");
-                yield call.await(() -> client.getClusterOperation(selector(args.required("selector")), page(args)));
+                yield call.await(() -> client.getClusterOperation(selector(args.required("selector")), args.page()));
             }
             default -> mutation(call, client, method, raw);
         };
         return canonical(JSON.valueToTree(result));
-    }
-
-    private static PageQuery page(Args args) {
-        var query = PageQuery.builder().descending(args.flag("descending"));
-        args.optionalU32("limit").ifPresent(query::limit);
-        args.optionalText("cursor").map(PageCursor::parse).ifPresent(query::cursor);
-        query.order(
-                switch (args.optionalText("order").orElse("id")) {
-                    case "id" -> PageOrder.ID;
-                    case "created" -> PageOrder.CREATED;
-                    default -> throw new IllegalArgumentException("Invalid page order");
-                });
-        return query.build();
     }
 
     private static ClusterOperationSelector selector(JsonNode value) {

@@ -64,8 +64,8 @@ pub struct LocalFront<'a> {
     /// The first offset of the first `.log` on disk, `None` without one.
     pub front: Option<u64>,
     /// The truncation watermark metadata committed: the last offset
-    /// retention removed, 0 while it removed nothing.
-    pub watermark: u64,
+    /// retention removed, `None` while it removed nothing.
+    pub watermark: Option<u64>,
     /// The tiered floor, `None` before the first advance.
     pub floor: Option<u64>,
     /// The start offsets of the `.index` and `.anchor` files below the front
@@ -82,11 +82,10 @@ impl LocalFront<'_> {
 }
 
 /// The first offset retention kept under the truncation `watermark`.
-const fn first_kept(watermark: u64) -> u64 {
-    if watermark == 0 {
-        0
-    } else {
-        watermark.saturating_add(1)
+const fn first_kept(watermark: Option<u64>) -> u64 {
+    match watermark {
+        Some(last_removed) => last_removed.saturating_add(1),
+        None => 0,
     }
 }
 
@@ -333,7 +332,7 @@ impl StoreViewRequest {
     /// through `watermark`, may still ask this. Another incarnation or trim
     /// asks another range, or nothing of the store at all.
     #[must_use]
-    pub const fn is_for(&self, created_revision: u64, watermark: u64) -> bool {
+    pub const fn is_for(&self, created_revision: u64, watermark: Option<u64>) -> bool {
         self.prefix.created_revision == created_revision && self.from == first_kept(watermark)
     }
 }
@@ -500,7 +499,7 @@ pub fn rebuild_front(
     let trim_point = if first_start > from {
         Some(first_start - 1)
     } else {
-        (local.watermark > 0).then_some(local.watermark)
+        local.watermark
     };
     let mut records = Vec::with_capacity(walked.len() + input.local_sealed.len() + 1);
     records.extend(trim_point.map(ChainRecord::TrimPoint));
@@ -623,12 +622,10 @@ impl<E: TierExecutor + 'static> StoreViewReader for ExecutorStoreViewReader<E> {
     }
 }
 
-/// Read what `request` asks for in one go: the listing and the HEADs of
-/// [`read_listing`], then one read of the manifest.
+/// List segments, check each required object and read the manifest once.
 ///
 /// # Errors
-/// As [`read_listing`] and [`read_manifest`].
-#[cfg(test)]
+/// Returns a store error when the listing or manifest read fails.
 pub async fn read_store_view<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -711,27 +708,38 @@ async fn read_manifest<S: ObjectStore>(
     layout: &KeyLayout,
     prefix: &ObjectPrefix,
 ) -> Result<ManifestRead, ObjectStoreError> {
+    read_manifest_with_etag(store, layout, prefix)
+        .await
+        .map(|(read, _)| read)
+}
+
+pub async fn read_manifest_with_etag<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    prefix: &ObjectPrefix,
+) -> Result<(ManifestRead, String), ObjectStoreError> {
     let key = layout.manifest_key(prefix);
     // No head first: the primary replaces the manifest under this key, so a
     // size read before the bytes can be of an older, shorter manifest. The
     // read reports the size of the object its bytes come from.
-    let bytes = match store
+    let (bytes, etag) = match store
         .get_range(&key, 0..MANIFEST_CROSS_CHECK_BYTES_MAX)
         .await
     {
         Ok(read) if read.size > MANIFEST_CROSS_CHECK_BYTES_MAX => {
-            return Ok(ManifestRead::TooLarge { size: read.size });
+            return Ok((ManifestRead::TooLarge { size: read.size }, read.etag));
         }
-        Ok(read) => read.bytes,
-        Err(ObjectStoreError::NotFound { .. }) => return Ok(ManifestRead::Absent),
+        Ok(read) => (read.bytes, read.etag),
+        Err(ObjectStoreError::NotFound { .. }) => return Ok((ManifestRead::Absent, String::new())),
         // An empty object has no readable range.
-        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => Bytes::new(),
+        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => (Bytes::new(), String::new()),
         Err(error) => return Err(error),
     };
-    Ok(
+    Ok((
         PartitionManifest::decode(&bytes)
             .map_or_else(ManifestRead::Undecodable, ManifestRead::Read),
-    )
+        etag,
+    ))
 }
 
 /// One object the walk took.

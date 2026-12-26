@@ -27,17 +27,19 @@
 
 use crate::cluster_meta::ClusterRoster;
 use crate::dispatch::authz::{
-    authorize_attached, authorize_default_read, authorize_partition_read,
+    ServedReadEffect, authorize_attached, authorize_default_read, authorize_partition_read,
     authorize_served_partition_read, authorize_uid,
 };
 use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
 use crate::dispatch::complete_session_binding;
 use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
-    send_non_replicated_deny,
+    send_non_replicated_deny, send_non_replicated_result,
 };
 use crate::dispatch::fetch::fetch_messages;
+use crate::dispatch::import::{ReadEffect, import_partition};
 use crate::dispatch::metadata_changes::metadata_changes_reply;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
     resolve_deferred_poll,
@@ -45,7 +47,7 @@ use crate::dispatch::partition::{
 use crate::namespace::{PrimaryLookup, resolve_partition_namespace};
 use crate::reply_frame::{build_empty_reply, current_metadata_commit};
 use crate::responses::{
-    build_get_me_response, build_get_personal_access_tokens_response,
+    ReadCaller, ReadExtras, build_get_me_response, build_get_personal_access_tokens_response,
     build_non_replicated_response, connected_client_to_response,
 };
 use crate::session_manager::{ConnectionContext, FetchReadGuard, SessionManager};
@@ -59,15 +61,17 @@ use consensus::client_table::SessionAttachment;
 use futures::future::{Abortable, Either, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
-    BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE,
-    GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
-    GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE,
-    GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE, PING_CODE, POLL_MESSAGES_CODE,
-    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+    ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE,
+    FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE,
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
+    IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
+use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, GetPartitionRouteRequest,
@@ -86,6 +90,7 @@ use iggy_binary_protocol::responses::messages::{
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyError, SnapshotCompression, SystemSnapshotType};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -98,7 +103,6 @@ use server_common::Message;
 use shard::{CommitGate, PARTITION_SUBMIT_TIMEOUT, PartitionReadReply};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -504,6 +508,15 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         SYNC_CONSUMER_GROUP_CODE => {
             serve_sync_consumer_group(shard, read, attachment, watermark).await;
         }
+        ATTEST_MIGRATION_CODE => {
+            serve_attest_migration(shard, read, attachment, watermark).await;
+        }
+        IMPORT_PARTITION_CODE => {
+            serve_import_partition(
+                shard, origin, request, user_id, attachment, watermark, reply_cap,
+            )
+            .await;
+        }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(
                 shard,
@@ -523,7 +536,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
                 read,
                 attachment,
                 watermark,
-                client_address,
+                ReadCaller {
+                    ip: client_address.map(|address| address.ip()),
+                    protocol_version,
+                },
                 reply_cap,
             )
             .await;
@@ -1040,6 +1056,114 @@ async fn serve_cluster_read<B, MJ, S, SB>(
     }
 }
 
+/// Attest the export decision this node applied, answered by this node and
+/// never forwarded, so a verifier hears from each node it asks.
+async fn serve_attest_migration<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_uid(shard, user_id, Permissioner::manage_cluster);
+    let reply = match authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        Ok(()) => match (
+            user_id,
+            AttestMigrationRequest::decode_from(request_body(request)),
+        ) {
+            (Some(user_id), Ok(attest)) => attest_migration_on_owner(shard, user_id, attest)
+                .await
+                .and_then(|attestation| {
+                    authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+                    Ok(attestation.to_bytes())
+                }),
+            (None, _) => Err(IggyError::Unauthenticated),
+            (Some(_), Err(_)) => Err(IggyError::InvalidCommand),
+        },
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "attest_migration",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Answer an `ImportPartition` request: root runs one step of a closed
+/// migration import on the partition this node leads.
+async fn serve_import_partition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    request: Message<RoutedRequestHeader>,
+    user_id: Option<u32>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+    reply_cap: usize,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let header = *request.header();
+    let authorize = || {
+        (user_id == Some(DEFAULT_ROOT_USER_ID))
+            .then_some(())
+            .ok_or(IggyError::Unauthorized)
+    };
+    let result = match authorize_and_hold_read(
+        shard,
+        attachment,
+        IMPORT_PARTITION_CODE,
+        watermark,
+        authorize,
+    )
+    .await
+    {
+        Ok(()) => import_partition(shard, request).await.and_then(|response| {
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+            if !reply_frame_fits(response.encoded_size(), reply_cap) {
+                return Err(IggyError::ReplyTooLarge);
+            }
+            Ok(response.to_bytes())
+        }),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| error.as_code());
+    send_non_replicated_result(
+        shard,
+        &header,
+        origin,
+        result,
+        FrameChannel::Reply,
+        "import_partition",
+    )
+    .await;
+}
+
 /// Serve a read that no other arm names.
 async fn serve_default_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
@@ -1052,7 +1176,7 @@ async fn serve_default_read<B, MJ, S, SB>(
     }: ClientRead<'_>,
     attachment: Option<&SessionAttachment>,
     watermark: u64,
-    client_address: Option<SocketAddr>,
+    caller: ReadCaller,
     reply_cap: usize,
 ) where
     B: ShellBus,
@@ -1063,8 +1187,7 @@ async fn serve_default_read<B, MJ, S, SB>(
 {
     let transport_client_id = origin.id;
     let roster = sessions.borrow().cluster_roster();
-    let client_ip = client_address.map(|address| address.ip());
-    if client_ip.is_none() {
+    if caller.ip.is_none() {
         debug!(
             transport_client_id,
             code,
@@ -1082,7 +1205,7 @@ async fn serve_default_read<B, MJ, S, SB>(
         attachment,
         watermark,
         &roster,
-        client_ip,
+        caller,
         reply_cap,
     )
     .await;
@@ -1380,6 +1503,7 @@ where
             &wire.stream_id,
             &wire.topic_id,
             acting_user_id,
+            ReadEffect::Route,
             |permissioner, user_id, stream_id, topic_id| {
                 permissioner
                     .append_messages(user_id, stream_id, topic_id)
@@ -1422,6 +1546,7 @@ where
         attachment,
         namespace,
         incarnation,
+        ServedReadEffect::ReadOnly,
         |permissioner, user_id, stream_id, topic_id| {
             permissioner
                 .append_messages(user_id, stream_id, topic_id)
@@ -1471,7 +1596,7 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
     attachment: Option<&SessionAttachment>,
     watermark: u64,
     roster: &ClusterRoster,
-    client_ip: Option<IpAddr>,
+    caller: ReadCaller,
     reply_cap: usize,
 ) where
     B: ShellBus,
@@ -1515,17 +1640,26 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
         send_non_replicated_deny(shard, request, origin, error.as_code()).await;
         return;
     }
-    // Stats is the one default read with an async input: the cross-shard
-    // connected-client gather. Run it here so the shared builder stays sync,
-    // and gate again after it, because the session can end during the gather.
-    let (clients_count, gate) = if code == GET_STATS_CODE {
+    // Stats and off-shard cluster metadata are the default reads with an async
+    // input (connected-client gather or shard 0's discovery observations). Run
+    // them here so the shared builder stays sync, and gate again after, because
+    // the session can end during the wait.
+    let (clients_count, discovery, gate) = if code == GET_STATS_CODE {
         let clients_count = shard.count_all_clients().await;
         (
             u32::try_from(clients_count).unwrap_or(u32::MAX),
+            None,
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize),
+        )
+    } else if code == GET_CLUSTER_METADATA_CODE && shard.id != 0 {
+        let discovery = cluster_discovery_from_owner(shard).await;
+        (
+            0,
+            discovery,
             authorize_attached(attachment, shard.bus.realtime_micros(), authorize),
         )
     } else {
-        (0, Ok(()))
+        (0, None, Ok(()))
     };
     match gate.and_then(|()| {
         let response = build_non_replicated_response(
@@ -1534,8 +1668,11 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
             request_body(request),
             user_id,
             roster,
-            client_ip,
-            clients_count,
+            caller,
+            ReadExtras {
+                clients_count,
+                discovery: discovery.as_ref(),
+            },
         )?;
         // A list is projected with the grants of whoever holds the caller's id
         // now, and shard 0 can delete the caller and reuse its id meanwhile.
@@ -1579,6 +1716,32 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
             );
             send_non_replicated_deny(shard, request, origin, error.as_code()).await;
         }
+    }
+}
+
+/// Ask shard 0 for its metadata consensus state and peer observations so
+/// non-zero shards report the same discovery statuses as shard 0.
+async fn cluster_discovery_from_owner<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+) -> Option<shard::ClusterDiscovery>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let (reply, receiver) = shard::channel(1);
+    shard.forward_metadata_submit(shard::MetadataSubmit::ClusterDiscovery { reply });
+    let outcome = pin!(receiver.recv());
+    let deadline = pin!(
+        shard
+            .bus
+            .sleep(shard.plane.metadata().applied_frontier().read_budget())
+    );
+    match select(outcome, deadline).await {
+        Either::Left((Ok(discovery), _)) => Some(discovery),
+        Either::Left((Err(_), _)) | Either::Right(_) => None,
     }
 }
 

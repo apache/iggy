@@ -16,14 +16,15 @@
 // under the License.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use configs::partition::SEGMENT_SIZE_OVERSHOOT_BYTES;
 use configs::server::ServerConfig;
 use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use iggy_common::{DEFAULT_SEGMENT_SIZE, IggyByteSize};
 use journal::partition_journal::APPEND_EXTENT_BYTES_MAX;
-use partitions::{APPEND_BATCH_WAL_BYTES_MAX, FRESH_CACHE_BYTES, RepairMemoryBudget};
+use partitions::{
+    APPEND_BATCH_WAL_BYTES_MAX, FRESH_CACHE_BYTES, RepairMemoryBudget, TransferSlots,
+};
 use server_common::disk_io::{BLOCK_SIZE, DiskIo};
 use server_common::poll::IMMEDIATE_REPLY_BYTES;
 use shard::PARTITION_TRANSFERS_INFLIGHT_MAX;
@@ -35,7 +36,7 @@ use crate::server_error::ServerError;
 #[derive(Clone)]
 pub(super) struct PartitionMemory {
     pub repair: Arc<RepairMemoryBudget>,
-    pub transfer_slots: Arc<AtomicUsize>,
+    pub transfer_slots: TransferSlots,
 }
 
 impl PartitionMemory {
@@ -52,7 +53,7 @@ impl PartitionMemory {
             })?;
         Ok(Self {
             repair: Arc::new(RepairMemoryBudget::new(repair_bytes)),
-            transfer_slots: Arc::new(AtomicUsize::new(slots)),
+            transfer_slots: TransferSlots::new(slots),
         })
     }
 }

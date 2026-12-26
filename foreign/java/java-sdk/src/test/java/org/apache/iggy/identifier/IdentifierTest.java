@@ -23,6 +23,8 @@ import io.netty.buffer.ByteBuf;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 
@@ -64,6 +66,16 @@ public class IdentifierTest {
         assertThat(result.readIntLE()).isEqualTo(7);
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {2147483648L, 4294967295L})
+    void toBytesEncodesIdsAboveTheSignedIntRangeAsUnsigned(long id) {
+        ByteBuf result = new FakeIdentifier(null, id).toBytes();
+
+        assertThat(result.readByte()).isEqualTo((byte) 1);
+        assertThat(result.readByte()).isEqualTo((byte) 4);
+        assertThat(result.readUnsignedIntLE()).isEqualTo(id);
+    }
+
     @Test
     void constructorAcceptsNameOfExactly255EncodedBytes() {
         String name = "世".repeat(85);
@@ -78,6 +90,24 @@ public class IdentifierTest {
         assertThatThrownBy(() -> new FakeIdentifier(name, null))
                 .isInstanceOf(IggyInvalidArgumentException.class)
                 .hasMessageContaining("600");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"team\uD83D", "\uDE00team", "\uDE00\uD83D", "tea\uD83Dam"})
+    void constructorThrowsWhenNameHasUnpairedSurrogates(String name) {
+        assertThatThrownBy(() -> new FakeIdentifier(name, null))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("Name must be valid Unicode");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"team\uD83D\uDE00", "\uD83D\uDE00team", "te\uD83D\uDE00am", "\uD83D\uDE00"})
+    void constructorAcceptsNameOfPairedSurrogates(String name) {
+        ByteBuf bytes = new FakeIdentifier(name, null).toBytes();
+        bytes.skipBytes(1);
+        int length = bytes.readUnsignedByte();
+        assertThat(bytes.readCharSequence(length, StandardCharsets.UTF_8).toString())
+                .isEqualTo(name);
     }
 
     static class FakeIdentifier extends Identifier {

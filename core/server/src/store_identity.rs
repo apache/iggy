@@ -17,7 +17,7 @@
 
 //! The store identity check of a node, see [`StoreIdentity`].
 //!
-//! Replica 0 claims the root of the object store for this cluster, and every
+//! One metadata voter claims the root of the object store for this cluster, and every
 //! node reads the claim back through its own store. A node passes the check
 //! once it reads back its own `cluster_uid`, and fails it again when a check
 //! finds the object missing, foreign or refused. Each shard holds its
@@ -30,16 +30,17 @@
 //! the same value. That operation creates the root user with a password hash
 //! under a fresh salt, so two clusters with the same name get two ids.
 //!
-//! The claimer is replica 0 until it reports the root it verified, then the
-//! node metadata names. A metadata primary that verified the root takes the
+//! Before the first claim, the lowest numbered metadata voter that will
+//! stay after the pending voter change claims the root. Metadata then names
+//! the owner. A metadata primary that verified the root takes the
 //! claim of a leaving owner, which stops claiming and recovering and then
 //! releases it. The claimer claims only while it is the caught-up metadata
 //! primary and no topic keeps data in the store, so while another replica leads metadata,
 //! nothing claims the root. A tiered topic keeps data there, and so does a
-//! topic that places its batches. Until a topic does, replica 0 claims again
-//! after any check that did not pass, so a replica 0 whose `fs` mount drops
+//! topic that places its batches. Until a topic does, the owner claims again
+//! after any check that did not pass, so an owner whose `fs` mount drops
 //! claims the empty mount point. The check also cannot tell two stores apart
-//! when replica 0 reaches an empty store and the other nodes reach one that
+//! when the owner reaches an empty store and the other nodes reach one that
 //! holds an earlier claim of this cluster.
 //!
 //! The first check of a process that reads back this cluster's id also
@@ -56,16 +57,14 @@
 //! the store does not answer the check.
 //!
 //! A root that another cluster claimed is refused, unless the operator named
-//! that cluster in `[geo] recover_cluster_uid`: replica 0, as the caught-up
+//! that cluster in `[geo] recover_cluster_uid`. The claimer, as the caught-up
 //! metadata primary, then recovers the geo topics of that cluster and claims
-//! the root, see [`crate::origin_recovery`]. Until then replica 0, and every
+//! the root, see [`crate::origin_recovery`]. Until then the claimer, and every
 //! node whose metadata holds the topics it restored, checks again every few
 //! seconds.
 
-use std::pin::pin;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-
+use crate::origin_recovery::{OriginRecovery, may_recover};
+use crate::shell::{ServerShard, ShellBus, ShellShard};
 use consensus::MetadataHandle;
 use futures::future::{Either, select};
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
@@ -85,10 +84,11 @@ use partitions::{
 };
 use shard::metrics::ShardMetrics;
 use shard::{MetadataSubmit, Receiver};
+use std::mem;
+use std::pin::pin;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
-
-use crate::origin_recovery::{OriginRecovery, may_recover};
-use crate::shell::{ServerShard, ShellBus, ShellShard};
 
 /// How long a node waits before it checks again, once its check passed or
 /// found something that only an operator can change.
@@ -129,6 +129,11 @@ pub struct IdentityChecker<S> {
     unrestored_claim: Option<u128>,
     /// The store duty report the last step sent, so a log line marks each change.
     reported: Option<WireStoreDuty>,
+    /// The node the last log line of an unclaimed root waits for.
+    reported_missing_claimer: Option<u8>,
+    /// The store duty of an unreachable node this node last asked metadata to
+    /// pass on, and how often it asked.
+    requested_release: Option<((u8, WireStoreDuty), u64)>,
 }
 
 /// What one check of the store identity found.
@@ -256,8 +261,11 @@ where
 
 /// The clusters whose geo topics a recovery restored into committed
 /// metadata, each once, in ascending order: the ones this cluster succeeded
-/// in an origin recovery, also after those topics are gone.
-pub fn recovered_predecessors<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Vec<u128>
+/// in an origin recovery, also after those topics are gone. With the revision
+/// that the last of these recoveries ended at.
+pub fn recovered_predecessors<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+) -> (Vec<u128>, Option<u64>)
 where
     B: ShellBus,
     SB: SuperblockStore,
@@ -267,7 +275,7 @@ where
         .metadata()
         .mux_stm
         .streams()
-        .read(predecessors_of)
+        .read(|inner| (predecessors_of(inner), inner.restored_revision))
 }
 
 fn predecessors_of(inner: &StreamsInner) -> Vec<u128> {
@@ -294,6 +302,8 @@ impl<S: ObjectStore> IdentityChecker<S> {
             conditional_writes_checked: false,
             unrestored_claim: None,
             reported: None,
+            reported_missing_claimer: None,
+            requested_release: None,
         }
     }
 
@@ -310,8 +320,8 @@ impl<S: ObjectStore> IdentityChecker<S> {
         let streams = metadata.mux_stm.streams();
         let store_data = streams.has_topic_with_store_data();
         // Read every check, so a named successor fences this node at its next step.
-        let claimer = streams
-            .read(|inner| inner.cluster.store_claimer(self.static_roster) == Some(self.node));
+        let store_claimer = streams.read(|inner| inner.cluster.store_claimer(self.static_roster));
+        let claimer = store_claimer == Some(self.node);
         let claim = may_claim(
             claimer,
             self.last,
@@ -333,7 +343,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             check = self.check(cluster_uid, false).await;
         }
         // A node told to recover, or one whose metadata holds topics restored
-        // from the cluster its store names, checks again soon: replica 0
+        // from the cluster its store names, checks again soon. The owner
         // claims the store once it restored them.
         let awaits_recovery = check.foreign_uid().is_some_and(|found| {
             retired == Some(found)
@@ -348,6 +358,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             check,
             cluster_uid,
             store_data,
+            store_claimer,
             metadata.applied_frontier(),
             shard.metrics(),
         );
@@ -379,16 +390,70 @@ impl<S: ObjectStore> IdentityChecker<S> {
                 },
             ));
         }
-        if awaits_recovery || duty.is_some() {
+        let transferred = duty.is_none() && self.transfer_store_duty(shard, verified);
+        if awaits_recovery || duty.is_some() || transferred {
             delay.min(RETRY_INTERVAL)
         } else {
             delay
         }
     }
 
+    fn transfer_store_duty(&mut self, shard: &ServerShard, verified: bool) -> bool {
+        let metadata = shard.plane.metadata();
+        let streams = metadata.mux_stm.streams();
+        let fenced_duty = {
+            let sustained_unreachable = shard.sustained_unreachable_nodes_mask();
+            streams.read(|inner| {
+                inner.cluster.fenced_store_owner_report(
+                    self.node,
+                    inner,
+                    verified,
+                    metadata.is_caught_up_primary(),
+                    sustained_unreachable,
+                )
+            })
+        };
+        if let Some((owner, owner_duty)) = fenced_duty {
+            let attempts = self
+                .requested_release
+                .filter(|(requested, _)| *requested == (owner, owner_duty))
+                .map_or(1, |(_, attempts)| attempts.saturating_add(1));
+            self.requested_release = Some(((owner, owner_duty), attempts));
+            let root = self.layout.root();
+            match attempts {
+                1 => info!(
+                    root,
+                    owner,
+                    ?owner_duty,
+                    "Node {owner} is unreachable and leaves, so this node asks metadata to pass its store duty on"
+                ),
+                2 => warn!(
+                    root,
+                    owner,
+                    ?owner_duty,
+                    "Metadata has not passed on the store duty of node {owner} yet, so this node keeps asking"
+                ),
+                _ => debug!(
+                    root,
+                    owner,
+                    ?owner_duty,
+                    attempts,
+                    "asks again to pass a store duty on"
+                ),
+            }
+            shard.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: owner,
+                    duty: owner_duty,
+                },
+            ));
+        }
+        fenced_duty.is_some()
+    }
+
     /// Wait `delay` before the next check. Ends early once `streams` holds
-    /// topics restored from the cluster the last check found, since replica
-    /// 0 claims the store right after the restore.
+    /// topics restored from the cluster the last check found, since the owner
+    /// claims the store right after the restore.
     async fn wait(&self, streams: &Streams, delay: Duration) {
         let Some(found) = self.unrestored_claim else {
             compio::time::sleep(delay).await;
@@ -459,13 +524,14 @@ impl<S: ObjectStore> IdentityChecker<S> {
     }
 
     /// Record what `check` found for `cluster_uid` while a topic kept
-    /// `store_data` or not, and return how long to wait before the next
-    /// check.
+    /// `store_data` or not and `claimer` may claim the root, and return how
+    /// long to wait before the next check.
     fn record(
         &mut self,
         check: IdentityCheck,
         cluster_uid: u128,
         store_data: bool,
+        claimer: Option<u8>,
         frontier: &AppliedFrontier,
         metrics: &ShardMetrics,
     ) -> Duration {
@@ -491,7 +557,10 @@ impl<S: ObjectStore> IdentityChecker<S> {
         metrics.set_object_store_identity_verified(frontier.store_identity_verified());
         metrics.set_object_store_unreachable(verdict == Verdict::Unreachable);
         let root = self.layout.root();
-        if was == Some(verdict) {
+        let missing_claimer = claimer.filter(|_| verdict == Verdict::Missing && !store_data);
+        let same_claimer =
+            mem::replace(&mut self.reported_missing_claimer, missing_claimer) == missing_claimer;
+        if was == Some(verdict) && same_claimer {
             debug!(root, ?check, "store identity check");
             return delay;
         }
@@ -511,21 +580,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
                  topic keeps data in the store. This node runs no uploads or object deletes until an operator \
                  restores the object with this cluster_uid, as the server README describes"
             ),
-            IdentityCheck::Missing if was_verified => error!(
-                root,
-                cluster_uid,
-                "the store identity object is gone, so this node stops its uploads and object \
-                 deletes until replica 0 claims the root again"
-            ),
-            IdentityCheck::Missing => warn!(
-                root,
-                cluster_uid,
-                "no cluster claimed the object store root yet. Replica 0 claims it while it is \
-                 the caught-up metadata primary and no topic keeps data in the store, so while \
-                 another replica leads metadata, restart that replica until replica 0 leads. If \
-                 replica 0 claimed it already, this node does not reach the store that replica \
-                 0 reaches"
-            ),
+            IdentityCheck::Missing => log_unclaimed_root(root, &cluster_uid, claimer, was_verified),
             IdentityCheck::Foreign(found) => error!(
                 root,
                 cluster_uid,
@@ -611,6 +666,35 @@ impl IdentityCheck {
     }
 }
 
+/// Name the node that has to claim the root, `None` while the claim passes to
+/// a successor.
+fn log_unclaimed_root(root: &str, cluster_uid: &str, claimer: Option<u8>, was_verified: bool) {
+    let claimer = claimer.map_or_else(
+        || "the successor of the store owner".to_owned(),
+        |node| format!("node {node}"),
+    );
+    if was_verified {
+        error!(
+            root,
+            cluster_uid,
+            claimer,
+            "the store identity object is gone, so this node stops its uploads and object \
+             deletes until {claimer} claims the root again as the caught-up metadata primary"
+        );
+    } else {
+        warn!(
+            root,
+            cluster_uid,
+            claimer,
+            "the object store root is unclaimed. It waits for {claimer}, which claims it while \
+             it is the caught-up metadata primary. While another voter leads metadata, open \
+             maintenance for that voter, restart it once its stop is reported safe, and repeat \
+             until {claimer} leads. If {claimer} already claimed the root, check that every node \
+             uses the same store and prefix"
+        );
+    }
+}
+
 /// Whether committed metadata holds a geo topic restored from the store of
 /// `cluster_uid`.
 fn restores_from(inner: &StreamsInner, cluster_uid: u128) -> bool {
@@ -623,7 +707,7 @@ fn restores_from(inner: &StreamsInner, cluster_uid: u128) -> bool {
 }
 
 /// Whether a check may claim the root. Only a caught-up primary knows every
-/// topic that keeps data in the store: a replica 0 that is behind, or rebuilt
+/// topic that keeps data in the store. A claimer that is behind, or rebuilt
 /// empty, could otherwise claim a new empty store that the other nodes never
 /// see. The check after a pass only reads, and the check after any other
 /// result claims again, unless `store_data` says that a topic keeps data in
@@ -711,9 +795,9 @@ impl TierHandlers {
               step"
 )]
 mod tests {
-    use std::future::{Future, pending, ready};
-    use std::ops::Range;
-
+    use super::test_stores::{IgnoresCondition, IgnoresIfMatch};
+    use super::*;
+    use crate::dispatch::test_support::{SpyBus, prepare_message, test_shard};
     use bytes::Bytes;
     use futures::executor::block_on;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -733,10 +817,8 @@ mod tests {
         ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
         ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader,
     };
-
-    use super::test_stores::{IgnoresCondition, IgnoresIfMatch};
-    use super::*;
-    use crate::dispatch::test_support::{SpyBus, prepare_message, test_shard};
+    use std::future::{Future, pending, ready};
+    use std::ops::Range;
 
     const OURS: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
     const ROSTER: u32 = 0b111;
@@ -1180,6 +1262,7 @@ mod tests {
             IdentityCheck::Verified { claimed: false },
             OURS,
             false,
+            Some(0),
             &frontier,
             &metrics,
         );
@@ -1197,7 +1280,7 @@ mod tests {
             None,
         );
 
-        let delay = fresh.record(ignored(), OURS, false, &frontier, &metrics);
+        let delay = fresh.record(ignored(), OURS, false, Some(0), &frontier, &metrics);
 
         assert_eq!(delay, RECHECK_INTERVAL);
         assert!(!frontier.store_identity_verified());
@@ -1242,7 +1325,7 @@ mod tests {
             5,
             "the claim, the two creates of the check and its two replaces"
         );
-        checker.record(first, OURS, false, &frontier, &metrics);
+        checker.record(first, OURS, false, Some(0), &frontier, &metrics);
         let second = checker.check(OURS, false).await;
 
         assert!(
@@ -1297,6 +1380,14 @@ mod tests {
         for request in restore_requests(THEIRS) {
             assert_eq!(request.apply(&mut inner, now).code, 0);
         }
+        let finish = ShadowTopicRequest::FinishRecovery {
+            source: ShadowStream {
+                origin: "dc-a".to_owned(),
+                cluster_uid: THEIRS,
+                stream_id: 0,
+            },
+        };
+        assert_eq!(finish.apply(&mut inner, now).code, 0);
 
         // What a committed delete of the topic leaves.
         inner.items.make_mut(0, 1).unwrap().topics.remove(0);
@@ -1368,7 +1459,7 @@ mod tests {
         let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
         let metrics = ShardMetrics::for_shard();
         let mut claimed = |check| {
-            checker.record(check, OURS, false, &frontier, &metrics);
+            checker.record(check, OURS, false, Some(0), &frontier, &metrics);
             frontier.store_claimed_by_another()
         };
 
@@ -1398,7 +1489,7 @@ mod tests {
         let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
         let metrics = ShardMetrics::for_shard();
         let mut record = |check| {
-            let delay = checker.record(check, OURS, false, &frontier, &metrics);
+            let delay = checker.record(check, OURS, false, Some(0), &frontier, &metrics);
             assert!(
                 !frontier.tiered_storage_ready(),
                 "passing the check admits no tiered topic"
@@ -1448,17 +1539,94 @@ mod tests {
             (false, false, RECHECK_INTERVAL)
         );
     }
+
+    /// A store whose first conditional claim lands durably before the reply
+    /// hangs until the checker's timeout fires.
+    struct TimeoutAfterClaim {
+        inner: MemoryStore,
+        timed_out_once: std::cell::Cell<bool>,
+    }
+
+    impl ObjectStore for TimeoutAfterClaim {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            let outcome = self.inner.put(key, body, options).await?;
+            if key == layout().identity_key()
+                && options.mode == PutMode::IfAbsent
+                && !self.timed_out_once.replace(true)
+            {
+                pending::<()>().await;
+            }
+            Ok(outcome)
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            self.inner.get_range(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.inner.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.inner.list(request).await
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_timeout_after_a_landed_conditional_claim_when_retrying_should_verify_without_error()
+     {
+        let store = TimeoutAfterClaim {
+            inner: MemoryStore::new(),
+            timed_out_once: std::cell::Cell::new(false),
+        };
+        let mut checker =
+            IdentityChecker::new(store, layout(), 0, ROSTER, Duration::from_millis(20), None);
+        let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
+        let metrics = ShardMetrics::for_shard();
+
+        let first = checker.check(OURS, true).await;
+        assert!(matches!(first, IdentityCheck::Unreachable(_)), "{first:?}");
+        assert_eq!(
+            found(&checker.store.inner),
+            IdentityRead::Found(StoreIdentity { cluster_uid: OURS }),
+            "the conditional put landed before the reply timed out"
+        );
+        let delay = checker.record(first, OURS, false, Some(0), &frontier, &metrics);
+        assert_eq!(delay, RETRY_INTERVAL);
+        assert!(!frontier.store_identity_verified());
+
+        let second = checker.check(OURS, true).await;
+        assert!(
+            matches!(second, IdentityCheck::Verified { claimed: false }),
+            "{second:?}"
+        );
+        let delay = checker.record(second, OURS, false, Some(0), &frontier, &metrics);
+        assert_eq!(delay, RECHECK_INTERVAL);
+        assert!(frontier.store_identity_verified());
+    }
 }
 
 /// Stores that break a rule of the contract, for the tests of the checks.
 #[cfg(test)]
 pub mod test_stores {
-    use std::ops::Range;
-
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, ObjectStore,
         ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome,
     };
+    use std::ops::Range;
 
     /// A store that takes every put as an overwrite, as a store does that
     /// ignores `If-None-Match`.

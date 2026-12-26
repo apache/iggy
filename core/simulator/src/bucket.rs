@@ -562,6 +562,61 @@ mod tests {
     }
 
     #[test]
+    fn given_a_lost_publication_reply_when_retiring_should_fence_the_delayed_retry() {
+        let mut executor = DetExecutor::new(0x5EED_0964);
+        let bucket = SimBucket::new(OWNER, 0x5EED_0964, BucketFaults::default());
+        let writer = bucket.handle(OWNER, executor.timer());
+        let key = "partition/manifest";
+        let initial = block_on(writer.put(key, body(b"capturing"), &PutOptions::default()))
+            .expect("an initial publication")
+            .etag
+            .expect("publication version");
+        let latency = Duration::from_secs(2);
+        bucket.set_faults(BucketFaults {
+            latency_min: latency,
+            latency_max: latency,
+            ..BucketFaults::default()
+        });
+        let replace = PutOptions {
+            mode: PutMode::IfMatch(initial),
+            ..PutOptions::default()
+        };
+        let delayed = spawned(&mut executor, async move {
+            writer.put(key, body(b"stale"), &replace).await
+        });
+        settle(&mut executor);
+        assert!(delayed.borrow().is_none());
+        bucket.set_faults(BucketFaults {
+            lost_answer_probability: 1.0,
+            ..BucketFaults::default()
+        });
+        let successor = owner_handle(&bucket);
+        let lost = block_on(successor.put(key, body(b"sealed"), &PutOptions::default()))
+            .expect_err("lost publication reply");
+        assert_eq!(lost.class(), ErrorClass::Transient);
+        assert_eq!(bucket.object(key), Some(Bytes::from_static(b"sealed")));
+        bucket.set_faults(BucketFaults::default());
+        let sealed = block_on(successor.head(key))
+            .expect("read the committed publication")
+            .etag;
+        let retire = PutOptions {
+            mode: PutMode::IfMatch(sealed),
+            ..PutOptions::default()
+        };
+        assert!(
+            block_on(successor.put(key, body(b"retired"), &retire))
+                .expect("commit retirement")
+                .etag
+                .is_some()
+        );
+        executor.advance_time(latency);
+        settle(&mut executor);
+        assert!(matches!(&*delayed.borrow(), Some(Err(_))));
+        assert_eq!(bucket.object(key), Some(Bytes::from_static(b"retired")));
+        assert_eq!(bucket.changes_since(0), [key, key, key]);
+    }
+
+    #[test]
     fn given_a_former_primary_with_an_accepted_manifest_when_its_put_lands_late_should_keep_the_successors_manifest()
      {
         let mut executor = DetExecutor::new(4);
@@ -704,7 +759,7 @@ mod tests {
             .claim
             .expect("transferred claim")
             .node;
-        sim.replica_crash(0);
+        wait(sim, |sim| sim.is_crashed(0));
         successor
     }
 

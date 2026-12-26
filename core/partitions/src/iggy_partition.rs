@@ -98,6 +98,8 @@ mod polls;
 mod settings;
 mod whole_tail;
 
+pub use io_work::TransferCancel;
+
 const PREPARE_GAP_LOG_INTERVAL_MICROS: u64 = 1_000_000;
 
 /// Which of a partition's offset counters are live.
@@ -193,6 +195,7 @@ where
     /// Whether a link feeds this partition's log with the batches of another
     /// cluster, see [`Self::set_linked`].
     pub(crate) linked: bool,
+    pub(crate) migration_import: bool,
     /// Where the polls of the segments that committed peer manifests took
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.
@@ -224,9 +227,9 @@ where
     /// rewrite that waited for the command.
     pub(crate) long_term_changed: Cell<bool>,
     /// The highest committed truncation watermark a timed pass read from
-    /// metadata for this partition. The watermark only rises, so the one
-    /// metadata holds now is never below it.
-    committed_truncation: u64,
+    /// metadata for this partition, `None` before any. The watermark only
+    /// rises, so the one metadata holds now is never below it.
+    committed_truncation: Option<u64>,
     /// What this replica deletes from the object store while it is the
     /// primary.
     object_deletes: ObjectDeletes,
@@ -398,7 +401,7 @@ where
     deferred_views: Vec<server_common::MessageBag>,
     /// Monotonic deadline of the drain before this source's cut.
     pub(crate) handover_drain: Option<std::time::Instant>,
-    /// Per staged learner node, the op through which the primary served it.
+    /// The last applied op confirmed by each staged learner.
     #[expect(
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"
@@ -495,7 +498,7 @@ where
     superblock_intent: Cell<Option<SuperblockIntent>>,
     superblock_running: Cell<Option<(SuperblockIntent, bool)>>,
     superblock_completed: Cell<Option<(SuperblockIntent, bool)>>,
-    pending_wire_actions: RefCell<Option<PendingWireActions>>,
+    pending_wire_actions: RefCell<Option<Box<PendingWireActions>>>,
     /// Consecutive failed superblock writes, and the clock reading after which
     /// the next attempt may run. A persistent `ENOSPC` / `EIO` would otherwise
     /// re-run a full `atomic_replace` on every 10 ms consensus tick. Reset on
@@ -534,7 +537,7 @@ where
     /// a per-session counter bounded nothing and a permanent failure cycled
     /// abandon -> repair -> refusal -> re-arm at zero forever. Reset by
     /// [`Self::note_transfer_progress`] and by
-    /// [`Self::note_transfer_rearm_scheduled`]; livelock across attempts is
+    /// [`Self::schedule_transfer_rearm`]. Livelock across attempts is
     /// bounded by [`Self::transfer_failures`] and its exponential backoff.
     transfer_attempts: u32,
     /// Repair stall rounds without progress in [`Self::repair_charged_view`],
@@ -574,15 +577,13 @@ where
     /// at network round-trip rate. Reset only by
     /// [`Self::note_transfer_installed`]; drives the re-arm backoff.
     transfer_failures: u32,
-    /// CONSECUTIVE transient refusals (a peer that cannot serve right now).
-    /// Drives log escalation only -- never the backoff. See
-    /// [`Self::record_transfer_refusal`].
+    /// Transient peer refusals and local rejections of stale offers since
+    /// the last install. Drives warnings and retry priority.
     transfer_refusals: u32,
     /// The last transfer arm found this node unable to read its object store,
     /// so it did not request. Kept so each wait logs once.
     transfer_waits_for_store: bool,
-    /// A scheduled transfer re-arm: try `peer` again once `after_ticks`
-    /// consensus ticks elapse. Owned by the shard tick sweep; while one is
+    /// A scheduled transfer re-arm. Owned by the shard tick sweep. While one is
     /// pending, the repair-refusal trigger must not arm concurrently.
     pub transfer_rearm: Option<PendingTransferRearm>,
     /// Memoized segment-payload checksum state, keyed by segment base offset.
@@ -928,6 +929,9 @@ struct PendingMaterializationSave {
 
 struct PendingPartitionMaintenance {
     flush_through: Option<u64>,
+    /// The last op of the commit that found a flush due while a checkpoint
+    /// synced the files that the flush writes.
+    flush_after_checkpoint: Option<u64>,
     flush_drain: Option<crate::PersistenceDrain>,
     transfer_flush: bool,
     shutdown: Option<PartitionShutdownPhase>,
@@ -944,6 +948,7 @@ struct PendingPartitionMaintenance {
 impl PendingPartitionMaintenance {
     const IDLE: Self = Self {
         flush_through: None,
+        flush_after_checkpoint: None,
         flush_drain: None,
         transfer_flush: false,
         shutdown: None,
@@ -961,6 +966,7 @@ impl PendingPartitionMaintenance {
     const fn is_idle(&self) -> bool {
         let Self {
             flush_through,
+            flush_after_checkpoint,
             flush_drain,
             transfer_flush,
             shutdown,
@@ -973,6 +979,7 @@ impl PendingPartitionMaintenance {
             tiering,
         } = self;
         flush_through.is_none()
+            && flush_after_checkpoint.is_none()
             && flush_drain.is_none()
             && !*transfer_flush
             && shutdown.is_none()
@@ -1055,9 +1062,18 @@ const TIERING_RETRY_BACKOFF_BASE_MICROS: u64 = 1_000_000;
 const TIERING_RETRY_BACKOFF_MAX_SHIFT: u32 = 6;
 
 struct PendingWireActions {
+    configuration_epoch: u64,
     view: u32,
     log_view: u32,
     actions: Vec<consensus::VsrAction>,
+}
+
+impl PendingWireActions {
+    fn matches<B: MessageBus>(&self, consensus: &VsrConsensus<B>) -> bool {
+        self.configuration_epoch == consensus.configuration_epoch()
+            && self.view == consensus.view()
+            && self.log_view == consensus.log_view()
+    }
 }
 
 /// What a partition did with a flush that the shard budget asked for.
@@ -1395,6 +1411,14 @@ fn prepare_is_placed(message: &Message<PrepareHeader>) -> bool {
         .is_some_and(iggy_binary_protocol::placement::is_placed)
 }
 
+fn prepare_is_linked(message: &Message<PrepareHeader>) -> bool {
+    message
+        .as_slice()
+        .get(std::mem::size_of::<PrepareHeader>()..)
+        .and_then(iggy_binary_protocol::linked::linked_start)
+        .is_some()
+}
+
 /// Bytes of a message prepare that its segment holds: the whole batch, or the
 /// placed batch that stands in for it.
 fn prepare_body_length(message: &Message<PrepareHeader>) -> u64 {
@@ -1713,7 +1737,7 @@ struct ObjectDeletes {
 /// What the object-delete job in flight was started with.
 enum RunningObjectDelete {
     /// A sweep, with the truncation watermark its pass came with.
-    Sweep { committed_up_to: u64 },
+    Sweep { committed_up_to: Option<u64> },
     /// A delete of these segments, as they were queued when it started.
     Delete(Vec<(u64, RetiredSegment)>),
 }
@@ -1967,3 +1991,4 @@ pub use uploads::UploadDemand;
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
 pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
+pub use replication::{ReplicatedOperation, checked_batch_last_offset};

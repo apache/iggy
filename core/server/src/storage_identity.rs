@@ -41,6 +41,13 @@ pub(crate) struct StorageIdentity {
     pub storage_incarnation: StorageIncarnation,
 }
 
+/// The identity of this node's disk, and whether this boot minted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoadedIdentity {
+    pub identity: StorageIdentity,
+    pub minted: bool,
+}
+
 /// Why the storage identity of this disk cannot be read, checked or minted.
 /// Each error refuses boot, and a present file is never replaced.
 #[derive(Debug, Error)]
@@ -126,6 +133,21 @@ impl StorageIdentity {
     }
 }
 
+/// Encode the storage identity in the format published by the server.
+#[must_use]
+pub fn encode(
+    cluster: u128,
+    node_id: u8,
+    storage_incarnation: StorageIncarnation,
+) -> [u8; ENCODED_LEN] {
+    StorageIdentity {
+        cluster,
+        node_id,
+        storage_incarnation,
+    }
+    .to_bytes()
+}
+
 /// Read the storage identity in `directory`, `None` when none was minted.
 ///
 /// # Errors
@@ -176,7 +198,8 @@ pub(crate) async fn load(
     Ok(Some(identity))
 }
 
-/// The storage identity in `directory`, minted when none exists.
+/// The storage identity in `directory`, minted when none exists. Of two boots
+/// that race for the mint, only the one that published the identity minted it.
 ///
 /// # Errors
 /// The refusals of [`load`], or an I/O error while publishing a new identity.
@@ -184,9 +207,13 @@ pub(crate) async fn load_or_mint(
     directory: &Path,
     cluster: u128,
     node_id: u8,
-) -> Result<StorageIdentity, StorageIdentityError> {
+) -> Result<LoadedIdentity, StorageIdentityError> {
+    let loaded = |identity| LoadedIdentity {
+        identity,
+        minted: false,
+    };
     if let Some(identity) = load(directory, cluster, node_id).await? {
-        return Ok(identity);
+        return Ok(loaded(identity));
     }
     let lock_directory = directory.to_owned();
     let _publication_lock = run_blocking("iggy-storage-identity", move || {
@@ -200,7 +227,7 @@ pub(crate) async fn load_or_mint(
         source,
     })?;
     if let Some(identity) = load(directory, cluster, node_id).await? {
-        return Ok(identity);
+        return Ok(loaded(identity));
     }
     let identity = StorageIdentity {
         cluster,
@@ -219,7 +246,10 @@ pub(crate) async fn load_or_mint(
         path: directory.join(STORAGE_IDENTITY_FILE),
         source,
     })?;
-    Ok(identity)
+    Ok(LoadedIdentity {
+        identity,
+        minted: true,
+    })
 }
 
 /// Write `bytes` as `name` in `directory` through a synced temporary file, a
@@ -281,11 +311,22 @@ mod tests {
         );
         let mint = || load_or_mint(directory.path(), CLUSTER, NODE);
         let (first, second) = futures::join!(mint(), mint());
-        let minted = first.expect("first boot");
+        let (first, second) = (first.expect("first boot"), second.expect("second boot"));
+        let minted = first.identity;
         assert!(minted.storage_incarnation.is_bound());
-        assert_eq!(second.expect("second boot"), minted);
-        let reloaded = mint().await.expect("reloaded");
-        assert_eq!(reloaded, minted, "an identity is never minted twice");
+        assert_eq!(second.identity, minted);
+        assert_ne!(
+            first.minted, second.minted,
+            "only the boot that created the identity minted it"
+        );
+        assert_eq!(
+            mint().await.expect("reloaded"),
+            LoadedIdentity {
+                identity: minted,
+                minted: false,
+            },
+            "an identity is never minted twice"
+        );
         assert_eq!(
             load(directory.path(), CLUSTER, NODE)
                 .await
@@ -316,7 +357,8 @@ mod tests {
         let directory = tempdir().expect("temporary directory");
         let minted = load_or_mint(directory.path(), CLUSTER, NODE)
             .await
-            .expect("minted");
+            .expect("minted")
+            .identity;
         let path = directory.path().join(STORAGE_IDENTITY_FILE);
         let intact = std::fs::read(&path).expect("identity bytes");
         let mut corruptions = Vec::new();
@@ -364,7 +406,8 @@ mod tests {
         );
         let minted = load_or_mint(torn.path(), CLUSTER, NODE)
             .await
-            .expect("minted over a torn temporary file");
+            .expect("minted over a torn temporary file")
+            .identity;
         assert_eq!(
             load(torn.path(), CLUSTER, NODE).await.expect("readable"),
             Some(minted)
@@ -392,7 +435,10 @@ mod tests {
             load_or_mint(published.path(), CLUSTER, NODE)
                 .await
                 .expect("loads"),
-            whole
+            LoadedIdentity {
+                identity: whole,
+                minted: false,
+            }
         );
     }
 }

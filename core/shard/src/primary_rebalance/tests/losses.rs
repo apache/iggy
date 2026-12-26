@@ -27,7 +27,21 @@ const NONE: [u8; 0] = [];
 
 /// The coordinator receives a report that partition `partition` is in `view`.
 fn report_view(shard: &TestShard, partition: usize, configuration_epoch: u64, view: u32) {
-    let namespace = IggyNamespace::new(1, 1, partition);
+    report_namespace_view(
+        shard,
+        IggyNamespace::new(1, 1, partition),
+        configuration_epoch,
+        view,
+    );
+}
+
+/// The coordinator receives a report that `namespace` is in `view`.
+fn report_namespace_view(
+    shard: &TestShard,
+    namespace: IggyNamespace,
+    configuration_epoch: u64,
+    view: u32,
+) {
     let created_revision = shard
         .plane
         .metadata()
@@ -129,6 +143,7 @@ async fn given_moves_to_a_node_when_its_lost_primary_holds_it_back_should_drop_t
             state.pending.insert(
                 namespace,
                 PendingMove {
+                    confirmed: 0,
                     plan: PartitionPrimaryTransfer {
                         namespace,
                         created_revision: streams
@@ -141,6 +156,7 @@ async fn given_moves_to_a_node_when_its_lost_primary_holds_it_back_should_drop_t
                     probe,
                     phase,
                     since: answered_at,
+                    source_unready: false,
                 },
             );
         }
@@ -433,11 +449,12 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
         let mut report = (0, VIEW_OF_NODE_0);
         match case {
             "granted move" => {
-                shard
-                    .primary_rebalance
-                    .borrow_mut()
-                    .grants
-                    .record(CededView::from(&plan), now);
+                shard.primary_rebalance.borrow_mut().grants.record(
+                    CededView::from(&plan),
+                    VIEW_OF_NODE_0,
+                    now,
+                    false,
+                );
             }
             "watched move" => {
                 shard.primary_rebalance.borrow_mut().moves.insert(
@@ -446,6 +463,7 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
                         plan,
                         granted_at: now,
                         since: now,
+                        source_unready: false,
                     },
                 );
             }
@@ -506,10 +524,13 @@ async fn given_a_grant_of_another_history_when_a_partition_loses_its_primary_sho
                             plan,
                             granted_at: now,
                             since: now,
+                            source_unready: false,
                         },
                     );
                 } else {
-                    state.grants.record(CededView::from(&plan), now);
+                    state
+                        .grants
+                        .record(CededView::from(&plan), VIEW_OF_NODE_0, now, false);
                 }
             }
 
@@ -540,8 +561,8 @@ fn given_a_view_granted_twice_when_a_grant_leaves_the_log_should_keep_the_other(
     let ceded = CededView::from(&plan);
     for forgotten in [false, true] {
         let mut grants = GrantLog::default();
-        grants.record(ceded, granted_at);
-        grants.record(ceded, granted_again_at);
+        grants.record(ceded, PARTITION_VIEW + 1, granted_at, false);
+        grants.record(ceded, PARTITION_VIEW + 1, granted_again_at, false);
 
         if forgotten {
             grants.forget(ceded);
@@ -558,4 +579,237 @@ fn given_a_view_granted_twice_when_a_grant_leaves_the_log_should_keep_the_other(
         grants.expire(last + TRANSFER_TIMEOUT + PROBE_TIMEOUT + PROBE_INTERVAL);
         assert!(!grants.contains(ceded), "forgotten={forgotten}");
     }
+}
+
+/// The coordinator grants the move of `namespace` from `SOURCE` to `target`
+/// once the target confirms its probe.
+async fn grant_move(shard: &TestShard, namespace: IggyNamespace, target: u8) {
+    let created_revision = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    let mut probe = probe_header(shard.plane.metadata().consensus.as_ref().unwrap(), NONCE);
+    probe.kind = PrimaryRebalanceKind::PartitionProbe;
+    probe.namespace = namespace.inner();
+    probe.created_revision = created_revision;
+    probe.partition_view = PARTITION_VIEW;
+    probe.commit = COMMITTED;
+    shard.primary_rebalance.borrow_mut().pending.insert(
+        namespace,
+        PendingMove {
+            confirmed: 1 << SOURCE,
+            plan: PartitionPrimaryTransfer {
+                namespace,
+                created_revision,
+                configuration_epoch: 0,
+                view: PARTITION_VIEW,
+                target,
+            },
+            probe,
+            phase: MovePhase::Probe,
+            since: shard.bus.monotonic_now(),
+            source_unready: false,
+        },
+    );
+    let mut reply = probe;
+    reply.kind = PrimaryRebalanceKind::PartitionReply;
+    reply.replica = target;
+    reply.ready = 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert_eq!(
+        shard.primary_rebalance.borrow().pending[&namespace].phase,
+        MovePhase::Transfer,
+        "the coordinator granted the move"
+    );
+}
+
+/// A grant explains only the view change of its transfer. An election that
+/// ends the granted view first lands below the view the transfer asks for, and
+/// the source lost the primary as if no move had been planned.
+#[compio::test]
+async fn given_a_granted_move_when_an_election_ends_its_view_first_should_judge_the_source() {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    grant_move(&shard, IggyNamespace::new(1, 1, 0), 0).await;
+    let lost_at = shard.bus.monotonic_now();
+
+    report_view(&shard, 0, 0, PARTITION_VIEW + 1);
+    assert_eq!(lost_primaries(&shard), vec![SOURCE]);
+    let answered_at = lost_at + PROBE_INTERVAL;
+    answer(&shard, SOURCE, answered_at, true);
+    tick_at(&shard, answered_at).await;
+
+    assert!(backoff_of(&shard, SOURCE).blocks(answered_at));
+    assert!(
+        !backoff_of(&shard, 0).blocks(answered_at),
+        "the target never got the primary"
+    );
+}
+
+/// A node that sheds its load can report the view changes of its handoffs
+/// only after it recovered. A loss soon after it last answered as not ready is
+/// one of those, not one that it failed to hold.
+#[compio::test]
+async fn given_a_node_that_recovered_from_shedding_when_a_report_shows_a_handoff_late_should_not_hold_it_back()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+
+    let reported_at = recovered_at + PROBE_INTERVAL;
+    shard.bus.now.set(Some(reported_at));
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+    assert_eq!(lost_primaries(&shard), vec![SOURCE]);
+    let probed_at = reported_at + PROBE_INTERVAL;
+    tick_at(&shard, probed_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    let judged_at = probed_at + TICK;
+    tick_at(&shard, judged_at).await;
+
+    assert_eq!(lost_primaries(&shard), NONE);
+    let state = shard.primary_rebalance.borrow();
+    assert!(
+        !state.backoffs[usize::from(SOURCE)].blocks(judged_at),
+        "the node lost no primary that it meant to keep"
+    );
+    assert_eq!(
+        state.move_allowances(judged_at)[usize::from(SOURCE)],
+        1,
+        "one move first"
+    );
+}
+
+/// The coordinator moves primaries off a node that answers as not ready, as
+/// off one that sheds its load. Those moves are planned, so no loss marks the
+/// node, and it still gets one move first once it is ready again.
+#[compio::test]
+async fn given_moves_off_a_node_that_turned_not_ready_when_it_is_ready_again_should_get_one_move_first()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    grant_move(&shard, IggyNamespace::new(1, 1, 0), TARGET).await;
+    report_view(&shard, 0, 0, PARTITION_VIEW + 1);
+    assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
+
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    tick_at(&shard, recovered_at + TICK).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(
+        state.eligible[usize::from(SOURCE)],
+        "the node is ready again"
+    );
+    assert_eq!(
+        state.move_allowances(recovered_at + TICK)[usize::from(SOURCE)],
+        1,
+        "one move first"
+    );
+}
+
+/// The readiness of a node is kept by its metadata member. In a partition on
+/// nodes 1 and 2, node 1 is the first member, which is node 0 among the
+/// metadata members, so the grant must not read the readiness of node 0.
+#[compio::test]
+async fn given_a_move_off_a_not_ready_node_of_a_smaller_group_when_it_is_ready_again_should_get_one_move_first()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let namespace = IggyNamespace::new(1, 2, 0);
+    shard.plane.metadata().mux_stm.streams().seed_namespace_on(
+        namespace,
+        namespace.inner(),
+        PARTITION_VIEW,
+        iggy_common::Durability::Persisted,
+        &[SOURCE, TARGET],
+    );
+    report_namespace_view(&shard, namespace, 0, PARTITION_VIEW);
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    grant_move(&shard, namespace, TARGET).await;
+    report_namespace_view(&shard, namespace, 0, PARTITION_VIEW + 1);
+    assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
+
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    tick_at(&shard, recovered_at + TICK).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.eligible[usize::from(SOURCE)]);
+    assert_eq!(
+        state.move_allowances(recovered_at + TICK)[usize::from(SOURCE)],
+        1,
+        "one move first"
+    );
+}
+
+/// A move off a node answers for load balance, not a shed, once the node is
+/// ready again before the grant. The not-ready answer it has since cleared must
+/// not pace its own moves as though it had shed this primary on purpose.
+#[compio::test]
+async fn given_a_move_off_a_node_that_recovered_before_the_grant_when_it_loses_the_primary_should_not_pace_its_moves()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+
+    grant_move(&shard, IggyNamespace::new(1, 1, 0), TARGET).await;
+    report_view(&shard, 0, 0, PARTITION_VIEW + 1);
+    assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
+
+    let settled_at = recovered_at + TICK;
+    tick_at(&shard, settled_at).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(
+        state.eligible[usize::from(SOURCE)],
+        "the source stayed ready"
+    );
+    assert_eq!(
+        state.move_allowances(settled_at)[usize::from(SOURCE)],
+        usize::MAX,
+        "nothing paces the moves of a source that was ready at the grant"
+    );
+}
+
+/// A node that restarted declines primaries while it loads its copies. It
+/// lost none to a move, so nothing holds up the return of its primaries.
+#[compio::test]
+async fn given_a_node_that_turned_not_ready_and_lost_nothing_when_it_is_ready_again_should_not_pace_its_moves()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let loading_at = shard.bus.monotonic_now();
+    tick_at(&shard, loading_at).await;
+    answer_outstanding_probe(&shard, false).await;
+
+    let ready_at = loading_at + PROBE_INTERVAL;
+    tick_at(&shard, ready_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    tick_at(&shard, ready_at + TICK).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.eligible[usize::from(SOURCE)]);
+    assert_eq!(
+        state.move_allowances(ready_at + TICK)[usize::from(SOURCE)],
+        usize::MAX
+    );
 }

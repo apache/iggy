@@ -25,8 +25,8 @@ use crate::impls::Sequencer;
 use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TickClock, TimeoutKind, TimeoutManager};
 use crate::{
-    GroupConfiguration, HistoryCertificate, LearnerSet, Pipeline, RecoveryReply, ReplicaSet,
-    VsrState,
+    Consensus, GroupConfiguration, HistoryCertificate, LearnerSet, Pipeline, RecoveryReply,
+    ReplicaSet, VsrState,
 };
 use bit_set::BitSet;
 use message_bus::MessageBus;
@@ -49,7 +49,8 @@ where
     ///
     /// # Errors
     /// If this node is not a voter of `configuration`, its epoch does not
-    /// follow the installed one, or an op above the commit point remains.
+    /// follow the installed one, an op above the commit point remains, or a
+    /// state transfer still installs.
     pub fn enter_configuration(
         &mut self,
         configuration: GroupConfiguration,
@@ -72,6 +73,60 @@ where
         let Some(replica) = configuration.members().member(node) else {
             return Err(EntryError::NotInGroup { node });
         };
+        let recovering = self.is_storage_recovering() || self.entry_fenced();
+        self.replace_configuration(&configuration, LearnerSet::EMPTY, replica, view)?;
+        self.init();
+        if recovering {
+            if self.replica_count() == 1 {
+                // The committed cut is the sole voter's head. No other
+                // voter can answer a probe in this configuration.
+                self.storage_recovery_head
+                    .set(Some(self.sequencer.current_sequence()));
+            } else {
+                self.require_recovery_view();
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow `configuration` as the learner this replica is, once it
+    /// committed the source's cut as its last op. It stays without a vote and
+    /// waits for the `StartView` of a target primary, as a restarted learner
+    /// does.
+    ///
+    /// # Errors
+    /// If this replica is no learner or `configuration` gives it a vote, its
+    /// epoch does not follow the installed one, an op above the commit point
+    /// remains, or a state transfer still installs.
+    pub fn follow_configuration_in_place(
+        &self,
+        configuration: GroupConfiguration,
+        view: u32,
+    ) -> Result<(), EntryError> {
+        let node = self.node_id();
+        let learners = self
+            .learners()
+            .learner(node)
+            .filter(|_| self.is_learner())
+            .and_then(|own| LearnerSet::new(&configuration.members(), &[*own]).ok())
+            .ok_or(EntryError::NotInGroup { node })?;
+        let fenced = self.entry_fenced();
+        self.replace_configuration(&configuration, learners, LEARNER_MEMBER, view)?;
+        self.entry_fenced.set(fenced);
+        self.begin_state_transfer_await();
+        Ok(())
+    }
+
+    /// Replace the group with `configuration` at `view`, in which this node
+    /// holds the member index `replica`.
+    fn replace_configuration(
+        &self,
+        configuration: &GroupConfiguration,
+        learners: LearnerSet,
+        replica: u8,
+        view: u32,
+    ) -> Result<(), EntryError> {
+        let node = self.node_id();
         let installed = self.configuration_epoch();
         let target = u64::from(configuration.epoch());
         if target <= installed {
@@ -82,8 +137,11 @@ where
         if commit != op || !self.pipeline.borrow().is_empty() {
             return Err(EntryError::Uncommitted { commit, op });
         }
-        let current = self.view.get();
-        let late = view <= current;
+        // An install publishes its history before its last writes, and then
+        // ends the transfer that an entry in between would have reset.
+        if self.state_transfer_stage.get() == StateTransferStage::Installing {
+            return Err(EntryError::Installing);
+        }
         let pipeline = std::mem::take(&mut *self.pipeline.borrow_mut());
         let mut entered = Self::with_member_index(
             self.cluster,
@@ -136,35 +194,28 @@ where
         entered
             .last_prepare_checksum
             .set(self.last_prepare_checksum.get());
-        if !late {
-            entered.view_durable.set(self.view_durable.get());
-            entered.log_view_durable.set(self.log_view_durable.get());
-        }
+        entered.configuration_epoch.set(target);
+        // Entering a strictly newer epoch has no prior votes in `target`, so a
+        // source view above `view` does not invalidate this entry. Leaving the
+        // durable epoch at `installed` forces a superblock write before any
+        // vote or acknowledgement leaves in `target`.
+        entered.configuration_epoch_durable.set(installed);
+        entered.view_durable.set(0);
+        entered.log_view_durable.set(0);
         entered.retired_nodes.set(self.retired_nodes.get());
         *entered.loopback_notifier.get_mut() = self.loopback_notifier.borrow_mut().take();
         *entered.loopback_queue.get_mut() = std::mem::take(&mut *self.loopback_queue.borrow_mut());
         *entered.installed.get_mut() = Some(Box::new(InstalledConfiguration {
-            configuration,
-            learners: LearnerSet::EMPTY,
+            configuration: *configuration,
+            learners,
             entry_view: Some(view),
             installed_at: CONFIGURATION_INSTALLS.fetch_add(1, Ordering::SeqCst) + 1,
             node,
         }));
-        entered.set_view(view.max(current));
+        entered.set_view(view);
         entered.log_view.set(view);
         entered.view_start_head.set(op);
-        let recovering = self.is_storage_recovering();
         self.adopt(entered);
-        self.init();
-        if recovering || late {
-            if self.replica_count() == 1 {
-                // The committed cut is the sole voter's head. No other
-                // voter can answer a probe in this configuration.
-                self.storage_recovery_head.set(Some(op));
-            } else {
-                self.require_recovery_view();
-            }
-        }
         Ok(())
     }
 
@@ -188,6 +239,8 @@ where
             partition_incarnation,
             view,
             log_view,
+            configuration_epoch,
+            configuration_epoch_durable,
             view_durable,
             log_view_durable,
             incarnation,
@@ -222,6 +275,7 @@ where
             storage_recovering,
             storage_recovering_durable,
             recovery_view,
+            entry_fenced,
             storage_recovery_head,
             peer_incarnations,
             history,
@@ -256,6 +310,8 @@ where
             heartbeat_watermark,
             heartbeats_sent,
             quorum_evidence,
+            quorum_window_started_micros,
+            quorum_lease_established,
             heartbeat_schedule,
             heartbeat_due,
             group_idle,
@@ -279,6 +335,10 @@ where
             .replace(partition_incarnation.into_inner());
         self.view.replace(view.into_inner());
         self.log_view.replace(log_view.into_inner());
+        self.configuration_epoch
+            .replace(configuration_epoch.into_inner());
+        self.configuration_epoch_durable
+            .replace(configuration_epoch_durable.into_inner());
         self.view_durable.replace(view_durable.into_inner());
         self.log_view_durable.replace(log_view_durable.into_inner());
         self.incarnation.replace(incarnation.into_inner());
@@ -331,6 +391,7 @@ where
         self.storage_recovering_durable
             .replace(storage_recovering_durable.into_inner());
         self.recovery_view.replace(recovery_view.into_inner());
+        self.entry_fenced.replace(entry_fenced.into_inner());
         self.storage_recovery_head
             .replace(storage_recovery_head.into_inner());
         self.peer_incarnations
@@ -382,6 +443,10 @@ where
             .replace(heartbeat_watermark.into_inner());
         self.heartbeats_sent.replace(heartbeats_sent.into_inner());
         self.quorum_evidence.replace(quorum_evidence.into_inner());
+        self.quorum_window_started_micros
+            .replace(quorum_window_started_micros.into_inner());
+        self.quorum_lease_established
+            .replace(quorum_lease_established.into_inner());
         self.heartbeat_schedule
             .replace(heartbeat_schedule.into_inner());
         self.heartbeat_due.replace(heartbeat_due.into_inner());
@@ -716,6 +781,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline,
             clock,
         );
+        consensus
+            .configuration_epoch
+            .set(u64::from(configuration.epoch()));
         *consensus.installed.get_mut() = Some(Box::new(InstalledConfiguration {
             configuration,
             learners,
@@ -757,6 +825,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline,
             clock,
         );
+        consensus
+            .configuration_epoch
+            .set(u64::from(configuration.epoch()));
         *consensus.installed.get_mut() = Some(Box::new(InstalledConfiguration {
             configuration,
             learners,
@@ -777,16 +848,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         clock: ConsensusClock,
     ) -> Self {
         let replica_count = members.len();
-        // Consensus-control routing distinguishes metadata frames from
-        // partition frames by the group id: metadata uses the sentinel,
-        // partitions use `IggyNamespace::inner()` which lives strictly
-        // inside the packed range. A group outside both ranges would
-        // route to neither and silently warn-drop on every receiving peer.
-        debug_assert!(
-            group == METADATA_GROUP || IggyNamespace::is_packable(group),
-            "VsrConsensus group must be METADATA_GROUP or a packable \
-             IggyNamespace; got {group:#x}"
-        );
+        Self::assert_group(group);
         let prepare_queue_max = pipeline.prepare_queue_max();
         // A metadata replica with no history holds view 0's empty log until boot
         // restores what recovery decided. Partitions keep no certificate.
@@ -800,6 +862,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             group,
             view: Cell::new(0),
             log_view: Cell::new(0),
+            configuration_epoch: Cell::new(0),
+            configuration_epoch_durable: Cell::new(0),
             view_durable: Cell::new(0),
             log_view_durable: Cell::new(0),
             incarnation: Cell::new(0),
@@ -820,8 +884,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline: RefCell::new(pipeline),
             pipeline_used: Cell::new(false),
             prepare_queue_max,
+            quorum_window_started_micros: Cell::new(message_bus.monotonic_micros()),
             message_bus,
-            loopback_queue: RefCell::new(VecDeque::with_capacity(prepare_queue_max)),
+            loopback_queue: RefCell::new(VecDeque::new()),
             loopback_notifier: RefCell::new(None),
             start_view_change_from_all_replicas: RefCell::new(BitSet::with_capacity(REPLICAS_MAX)),
             start_view_change_view: Cell::new(0),
@@ -835,6 +900,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             storage_recovering: Cell::new(false),
             storage_recovering_durable: Cell::new(false),
             recovery_view: Cell::new(None),
+            entry_fenced: Cell::new(false),
             storage_recovery_head: Cell::new(None),
             peer_incarnations: RefCell::new(PeerIncarnations::new(replica_count)),
             history: Cell::new(CopyHistory::Recorded),
@@ -868,7 +934,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             timeouts: RefCell::new(TimeoutManager::new(TickClock::default())),
             heartbeat_watermark: Cell::new((0, 0)),
             heartbeats_sent: RefCell::new(VecDeque::new()),
-            quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)]),
+            quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)].into()),
+            quorum_lease_established: Cell::new(false),
             heartbeat_schedule: Cell::new(HeartbeatSchedule::default()),
             heartbeat_due: Cell::new(false),
             group_idle: Cell::new(false),
@@ -882,6 +949,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             contradiction_reported_view: Cell::new(None),
             clock,
         }
+    }
+
+    fn assert_group(group: u64) {
+        // Consensus-control routing distinguishes metadata frames from
+        // partition frames by the group id: metadata uses the sentinel,
+        // partitions use `IggyNamespace::inner()` which lives strictly
+        // inside the packed range. A group outside both ranges would
+        // route to neither and silently warn-drop on every receiving peer.
+        debug_assert!(
+            group == METADATA_GROUP || IggyNamespace::is_packable(group),
+            "VsrConsensus group must be METADATA_GROUP or a packable \
+             IggyNamespace; got {group:#x}"
+        );
     }
 
     /// Set the Commit heartbeat schedule, from the five `[cluster]
@@ -1065,6 +1145,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_view.set(Some(RecoveryView::default()));
         self.storage_recovery_head.set(None);
         self.begin_view_probe();
+    }
+
+    /// This learner's disk may be an old copy of one that already voted, so it
+    /// enters its first configuration as a voter that
+    /// [`Self::require_recovery_view`] fences.
+    pub fn fence_entry(&self) {
+        if self.is_learner() {
+            self.entry_fenced.set(true);
+        }
+    }
+
+    /// Whether [`Self::fence_entry`] holds for this learner.
+    #[must_use]
+    pub const fn entry_fenced(&self) -> bool {
+        self.entry_fenced.get()
     }
 
     /// The log head at which the last storage recovery finished, `None` before
@@ -1351,6 +1446,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.holds_history_record() && !self.acks_fenced()
     }
 
+    /// Whether this replica vouches for its journaled prepares in its current
+    /// view. A state transfer can still drop them, and an unproven or uncertified
+    /// log can hold entries that the view replaced.
+    #[must_use]
+    pub fn sends_prepare_ok(&self) -> bool {
+        self.is_normal()
+            && !self.is_learner()
+            && !self.is_transferring()
+            && !self.view_log_unproven()
+            && self.history_certified()
+            && self.may_acknowledge()
+    }
+
     /// This life voted in a higher view, so it acknowledges nothing in this one.
     #[must_use]
     pub const fn acks_fenced(&self) -> bool {
@@ -1429,6 +1537,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Drop every vote seated from a life of `member` this replica no longer registers.
     fn unseat_votes_of(&self, member: u8) {
+        self.commit_announcements.borrow_mut().replicas[usize::from(member)]
+            .record_service_reply(self.now_ticks(), false);
         if let Some(dvcs) = self
             .do_view_change_from_all_replicas
             .borrow_mut()

@@ -1945,7 +1945,8 @@ impl ConsensusHeader for PrepareProgressHeader {
 impl PrepareProgressHeader {
     /// [`Self::kind`] of a replication progress probe, from the primary.
     pub const PROBE: u8 = 0;
-    /// [`Self::kind`] of the backup's answer to a [`Self::PROBE`].
+    /// A backup's answer to a [`Self::PROBE`] or a partition learner's
+    /// unsolicited confirmation of its durable applied prefix (`replica = 255`).
     pub const REPLY: u8 = 1;
     /// [`Self::kind`] of a storage recovery probe, which carries a 128-bit challenge.
     pub const RECOVERY_PROBE: u8 = 2;

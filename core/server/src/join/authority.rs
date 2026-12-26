@@ -18,7 +18,9 @@
 use crate::shell::ServerShard;
 use ahash::AHashSet;
 use configs::server::ServerConfig;
-use consensus::MetadataHandle;
+use consensus::{
+    BootstrapEndpoint, GroupConfiguration, MetadataBootstrap, MetadataHandle, is_caught_up_primary,
+};
 use iggy_common::ReplicaEndpoint;
 use iggy_common::{ClusterOperationState, StorageIncarnation};
 use message_bus::replica::auth;
@@ -28,7 +30,7 @@ use message_bus::replica::join::{
 };
 use message_bus::{DirectoryPeer, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding};
+use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding, StoredConfiguration};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use tracing::{info, warn};
@@ -58,11 +60,9 @@ enum Assessment {
 }
 
 impl Assessment {
-    fn at_seed(self, caught_up_primary: bool) -> Self {
+    fn at_seed(self, decides: bool) -> Self {
         match self {
-            Self::Bind | Self::Refuse(_) if !caught_up_primary => {
-                Self::Refuse(JoinRefusal::Unavailable)
-            }
+            Self::Bind | Self::Refuse(_) if !decides => Self::Refuse(JoinRefusal::Unavailable),
             assessment @ (Self::Accept { .. } | Self::Bind | Self::Refuse(_)) => assessment,
         }
     }
@@ -78,6 +78,62 @@ impl ServerJoinAuthority {
             formation: serde_json::to_vec(&config.cluster.nodes).ok(),
             binds_in_flight: Rc::default(),
         }
+    }
+
+    /// Tell a disk that asks with operation 0 where it stands: the evidence of
+    /// its removal, or the current voters while it holds its slot. Only a seed
+    /// that `decides` answers with a final reason.
+    fn answer_member(
+        &self,
+        state: &ClusterState,
+        request: &JoinRequest,
+        presented_certificate: Option<[u8; 32]>,
+        decides: bool,
+        certificate: impl Fn(u8) -> Option<[u8; 32]> + Copy,
+    ) -> JoinDecision {
+        let refuse = |refusal| {
+            JoinDecision::Refused(if decides {
+                refusal
+            } else {
+                JoinRefusal::Unavailable
+            })
+        };
+        let expected = state
+            .admissions
+            .values()
+            .rev()
+            .find(|bound| {
+                bound.slot.get() == request.slot
+                    && bound.bound_incarnation == request.storage_incarnation
+            })
+            .and_then(|bound| bound.certificate)
+            .or_else(|| certificate(request.slot));
+        if expected.is_some() && expected != presented_certificate {
+            return refuse(JoinRefusal::Consumed);
+        }
+        if decides
+            && let Some(evidence) = removal_evidence(
+                state,
+                self.cluster_id,
+                &self.static_members,
+                request.slot,
+                request.storage_incarnation,
+                certificate,
+            )
+        {
+            return JoinDecision::Removed(evidence);
+        }
+        current_directory(
+            state,
+            &self.static_members,
+            self.formation.as_deref(),
+            request,
+            certificate,
+        )
+        .map_or_else(
+            || refuse(JoinRefusal::UnknownOperation),
+            JoinDecision::Accepted,
+        )
     }
 
     fn submit_bind(
@@ -136,31 +192,51 @@ impl JoinAuthority for ServerJoinAuthority {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         }
         let streams = metadata.mux_stm.streams();
+        // A refusal ends the join, so it needs a primary that no newer view replaced.
+        let decides = metadata.consensus.as_ref().is_some_and(|consensus| {
+            is_caught_up_primary(consensus)
+                && consensus.has_quorum_lease()
+                && consensus.applied_view_start()
+        });
+        let certificate = |slot: u8| {
+            shard
+                .bus
+                .replica_handshake_ctx()
+                .and_then(|ctx| ctx.tls.as_deref())
+                .and_then(|tls| {
+                    tls.voter_certificates
+                        .get(usize::from(slot))
+                        .copied()
+                        .flatten()
+                })
+        };
+        if request.operation_id == 0 {
+            return streams.read(|inner| {
+                self.answer_member(
+                    &inner.cluster,
+                    request,
+                    presented_certificate,
+                    decides,
+                    certificate,
+                )
+            });
+        }
         let record = streams.admission(request.operation_id);
         if record.as_ref().is_some_and(|entry| {
             entry.certificate.is_some() && entry.certificate != presented_certificate
         }) {
             return JoinDecision::Refused(JoinRefusal::Consumed);
         }
-        match assess(record.as_ref(), request, self.cluster_id, now_us)
-            .at_seed(metadata.is_caught_up_primary())
-        {
+        let released = streams.read(|inner| {
+            inner
+                .cluster
+                .is_released_disk(request.slot, request.storage_incarnation)
+        });
+        match assess(record.as_ref(), request, self.cluster_id, now_us, released).at_seed(decides) {
             Assessment::Accept {
                 slot: accepted_slot,
                 endpoint,
             } => streams.read(|inner| {
-                let certificate = |slot: u8| {
-                    shard
-                        .bus
-                        .replica_handshake_ctx()
-                        .and_then(|ctx| ctx.tls.as_deref())
-                        .and_then(|tls| {
-                            tls.voter_certificates
-                                .get(usize::from(slot))
-                                .copied()
-                                .flatten()
-                        })
-                };
                 acceptance(
                     &inner.cluster,
                     &self.static_members,
@@ -174,13 +250,83 @@ impl JoinAuthority for ServerJoinAuthority {
                     JoinDecision::Accepted,
                 )
             }),
-            Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
+            Assessment::Refuse(refusal) => {
+                if refusal == JoinRefusal::DiskReleased {
+                    let slot = request.slot;
+                    warn!(
+                        operation_id = request.operation_id,
+                        slot,
+                        storage_incarnation = %request.storage_incarnation,
+                        "Slot {slot} released this disk before, so it cannot join there again. Join with a new disk instead."
+                    );
+                }
+                JoinDecision::Refused(refusal)
+            }
             Assessment::Bind => {
                 self.submit_bind(Rc::clone(&shard), request, presented_certificate);
                 JoinDecision::Pending
             }
         }
     }
+}
+
+/// Returns encoded committed [`MetadataBootstrap`] evidence proving that
+/// `(slot, disk)` was removed from the metadata group, or `None` when the
+/// cluster has no committed removal matching that exact slot and disk.
+fn removal_evidence(
+    cluster: &ClusterState,
+    cluster_id: u128,
+    static_members: &[DirectoryMember],
+    slot: u8,
+    disk: StorageIncarnation,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<Vec<u8>> {
+    let record = cluster.metadata_removal_of(slot, disk)?;
+    let source = GroupConfiguration::try_from(&record.source).ok()?;
+    let target = GroupConfiguration::try_from(&record.target).ok()?;
+    let mut endpoints: Vec<BootstrapEndpoint> = record
+        .target
+        .members
+        .iter()
+        .copied()
+        .zip(record.target.incarnations.iter().copied())
+        .filter_map(|(target_slot, incarnation)| {
+            let (endpoint, cert) = cluster
+                .bound_nodes()
+                .find(|admission| admission.slot.get() == target_slot)
+                .and_then(|admission| {
+                    Some((admission.endpoint.replica_target()?, admission.certificate))
+                })
+                .or_else(|| {
+                    static_members
+                        .iter()
+                        .find(|peer| {
+                            peer.slot == target_slot
+                                && cluster.released_slots() & (1 << target_slot) == 0
+                        })
+                        .map(|peer| (peer.endpoint.clone(), certificate(target_slot)))
+                })?;
+            Some(BootstrapEndpoint {
+                slot: target_slot,
+                endpoint,
+                storage_incarnation: incarnation,
+                certificate: cert,
+            })
+        })
+        .collect();
+    endpoints.sort_by_key(|endpoint| endpoint.slot);
+    let bootstrap = MetadataBootstrap {
+        cluster: cluster_id,
+        node: slot,
+        operation_id: record.operation_id,
+        source,
+        target,
+        primary: record.primary_node,
+        phase: record.phase,
+        directory_revision: record.operation_id,
+        endpoints,
+    };
+    Some(bootstrap.to_bytes())
 }
 
 pub(super) fn static_members(config: &ServerConfig) -> Vec<DirectoryMember> {
@@ -198,11 +344,13 @@ pub(super) fn static_members(config: &ServerConfig) -> Vec<DirectoryMember> {
 /// Judge `request` against the committed admission `record`. The secret is
 /// checked before the binding is revealed, and the slot and endpoint before
 /// any bind. A cancelled operation has no verifier left to check it against.
+/// A disk that the slot `released` cannot bind it again.
 fn assess(
     record: Option<&AdmissionRecord>,
     request: &JoinRequest,
     cluster_id: u128,
     now_us: u64,
+    released: bool,
 ) -> Assessment {
     let Some(record) = record else {
         return Assessment::Refuse(JoinRefusal::UnknownOperation);
@@ -233,6 +381,9 @@ fn assess(
             slot: reserved,
             endpoint,
         },
+        (ClusterOperationState::Pending, _) if released => {
+            Assessment::Refuse(JoinRefusal::DiskReleased)
+        }
         (ClusterOperationState::Pending, _) => Assessment::Bind,
         (ClusterOperationState::Expired, _) => Assessment::Refuse(JoinRefusal::Expired),
         _ => Assessment::Refuse(JoinRefusal::Cancelled),
@@ -249,6 +400,68 @@ fn acceptance(
     endpoint: ReplicaEndpoint,
     certificate: impl Fn(u8) -> Option<[u8; 32]>,
 ) -> Option<JoinAcceptance> {
+    let members = other_members(state, static_members, joiner_slot);
+    let configuration = match state.metadata_configuration() {
+        Some(group) => Some(join_voters(
+            state,
+            group,
+            &members,
+            formation,
+            None,
+            certificate,
+        )?),
+        None => None,
+    };
+    Some(JoinAcceptance {
+        configuration,
+        slot: joiner_slot,
+        endpoint,
+        directory_revision: state.revision,
+        members,
+    })
+}
+
+/// The current voters, for a node whose disk holds its slot but that knows no
+/// voter which still runs. `None` for every other disk, and while the static
+/// roster votes. A stale answer does no harm, so any seed may give it.
+fn current_directory(
+    state: &ClusterState,
+    static_members: &[DirectoryMember],
+    formation: Option<&[u8]>,
+    request: &JoinRequest,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<JoinAcceptance> {
+    let slot = request.slot;
+    if !request.storage_incarnation.is_bound()
+        || state.node_disk(slot) != Some(request.storage_incarnation)
+        || state.removed_metadata_voter(slot).is_some()
+    {
+        return None;
+    }
+    let members = other_members(state, static_members, slot);
+    let configuration = join_voters(
+        state,
+        state.metadata_configuration()?,
+        &members,
+        formation,
+        Some(slot),
+        certificate,
+    )?;
+    Some(JoinAcceptance {
+        configuration: Some(configuration),
+        slot,
+        endpoint: request.endpoint.clone(),
+        directory_revision: state.revision,
+        members,
+    })
+}
+
+/// Every member of the directory but `slot`, with its disk and replica endpoint.
+fn other_members(
+    state: &ClusterState,
+    static_members: &[DirectoryMember],
+    slot: u8,
+) -> Vec<DirectoryMember> {
     let released_slots = state.released_slots();
     let admitted = state.bound_nodes().filter_map(|admission| {
         Some(DirectoryMember {
@@ -264,56 +477,72 @@ fn acceptance(
                 .filter(|member| released_slots & (1 << member.slot) == 0)
                 .cloned(),
         )
-        .filter(|member| member.slot != joiner_slot)
+        .filter(|member| member.slot != slot)
         .collect();
     members.sort_by_key(|member| member.slot);
     members.dedup_by_key(|member| member.slot);
-    let configuration = if let Some(group) = state.metadata_configuration() {
-        let voters = group
-            .members
-            .iter()
-            .zip(&group.incarnations)
-            .map(|(&slot, &storage_incarnation)| {
-                let member = members.iter().find(|peer| peer.slot == slot)?;
-                let admission = state.bound_nodes().find(|admission| {
-                    admission.slot.get() == slot
-                        && admission.bound_incarnation == storage_incarnation
-                });
-                Some(DirectoryPeer {
-                    slot,
-                    storage_incarnation,
-                    endpoint: member.endpoint.clone(),
-                    certificate: admission
-                        .map_or_else(|| certificate(slot), |admission| admission.certificate),
-                })
+    members
+}
+
+/// The voters of `group` without `skipped`, each with the endpoint that
+/// `members` names. `None` when `members` misses one of them.
+fn join_voters(
+    state: &ClusterState,
+    group: &StoredConfiguration,
+    members: &[DirectoryMember],
+    formation: Option<&[u8]>,
+    skipped: Option<u8>,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<JoinVoters> {
+    let voters = group
+        .members
+        .iter()
+        .zip(&group.incarnations)
+        .filter(|(slot, _)| Some(**slot) != skipped)
+        .map(|(&slot, &storage_incarnation)| {
+            let member = members.iter().find(|peer| peer.slot == slot)?;
+            let admission = state.bound_nodes().find(|admission| {
+                admission.slot.get() == slot && admission.bound_incarnation == storage_incarnation
+            });
+            Some(DirectoryPeer {
+                slot,
+                storage_incarnation,
+                endpoint: member.endpoint.clone(),
+                certificate: admission
+                    .map_or_else(|| certificate(slot), |admission| admission.certificate),
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some(JoinVoters {
-            released_slots,
-            formation: formation?.to_vec(),
-            epoch: group.epoch,
-            members: voters,
         })
-    } else {
-        None
-    };
-    Some(JoinAcceptance {
-        configuration,
-        slot: joiner_slot,
-        endpoint,
-        directory_revision: state.revision,
-        members,
+        .collect::<Option<Vec<_>>>()?;
+    Some(JoinVoters {
+        released_slots: state.released_slots(),
+        formation: formation?.to_vec(),
+        epoch: group.epoch,
+        members: voters,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
-    use metadata::stm::cluster::AdmissionState;
+    use crate::shell::{ServerMetadata, ServerMuxStateMachine};
+    use consensus::{BootstrapPhase, ConfigurationEpoch, LocalPipeline, ReplicaSet, VsrConsensus};
+    use iggy_common::{
+        ClusterNodeEndpoint, ClusterNodeId, IggyByteSize, JoinGrantSecret, JoinGrantVerifier,
+    };
+    use message_bus::IggyMessageBus;
+    use message_bus::replica::auth::{
+        ChannelBinding, JoinFrameSender, LinkExtension, LinkPlacement, ReplicaAuth, Transcript,
+    };
+    use message_bus::replica::join::{JOIN_DIALER_ID, JoinHello};
+    use metadata::stm::cluster::{AdmissionState, MetadataTransitionRecord, StoredConfiguration};
+    use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
+    use server_common::sharding::{METADATA_GROUP, ShardId};
+    use shard::shards_table::PapayaShardsTable;
+    use shard::{PartitionConsensusConfig, ReplicaTopology, ShardIdentity};
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     const CLUSTER: u128 = 0x00C0_FFEE;
     const SECRET_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -370,13 +599,53 @@ mod tests {
             (None, NOW_US, JoinRefusal::UnknownOperation),
             (Some(&pending), NOW_US + 2, JoinRefusal::Expired),
         ] {
-            let assessment = assess(observed, &request(DISK), CLUSTER, now);
+            let assessment = assess(observed, &request(DISK), CLUSTER, now, false);
             assert_eq!(
                 assessment.clone().at_seed(false),
                 Assessment::Refuse(JoinRefusal::Unavailable)
             );
             assert_eq!(assessment.at_seed(true), Assessment::Refuse(refusal));
         }
+    }
+
+    /// Until a quorum answers it, a primary can miss an admission that a newer
+    /// view committed, so its refusal must not end the join.
+    #[compio::test]
+    async fn given_a_primary_without_a_quorum_lease_when_deciding_should_defer_to_another_seed() {
+        let shard = primary_shard();
+        let authority = ServerJoinAuthority::new(Rc::downgrade(&shard), &ServerConfig::default());
+        let removed_disk = JoinRequest {
+            operation_id: 0,
+            ..request(DISK)
+        };
+        let decisions = || {
+            [request(DISK), removed_disk.clone()].map(|request| {
+                match authority.decide(&request, None) {
+                    JoinDecision::Refused(refusal) => Some(refusal),
+                    JoinDecision::Pending
+                    | JoinDecision::Accepted(_)
+                    | JoinDecision::Removed(_) => None,
+                }
+            })
+        };
+        let consensus = shard.plane.metadata().consensus.as_ref().expect("metadata");
+        assert_eq!(
+            decisions(),
+            [const { Some(JoinRefusal::UnknownOperation) }; 2]
+        );
+
+        let configuration = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, 2]).expect("members"),
+            &[1, 2, 3].map(StorageIncarnation::from),
+        )
+        .expect("configuration");
+        consensus
+            .enter_configuration_in_place(configuration, 0)
+            .expect("a wider group");
+        consensus.mark_superblock_durable(0, 0);
+        assert!(is_caught_up_primary(consensus) && !consensus.has_quorum_lease());
+        assert_eq!(decisions(), [const { Some(JoinRefusal::Unavailable) }; 2]);
     }
 
     #[test]
@@ -437,16 +706,26 @@ mod tests {
         ];
         for (record, request, expected) in cases {
             assert_eq!(
-                assess(record, &request, CLUSTER, NOW_US),
+                assess(record, &request, CLUSTER, NOW_US, false),
                 expected,
                 "{expected:?}"
             );
         }
         assert_eq!(
-            assess(Some(&bound), &wrong_secret, CLUSTER + 1, NOW_US),
+            assess(Some(&bound), &wrong_secret, CLUSTER + 1, NOW_US, false),
             refuse(JoinRefusal::SecretMismatch),
             "a secret of another cluster reveals nothing about the operation"
         );
+        for (record, expected) in [
+            (&pending, refuse(JoinRefusal::DiskReleased)),
+            (&expired, refuse(JoinRefusal::Expired)),
+        ] {
+            assert_eq!(
+                assess(Some(record), &request(DISK), CLUSTER, NOW_US, true),
+                expected,
+                "a disk that the slot released binds nothing"
+            );
+        }
     }
 
     #[test]
@@ -493,5 +772,273 @@ mod tests {
             endpoint: "10.0.0.5:8071".parse().expect("endpoint"),
         });
         assert_eq!(accepted.members, expected);
+    }
+
+    #[test]
+    fn given_a_member_that_fell_behind_when_asking_should_name_the_current_voters_but_itself() {
+        let admitted = |slot: u8, bound: u128| {
+            let mut admission = record(AdmissionState::Bound, bound);
+            admission.operation_id = OPERATION + u64::from(slot);
+            admission.slot = ClusterNodeId::try_from(slot).expect("slot");
+            admission.endpoint.ip = format!("10.0.0.{slot}");
+            (admission.operation_id, admission)
+        };
+        let mut state = ClusterState {
+            revision: 40,
+            admissions: BTreeMap::from([admitted(4, 0x14), admitted(5, 0x15), admitted(6, 0x16)]),
+            static_bindings: BTreeMap::from([(0, disk(0x10)), (1, disk(0x11)), (2, disk(0x12))]),
+            ..ClusterState::default()
+        };
+        let ask = |cluster: &ClusterState, slot: u8, incarnation: u128| {
+            let request = JoinRequest {
+                operation_id: 0,
+                slot,
+                secret: JoinGrantSecret::from([0; 32]),
+                storage_incarnation: disk(incarnation),
+                endpoint: "10.0.0.9:8071".parse().expect("endpoint"),
+            };
+            current_directory(cluster, &static_members(), Some(b"[]"), &request, |_| None)
+        };
+        assert_eq!(
+            ask(&state, 6, 0x16),
+            None,
+            "every node knows the static roster"
+        );
+
+        state.metadata_configuration = Some(StoredConfiguration {
+            epoch: 5,
+            members: vec![4, 5],
+            incarnations: vec![disk(0x14), disk(0x15)],
+        });
+        for (slot, incarnation, expected) in
+            [(6, 0x16, &[4, 5][..]), (5, 0x15, &[4]), (2, 0x12, &[4, 5])]
+        {
+            let answer = ask(&state, slot, incarnation).expect("a member that fell behind");
+            assert_eq!(answer.directory_revision, 40);
+            let voters = answer.configuration.expect("the voters").members;
+            assert_eq!(
+                voters.iter().map(|voter| voter.slot).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert_eq!(ask(&state, 6, 0x99), None, "another disk holds the slot");
+        assert_eq!(ask(&state, 7, 0x17), None, "no disk holds the slot");
+        assert_eq!(ask(&state, 6, 0), None, "an unbound disk");
+
+        insert(
+            &mut state,
+            30,
+            (4, &[2, 4, 5], &[0x12, 0x14, 0x15]),
+            (&[4, 5], &[0x14, 0x15]),
+        );
+        assert_eq!(ask(&state, 2, 0x12), None, "a removed voter has to stop");
+    }
+
+    #[test]
+    fn given_removals_across_slot_reuse_when_an_old_disk_asks_should_answer_with_its_own_removal_only()
+     {
+        let members = static_members();
+        let mut state = ClusterState {
+            static_bindings: BTreeMap::from([(0, disk(0x10)), (1, disk(0x11)), (2, disk(0x12))]),
+            ..ClusterState::default()
+        };
+        let evidence = |cluster: &ClusterState, disk_id: u128| {
+            removal_evidence(cluster, CLUSTER, &members, 2, disk(disk_id), |_| None)
+                .map(|bytes| MetadataBootstrap::decode(&bytes).expect("evidence decodes"))
+        };
+        insert(
+            &mut state,
+            20,
+            (0, &[0, 1, 2], &[]),
+            (&[0, 1], &[0x10, 0x11]),
+        );
+        let static_removal = evidence(&state, 0x12).expect("the static disk left at op 20");
+        assert_eq!(static_removal.operation_id, 20);
+        assert_eq!(u64::from(static_removal.source.epoch()), 0);
+        assert!(static_removal.target.members().member(2).is_none());
+        assert_eq!(
+            evidence(&state, 0x99),
+            None,
+            "another disk was never removed"
+        );
+        assert_eq!(evidence(&state, 0), None, "an unbound disk proves nothing");
+
+        insert(
+            &mut state,
+            30,
+            (1, &[0, 1], &[0x10, 0x11]),
+            (&[0, 1, 2], &[0x10, 0x11, 0x22]),
+        );
+        assert_eq!(evidence(&state, 0x22), None, "the new occupant votes");
+        assert_eq!(
+            evidence(&state, 0x12).map(|proof| proof.operation_id),
+            Some(20),
+            "slot reuse keeps the removal of the old disk"
+        );
+
+        insert(
+            &mut state,
+            40,
+            (2, &[0, 1, 2], &[0x10, 0x11, 0x22]),
+            (&[0, 1], &[0x10, 0x11]),
+        );
+        insert(
+            &mut state,
+            50,
+            (3, &[0, 1], &[0x10, 0x11]),
+            (&[0, 1, 5], &[0x10, 0x11, 0x15]),
+        );
+        assert_eq!(
+            evidence(&state, 0x22).map(|proof| proof.operation_id),
+            Some(40)
+        );
+        assert_eq!(
+            evidence(&state, 0x12).map(|proof| proof.operation_id),
+            Some(20),
+            "an old epoch disk still gets its own removal after later transitions"
+        );
+
+        let _pruned = state.metadata_transitions.remove(&20);
+        assert_eq!(
+            evidence(&state, 0x12),
+            None,
+            "missing retained evidence keeps the old disk fenced"
+        );
+        let mut open = state.clone();
+        if let Some(record) = open.metadata_transitions.get_mut(&40) {
+            record.phase = BootstrapPhase::Authorized;
+        }
+        assert_eq!(
+            evidence(&open, 0x22),
+            None,
+            "an uncut transition proves no removal"
+        );
+    }
+
+    #[test]
+    fn given_a_removal_answer_when_replayed_to_a_new_restart_challenge_or_another_disk_should_not_verify()
+     {
+        let auth = ReplicaAuth::new(SECRET_HEX.as_bytes());
+        let challenge = |nonce_d: u8, storage_incarnation: u128| Transcript {
+            hello_hash: blake3::hash(b"join hello"),
+            binary_identity: [7; auth::IDENTITY_LEN],
+            placement: LinkPlacement { links: 0, link: 0 },
+            cluster_id: CLUSTER,
+            dialer_id: JOIN_DIALER_ID,
+            acceptor_id: 0,
+            nonce_d: [nonce_d; auth::NONCE_LEN],
+            nonce_a: [0x55; auth::NONCE_LEN],
+            binding: ChannelBinding::Plaintext,
+            extension: Some(LinkExtension::Join(JoinHello {
+                operation_id: 0,
+                storage_incarnation,
+            })),
+        };
+        let answer = b"removed at op 20";
+        let boot = challenge(1, 0x12);
+        let mac = auth.join_frame_mac(&boot, JoinFrameSender::Seed, answer);
+
+        assert!(auth.verify_join_frame_mac(&boot, JoinFrameSender::Seed, answer, &mac));
+        assert!(
+            !auth.verify_join_frame_mac(&challenge(2, 0x12), JoinFrameSender::Seed, answer, &mac),
+            "a later boot draws a new nonce, so an answer captured earlier is refused"
+        );
+        assert!(
+            !auth.verify_join_frame_mac(&challenge(1, 0x22), JoinFrameSender::Seed, answer, &mac),
+            "an answer for one disk never verifies for another"
+        );
+    }
+
+    fn insert(
+        state: &mut ClusterState,
+        operation_id: u64,
+        (epoch, source, source_disks): (u64, &[u8], &[u128]),
+        (target, target_disks): (&[u8], &[u128]),
+    ) {
+        let stored = |stored_epoch, members: &[u8], disks: &[u128]| StoredConfiguration {
+            epoch: stored_epoch,
+            members: members.to_vec(),
+            incarnations: disks.iter().copied().map(disk).collect(),
+        };
+        let _previous = state.metadata_transitions.insert(
+            operation_id,
+            MetadataTransitionRecord {
+                operation_id,
+                request_id: u128::from(operation_id),
+                source: stored(epoch, source, source_disks),
+                target: stored(epoch + 1, target, target_disks),
+                primary_node: 0,
+                staged_nodes: 0,
+                phase: BootstrapPhase::Confirmed {
+                    cut_op: operation_id + 3,
+                    target_view: 1,
+                    confirm_op: operation_id + 4,
+                },
+                created_at_us: 0,
+                updated_op: operation_id + 4,
+            },
+        );
+    }
+
+    fn static_members() -> Vec<DirectoryMember> {
+        (0..3)
+            .map(|slot| DirectoryMember {
+                slot,
+                storage_incarnation: StorageIncarnation::UNBOUND,
+                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071))
+                    .try_into()
+                    .expect("endpoint"),
+            })
+            .collect()
+    }
+
+    fn disk(incarnation: u128) -> StorageIncarnation {
+        StorageIncarnation::from(incarnation)
+    }
+
+    /// Shard 0 of a one-node cluster, whose metadata holds no admission.
+    fn primary_shard() -> Rc<ServerShard> {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let consensus = VsrConsensus::new(
+            1,
+            0,
+            1,
+            METADATA_GROUP,
+            Rc::clone(&bus),
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let metadata = ServerMetadata::new(
+            Some(consensus),
+            None,
+            None,
+            None,
+            ServerMuxStateMachine::default(),
+            None,
+        );
+        let config = ServerConfig::default();
+        let partitions = IggyPartitions::new(
+            ShardId::new(0),
+            PartitionsConfig {
+                messages_required_to_save: iggy_common::DEFAULT_MESSAGES_REQUIRED_TO_SAVE,
+                size_of_messages_required_to_save: IggyByteSize::from(
+                    iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
+                ),
+                disk_io: config.partition.disk_io,
+                validate_checksum: config.partition.validate_checksum,
+                segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
+                preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
+                key_context: Arc::default(),
+                path_layout: PartitionPathLayout::default(),
+            },
+        );
+        Rc::new(ServerShard::without_inbox(
+            ShardIdentity::new(0, "join-authority-test".to_owned()),
+            Rc::clone(&bus),
+            metadata,
+            partitions,
+            PapayaShardsTable::new(),
+            PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 1), bus),
+        ))
     }
 }

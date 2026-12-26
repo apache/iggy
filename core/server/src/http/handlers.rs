@@ -30,19 +30,21 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use bytes::{Bytes, BytesMut};
 use chrono::Local;
+use configs::external_auth::ExternalAuthCredentialType;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
-    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE,
-    GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAM_CODE,
-    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
-    POLL_MESSAGES_CODE,
+    ATTEST_MIGRATION_CODE, DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE,
+    GET_CONSUMER_GROUPS_CODE, GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE,
+    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
+    GET_USERS_CODE, POLL_MESSAGES_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::cluster::{
-    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+    AttestMigrationRequest, GetClusterMembersRequest, GetClusterOperationRequest,
+    ManageClusterRequest,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, GetConsumerGroupRequest,
@@ -110,23 +112,23 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    AdmitClusterNode, CancelClusterOperation, ClientInfo, ClientInfoDetails, ClusterIdentity,
-    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
-    DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
-    MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope, Page, PageQuery,
-    Partition, Partitioning, PersonalAccessTokenInfo, PollMessages, PolledMessages,
-    PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats, Stream,
-    StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
-    descriptors_for, erase_buffer,
+    AdmitClusterNode, AttestMigration, CancelClusterOperation, ClientInfo, ClientInfoDetails,
+    ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation,
+    ClusterOperationSelector, ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails,
+    ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError,
+    MetadataChanges, MetadataChangesQuery, MigrationAttestation, NamedPageQuery, OptionSpec,
+    OptionStorage, OptionsScope, Page, PageQuery, Partition, Partitioning, PersonalAccessTokenInfo,
+    PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
+    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
+    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
 };
 use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use metadata::stm::stream::{PollMetadata, StreamsInner};
 use partitions::{Fragment, PollingArgs, PollingConsumer};
+use secrecy::ExposeSecret;
 use secrecy::zeroize::Zeroizing;
-use secrecy::{ExposeSecret, SecretString};
 use send_wrapper::SendWrapper;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -139,20 +141,25 @@ use shard::{
     DeferredPollContext, DeferredPollRequest, PartitionRead, PartitionReadReply, PollQuotaIdentity,
 };
 
+use crate::dispatch::ServedReadEffect;
 use crate::dispatch::cluster::{
     ClusterReadRule, evidence_on_shard_zero, members_from_shard, operation_from_shard,
 };
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::login_error::LoginRegisterError;
 use crate::dispatch::metadata_changes::metadata_changes_page;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     ConsumerOffsetTarget, fence_poll_context, resolve_consumer_offset_request,
     resolve_poll_request, resolve_primary_consumer_offset_request,
 };
 use crate::dispatch::session_ops::{verify_login_credentials, verify_pat_credentials};
+use crate::external_auth::{Credentials, validate_credential_size};
 use crate::http::error::{
     Consistency, ConsistencyQuery, CustomError, PartitionWriteError, ProduceAck, ProduceQuery,
     ReadError, WriteError, split_list_query,
 };
+use crate::http::external_auth::external_auth_http_login;
 use crate::http::extractor::{
     Authenticated, Credential, Identity, JsonMembers, JsonSendMessages, JsonUpdate,
 };
@@ -162,10 +169,10 @@ use crate::http::forward::{
 };
 use crate::http::metrics::{LongTermLagSample, TopicUsageSample, gauge_value};
 use crate::http::reads::{
-    authorize_data_plane, authorize_offset_write, authorize_read, await_metadata_floor,
-    await_recovery_barrier, check_partition_freshness, check_partition_incarnation,
-    gate_local_read, read_local, read_whole_list, resolve_gate_stream, resolve_gate_topic,
-    resolve_gate_topic_ids, resolve_gate_user, topic_durability,
+    authorize_data_plane, authorize_offset_write, authorize_read, authorize_served_poll,
+    await_metadata_floor, await_recovery_barrier, check_partition_freshness,
+    check_partition_incarnation, gate_local_read, read_local, read_whole_list, resolve_gate_stream,
+    resolve_gate_topic, resolve_gate_user, resolve_read_topic, topic_durability,
 };
 use crate::http::reply::{
     committed_payload, decode_consumer_group_details, decode_raw_pat_token, decode_stream_details,
@@ -244,18 +251,22 @@ pub(in crate::http) async fn login_user(
         command.password.expose_secret(),
     ) {
         Ok((user_id, credential)) => issue_identity(&state, user_id, &credential),
-        Err(LoginRegisterError::UserNotFound) if state.server_config.external_auth.enabled => {
-            if state.is_normal_primary() {
-                SendWrapper::new(try_external_auth_http_login(
-                    &state,
-                    &command.username,
-                    &command.password,
-                    &client_addr,
-                ))
-                .await
-            } else {
-                Err(IggyError::TransientNotAccepted.into())
-            }
+        Err(LoginRegisterError::UserNotFound)
+            if state
+                .server_config
+                .external_auth
+                .forwards(ExternalAuthCredentialType::UsernamePassword) =>
+        {
+            let (user_id, credential) = SendWrapper::new(external_auth_http_login(
+                &state,
+                Credentials::UsernamePassword {
+                    username: &command.username,
+                    password: &command.password,
+                },
+                &client_addr,
+            ))
+            .await?;
+            issue_identity(&state, user_id, &credential)
         }
         Err(error) => Err(login_error_to_iggy(&error).into()),
     }
@@ -263,6 +274,7 @@ pub(in crate::http) async fn login_user(
 
 pub(in crate::http) async fn login_with_personal_access_token(
     State(state): State<HttpState>,
+    ConnectInfo(client_addr): ConnectInfo<crate::http::ClientAddr>,
     Json(command): Json<LoginWithPersonalAccessToken>,
 ) -> Result<Json<IdentityInfo>, CustomError> {
     // Same recovery-barrier wait and retryable-503-on-expiry mapping as
@@ -270,9 +282,31 @@ pub(in crate::http) async fn login_with_personal_access_token(
     SendWrapper::new(crate::http::reads::await_recovery_barrier(&state.shard))
         .await
         .map_err(|_| IggyError::TransientNotAccepted)?;
-    let (user_id, credential) = verify_pat_credentials(&state.shard, command.token.expose_secret())
-        .map_err(|error| login_error_to_iggy(&error))?;
-    issue_identity(&state, user_id, &credential)
+    let credentials = Credentials::PersonalAccessToken {
+        token: &command.token,
+    };
+    if let Err(error) = validate_credential_size(&credentials) {
+        tracing::debug!(error = %error, "personal access token login refused");
+        return Err(IggyError::InvalidPersonalAccessToken.into());
+    }
+    match verify_pat_credentials(&state.shard, command.token.expose_secret()) {
+        Ok((user_id, credential)) => issue_identity(&state, user_id, &credential),
+        // Same callout as the binary path, so latency cannot tell unknown
+        // and expired tokens apart. An empty token stays local.
+        Err(LoginRegisterError::InvalidToken)
+            if !command.token.expose_secret().is_empty()
+                && state
+                    .server_config
+                    .external_auth
+                    .forwards(ExternalAuthCredentialType::PersonalAccessToken) =>
+        {
+            let (user_id, credential) =
+                SendWrapper::new(external_auth_http_login(&state, credentials, &client_addr))
+                    .await?;
+            issue_identity(&state, user_id, &credential)
+        }
+        Err(error) => Err(login_error_to_iggy(&error).into()),
+    }
 }
 
 /// `POST /users/refresh-token` body. The route is unauthenticated, so the
@@ -927,6 +961,45 @@ pub(in crate::http) async fn get_cluster_identity(
     Json(state.build_cluster_identity())
 }
 
+/// `POST /cluster/migrations/attest`: this node's keyed attestation of the
+/// export decision it applied. Answered locally, never forwarded, because the
+/// verifier needs one answer from each voter.
+pub(in crate::http) async fn attest_cluster_migration(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(query): Query<ConsistencyQuery>,
+    Json(request): Json<AttestMigration>,
+) -> Result<Json<MigrationAttestation>, ReadError> {
+    SendWrapper::new(gate_local_read(
+        &state,
+        &identity,
+        query.consistency,
+        ATTEST_MIGRATION_CODE,
+        Permissioner::manage_cluster,
+    ))
+    .await?;
+    let request = AttestMigrationRequest::from(&request);
+    request
+        .validate()
+        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
+    let response = SendWrapper::new(attest_migration_on_owner(
+        &state.shard,
+        identity.user_id,
+        request,
+    ))
+    .await
+    .map_err(ReadError::Rejected)?;
+    authorize_read(
+        &state,
+        &identity,
+        query.consistency,
+        Permissioner::manage_cluster,
+    )?;
+    MigrationAttestation::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
+}
+
 /// `GET /clients`: list every connected client across all shards as the same
 /// `Vec<ClientInfo>` JSON the legacy server returns.
 ///
@@ -1451,10 +1524,16 @@ async fn poll_messages_impl(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
-            .map_or(Ok(()), |(stream_id, topic_id)| {
-                permissioner.poll_messages(uid, stream_id, topic_id)
-            })
+        resolve_read_topic(
+            &state,
+            uid,
+            &stream_id,
+            &topic_id,
+            ReadEffect::poll(query.auto_commit),
+        )?
+        .map_or(Ok(()), |(stream_id, topic_id)| {
+            permissioner.poll_messages(uid, stream_id, topic_id)
+        })
     };
     SendWrapper::new(gate_local_read(
         &state,
@@ -1523,9 +1602,8 @@ async fn poll_messages_impl(
             .shard
             .partition_read_budgeted(namespace, read, budget)
             .await;
-        // The owner may already have auto-committed. At-most-once polls can
-        // lose a batch here, but revoked credentials must never receive it.
-        authorize_read(&state, &identity, consistency, rule)?;
+        let served = ServedReadEffect::for_poll_reply(query.auto_commit, reply.as_ref());
+        authorize_served_poll(&state, &identity, consistency, served, rule)?;
         check_partition_incarnation(&state, namespace, local.incarnation)?;
         polled_messages_reply(&state, partition_id, &query.strategy, reply)
     };
@@ -1727,7 +1805,7 @@ pub(in crate::http) async fn get_consumer_offset(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
+        resolve_read_topic(&state, uid, &stream_id, &topic_id, ReadEffect::Read)?
             .map_or(Ok(()), |(stream_id, topic_id)| {
                 permissioner.get_consumer_offset(uid, stream_id, topic_id)
             })
@@ -1785,6 +1863,7 @@ pub(in crate::http) async fn get_consumer_offset(
             .shard
             .partition_read_budgeted(namespace, read, budget)
             .await;
+        check_partition_freshness(&state).map_err(ReadError::Rejected)?;
         authorize_read(&state, &identity, consistency, rule)?;
         check_partition_incarnation(&state, namespace, context.incarnation)?;
         consumer_offset_reply(partition_id, reply).map(IntoResponse::into_response)
@@ -2526,16 +2605,15 @@ pub(in crate::http) async fn get_cluster_members(
     State(state): State<HttpState>,
     identity: Identity,
     Query(pairs): Query<Vec<(String, String)>>,
-) -> Result<Json<ClusterMembers>, ReadError> {
+) -> Result<(HeaderMap, Json<ClusterMembers>), ReadError> {
     let rule = Permissioner::get_cluster_members;
     let read = cluster_read_evidence(&state, &identity, &pairs, GET_CLUSTER_MEMBERS_CODE, rule);
     let (page, evidence) = SendWrapper::new(read).await?;
     let request = GetClusterMembersRequest { page };
     let response = members_from_shard(&state.shard, &state.roster, &evidence, &request)
         .map_err(ReadError::Rejected)?;
-    ClusterMembers::try_from(response)
-        .map(Json)
-        .map_err(ReadError::Rejected)
+    let members = ClusterMembers::try_from(response).map_err(ReadError::Rejected)?;
+    Ok((state.release_headers(), Json(members)))
 }
 
 /// `GET /cluster/operations/active`: the operation in progress, with one
@@ -2689,70 +2767,6 @@ fn issue_identity(
             expiry: generated.access_token_expiry,
         }),
     }))
-}
-
-/// Try external auth callout for an HTTP password login and, on success,
-/// resolve the returned username to a pre-provisioned Iggy user.
-async fn try_external_auth_http_login(
-    state: &HttpInner,
-    username: &str,
-    password: &SecretString,
-    client_addr: &crate::http::ClientAddr,
-) -> Result<Json<IdentityInfo>, CustomError> {
-    use crate::external_auth::{
-        AccountRejection, Credentials, ExternalAuthRequest, HTTP_TRANSPORT, ValidatedDecision,
-        callout_external_auth,
-    };
-
-    let ext_config = &state.server_config.external_auth;
-    let client_address = client_addr.addr.to_string();
-    let connection_id = uuid::Uuid::now_v7().to_string();
-    let ext_request = ExternalAuthRequest {
-        transport: HTTP_TRANSPORT,
-        client_address: &client_address,
-        connection_id: &connection_id,
-        credentials: Credentials::UsernamePassword { username, password },
-    };
-
-    let started_at_op = state.shard.plane.metadata().applied_frontier().get();
-    let decision = callout_external_auth(ext_config, ext_request)
-        .await
-        .map_err(|error| {
-            tracing::warn!(error = %error, "external auth callout failed");
-            if error.is_transient() {
-                IggyError::TransientNotAccepted
-            } else {
-                IggyError::InvalidCredentials
-            }
-        })?;
-
-    match decision {
-        ValidatedDecision::Allow {
-            username: ext_username,
-        } => {
-            let (user_id, credential) = state
-                .shard
-                .plane
-                .metadata()
-                .mux_stm
-                .users()
-                .read(|users| {
-                    crate::external_auth::resolve_username(users, &ext_username, started_at_op)
-                })
-                .map_err(|reason| match reason {
-                    AccountRejection::CredentialChanged => IggyError::TransientNotAccepted,
-                    AccountRejection::NotFound
-                    | AccountRejection::Root
-                    | AccountRejection::Inactive
-                    | AccountRejection::CriticalOptions => IggyError::InvalidCredentials,
-                })?;
-            issue_identity(state, user_id, &credential)
-        }
-        ValidatedDecision::Deny { reason } => {
-            tracing::warn!(reason = %reason, "external auth denied login");
-            Err(IggyError::InvalidCredentials.into())
-        }
-    }
 }
 
 #[cfg(test)]

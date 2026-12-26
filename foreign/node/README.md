@@ -473,6 +473,28 @@ await consumer.shutdown();
 - `toReadable()` takes the next message only when its own reader asks for it,
   and destroying it shuts the consumer down.
 
+### Geo consumers
+
+`client.geoConsumerGroup` reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers)
+and its shadow topics as one consumer. Each topic has its own group of the same
+name, with its own offsets. A message names its `origin`, and a `GeoReadError`
+the origin and the stream of the topic that failed.
+
+```typescript
+const consumer = await client.geoConsumerGroup({ name: 'billing', streamId: 'orders', topicId: 'payments' });
+try {
+  for await (const { origin, message, checkpoint } of consumer) {
+    await handle(origin, message);
+    await consumer.commit(checkpoint);
+  }
+} finally {
+  await consumer.shutdown();
+}
+```
+
+An error ends the iteration as for `client.consumerGroup`, and a new iteration
+reads on. `onError` also gets the failures of the search for shadow topics.
+
 ### Mutation recovery and limits
 
 Receipt access follows the server's [session and revocation policy](../../core/server/README.md#sessions-and-retry-receipts).

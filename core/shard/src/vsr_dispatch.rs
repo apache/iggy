@@ -25,7 +25,7 @@ use iggy_binary_protocol::{
     RequestStartViewHeader, StartViewChangeHeader, StartViewHeader,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use partitions::IggyPartition;
 use server_common::iobuf::Frozen;
@@ -197,6 +197,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                 group,
                 timestamp_monotonic,
                 target,
+                ..
             } => {
                 sender
                     .commit_reply(*view, *group, *timestamp_monotonic, *target)
@@ -254,6 +255,7 @@ where
                 // heartbeat advertises a view like the rest. Gated today only
                 // because its sole emitter rides the tick, which persists first.
                 | VsrAction::SendCommit { .. }
+                | VsrAction::SendCommitReply { .. }
         );
         debug_assert!(
             !advertises_view || !consensus.needs_superblock_persist(),
@@ -346,6 +348,14 @@ where
         if consensus.awaits_recovery_view() {
             let probe = consensus.storage_view_probe().into_generic().into_frozen();
             let awaited = consensus.recovery_view_awaited();
+            tracing::trace!(
+                target: "iggy.recovery",
+                namespace_raw = group,
+                replica = self.self_id,
+                view,
+                awaited,
+                "Sending recovery probe"
+            );
             for target in (0..self.replica_count).filter(|member| awaited & (1 << member) != 0) {
                 self.send(target, probe.clone()).await;
             }
@@ -374,16 +384,13 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
         let consensus = self.consensus;
-        if consensus.is_learner()
-            || !consensus.may_acknowledge()
-            || consensus.view_log_unproven()
-            || !consensus.history_certified()
-        {
+        if !consensus.sends_prepare_ok() {
             return;
         }
         let Some(journal) = journal else {
             return;
         };
+        stop_on_poisoned_journal(journal.handle());
         for op in from_op..=to_op {
             if !consensus.view_log_entry_proven(op) {
                 continue;
@@ -463,6 +470,7 @@ where
         let Some(journal) = journal else {
             return;
         };
+        stop_on_poisoned_journal(journal.handle());
         rebuild_pipeline_entries(
             consensus,
             self.self_id,

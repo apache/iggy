@@ -76,6 +76,11 @@ impl ShardMetrics {
             "1 while the message pump of this shard runs too late for the node to lead partitions",
             self.placement.pump_overloaded.clone(),
         );
+        registry.register(
+            "pump_tick_duration_seconds",
+            "time spent running a consensus tick before rearming the pump timer",
+            self.pump_tick_duration.clone(),
+        );
         self.register_cache_reads(registry);
         self.register_remote_reads(registry);
         self.register_object_store(registry);
@@ -183,8 +188,18 @@ impl ShardMetrics {
         );
         registry.register(
             "partition_transfer_refusals",
-            "partition state transfers refused by the serving peer",
+            "transient peer refusals and local rejections of stale partition transfer offers",
             self.partition_transfer_refusals_total.clone(),
+        );
+        registry.register(
+            "partition_transfer_slot_deferrals",
+            "partition transfer requests deferred by receiver capacity or the per-source limit",
+            self.partition_transfer_slot_deferrals.clone(),
+        );
+        registry.register(
+            "partition_retention_removals",
+            "logical segment removals by retention or DeleteSegments, including failed file cleanup",
+            self.partition_retention_removals.clone(),
         );
         registry.register(
             "partition_applied_divergences",
@@ -262,7 +277,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partitions_awaiting_load",
-            "partitions this shard has yet to load, or -1 until its inventory is known. Wait for \
+            "assigned copies awaiting mount, including refused copies and rebuilds, or -1 until the inventory is known. Wait for \
              zero on every node, together with partitions_storage_recovering",
             self.partitions_awaiting_load.clone(),
         );
@@ -276,6 +291,16 @@ impl ShardMetrics {
             "backups whose heartbeat timer fired and whose vote waits for the per-shard view \
              change limits; non-zero while a failover is paced",
             self.partition_view_change_votes_held.clone(),
+        );
+        registry.register(
+            "partition_view_change_votes_held_by_sweep",
+            "heartbeat votes waiting for a turn in the per-sweep vote budget",
+            self.partition_view_change_votes_held_by_sweep.clone(),
+        );
+        registry.register(
+            "partition_view_change_votes_held_by_inflight",
+            "heartbeat votes waiting for an in-flight view change to finish",
+            self.partition_view_change_votes_held_by_inflight.clone(),
         );
         registry.register(
             "partitions_under_replicated",
@@ -335,9 +360,16 @@ impl ShardMetrics {
         );
         registry.register(
             "fresh_objects_proving",
-            "fresh objects of this replica past their grace period that its last sweep kept \
-             for the proof rows of batches no long-term segment holds yet",
+            "fresh objects this replica's last sweep kept for proof rows, pending remote \
+             coverage, the grace period after a move or failed reads, including unreadable \
+             objects counted by fresh_objects_unreadable",
             self.fresh_objects_proving.clone(),
+        );
+        registry.register(
+            "fresh_objects_unreadable",
+            "fresh objects of this replica kept across sweeps because their index could not be \
+             read while remote partitions exist",
+            self.fresh_objects_unreadable.clone(),
         );
         registry.register(
             "fresh_listings_truncated",

@@ -44,6 +44,7 @@ use iggy_binary_protocol::requests::streams::{CreateStreamRequest, UpdateStreamR
 use iggy_binary_protocol::requests::topics::{CreateTopicRequest, UpdateTopicResolvedRequest};
 use iggy_binary_protocol::{PrepareHeader, WireOptions};
 use iggy_common::{Durability, IggyByteSize, TopicCreateOptions, TopicReadCache, TopicType};
+use server_common::sharding::IggyNamespace;
 
 const PEER: &str = "dc-b";
 const PEER_CLUSTER: u128 = 0x0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b;
@@ -121,6 +122,8 @@ fn adoption(stream_id: u32, partitions: u32) -> ShadowTopicRequest {
         }),
         retention: RETENTION,
         geo_mode: GeoMode::Geo,
+        origin_tiers: false,
+        published: false,
     }
 }
 
@@ -612,8 +615,36 @@ fn given_each_kind_when_encoded_should_decode_to_the_same_request() {
         ShadowTopicRequest::FollowSuccessor {
             source: source(),
             successor: SUCCESSOR_CLUSTER,
+            restored_revision: None,
+        },
+        ShadowTopicRequest::FollowSuccessor {
+            source: source(),
+            successor: SUCCESSOR_CLUSTER,
+            restored_revision: Some(7),
         },
         geo_mode_of(4, GeoMode::GeoTiered),
+        ShadowTopicRequest::StartTiering {
+            target: target(4),
+            here: true,
+            published: true,
+        },
+        ShadowTopicRequest::StartTiering {
+            target: target(4),
+            here: true,
+            published: false,
+        },
+        ShadowTopicRequest::StartTiering {
+            target: target(4),
+            here: false,
+            published: false,
+        },
+        ShadowTopicRequest::ProveTopics {
+            source: source(),
+            topics: vec![proven(4), proven(5)],
+        },
+        ShadowTopicRequest::FinishRecovery {
+            source: retired_source(),
+        },
     ];
     for request in requests {
         let bytes = request.to_bytes();
@@ -668,6 +699,8 @@ fn given_each_geo_mode_when_encoding_an_adoption_should_write_its_own_code() {
             create,
             retention,
             geo_mode,
+            origin_tiers: false,
+            published: false,
         };
         let bytes = request.to_bytes();
 
@@ -720,6 +753,10 @@ fn given_a_peer_topic_when_adopted_should_keep_its_topic_and_partition_ids() {
             deleted_at: None,
             retention: RETENTION,
             geo_mode: GeoMode::Geo,
+            origin_tiers: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         })
     );
     let ids: Vec<usize> = topic
@@ -773,6 +810,8 @@ fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored
             }),
             retention: RETENTION,
             geo_mode,
+            origin_tiers: false,
+            published: false,
         };
         assert_eq!(apply(&mut inner, 2, &adopt).code, 0);
 
@@ -799,6 +838,311 @@ fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored
     }
 }
 
+#[test]
+fn given_a_start_of_tiering_when_it_has_an_unknown_flag_should_refuse_to_decode_it() {
+    let request = ShadowTopicRequest::StartTiering {
+        target: target(4),
+        here: true,
+        published: false,
+    };
+    let mut bytes = request.to_bytes().to_vec();
+    *bytes.last_mut().unwrap() = 4;
+    assert!(ShadowTopicRequest::decode_from(&bytes).is_err());
+}
+
+/// An adoption of a `geo_link` topic that names its tiering as `tiered`, or
+/// not at all.
+fn linked_adoption(stream_id: u32, tiered: Option<bool>) -> ShadowTopicRequest {
+    let mut request = adoption_in(stream_id, GeoMode::GeoLink);
+    let ShadowTopicRequest::AdoptTopic { create, .. } = &mut request else {
+        unreachable!()
+    };
+    create.request.options = TopicCreateOptions {
+        tiered_storage: tiered,
+        ..TopicCreateOptions::default()
+    }
+    .to_wire()
+    .unwrap();
+    request
+}
+
+/// The shadow topic of [`target`] as a proof names it.
+fn proven(stream_id: u32) -> ProvenTopic {
+    let target = target(stream_id);
+    ProvenTopic {
+        stream_id,
+        topic_id: target.topic_id,
+        created_revision: target.created_revision,
+    }
+}
+
+/// A shadow stream that holds the peer's `geo_link` topic, which tiers
+/// nowhere.
+fn linked_shadowed() -> (StreamsInner, u32) {
+    let mut inner = StreamsInner::new();
+    let create = ShadowTopicRequest::CreateStream {
+        source: source(),
+        name: name(SHADOW_NAME),
+    };
+    assert_eq!(apply(&mut inner, 1, &create).code, 0);
+    let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
+    let adopt = linked_adoption(stream_id, Some(false));
+    assert_eq!(apply(&mut inner, 2, &adopt).code, 0);
+    (inner, stream_id)
+}
+
+fn linked_topic(inner: &StreamsInner, stream_id: u32) -> &Topic {
+    &inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
+}
+
+/// The log can hold adoptions from when every `geo_link` topic tiered.
+#[test]
+fn given_an_adoption_of_a_geo_link_topic_when_it_names_no_tiering_should_tier_and_else_do_as_named()
+{
+    for (named, tiers) in [(None, true), (Some(false), false), (Some(true), true)] {
+        let mut inner = StreamsInner::new();
+        let create = ShadowTopicRequest::CreateStream {
+            source: source(),
+            name: name(SHADOW_NAME),
+        };
+        assert_eq!(apply(&mut inner, 1, &create).code, 0);
+        let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
+
+        let adopt = linked_adoption(stream_id, named);
+        assert_eq!(apply(&mut inner, 2, &adopt).code, 0);
+
+        let topic = linked_topic(&inner, stream_id);
+        assert_eq!(topic.resolved.tiered_storage, tiers, "{named:?}");
+        assert_eq!(topic.origin_tiers(), tiers, "{named:?}");
+        let ShadowTopicRequest::AdoptTopic { create, .. } = adopt else {
+            unreachable!()
+        };
+        let explicit = topic
+            .options
+            .get(&HeaderKey::from(OptionKey::TieredStorage))
+            .is_some_and(|option| option.explicit);
+        assert_eq!(explicit, named.is_some(), "{named:?}");
+        assert_eq!(create.derived_options, WireOptions::empty());
+    }
+}
+
+/// One operation records where the topic tiers, so a primary that fails
+/// right after it leaves nothing to record.
+#[test]
+fn given_an_adoption_of_a_topic_that_tiers_in_the_peer_alone_when_round_tripped_should_record_it() {
+    let mut inner = StreamsInner::new();
+    let create = ShadowTopicRequest::CreateStream {
+        source: source(),
+        name: name(SHADOW_NAME),
+    };
+    assert_eq!(apply(&mut inner, 1, &create).code, 0);
+    let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
+    let mut adopt = linked_adoption(stream_id, Some(false));
+    if let ShadowTopicRequest::AdoptTopic {
+        origin_tiers,
+        published,
+        ..
+    } = &mut adopt
+    {
+        *origin_tiers = true;
+        *published = true;
+    }
+
+    let decoded = ShadowTopicRequest::decode_from(&adopt.to_bytes()).unwrap();
+
+    assert_eq!(decoded, adopt);
+    assert_eq!(apply(&mut inner, 2, &decoded).code, 0);
+    let topic = linked_topic(&inner, stream_id);
+    assert!(topic.origin_tiers() && !topic.resolved.tiered_storage);
+    assert!(topic.shadow.unwrap().published);
+}
+
+#[test]
+fn given_more_proofs_than_a_frame_takes_when_fitted_should_keep_those_that_fit() {
+    let frame_limit = 4096;
+    let mut request = ShadowTopicRequest::ProveTopics {
+        source: source(),
+        topics: vec![proven(4); MAX_PROOFS_PER_REQUEST],
+    };
+    assert!(size_of::<PrepareHeader>() + request.encoded_size() > frame_limit);
+
+    assert!(request.fit_proofs_to_frame(frame_limit));
+
+    let size = size_of::<PrepareHeader>() + request.encoded_size();
+    assert!(
+        size <= frame_limit && size + TARGET_LEN > frame_limit,
+        "{size}"
+    );
+    assert!(!request.fit_proofs_to_frame(size_of::<PrepareHeader>()));
+}
+
+#[test]
+fn given_more_proofs_than_a_request_takes_when_decoding_should_refuse_them() {
+    let request = |count| {
+        ShadowTopicRequest::ProveTopics {
+            source: source(),
+            topics: vec![proven(4); count],
+        }
+        .to_bytes()
+    };
+
+    assert!(ShadowTopicRequest::decode_from(&request(MAX_PROOFS_PER_REQUEST)).is_ok());
+    assert!(ShadowTopicRequest::decode_from(&request(MAX_PROOFS_PER_REQUEST + 1)).is_err());
+}
+
+#[test]
+fn given_a_peer_that_tiers_when_this_cluster_cannot_should_record_it_and_start_later() {
+    let (mut inner, stream_id) = linked_shadowed();
+    let start = |here| ShadowTopicRequest::StartTiering {
+        target: target(stream_id),
+        here,
+        published: false,
+    };
+    let revision = inner.revision;
+
+    let recorded = apply(&mut inner, 3, &start(false));
+
+    assert_eq!((recorded.code, recorded.changes), (0, Vec::new()));
+    assert_eq!(inner.revision, revision, "no partition starts a chain");
+    let topic = linked_topic(&inner, stream_id);
+    assert!(topic.origin_tiers() && !topic.resolved.tiered_storage);
+
+    let started = apply(&mut inner, 4, &start(true));
+
+    assert_eq!((started.code, started.changes.len()), (0, 1));
+    assert!(linked_topic(&inner, stream_id).resolved.tiered_storage);
+}
+
+#[test]
+fn given_a_followed_successor_when_its_topic_is_unproven_should_pull_nothing_until_it_is_proven() {
+    let (mut inner, stream_id) = linked_shadowed();
+    let namespace = IggyNamespace::new(stream_id as usize, PEER_TOPIC as usize, 0);
+    let pulled = |inner: &StreamsInner| {
+        Streams::from(inner.clone())
+            .linked_shadow_source(namespace)
+            .map(|source| source.cluster_uid)
+    };
+    assert_eq!(pulled(&inner), Some(source().cluster_uid));
+    let follow = ShadowTopicRequest::FollowSuccessor {
+        source: source(),
+        successor: SUCCESSOR_CLUSTER,
+        restored_revision: Some(proven(stream_id).created_revision),
+    };
+
+    assert_eq!(apply(&mut inner, 3, &follow).code, 0);
+
+    assert_eq!(pulled(&inner), None);
+    let snapshot = Streams::from(inner).to_snapshot();
+    let mut inner = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
+    let shadow = linked_topic(&inner, stream_id).shadow.unwrap();
+    assert!(shadow.is_unproven(), "a new primary knows it as well");
+
+    let prove = |cluster_uid, created_revision| ShadowTopicRequest::ProveTopics {
+        source: ShadowStream {
+            cluster_uid,
+            stream_id: 0,
+            ..source()
+        },
+        topics: vec![
+            proven(stream_id + 1),
+            ProvenTopic {
+                created_revision,
+                ..proven(stream_id)
+            },
+        ],
+    };
+    let revision = proven(stream_id).created_revision;
+    for other in [
+        prove(source().cluster_uid, revision),
+        prove(SUCCESSOR_CLUSTER, revision + 1),
+    ] {
+        assert_eq!(apply(&mut inner, 4, &other).code, 0);
+        assert_eq!(pulled(&inner), None, "{other:?}");
+    }
+    for op in [5, 6] {
+        let proof = prove(SUCCESSOR_CLUSTER, revision);
+        assert_eq!(apply(&mut inner, op, &proof).code, 0);
+        assert_eq!(pulled(&inner), Some(SUCCESSOR_CLUSTER));
+    }
+}
+
+#[test]
+fn given_a_recovery_that_restored_nothing_when_it_finishes_should_name_its_predecessor_and_pass_every_revision()
+ {
+    let finish = ShadowTopicRequest::FinishRecovery {
+        source: retired_source(),
+    };
+    let mut inner = StreamsInner::new();
+    let before = IggyTimestamp::now().as_micros();
+
+    assert_eq!(apply(&mut inner, 1, &finish).code, 0);
+
+    assert!(inner.predecessors.contains(&retired_source().cluster_uid));
+    assert!(inner.revision >= before);
+    let revision = inner.revision;
+    assert_eq!(apply(&mut inner, 2, &finish).code, 0);
+    assert_eq!(inner.revision, revision, "a repeated one changes nothing");
+}
+
+#[test]
+fn given_restored_topics_when_the_recovery_is_not_finished_should_name_no_predecessor_yet() {
+    let mut inner = restored_stream();
+    assert_eq!(
+        apply(&mut inner, 2, &restoration(RETIRED_REVISION, 2)).code,
+        0
+    );
+    assert!(inner.predecessors.is_empty());
+
+    let finish = ShadowTopicRequest::FinishRecovery {
+        source: retired_source(),
+    };
+    assert_eq!(apply(&mut inner, 3, &finish).code, 0);
+    assert_eq!(
+        inner.predecessors,
+        BTreeSet::from([retired_source().cluster_uid])
+    );
+    let restored = inner.restored_revision.unwrap();
+    assert!(restored >= RETIRED_REVISION && restored < inner.revision);
+    let snapshot = Streams::from(inner).to_snapshot();
+    assert_eq!(snapshot.restored_revision, Some(restored));
+    let inner = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
+    assert_eq!(inner.restored_revision, Some(restored));
+}
+
+#[test]
+fn given_a_linked_shadow_when_truncated_should_accept_retention_and_refuse_a_client() {
+    let (mut inner, stream_id) = linked_shadowed();
+    let incarnation = linked_topic(&inner, stream_id).partitions[0].created_revision;
+    let truncate = |up_to_offset| TruncatePartitionRequest {
+        stream_id: wire_id(stream_id),
+        topic_id: wire_id(PEER_TOPIC),
+        partition_id: 0,
+        up_to_offset,
+        expected_history: Some(incarnation),
+    };
+    let watermark =
+        |inner: &StreamsInner| linked_topic(inner, stream_id).partitions[0].delete_watermark();
+
+    inner.apply_context.client_id = 7;
+    assert_eq!(apply(&mut inner, 3, &truncate(10)).code, read_only());
+    assert_eq!(watermark(&inner), None);
+
+    inner.apply_context.client_id = consensus::RESERVED_CLIENT_ID;
+    assert_eq!(apply(&mut inner, 4, &truncate(0)).code, 0);
+    assert_eq!(watermark(&inner), Some(0), "offset 0 alone was removed");
+    let snapshot = Streams::from(inner).to_snapshot();
+    let mut inner = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
+    assert_eq!(watermark(&inner), Some(0), "restored");
+
+    inner.apply_context.client_id = consensus::RESERVED_CLIENT_ID;
+    assert_eq!(apply(&mut inner, 5, &truncate(10)).code, 0);
+    assert_eq!(watermark(&inner), Some(10));
+    assert!(
+        !linked_topic(&inner, stream_id).partitions[0].first_offset_deleted,
+        "a watermark above zero says it alone"
+    );
+}
+
 fn adoption_in(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
     let ShadowTopicRequest::AdoptTopic {
         target,
@@ -814,6 +1158,8 @@ fn adoption_in(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
         create,
         retention,
         geo_mode,
+        origin_tiers: false,
+        published: false,
     }
 }
 
@@ -836,8 +1182,7 @@ fn given_an_adoption_in_each_mode_when_encoded_should_decode_to_the_same_mode_an
 }
 
 #[test]
-fn given_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_delete_its_objects()
-{
+fn given_a_geo_link_topic_when_adopted_should_keep_a_log_of_its_own_and_tier_it_once_told() {
     let mut inner = StreamsInner::new();
     let create = ShadowTopicRequest::CreateStream {
         source: source(),
@@ -846,40 +1191,74 @@ fn given_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_d
     assert_eq!(apply(&mut inner, 1, &create).code, 0);
     let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
     assert_eq!(
-        apply(&mut inner, 2, &adoption_in(stream_id, GeoMode::GeoLink)).code,
+        apply(&mut inner, 2, &linked_adoption(stream_id, Some(false))).code,
         0
     );
 
-    let check = |topic: &Topic, case: &str| {
+    let check = |topic: &Topic, tiered: bool, case: &str| {
         let shadow = topic.shadow.expect("the topic is a shadow topic");
         assert!(shadow.is_linked(), "{case}");
         assert!(!topic.is_geo(), "{case}: stored as a normal topic");
         assert!(!topic.skips_object_deletes(), "{case}");
-        assert!(topic.resolved.tiered_storage, "{case}");
+        assert_eq!(topic.resolved.tiered_storage, tiered, "{case}");
         let runtime = topic.resolved.runtime;
-        assert!(runtime.geo_link_shadow && runtime.tiered_storage, "{case}");
+        assert!(runtime.geo_link_shadow, "{case}");
+        assert_eq!(runtime.tiered_storage, tiered, "{case}");
         assert!(!runtime.geo_link_origin && !runtime.geo_topic, "{case}");
         assert!(!runtime.places_batches, "{case}");
         assert!(!runtime.awaits_topic_object(), "{case}");
         assert_eq!(runtime.durability, Durability::Persisted, "{case}");
         assert_eq!(
-            TopicCreateOptions::from_resource_options(&topic.options).tiered_storage,
-            Some(true),
+            TopicCreateOptions::from_resource_options(&topic.options)
+                .tiered_storage
+                .unwrap_or_default(),
+            tiered,
             "{case}: a read reports what the partitions run with"
         );
     };
     check(
         &inner.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        false,
         "applied",
     );
+    let start = ShadowTopicRequest::StartTiering {
+        target: target(stream_id),
+        here: true,
+        published: false,
+    };
+    let revision = inner.revision;
+    let started = apply(&mut inner, 3, &start);
+    assert_eq!((started.code, started.changes.len()), (0, 1));
+    assert_ne!(inner.revision, revision, "each node enables its partitions");
+    check(
+        &inner.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        true,
+        "started",
+    );
+    let revision = inner.revision;
+    let again = apply(&mut inner, 4, &start);
+    assert_eq!((again.code, again.changes), (0, Vec::new()));
+    assert_eq!(inner.revision, revision);
     let snapshot = Streams::from(inner).to_snapshot();
     let restored = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
     check(
         &restored.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        true,
         "restored",
     );
 
-    let (inner, stream_id) = shadowed();
+    // A shadow topic that reads its peer's store has nothing to tier.
+    let (mut inner, stream_id) = shadowed();
+    let refused = apply(
+        &mut inner,
+        4,
+        &ShadowTopicRequest::StartTiering {
+            target: target(stream_id),
+            here: true,
+            published: false,
+        },
+    );
+    assert_eq!((refused.code, refused.changes), (0, Vec::new()));
     let followed = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
     assert!(!followed.shadow.unwrap().is_linked());
     assert!(followed.skips_object_deletes());
@@ -895,6 +1274,7 @@ fn given_another_incarnation_when_adopted_should_wait_for_the_old_one() {
         create,
         retention,
         geo_mode,
+        ..
     } = adoption(stream_id, 2)
     else {
         unreachable!()
@@ -909,6 +1289,8 @@ fn given_another_incarnation_when_adopted_should_wait_for_the_old_one() {
             create,
             retention,
             geo_mode,
+            origin_tiers: false,
+            published: false,
         },
     );
 
@@ -1264,6 +1646,186 @@ fn given_a_retired_origin_when_restored_from_a_snapshot_should_keep_it() {
     let restored = Streams::from_snapshot(streams.to_snapshot()).unwrap();
 
     assert_eq!(restored.retired_origins(), retired);
+}
+
+#[test]
+fn given_a_retired_origin_when_late_shadow_follow_ops_apply_should_refuse_them() {
+    let (mut inner, stream_id) = shadowed();
+    assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
+
+    let mut adopt = adoption(stream_id, 2);
+    if let ShadowTopicRequest::AdoptTopic { target, create, .. } = &mut adopt {
+        target.topic_id += 1;
+        target.created_revision += 1;
+        create.request.name = name("late-topic");
+    }
+    let missing = ShadowTopicResult::TopicNotFound;
+    let refused = [
+        (
+            "CreateStream",
+            ShadowTopicRequest::CreateStream {
+                source: ShadowStream {
+                    stream_id: PEER_STREAM + 1,
+                    ..source()
+                },
+                name: name("__shadow_dc-b_extra"),
+            },
+            ShadowTopicResult::StreamNotFound,
+        ),
+        (
+            "RenameStream",
+            ShadowTopicRequest::RenameStream {
+                stream_id,
+                source: source(),
+                name: name("__shadow_dc-b_renamed"),
+            },
+            ShadowTopicResult::StreamNotFound,
+        ),
+        ("AdoptTopic", adopt, missing),
+        (
+            "SetReadCache",
+            read_cache_of(stream_id, Some(MIB), None),
+            missing,
+        ),
+        ("AddPartitions", growth(stream_id, 3, 2), missing),
+        (
+            "SetGeoMode",
+            geo_mode_of(stream_id, GeoMode::GeoTiered),
+            missing,
+        ),
+        (
+            "StartTiering",
+            ShadowTopicRequest::StartTiering {
+                target: target(stream_id),
+                here: true,
+                published: true,
+            },
+            missing,
+        ),
+        (
+            "FollowSuccessor",
+            ShadowTopicRequest::FollowSuccessor {
+                source: source(),
+                successor: PEER_CLUSTER + 1,
+                restored_revision: None,
+            },
+            ShadowTopicResult::StreamNotFound,
+        ),
+        (
+            "DetachTopic",
+            ShadowTopicRequest::DetachTopic {
+                target: target(stream_id),
+                deleted_at: 999,
+            },
+            ShadowTopicResult::TopicNotFound,
+        ),
+        (
+            "ProveTopics",
+            ShadowTopicRequest::ProveTopics {
+                source: source(),
+                topics: vec![ProvenTopic {
+                    stream_id,
+                    topic_id: PEER_TOPIC,
+                    created_revision: PEER_REVISION,
+                }],
+            },
+            ShadowTopicResult::TopicNotFound,
+        ),
+    ];
+    for (index, (label, request, expected)) in refused.into_iter().enumerate() {
+        inner.shadow_write = index % 2 == 0;
+        let reply = apply(&mut inner, 5 + index as u64, &request);
+        assert_eq!(reply.code, u32::from(expected), "late {label}");
+        assert_eq!(reply.changes, Vec::new(), "late {label}");
+        assert_eq!(inner.shadow_write, index % 2 == 0, "late {label}");
+    }
+    assert!(
+        inner.items[stream_id as usize]
+            .topics
+            .get((PEER_TOPIC + 1) as usize)
+            .is_none()
+    );
+    assert!(
+        !inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
+            .shadow
+            .unwrap()
+            .is_detached()
+    );
+}
+
+#[test]
+fn given_a_retired_origin_when_replaying_a_pre_revision_22_adoption_should_preserve_the_original_commit()
+ {
+    let (mut inner, stream_id) = shadowed();
+    assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
+
+    let mut adopt = adoption(stream_id, 2);
+    if let ShadowTopicRequest::AdoptTopic { target, create, .. } = &mut adopt {
+        target.topic_id += 1;
+        target.created_revision += 1;
+        create.request.name = name("legacy-late-topic");
+    }
+    let mut legacy_bytes = adopt.to_bytes().to_vec();
+    assert_ne!(legacy_bytes[0] & 0x80, 0, "new adoption carries guard bit");
+    legacy_bytes[0] &= !0x80;
+    let decoded = ShadowTopicRequest::decode_from(&legacy_bytes).expect("legacy entry decodes");
+    assert_eq!(decoded.to_bytes().as_ref(), legacy_bytes.as_slice());
+
+    let reply = apply(&mut inner, 5, &decoded);
+    assert_eq!(reply.code, 0, "legacy replay preserves committed adoption");
+    assert!(
+        inner.items[stream_id as usize]
+            .topics
+            .get((PEER_TOPIC + 1) as usize)
+            .is_some()
+    );
+}
+
+#[test]
+fn given_a_retired_origin_when_cleanup_remove_ops_apply_should_allow_them() {
+    let (mut inner, stream_id) = shadowed();
+    let empty_source = ShadowStream {
+        stream_id: PEER_STREAM + 2,
+        ..source()
+    };
+    let empty_stream = ShadowTopicRequest::CreateStream {
+        source: empty_source.clone(),
+        name: name("__shadow_dc-b_empty"),
+    };
+    assert_eq!(apply(&mut inner, 3, &empty_stream).code, 0);
+    let empty_stream_id = inner
+        .items
+        .iter()
+        .find(|(_, stream)| stream.shadow.as_ref() == Some(&empty_source))
+        .map(|(id, _)| u32::try_from(id).unwrap())
+        .unwrap();
+    assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
+
+    assert_eq!(
+        apply(
+            &mut inner,
+            5,
+            &ShadowTopicRequest::RemoveTopic {
+                target: target(stream_id),
+            },
+        )
+        .code,
+        0,
+        "cleanup RemoveTopic must remain allowed after retirement"
+    );
+    assert_eq!(
+        apply(
+            &mut inner,
+            6,
+            &ShadowTopicRequest::RemoveStream {
+                stream_id: empty_stream_id,
+                source: empty_source,
+            },
+        )
+        .code,
+        0,
+        "cleanup RemoveStream must remain allowed after retirement"
+    );
 }
 
 #[test]
@@ -1902,6 +2464,7 @@ fn follow(predecessor: u128, successor: u128) -> ShadowTopicRequest {
             ..source()
         },
         successor,
+        restored_revision: None,
     }
 }
 

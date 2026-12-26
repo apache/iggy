@@ -944,10 +944,58 @@ async fn given_a_producer_table_when_a_replica_transfers_should_hold_it() {
         .unwrap();
 
     assert_eq!(receiver.producer_entries(), origin.producer_entries());
+    assert!(receiver.stats.has_producers());
     assert_eq!(
         receiver
             .producers
             .admit(BatchProducer::new(7, 2, 0).unwrap(), 3, &[]),
         ProducerAdmission::Duplicate { base_offset: 0 }
     );
+}
+
+/// The first donor dies with one artifact staged and the next one half
+/// pulled. The receiver falls back to a full transfer from another replica:
+/// it reuses the staged artifact only because it matches, keeps nothing of
+/// the half pull, and installs exactly the log and offsets of the source.
+#[compio::test]
+async fn given_a_donor_that_died_mid_pull_when_another_replica_serves_the_transfer_should_install_exactly_the_source()
+ {
+    let records = segment_records(ORIGIN_OPS);
+    let (_dead_directory, dead) = Box::pin(partition_with_sealed_segments(&records)).await;
+    let mut dead = Box::new(dead);
+    let (_live_directory, live) = Box::pin(partition_with_sealed_segments(&records)).await;
+    let mut live = Box::new(live);
+    let dead_offer = Box::pin(serve_offer(&mut dead)).await;
+    let live_offer = Box::pin(serve_offer(&mut live)).await;
+    assert_eq!(
+        dead_offer.manifest(),
+        live_offer.manifest(),
+        "both replicas hold the same committed history"
+    );
+    assert!(live_offer.segments.len() > 1);
+    let (directory, receiver) = Box::pin(partition_with_sealed_segments(&[])).await;
+    let mut receiver = Box::new(receiver);
+    let first = &dead_offer.segments[0];
+    let mut bytes = std::fs::read(&first.log_path).unwrap();
+    bytes.truncate(usize::try_from(first.entry.len).unwrap());
+    receiver
+        .spill_transfer_segment(&first.entry, bytes, None)
+        .await
+        .unwrap();
+    drop(dead);
+    assert_eq!(
+        receiver.consensus().commit_min(),
+        0,
+        "nothing of the dead pull is installed"
+    );
+
+    let adopted = Box::pin(install_offer_with_reuse(&mut receiver, &live_offer)).await;
+
+    assert_eq!(adopted, [0], "only the staged artifact is reused");
+    assert_eq!(
+        segment_file_bytes(directory.path()),
+        offered_segment_bytes(&live_offer)
+    );
+    assert_eq!(receiver.consensus().commit_min(), live_offer.commit_op);
+    assert_eq!(receiver.offset_frontier(), live.offset_frontier());
 }

@@ -326,13 +326,19 @@ LoginInfo IggyBlockingClient::Login(std::string username, std::string password) 
     });
 }
 
+LoginInfo IggyBlockingClient::LoginWithPersonalAccessToken(const std::string &token) {
+    return RethrowAsIggyException([this, &token](ffi::ErrorInfo &error_info) {
+        return LoginInfo::FromFfi(Handle()->login_with_personal_access_token(token, error_info));
+    });
+}
+
 void IggyBlockingClient::Logout() {
     RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->logout_user(error_info); });
 }
 
-UserInfoDetails IggyBlockingClient::GetUser(const Identifier &user) {
+std::optional<UserInfoDetails> IggyBlockingClient::GetUser(const Identifier &user) {
     return RethrowAsIggyException([this, &user](ffi::ErrorInfo &error_info) {
-        return UserInfoDetails::FromFfi(Handle()->get_user(user.ToFfi(), error_info));
+        return FoundOrNone(Handle()->get_user(user.ToFfi(), error_info), &UserInfoDetails::FromFfi);
     });
 }
 
@@ -737,19 +743,21 @@ void IggyBlockingClient::DeleteConsumerPosition(const Consumer &consumer,
     });
 }
 
-ConsumerOffsetInfo IggyBlockingClient::GetConsumerOffset(const Consumer &consumer,
-                                                         const Identifier &stream,
-                                                         const Identifier &topic,
-                                                         const std::optional<std::uint32_t> partition_id) {
+std::optional<ConsumerOffsetInfo> IggyBlockingClient::GetConsumerOffset(
+    const Consumer &consumer,
+    const Identifier &stream,
+    const Identifier &topic,
+    const std::optional<std::uint32_t> partition_id) {
     return RethrowAsIggyException([this, &consumer, &stream, &topic, partition_id](ffi::ErrorInfo &error_info) {
         constexpr auto unspecified_partition_id = std::numeric_limits<std::uint32_t>::max();
         if (partition_id == unspecified_partition_id) {
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        return ConsumerOffsetInfo::FromFfi(
+        return FoundOrNone(
             Handle()->get_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
-                                          std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info));
+                                          std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info),
+            &ConsumerOffsetInfo::FromFfi);
     });
 }
 
@@ -773,9 +781,9 @@ ClientInfoDetails IggyBlockingClient::GetMe() {
         [this](ffi::ErrorInfo &error_info) { return ClientInfoDetails::FromFfi(Handle()->get_me(error_info)); });
 }
 
-ClientInfoDetails IggyBlockingClient::GetClient(std::uint32_t client_id) {
+std::optional<ClientInfoDetails> IggyBlockingClient::GetClient(std::uint32_t client_id) {
     return RethrowAsIggyException([this, client_id](ffi::ErrorInfo &error_info) {
-        return ClientInfoDetails::FromFfi(Handle()->get_client(client_id, error_info));
+        return FoundOrNone(Handle()->get_client(client_id, error_info), &ClientInfoDetails::FromFfi);
     });
 }
 

@@ -407,7 +407,7 @@ async fn given_planned_primary_transfer_when_a_view_frame_arrives_should_preserv
         },
     );
     partition.defer_view_transition(server_common::MessageBag::StartView(message));
-    partition.cancel_primary_transfer();
+    partition.cancel_primary_transfer(crate::iggy_partition::TransferCancel::Requested);
     assert!(matches!(
         partition.transition,
         Some(PendingPartitionTransition::View { .. })
@@ -415,6 +415,48 @@ async fn given_planned_primary_transfer_when_a_view_frame_arrives_should_preserv
     assert!(matches!(partition.resume_io(&repair_config()).await,
         crate::PartitionIoStep::Transition(server_common::MessageBag::StartView(message))
         if message.header().view == 1));
+}
+
+/// A transfer would end the drain of a move early, and the next primary
+/// would start the staging of the move again. The move wins.
+#[compio::test]
+async fn given_a_move_drain_when_a_primary_transfer_is_granted_should_refuse_or_cancel_it() {
+    let (mut partition, _) = recording_partition_at(0, 3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    partition.begin_handover_drain(deadline);
+    assert!(!partition.defer_primary_transfer(primary_transfer_grant(&partition)));
+
+    partition.end_handover_drain();
+    assert!(partition.defer_primary_transfer(primary_transfer_grant(&partition)));
+    partition.begin_handover_drain(deadline);
+    let _: crate::PartitionIoStep = partition.resume_io(&repair_config()).await;
+    assert!(!partition.primary_transfer_pending());
+}
+
+/// The drain must not start for a grant the election would refuse, so the
+/// primary checks the same consensus proofs: a newer view, or a commit still
+/// short of the recovery barrier, each refuse the grant before any drain.
+#[compio::test]
+async fn given_consensus_short_of_a_view_change_when_a_primary_transfer_is_granted_should_refuse_it()
+ {
+    for guard in ["ready", "newer view", "recovery barrier"] {
+        let (mut partition, _) = recording_partition_at(0, 3);
+        match guard {
+            "ready" => {}
+            "newer view" => partition
+                .consensus
+                .observe_newer_view(partition.consensus.view() + 1),
+            "recovery barrier" => partition
+                .consensus
+                .set_recovery_barrier(partition.consensus.commit_max() + 1),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            partition.defer_primary_transfer(primary_transfer_grant(&partition)),
+            guard == "ready",
+            "{guard}"
+        );
+    }
 }
 
 #[compio::test]
@@ -874,7 +916,10 @@ async fn given_an_index_sync_failure_when_installing_state_transfer_should_refus
 #[compio::test]
 async fn checkpoint_planning_and_capture_failures_fence_during_transfer_flush() {
     for fail_capture in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
         let (mut partition, _) = recording_partition();
+        // An in-memory partition can save receipts without planning file I/O.
+        partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
         partition.set_io_notifier(
             Rc::new(|_, _| {}),
             crate::largest_legal_job_charge().unwrap(),
@@ -890,6 +935,7 @@ async fn checkpoint_planning_and_capture_failures_fence_during_transfer_flush() 
             let crate::PartitionIoStep::Ready(plan) = step else {
                 panic!("receipt checkpoint must reach capture");
             };
+            partition.partition_dir = None;
             let Err(error) = partition.capture_io(plan, &config) else {
                 panic!("capture must fail without a partition directory");
             };
@@ -1185,6 +1231,7 @@ async fn given_busy_wal_when_primary_transfer_drains_should_fence_admission_and_
                     expected_view,
                     target: request.target,
                     expires_at,
+                    origin: crate::PrimaryTransferOrigin::Coordinator,
                 })
             );
             assert!(partition.transition.is_none());

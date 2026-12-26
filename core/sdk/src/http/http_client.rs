@@ -19,7 +19,7 @@ use crate::diagnostic_events::diagnostic_event_channel;
 use crate::driver::{DeferredLease, MAX_DEFERRED_REQUESTS, fetch_error_is_uncertain};
 use crate::http::http_transport::HttpTransport;
 use crate::prelude::{Client, HttpClientConfig, IggyError, NonZeroIggyDuration};
-use crate::vsr::LIFECYCLE_RETRY_MAX_INTERVAL;
+use crate::vsr::REFUSAL_RETRY_MAX_INTERVAL;
 use async_broadcast::{Receiver, Sender};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -32,6 +32,7 @@ use iggy_common::{
     IdentityInfo, PartitionContext, PollMessages, PolledMessages, PollingKind, TransportProtocol,
     UndecodedRecord, validate_api_url,
 };
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, RequestBuilder};
 use reqwest_retry::{
@@ -48,11 +49,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout_at};
 
-/// The first pause before a request refused with [`IggyError::LifecycleBusy`] is sent again.
-const LIFECYCLE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-/// No retry of a [`IggyError::LifecycleBusy`] refusal starts past this budget, which matches
-/// the time the binary transports wait for one reply.
-const LIFECYCLE_RETRY_DEADLINE: Duration = Duration::from_secs(30);
+/// The first pause before a request refused with [`IggyError::LifecycleBusy`] or
+/// [`IggyError::FreeSpaceReserveReached`] is sent again.
+const REFUSAL_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// No retry of a [`IggyError::LifecycleBusy`] or [`IggyError::FreeSpaceReserveReached`]
+/// refusal starts past this budget, which matches the time the binary transports wait for one
+/// reply.
+const REFUSAL_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
 /// The query key of [`iggy_common::PollMessages::auto_commit`].
 const AUTO_COMMIT_QUERY_KEY: &str = "auto_commit";
@@ -62,6 +65,9 @@ const MAX_JSON_EXPANSION: usize = 16;
 /// The JSON of the largest record: a base64 payload, and its headers at the full expansion.
 const MAX_RECORD_JSON_SIZE: usize = MAX_MESSAGE_PAYLOAD_SIZE.div_ceil(3) * 4
     + (MAX_RECORD_SIZE - MAX_MESSAGE_PAYLOAD_SIZE) * MAX_JSON_EXPANSION;
+
+/// The largest body of a 507 that a write reads. The server's refusal is a short object.
+const MAX_REFUSAL_BODY_SIZE: usize = 4096;
 
 /// The first local operation id. Binary request ids also start at 1, because request 0
 /// registers the session, so no transport reports operation 0.
@@ -172,9 +178,8 @@ impl HttpTransport for HttpClient {
         path: &str,
         payload: &T,
     ) -> Result<Response, IggyError> {
-        let url = self.get_url(path)?;
-        self.fail_if_not_authenticated(path).await?;
-        self.execute(Method::POST, url, true, |request| request.json(payload))
+        let body = json_body(payload)?;
+        self.execute_with_json_body(Method::POST, path, body, refusal_retry_deadline())
             .await
     }
 
@@ -184,9 +189,8 @@ impl HttpTransport for HttpClient {
         path: &str,
         payload: &T,
     ) -> Result<Response, IggyError> {
-        let url = self.get_url(path)?;
-        self.fail_if_not_authenticated(path).await?;
-        self.execute(Method::PUT, url, true, |request| request.json(payload))
+        let body = json_body(payload)?;
+        self.execute_with_json_body(Method::PUT, path, body, refusal_retry_deadline())
             .await
     }
 
@@ -317,7 +321,7 @@ impl HttpClient {
         self.fail_if_not_authenticated(path)
             .await
             .map_err(DecodeError::without_record)?;
-        let mut retry_interval = LIFECYCLE_RETRY_INTERVAL;
+        let mut retry_interval = REFUSAL_RETRY_INTERVAL;
         loop {
             // Another call can block the partition during the lane wait or a retry pause.
             if progress {
@@ -382,7 +386,7 @@ impl HttpClient {
                 return Err(DecodeError::without_record(error));
             }
             sleep(retry_interval).await;
-            retry_interval = (retry_interval * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL);
+            retry_interval = (retry_interval * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
         }
     }
 
@@ -620,10 +624,13 @@ impl HttpClient {
         Ok(identity_info)
     }
 
-    /// Sends one request. Each [`IggyError::LifecycleBusy`] refusal commits, so the request is
-    /// sent again as a new one after a pause that doubles up to [`LIFECYCLE_RETRY_MAX_INTERVAL`],
-    /// until a retry would start past [`LIFECYCLE_RETRY_DEADLINE`]. A write whose outcome is
-    /// unknown is never sent again and fails with [`IggyError::TransientNotCommitted`]. The
+    /// Sends one request. Each [`IggyError::LifecycleBusy`] refusal, and each 507 that carries
+    /// [`IggyError::FreeSpaceReserveReached`], proves that nothing was applied, so the request is
+    /// sent again as a new one after a pause that doubles up to [`REFUSAL_RETRY_MAX_INTERVAL`],
+    /// until a retry would start past [`REFUSAL_RETRY_BUDGET`]. A write whose outcome is
+    /// unknown is never sent again and fails with [`IggyError::TransientNotCommitted`], and so
+    /// does a write answered with a 507 that is not the server's, as a proxy can send, or whose
+    /// body does not arrive whole within the deadline and [`MAX_REFUSAL_BODY_SIZE`]. The
     /// caller marks a write with `may_commit`, because a poll with `auto_commit` is a GET that
     /// writes.
     async fn execute<F>(
@@ -636,8 +643,42 @@ impl HttpClient {
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
     {
-        self.execute_with(method, url, may_commit, decorate, Self::handle_response)
-            .await
+        self.execute_with(
+            method,
+            url,
+            may_commit,
+            decorate,
+            Self::handle_response,
+            refusal_retry_deadline(),
+        )
+        .await
+    }
+
+    /// [`Self::execute`] for a write with the JSON `body` from [`json_body`], which all attempts
+    /// share. No retry of a refusal starts past `deadline`, so requests of one call can share a
+    /// budget.
+    pub(super) async fn execute_with_json_body(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        deadline: Instant,
+    ) -> Result<Response, IggyError> {
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            method,
+            url,
+            true,
+            |request| {
+                request
+                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                    .body(body.clone())
+            },
+            Self::handle_response,
+            deadline,
+        )
+        .await
     }
 
     /// DELETE the session at `path`. Only the server's own unauthenticated refusal is
@@ -651,11 +692,13 @@ impl HttpClient {
             true,
             |request| request,
             Self::handle_session_response,
+            refusal_retry_deadline(),
         )
         .await
     }
 
-    /// [`Self::execute`] with `handle` mapping each response.
+    /// [`Self::execute`] with `handle` mapping each response, and no retry of a refusal past
+    /// `deadline`. The resends of the middleware follow the retry count instead.
     async fn execute_with<F, H, R>(
         &self,
         method: Method,
@@ -663,6 +706,7 @@ impl HttpClient {
         may_commit: bool,
         decorate: F,
         handle: H,
+        deadline: Instant,
     ) -> Result<Response, IggyError>
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
@@ -671,8 +715,7 @@ impl HttpClient {
     {
         let outcome_unknown = Arc::new(AtomicBool::new(false));
         let client = self.retrying_client(may_commit, &outcome_unknown);
-        let deadline = Instant::now() + LIFECYCLE_RETRY_DEADLINE;
-        let mut pause = LIFECYCLE_RETRY_INTERVAL;
+        let mut pause = REFUSAL_RETRY_INTERVAL;
         loop {
             // The token is copied into the request, so no pause or slow reply holds its lock.
             let request = {
@@ -689,19 +732,42 @@ impl HttpClient {
                 return Err(IggyError::TransientNotCommitted);
             }
             let response = response.map_err(|_| IggyError::InvalidHttpRequest)?;
-            match handle(response).await {
-                Ok(response) => return Ok(response),
-                Err(IggyError::LifecycleBusy) if Instant::now() + pause < deadline => {
-                    sleep(pause).await;
-                    pause = (pause * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL);
+            let status = response.status();
+            // Only the server's refusal proves that a write answered with 507 committed nothing.
+            let error = if may_commit && status == StatusCode::INSUFFICIENT_STORAGE {
+                let body = refusal_body(response, deadline).await;
+                if !body.as_deref().is_some_and(is_free_space_refusal) {
+                    return Err(IggyError::TransientNotCommitted);
                 }
-                Err(error) => return Err(error),
+                IggyError::FreeSpaceReserveReached
+            } else {
+                match handle(response).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => error,
+                }
+            };
+            let retryable = matches!(
+                (status, &error),
+                (
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    IggyError::FreeSpaceReserveReached
+                ) | (_, IggyError::LifecycleBusy)
+            );
+            if !retryable || Instant::now() + pause >= deadline {
+                return Err(error);
             }
+            sleep(pause).await;
+            // The sleep can end late, and no retry starts past the deadline.
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
+            pause = (pause * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
         }
     }
 
     /// The retry middleware resends transient failures. It stops at an attempt of a write whose
-    /// outcome is unknown and reports it to `outcome_unknown`.
+    /// outcome is unknown and reports it to `outcome_unknown`, and at a 507 of a write, which
+    /// [`Self::execute_with`] tells apart by its body.
     fn retrying_client(
         &self,
         may_commit: bool,
@@ -777,6 +843,13 @@ impl HttpClient {
 #[derive(Debug, Serialize)]
 struct RefreshToken {
     token: String,
+}
+
+/// The fields of the server's error body that name its error.
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    id: u32,
+    code: Option<String>,
 }
 
 /// Why an attempt of a deferred poll returned no messages.
@@ -895,7 +968,18 @@ struct SafeResends {
 
 impl RetryableStrategy for SafeResends {
     fn handle(&self, result: &Result<Response, reqwest_middleware::Error>) -> Option<Retryable> {
-        if self.may_commit && may_have_committed(result) {
+        if !self.may_commit {
+            return DefaultRetryableStrategy.handle(result);
+        }
+        // The strategy sees no body, and only the body tells the server's refusal of a send
+        // from a proxy's 507, which can come after the server stored the write.
+        if result
+            .as_ref()
+            .is_ok_and(|response| response.status() == StatusCode::INSUFFICIENT_STORAGE)
+        {
+            return Some(Retryable::Fatal);
+        }
+        if may_have_committed(result) {
             self.outcome_unknown.store(true, Ordering::Relaxed);
             return Some(Retryable::Fatal);
         }
@@ -927,14 +1011,27 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
         .max(MAX_RECORD_JSON_SIZE)
 }
 
+/// When the [`REFUSAL_RETRY_BUDGET`] of a request that starts now ends.
+pub(super) fn refusal_retry_deadline() -> Instant {
+    Instant::now() + REFUSAL_RETRY_BUDGET
+}
+
+/// The JSON body of a write.
+pub(super) fn json_body<T: Serialize + ?Sized>(payload: &T) -> Result<Bytes, IggyError> {
+    serde_json::to_vec(payload)
+        .map(Bytes::from)
+        .map_err(|_| IggyError::InvalidHttpRequest)
+}
+
 /// Decodes the refusals the client acts on: a producer never repeats `RequestTooOld`, a send
 /// refreshes its context once on `HistoryUnavailable`, `LifecycleBusy` is retried,
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
 /// poll refused for its byte limit returns `InvalidSizeBytes`, and a topic refused for a factor
 /// above the node count returns `InvalidReplicationFactor`, and a read of tiered data that the
-/// object store refused for good returns `TieredReadFailed`. The cluster membership
-/// refusals also preserve their binary error IDs. A recognized ID takes precedence over
-/// HTTP status 401, 403 or 404.
+/// object store refused for good returns `TieredReadFailed`, as over the binary transports. The
+/// cluster membership refusals also preserve their binary error IDs. A recognized ID takes
+/// precedence over HTTP status 401, 403 or 404. `FreeSpaceReserveReached` is not one of them,
+/// because only the server's 507 proves that the partition committed nothing of a write.
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [
@@ -950,6 +1047,13 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterRevisionChanged,
         IggyError::ClusterRequestMismatch,
         IggyError::ClusterOperationActive,
+        IggyError::ClusterMigrated,
+        IggyError::ClusterImportClosed,
+        IggyError::ClusterMigrationProducerState,
+        IggyError::ClusterMigrationUnsupportedProfile,
+        IggyError::ClusterImportNotEmpty,
+        IggyError::ClusterMigrationReceiptMismatch,
+        IggyError::ClusterImportSignatureInvalid,
         IggyError::ClusterOperationNotFound,
         IggyError::ClusterNodeConflict,
         IggyError::ClusterHistoryFull,
@@ -975,6 +1079,9 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterMoveTargetNotMetadataVoter,
         IggyError::ClusterNodeHoldsCopies,
         IggyError::ClusterVoterCertificateUnpinned,
+        IggyError::ClusterMetadataQuorumUnavailable,
+        IggyError::ClusterCutCommitted,
+        IggyError::ClusterMetadataVoterRemoved,
         IggyError::ClusterStoreClaimHeld,
         IggyError::ClusterStoreObjectsHeld,
         IggyError::ClusterActivationRequiresAuth,
@@ -988,13 +1095,39 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
 
 /// The id of the error that the server rendered into an error body.
 fn error_id(body: &str) -> Option<u32> {
-    #[derive(Deserialize)]
-    struct ErrorId {
-        id: u32,
+    error_body(body).map(|error| error.id)
+}
+
+/// Whether `body` is the server's refusal below the free-space reserve: its `id` and its `code`
+/// both name [`IggyError::FreeSpaceReserveReached`].
+fn is_free_space_refusal(body: &str) -> bool {
+    let refusal = IggyError::FreeSpaceReserveReached;
+    error_body(body).is_some_and(|error| {
+        error.id == refusal.as_code() && error.code.as_deref() == Some(refusal.as_string())
+    })
+}
+
+/// The fields of an error body that name the error. Only an object is one, because a derived
+/// struct also takes its fields from the elements of an array. A field that appears twice makes
+/// the body no error body, so a client never acts on one of two ids.
+fn error_body(body: &str) -> Option<ErrorBody> {
+    if !body.trim_start().starts_with('{') {
+        return None;
     }
-    serde_json::from_str::<ErrorId>(body)
-        .ok()
-        .map(|error| error.id)
+    serde_json::from_str(body).ok()
+}
+
+/// The body of a 507 to a write, or `None` when it fails, ends past `deadline` or grows over
+/// [`MAX_REFUSAL_BODY_SIZE`].
+async fn refusal_body(mut response: Response, deadline: Instant) -> Option<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = timeout_at(deadline, response.chunk()).await.ok()?.ok()? {
+        if chunk.len() > MAX_REFUSAL_BODY_SIZE.saturating_sub(body.len()) {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).ok()
 }
 
 /// Unit tests for `HttpClient`.
@@ -1064,7 +1197,7 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert_eq!(
             pauses(&requests),
-            [LIFECYCLE_RETRY_INTERVAL, LIFECYCLE_RETRY_INTERVAL * 2]
+            [REFUSAL_RETRY_INTERVAL, REFUSAL_RETRY_INTERVAL * 2]
         );
     }
 
@@ -1082,8 +1215,8 @@ mod tests {
         assert!(matches!(busy, Err(IggyError::LifecycleBusy)), "{busy:?}");
         let requests = server.requests();
         let pauses = pauses(&requests);
-        let doubling = iter::successors(Some(LIFECYCLE_RETRY_INTERVAL), |pause| {
-            Some((*pause * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL))
+        let doubling = iter::successors(Some(REFUSAL_RETRY_INTERVAL), |pause| {
+            Some((*pause * 2).min(REFUSAL_RETRY_MAX_INTERVAL))
         });
         assert_eq!(
             pauses,
@@ -1091,9 +1224,9 @@ mod tests {
             "every pause doubles up to the cap"
         );
         let last = requests.last().unwrap().at;
-        assert!(last < LIFECYCLE_RETRY_DEADLINE, "{last:?}");
+        assert!(last < REFUSAL_RETRY_BUDGET, "{last:?}");
         assert!(
-            last + LIFECYCLE_RETRY_MAX_INTERVAL >= LIFECYCLE_RETRY_DEADLINE,
+            last + REFUSAL_RETRY_MAX_INTERVAL >= REFUSAL_RETRY_BUDGET,
             "another retry fit before the deadline: {last:?}"
         );
     }
@@ -1117,6 +1250,37 @@ mod tests {
             );
             assert_eq!(server.requests().len(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_write_when_resent_should_serialize_its_payload_once() {
+        struct CountingPayload(AtomicU64);
+
+        impl Serialize for CountingPayload {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                serializer.serialize_str("payload")
+            }
+        }
+
+        let server = ScriptedServer::start(vec![
+            Reply::error(507, &IggyError::FreeSpaceReserveReached),
+            Reply::error(507, &IggyError::FreeSpaceReserveReached),
+            Reply::empty(201),
+        ])
+        .await;
+        let payload = CountingPayload(AtomicU64::new(0));
+
+        server.client().post("/streams", &payload).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.body == br#""payload""#)
+        );
+        assert_eq!(payload.0.into_inner(), 1);
     }
 
     /// A 503 refuses a write before the server takes it, so the refusal of its resend is
@@ -1228,6 +1392,13 @@ mod tests {
             IggyError::ClusterRevisionChanged,
             IggyError::ClusterRequestMismatch,
             IggyError::ClusterOperationActive,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterImportClosed,
+            IggyError::ClusterMigrationProducerState,
+            IggyError::ClusterMigrationUnsupportedProfile,
+            IggyError::ClusterImportNotEmpty,
+            IggyError::ClusterMigrationReceiptMismatch,
+            IggyError::ClusterImportSignatureInvalid,
             IggyError::ClusterOperationNotFound,
             IggyError::ClusterNodeConflict,
             IggyError::ClusterHistoryFull,
@@ -1253,6 +1424,9 @@ mod tests {
             IggyError::ClusterMoveTargetNotMetadataVoter,
             IggyError::ClusterNodeHoldsCopies,
             IggyError::ClusterVoterCertificateUnpinned,
+            IggyError::ClusterMetadataQuorumUnavailable,
+            IggyError::ClusterCutCommitted,
+            IggyError::ClusterMetadataVoterRemoved,
             IggyError::ClusterStoreClaimHeld,
             IggyError::ClusterStoreObjectsHeld,
             IggyError::ClusterActivationRequiresAuth,
@@ -1272,6 +1446,13 @@ mod tests {
                     | IggyError::ClusterActivationLevelMismatch
                     | IggyError::ClusterActivationCancellationClosed
                     | IggyError::ClusterStoreAuthorityUnknown
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
+                    | IggyError::ClusterMigrationProducerState
+                    | IggyError::ClusterMigrationUnsupportedProfile
+                    | IggyError::ClusterImportNotEmpty
+                    | IggyError::ClusterMigrationReceiptMismatch
+                    | IggyError::ClusterImportSignatureInvalid
             ) {
                 StatusCode::CONFLICT
             } else {

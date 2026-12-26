@@ -13,10 +13,12 @@ IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=... cargo run --bin iggy-server --rel
 The leader needs `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to create root. For local development, `--with-default-root-credentials` sets both to `iggy`. The leader records root in the metadata journal and replicates the same username and password hash to followers. Restarts recover root without these inputs. The server never generates a root password or writes either credential value to its output or log files.
 
 Missing or empty storage is initialized automatically. Existing incompatible
-storage is refused without modification. `--fresh` deletes existing data in
-the configured system path and must be an explicit reset, never a restart
-default. A new cluster starts automatically when its metadata WAL and
-superblock are absent. A node with retained metadata rejoins through recovery.
+storage is refused without modification. `--fresh` deletes all contents of
+`IGGY_PATH` (`local_data` by default), keeping the directory itself in place.
+Use a dedicated directory, especially when it is a mount point. Never keep
+`--fresh` in a restart command. A new cluster starts automatically when its
+metadata WAL and superblock are absent. A node with retained metadata rejoins
+through recovery.
 Loss of a replica's entire metadata directory is outside the automatic recovery
 guarantee, including loss on every replica. Empty metadata cannot distinguish a
 new cluster from a previously used one. Restore a verified consistent backup
@@ -47,6 +49,8 @@ Command-line arguments include `--replica-id`, `--fresh` (`-f`), `--with-default
 ## Upgrading
 
 Deploy compatible server and SDK releases together. A rolling server upgrade requires a pair of stable releases listed in the [release compatibility table](#upgrade-recovery). For example, builds that require partition incarnation numbers reject control frames from older builds that send incarnation zero. Those builds cannot complete partition view changes together.
+
+Upgrade the Kafka gateway with the server too. A send refused below `[node] free_space_reserve` now answers `FreeSpaceReserveReached` (4109), not `TransientNotAccepted` (58). SDKs and Kafka gateways from before that change read 4109 as a plain error and do not send the batch again, and such a gateway answers its Kafka client with `UNKNOWN_SERVER_ERROR` (-1).
 
 The `IGGY-METADATA-SEGMENTS-1` storage gate takes over data directories marked
 `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` and re-marks them.
@@ -112,6 +116,16 @@ Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of
 To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data directory and restart all nodes on the new build.
 
 Revision 17 records the initial segment count when a client creates a topic. Shadow adoption and restoration keep their revision 16 layout. Before the first start on revision 17, stop all replicas and [back up all replica directories and object-store roots together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17).
+
+Revision 18 reports partition copy health separately from primary handoff eligibility. A backup can decline handoff under overload or primary probation and still count as in sync. Revision 17 rejects the new flag. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-17-to-18).
+
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation, writing metadata snapshot formats 28 through 30. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing the donors of an abandoned move whose partition is gone, dropping closed voter changes from a full history, recording released disks outside the histories under metadata snapshot format 31, and dropping stale store duty releases after a cancelled evacuation. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-21-to-22).
+
+Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -188,50 +202,65 @@ Cluster membership, quorum and replica addressing live under `[cluster]`.
 New partition primaries are spread across the configured replicas using each
 partition's last observed primary, or its committed initial view before an
 observation arrives. Concurrent creates count pending assignments too. Once
-readiness probes identify responsive replicas, new primaries are assigned only
-to those replicas. Before readiness is known, all configured replicas remain
-eligible. After the responsive replica set
-has been stable for five seconds, the metadata primary balances existing primary
-counts, with up to 512 moves in flight. For each move it confirms the source's
-committed frontier and the target's applied history, then grants the move to
-the source primary. The
-source finishes its accepted writes before it requests a persisted consensus
-view change.
-Recovering partitions are skipped without delaying transfers of other partitions.
-Every replica still stores every partition.
+readiness probes identify eligible replicas, the coordinator assigns new
+primaries only to those replicas. The metadata primary waits for five seconds
+of stable eligibility before balancing existing primary counts, with up to
+512 moves in flight. If a voter is ineligible, the coordinator can wait up to
+30 seconds in total for local shards to reach their idle heartbeat deadlines
+and finish pending elections. A change in eligibility or loss of contact
+restarts this wait.
+
+Before granting a move, the coordinator captures the source's commit point.
+It requires confirmation from a view-change quorum of that partition in the
+same view, including the target. The source stops accepting new writes,
+applies known commits and waits up to 500 ms for outstanding prepares to
+commit. The next primary settles any remaining prepares.
+
+The coordinator avoids assigning primaries to a node when its receive slots
+are full or its recovery backlog reaches the smaller of four and the node's
+boot-time `transfer_slots` count. A move target checks capacity again on the
+partition probe. The node can still serve as a follower or give up a primary.
+Elections remain available.
 Balancing primary counts does not balance bytes, throughput or CPU load. A hot
 partition still has one ordering primary.
 
 On the first stop signal, a node of a cluster hands off the partitions it leads
 before it shuts down. Without the handoff, each of them waits for a heartbeat
-timeout before it elects a new primary. Each shard spreads them over the members
-that are in sync and reachable, and the node takes no primaries while it leaves.
+timeout before it elects a new primary. Each shard uses the partition's
+heartbeat replies to choose an in-sync, reachable member. These shutdown
+handoffs can target a node with full receive slots. The node that is leaving
+takes no primaries.
 The shutdown waits for every shard to finish, at most
 `sharding.shutdown_primary_handoff_timeout` (15 s by default). `"0 s"` skips
 the handoff, and so do `"disabled"`, `"none"` and `"unlimited"`, which also read
-as zero. A second stop signal ends the handoff. The metadata group has no
-handoff and still waits for the timeout.
+as zero. Handoff is best effort. Each shard starts at most four transfers
+per tick and waits for heartbeat answers first. Partitions still led by the
+stopping node at the deadline need elections. A second stop signal ends the
+handoff. The metadata group has no handoff and still waits for the timeout.
 
 When a node fails, each partition it led elects a new primary after a heartbeat
-timeout. Each shard starts at most 4 of these elections per 10 ms tick, and none
-while 128 of its partitions are in a view change. A view change stops counting
+timeout. Each shard admits up to four local heartbeat-timeout votes per
+10 ms tick. Early peer requests get priority once the local heartbeat expires.
+The shard reserves one vote for ordinary timeouts when any are due. It holds
+local votes while 128 view changes count against the limit. Backups can still
+join a peer's vote. A view change stops counting
 once `cluster.view_change_status_timeout` (5 s by default) passes after its
 replica wrote the new view to disk. Each view change in a row doubles that
 time, up to 16x. Thus partitions that lost their quorum do not stop the
 elections of other partitions.
 `/metrics` reports `partitions_in_view_change`, every partition of a shard in a
-view change, and `partition_view_change_votes_held`, the elections it holds
-back.
+view change, and `partition_view_change_votes_held`, the local heartbeat
+votes delayed by the shard's limits.
 
 After a quorum restart under `replicated` durability, a partition can lose every copy of an acknowledged operation. If a replica reports that commit point, the partition can start a view only when a replica can serve the missing prepare. Iggy has no operator override for this loss.
 
 On each shard, `partitions_merge_deadlocked` counts local partition replicas in a view change whose latest merge deadlocked. The candidate logs the partition in `namespace_raw`, the view in `view`, and the blocked operation in `undecided_op`.
 
 The 10 ms tick of a shard visits only the partitions with work. A partition
-with nothing to commit, replicate, persist or repair sleeps until its next
-timeout, and a frame for it or a finished I/O step makes it due on the next
-tick. `/metrics` reports `partition_tick_visits`, the visits of a shard, and
-`partition_missed_wakeups`, the sleeping partitions that a check found with
+with no immediate work sleeps until its next timeout, replication retry or
+replica lag deadline. A frame for it or a finished I/O step makes it due on
+the next tick. `/metrics` reports `partition_tick_visits_total`, the visits of a shard, and
+`partition_missed_wakeups_total`, the sleeping partitions that a check found with
 work and woke. That check tests a few sleeping partitions per tick. Its
 counter stays at 0 on a correct server, so report a value above 0 as a bug.
 
@@ -273,11 +302,24 @@ policy. Rust and Python use their configured retry schedule rather than
 429/503 retry strategy.
 
 A 503 answer to a write means that nothing was admitted, so the write can be sent
-again. A 502 or 504 answer to a write means that its outcome is unknown, and the
-write can still commit. The body `id` 57 (`TransientNotCommitted`) or the body
-`code`, such as `produce_timeout`, names the cause. Read the state before writing
-again, because a resend is a new request that can apply twice. The Rust, C# and
-Java SDKs never resend such a write, and the Rust SDK reports it as 57.
+again. A 507 answer to a send, body `id` 4109 (`FreeSpaceReserveReached`), means
+that the partition committed nothing of the batch: the free space on the data
+disk of the partition primary would fall below `[node] free_space_reserve` once
+the batch is written. It carries `Retry-After: 1`. The Rust, Python, C# and Java
+SDKs send it again until their retry budget ends: 30 seconds in Rust, Python and
+C#, and the request timeout in Java, 30 seconds when none is set. Python resends
+it through the Rust `HttpClient`. A topic in the `geo` mode stores the batch in
+the object store before the reserve check, so an origin recovery with
+`[geo] recover_unproven` can take back the refused batch and its resend. A 507
+without that body is not the server's, because a proxy can answer 507 after the
+server stored the send. The SDKs never resend it. Rust, Python and Java report
+it as 57, and C# throws
+`VsrRequestOutcomeUnknownException`. A 502 or 504 answer to a write means that
+its outcome is unknown, and the write can still commit. The body `id` 57
+(`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names
+the cause. Read the state before writing again, because a resend is a new
+request that can apply twice. The Rust, C# and Java SDKs never resend such a
+write, and the Rust SDK reports it as 57.
 
 Metadata forwards and partition relays share a limit of
 128 concurrent forwards per node. New forwards at capacity return 503 `forward_busy` with
@@ -464,9 +506,11 @@ more on each of them, and with a factor equal to the number of racks a rack of
 one node stores every partition. A node that is down is picked only when too few
 are up. The assignment never moves. While a member is down its partitions run
 with fewer copies, and the member catches up from the others when it comes back.
-A new metadata primary refuses creates with `TransientNotAccepted` (58) until
-every node has answered its probe or missed it, so the node whose failure
-started the view is not picked.
+At startup and after a metadata view change, the primary waits for every
+voter to answer its first readiness probe or miss it. The whole report expires
+when the oldest positive answer expires. Until the primary refreshes it,
+`CreateTopic` and `CreatePartitions` can return `TransientNotAccepted` (58)
+even if enough other voters are ready. Retry with backoff.
 
 The metadata primary reports in `/metrics`, on its first shard, the cluster's
 `partitions_under_replicated`, partitions with a member out of sync, and
@@ -623,10 +667,13 @@ etag, or creates it with `If-None-Match` when none is there. A new primary
 reads the manifest once before its first put. A put that fails its condition
 reads the manifest again: one of a later view of the same cluster means that
 this primary was deposed, and it stores nothing more in its view. One of its
-own or an earlier view, or of another cluster, such as the one that an origin
-recovery retired, is replaced, three puts at most before the publish fails and
-waits for its retry. So the put of a deposed primary that reaches the store
-late never replaces a newer manifest.
+own or an earlier view of the same cluster is replaced. One of another cluster
+lifetime, such as the one that an origin recovery retired, is replaced only
+while the store identity object names this primary's cluster, as it does once
+that cluster took the store over; otherwise the primary leaves it. A replace
+takes three puts at most before the publish fails and waits for its retry. So
+the put of a deposed primary that reaches the store late never replaces a
+newer manifest.
 
 Each replica of a partition of a tiered topic records its segments in the file
 `remote.chain` in the partition's directory, which is the only local record of
@@ -1023,24 +1070,24 @@ boot the probe sends the same puts when the identity object is already there,
 and a store that does otherwise stops the boot. The `fs` backend keeps one
 lock file next to each probe key, so a root holds at most one per node.
 
-The store identity object claims the prefix for one cluster. While replica 0 is
-the caught-up metadata primary and no topic keeps data in the store, it writes
-the object. A tiered topic keeps data in the store, and so does a topic whose
-partitions place their batches. If the key already holds an object, the write
-fails. Each node reads the object
-back through its own store every minute, or every 5 seconds while the object is
-missing or the store does not answer. While the object names the node's own
-cluster, the node runs uploads and object deletes.
+The store identity object claims the prefix for one cluster. Before the first claim, the lowest numbered metadata voter that stays after any pending voter change is responsible for the claim. After that, metadata names the owner. The designated voter writes the object only while it is the caught-up metadata primary and no topic keeps data in the store. Tiered topics and topics whose partitions place batches both keep data in the store.
 
-While another replica leads metadata, no node claims the prefix, and each node
-logs that no cluster claimed it yet. `iggy cluster metadata` shows the leader.
-Restart the leader, and the next replica takes over. Repeat until replica 0
-leads.
+If the key already holds an object, the write fails. Each node reads the object back through its own store every minute, or every 5 seconds while the object is missing or the store does not answer. While the object names the node's own cluster, the node runs uploads and object deletes.
+
+While another voter leads metadata, no node claims the prefix, and each node logs the voter it waits for. Nothing moves the metadata leadership to that voter. `iggy cluster metadata` shows the leader. Restart the leader, and the next voter takes over. Repeat until the voter named in the log leads.
+
+A restart takes a vote away, so check before each one that the cluster can spare the leader. In a group of three voters with one down, stopping the leader costs the quorum.
+
+Run `iggy cluster maintain <id>` for the leader first. Maintenance hands its metadata leadership to another voter, so skip the restart if the voter named in the log leads now. Otherwise read `iggy cluster operation --operation-id <operation>` from the metadata primary right before the stop. Stop the node only on a current assessment for it with `placement.stop.safe` set to true.
+
+After the node is back and every voter is ready, close the window with `iggy cluster cancel <operation>`. See [Stop a node](https://iggy.apache.org/docs/sdk/cluster-placement#stop-a-node).
+
+If the owner already claimed the prefix and another node reports it missing, check that both nodes reach the same store and prefix.
 
 Each shard exports two gauges for its node:
 
 - `object_store_identity_verified` is 1 while the node passes its check. It is
-  0 until replica 0 claims the prefix, and while the object is missing or names
+  0 until the designated voter claims the prefix, and while the object is missing or names
   another cluster.
 - `object_store_unreachable` is 1 while the store does not answer the check. A
   node that passed keeps passing through an outage.
@@ -1083,7 +1130,7 @@ A node logs that the object names another cluster when:
 - Another cluster uses the same prefix. Give this cluster another `prefix`.
 - This cluster's metadata was rebuilt, which gives it a new `cluster_uid`. The
   objects under the prefix belong to its earlier lifetime. Give the cluster
-  another `prefix`, or delete every object under the prefix, and replica 0
+  another `prefix`, or delete every object under the prefix, and the owner
   claims it again. A cluster rebuilt after every node lost its disk can
   instead take back the geo topics of its earlier lifetime with
   `[geo] recover_cluster_uid`, as [Recover an origin that lost its
@@ -1091,12 +1138,7 @@ A node logs that the object names another cluster when:
 - The object holds bytes that no cluster wrote. Put the `fs` copy back, or
   write the two lines again on `s3` or `gcs`.
 
-Give every node the same store and the same prefix. The check cannot tell every
-pair of stores apart. For example, replica 0 reaches an empty store, and the
-other nodes reach a store with an earlier claim of the same cluster. Then every
-node passes its check. Until a topic keeps data in the store, replica 0 also
-claims again after any check that did not pass, so if its `fs` mount drops, it
-claims the empty mount point.
+Give every node the same store and the same prefix. The check cannot tell every pair of stores apart. For example, the owner reaches an empty store and the other nodes reach a store with an earlier claim of the same cluster. Then every node passes its check. Until a topic keeps data in the store, the owner retries a failed check and can claim an empty mount point if its `fs` mount drops.
 
 ### Geo peers
 
@@ -1302,11 +1344,8 @@ cluster, one operation at a time, so every node holds the same shadow streams:
 - A live object of a new peer stream creates its shadow stream.
 - A live object adds its topic to the shadow stream.
 - A renamed peer stream renames its shadow stream.
-- A tombstone detaches the shadow topic. The topic stays readable until
-  `tombstone_grace` passed since the peer wrote the tombstone. Then the primary
-  removes it.
-- An object that the peer's store no longer lists for 2 minutes removes its
-  shadow topic.
+- The primary detaches a store-backed shadow after a second read confirms the tombstone. That read must start at least one minute after the first read completes. The local `tombstone_grace` starts at the tombstone's timestamp.
+- If complete listings confirm two minutes of absence from the store, the primary removes an attached or detached store-backed shadow even before detachment or the end of local grace. A `geo_link` shadow keeps its local log for its full local grace period.
 - A shadow stream without topics and without live objects is removed.
 - A shadow topic takes the `read_cache_size` and `read_ahead` that its live
   object sets, at its adoption and after each change, and a key that the
@@ -1410,8 +1449,8 @@ the peer's service while it reads, and a slot of `jobs.uploads` in the service
 of this cluster's store while it puts what it reads. While a peer answers
 slowly, such copies can hold every upload slot of a shard, and the shard's own
 segment uploads wait for them.
-After a listing that fails, the node waits twice as long before the next
-one, up to a minute.
+
+After a failed listing, the node doubles the wait before the next attempt, up to a minute. If a live store-backed shadow poll cannot find a segment in the origin's store, the node can list that peer stream sooner once until a post-miss listing settles. A missing local copy does not trigger a refresh.
 
 The server refuses a manifest that goes back, names another partition
 incarnation or does not check. The shadow partition keeps what it holds. Once
@@ -1536,13 +1575,14 @@ Each shard exports:
 
 Streams, topics and users take their settings from one option catalog. The binary `DescribeOptions` command (13), `GET /options/{scope}` over HTTP (`stream`, `topic` or `user`) and `iggy options <scope>` list every key a client can see with its kind, default, description and five flags: updatable, resettable, secret, read-only and critical.
 
-Most keys are fixed at create. A topic's `compression_algorithm`, `segment_size`, `durability`, `consumer_offset_durability`, `partition_resize_policy`, `replication_factor`, `topic_type`, `geo_mode` and save thresholds, and a stream's `encryption_key`, are refused by an update with `OptionNotUpdatable` (4103). `compression_algorithm` is create-only because the server never applies it and stored batches carry no codec marker.
+Most keys are fixed at create. A topic's `compression_algorithm`, `segment_size`, `durability`, `consumer_offset_durability`, `partition_resize_policy`, `replication_factor`, `topic_type` and save thresholds, and a stream's `encryption_key`, are refused by an update with `OptionNotUpdatable` (4103). `compression_algorithm` is create-only because the server never applies it and stored batches carry no codec marker.
 
-A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `normal`. A geo topic's partitions upload each send to the object store before they commit it, see [geo topics](docs/GEO_TOPICS.md). The cluster accepts a geo topic only while every node passes the store identity check of [tiered storage](#tiered-storage). Until then, the server refuses it with `FeatureUnavailable` (5).
+A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `normal`. A geo topic's partitions share messages with other datacenters, see [geo topics](docs/GEO_TOPICS.md). Outside `geo_link`, the cluster accepts a geo topic only while every node passes the store identity check of [tiered storage](#tiered-storage). Until then, the server refuses it with `FeatureUnavailable` (5).
 
-Only a geo topic has a `geo_mode`: `geo` or `geo_tiered`. A geo topic without one is stored with `geo`. Clients cannot pick `geo_tiered` yet, and the server refuses it with `FeatureUnavailable` (5). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
+Only a geo topic has a `geo_mode`. It defaults to `geo`. An update can switch between `geo` and `geo_tiered`. Switching back to `geo` holds new placed sends until the manifest covers the whole batches written in `geo_tiered` mode. Switching to or from `geo_link` or setting a mode on a normal topic returns `InvalidOptionValue` (4042).
 
-A geo topic keeps its name and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023).
+A geo topic also allows updates to its durations, `read_cache_size`, `read_ahead` and local retention. On a `geo_link` topic, an update can enable `tiered_storage` once. It cannot turn it off. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023).
+
 A new partition of a topic in the `geo` mode takes sends once the topic's object in the store counts it, one of a `geo_link` topic as soon as it commits, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
 
 A geo topic can set six durations, each of which overrides the server setting of the same name for this topic: `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`.
@@ -1650,15 +1690,17 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.5 at login. Servers check replica wire revision 17 when connecting to peers. Upgrading from revision 16 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 17.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 23 when connecting to peers. Upgrading from revision 17, 18, 19, 20, 21 or 22 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 23.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Revisions 14 through 17 read metadata snapshot formats 21 through 26. They write format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
+Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15 or 16 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 17. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, and a revision 13 build refuses format 26.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 23.
+
+A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 
 Revision 16 can open a revision 17 directory but cannot replay a new `CreateTopic` entry. To roll back, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before starting revision 16.
 
@@ -1732,11 +1774,13 @@ partition directories and `partition-initialization`. To roll back, stop every
 node, restore the copies on all of them and start the old build. Everything
 written after the copy is lost.
 
-A directory that an older server made has no such file. A delete that did not
-finish before a restart leaves such a directory on disk, and a later create
-with the same stream, topic and partition ids finds it. Recovery then loads the
-leftover directory as the new partition. Only a leftover superblock with a
-nonzero `log_view` below `created_view` trips the superblock refusal. The WAL
+A directory that an older server made has no such file. If the stream, topic
+and partition IDs are reused while a copy waits to load, the reconciler
+detects the changed creation revision and discards the old unmarked directory.
+If the delete and recreate both predate the first revision the node observes,
+recovery can still adopt an unmarked directory left by an incomplete delete.
+Only a leftover superblock with a nonzero `log_view` below `created_view`
+trips the superblock refusal. The WAL
 refusal does not apply, because each partition has its own `prepares-{revision}`
 WAL directory. Recovery logs `adopting a nonempty partition directory without
 created.revision` before adopting such a directory, since it cannot distinguish

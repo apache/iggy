@@ -114,6 +114,8 @@ iggy+ws://user:pass@host:port        (WebSocket)
 
 `iggy::ffi::from_connection_string()` accepts these strings. `new_connection()` instead takes an `IggyClientConfig`: `{}` selects TCP at `127.0.0.1:8090` without automatic login, and its `server_address` field overrides that address. Binary clients authenticate from their connection string during `connect()`. HTTP requires an explicit `login_user()` call. See [connection strings](/docs/sdk/connection-strings) for the supported options and credential syntax.
 
+> Unreleased: an HTTP client can also sign in with an explicit `login_with_personal_access_token()` call in place of `login_user()`. `server-0.10.0` has no such call.
+
 ## Helper types
 
 Beyond the generated `lib.rs.h` FFI surface, `foreign/cpp/include/iggy.hpp` ships typed C++ helpers: `CompressionAlgorithm`, `MaxTopicSize`, `Expiry`, `PollingStrategy`, `IdKind`, `TopicOption`, `SnapshotCompression`, and `SystemSnapshotType`, plus the `IggyException` error type. They construct and validate the kind strings and values the raw FFI calls expect.
@@ -122,7 +124,9 @@ Beyond the generated `lib.rs.h` FFI surface, `foreign/cpp/include/iggy.hpp` ship
 
 The FFI bridge exposes command-level operations for streams, topics, partitions, and segments. Message sending and polling with user headers. Consumer groups and consumer offsets. Stats, client info, cluster metadata, and cluster identity. Snapshots. User create/get/update/delete, permission updates and password changes. Topic option discovery (`describe_options`). And raw binary requests (`send_binary_request`).
 
-The typed `IggyBlockingClient` also provides resource management, readers, consumers, offsets, user administration and client inspection. Personal access token creation is exposed by the bridge. Use `iggy.hpp` for typed `StreamCreateOptions`, `TopicCreateOptions`, update patches and `PollOptions`.
+The typed `IggyBlockingClient` also provides resource management, readers, consumers, offsets, user administration and client inspection. It creates, lists and deletes personal access tokens, and `LoginWithPersonalAccessToken` signs a connected client in with one. Use `iggy.hpp` for typed `StreamCreateOptions`, `TopicCreateOptions`, update patches and `PollOptions`.
+
+> Unreleased: `GetUser`, `GetConsumerOffset` and `GetClient` return `std::nullopt` for a user, an offset or a client that does not exist, as `GetStream` does. The Rust SDK returns `None` there. The bridge calls `get_user`, `get_consumer_offset` and `get_client` return an empty vector instead. `server-0.10.0` throws `IggyException` without an Iggy error code. `LoginWithPersonalAccessToken` is also unreleased.
 
 ## Readers and recovery
 
@@ -131,3 +135,31 @@ The typed `IggyBlockingClient` also provides resource management, readers, consu
 `IggyException::OperationId()` identifies retained uncertain operations. `ResolveOperation` retries a mutation with its retained identity, without returning the original payload. `AbandonOperation` frees local state without undoing the result. A lost committing poll reports `fetch_progress_uncertain` and blocks partition progress until abandonment.
 
 The generated bridge passes `ErrorInfo` by reference to each `Client` call that sends a request, `connect` included. `start_poll_messages` takes none, because `PendingPoll::wait` reports the error of its poll. Use a separate value for each concurrent call. `GetMetadataChanges` follows the metadata log, and `send_binary_request_to_replica` targets a node for supported non-replicated commands.
+
+## Geo topics and their shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `GeoGroupConsumer` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```cpp
+auto consumer = client.GeoGroupConsumer(
+    "billing", iggy::Identifier::String("orders"), iggy::Identifier::String("payments"),
+    iggy::GeoConsumerOptions().SetSources(iggy::GeoSources::Both));
+while (running) {
+    try {
+        const auto received = consumer.Next(std::chrono::seconds(1));
+        if (!received) {
+            continue;
+        }
+        std::cout << "from " << received->Origin().Name().value_or("this datacenter") << '\n';
+        consumer.Commit(received->Checkpoint());
+    } catch (const iggy::GeoReadException &error) {
+        // The consumer reads on after an error of one topic.
+        std::cerr << "read error: " << error.what() << '\n';
+    }
+}
+consumer.Close();
+```
+
+`SetSources` selects the topic in this cluster, its shadow topics, or both, which is the default. `SetDiscoveryInterval` sets how often the consumer looks for shadow topics that appeared or went away, five seconds by default. A `ConsumerOptions` as the last argument applies to the consumer of each topic.
+
+Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic, whatever the `ConsumerOptions` say about the one on the topic in this cluster. `Commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `Origin()` of a `GeoReadException` to `Seek` to move a stopped partition. It is `nullptr` when the search for shadow topics fails. When it reads the topic in this cluster, `GeoGroupConsumer` refuses a topic that is not a geo topic and a shadow stream. It always refuses an HTTP client. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.

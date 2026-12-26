@@ -37,8 +37,10 @@ pub mod cluster;
 mod failure;
 mod fetch;
 pub mod host;
+pub mod import;
 pub mod login_error;
 pub mod metadata_changes;
+pub mod migration;
 pub mod partition;
 pub mod reads;
 mod segment_delete;
@@ -47,7 +49,7 @@ pub mod submit;
 #[cfg(test)]
 pub mod test_support;
 
-pub use crate::dispatch::authz::offset_names_link_group;
+pub use crate::dispatch::authz::ServedReadEffect;
 pub use crate::dispatch::failure::ClientOrigin;
 use crate::dispatch::failure::{
     FrameChannel, send_deny_reply, send_eviction, send_host_frame, send_pre_consensus_deny,
@@ -1003,6 +1005,7 @@ async fn handle_client_request<B, MJ, S, SB>(
 
     let include_attachment = request.header().operation == Operation::NonReplicated;
     let context = touch_client_connection(shard, sessions, transport_client_id, include_attachment);
+    let origin = origin.with_protocol_version(context.protocol_version);
     let origin = if iggy_binary_protocol::routes_by_epoch(context.protocol_version) {
         origin
     } else {
@@ -1117,8 +1120,13 @@ where
 
 /// Whether this replica, which the cluster roster names as a removed
 /// metadata voter, refuses the request with `NotPrimary`: a replicated
-/// metadata request, or a bound non-replicated read other than `PING`,
-/// `BIND_SESSION` and `GET_CLUSTER_METADATA`.
+/// metadata request, a `DeleteSegments`, or a bound non-replicated read other
+/// than `PING`, `BIND_SESSION` and `GET_CLUSTER_METADATA`.
+///
+/// `DeleteSegments` resolves an offset from the partition primary before it
+/// replicates a truncate, and the primary drops a query from a removed voter,
+/// so without this refusal the client waits out that query's timeout instead
+/// of being sent to a current voter at once.
 fn removed_voter_refuses<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     class: RequestClass,
@@ -1133,6 +1141,7 @@ where
     SB: SuperblockStore + 'static,
 {
     (class == RequestClass::ReplicatedMetadata
+        || class == RequestClass::DeleteSegments
         || (class == RequestClass::NonReplicatedRead
             && bound
             && !matches!(

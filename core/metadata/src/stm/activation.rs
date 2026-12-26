@@ -325,7 +325,8 @@ impl ActivationOperation {
                     && self.source_level == *source_level
                     && self.target_level == *target_level
             }
-            WireClusterAction::CancelAdmission { operation_id } => {
+            WireClusterAction::CancelAdmission { operation_id }
+            | WireClusterAction::CancelOperation { operation_id } => {
                 self.generation == *operation_id && self.cancellation == Some(request)
             }
             WireClusterAction::AdmitNode(_)
@@ -335,7 +336,15 @@ impl ActivationOperation {
             | WireClusterAction::ReplaceNode { .. }
             | WireClusterAction::MaintainNode { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => false,
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => false,
         }
     }
 
@@ -949,7 +958,7 @@ impl ClusterState {
         Ok((key, new_group(participants)))
     }
 
-    fn activation_bindings(
+    pub(crate) fn activation_bindings(
         &self,
         members: &[u8],
         incarnations: &[StorageIncarnation],
@@ -1091,7 +1100,7 @@ fn slot_bit(slot: u8) -> Option<u32> {
     1u32.checked_shl(u32::from(slot))
 }
 
-fn static_members(roster: u32) -> Vec<u8> {
+pub(crate) fn static_members(roster: u32) -> Vec<u8> {
     (0..CLUSTER_NODE_SLOTS)
         .filter(|&node| slot_bit(node).is_some_and(|bit| roster & bit != 0))
         .collect()

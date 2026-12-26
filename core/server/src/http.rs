@@ -24,6 +24,7 @@
 
 mod admission;
 mod error;
+mod external_auth;
 mod extractor;
 mod forward;
 mod handlers;
@@ -63,8 +64,9 @@ use configs::cluster::{ClusterConfig, http_forwarding_key_material};
 use configs::http::{HttpConfig, HttpCorsConfig};
 use configs::server::ServerConfig;
 use iggy_common::{
-    ActivateRelease, EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
-    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, BeginImport, BeginMigration, DecideMigration, EvacuateClusterNode, IggyError,
+    MaintainClusterNode, MoveClusterPartition, OpenImport, PrepareImport, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
 };
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
 use send_wrapper::SendWrapper;
@@ -73,14 +75,14 @@ use tracing::{error, info, warn};
 
 use crate::cluster_meta::ClusterRoster;
 use crate::http::handlers::{
-    admit_cluster_node, cancel_cluster_operation, change_password, create_cg, create_partitions,
-    create_pat, create_stream, create_topic, create_user, delete_cg, delete_consumer_offset,
-    delete_partitions, delete_pat, delete_pat_named_login, delete_segments, delete_stream,
-    delete_topic, delete_user, describe_options, get_active_cluster_operation, get_cg, get_cgs,
-    get_client, get_clients, get_cluster_identity, get_cluster_members, get_cluster_metadata,
-    get_cluster_operation, get_cluster_operation_of_request, get_consumer_offset,
-    get_metadata_changes, get_partitions, get_pats, get_snapshot, get_stats, get_stream,
-    get_streams, get_topic, get_topics, get_user, get_users, login_user,
+    admit_cluster_node, attest_cluster_migration, cancel_cluster_operation, change_password,
+    create_cg, create_partitions, create_pat, create_stream, create_topic, create_user, delete_cg,
+    delete_consumer_offset, delete_partitions, delete_pat, delete_pat_named_login, delete_segments,
+    delete_stream, delete_topic, delete_user, describe_options, get_active_cluster_operation,
+    get_cg, get_cgs, get_client, get_clients, get_cluster_identity, get_cluster_members,
+    get_cluster_metadata, get_cluster_operation, get_cluster_operation_of_request,
+    get_consumer_offset, get_metadata_changes, get_partitions, get_pats, get_snapshot, get_stats,
+    get_stream, get_streams, get_topic, get_topics, get_user, get_users, login_user,
     login_with_personal_access_token, logout_user, manage_cluster_with, ping, poll_messages,
     poll_messages_committing, poll_messages_deferred, ready, refresh_token, retire_geo_origin,
     send_messages, store_consumer_offset, update_permissions, update_stream, update_topic,
@@ -380,8 +382,9 @@ const READY_PATH: &str = "/ready";
 /// primary instead of failing with a transient 503 (reads under that layer
 /// still serve locally unless `?consistency=linearizable`). The partition
 /// routes go to the primary of their partition instead. The local routes
-/// never need a primary: health, the login/refresh flows (STM read + JWT
-/// mint), node-local reads, and the metadata floor another node reads here,
+/// are not relayed: health, the login/refresh flows (STM read + JWT mint; a
+/// login that needs the external auth callout answers 503 off the primary),
+/// node-local reads, and the metadata floor another node reads here,
 /// whose caller proves itself with a relay proof instead of a bearer.
 ///
 /// `max_request_size` becomes the router-wide `DefaultBodyLimit` (413 past
@@ -434,6 +437,7 @@ fn router(
         .route("/metadata/changes", get(get_metadata_changes))
         .route("/cluster/metadata", get(get_cluster_metadata))
         .route("/cluster/identity", get(get_cluster_identity))
+        .route("/cluster/migrations/attest", post(attest_cluster_migration))
         .route(
             forward::METADATA_FLOOR_PATH,
             get(forward::answer_metadata_floor),
@@ -614,14 +618,42 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
             post(manage_cluster_with::<PromoteMetadataVoters>),
         )
         .route(
+            "/cluster/metadata/voters/remove",
+            post(manage_cluster_with::<RemoveMetadataVoter>),
+        )
+        .merge(lifecycle_routes())
+        .route_layer(from_fn_with_state(state, forward::forward_to_primary))
+}
+
+/// Release activation and the export and import actions of a cross-cluster
+/// migration.
+fn lifecycle_routes() -> Router<HttpState> {
+    Router::new()
+        .route(
             "/cluster/activations",
             post(manage_cluster_with::<ActivateRelease>),
         )
         .route(
-            "/cluster/metadata/voters/remove",
-            post(manage_cluster_with::<RemoveMetadataVoter>),
+            "/cluster/migrations",
+            post(manage_cluster_with::<BeginMigration>),
         )
-        .route_layer(from_fn_with_state(state, forward::forward_to_primary))
+        .route(
+            "/cluster/migrations/seal",
+            post(manage_cluster_with::<SealMigration>),
+        )
+        .route(
+            "/cluster/migrations/decisions",
+            post(manage_cluster_with::<DecideMigration>),
+        )
+        .route("/cluster/imports", post(manage_cluster_with::<BeginImport>))
+        .route(
+            "/cluster/imports/prepare",
+            post(manage_cluster_with::<PrepareImport>),
+        )
+        .route(
+            "/cluster/imports/open",
+            post(manage_cluster_with::<OpenImport>),
+        )
 }
 
 /// Close the connection after a 413, which rejects its request body unread.

@@ -16,11 +16,10 @@
 // under the License.
 
 use super::*;
-
-use std::rc::Rc;
-
+use consensus::{GroupConfiguration, ReplicaSet, VsrAction};
 use iggy_binary_protocol::PrepareHeader;
 use server_common::sharding::IggyNamespace;
+use std::rc::Rc;
 
 #[compio::test]
 async fn certified_empty_wal_without_superblock_preserves_its_log_view() {
@@ -107,6 +106,76 @@ async fn pending_wal_acks_wait_for_the_superblock_prepass() {
     partition.drive_persistence().await;
     assert_eq!(store.attempts.get(), 1);
     assert!(partition.pending_persisted_acks.borrow().is_empty());
+}
+
+#[compio::test]
+async fn given_a_primary_whose_view_is_not_durable_when_a_client_sends_should_refuse_until_it_is() {
+    let mut consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        IggyNamespace::new(1, 1, 0).inner(),
+        IggyMessageBus::new(0),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(3);
+    consensus.set_log_view(3);
+    consensus.init();
+    let partition: IggyPartition<_, RecordingSuperblock> = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    );
+    assert!(!partition.consensus().is_follower());
+    assert!(partition.consensus().needs_superblock_persist());
+    assert!(partition.refuses_requests());
+
+    assert!(partition.persist_superblock_if_needed().await);
+
+    assert!(!partition.refuses_requests());
+}
+
+#[compio::test]
+async fn given_a_queued_request_when_the_view_is_not_durable_should_not_promote_until_it_is() {
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        IggyNamespace::new(1, 1, 0).inner(),
+        IggyMessageBus::new(0),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut partition: IggyPartition<_, RecordingSuperblock> =
+        IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            IggyByteSize::from(1024 * 1024),
+        );
+    let mut request = checksumless_send_request(partition.namespace(), 1);
+    request.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
+        .copy_from_slice(&build_segment_record(partition.namespace(), 0));
+    let queued = consensus::RequestEntry::new(request);
+    assert!(partition.consensus.push_queued_request(queued).is_ok());
+    partition.consensus.set_view(3);
+    partition.consensus.set_log_view(3);
+    assert!(partition.consensus().is_primary() && partition.consensus().needs_superblock_persist());
+    assert!(
+        !partition.queued_requests_ready(),
+        "the IO lane must not schedule a queue drain while the view is not durable"
+    );
+
+    partition.drain_request_queue_into_prepares(1).await;
+    assert_eq!(
+        partition.consensus().request_queue_len(),
+        1,
+        "a queued request must stay queued while the view is not durable"
+    );
+
+    assert!(partition.persist_superblock_if_needed().await);
+    assert!(partition.queued_requests_ready());
+    partition.drain_request_queue_into_prepares(1).await;
+    assert_eq!(partition.consensus().request_queue_len(), 0);
 }
 
 #[compio::test]
@@ -349,6 +418,44 @@ async fn given_an_undurable_view_when_its_superblock_write_passes_the_lane_shoul
 }
 
 #[compio::test]
+async fn given_a_reused_view_when_releasing_wire_actions_should_send_only_current_actions() {
+    const VIEW: u32 = 5;
+    let target = target_configuration();
+    for queue_probe in [false, true] {
+        let mut partition = test_partition_on_shared_bus(3);
+        partition.consensus_mut().set_view(VIEW);
+        partition.consensus().set_log_view(VIEW);
+        partition.set_io_notifier(
+            Rc::new(|_, _| {}),
+            crate::largest_legal_job_charge().unwrap(),
+        );
+        let group = partition.consensus().group();
+        partition.defer_wire_actions(vec![VsrAction::SendStartViewChange { view: VIEW, group }]);
+        partition
+            .consensus()
+            .enter_configuration_in_place(target, VIEW)
+            .unwrap();
+        if queue_probe {
+            partition
+                .defer_wire_actions(vec![VsrAction::SendRequestStartView { view: VIEW, group }]);
+        }
+
+        let step = partition.resume_io(&repair_config()).await;
+        if queue_probe {
+            let crate::PartitionIoStep::WireActions(actions) = step else {
+                panic!("the target probe must be released");
+            };
+            assert!(matches!(
+                actions.as_slice(),
+                [VsrAction::SendRequestStartView { .. }]
+            ));
+        } else {
+            assert!(!matches!(step, crate::PartitionIoStep::WireActions(_)));
+        }
+    }
+}
+
+#[compio::test]
 async fn given_a_source_superblock_write_when_entering_a_late_view_should_persist_the_target_epoch()
 {
     let mut group = VsrConsensus::new(
@@ -379,12 +486,7 @@ async fn given_a_source_superblock_write_when_entering_a_late_view_should_persis
         panic!("expected source superblock write");
     };
     let captured = partition.capture_io(plan, &config).unwrap().unwrap();
-    let target = consensus::GroupConfiguration::new(
-        1.into(),
-        consensus::ReplicaSet::new(&[0, 1, 3]).unwrap(),
-        &[1_u128.into(), 2_u128.into(), 4_u128.into()],
-    )
-    .unwrap();
+    let target = target_configuration();
     partition
         .consensus()
         .enter_configuration_in_place(target, 5)
@@ -403,5 +505,16 @@ async fn given_a_source_superblock_write_when_entering_a_late_view_should_persis
     assert_eq!(writes.len(), 2);
     let written = consensus::VsrState::try_from(writes[1].as_slice()).unwrap();
     assert_eq!(written.configuration.unwrap().configuration, target);
-    assert_eq!((written.view, written.log_view), (8, 5));
+    // The target's first view is fixed by the cut. The earlier, higher
+    // source view belongs to a different configuration epoch.
+    assert_eq!((written.view, written.log_view), (5, 5));
+}
+
+fn target_configuration() -> GroupConfiguration {
+    GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::new(&[0, 1, 3]).unwrap(),
+        &[1_u128.into(), 2_u128.into(), 4_u128.into()],
+    )
+    .unwrap()
 }

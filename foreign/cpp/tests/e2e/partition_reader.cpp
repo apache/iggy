@@ -159,7 +159,7 @@ TEST_F(E2E_PartitionReader, ReaderReadsEveryMessageAndCommitStoresTheOffset) {
     EXPECT_FALSE(reader.Next(kIdleReadTimeout).has_value());
 
     reader.Commit(*last);
-    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).StoredOffset(), kMessagesCount - 1);
+    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).value().StoredOffset(), kMessagesCount - 1);
 
     reader.Close();
     reader.Close();
@@ -223,7 +223,7 @@ TEST_F(E2E_PartitionReader, OnReadCloseMovesTheOffsetBackAndASecondSessionResume
     ASSERT_TRUE(batch.has_value());
     EXPECT_EQ(offsets_of(*batch), (std::vector<std::uint64_t>{0, 1, 2, 3}));
     reader.Close();
-    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).StoredOffset(), kBatchCount - 1);
+    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).value().StoredOffset(), kBatchCount - 1);
 
     auto second_session = GetLoggedInHighLevelClient();
     auto resumed        = second_session.Reader(consumer, stream, topic,
@@ -252,7 +252,7 @@ TEST_F(E2E_PartitionReader, AutoCommitStoresTheMarkedPositionWhenTheReaderCloses
     reader.Mark(batch->CheckpointAt(1));
     reader.Close();
 
-    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).StoredOffset(), 1u);
+    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).value().StoredOffset(), 1u);
 }
 
 TEST_F(E2E_PartitionReader, ConsumerGroupReaderReadsItsAssignment) {
@@ -277,7 +277,7 @@ TEST_F(E2E_PartitionReader, ConsumerGroupReaderReadsItsAssignment) {
     reader.Commit(batch->Checkpoint());
     reader.Close();
 
-    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).StoredOffset(), kMessagesCount - 1);
+    EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).value().StoredOffset(), kMessagesCount - 1);
     EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
 }
 
@@ -318,7 +318,7 @@ TEST_F(E2E_PartitionReader, CancelledPollThatCommitsOnReadStoresNoOffset) {
 
     // Past the max wait, after which an uncancelled poll would have stored its offset.
     std::this_thread::sleep_for(std::chrono::seconds(2));
-    EXPECT_THROW((void)client.GetConsumerOffset(consumer, stream, topic, 0), iggy::IggyException);
+    EXPECT_FALSE(client.GetConsumerOffset(consumer, stream, topic, 0).has_value());
 }
 
 TEST_F(E2E_PartitionReader, CommittingPollLostByADisconnectBlocksItsPartitionUntilAbandoned) {
@@ -399,6 +399,7 @@ TEST_F(E2E_PartitionReader, StandaloneConsumerHandsOverEveryMessageAndStoresTheL
     EXPECT_THROW((void)consumer.Next(kIdleReadTimeout), iggy::IggyException);
 
     EXPECT_EQ(client.GetConsumerOffset(iggy::Consumer::Single(iggy::Identifier::String(name)), stream, topic, 0)
+                  .value()
                   .StoredOffset(),
               kMessagesCount - 1);
 }
@@ -426,8 +427,25 @@ TEST_F(E2E_PartitionReader, GroupConsumerReadsItsAssignmentAndLeavesTheGroupOnCl
     consumer.Close();
 
     const auto group = iggy::Consumer::Group(iggy::Identifier::String(group_name));
-    EXPECT_EQ(client.GetConsumerOffset(group, stream, topic, 0).StoredOffset(), kMessagesCount - 1);
+    EXPECT_EQ(client.GetConsumerOffset(group, stream, topic, 0).value().StoredOffset(), kMessagesCount - 1);
     EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
+}
+
+TEST_F(E2E_PartitionReader, GeoGroupConsumerRefusesATopicThatIsNotAGeoTopic) {
+    RecordProperty("description",
+                   "A geo consumer refuses an ordinary topic with invalid_configuration and creates no group on it.");
+    auto client       = GetLoggedInHighLevelClient();
+    const auto stream = CreateTopicWithMessages(kMessagesCount);
+    const auto topic  = iggy::Identifier::Numeric(0);
+
+    try {
+        auto consumer = client.GeoGroupConsumer(GetRandomName(), stream, topic);
+        FAIL() << "a topic that is not a geo topic must be refused";
+    } catch (const iggy::IggyException &error) {
+        EXPECT_EQ(error.Code(), 2u);
+        EXPECT_EQ(error.Kind(), "invalid_configuration");
+    }
+    EXPECT_TRUE(client.GetConsumerGroups(stream, topic).empty());
 }
 
 TEST_F(E2E_PartitionReader, GroupConsumerWithoutGroupCreationJoinsOnlyAGroupThatExists) {

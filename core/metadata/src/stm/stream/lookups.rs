@@ -23,9 +23,11 @@ use crate::stm::stream::CommittedRoute;
 use crate::stm::stream::MoveRecord;
 use crate::stm::stream::Partition;
 use crate::stm::stream::{Streams, StreamsInner};
-use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
+};
+use iggy_binary_protocol::{
+    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, WireConsumer, WireIdentifier,
 };
 use iggy_common::StorageIncarnation;
 use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, is_link_group_name, link_group_origin};
@@ -49,6 +51,8 @@ pub struct LinkedShadowSource {
     /// the topic carries, the ones the peer added later included. A fetch
     /// pins it so that a topic the peer created again answers as fenced.
     pub incarnation: u64,
+    /// The topic tiers in the peer, so the peer's store holds its segments.
+    pub tiers: bool,
 }
 
 /// A consumer group under which a peer that pulls a `geo_link` topic keeps
@@ -380,6 +384,19 @@ impl Streams {
         })
     }
 
+    /// Runs `f` on every active partition move under one read guard, borrowing
+    /// each record so a caller that only inspects them does not clone the set.
+    pub fn for_each_active_move<F: FnMut(&MoveRecord)>(&self, mut f: F) {
+        let () = self.read(|inner| {
+            inner
+                .cluster
+                .moves
+                .values()
+                .filter(|record| record.is_active())
+                .for_each(&mut f);
+        });
+    }
+
     /// The disk static node `slot` recorded.
     #[must_use]
     pub fn static_binding(&self, slot: u8) -> Option<StorageIncarnation> {
@@ -453,7 +470,7 @@ impl Streams {
 
     /// Where the link pulls the partition of `namespace` from, when it is a
     /// partition of a linked shadow topic that the link still feeds: the
-    /// peer holds the topic, and its origin did not retire.
+    /// peer is known to hold the topic, and its origin did not retire.
     #[must_use]
     pub fn linked_shadow_source(&self, namespace: IggyNamespace) -> Option<LinkedShadowSource> {
         self.inner.read(|inner| {
@@ -463,9 +480,7 @@ impl Streams {
                 .as_ref()
                 .filter(|source| !inner.retired_origins.contains_key(&source.origin))?;
             let topic = stream.topics.get(namespace.topic_id())?;
-            let shadow = topic
-                .shadow
-                .filter(|shadow| shadow.is_linked() && !shadow.is_detached())?;
+            let shadow = topic.shadow.filter(ShadowTopic::follows_link)?;
             let _: &Partition = find_partition(&topic.partitions, namespace.partition_id())?;
             Some(LinkedShadowSource {
                 origin: source.origin.clone(),
@@ -473,6 +488,7 @@ impl Streams {
                 stream_id: source.stream_id,
                 topic_id: u32::try_from(namespace.topic_id()).ok()?,
                 incarnation: shadow.created_revision,
+                tiers: topic.origin_tiers(),
             })
         })
     }
@@ -545,6 +561,21 @@ impl Streams {
                     .is_some_and(|consumer_group| is_link_group_name(&consumer_group.name)),
             }
         })
+    }
+
+    /// Whether an offset op of `consumer` on the topic `(stream_id, topic_id)`
+    /// names a link group, see [`Self::names_link_group`]. Both group kinds
+    /// count: the external offset holds the topic's retention, and the group's
+    /// own offset belongs to the link as well.
+    #[must_use]
+    pub fn offset_names_link_group(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+        consumer: &WireConsumer,
+    ) -> bool {
+        matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
+            && self.names_link_group(stream_id, topic_id, &consumer.id)
     }
 
     /// What a tiered topic keeps on local disk: its `local_retention_age`

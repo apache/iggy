@@ -34,7 +34,7 @@ use server_common::yield_to_reactor;
 use std::ffi::OsString;
 use std::io;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
@@ -59,6 +59,9 @@ pub enum OpenMode {
     Create,
     /// Create or truncate a file without requiring read permission.
     CreateWriteOnly,
+    /// Create a new file exclusively (`O_EXCL`) without requiring read permission,
+    /// failing with `AlreadyExists` if the path already exists.
+    CreateNewWriteOnly,
     /// Create a file if absent, preserving the inode and bytes if it exists.
     CreateOrOpen,
 }
@@ -230,6 +233,28 @@ pub trait DurableFile {
     /// # Errors
     /// Returns an error if the complete range cannot be read.
     fn read(&self, offset: u64, length: usize) -> impl Future<Output = io::Result<Vec<u8>>>;
+    /// Read `length` bytes at `offset` into `buffer`, reusing its allocation
+    /// when possible.
+    ///
+    /// # Errors
+    /// Returns an error if the complete range cannot be read.
+    fn read_into(
+        &self,
+        offset: u64,
+        length: usize,
+        mut buffer: Vec<u8>,
+    ) -> impl Future<Output = io::Result<Vec<u8>>> {
+        async move {
+            if length == 0 {
+                buffer.clear();
+                return Ok(buffer);
+            }
+            let bytes = self.read(offset, length).await?;
+            buffer.clear();
+            buffer.extend_from_slice(&bytes);
+            Ok(buffer)
+        }
+    }
     /// # Errors
     /// Returns an error if any part of the write fails.
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> impl Future<Output = io::Result<()>>;
@@ -313,6 +338,28 @@ pub trait DurableFile {
     fn sync(&self) -> impl Future<Output = io::Result<()>>;
 }
 
+/// `path` made absolute, with `.` and `..` resolved without touching the disk.
+pub(crate) fn normalized(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _: bool = normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    Ok(normalized)
+}
+
 /// [`DurableStorage`] on the local filesystem through compio.
 #[derive(Clone, Copy, Default)]
 pub struct DiskStorage {
@@ -335,24 +382,7 @@ impl DurableStorage for DiskStorage {
     }
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<std::path::PathBuf>> {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let mut normalized = std::path::PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    let _: bool = normalized.pop();
-                }
-                component @ (std::path::Component::Prefix(_)
-                | std::path::Component::RootDir
-                | std::path::Component::Normal(_)) => normalized.push(component.as_os_str()),
-            }
-        }
-        Ok(Some(normalized))
+        normalized(path).map(Some)
     }
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
@@ -362,15 +392,22 @@ impl DurableStorage for DiskStorage {
     async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
         let mut options = OpenOptions::new();
         let _: &mut OpenOptions = options
-            .read(mode != OpenMode::CreateWriteOnly)
+            .read(!matches!(
+                mode,
+                OpenMode::CreateWriteOnly | OpenMode::CreateNewWriteOnly
+            ))
             .write(mode != OpenMode::Read);
-        if matches!(
-            mode,
-            OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateOrOpen
-        ) {
-            let _: &mut OpenOptions = options
-                .create(true)
-                .truncate(matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly));
+        match mode {
+            OpenMode::Create | OpenMode::CreateWriteOnly => {
+                let _: &mut OpenOptions = options.create(true).truncate(true);
+            }
+            OpenMode::CreateNewWriteOnly => {
+                let _: &mut OpenOptions = options.create_new(true);
+            }
+            OpenMode::CreateOrOpen => {
+                let _: &mut OpenOptions = options.create(true);
+            }
+            OpenMode::Read | OpenMode::ReadWrite => {}
         }
         let opened = DataFile::open_with(path, options, self.disk_io).await;
         // A failed read fails only its own request. See `NoteDescriptorExhaustion`.
@@ -559,6 +596,10 @@ impl DurableFile for DataFile {
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         self.read_vec(offset, length).await
+    }
+
+    async fn read_into(&self, offset: u64, length: usize, buffer: Vec<u8>) -> io::Result<Vec<u8>> {
+        self.read_vec_into(offset, length, buffer).await
     }
 
     async fn write(&mut self, offset: u64, bytes: Vec<u8>) -> io::Result<()> {
@@ -801,7 +842,7 @@ fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
             if !(kind.is_file() || kind.is_dir()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "unexpected storage file type",
+                    format!("unexpected storage file type at {}", entry.path().display()),
                 ));
             }
             Ok(StorageEntry {
@@ -1198,5 +1239,23 @@ mod tests {
 
         assert_eq!(std::fs::read(&renamed).unwrap(), b"ori");
         assert_eq!(std::fs::read(&original).unwrap(), b"replacement contents");
+    }
+
+    #[compio::test]
+    async fn given_an_existing_file_when_opened_create_new_write_only_should_refuse_and_keep_bytes()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scratch.tmp");
+        std::fs::write(&path, b"existing").unwrap();
+
+        let Err(error) = DiskStorage::default()
+            .open(&path, OpenMode::CreateNewWriteOnly)
+            .await
+        else {
+            panic!("O_EXCL must refuse an existing path");
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     }
 }

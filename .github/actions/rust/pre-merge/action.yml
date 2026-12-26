@@ -243,7 +243,7 @@ runs:
         timeout --kill-after=10s 5m ./scripts/ci/cargo-deny.sh advisories --format json 2>&1 \
           | tee advisory-output.log || status=$?
         if (( status != 0 )); then
-          advisory_ids=$(./scripts/ci/cargo-deny.sh advisory-ids < advisory-output.log)
+          advisory_ids=$(./scripts/ci/cargo-deny.sh advisory-ids < advisory-output.log) || advisory_ids=""
           echo "::warning title=cargo-deny advisories::${advisory_ids:-Advisory scan failed. See the step log.}"
         fi
         exit "$status"
@@ -595,6 +595,8 @@ runs:
       if: startsWith(inputs.task, 'miri')
       env:
         MIRI_TASK: ${{ inputs.task }}
+        PARTITION_INDEX: ${{ inputs.partition }}
+        PARTITION_COUNT: ${{ inputs.partitions }}
         MIRI_TOOLCHAIN: nightly-2026-11-12
         MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-strict-provenance"
       run: |
@@ -615,11 +617,14 @@ runs:
         fi
         TIMEFORMAT='Miri test compilation: %3R seconds'
         time cargo +"$MIRI_TOOLCHAIN" miri nextest run --no-run "${nextest_args[@]}"
+        if [[ -n "$PARTITION_INDEX" || -n "$PARTITION_COUNT" ]]; then
+          nextest_args+=(--partition "slice:${PARTITION_INDEX}/${PARTITION_COUNT}")
+        fi
         TIMEFORMAT='Miri tests: %3R seconds'
         time cargo +"$MIRI_TOOLCHAIN" miri nextest run "${nextest_args[@]}"
         # Nextest does not run doctests. The filter does not select them either,
         # so the nightly task would only repeat what the pre-merge task ran.
-        if [[ "$MIRI_TASK" == "miri" ]]; then
+        if [[ "$MIRI_TASK" == "miri" && "${PARTITION_INDEX:-1}" == 1 ]]; then
           TIMEFORMAT='Miri doctests: %3R seconds'
           time cargo +"$MIRI_TOOLCHAIN" miri test --doc "${miri_args[@]}"
         fi

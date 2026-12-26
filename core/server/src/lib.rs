@@ -56,6 +56,8 @@ pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-METADATA-SEGMENTS-1\n";
 
 // boot: process entry, shard threads, recovery orchestration.
 pub mod boot;
+/// The formats and revisions of this build, for upgrade planning.
+pub mod build_identity;
 pub(crate) mod config_writer;
 pub(crate) mod release_compatibility;
 pub(crate) mod replica_credentials;
@@ -64,6 +66,7 @@ pub(crate) mod shard_allocator;
 // spine: the request path - shell vocabulary, dispatch funnel, per-domain ops.
 pub(crate) mod consumer_group;
 pub use consumer_group::liveness::run as run_consumer_group_liveness;
+pub use dispatch::migration::init_attestation_key;
 pub use dispatch::session_ops::run_heartbeat_verifier;
 pub(crate) mod dispatch;
 pub(crate) mod fetch_chains;
@@ -102,9 +105,9 @@ pub(crate) mod peer_manifests;
 pub use peer_manifests::NodePlace;
 pub(crate) mod peer_positions;
 pub use partition_reconciler::{
-    GroupOffsetCleanup, LifecycleReports, SourceCopyDuty, copy_duty, incoming_copy,
-    left_behind_copy, reconcile_consumer_group_offsets, reconcile_partition_lifecycles,
-    reconcile_pending_revocations,
+    GroupOffsetCleanup, LifecycleReports, MountedCopy, MountedRole, SourceCopyDuty, copy_duty,
+    incoming_copy, left_behind_copy, reconcile_consumer_group_offsets,
+    reconcile_partition_lifecycles, reconcile_pending_revocations,
 };
 pub(crate) mod credential_refresh;
 pub(crate) mod gcs_credentials;

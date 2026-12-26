@@ -65,26 +65,39 @@ fn object(key: TopicKey, stream_name: &str, published_at: u64) -> TopicObject {
 }
 
 fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, PeerView> {
+    let mut tombstone_since = BTreeMap::new();
+    let objects: BTreeMap<TopicKey, Seen> = objects
+        .into_iter()
+        .map(|object| {
+            if !object.is_live() {
+                let _: Option<u64> = tombstone_since
+                    .insert(object.key, NOW.saturating_sub(micros(TOMBSTONE_CONFIRM)));
+            }
+            (
+                object.key,
+                Seen {
+                    object: Some(object),
+                    read_at: NOW,
+                },
+            )
+        })
+        .collect();
     let view = PeerView {
         predecessors: Vec::new(),
+        restored_revision: None,
+        reused: BTreeSet::new(),
         accepted_successor: None,
         share: Share::All,
+        can_tier: false,
+        tiered: BTreeSet::new(),
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
+        tombstone_since,
         missing_since: BTreeMap::new(),
-        objects: objects
-            .into_iter()
-            .map(|object| {
-                (
-                    object.key,
-                    Seen {
-                        object: Some(object),
-                        read_at: NOW,
-                    },
-                )
-            })
-            .collect(),
+        not_recovered: BTreeSet::new(),
+        other_mode: BTreeSet::new(),
+        objects,
     };
     BTreeMap::from([(PEER.to_owned(), view)])
 }
@@ -142,7 +155,11 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         | ShadowTopicRequest::SetReadCache { .. }
         | ShadowTopicRequest::FollowSuccessor { .. }
         | ShadowTopicRequest::SetGeoMode { .. }
-        | ShadowTopicRequest::RestorePartitions { .. } => {}
+        | ShadowTopicRequest::StartTiering { .. }
+        | ShadowTopicRequest::ProveTopics { .. }
+        | ShadowTopicRequest::FinishRecovery { .. }
+        | ShadowTopicRequest::RestorePartitions { .. }
+        | ShadowTopicRequest::LegacyUnchecked(_) => {}
     }
     apply(inner, &proposal);
 }
@@ -1058,6 +1075,88 @@ fn given_a_tombstone_when_planning_should_detach_and_remove_after_the_grace() {
 }
 
 #[test]
+fn given_a_slow_tombstone_read_when_the_interval_passes_should_reread_even_after_a_recent_check() {
+    let mut peers = view([tombstone(NOW)]);
+    let peer = peers.get_mut(PEER).unwrap();
+    let completed = NOW + micros(TOMBSTONE_CONFIRM) - 1;
+    let _: Option<u64> = peer.tombstone_since.insert(key(), completed);
+    let deadline = completed + micros(TOMBSTONE_CONFIRM);
+    peer.objects.get_mut(&key()).unwrap().read_at = deadline - 1;
+    assert!(!peer.due(&key(), deadline - 1));
+    assert!(peer.due(&key(), deadline));
+    peer.objects.get_mut(&key()).unwrap().read_at = deadline;
+    assert!(!peer.due(&key(), deadline));
+}
+
+#[test]
+fn given_a_first_tombstone_read_when_planning_before_second_read_should_not_detach_until_confirmed()
+{
+    let (inner, _) = adopted();
+    let deleted_at = NOW - 10;
+    let mut peers = view([tombstone(deleted_at)]);
+    let peer = peers.get_mut(PEER).unwrap();
+    let _: Option<u64> = peer.tombstone_since.insert(key(), NOW);
+    peer.objects.get_mut(&key()).unwrap().read_at = NOW;
+
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        None,
+        "first tombstone read must not detach immediately"
+    );
+
+    let reread_early = NOW + micros(REREAD_INTERVAL);
+    peers
+        .get_mut(PEER)
+        .unwrap()
+        .objects
+        .get_mut(&key())
+        .unwrap()
+        .read_at = reread_early;
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW + micros(TOMBSTONE_CONFIRM),
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        None,
+        "wall time passing without a fresh read past TOMBSTONE_CONFIRM must not detach"
+    );
+
+    let confirmed_read = NOW + micros(TOMBSTONE_CONFIRM);
+    peers
+        .get_mut(PEER)
+        .unwrap()
+        .objects
+        .get_mut(&key())
+        .unwrap()
+        .read_at = confirmed_read;
+    assert!(matches!(
+        plan(
+            &inner,
+            &peers,
+            confirmed_read,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        Some(ShadowTopicRequest::DetachTopic { deleted_at: at, .. }) if at == deleted_at
+    ));
+}
+
+#[test]
 fn given_a_stale_peer_when_planning_should_remove_only_topics_past_their_grace() {
     let (mut inner, stream_id) = adopted();
     let mut peers = view([]);
@@ -1131,6 +1230,49 @@ fn given_listings_without_the_object_when_planning_should_remove_the_topic_once_
     back.get_mut(PEER).unwrap().missing_since = peers[PEER].missing_since.clone();
     note_absences(&inner, &mut back, confirmed);
     assert!(back[PEER].missing_since.is_empty(), "the object came back");
+}
+
+#[test]
+fn given_a_detached_shadow_whose_object_is_gone_when_absence_confirms_should_remove_before_peer_grace()
+ {
+    let peer_grace = micros(Duration::from_hours(1));
+    let (mut inner, stream_id) = adopted();
+    detach(&mut inner, stream_id, NOW - 10);
+    let mut peers = view([]);
+    let confirmed = NOW + micros(ABSENCE_CONFIRM);
+    assert!(confirmed < (NOW - 10) + peer_grace);
+
+    note_absences(&inner, &mut peers, NOW);
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW,
+            peer_grace,
+            Adoptions::Propose,
+            &Growths::default()
+        )
+        .proposal,
+        None,
+        "before absence confirmation"
+    );
+
+    note_absences(&inner, &mut peers, confirmed);
+    assert!(
+        matches!(
+            plan(
+                &inner,
+                &peers,
+                confirmed,
+                peer_grace,
+                Adoptions::Propose,
+                &Growths::default()
+            )
+            .proposal,
+            Some(ShadowTopicRequest::RemoveTopic { .. })
+        ),
+        "detached shadow whose origin purged its objects must be removed once absence confirms"
+    );
 }
 
 #[test]
@@ -1439,10 +1581,10 @@ fn given_the_shadow_of_a_topic_that_places_batches_when_deriving_its_runtime_opt
 }
 
 /// A linked shadow topic holds the copy of the peer's log that the link
-/// appends to, so its partitions follow no log in the peer's store and
-/// tier their own.
+/// appends to, so its partitions follow no log in the peer's store. They
+/// tier their own only in a cluster that can.
 #[test]
-fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_follow_no_peer_log()
+fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_log_of_its_own_and_follow_no_peer_log()
  {
     let (inner, stream_id) = adopted_from(TopicObject {
         geo_mode: TopicGeoMode::GeoLink,
@@ -1457,7 +1599,7 @@ fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of
     );
     let runtime = topic.resolved.runtime;
     assert!(runtime.geo_link_shadow);
-    assert!(runtime.tiered_storage);
+    assert!(!runtime.tiered_storage);
     assert!(!runtime.places_batches);
     assert!(!runtime.geo_topic);
     assert!(!runtime.geo_link_origin);
@@ -1554,4 +1696,66 @@ fn given_a_peer_that_switches_its_mode_when_planning_should_make_the_shadow_topi
         ..object(key(), "orders", 10)
     }]);
     assert_eq!(planned(&inner, &linked), None);
+}
+
+#[test]
+fn given_an_apply_gap_in_the_view_this_node_leads_when_passing_should_pause_and_keep_what_it_read()
+{
+    let leads = |caught_up, settled, claimed| Leadership {
+        caught_up,
+        settled,
+        claimed,
+        view: Some(4),
+    };
+
+    assert_eq!(leads(false, true, false).gate(Some(4)), Gate::Pause);
+    assert_eq!(leads(true, true, false).gate(Some(4)), Gate::Run);
+    assert_eq!(leads(true, true, false).gate(Some(3)), Gate::Restart);
+    assert_eq!(leads(false, true, false).gate(Some(3)), Gate::Stop);
+    assert_eq!(leads(false, true, false).gate(None), Gate::Stop);
+    assert_eq!(leads(false, false, false).gate(Some(4)), Gate::Stop);
+    assert_eq!(leads(true, true, true).gate(Some(4)), Gate::Stop);
+}
+
+#[test]
+fn given_a_detached_linked_shadow_when_store_confirms_absence_before_grace_should_not_remove_early()
+{
+    let (mut inner, stream_id) = adopted_from(TopicObject {
+        geo_mode: TopicGeoMode::GeoLink,
+        ..object(key(), "orders", 10)
+    });
+    detach(&mut inner, stream_id, NOW - 10);
+
+    let mut peers = view([]);
+    let peer = peers.get_mut(PEER).expect("peer view");
+    peer.complete = true;
+    let _: Option<u64> = peer
+        .missing_since
+        .insert(key(), NOW - micros(ABSENCE_CONFIRM));
+
+    assert_eq!(
+        plan(
+            &inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal,
+        None,
+        "store absence must not remove a detached geo_link shadow before its local grace expires"
+    );
+    assert!(matches!(
+        plan(
+            &inner,
+            &peers,
+            NOW + GRACE,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal,
+        Some(ShadowTopicRequest::RemoveTopic { target }) if target.created_revision == PEER_REVISION
+    ));
 }

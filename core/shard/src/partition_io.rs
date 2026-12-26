@@ -612,9 +612,13 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
             self.counters.active.get(),
             self.counters.queued.get(),
             self.charged.get(),
-            self.ready.present.borrow().len(),
+            self.wait_depth(),
             self.counters.quarantined.get(),
         );
+    }
+
+    pub(crate) fn wait_depth(&self) -> usize {
+        self.ready.present.borrow().len()
     }
 }
 
@@ -639,8 +643,14 @@ where
             .get_io_owner(&token.identity.namespace)
             .filter(|partition| partition.incarnation() == token.identity.incarnation)
         {
+            // A retiring partition can discard an I/O failure and return Ok.
+            let removed = token.identity.continuation
+                == partitions::PartitionIoContinuation::Retention
+                && matches!(result, PartitionIoResult::SegmentRemoved(Ok(())));
             if let Err(error) = partition.accept_io(token.identity, result) {
                 tracing::error!(namespace_raw = token.identity.namespace.inner(), %error, "partition I/O acceptance failed");
+            } else if removed {
+                self.metrics.record_retention_removal();
             }
             self.stage_wanted_upload(token.identity.namespace, partition);
             self.stage_long_term_change(token.identity.namespace, partition);
@@ -694,7 +704,19 @@ where
             self.partition_io.release(token.slot);
         }
         match step {
-            partitions::PartitionIoStep::WireActions(actions) => {
+            partitions::PartitionIoStep::WireActions(mut actions) => {
+                actions.retain(|action| {
+                    if !matches!(action, VsrAction::SendCommitReply { .. }) {
+                        return true;
+                    }
+                    crate::commit_batch::queue_commit_reply(
+                        &self.reply_outbox,
+                        partition.consensus(),
+                        action,
+                        self.node_handoff_state().partition_reply_flags(partition),
+                    );
+                    false
+                });
                 crate::dispatch_partition_wire_actions_batched::<B, _, MJ, _>(
                     partition.consensus(),
                     partition,

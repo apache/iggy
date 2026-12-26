@@ -33,6 +33,7 @@
 )]
 
 mod actions;
+mod claims;
 mod coordinator;
 mod explore;
 mod headers;
@@ -395,6 +396,8 @@ fn given_cancellation_when_exploring_should_stay_safe_and_finish_either_way() {
     let report = explore(&spec, Stop::Never);
 
     assert_finishes(&report);
+    assert!(report.reached(Situation::SourceReopened));
+    assert!(report.reached(Situation::CutWonCancellation));
 }
 
 #[test]
@@ -542,8 +545,15 @@ fn given_install_of_an_uncommitted_cut_when_exploring_should_commit_conflicting_
 
     let report = explore(&spec, Stop::AtHistoryViolation);
 
-    assert_history(&report, 23, |violation| {
-        matches!(violation, Violation::Conflict { .. })
+    assert_history(&report, 21, |violation| {
+        matches!(
+            violation,
+            Violation::Conflict {
+                op: 1,
+                first: Kind::Abandon,
+                second: Kind::Handover
+            }
+        )
     });
 }
 
@@ -578,12 +588,13 @@ fn given_state_transfer_of_the_committed_prefix_only_when_lost_storage_votes_as_
     let mut spec = happy_minimal();
     spec.split_writes = true;
     spec.bounds.storage_losses = 1;
+    spec.bounds.states_max = 20_000_000;
     spec.disabled = Some(Guard::LostStorageUntrusted);
 
     let report = explore(&spec, Stop::Never);
 
     // The incarnation fence covers this spec, the guard's own regression shows where it still matters.
-    assert_complete_and_safe(&report);
+    assert_exhaustive_safety(&report);
 }
 
 #[test]
@@ -1670,10 +1681,11 @@ fn given_barred_copies_after_a_withdrawn_view_change_when_exploring_with_the_esc
 fn given_minimal_overlapping_move_with_one_crash_when_exploring_should_stay_safe_and_finish() {
     let mut spec = Spec::reference("minimal 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
     spec.user_appends = 0;
+    spec.bounds.states_max = 6_000_000;
 
     let report = explore(&spec, Stop::Never);
 
-    assert_complete_and_safe(&report);
+    assert_exhaustive_safety(&report);
     for situation in [
         Situation::SourcePrimaryLostBeforeNotice,
         Situation::SourceRecoveredCut,
@@ -1699,7 +1711,7 @@ fn given_happy_overlapping_move_with_user_append_when_exploring_should_finish_wi
 
     let report = explore(&spec, Stop::Never);
 
-    assert_complete_and_safe(&report);
+    assert_exhaustive_safety(&report);
     assert!(report.reached(Situation::Finished));
 }
 
@@ -1714,16 +1726,11 @@ fn given_split_writes_and_one_storage_loss_when_exploring_a_bounded_prefix_shoul
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
-    assert!(
-        report.depth >= 11,
-        "the guard counterexamples of this spec need depth 10\n{}",
-        report.render()
-    );
+    assert_bounded_prefix_safety(&report, 11);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_split_writes_and_one_storage_loss_when_exploring_should_stay_safe_and_finish() {
     let mut spec = happy_minimal();
     spec.split_writes = true;
@@ -1731,32 +1738,32 @@ fn given_split_writes_and_one_storage_loss_when_exploring_should_stay_safe_and_f
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 24);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_overlapping_move_with_user_append_when_exploring_should_stay_safe_and_finish() {
     let spec = Spec::reference("overlap 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 20);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_replicated_ordinary_writes_when_exploring_should_protect_the_cut_predecessors() {
     let mut spec = Spec::reference("replicated 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
     spec.user_durability = UserDurability::Replicated;
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 19);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_spontaneous_suspicion_when_exploring_should_stay_safe() {
     let mut spec = Spec::reference("suspicion 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
     spec.user_appends = 0;
@@ -1764,24 +1771,26 @@ fn given_spontaneous_suspicion_when_exploring_should_stay_safe() {
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 20);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_groups_of_four_and_five_when_exploring_should_stay_safe() {
-    for (name, source, target, primary) in [
+    for (name, source, target, primary, min_depth) in [
         (
             "factor four 0123 to 0124",
             &[0u8, 1, 2, 3][..],
             &[0u8, 1, 2, 4][..],
             4u8,
+            16usize,
         ),
         (
             "factor five 01234 to 01235",
             &[0, 1, 2, 3, 4][..],
             &[0, 1, 2, 3, 5][..],
             5,
+            17usize,
         ),
     ] {
         let mut spec = Spec::reference(name, source, target, primary);
@@ -1789,7 +1798,7 @@ fn given_groups_of_four_and_five_when_exploring_should_stay_safe() {
 
         let report = explore(&spec, Stop::Never);
 
-        assert_safe(&report);
+        assert_bounded_prefix_safety(&report, min_depth);
     }
 }
 
@@ -2377,8 +2386,8 @@ fn assert_safe(report: &Report) {
 }
 
 /// Progress the plan requires: every state can still finish inside the bounds.
-fn assert_finishes(report: &Report) {
-    assert_complete_and_safe(report);
+fn assert_bounded_progress(report: &Report) {
+    assert_exhaustive_safety(report);
     assert!(report.liveness, "liveness not checked\n{}", report.render());
     assert_eq!(
         report.bound_only,
@@ -2389,13 +2398,38 @@ fn assert_finishes(report: &Report) {
     assert!(report.reached(Situation::Finished));
 }
 
-fn assert_complete_and_safe(report: &Report) {
+fn assert_finishes(report: &Report) {
+    assert_bounded_progress(report);
+}
+
+fn assert_exhaustive_safety(report: &Report) {
     assert!(
         !report.incomplete,
-        "search hit the state limit\n{}",
+        "exhaustive safety search hit the expansion cap\n{}",
         report.render()
     );
     assert_safe(report);
+}
+
+fn assert_complete_and_safe(report: &Report) {
+    assert_exhaustive_safety(report);
+}
+
+/// Explicit wide-prefix safety check: confirms no violation or dead end through
+/// `min_depth`, while recording that the search stopped at its expansion cap.
+fn assert_bounded_prefix_safety(report: &Report, min_depth: usize) {
+    assert_safe(report);
+    assert!(
+        report.depth >= min_depth,
+        "prefix search reached depth {}, expected at least {min_depth}\n{}",
+        report.depth,
+        report.render()
+    );
+    assert!(
+        report.incomplete,
+        "prefix search unexpectedly completed; promote to an exhaustive safety claim\n{}",
+        report.render()
+    );
 }
 
 /// The shortest counterexample is pinned by length, so a model change that

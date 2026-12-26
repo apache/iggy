@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::metadata_transfer::TransferTargetReply;
+use iggy_binary_protocol::PrepareProgressHeader;
 
 /// Frames the shard sent to peer nodes, as `(peer, frame)`.
 type SentFrames = Rc<RefCell<Vec<(u8, Message<GenericHeader>)>>>;
@@ -91,6 +92,141 @@ fn sent_batches<E: bytemuck::Pod>(sent: &SentFrames, command: Command) -> Vec<(u
             (*peer, iggy_binary_protocol::batch_entries(body).collect())
         })
         .collect()
+}
+
+#[compio::test]
+async fn given_a_pending_partition_view_when_the_write_lands_should_reply_to_the_newest_heartbeat()
+{
+    let (owner, sent) = batch_owner(0, REPAIR_VIEW, &Rc::new(Cell::new(None)));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    partitions.remove(&namespace).unwrap();
+    let mut backup = repairing_replica(&owner.bus, namespace, (0, 3), REPAIR_PRIMARY, 0, 0);
+    backup.set_repair(None);
+    backup.set_superblock(
+        Rc::new(HeldSuperblock {
+            entered: RefCell::new(None),
+            held: RefCell::new(None),
+        }),
+        None,
+    );
+    let incarnation = backup.consensus().partition_incarnation();
+    partitions.insert(namespace, backup);
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+    let probe = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut PrepareProgressHeader| {
+            header.command = Command::PrepareProgress;
+            header.size = u32::try_from(HEADER_SIZE).unwrap();
+            header.cluster = 1;
+            header.group = namespace.inner();
+            header.partition_incarnation = incarnation;
+            header.replica = REPAIR_PRIMARY;
+            header.view = REPAIR_VIEW;
+            header.nonce = 1;
+            header.kind = PrepareProgressHeader::PROBE;
+            header.seal();
+        },
+    );
+    owner.on_prepare_progress(&probe).await;
+    assert!(sent.borrow().is_empty());
+    let captured = {
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        let partitions::PartitionIoStep::Ready(plan) =
+            partition.resume_io(partitions.config()).await
+        else {
+            panic!("the probe must queue the view write");
+        };
+        partition
+            .capture_io(plan, partitions.config())
+            .unwrap()
+            .unwrap()
+    };
+    for timestamp in [5, 7, 6] {
+        let heartbeat = CommitEntry::new(
+            namespace.inner(),
+            incarnation,
+            REPAIR_VIEW,
+            0,
+            timestamp,
+            HeartbeatState::Busy,
+            REPAIR_PRIMARY,
+            0,
+        );
+        owner
+            .on_commit(&encode_commit_batch(1, REPAIR_PRIMARY, &[heartbeat]).unwrap())
+            .await;
+    }
+    owner.flush_reply_outbox().await;
+    assert!(sent.borrow().is_empty());
+    let result = captured.job.execute().await;
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .accept_io(captured.identity, result)
+        .unwrap();
+    captured.gate.unwrap().release();
+    partitions
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .begin_storage_recovery();
+    for _ in 0..8 {
+        owner.service_partition_io().await;
+    }
+    owner.flush_reply_outbox().await;
+    let replies = sent_batches::<CommitReplyEntry>(&sent, Command::CommitReply);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, REPAIR_PRIMARY);
+    assert_eq!(replies[0].1.len(), 1);
+    assert_eq!(replies[0].1[0].timestamp_monotonic, 7);
+    assert!(replies[0].1[0].storage_recovering());
+    owner.on_prepare_progress(&probe).await;
+    assert!(sent.borrow().iter().any(|(peer, message)| {
+        *peer == REPAIR_PRIMARY && message.header().command == Command::PrepareProgress
+    }));
+}
+
+#[compio::test]
+async fn given_a_slow_metadata_view_write_when_it_lands_should_reply_without_another_heartbeat() {
+    let (mut owner, sent) = batch_owner(0, 0, &Rc::new(Cell::new(None)));
+    let (entered, started) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.superblock = Some(Rc::new(HeldSuperblock {
+        entered: RefCell::new(Some(entered)),
+        held: RefCell::new(Some(held)),
+    }));
+    let consensus = metadata.consensus.as_mut().unwrap();
+    consensus.set_view(REPAIR_VIEW);
+    consensus.set_log_view(REPAIR_VIEW);
+    consensus.init();
+    let heartbeat = |timestamp| {
+        let entry = metadata_commit(
+            REPAIR_VIEW,
+            timestamp,
+            HeartbeatState::Busy as u8,
+            REPAIR_PRIMARY,
+        );
+        encode_commit_batch(1, REPAIR_PRIMARY, &[entry]).unwrap()
+    };
+    let first = heartbeat(5);
+    let second = heartbeat(7);
+    let mut handling = std::pin::pin!(owner.on_commit(&first));
+    assert!(futures::poll!(&mut handling).is_pending());
+    started.await.unwrap();
+    let mut newer = std::pin::pin!(owner.on_commit(&second));
+    assert!(futures::poll!(&mut newer).is_pending());
+    assert!(owner.reply_outbox.is_empty());
+    release.send(()).unwrap();
+    futures::join!(handling, newer);
+    owner.flush_reply_outbox().await;
+    let replies = sent_batches::<CommitReplyEntry>(&sent, Command::CommitReply);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1.len(), 1);
+    assert_eq!(replies[0].1[0].timestamp_monotonic, 7);
 }
 
 #[compio::test]
@@ -725,6 +861,8 @@ fn given_a_shadow_topic_when_its_peer_changes_the_read_cache_should_read_with_it
             create: Box::new(create),
             retention: ShadowRetention::default(),
             geo_mode: iggy_common::GeoMode::Geo,
+            origin_tiers: false,
+            published: false,
         },
     );
     let namespace = IggyNamespace::new(1, 3, 1);

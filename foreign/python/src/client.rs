@@ -18,11 +18,11 @@
 use bytes::Bytes;
 use iggy::prelude::{
     Client, ClientWrapper, ClusterClient, ClusterMutation, Consumer as RustConsumer,
-    ConsumerGroupClient, ConsumerOffsetClient, GeoMode as RustGeoMode, HttpClient, Identifier,
-    IggyClient as RustIggyClient, IggyConsumerBuilder, IggyError, IggyExpiry as RustIggyExpiry,
-    IggyMessage as RustMessage, MaxTopicSize as RustMaxTopicSize, MessageClient,
-    OptionKey as RustOptionKey, PartitionClient, Partitioning as RustPartitioning,
-    PersonalAccessTokenClient, PollOptions as RustPollOptions,
+    ConsumerGroupClient, ConsumerOffsetClient, GeoMode as RustGeoMode,
+    GeoReadError as RustGeoReadError, HttpClient, Identifier, IggyClient as RustIggyClient,
+    IggyConsumerBuilder, IggyError, IggyExpiry as RustIggyExpiry, IggyMessage as RustMessage,
+    MaxTopicSize as RustMaxTopicSize, MessageClient, OptionKey as RustOptionKey, PartitionClient,
+    Partitioning as RustPartitioning, PersonalAccessTokenClient, PollOptions as RustPollOptions,
     PollingStrategy as RustPollingStrategy, QuicClient, ReadError as RustReadError, SegmentClient,
     SnapshotCompression, StreamClient, StreamUpdateOptions, SystemClient, SystemSnapshotType,
     TcpClient, TcpClientConfig, TcpClientConfigBuilder, TopicClient, TopicUpdateOptions,
@@ -58,6 +58,7 @@ use crate::consumer::{
 };
 use crate::duration::{py_delta_to_iggy_duration, reject_zero};
 use crate::event_loop::{attach_unless_exiting, future_into_py, on_event_loop};
+use crate::geo_consumer::{GeoOrigin, GeoSources, opened_geo_consumer};
 use crate::identifier::PyIdentifier;
 use crate::metadata_changes::{
     MetadataChangeGroup, MetadataChangeStart, MetadataChanges, validated_query,
@@ -157,7 +158,7 @@ pub struct OptionError {
 /// A failed read of a `PartitionReader` or an `IggyConsumer`. The reader stays usable after
 /// it and retries by itself. `code` is the code of `error`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends=PyIggyError)]
+#[pyclass(frozen, subclass, extends=PyIggyError)]
 pub struct ReadError {
     /// The partition of the error, or `None` for an error of the whole reader.
     #[pyo3(get)]
@@ -209,6 +210,21 @@ impl ReadError {
     }
 }
 
+/// An error of one topic of an `IggyGeoConsumer`, or of its search for shadow topics. The consumer
+/// stays usable after it and the other topics read on.
+#[gen_stub_pyclass]
+#[pyclass(frozen, extends=ReadError)]
+pub struct GeoReadError {
+    /// The origin of the topic of the error, to pass to `IggyGeoConsumer.seek()`. `None` for an
+    /// error of the consumer itself, such as a listing of the streams that failed.
+    #[pyo3(get)]
+    origin: Option<GeoOrigin>,
+    /// The stream of the topic: the stream of the consumer or a shadow stream. `None` when
+    /// `origin` is `None`.
+    #[pyo3(get)]
+    stream: Option<String>,
+}
+
 /// The JSON error body the HTTP API returns.
 #[derive(Deserialize)]
 struct HttpErrorBody {
@@ -238,29 +254,47 @@ impl PyErrArguments for RuntimeErrorArguments {
     }
 }
 
+/// Raises an error of a geo consumer as [`to_read_error`] does, with its origin and stream.
+pub(crate) fn to_geo_read_error(error: RustGeoReadError) -> PyErr {
+    PyErr::new::<GeoReadError, _>(GeoReadErrorArguments(error))
+}
+
 struct ReadErrorArguments(RustReadError);
 
 impl PyErrArguments for ReadErrorArguments {
     fn arguments(self, py: Python<'_>) -> Py<PyAny> {
-        let error = self.0;
-        let message = error.to_string();
-        let coded = PyIggyError::from(&error.error);
-        let is_lasting_refusal = error.is_lasting_refusal();
-        let read_error = ReadError {
-            partition_id: error.partition_id,
-            error: runtime_error_value(py, &error.error),
-            skip: error.skip,
-            offset: error.offset,
-            record: error.record,
-            is_lasting_refusal,
-            lost: error.lost.map(RangeInclusive::into_inner),
-        };
-        exception_value(
-            py,
-            Bound::new(py, PyClassInitializer::from(coded).add_subclass(read_error)),
-            message,
-        )
+        let message = self.0.to_string();
+        exception_value(py, Bound::new(py, read_error_value(py, self.0)), message)
     }
+}
+
+struct GeoReadErrorArguments(RustGeoReadError);
+
+impl PyErrArguments for GeoReadErrorArguments {
+    fn arguments(self, py: Python<'_>) -> Py<PyAny> {
+        let message = self.0.to_string();
+        let geo_read_error = GeoReadError {
+            origin: self.0.origin.map(|inner| GeoOrigin { inner }),
+            stream: self.0.stream,
+        };
+        let instance = read_error_value(py, self.0.error).add_subclass(geo_read_error);
+        exception_value(py, Bound::new(py, instance), message)
+    }
+}
+
+fn read_error_value(py: Python<'_>, error: RustReadError) -> PyClassInitializer<ReadError> {
+    let coded = PyIggyError::from(&error.error);
+    let is_lasting_refusal = error.is_lasting_refusal();
+    let read_error = ReadError {
+        partition_id: error.partition_id,
+        error: runtime_error_value(py, &error.error),
+        skip: error.skip,
+        offset: error.offset,
+        record: error.record,
+        is_lasting_refusal,
+        lost: error.lost.map(RangeInclusive::into_inner),
+    };
+    PyClassInitializer::from(coded).add_subclass(read_error)
 }
 
 /// The exception instance of an SDK error: an `OptionError`, a `PendingOperationError` or an
@@ -1396,6 +1430,48 @@ impl IggyClient {
                 .await
                 .map_err(to_runtime_error)?;
             Ok(())
+        })
+    }
+
+    /// Create a personal access token for the signed-in user.
+    ///
+    /// The token is returned once, so store it when the call completes.
+    ///
+    /// Args:
+    ///     name: Token name as `str`.
+    ///     expiry: Token lifetime as `IggyExpiry`. Use `IggyExpiry.NeverExpire()` for a token that never expires.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to the raw token as `str`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If the expiry is a zero duration or too large to represent. The call is not sent.
+    ///     `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
+    ///         create on its own, so the final answer can be code 51. The token may exist with its value lost.
+    ///         Later metadata writes on this client, such as creating streams or users, raise `lane_blocked`
+    ///         until the operation is resolved or abandoned. Deleting the token does not clear the blocked lane.
+    ///         Listing tokens still works. Settle the operation with `resolve_operation` or `abandon_operation`.
+    ///         A `lane_blocked` error on create means the call was never sent, so retry it after the earlier
+    ///         operation settles. HTTP never raises this error.
+    ///     `RuntimeError`: If the name is rejected or the server refuses the request. Binary transports reject an
+    ///         empty name or one over 255 bytes with code 4. HTTP rejects a name outside 3 to 30 bytes with code 300.
+    ///         Code 51 (TCP, QUIC, WebSocket) or 300 (HTTP) means the name already exists. On HTTP, a lost reply can return code 57 after the token was
+    ///         created, so check `get_personal_access_tokens()` for the name before calling create again.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[str]", imports=("collections.abc")))]
+    fn create_personal_access_token<'a>(
+        &self,
+        py: Python<'a>,
+        name: String,
+        expiry: &IggyExpiry,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let expiry = RustIggyExpiry::try_from(expiry)?;
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let token = inner
+                .create_personal_access_token(&name, expiry)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(token.token)
         })
     }
 
@@ -3361,26 +3437,13 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
-        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
-        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
-        // then set them as the caller gives them: an id stays an id.
-        let mut builder = self
-            .inner
-            .consumer_group(name, &stream.to_string(), &topic.to_string())
-            .map_err(to_runtime_error)?
-            .stream(stream)
-            .topic(topic)
-            .without_encryptor();
-        builder = if create_consumer_group_if_not_exists {
-            builder.create_consumer_group_if_not_exists()
-        } else {
-            builder.do_not_create_consumer_group_if_not_exists()
-        };
-        if let Some(offset_drain_timeout) = offset_drain_timeout {
-            builder =
-                builder.offset_drain_timeout(py_delta_to_iggy_duration(&offset_drain_timeout)?);
-        }
+        let builder = self.group_builder(
+            name,
+            &stream,
+            &topic,
+            create_consumer_group_if_not_exists,
+            offset_drain_timeout.as_ref(),
+        )?;
         let settings = ConsumerSettings {
             polling_strategy: polling_strategy.map(|strategy| strategy.inner),
             poll_options,
@@ -3392,6 +3455,109 @@ impl IggyClient {
             allow_replay,
         };
         initialized_consumer(py, settings.apply(builder)?)
+    }
+
+    /// Creates one consumer over a geo topic and its shadow topics, the topics in this cluster
+    /// that serve the messages written in the other datacenters. `stream` and `topic` name the
+    /// topic in this cluster, and the consumer joins a group called `name` on each topic.
+    ///
+    /// `sources` says which of these topics it reads, `GeoSources.Both` by default, and
+    /// `discovery_interval` how often it looks for shadow topics that appeared or went away,
+    /// five seconds by default. The other arguments are those of `consumer_group()` and apply to
+    /// the consumer of each topic. The call waits for the group of the topic in this cluster and
+    /// not for those of the shadow topics: each is read from the moment its consumer joins. It
+    /// always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
+    /// decides about the one on the topic in this cluster.
+    /// Call `shutdown()` before dropping the consumer.
+    ///
+    /// Raises `IggyError` with `InvalidConfiguration` (2) when it reads the topic in this
+    /// cluster and that is not a geo topic or its stream is a shadow stream,
+    /// `FeatureUnavailable` (5) over HTTP, `ValueError` if
+    /// `discovery_interval` is negative or zero, and the errors of `consumer_group()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
+    #[pyo3(signature = (
+        name,
+        stream,
+        topic,
+        *,
+        sources=None,
+        discovery_interval=None,
+        polling_strategy=None,
+        poll_options=None,
+        prefetch_bytes=None,
+        prefetch_messages=None,
+        create_consumer_group_if_not_exists=true,
+        polling_retry_interval=None,
+        init_retries=None,
+        init_retry_interval=None,
+        offset_drain_timeout=None,
+        allow_replay=false,
+    ))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[IggyGeoConsumer]", imports=("collections.abc")))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
+    fn geo_consumer_group<'a>(
+        &self,
+        py: Python<'a>,
+        name: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
+        #[gen_stub(override_type(type_repr = "GeoSources | None"))] sources: Option<GeoSources>,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        discovery_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
+            &PollingStrategy,
+        >,
+        #[gen_stub(override_type(type_repr = "PollOptions | None"))] poll_options: Option<
+            PollOptions,
+        >,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] prefetch_bytes: Option<u32>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] prefetch_messages: Option<
+            u32,
+        >,
+        create_consumer_group_if_not_exists: bool,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        polling_retry_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] init_retries: Option<u32>,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        init_retry_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        offset_drain_timeout: Option<Py<PyDelta>>,
+        allow_replay: bool,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let builder = self.group_builder(
+            name,
+            &stream,
+            &topic,
+            create_consumer_group_if_not_exists,
+            offset_drain_timeout.as_ref(),
+        )?;
+        let settings = ConsumerSettings {
+            polling_strategy: polling_strategy.map(|strategy| strategy.inner),
+            poll_options,
+            prefetch_bytes,
+            prefetch_messages,
+            polling_retry_interval,
+            init_retries,
+            init_retry_interval,
+            allow_replay,
+        };
+        let mut builder = settings
+            .apply(builder)?
+            .with_shadows()
+            .sources(sources.unwrap_or(GeoSources::Both).into());
+        if let Some(discovery_interval) = discovery_interval {
+            builder = builder.discovery_interval(reject_zero(
+                py_delta_to_iggy_duration(&discovery_interval)?,
+                "discovery_interval",
+            )?);
+        }
+        opened_geo_consumer(py, builder)
     }
 
     /// Creates a standalone consumer of `partitions` of `topic`, identified by `name`: it
@@ -3543,6 +3709,40 @@ impl IggyClient {
 }
 
 define_stub_info_gatherer!(stub_info);
+
+impl IggyClient {
+    /// The builder of a member of the group `name` on `topic`, without its shared settings.
+    fn group_builder(
+        &self,
+        name: &str,
+        stream: &PyIdentifier,
+        topic: &PyIdentifier,
+        create_consumer_group_if_not_exists: bool,
+        offset_drain_timeout: Option<&Py<PyDelta>>,
+    ) -> PyResult<IggyConsumerBuilder> {
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
+        // then set them as the caller gives them: an id stays an id.
+        let mut builder = self
+            .inner
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
+            .map_err(to_runtime_error)?
+            .stream(stream)
+            .topic(topic)
+            .without_encryptor();
+        builder = if create_consumer_group_if_not_exists {
+            builder.create_consumer_group_if_not_exists()
+        } else {
+            builder.do_not_create_consumer_group_if_not_exists()
+        };
+        if let Some(offset_drain_timeout) = offset_drain_timeout {
+            builder =
+                builder.offset_drain_timeout(py_delta_to_iggy_duration(offset_drain_timeout)?);
+        }
+        Ok(builder)
+    }
+}
 
 /// The settings that a standalone consumer and a consumer group member share.
 struct ConsumerSettings {

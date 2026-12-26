@@ -49,7 +49,7 @@ use iggy_binary_protocol::codes::GET_GEO_POSITIONS_CODE;
 use iggy_binary_protocol::requests::consumer_offsets::GetGeoPositionsRequest;
 use iggy_binary_protocol::responses::consumer_offsets::GeoPositionsResponse;
 use iggy_binary_protocol::{PrepareHeader, WireDecode};
-use iggy_common::{IggyError, IggyTimestamp};
+use iggy_common::IggyError;
 use iggy_object_store::{GeoLog, GeoPosition, PositionHolder};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -85,7 +85,7 @@ struct State {
     /// nothing.
     epoch: u64,
     running: bool,
-    /// When the next pass may start, in microseconds since the Unix epoch.
+    /// When the next pass can start, in microseconds on the monotonic clock.
     next_pass_at: u64,
     /// Per origin, the passes in a row that failed and when the next one
     /// may start.
@@ -547,7 +547,7 @@ impl LinkPositionLister {
     pub fn pass<B, MJ, S, SB>(
         &self,
         shard: &Rc<ShellShard<B, MJ, S, SB>>,
-        now: IggyTimestamp,
+        monotonic_now: u64,
         place: NodePlace,
     ) where
         B: ShellBus + Unpin,
@@ -563,10 +563,10 @@ impl LinkPositionLister {
             return;
         }
         let mut state = self.state.borrow_mut();
-        if state.running || now.as_micros() < state.next_pass_at {
+        if state.running || monotonic_now < state.next_pass_at {
             return;
         }
-        state.next_pass_at = now.as_micros().saturating_add(interval);
+        state.next_pass_at = monotonic_now.saturating_add(interval);
         let cluster_uid = own_cluster_uid(shard);
         let (logs, leads, retired) = shard.plane.metadata().mux_stm.streams().read(|inner| {
             let logs = link_logs(inner, &self.origin, cluster_uid);
@@ -585,7 +585,7 @@ impl LinkPositionLister {
                     && state
                         .backoff
                         .get(*origin)
-                        .is_none_or(|(_, next_at)| now.as_micros() >= *next_at)
+                        .is_none_or(|(_, next_at)| monotonic_now >= *next_at)
             })
             .map(|origin| {
                 (
@@ -621,7 +621,7 @@ impl LinkPositionLister {
             let mut completed = task_state.borrow_mut();
             completed.running = false;
             if completed.epoch == epoch {
-                completed.finish(&task_shard, &origin, read, (now, interval), place);
+                completed.finish(&task_shard, &origin, read, (monotonic_now, interval), place);
             }
         });
     }
@@ -644,7 +644,7 @@ impl State {
         shard: &ShellShard<B, MJ, S, SB>,
         origin: &str,
         read: Vec<(String, Result<PeerPass, LinkPassError>)>,
-        (now, interval): (IggyTimestamp, u64),
+        (monotonic_now, interval): (u64, u64),
         place: NodePlace,
     ) where
         B: ShellBus + Unpin,
@@ -662,7 +662,7 @@ impl State {
             .read(|inner| link_logs(inner, origin, cluster_uid));
         let metrics = shard.metrics();
         for (peer, pass) in read {
-            self.settle(&peer, pass.is_err(), now, interval);
+            self.settle(&peer, pass.is_err(), monotonic_now, interval);
             match pass {
                 Ok(pass) => {
                     for _ in 0..pass.answered {
@@ -689,7 +689,7 @@ impl State {
 
     /// End a pass of `origin`: start its wait when it failed, and end it
     /// when it succeeded.
-    fn settle(&mut self, origin: &str, failed: bool, now: IggyTimestamp, interval: u64) {
+    fn settle(&mut self, origin: &str, failed: bool, monotonic_now: u64, interval: u64) {
         if !failed {
             if self.backoff.remove(origin).is_some() {
                 info!(
@@ -708,7 +708,7 @@ impl State {
                  the positions they hold"
             );
         }
-        let next_at = now.as_micros().saturating_add(backoff(interval, failures));
+        let next_at = monotonic_now.saturating_add(backoff(interval, failures));
         let _: Option<(u32, u64)> = self.backoff.insert(origin.to_owned(), (failures, next_at));
     }
 
@@ -830,7 +830,7 @@ mod tests {
             topic.partitions.push(Partition::new(
                 partition_id,
                 0,
-                IggyTimestamp::default(),
+                iggy_common::IggyTimestamp::default(),
                 revision,
                 0,
             ));
@@ -857,6 +857,10 @@ mod tests {
             deleted_at: shadow.detached.then_some(1),
             retention: ShadowRetention::default(),
             geo_mode: shadow.geo_mode,
+            origin_tiers: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         });
         shadow_stream.topics.insert(shadow_topic);
         let mut inner = StreamsInner::default();

@@ -77,6 +77,17 @@ public interface PartitionsClient {
     CompletableFuture<Void> deletePartitions(StreamId streamId, TopicId topicId, Long partitionsCount);
 
     /**
+     * Deletes the oldest sealed segments of a partition asynchronously. The active segment and its messages stay.
+     *
+     * @param streamId The stream identifier
+     * @param topicId The topic identifier
+     * @param partitionId The partition identifier
+     * @param segmentsCount The number of sealed segments to delete, oldest first
+     * @return A CompletableFuture that completes when the operation is done
+     */
+    CompletableFuture<Void> deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount);
+
+    /**
      * Gets one page of the partitions of a topic.
      *
      * @param streamId The stream identifier

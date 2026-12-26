@@ -141,6 +141,23 @@ fn given_a_metadata_transition_report_when_relayed_should_stage_only_the_reporte
     };
     assert!(reports_for_itself(&cut, 0));
     assert!(reports_for_itself(&confirmed, 31));
+    for cleanup in [
+        ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 20 },
+        ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 20 },
+        ReportClusterTransitionRequest::ReleasedDiskRecorded {
+            node: 0,
+            incarnation: 0x10,
+        },
+        ReportClusterTransitionRequest::StoreReleaseDropped {
+            node: 0,
+            incarnation: 0x10,
+        },
+    ] {
+        assert!(
+            !reports_for_itself(&cleanup, 0),
+            "only the primary itself proposes a cleanup"
+        );
+    }
 }
 
 /// The whole classification in one table: only a successful commit hands
@@ -2121,4 +2138,18 @@ async fn given_relayed_revocation_when_primary_resolved_it_should_propose_nothin
             "the relay of {case}"
         );
     }
+}
+
+#[test]
+fn given_a_migration_producer_blocker_when_forwarded_should_require_its_own_node() {
+    let report = ReportClusterTransitionRequest::MigrationProducerState {
+        operation_id: 7,
+        namespace: 1,
+        incarnation: 2,
+        configuration_epoch: 3,
+        node: 4,
+        disk: 5,
+    };
+    assert!(reports_for_itself(&report, 4));
+    assert!(!reports_for_itself(&report, 2));
 }

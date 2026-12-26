@@ -24,13 +24,14 @@
 //! store identity check finds the root claimed by exactly that cluster and
 //! it is the caught-up metadata primary, and then:
 //!
-//! 1. Reads the retired cluster's live geo topic objects, its manifests and
-//!    the indexes of its self-describing fresh objects, and plans each
-//!    partition, see [`partitions::plan_partition`]. For a `geo_link`
-//!    partition it walks the store's segments and asks every linked peer
-//!    where its shadow ends. Nothing is written before every partition is
-//!    planned and every linked peer answered, and a topic object under the
-//!    root that does not decode stops the recovery.
+//! 1. Reads the retired cluster's live geo topic objects, its manifests, the
+//!    long-term segments it stored after them and the indexes of its
+//!    self-describing fresh objects, and plans each partition, see
+//!    [`partitions::plan_partition`]. For a `geo_link` partition it walks
+//!    the store's segments and asks every linked peer where its shadow
+//!    ends. Nothing is written before every partition is planned and every
+//!    linked peer answered, and a topic object under the root that does not
+//!    decode stops the recovery.
 //! 2. Pulls the tail of each `geo_link` partition and stores it in pages
 //!    with its plan, one partition after the other, so it holds one page of
 //!    one tail at a time. A plan that an earlier attempt stored for the same
@@ -56,6 +57,7 @@
 //! cluster, and a restore commits as a no-op.
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
@@ -82,9 +84,9 @@ use metadata::stm::shadow::{
 };
 use metadata::stm::stream::StreamsInner;
 use partitions::{
-    DropReason, FreshScan, LinkRecoveryPlan, PartitionRecovery, RecoveryPlanError, SkipReason,
-    StopReason, StoreWalk, StoredRecoveryPlan, TailPageWriter, list_topic_keys, plan_partition,
-    scan_fresh_objects, walk_stored_segments,
+    DropReason, FreshScan, LeftReason, LinkRecoveryPlan, PartitionRecovery, RecoveryPlanError,
+    SkipReason, StopReason, StoreWalk, StoredRecoveryPlan, TailPageWriter, list_topic_keys,
+    plan_partition, read_claim, scan_fresh_objects, take_leftover_segments, walk_stored_segments,
 };
 use serde::Serialize;
 use shard::peer_links::PeerLinks;
@@ -93,6 +95,8 @@ use tracing::{info, warn};
 use crate::shell::ServerShard;
 use link_tail::{PeerAnswer, PullError, TailChoice, TailTarget};
 
+#[cfg(test)]
+mod leftover_tests;
 mod link_tail;
 
 /// What `[geo]` asks of a recovery.
@@ -159,6 +163,8 @@ pub enum OriginRecoveryError {
          runs into a cluster whose disks are empty"
     )]
     NotEmpty(usize),
+    #[error("the store identity object no longer names the retired cluster")]
+    ClaimChanged,
     #[error("cluster {0:032x} already recovered the retired cluster")]
     RecoveredByAnother(u128),
     #[error("the recovery record in the store does not decode")]
@@ -256,7 +262,8 @@ pub struct PartitionReport {
     pub topic_id: u64,
     pub partition_id: u64,
     pub created_revision: u64,
-    /// F: the last offset of the retired cluster's manifest.
+    /// F: the last offset of the retired cluster's long-term segments, those
+    /// of its manifest and those taken back after it.
     pub floor: Option<u64>,
     /// P: the last offset that proofs name, without a gap from F.
     pub proven_through: Option<u64>,
@@ -267,6 +274,12 @@ pub struct PartitionReport {
     /// The first offset two different proofs bind, when there is one.
     pub conflict_at: Option<u64>,
     pub dropped: Vec<DroppedReport>,
+    /// How many long-term segments that the manifest does not list came
+    /// back.
+    pub segments_taken_back: usize,
+    /// The long-term segments above the manifest's floor that did not, whose
+    /// objects are still in the store.
+    pub segments_left: Vec<SegmentLeftReport>,
     /// `geo` or `geo_tiered`, as the topic object last named it.
     pub geo_mode: &'static str,
     /// The retired cluster may have committed messages past the cutover
@@ -290,6 +303,13 @@ pub struct DroppedReport {
     pub first_offset: u64,
     pub last_offset: u64,
     pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SegmentLeftReport {
+    pub first_offset: u64,
+    pub last_offset: u64,
+    pub reason: String,
 }
 
 impl OriginRecovery {
@@ -328,6 +348,7 @@ impl OriginRecovery {
         let topics = self.live_topics(store, layout).await?;
         let streams = streams_of(&topics);
         check_metadata_holds_only(shard, &streams)?;
+        let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, retired).await?;
         let links = shard.peer_links();
         let mut recoveries = Vec::new();
@@ -348,11 +369,10 @@ impl OriginRecovery {
                     );
                     continue;
                 }
-                let manifest = read_manifest(store, layout, &prefix).await?;
-                let recovery =
-                    plan_partition(retired, prefix, manifest, &scan, self.adopt_unproven)
-                        .map_err(|error| OriginRecoveryError::Plan { prefix, error })?;
-                recoveries.push(recovery);
+                recoveries.push(
+                    self.plan_placed((store, layout), claimed_at, &scan, prefix)
+                        .await?,
+                );
             }
         }
         let mut linked = Vec::with_capacity(probed.len());
@@ -396,6 +416,42 @@ impl OriginRecovery {
         .await?;
         log_report(&report, &layout.recovery_report_key(retired));
         Ok(report)
+    }
+
+    /// When the retired cluster claimed the root. An object no newer than
+    /// that is of a cluster before it.
+    async fn claimed_at<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+    ) -> Result<SystemTime, OriginRecoveryError> {
+        read_claim(store, layout)
+            .await?
+            .filter(|claim| claim.cluster_uid == self.retired_cluster_uid)
+            .map(|claim| claim.claimed_at)
+            .ok_or(OriginRecoveryError::ClaimChanged)
+    }
+
+    /// Plan the partition `prefix`, whose batches the store places, from its
+    /// long-term segments and the fresh objects of `scan`.
+    async fn plan_placed<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        claimed_at: SystemTime,
+        scan: &FreshScan,
+        prefix: ObjectPrefix,
+    ) -> Result<PartitionRecovery, OriginRecoveryError> {
+        let manifest = read_manifest(store, layout, &prefix).await?;
+        let published =
+            take_leftover_segments((store, layout), claimed_at, prefix, manifest).await?;
+        plan_partition(
+            self.retired_cluster_uid,
+            prefix,
+            published,
+            scan,
+            self.adopt_unproven,
+        )
+        .map_err(|error| OriginRecoveryError::Plan { prefix, error })
     }
 
     /// The retired cluster's live geo topics, in the order of their
@@ -852,6 +908,16 @@ impl PartitionReport {
                     reason: drop_reason(dropped.reason),
                 })
                 .collect(),
+            segments_taken_back: recovery.taken_back,
+            segments_left: recovery
+                .left
+                .iter()
+                .map(|left| SegmentLeftReport {
+                    first_offset: left.start_offset,
+                    last_offset: left.end_offset,
+                    reason: left_reason(&left.reason),
+                })
+                .collect(),
             geo_mode: match geo_mode {
                 TopicGeoMode::Geo => "geo",
                 TopicGeoMode::GeoTiered => "geo_tiered",
@@ -876,6 +942,19 @@ const fn drop_reason(reason: DropReason) -> &'static str {
         DropReason::AdoptionOff => "adoption_off",
         DropReason::ProofsConflict => "proofs_conflict",
         DropReason::InvalidProducer => "invalid_producer",
+    }
+}
+
+fn left_reason(reason: &LeftReason) -> String {
+    match reason {
+        LeftReason::Incomplete => "incomplete".to_owned(),
+        LeftReason::Gone => "gone".to_owned(),
+        LeftReason::EarlierCluster => "earlier_cluster".to_owned(),
+        LeftReason::Metadata(error) => format!("metadata: {error}"),
+        LeftReason::NoChecksum => "no_checksum".to_owned(),
+        LeftReason::Overlaps => "overlaps".to_owned(),
+        LeftReason::PastGap => "past_gap".to_owned(),
+        LeftReason::LogFull => "log_full".to_owned(),
     }
 }
 
@@ -1087,7 +1166,8 @@ async fn store_report<S: ObjectStore>(
     Ok(())
 }
 
-/// Restore every stream, then every topic in the order of its revision.
+/// Restore every stream, then every topic in the order of its revision, and
+/// record the recovery.
 async fn restore_metadata(
     shard: &ServerShard,
     retired_cluster_uid: u128,
@@ -1123,7 +1203,15 @@ async fn restore_metadata(
     {
         submit(shard, request).await?;
     }
-    Ok(())
+    // Last, so a peer follows this cluster only once it holds every topic
+    // that the store had, and also when the store had none.
+    submit(
+        shard,
+        ShadowTopicRequest::FinishRecovery {
+            source: restored_source(origin, retired_cluster_uid, 0),
+        },
+    )
+    .await
 }
 
 fn restored_source(origin: &str, retired_cluster_uid: u128, stream_id: u64) -> ShadowStream {
@@ -1251,6 +1339,8 @@ fn restored_topic(
             TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
             TopicGeoMode::GeoLink => GeoMode::GeoLink,
         }),
+        // Only a `geo_link` topic that tiers has an object.
+        tiered_storage: (object.geo_mode == TopicGeoMode::GeoLink).then_some(true),
         // The only duration of the topic that its object records.
         geo_durations: GeoTopicDurations {
             tombstone_grace: (object.tombstone_grace != 0)
@@ -1288,9 +1378,24 @@ fn log_report(report: &RecoveryReport, key: &str) {
             proven_batches = partition.proven_batches,
             adopted_batches = partition.adopted_batches,
             dropped_batches = partition.dropped.len(),
+            segments_taken_back = partition.segments_taken_back,
             geo_mode = partition.geo_mode,
             "recovered a geo partition of the retired cluster"
         );
+        if let Some(left) = partition.segments_left.first() {
+            warn!(
+                stream_id = partition.stream_id,
+                topic_id = partition.topic_id,
+                partition_id = partition.partition_id,
+                first_offset = left.first_offset,
+                last_offset = left.last_offset,
+                reason = left.reason,
+                left_out = partition.segments_left.len(),
+                "the store holds long-term segments that the retired cluster's manifest does not \
+                 list and the recovery does not take; the rebuilt cluster deletes them later, so \
+                 copy any you need first; the report names each one"
+            );
+        }
         if partition.unuploaded_tail_lost {
             warn!(
                 stream_id = partition.stream_id,
@@ -1661,7 +1766,7 @@ mod tests {
                     may_hold_unpublished_whole_batches: marked,
                     segments: Vec::new(),
                 });
-                plan_partition(RETIRED, prefix, manifest, &scan, false)
+                plan_partition(RETIRED, prefix, manifest.into(), &scan, false)
                     .expect("an empty partition plans")
             })
             .collect();
@@ -1813,7 +1918,11 @@ mod tests {
                 | ShadowTopicRequest::SetReadCache { .. }
                 | ShadowTopicRequest::FollowSuccessor { .. }
                 | ShadowTopicRequest::SetGeoMode { .. }
-                | ShadowTopicRequest::AddPartitions { .. }) => {
+                | ShadowTopicRequest::StartTiering { .. }
+                | ShadowTopicRequest::ProveTopics { .. }
+                | ShadowTopicRequest::FinishRecovery { .. }
+                | ShadowTopicRequest::AddPartitions { .. }
+                | ShadowTopicRequest::LegacyUnchecked(_)) => {
                     panic!("a restore of a topic: {other:?}")
                 }
             }

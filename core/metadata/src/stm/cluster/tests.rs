@@ -859,6 +859,10 @@ fn given_a_partition_when_moving_should_record_its_target_and_mark_the_partition
             acked_nodes: 0,
             released_nodes: 0,
             store_checks: BTreeMap::new(),
+            waived_nodes: 0,
+            abandonment: None,
+            retained_donors: BTreeMap::new(),
+            superseded_by: None,
             created_at_us: START_US,
             updated_op: 20,
             staged_nodes: 0,
@@ -909,6 +913,7 @@ fn given_a_partition_of_a_geo_or_shadow_topic_when_moving_should_admit_it() {
         deleted_at: None,
         retention: ShadowRetention::default(),
         geo_mode: GeoMode::default(),
+        ..ShadowTopic::default()
     });
     for mut inner in [geo, shadow, movable()] {
         reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));
@@ -1974,30 +1979,6 @@ pub fn admit_move(
 }
 
 #[test]
-fn given_reordered_voters_when_confirming_should_keep_target_order_and_release_no_source() {
-    let mut inner = movable();
-    let target = [2, 0, 1];
-    let request = movement(20, inner.cluster.revision, 0, &target, 2);
-    reply(&apply_at(&mut inner, &request, client(20)));
-    let changed = movement(20, inner.cluster.revision, 0, &[0, 2, 1], 2);
-    assert_refused(
-        &apply_at(&mut inner, &changed, client(21)),
-        ManageClusterResult::RequestMismatch,
-    );
-    assert_eq!(report(&mut inner, cut(90, 5), 22).code, 0);
-    assert_eq!(report(&mut inner, confirm(91, 0b101), 23).code, 0);
-    let installed = partition(&inner, 0).configuration(3).unwrap();
-    assert_eq!(installed.members().nodes(), &target);
-    assert_eq!(installed.incarnations(), disks(&[0x12, 0x10, 0x11]));
-    assert_eq!(partition(&inner, 0).view_floor(), 6);
-    let moved = &inner.cluster.moves[&20];
-    assert_eq!(moved.phase, MovePhase::Completed);
-    assert_eq!(moved.source_only_nodes(), 0);
-    assert_eq!(moved.released_nodes, 0);
-    inner.cluster.validate().unwrap();
-}
-
-#[test]
 fn given_disjoint_voters_when_confirming_a_move_should_publish_in_order_and_hold_sources_until_every_target_acks()
  {
     let promoted: Vec<_> = (3..=6).chain(25..=31).collect();
@@ -2248,7 +2229,7 @@ pub fn cancel(
     resolved_request(
         request_id,
         expected_revision,
-        WireClusterAction::CancelAdmission { operation_id },
+        WireClusterAction::CancelOperation { operation_id },
     )
 }
 
@@ -2440,6 +2421,10 @@ pub fn stored_move(
         acked_nodes: 0,
         released_nodes: 0,
         store_checks: BTreeMap::new(),
+        waived_nodes: 0,
+        abandonment: None,
+        retained_donors: BTreeMap::new(),
+        superseded_by: None,
         created_at_us: START_US,
         updated_op: operation_id,
         staged_nodes: 0,
@@ -2447,7 +2432,13 @@ pub fn stored_move(
 }
 
 /// Admit `slot` at `op` from `ip` and bind it to `incarnation` at `op + 1`.
-fn bound_learner(inner: &mut StreamsInner, op: u64, slot: u8, incarnation: u128, ip: &str) {
+pub(super) fn bound_learner(
+    inner: &mut StreamsInner,
+    op: u64,
+    slot: u8,
+    incarnation: u128,
+    ip: &str,
+) {
     let mut admission = admission_request(
         u128::from(op),
         inner.cluster.revision,
@@ -2488,12 +2479,7 @@ pub fn promote(inner: &mut StreamsInner, op: u64, nodes: &[u8], primary_node: u8
 }
 
 /// Removes `node` at `op`, with request id `op`.
-pub(in crate::stm) fn remove_voter(
-    inner: &mut StreamsInner,
-    op: u64,
-    node: u8,
-    primary_node: u8,
-) -> ApplyReply {
+pub fn remove_voter(inner: &mut StreamsInner, op: u64, node: u8, primary_node: u8) -> ApplyReply {
     let request = resolved_request(
         u128::from(op),
         inner.cluster.revision,
@@ -2524,7 +2510,11 @@ pub(in crate::stm) fn publish(
     assert_eq!(report(inner, confirm, cut_op + 1).code, 0);
 }
 
-fn staged(operation_id: u64, node: u8, incarnation: u128) -> ReportClusterTransitionRequest {
+pub(super) fn staged(
+    operation_id: u64,
+    node: u8,
+    incarnation: u128,
+) -> ReportClusterTransitionRequest {
     ReportClusterTransitionRequest::MetadataStaged {
         operation_id,
         node,
@@ -2532,7 +2522,7 @@ fn staged(operation_id: u64, node: u8, incarnation: u128) -> ReportClusterTransi
     }
 }
 
-fn metadata_cut(
+pub(super) fn metadata_cut(
     operation_id: u64,
     source_epoch: u64,
     target_digest: u128,
@@ -2546,7 +2536,7 @@ fn metadata_cut(
     }
 }
 
-fn metadata_confirm(
+pub(super) fn metadata_confirm(
     operation_id: u64,
     target_epoch: u64,
     cut_op: u64,
@@ -2558,7 +2548,7 @@ fn metadata_confirm(
     }
 }
 
-fn bind(operation_id: u64, storage_incarnation: u128) -> BindClusterNodeRequest {
+pub(super) fn bind(operation_id: u64, storage_incarnation: u128) -> BindClusterNodeRequest {
     BindClusterNodeRequest {
         certificate: None,
         operation_id,
@@ -2577,14 +2567,14 @@ pub fn client(op: u64) -> ApplyContext {
     }
 }
 
-fn server(op: u64) -> ApplyContext {
+pub(super) fn server(op: u64) -> ApplyContext {
     ApplyContext {
         metadata_op: op,
         ..ApplyContext::default()
     }
 }
 
-fn at(micros: u64) -> IggyTimestamp {
+pub(super) fn at(micros: u64) -> IggyTimestamp {
     IggyTimestamp::from(micros)
 }
 
