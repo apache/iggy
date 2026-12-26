@@ -185,6 +185,10 @@ Relative durations use the CLI host's clock.
 | `-s, --show-headers` | Include message headers in the output |
 | `--output-file <FILE>` | Append polled messages to a binary file instead of printing |
 
+When following one partition, `--last` prints the newest message and then new arrivals. On an empty partition it waits for the first message.
+`--next` reads the stored offset once at startup. Later commits by other sessions do not move the follower.
+Press Ctrl-C once to stop. If output stalls, press Ctrl-C again to exit immediately. This can discard output that was already committed.
+
 ```bash
 # 10 messages from offset 0 of partition 1
 iggy message poll --offset 0 --message-count 10 dev events 1
