@@ -23,13 +23,17 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures::future::join_all;
+use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::{
-    Client, Consumer, IggyClient, IggyError, MIN_DEFERRED_POLL_MAX_BYTES, MessageClient, Partition,
-    PollOptions, PolledMessages, PollingStrategy, TopicClient,
+    Client, Consumer, IggyClient, IggyDuration, IggyError, MIN_DEFERRED_POLL_MAX_BYTES,
+    MessageClient, Partition, PollOptions, PolledMessages, PollingStrategy, TopicClient,
 };
-use iggy_common::with_binary_deadline;
+use iggy_common::{
+    DeferredPollOptions, FetchedSection, MIN_DEFERRED_POLL_REPLY_MARGIN_US, with_binary_deadline,
+};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout_at};
 
@@ -534,11 +538,7 @@ impl IggyBridge {
     ) -> Result<PolledMessages, BridgeError> {
         let target = self.topic_target(kafka_topic)?;
         let consumer = Consumer::default();
-        let sdk_deadline = deadline
-            .checked_sub(SDK_STOP_ROOM)
-            .filter(|stop| *stop > Instant::now())
-            .unwrap_or(deadline);
-        let poll = async {
+        ended_in_sdk(deadline, Duration::ZERO, async {
             let connected = client.0.connected(&self.config).await?;
             connected
                 .poll_messages(
@@ -551,13 +551,91 @@ impl IggyBridge {
                 )
                 .await
                 .map_err(BridgeError::Iggy)
+        })
+        .await
+    }
+
+    /// Reads at most one message of `partition` from `offset` on, with `client` and without a
+    /// wait. `None` if the answer does not show that the partition committed one there or past it.
+    ///
+    /// Unlike a poll, the answer tells a partition that committed a message there and lost it to
+    /// retention from one that never did. See [`shows_commit`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::poll_in`]. The SDK keeps a part of the time for the reply, so
+    /// [`BridgeError::Timeout`] also if `deadline` leaves no more than that. A section that Iggy
+    /// refuses is [`BridgeError::Iggy`].
+    pub(super) async fn read_committed(
+        &self,
+        client: &FetchClient,
+        kafka_topic: &str,
+        partition: u32,
+        offset: u64,
+        deadline: Instant,
+    ) -> Result<Option<FetchedSection>, BridgeError> {
+        let target = self.topic_target(kafka_topic)?;
+        let options = DeferredPollOptions {
+            max_wait: IggyDuration::new(Duration::ZERO),
+            max_bytes: ONE_MESSAGE_MAX_BYTES,
+            ..DeferredPollOptions::default()
         };
-        match timeout_at(deadline, with_binary_deadline(sdk_deadline, poll)).await {
-            // The SDK ends a poll with no answer as a lost link or a refusal, at its deadline.
-            Ok(Err(_)) if Instant::now() >= sdk_deadline => Err(BridgeError::Timeout),
-            Ok(polled) => polled,
-            Err(_elapsed) => Err(BridgeError::Timeout),
-        }
+        let reply_room = Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US);
+        let sections = ended_in_sdk(deadline, reply_room, async {
+            let connected = client.0.connected(&self.config).await?;
+            let transport = connected.client();
+            let transport = transport.read().await;
+            transport
+                .fetch_messages(
+                    &target.stream_id,
+                    &target.topic_id,
+                    &[(partition, PollingStrategy::offset(offset))],
+                    &Consumer::default(),
+                    1,
+                    false,
+                    options,
+                )
+                .await
+                .map_err(BridgeError::Iggy)
+        })
+        .await?;
+        let Some(mut section) = sections.into_iter().next() else {
+            return Ok(None);
+        };
+        std::mem::replace(&mut section.status, Ok(()))?;
+        Ok(shows_commit(&section, offset).then_some(section))
+    }
+}
+
+/// Whether `section`, a read from `offset` on, shows that the partition committed a message there
+/// or past it. After such a message expired, the section has none, and its next offset is past it.
+///
+/// Iggy leaves out a partition with nothing to read. It sends a section all the same when it could
+/// not wait on the partition, and for one that committed nothing, that section shows nothing.
+const fn shows_commit(section: &FetchedSection, offset: u64) -> bool {
+    section.messages_count > 0 || section.current_offset > offset || section.next_offset > offset
+}
+
+/// Runs `call`, which reads through the SDK, until `deadline`. The SDK gets a deadline a little
+/// sooner, so it ends a call that gets no answer. See [`IggyBridge::poll_in`].
+///
+/// In the last `reply_room` before its deadline, the SDK sends nothing and refuses the call.
+async fn ended_in_sdk<T>(
+    deadline: Instant,
+    reply_room: Duration,
+    call: impl Future<Output = Result<T, BridgeError>>,
+) -> Result<T, BridgeError> {
+    let started = Instant::now();
+    let sdk_deadline = deadline
+        .checked_sub(SDK_STOP_ROOM)
+        .filter(|stop| *stop > started)
+        .unwrap_or(deadline);
+    let last_send = sdk_deadline.checked_sub(reply_room).unwrap_or(started);
+    match timeout_at(deadline, with_binary_deadline(sdk_deadline, call)).await {
+        // The SDK ends a call that is out of time as a lost link or a refusal.
+        Ok(Err(_)) if Instant::now() >= last_send => Err(BridgeError::Timeout),
+        Ok(answered) => answered,
+        Err(_elapsed) => Err(BridgeError::Timeout),
     }
 }
 
@@ -584,9 +662,11 @@ impl IggyBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use bytes::{BufMut, BytesMut};
     use iggy::prelude::{IggyByteSize, IggyClientBuilder, IggyTimestamp};
+    use iggy_binary_protocol::STATUS_OK;
+    use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+    use iggy_binary_protocol::responses::messages::FetchMessagesSectionHeader;
 
     use super::*;
 
@@ -607,6 +687,51 @@ mod tests {
             messages_count,
             incarnation: 0,
         }
+    }
+
+    /// The section that Iggy answers for one partition, without its records.
+    fn section(current_offset: u64, messages_count: u32, next_offset: u64) -> FetchedSection {
+        let header = FetchMessagesSectionHeader {
+            partition_id: 0,
+            status: STATUS_OK,
+            current_offset,
+            messages_count,
+            context: PartitionContext::default(),
+            next_offset,
+            records_len: 0,
+        };
+        let mut body = BytesMut::new();
+        body.put_u32_le(1);
+        body.put_slice(&header.to_le_bytes());
+        let mut sections =
+            FetchedSection::from_reply(&body.freeze()).expect("a reply of one section");
+        sections.remove(0)
+    }
+
+    #[test]
+    fn given_a_section_when_read_from_an_offset_should_show_a_commit_only_there_or_past_it() {
+        assert!(shows_commit(&section(0, 1, 1), 0), "the record at 0");
+        assert!(shows_commit(&section(0, 0, 1), 0), "it expired");
+        assert!(shows_commit(&section(4, 0, 0), 0), "records past 0");
+        assert!(
+            !shows_commit(&section(0, 0, 0), 0),
+            "a partition that committed nothing"
+        );
+        assert!(!shows_commit(&section(4, 0, 5), 5), "the end");
+    }
+
+    #[tokio::test]
+    async fn given_a_refusal_when_no_time_is_left_to_send_should_be_a_timeout() {
+        let refused = || async { Err::<(), _>(BridgeError::Iggy(IggyError::TransientNotAccepted)) };
+        let reply_room = Duration::from_secs(1);
+
+        let no_room = Instant::now() + reply_room;
+        let late = ended_in_sdk(no_room, reply_room, refused()).await;
+        assert!(matches!(late, Err(BridgeError::Timeout)), "{late:?}");
+
+        let room = Instant::now() + 60 * reply_room;
+        let refusal = ended_in_sdk(room, reply_room, refused()).await;
+        assert!(matches!(refusal, Err(BridgeError::Iggy(_))), "{refusal:?}");
     }
 
     fn seen(partition: u32, end: u64) -> SeenEnd {

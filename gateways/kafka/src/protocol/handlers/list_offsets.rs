@@ -306,6 +306,9 @@ struct PendingEnd {
     partition: u32,
     /// The end of the partition in the probe.
     probed: PartitionEnd,
+    /// Whether the probe shows the newest end. Then it is 0, and the lookup only tells a partition
+    /// that lost its only record from one that never held any.
+    newest: bool,
 }
 
 /// A record lookup still to run, with what the probe saw of its partition.
@@ -408,7 +411,10 @@ fn resolve_one_partition(
     };
 
     let answer = match requested.timestamp {
-        LATEST_TIMESTAMP if newest_ends => end_response(index, probe.high_watermark),
+        // An end of 0 is that of an empty partition, or of one whose only record expired.
+        LATEST_TIMESTAMP if newest_ends && probe.high_watermark > 0 => {
+            end_response(index, probe.high_watermark)
+        }
         LATEST_TIMESTAMP => {
             return PartitionAnswer::Pending(Pending::End(PendingEnd {
                 partition_index: index,
@@ -417,6 +423,7 @@ fn resolve_one_partition(
                     offset: probe.high_watermark,
                     incarnation: probe.incarnation,
                 },
+                newest: newest_ends,
             }));
         }
         // Real only for a partition retention has never trimmed: Iggy tracks no rolling
@@ -566,7 +573,8 @@ impl Lookups<'_> {
     }
 
     /// Answers one `pending` `LATEST`, with the client of `slot`. See
-    /// [`IggyBridge::partition_end`].
+    /// [`IggyBridge::partition_end`], and [`IggyBridge::written_end`] for a probe that shows the
+    /// newest end.
     async fn find_end(
         &self,
         slot: &LookupSlot,
@@ -577,6 +585,7 @@ impl Lookups<'_> {
             partition_index,
             partition,
             probed,
+            newest,
         } = pending;
         let ends_at = (partition, probed.offset);
         let polled = self
@@ -586,6 +595,12 @@ impl Lookups<'_> {
                 ends_at,
                 PollKind::End,
                 |bridge, client, topic, deadline| async move {
+                    if newest {
+                        let written = bridge
+                            .written_end(&client, &topic, partition, deadline)
+                            .await?;
+                        return Ok(written.unwrap_or(probed));
+                    }
                     bridge
                         .partition_end(&client, &topic, partition, probed, deadline)
                         .await
@@ -909,14 +924,20 @@ mod tests {
 
     use super::*;
 
-    /// The answer [`resolve_one_partition`] gives without a lookup, on a single-node Iggy.
+    /// The answer [`resolve_one_partition`] gives without a lookup by time, on a single-node Iggy.
+    /// A poll for the end finds the one in the probe.
     fn resolved(
         requested: &ListOffsetsPartition,
         lookup: &TopicLookup,
     ) -> ListOffsetsPartitionResponse {
         match resolve_one_partition(requested, lookup, true) {
             PartitionAnswer::Answered(answer) => answer,
-            PartitionAnswer::Pending(pending) => panic!("left for a lookup: {pending:?}"),
+            PartitionAnswer::Pending(Pending::End(end)) => {
+                end_response(end.partition_index, end.probed.offset)
+            }
+            PartitionAnswer::Pending(Pending::Record(lookup)) => {
+                panic!("left for a lookup: {lookup:?}")
+            }
         }
     }
 
@@ -930,7 +951,8 @@ mod tests {
         }
     }
 
-    /// `LATEST` on partition 3, which ends at `offset` of history `incarnation` in the probe.
+    /// `LATEST` on partition 3, which ends at `offset` of history `incarnation` in the probe of a
+    /// cluster.
     fn latest(offset: u64, incarnation: u64) -> Pending {
         Pending::End(PendingEnd {
             partition_index: 3,
@@ -939,6 +961,7 @@ mod tests {
                 offset,
                 incarnation,
             },
+            newest: false,
         })
     }
 
@@ -1005,6 +1028,21 @@ mod tests {
             };
             assert_eq!(resp.error_code, code);
         }
+    }
+
+    /// A partition whose only record expired reads a high watermark of 0 too.
+    #[test]
+    fn latest_on_a_partition_with_a_high_watermark_of_zero_is_left_for_a_poll() {
+        let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(3, 0)])));
+        let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &lookup, true);
+        let PartitionAnswer::Pending(Pending::End(pending)) = answer else {
+            panic!("answered from the probe: {answer:?}");
+        };
+        assert_eq!(pending.probed.offset, 0);
+        assert!(
+            pending.newest,
+            "without a cluster, no poll for the end itself"
+        );
     }
 
     #[test]

@@ -39,15 +39,19 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures::future::join_all;
 use iggy::prelude::{
-    HeaderKey, HeaderValue, Identifier, IggyMessage, MessageClient, Partitioning,
-    PersonalAccessTokenClient, PersonalAccessTokenExpiry, TopicClient,
+    HeaderKey, HeaderValue, Identifier, IggyDuration, IggyExpiry, IggyMessage, MessageClient,
+    Partitioning, PersonalAccessTokenClient, PersonalAccessTokenExpiry, StreamClient,
+    StreamCreateOptions, TopicClient, TopicCreateOptions,
 };
+use iggy_binary_protocol::codes::FETCH_MESSAGES_CODE;
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::fetch_response::PartitionData;
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::{
-    FetchRequest, FetchResponse, ProduceRequest, ProduceResponse, TopicName,
+    FetchRequest, FetchResponse, ListOffsetsRequest, ListOffsetsResponse, ProduceRequest,
+    ProduceResponse, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use kafka_protocol::records::{
@@ -62,8 +66,8 @@ use tokio_util::sync::CancellationToken;
 use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_FETCH, API_KEY_PRODUCE, ConnectionState, GatewayState, handle_connection_request,
-    handle_request_bounded,
+    API_KEY_FETCH, API_KEY_LIST_OFFSETS, API_KEY_PRODUCE, ConnectionState, GatewayState,
+    handle_connection_request, handle_request_bounded,
 };
 use iggy_gateway_kafka::records::{MAPPING_VERSION, TimestampWindow, VERSION_HEADER, to_iggy};
 
@@ -82,6 +86,8 @@ const CREATE_TIME: i64 = 1_700_000_000_123;
 const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 /// The highest version a consumer without topic ids sends.
 const VERSION: i16 = 12;
+const LIST_OFFSETS_VERSION: i16 = 6;
+const LATEST_TIMESTAMP: i64 = -1;
 /// Java's `max.partition.fetch.bytes` default.
 const PARTITION_MAX_BYTES: i32 = 1024 * 1024;
 /// A Fetch that finds records or an error answers well inside this.
@@ -121,6 +127,10 @@ async fn gateway_on(config: IggyBridgeConfig, partitions: u32) -> GatewayState {
         .ensure_stream_and_topic(TOPIC, partitions)
         .await
         .expect("the topic must exist before fetching from it");
+    gateway_with(bridge)
+}
+
+fn gateway_with(bridge: IggyBridge) -> GatewayState {
     GatewayState::new(
         Some(Arc::new(bridge)),
         MAX_FRAME_SIZE,
@@ -884,6 +894,121 @@ async fn given_an_empty_partition_when_fetching_past_it_should_answer_6_after_th
     let partition = only(&response);
     assert_eq!(partition.error_code, ERROR_NONE, "caught up, not refused");
     assert_eq!(records(partition), []);
+}
+
+/// The code and the offset that `LATEST` gets for each of the first `partitions` partitions.
+async fn latest(state: &GatewayState, partitions: i32) -> Vec<(i16, i64)> {
+    let asked = (0..partitions).map(|partition| {
+        ListOffsetsPartition::default()
+            .with_partition_index(partition)
+            .with_timestamp(LATEST_TIMESTAMP)
+    });
+    let request = ListOffsetsRequest::default().with_topics(vec![
+        ListOffsetsTopic::default()
+            .with_name(TopicName(StrBytes::from_static_str(TOPIC)))
+            .with_partitions(asked.collect()),
+    ]);
+    let mut body = BytesMut::new();
+    request
+        .encode(&mut body, LIST_OFFSETS_VERSION)
+        .expect("the request encodes");
+    let mut response = handle_request_bounded(
+        state,
+        API_KEY_LIST_OFFSETS,
+        LIST_OFFSETS_VERSION,
+        body.freeze(),
+    )
+    .await
+    .expect_response("ListOffsets always answers");
+    let response = ListOffsetsResponse::decode(&mut response, LIST_OFFSETS_VERSION)
+        .expect("a Kafka client decodes it");
+    response.topics[0]
+        .partitions
+        .iter()
+        .map(|partition| (partition.error_code, partition.offset))
+        .collect()
+}
+
+/// Iggy counts a partition whose only record expired as one that never held a record. The consumer
+/// that read the record is at the end of the first, and past the end of the second.
+#[tokio::test]
+#[serial]
+async fn given_partitions_whose_only_record_expired_when_fetching_past_it_should_answer_no_error() {
+    // One more than the reads that a Fetch runs at once. The last partition never holds a record.
+    const WRITTEN: i32 = 9;
+    let each = |offset| -> Vec<(i32, i64)> { (0..=WRITTEN).map(|at| (at, offset)).collect() };
+    let ends: Vec<(i16, i64)> = (0..=WRITTEN)
+        .map(|partition| (ERROR_NONE, i64::from(partition < WRITTEN)))
+        .collect();
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let cleaner = [("IGGY_DATA_MAINTENANCE_MESSAGES_INTERVAL", "100ms")];
+    let server = TestServer::spawn_with_env(data_dir.path(), &cleaner).await;
+    let client = raw_client(&server).await;
+    client
+        .create_stream(STREAM, &StreamCreateOptions::default())
+        .await
+        .expect("create the stream");
+    // Only a record in a segment file expires, so each write goes there at once.
+    let options = TopicCreateOptions {
+        partitions_count: Some(10),
+        message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::ONE_SECOND)),
+        messages_required_to_save: Some(1),
+        ..TopicCreateOptions::default()
+    };
+    let stream = Identifier::named(STREAM).expect("valid stream name");
+    client
+        .create_topic(&stream, TOPIC, &options)
+        .await
+        .expect("create the topic");
+    let relay = PollRelay::start(&server, &[]).await;
+    let bridge = IggyBridge::connect(relay.config(&server))
+        .await
+        .expect("bridge should connect to a ready server");
+    let state = gateway_with(bridge);
+    for partition in 0..WRITTEN.unsigned_abs() {
+        store(&server, partition, &[keyed(b"only")]).await;
+    }
+    assert_eq!(latest(&state, WRITTEN + 1).await, ends);
+
+    let from_start = request(TOPIC, &each(0)).with_max_wait_ms(0);
+    let deadline = Instant::now() + 3 * PROMPT;
+    loop {
+        let response = fetch(&state, &from_start).await;
+        let partitions = &response.responses[0].partitions;
+        if partitions.iter().all(|answer| records(answer).is_empty()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the records never expired");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let after_it = request(TOPIC, &each(1)).with_max_wait_ms(300);
+    let response = fetch(&state, &after_it).await;
+    let (never_written, expired) = response.responses[0]
+        .partitions
+        .split_last()
+        .expect("an answer for each partition");
+    for partition in expired {
+        assert_eq!(partition.error_code, ERROR_NONE, "caught up, not refused");
+        assert_eq!(partition.high_watermark, 1);
+        assert_eq!(records(partition), []);
+    }
+    assert_refused(never_written, ERROR_NOT_LEADER_OR_FOLLOWER);
+    assert_eq!(latest(&state, WRITTEN + 1).await, ends);
+
+    // No answer in time shows nothing about the offset, so it is no error either.
+    relay.stall_reads(Some(FETCH_MESSAGES_CODE));
+    let one = request(TOPIC, &[(0, 1)]).with_max_wait_ms(0);
+    let response = fetch(&state, &one).await;
+    let partition = only(&response);
+    assert_eq!(partition.error_code, ERROR_NONE, "not proven, not refused");
+    assert_eq!(partition.high_watermark, 1);
+    assert_eq!(records(partition), []);
+    relay.stall_reads(None);
+
+    store(&server, 0, &[keyed(b"next")]).await;
+    let response = fetch(&state, &request(TOPIC, &[(0, 1)])).await;
+    assert_eq!(offsets(only(&response)), [1], "the consumer goes on");
 }
 
 #[tokio::test]

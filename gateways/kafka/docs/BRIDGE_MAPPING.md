@@ -304,19 +304,24 @@ example for a request it classifies as a duplicate, in which case the response c
 rather than a guessed offset; Kafka clients surface that as an unknown offset.
 
 ListOffsets LATEST answers the offset after the last record. If Iggy runs without a cluster, that is
-the high watermark of the topic probe that `IggyBridge::partition_probes` reads on the bridge's probe
-client. In a cluster, the node that answers the probe learns the end of a partition that it does not
-store from reports, about one a second, and knows none before the first. So there the gateway also
-polls the node that takes the partition's writes (`IggyBridge::partition_end`). It does so for a
-cluster of one node too, because a cluster can grow before the gateway reads its nodes again. The
-poll starts past every offset. It returns no record, and its reply names the last committed offset.
-The answer is the higher one of the two ends, or the polled one alone if the topic was deleted and
-created again after the probe. A partition whose node does not answer gets 6 or 7, as in a lookup by
-time.
+the high watermark of the topic probe that `IggyBridge::partition_probes` reads on the bridge's
+probe client, if it is above 0. In a cluster, the node that answers the probe learns the end of a
+partition that it does not store from reports, about one a second, and knows none before the first.
+So there the gateway also polls the node that takes the partition's writes
+(`IggyBridge::partition_end`). It does so for a cluster of one node too, because a cluster can grow
+before the gateway reads its nodes again. The poll starts past every offset. It returns no record,
+and its reply names the last committed offset. The answer is the higher one of the two ends, or the
+polled one alone if the topic was deleted and created again after the probe. A partition whose node
+does not answer gets 6 or 7, as in a lookup by time.
+
+Iggy reports a message count of 0 and a last committed offset of 0 for a partition that never held a
+record. It reports the same for one whose only record expired. For such a partition, LATEST and a
+Fetch at offset 1 read offset 0 once, without a wait (`IggyBridge::written_end`). The answer shows
+whether the partition committed a record there, kept or not. If it did, the end is 1. If every
+replica stops shortly after the only record expired, Iggy can forget that it was there.
 
 EARLIEST has no server-side field today (`Partition` carries no log start offset), so it answers
-`0`. The `(messages_count, current_offset) == (0, 0)` ambiguity documented on `high_watermark` in
-`src/bridge/iggy_bridge/offsets.rs` applies to LATEST.
+`0`.
 
 ListOffsets by timestamp ([#4516](https://github.com/apache/iggy/issues/4516)) polls one record
 by time and answers its offset and its timestamp as Fetch reports it: the producer timestamp when
