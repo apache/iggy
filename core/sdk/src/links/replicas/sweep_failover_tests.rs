@@ -20,6 +20,7 @@
 use super::*;
 use crate::links::fake_cluster::{Answer, FakeCluster, endpoint, eventually, links, policy};
 use iggy_binary_protocol::codes::LOGIN_REGISTER_CODE;
+use iggy_common::without_transient_retries;
 
 /// More refusals than a sign-in retries before its deadline.
 const REFUSALS: usize = 200;
@@ -92,6 +93,22 @@ async fn given_one_endpoint_when_it_refuses_the_sign_in_until_its_deadline_shoul
     assert_eq!(connected.unwrap_err(), IggyError::TransientNotAccepted);
     assert_eq!(links.state(), ClientState::Connected);
     assert!(started.elapsed() >= OPERATION_TIMEOUT.saturating_sub(Duration::from_secs(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_retries_turned_off_when_the_endpoint_refuses_the_sign_in_should_send_it_once() {
+    let cluster = FakeCluster::new(1);
+    cluster.script(
+        &endpoint(0),
+        LOGIN_REGISTER_CODE,
+        [Answer::Refuse(IggyError::TransientNotAccepted)],
+    );
+    let links = links(&cluster, &endpoint(0), policy());
+
+    let connected = without_transient_retries(links.connect()).await;
+
+    assert_eq!(connected.unwrap_err(), IggyError::TransientNotAccepted);
+    assert_eq!(cluster.codes(&endpoint(0)), [LOGIN_REGISTER_CODE]);
 }
 
 #[tokio::test(start_paused = true)]
