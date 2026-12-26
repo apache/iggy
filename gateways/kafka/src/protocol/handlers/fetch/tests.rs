@@ -413,7 +413,11 @@ fn given_a_stale_probe_at_the_high_watermark_when_placed_should_let_a_poll_decid
 #[tokio::test]
 async fn given_a_gateway_write_when_waiting_should_wake_for_that_topic() {
     let board = ProbeBoard::default();
-    let mut writes = vec![board.writes("a"), board.writes("b"), board.writes("c")];
+    let mut writes = Writes::from([
+        (0, board.writes("a")),
+        (1, board.writes("b")),
+        (2, board.writes("c")),
+    ]);
     let quiet = tokio::time::timeout(Duration::from_millis(20), next_writes(&mut writes));
     assert!(quiet.await.is_err(), "no write, no wake");
     let before = Instant::now();
@@ -440,21 +444,21 @@ fn given_a_write_before_the_wait_subscribed_when_waiting_should_still_probe_that
     let early = board.writes("b");
     let probed_since = Instant::now();
     board.wrote("b");
-    let writes = vec![board.writes("a"), board.writes("b")];
+    let mut writes = Writes::from([(0, board.writes("a")), (1, board.writes("b"))]);
     assert!(
         early.has_changed().unwrap(),
         "a receiver from before the write wakes"
     );
     assert!(
-        !writes[1].has_changed().unwrap(),
+        !writes[&1].has_changed().unwrap(),
         "one from after it does not"
     );
 
-    let missed = writes_since(&writes, probed_since);
+    let missed = writes_since(&mut writes, probed_since);
     let topics: Vec<usize> = missed.iter().map(|&(topic, _)| topic).collect();
     assert_eq!(topics, vec![1]);
     assert!(
-        writes_since(&writes, Instant::now()).is_empty(),
+        writes_since(&mut writes, Instant::now()).is_empty(),
         "a write before the probes shows in them"
     );
 }
@@ -1803,7 +1807,7 @@ fn reads_from_5(min_bytes: i32) -> FetchRequest {
 /// The record watch reads the record at offset 5 of partition 0, and wakes the Fetches.
 fn see_record_5(watch: &TopicWatch) {
     watch.deliver(&[test_pages::page(0, 0, 5, &[b"a record"])]);
-    watch.observe(&[SeenEnd {
+    let _: Vec<u32> = watch.observe(&[SeenEnd {
         partition: 0,
         end: 6,
         incarnation: 0,
@@ -1821,7 +1825,7 @@ async fn given_a_slow_probe_when_a_watch_sees_a_record_should_end_the_wait_at_on
     let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
     let at_end = (0, probe(5, 10));
     let wait = fetch.wait(
-        probes(&[at_end]),
+        (probes(&[at_end]), Writes::new()),
         &[false],
         request.min_bytes,
         started,
@@ -1850,6 +1854,84 @@ async fn given_a_slow_probe_when_a_watch_sees_a_record_should_end_the_wait_at_on
     );
 }
 
+/// A gateway with many topics forgets the ones that nothing uses, and a write to such a topic
+/// leaves no trace.
+#[tokio::test(start_paused = true)]
+async fn given_a_write_between_the_first_read_and_the_wait_of_a_busy_gateway_should_probe_at_once()
+{
+    let (bridge, state) = offline_gateway();
+    let board = &state.probe_board;
+    let (connection, request) = (ConnectionState::default(), reads_from_5(1));
+    let started = Instant::now();
+    let give_up_at = started + REQUEST_DEADLINE;
+    let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+    let writes = fetch.writes(&fetch.on_board(started));
+    // Each name that is new to the board makes it sweep once it holds many.
+    for topic in 0..2_000 {
+        drop(board.writes(&format!("other-{topic}")));
+    }
+    board.wrote("a");
+    let takes = PROBE_INTERVAL / 10;
+    hold_probe(board, takes, (0, probe(6, 10))).await;
+    let wait_until = started + fetch.max_wait;
+    let in_hand = (probes(&[(0, probe(5, 10))]), writes);
+    let (probes, _) = fetch.wait(in_hand, &[false], 1, started, wait_until).await;
+    let took = started.elapsed();
+    assert!(
+        took < PROBE_INTERVAL,
+        "the write waited for a probe round: {took:?}"
+    );
+    assert!(matches!(
+        position(&fetch.wanted[0], &probes),
+        Position::Behind { .. }
+    ));
+}
+
+#[tokio::test]
+async fn given_more_new_topics_than_get_a_probe_should_follow_the_writes_to_no_other() {
+    let (bridge, state) = offline_gateway();
+    let board = &state.probe_board;
+    let (without_probe, on_board) = (MAX_ROUND_TOPICS, MAX_ROUND_TOPICS + 1);
+    let name = |topic: usize| format!("topic-{topic}");
+    let topics = (0..=on_board).map(|topic| {
+        FetchTopic::default()
+            .with_topic(TopicName(StrBytes::from_string(name(topic))))
+            .with_partitions(vec![FetchPartition::default()])
+    });
+    let request = FetchRequest::default().with_topics(topics.collect());
+    let started = Instant::now();
+    let known = name(on_board);
+    let by_another_fetch = board.probe(
+        &known,
+        started,
+        started + Duration::from_secs(1),
+        || async { Ok(Arc::new(TopicProbe::default())) },
+    );
+    assert!(by_another_fetch.await.is_some());
+
+    let connection = ConnectionState::default();
+    let give_up_at = started + REQUEST_DEADLINE;
+    let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+    let writes = fetch.writes(&fetch.on_board(started));
+    assert_eq!(writes.len(), MAX_ROUND_TOPICS + 1);
+    assert!(writes.contains_key(&on_board));
+    assert!(
+        !writes.contains_key(&without_probe),
+        "it answers 6, so it does not wait"
+    );
+}
+
+#[test]
+fn given_a_topic_that_is_due_when_it_is_made_again_should_get_one_probe_from_the_later_time() {
+    let now = Instant::now();
+    let later = now + PROBE_INTERVAL;
+    let mut due = VecDeque::from([(2, now), (0, later)]);
+    for _ in 0..2 {
+        add_due(&mut due, BTreeMap::from([(0, now), (1, now), (2, later)]));
+    }
+    assert_eq!(due, VecDeque::from([(2, later), (0, later), (1, now)]));
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_record_below_min_bytes_when_it_cuts_a_probe_short_should_go_on_with_the_probe() {
     let (bridge, state) = offline_gateway();
@@ -1859,7 +1941,7 @@ async fn given_a_record_below_min_bytes_when_it_cuts_a_probe_short_should_go_on_
     let give_up_at = started + REQUEST_DEADLINE;
     let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
     let wait = fetch.wait(
-        probes(&[(0, probe(5, 10))]),
+        (probes(&[(0, probe(5, 10))]), Writes::new()),
         &[false],
         request.min_bytes,
         started,
@@ -1908,7 +1990,7 @@ async fn given_partitions_that_no_record_wait_covers_when_the_wait_ends_should_p
         let give_up_at = started + REQUEST_DEADLINE;
         let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
         let wait = fetch.wait(
-            probes(&at_end),
+            (probes(&at_end), Writes::new()),
             &[false, false],
             request.min_bytes,
             started,
@@ -1953,14 +2035,18 @@ async fn given_an_end_that_comes_as_the_wait_runs_out_should_show_in_the_probe_o
     );
 }
 
+/// A Fetch, or a record wait for it, that waits on `partition` from `offset`, in history 1.
+const fn from(partition: u32, offset: u64) -> WaitFrom {
+    WaitFrom {
+        partition,
+        offset,
+        incarnation: 1,
+    }
+}
+
 /// A Fetch that waits on partition 0 of topic `a` from offset 5, as the first topic.
 fn waiting(board: &ProbeBoard) -> BTreeMap<usize, WaitGuard> {
-    let from = WaitFrom {
-        partition: 0,
-        offset: 5,
-        incarnation: 1,
-    };
-    let wait = board.wait_on("a", vec![from], &Arc::new(Notify::new()), None);
+    let wait = board.wait_on("a", vec![from(0, 5)], &Arc::new(Notify::new()), None);
     BTreeMap::from([(0, wait)])
 }
 
@@ -1969,7 +2055,7 @@ async fn given_a_write_left_to_a_record_wait_when_the_wait_ends_should_probe_for
     let board = ProbeBoard::default();
     let watch = watch_of(&board, "a").await;
     let waits = waiting(&board);
-    let cover = watch.cover(&[(0, 5)]);
+    let cover = watch.cover(vec![from(0, 5)]);
     assert!(waits[&0].covered());
 
     let mut left = LeftWrites::default();
@@ -1995,7 +2081,7 @@ async fn given_a_write_left_to_a_record_wait_should_settle_on_records_or_a_probe
     let board = ProbeBoard::default();
     let watch = watch_of(&board, "a").await;
     let waits = waiting(&board);
-    let _cover = watch.cover(&[(0, 5)]);
+    let _cover = watch.cover(vec![from(0, 5)]);
     let before = Instant::now();
     tokio::time::sleep(Duration::from_millis(1)).await;
     let written = Instant::now();
@@ -2019,7 +2105,7 @@ async fn given_a_write_left_to_a_record_wait_should_settle_on_records_or_a_probe
         incarnation: 1,
         record_size: 10,
     };
-    watch.observe(&[seen]);
+    let _: Vec<u32> = watch.observe(&[seen]);
     left.settle(0, &waits[&0]);
     assert!(left.0.is_empty(), "records after the write");
 }
@@ -2051,15 +2137,11 @@ async fn given_a_write_left_to_the_waits_of_two_partitions_should_stay_open_on_e
  {
     let board = ProbeBoard::default();
     let watch = watch_of(&board, "a").await;
-    let from = |partition| WaitFrom {
-        partition,
-        offset: 5,
-        incarnation: 1,
-    };
-    let wait = board.wait_on("a", vec![from(0), from(1)], &Arc::new(Notify::new()), None);
+    let on_both = vec![from(0, 5), from(1, 5)];
+    let wait = board.wait_on("a", on_both, &Arc::new(Notify::new()), None);
     let waits = BTreeMap::from([(0, wait)]);
-    let _on_first = watch.cover(&[(0, 5)]);
-    let on_second = watch.cover(&[(1, 5)]);
+    let _on_first = watch.cover(vec![from(0, 5)]);
+    let on_second = watch.cover(vec![from(1, 5)]);
 
     let mut left = LeftWrites::default();
     let written = Instant::now();
@@ -2070,7 +2152,7 @@ async fn given_a_write_left_to_the_waits_of_two_partitions_should_stay_open_on_e
         incarnation: 1,
         record_size: 10,
     };
-    watch.observe(&[seen]);
+    let _: Vec<u32> = watch.observe(&[seen]);
     left.settle(0, &waits[&0]);
     assert_eq!(
         left.lapsed(&waits),
