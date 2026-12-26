@@ -268,10 +268,10 @@ pub use poll_plan::{
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment, SegmentFiles,
-    SegmentInspection, SegmentInspectionError, SegmentRepair, holds_neither_chain_nor_log,
-    inspect_segments, load_long_term_segments, load_persisted_segments,
-    load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
-    read_gap_start,
+    SegmentInspection, SegmentInspectionError, SegmentRepair, WalRecoveryEvidence,
+    holds_neither_chain_nor_log, inspect_segments, inspect_wal_segments, load_long_term_segments,
+    load_persisted_segments, load_persisted_segments_with_checkpoint, load_placed_segments,
+    load_tiered_segments, load_wal_segments, read_gap_start,
 };
 use server_common::Message;
 pub use server_common::send_messages::{IggyMessage, IggyMessageHeader, IggyMessages};

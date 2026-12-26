@@ -101,6 +101,12 @@ pub trait InjectedStorage {
     /// [`DurableStorage::exists_following_links`], boxed.
     fn exists_following_links<'a>(&'a self, path: &'a Path)
     -> LocalBoxFuture<'a, io::Result<bool>>;
+    /// [`DurableStorage::same_file`], boxed.
+    fn same_file<'a>(
+        &'a self,
+        left: &'a Path,
+        right: &'a Path,
+    ) -> LocalBoxFuture<'a, io::Result<bool>>;
     /// [`DurableStorage::entries`], boxed.
     fn entries<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<Vec<StorageEntry>>>;
     /// [`DurableStorage::regular_files`], boxed.
@@ -246,6 +252,13 @@ impl DurableStorage for WalStorage {
         match self {
             Self::Disk(storage) => DurableStorage::exists_following_links(storage, path).await,
             Self::Injected(storage) => storage.exists_following_links(path).await,
+        }
+    }
+
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        match self {
+            Self::Disk(storage) => DurableStorage::same_file(storage, left, right).await,
+            Self::Injected(storage) => storage.same_file(left, right).await,
         }
     }
 
@@ -435,6 +448,14 @@ where
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         DurableStorage::writer_identity(self, path)
+    }
+
+    fn same_file<'a>(
+        &'a self,
+        left: &'a Path,
+        right: &'a Path,
+    ) -> LocalBoxFuture<'a, io::Result<bool>> {
+        Box::pin(DurableStorage::same_file(self, left, right))
     }
 
     fn open<'a>(

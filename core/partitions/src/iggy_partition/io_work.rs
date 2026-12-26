@@ -30,7 +30,6 @@ use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
 use consensus::Consensus;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError};
-use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -213,7 +212,7 @@ where
             || self.maintenance.flush_through.is_some()
             || self.maintenance.checkpoint.is_some()
             || self.maintenance.retention.is_some()
-            || self.maintenance.eviction.is_some()
+            || self.eviction_needs_turn()
             || self.maintenance.tiering.is_some()
             || self
                 .maintenance
@@ -254,7 +253,13 @@ where
             || self.io_active.is_retiring()
             || self.pending_commit.is_some()
             || self.materialization.is_some()
-            || self.maintenance.flush_through.is_some()
+            || self.maintenance.flush_drain.is_some()
+            // A flush parked behind apply holds no files. View changes and
+            // repair must still be able to supply the history it is waiting on.
+            || self
+                .maintenance
+                .flush_through
+                .is_some_and(|through| through <= self.consensus.commit_min())
             || self.no_ack.front().is_some_and(|head| {
                 !matches!(
                     head.phase,
@@ -692,7 +697,30 @@ where
                 }
             };
         }
-        if let Some(through) = self.maintenance.flush_through {
+        if let Some(mut through) = self.maintenance.flush_through {
+            if self.is_shutting_down() {
+                // A force flush requested before shutdown may still be waiting
+                // for repair. Shutdown drains that suffix as WAL, not segment data.
+                through = through.min(self.shutdown_flush_target());
+                self.maintenance.flush_through = Some(through);
+            }
+            // The backup applies from resident headers. A standalone flush
+            // must leave the apply walk in charge until it reaches this op.
+            // Do not pause WAL admission while that walk may still need repair.
+            if through > self.consensus.commit_min() {
+                self.release_flush_drain();
+                return self.resume_handoff_io(config).await;
+            }
+            if self.maintenance.flush_needs_drain
+                && self.maintenance.flush_drain.is_none()
+                && let Some(persistence) = self
+                    .persistence
+                    .as_ref()
+                    .filter(|persistence| persistence.segment_checkpoint().is_some())
+            {
+                self.start_persistence();
+                self.maintenance.flush_drain = Some(persistence.begin_drain());
+            }
             if let Some(drain) = self.maintenance.flush_drain.as_ref()
                 && let Some(persistence) = self.persistence.as_ref()
                 && !persistence
@@ -710,17 +738,23 @@ where
                 .with_entries(|entries| entries.len().saturating_sub(prefix));
             // A partial flush waits until it frees at least as many entries as
             // it keeps, so a slow writer gets fewer and larger flushes.
-            if (ready_through == through || prefix >= retained)
-                && self.begin_materialization(
+            if ready_through == through || prefix >= retained {
+                if self.checkpoint_staging_precedes(ready_through)
+                    && self.materialization_may_rotate(prefix)
+                    && let Some(step) = self.resume_checkpoint_io(config)
+                {
+                    return Ok(step);
+                }
+                if self.begin_materialization(
                     ready_through,
                     self.effective_size_of_messages_required_to_save(config),
-                )?
-                && (self.materialization.is_some() || ready_through == through)
-            {
-                if self.materialization.is_none() {
-                    self.finish_flush();
+                )? && (self.materialization.is_some() || ready_through == through)
+                {
+                    if self.materialization.is_none() {
+                        self.finish_flush();
+                    }
+                    return Ok(crate::PartitionIoStep::Progress);
                 }
-                return Ok(crate::PartitionIoStep::Progress);
             }
         }
         self.resume_handoff_io(config).await
@@ -764,6 +798,12 @@ where
             }
             let selected = self.select_commit(headers, config, reply);
             self.transition = transition;
+            if !selected
+                && self.checkpoint_staging_precedes(self.consensus.commit_max())
+                && let Some(step) = self.resume_checkpoint_io(config)
+            {
+                return Ok(step);
+            }
             return Ok(if selected {
                 crate::PartitionIoStep::Progress
             } else {
@@ -905,22 +945,15 @@ where
         if self.maintenance.shutdown.is_none() && self.drive_transfer_plan() {
             return Ok(crate::PartitionIoStep::Progress);
         }
-        match self.drive_checkpoint_io(config) {
-            Ok(Some(step)) => return Ok(step),
-            Ok(None) => {}
-            Err(error) => {
-                self.fail_io_work(&error, true);
-                return Ok(crate::PartitionIoStep::Pending);
-            }
+        if let Some(step) = self.resume_checkpoint_io(config) {
+            return Ok(step);
         }
         if let Some(through) = self.maintenance.retention
             && self.retention_is_ready(through)
         {
             return self.io_plan(crate::PartitionIoContinuation::Retention);
         }
-        if let Some(through) = self.maintenance.eviction
-            && self.eviction_is_ready(through)
-        {
+        if self.drive_eviction_check() {
             return self.io_plan(crate::PartitionIoContinuation::Eviction);
         }
         let tiering = self.tiering_is_ready();
@@ -960,6 +993,19 @@ where
             Err(error) => {
                 self.fail_install_capture(error);
                 crate::PartitionIoStep::Progress
+            }
+        }
+    }
+
+    fn resume_checkpoint_io(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Option<crate::PartitionIoStep> {
+        match self.drive_checkpoint_io(config) {
+            Ok(step) => step,
+            Err(error) => {
+                self.fail_io_work(&error, true);
+                Some(crate::PartitionIoStep::Pending)
             }
         }
     }
@@ -1052,7 +1098,7 @@ where
             crate::PartitionIoContinuation::Materialization => {
                 self.capture_materialization(config)?
             }
-            crate::PartitionIoContinuation::Install => Some(self.capture_install_io(config)?),
+            crate::PartitionIoContinuation::Install => self.capture_install_io(config)?,
             crate::PartitionIoContinuation::Quarantine => {
                 let Some(PendingPartitionTransition::Quarantine { phase, .. }) =
                     self.transition.as_mut()
@@ -1237,7 +1283,7 @@ where
                 }
             }
             crate::PartitionIoContinuation::Retention => self.maintenance.retention = None,
-            crate::PartitionIoContinuation::Eviction => self.maintenance.eviction = None,
+            crate::PartitionIoContinuation::Eviction => self.stop_eviction(),
             crate::PartitionIoContinuation::Tiering => self.maintenance.tiering = None,
             crate::PartitionIoContinuation::Commit
             | crate::PartitionIoContinuation::Materialization
@@ -1342,15 +1388,7 @@ where
 
     pub(super) fn request_flush(&mut self, through: u64) {
         self.defer_flush(through);
-        if self.maintenance.flush_drain.is_none()
-            && let Some(persistence) = self
-                .persistence
-                .as_ref()
-                .filter(|persistence| persistence.segment_checkpoint().is_some())
-        {
-            self.start_persistence();
-            self.maintenance.flush_drain = Some(persistence.begin_drain());
-        }
+        self.maintenance.flush_needs_drain = true;
         self.notify_io();
     }
 
@@ -1358,7 +1396,12 @@ where
         if let Some(through) = self.maintenance.flush_through.take() {
             self.flush_completed_through = Some(through);
         }
+        self.maintenance.flush_needs_drain = false;
         self.maintenance.transfer_flush = false;
+        self.release_flush_drain();
+    }
+
+    fn release_flush_drain(&mut self) {
         if let Some(drain) = self.maintenance.flush_drain.take()
             && let Some(persistence) = self.persistence.as_ref()
         {
@@ -1435,6 +1478,9 @@ where
     /// of it is still resident.
     pub(super) fn drive_transfer_plan(&mut self) -> bool {
         if !matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted))
+            // Unlike a history transition, an outbound offer cannot unblock
+            // apply. Do not let its flush merge into a parked force flush.
+            || self.maintenance.flush_through.is_some()
             || self.history_writes_pending()
         {
             return false;
@@ -1590,15 +1636,30 @@ where
         }
     }
 
-    // Completion relies on shutdown rejecting new and repaired journal entries.
+    // Shutdown rejects repair, so only the locally applicable prefix can be
+    // flushed. Accepted WAL entries above it are kept by the writer drain.
     fn shutdown_flush_target(&self) -> u64 {
-        let committed = self
-            .consensus
-            .commit_max()
-            .min(self.log.journal().inner.last_op().unwrap_or(0));
-        self.persistence
-            .as_ref()
-            .map_or(committed, |persistence| committed.min(persistence.head()))
+        let applied = self.consensus.commit_min();
+        // Neither a receive-side transfer nor view-log proof can wait on a
+        // peer during shutdown. The commit walk cannot pass either one.
+        if self.consensus.is_transferring()
+            || !self
+                .consensus
+                .view_log_entry_proven(applied.saturating_add(1))
+        {
+            return applied;
+        }
+        let mut through = self.consensus.commit_max();
+        if self.view_fenced() {
+            through = through.min(self.recovered_commit);
+        }
+        if let Some(persistence) = &self.persistence {
+            through = through.min(persistence.head());
+        }
+        self.log
+            .journal()
+            .inner
+            .held_through_until(applied, through)
     }
 
     pub(super) async fn resume_pending_prepare_ack(&self) -> bool {

@@ -1383,6 +1383,7 @@ async fn given_live_recovery_when_foreign_replies_arrive_should_preserve_the_ses
                         buf: Vec::new(),
                     })],
                     target_accepted: command == Command::StateChunk,
+                    hash_seals: false,
                     idle_ticks: IDLE_TICKS,
                     spill: None,
                     scan: None,

@@ -384,6 +384,7 @@ where
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
         if self.materialization_missing {
+            persistence.track_unreplayed_messages(&prepares)?;
             self.unreplayed_commit = persistence.prepare_commit(&prepares);
             self.log
                 .journal_mut()
@@ -424,7 +425,19 @@ where
             segment.max_size.as_bytes_u64(),
             self.effective_segment_max_age(),
         );
-        persistence.enable_segment_storage_of(initial, max_size, max_age, self.segment_bodies());
+        // Before WAL replay, only the restored reservation can move the append
+        // point past the committed frontier. A newly enabled WAL must remember it.
+        let initial_reserved = length == 0
+            && initial.start_offset == self.mint_frontier()
+            && initial.start_offset == self.durable_offset_reserved.get()
+            && initial.start_offset > self.offset_frontier();
+        persistence.enable_segment_storage_at(
+            initial,
+            max_size,
+            max_age,
+            self.segment_bodies(),
+            initial_reserved,
+        );
         if persistence.start() {
             self.consensus
                 .message_bus()
@@ -643,11 +656,53 @@ where
             && (self.maintenance.shutdown.is_none() || self.holds_shutdown_for_checkpoint())
             && self.maintenance.checkpoint.is_none()
             && !self.checkpoint_waits_for_commit()
+            && (!self.has_rewindable_segment_wal()
+                || !self.materialization_overtook_checkpoint(through_op))
             && !self.checkpoint_waits_for_advances()
             && persistence.needs_checkpoint()
             && through_op > persistence.checkpoint_op()
             && through_op <= persistence.head())
         .then_some(through_op)
+    }
+
+    fn has_rewindable_segment_wal(&self) -> bool {
+        self.consensus.replica_count() > 1
+            && self
+                .persistence
+                .as_ref()
+                .is_some_and(|persistence| persistence.segment_checkpoint().is_some())
+    }
+
+    fn materialization_overtook_checkpoint(&self, through: u64) -> bool {
+        // A seal may already be on disk while its rotation I/O is in flight.
+        // A finished flush can also lead commit_min; the journal records its
+        // evicted prefix, or the pending commit still holds the eviction.
+        self.log.journal().inner.evicted_through() > through
+            || self
+                .materialization
+                .as_ref()
+                .is_some_and(|running| running.through_op > through)
+            || self
+                .pending_commit
+                .as_ref()
+                .is_some_and(|pending| pending.materialize || pending.evictable != 0)
+    }
+
+    /// A later flush must not seal a boundary an unqueued checkpoint can still
+    /// land on. Once enqueued, rotations order their pin behind the WAL rewrite.
+    pub(super) fn checkpoint_staging_precedes(&self, through: u64) -> bool {
+        let staged = match self.maintenance.checkpoint.as_ref() {
+            Some(
+                PendingCheckpoint::Receipts(op, _)
+                | PendingCheckpoint::ReceiptsWriting(op)
+                | PendingCheckpoint::Flush(op)
+                | PendingCheckpoint::Index(op)
+                | PendingCheckpoint::Syncing(op)
+                | PendingCheckpoint::Enqueue(op, _),
+            ) => *op,
+            _ => return false,
+        };
+        through > staged && self.has_rewindable_segment_wal()
     }
 
     /// Starts a checkpoint if one is due. Returns why it started.
@@ -913,7 +968,7 @@ where
     pub(crate) fn cancel_history_maintenance(&mut self) {
         self.maintenance.checkpoint = None;
         self.maintenance.retention = None;
-        self.maintenance.eviction = None;
+        self.stop_eviction();
         self.maintenance.flush_after_checkpoint = None;
     }
 

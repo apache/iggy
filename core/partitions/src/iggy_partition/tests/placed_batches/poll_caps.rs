@@ -313,7 +313,11 @@ async fn given_a_released_committed_placed_batch_when_retransmitted_should_ack_o
             prepare.header().op,
         ))
         .await;
-        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        futures::join!(
+            writer,
+            Box::pin(settle_partition_io(&mut partition, &config))
+        );
+        writer = hold_wal_writer(&persistence);
     }
     writer.await;
     let journal = &partition.log.journal().inner;

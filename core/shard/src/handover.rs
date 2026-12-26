@@ -27,15 +27,20 @@ use iggy_binary_protocol::{
     Command, ConsensusHeader, HEADER_SIZE, PrepareHeader, PrepareProgressHeader,
     RoutedRequestHeader,
 };
+use iggy_common::StorageIncarnation;
+use iggy_object_store::{TierScope, TierScopeToken};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::stm::cluster::{MovePhase, MoveRecord, node_mask};
-use partitions::handover::{AppliedCut, GroupAbandon, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover};
+use partitions::handover::{
+    AppliedCut, GroupAbandon, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover, HandoverCutError,
+    HandoverStoreProbe, HandoverVersions,
+};
 use partitions::{IggyPartition, PartitionIncarnation};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -61,6 +66,7 @@ pub struct Handovers {
     next_pass: Option<Instant>,
     requests: u64,
     store_checks: HashMap<u64, StoreCheck>,
+    cut_checks: HashMap<u64, CutStoreCheck>,
     drain_retry_at: HashMap<IggyNamespace, Instant>,
     sent: HashMap<(u64, Step), Instant>,
     blocked: HashSet<u64>,
@@ -70,6 +76,7 @@ pub struct Handovers {
     /// that is done.
     unheld_cuts: HashMap<u64, Option<Instant>>,
     progress: HashMap<u64, (LearnerProgress, Instant)>,
+    append_probes: HashMap<u64, AppendProbe>,
     /// Commit points of each moving source at its last passes, oldest first.
     commits: HashMap<IggyNamespace, [u64; STAGED_LAG_PASSES + 1]>,
 }
@@ -83,17 +90,150 @@ struct LearnerProgress {
     applied: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppendProbeScope {
+    operation: u64,
+    copy: PartitionIncarnation,
+    epoch: u64,
+    view: u32,
+    op: u64,
+    append: u64,
+    target: u8,
+    target_disk: StorageIncarnation,
+    deadline: Instant,
+}
+
+#[derive(Debug)]
+struct AppendProbe {
+    scope: AppendProbeScope,
+    nonce: u64,
+    sent: Instant,
+    proved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendProbeStep {
+    Wait,
+    Send(u64),
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LearnerAppendAction {
+    Wait,
+    Restage,
+    Reply,
+}
+
+fn learner_append_action(
+    applied: Option<u64>,
+    op: u64,
+    reserved: Option<u64>,
+    append: u64,
+) -> LearnerAppendAction {
+    if applied != Some(op) {
+        LearnerAppendAction::Wait
+    } else if reserved == Some(append) {
+        LearnerAppendAction::Reply
+    } else {
+        LearnerAppendAction::Restage
+    }
+}
+
 type StoreCheckResult = Result<(), PartitionStoreBlocker>;
+type StoreCheckReply = Rc<RefCell<Option<(Instant, StoreCheckResult, HandoverVersions)>>>;
+type CutCheckResult = Result<Instant, HandoverCutError>;
+type CutCheckReply = Rc<RefCell<Option<(Instant, CutCheckResult, HandoverVersions)>>>;
 
 #[derive(Debug)]
 struct StoreCheck {
     copy: PartitionIncarnation,
     epoch: u64,
     last: Option<StoreCheckResult>,
-    result: Rc<Cell<Option<(Instant, StoreCheckResult)>>>,
+    result: StoreCheckReply,
+    _scope: TierScope,
+}
+
+#[derive(Debug)]
+struct CutStoreCheck {
+    copy: PartitionIncarnation,
+    view: u32,
+    cut: GroupCut,
+    probe: Rc<HandoverStoreProbe>,
+    result: CutCheckReply,
+    _scope: TierScope,
 }
 
 impl Handovers {
+    fn append_probe(
+        &mut self,
+        group: u64,
+        scope: AppendProbeScope,
+        now: Instant,
+    ) -> AppendProbeStep {
+        if now >= scope.deadline {
+            return AppendProbeStep::Wait;
+        }
+        if let Some(probe) = self.append_probes.get_mut(&group)
+            && probe.scope == scope
+        {
+            if probe.proved {
+                return AppendProbeStep::Ready;
+            }
+            if now.saturating_duration_since(probe.sent) < STEP_RESEND_INTERVAL {
+                return AppendProbeStep::Wait;
+            }
+            probe.sent = now;
+            return AppendProbeStep::Send(probe.nonce);
+        }
+        let bytes = iggy_common::random_id::get_uuid().to_le_bytes();
+        let (words, _) = bytes.as_chunks::<8>();
+        let nonce = u64::from_le_bytes(words[0]).max(1);
+        let _previous = self.append_probes.insert(
+            group,
+            AppendProbe {
+                scope,
+                nonce,
+                sent: now,
+                proved: false,
+            },
+        );
+        AppendProbeStep::Send(nonce)
+    }
+
+    fn note_append_proof(
+        &mut self,
+        group: u64,
+        target: u8,
+        reply: &PrepareProgressHeader,
+        now: Instant,
+    ) {
+        if let Some(probe) = self.append_probes.get_mut(&group)
+            && now < probe.scope.deadline
+            && (
+                target,
+                reply.configuration_epoch,
+                reply.view,
+                reply.commit_op,
+                reply.observed_op,
+            ) == (
+                probe.scope.target,
+                probe.scope.epoch,
+                probe.scope.view,
+                probe.scope.op,
+                probe.scope.append,
+            )
+            && probe.nonce == reply.nonce
+        {
+            probe.proved = true;
+        }
+    }
+
+    fn drop_store_checks(&mut self, operation: u64) {
+        let _check = self.store_checks.remove(&operation);
+        let _cut = self.cut_checks.remove(&operation);
+    }
+
     fn step_due(&mut self, operation_id: u64, step: Step, now: Instant) -> bool {
         let elapsed = self
             .sent
@@ -120,26 +260,33 @@ impl Handovers {
         copy: PartitionIncarnation,
         epoch: u64,
         now: Instant,
-        start_probe: impl FnOnce(Rc<Cell<Option<(Instant, StoreCheckResult)>>>),
+        start_probe: impl FnOnce(StoreCheckReply, TierScopeToken, HandoverVersions),
     ) -> Option<StoreCheckResult> {
         let mut last = None;
+        let mut versions = HandoverVersions::default();
         if let Some(check) = self.store_checks.get(&operation)
             && check.copy == copy
             && check.epoch == epoch
         {
-            match check.result.get() {
+            match check.result.take() {
                 None => return check.last,
-                Some((ended, ready))
-                    if now.saturating_duration_since(ended) < STEP_RESEND_INTERVAL =>
+                Some(reply)
+                    if self.cut_checks.contains_key(&operation)
+                        || now.saturating_duration_since(reply.0) < STEP_RESEND_INTERVAL =>
                 {
+                    let ready = reply.1;
+                    let _old = check.result.replace(Some(reply));
                     return Some(ready);
                 }
-                Some((_, ready)) => {
+                Some((_, ready, cached)) => {
                     last = Some(ready);
+                    versions = cached;
                 }
             }
         }
-        let result = Rc::new(Cell::new(None));
+        let result = Rc::new(RefCell::new(None));
+        let scope = TierScope::new();
+        let token = scope.token();
         let _: Option<StoreCheck> = self.store_checks.insert(
             operation,
             StoreCheck {
@@ -147,9 +294,10 @@ impl Handovers {
                 epoch,
                 last,
                 result: Rc::clone(&result),
+                _scope: scope,
             },
         );
-        start_probe(result);
+        start_probe(result, token, versions);
         last
     }
 
@@ -161,14 +309,124 @@ impl Handovers {
     ) -> Option<StoreCheckResult> {
         let copy = partition.incarnation();
         let epoch = partition.consensus().configuration_epoch();
-        self.poll_store_check(operation, copy, epoch, now, |result| {
-            let probe = partition.handover_store_check();
-            let bus = partition.consensus().message_bus().clone();
-            partition.consensus().message_bus().spawn(async move {
-                let ready = probe.await;
-                result.set(Some((bus.monotonic_now(), ready)));
-            });
-        })
+        self.poll_store_check(
+            operation,
+            copy,
+            epoch,
+            now,
+            |result, token, mut versions| {
+                let probe = partition.handover_store_probe();
+                let bus = partition.consensus().message_bus().clone();
+                partition.consensus().message_bus().spawn(async move {
+                    if let Ok(ready) = token.run_until_cancelled(probe.check(&mut versions)).await {
+                        let _old = result.replace(Some((bus.monotonic_now(), ready, versions)));
+                    }
+                });
+            },
+        )
+    }
+
+    fn store_cut_deadline<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+        &mut self,
+        operation: u64,
+        partition: &IggyPartition<B, SB>,
+        cut: &GroupCut,
+        step: DrainStep,
+        now: Instant,
+    ) -> Option<Instant> {
+        let consensus = partition.consensus();
+        let now = now.max(consensus.message_bus().monotonic_now());
+        if !partition.is_tiered() && !partition.places_batches() {
+            return Some(now + HANDOVER_DRAIN_DEADLINE);
+        }
+        let (copy, view) = (partition.incarnation(), consensus.view());
+        let previous = self
+            .cut_checks
+            .get(&operation)
+            .filter(|check| (check.copy, check.view, &check.cut) == (copy, view, cut));
+        if previous.is_some_and(|check| check.result.borrow().is_none()) {
+            return None;
+        }
+        let current = partition.handover_store_probe();
+        let mut versions = HandoverVersions::default();
+        if let Some(check) = previous
+            && let Some(reply) = check.result.take()
+        {
+            if check.probe.same_history(&current) {
+                match reply.1 {
+                    Ok(deadline) if now < deadline => {
+                        let _old = check.result.replace(Some(reply));
+                        return Some(deadline);
+                    }
+                    Err(HandoverCutError::Blocked(blocker)) => {
+                        if let Some(readiness) = self.store_checks.get(&operation) {
+                            let _old = readiness.result.replace(Some((
+                                reply.0,
+                                Err(blocker),
+                                HandoverVersions::default(),
+                            )));
+                        }
+                        let _check = self.cut_checks.remove(&operation);
+                        return None;
+                    }
+                    Err(HandoverCutError::Retry)
+                        if now.saturating_duration_since(reply.0) < STEP_RESEND_INTERVAL =>
+                    {
+                        let _old = check.result.replace(Some(reply));
+                        return None;
+                    }
+                    Ok(_) | Err(HandoverCutError::Retry) => versions = reply.2,
+                }
+            } else if step == DrainStep::Begin {
+                // This cut attempt already scanned these versions. The next
+                // sweep reuses only unchanged pairs from the same store.
+                versions = reply.2;
+            } else {
+                let _old = check.result.replace(Some(reply));
+                return None;
+            }
+        }
+        if self.cut_checks.remove(&operation).is_some() && step == DrainStep::Cut {
+            return None;
+        }
+        if !current.requires_fresh_check() {
+            return Some(now + HANDOVER_DRAIN_DEADLINE);
+        }
+        if step != DrainStep::Begin {
+            return None;
+        }
+        // Do not queue a fresh checksum pass behind this move's readiness
+        // probe. Nor hold writes while a checksum pass can take seconds.
+        let readiness_finished = self
+            .store_checks
+            .get(&operation)
+            .is_some_and(|check| check.result.borrow().is_some());
+        if !readiness_finished {
+            return None;
+        }
+        let current = Rc::new(current);
+        let result = Rc::new(RefCell::new(None));
+        let scope = TierScope::new();
+        let token = scope.token();
+        let _old = self.cut_checks.insert(
+            operation,
+            CutStoreCheck {
+                copy,
+                view,
+                cut: *cut,
+                probe: Rc::clone(&current),
+                result: Rc::clone(&result),
+                _scope: scope,
+            },
+        );
+        let bus = consensus.message_bus().clone();
+        consensus.message_bus().spawn(async move {
+            let check = current.check_for_cut(&mut versions, || bus.monotonic_now());
+            if let Ok(ready) = token.run_until_cancelled(check).await {
+                let _reply = result.replace(Some((bus.monotonic_now(), ready, versions)));
+            }
+        });
+        None
     }
 
     fn check_move_store<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
@@ -219,14 +477,25 @@ impl Handovers {
         let namespaces: HashSet<u64> = moves.iter().map(|record| record.namespace).collect();
         self.sent
             .retain(|(operation_id, _), _| active(*operation_id));
-        self.store_checks
-            .retain(|operation_id, _| active(*operation_id));
+        self.store_checks.retain(|operation_id, _| {
+            moves
+                .iter()
+                .any(|record| record.operation_id == *operation_id && store_gates(&record.phase))
+        });
+        self.cut_checks
+            .retain(|operation, _| self.store_checks.contains_key(operation));
         self.blocked.retain(|operation_id| active(*operation_id));
         self.cut_waits
             .retain(|operation_id, _| active(*operation_id));
         self.unheld_cuts
             .retain(|operation_id, _| active(*operation_id));
         self.progress.retain(|group, _| namespaces.contains(group));
+        self.append_probes.retain(|_, probe| {
+            moves.iter().any(|record| {
+                record.operation_id == probe.scope.operation
+                    && matches!(record.phase, MovePhase::Staging)
+            })
+        });
         self.drain_retry_at
             .retain(|namespace, _| namespaces.contains(&namespace.inner()));
         self.commits
@@ -270,6 +539,10 @@ enum Step {
 enum HandoverAction {
     Idle,
     Repair(IggyNamespace),
+    ProbeAppend {
+        target: u8,
+        message: Message<PrepareProgressHeader>,
+    },
     Submit(Message<RoutedRequestHeader>),
     Report(ReportClusterTransitionRequest),
 }
@@ -344,6 +617,66 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 .insert(group, (progress, now));
         }
     }
+
+    /// Handle an append check after replica-link sender and source-view binding.
+    pub(super) async fn on_learner_append(&self, header: &PrepareProgressHeader, sender: u8) {
+        if header.kind == PrepareProgressHeader::LEARNER_APPEND_REPLY {
+            self.handovers.borrow_mut().note_append_proof(
+                header.group,
+                sender,
+                header,
+                self.bus.monotonic_now(),
+            );
+            return;
+        }
+        let namespace = IggyNamespace::from_raw(header.group);
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        if partition.history_is_busy()
+            || partition.transfer_rearm.is_some()
+            || header.commit_op < partition.consensus().commit_max()
+        {
+            return;
+        }
+        let action = learner_append_action(
+            partition.durable_applied_op(),
+            header.commit_op,
+            partition.handover_append_reservation(),
+            header.observed_op,
+        );
+        match action {
+            LearnerAppendAction::Wait => {}
+            LearnerAppendAction::Restage => {
+                debug!(
+                    target: "iggy.placement",
+                    namespace_raw = header.group,
+                    op = header.commit_op,
+                    source_append = header.observed_op,
+                    local_append = partition.mint_frontier(),
+                    "learner refreshes its snapshot at the same op to match the source append position"
+                );
+                partition.set_repair(None);
+                partition.require_append_restage();
+                self.arm_partition_transfer(partition, header.replica).await;
+            }
+            LearnerAppendAction::Reply => {
+                let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, reply: &mut PrepareProgressHeader| {
+                        *reply = *header;
+                        reply.kind = PrepareProgressHeader::LEARNER_APPEND_REPLY;
+                        reply.replica = u8::MAX;
+                        reply.ready = 1;
+                        reply.seal();
+                    },
+                );
+                let _sent = self
+                    .bus
+                    .send_to_replica(sender, message.into_generic().into_frozen())
+                    .await;
+            }
+        }
+    }
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -377,6 +710,12 @@ where
                             .maybe_request_partition_repair(partition, primary)
                             .await;
                     }
+                }
+                HandoverAction::ProbeAppend { target, message } => {
+                    let _sent = self
+                        .bus
+                        .send_to_replica(target, message.into_generic().into_frozen())
+                        .await;
                 }
                 HandoverAction::Report(report) => {
                     self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
@@ -509,13 +848,15 @@ where
 
     fn handover_action(&self, record: &MoveRecord, now: Instant) -> HandoverAction {
         let namespace = IggyNamespace::from_raw(record.namespace);
+        let mut handovers = self.handovers.borrow_mut();
         let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            handovers.drop_store_checks(record.operation_id);
             return HandoverAction::Idle;
         };
         if partition.created_revision() != record.partition_incarnation {
+            handovers.drop_store_checks(record.operation_id);
             return HandoverAction::Idle;
         }
-        let mut handovers = self.handovers.borrow_mut();
         let installed = partition.consensus().configuration_epoch();
         trace_handover(record, partition);
         // A committed or already-journaled cut takes precedence over store,
@@ -527,6 +868,7 @@ where
             partition.consensus().is_learner(),
         ) {
             if let Some(report) = cut_report(record, partition) {
+                handovers.drop_store_checks(record.operation_id);
                 partition.end_handover_drain();
                 if !target_keeps_cut(record, partition) {
                     // Writes wait for the report, so the voters that stay must
@@ -538,31 +880,22 @@ where
                 return report_once(&mut handovers, record, Step::CutReport, now, report);
             }
             if partition.open_cut().is_some() {
+                handovers.drop_store_checks(record.operation_id);
                 return HandoverAction::Idle;
             }
         }
         if record.phase == MovePhase::Cancelling {
             return drive_cancellation(&mut handovers, record, partition, now);
         }
-        if store_gates(&record.phase) && (partition.is_tiered() || partition.places_batches()) {
-            let verified = self
-                .plane
-                .metadata()
-                .applied_frontier()
-                .store_identity_verified();
-            if let Some(action) = handovers.check_move_store(record, partition, verified, now) {
-                if partition.handover_drain_deadline().is_some() {
-                    partition.end_handover_drain();
-                    let _: Option<Instant> = handovers
-                        .drain_retry_at
-                        .insert(namespace, now + DRAIN_RETRY_BACKOFF);
-                }
-                return action;
-            }
+        if let Some(action) = self.gate_handover_store(&mut handovers, record, partition, now) {
+            return action;
         }
         match record.phase {
             // A learner copies the source and takes no step until the cut.
-            MovePhase::Staging if partition.consensus().is_learner() => HandoverAction::Idle,
+            MovePhase::Staging if partition.consensus().is_learner() => {
+                let _check = handovers.cut_checks.remove(&record.operation_id);
+                HandoverAction::Idle
+            }
             MovePhase::Staging if installed == record.source.epoch => {
                 let target_eligibility = self
                     .plane
@@ -609,10 +942,41 @@ where
             | MovePhase::Cancelling
             | MovePhase::Completed
             | MovePhase::Abandoned => {
+                let _check = handovers.cut_checks.remove(&record.operation_id);
                 partition.end_handover_drain();
                 HandoverAction::Idle
             }
         }
+    }
+
+    fn gate_handover_store(
+        &self,
+        handovers: &mut Handovers,
+        record: &MoveRecord,
+        partition: &mut IggyPartition<B, SB>,
+        now: Instant,
+    ) -> Option<HandoverAction> {
+        if !store_gates(&record.phase) || !(partition.is_tiered() || partition.places_batches()) {
+            return None;
+        }
+        let verified = self
+            .plane
+            .metadata()
+            .applied_frontier()
+            .store_identity_verified();
+        if !verified {
+            handovers.drop_store_checks(record.operation_id);
+        }
+        let action = handovers.check_move_store(record, partition, verified, now)?;
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        if partition.handover_drain_deadline().is_some() {
+            partition.end_handover_drain();
+            let namespace = IggyNamespace::from_raw(record.namespace);
+            let _retry = handovers
+                .drain_retry_at
+                .insert(namespace, now + DRAIN_RETRY_BACKOFF);
+        }
+        Some(action)
     }
 }
 
@@ -765,15 +1129,18 @@ fn drive_cut<B, SB>(
     now: Instant,
 ) -> HandoverAction
 where
-    B: MessageBus,
+    B: MessageBus + Clone + 'static,
     SB: SuperblockStore,
 {
     let consensus = partition.consensus();
     if !consensus.is_primary() || !consensus.is_normal() {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        let _probe = handovers.append_probes.remove(&record.namespace);
         partition.end_handover_drain();
         return HandoverAction::Idle;
     }
     let Some(cut) = group_cut(record) else {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
         if handovers.blocked.insert(record.operation_id) {
             warn!(
                 operation_id = record.operation_id,
@@ -789,6 +1156,7 @@ where
         partition.learner_staged(node, lag) && consensus.message_bus().replica_is_up(node)
     };
     if let Some(report) = staged_report(record, |node| staged(node, drain_lag)) {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
         if partition
             .handover_drain_deadline()
             .is_some_and(|deadline| now >= deadline)
@@ -805,6 +1173,7 @@ where
         // Structural membership blockers cannot clear by holding writes; reopen
         // admission with retry backoff while lag blockers keep draining until expiry.
         partition.end_handover_drain();
+        let _check = handovers.cut_checks.remove(&record.operation_id);
         let _: Option<Instant> = handovers
             .drain_retry_at
             .insert(namespace, now + DRAIN_RETRY_BACKOFF);
@@ -812,6 +1181,7 @@ where
     let deadline = partition.handover_drain_deadline();
     match drain_step(blocker.is_none(), deadline, drained, now) {
         DrainStep::Wait => {
+            let _check = handovers.cut_checks.remove(&record.operation_id);
             if let Some(blocker) = blocker
                 && handovers.blocked.insert(record.operation_id)
             {
@@ -826,21 +1196,7 @@ where
             return HandoverAction::Idle;
         }
         DrainStep::Begin => {
-            if handovers
-                .drain_retry_at
-                .get(&namespace)
-                .is_some_and(|retry_at| now < *retry_at)
-            {
-                return HandoverAction::Idle;
-            }
-            partition.begin_handover_drain(now + HANDOVER_DRAIN_DEADLINE);
-            info!(
-                operation_id = record.operation_id,
-                namespace_raw = namespace.inner(),
-                "Partition {} drains for move {}.",
-                namespace.inner(),
-                record.operation_id
-            );
+            begin_handover_drain(handovers, record, partition, &cut, now);
             return HandoverAction::Idle;
         }
         DrainStep::Expire => {
@@ -848,9 +1204,135 @@ where
             return HandoverAction::Idle;
         }
         DrainStep::Hold => return HandoverAction::Idle,
-        DrainStep::Cut => {}
+        DrainStep::Cut => {
+            if handovers
+                .store_cut_deadline(record.operation_id, partition, &cut, DrainStep::Cut, now)
+                .is_none()
+            {
+                // If history changed, the next sweep can keep the scans from
+                // this attempt without continuing to hold writes.
+                partition.end_handover_drain();
+                return HandoverAction::Idle;
+            }
+        }
     }
-    propose_cut(handovers, record, partition, &cut, now)
+    if let Some(action) = check_cut_append(handovers, record, partition, &cut, now) {
+        return action;
+    }
+    let action = propose_cut(handovers, record, partition, &cut, now);
+    if matches!(action, HandoverAction::Submit(_)) {
+        let _check = handovers.cut_checks.remove(&record.operation_id);
+        let _probe = handovers.append_probes.remove(&record.namespace);
+    }
+    action
+}
+
+fn begin_handover_drain<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &mut IggyPartition<B, SB>,
+    cut: &GroupCut,
+    now: Instant,
+) {
+    let namespace = IggyNamespace::from_raw(record.namespace);
+    if handovers
+        .drain_retry_at
+        .get(&namespace)
+        .is_some_and(|retry_at| now < *retry_at)
+    {
+        return;
+    }
+    let Some(deadline) =
+        handovers.store_cut_deadline(record.operation_id, partition, cut, DrainStep::Begin, now)
+    else {
+        return;
+    };
+    // The store may take longer to verify a large history, but request
+    // admission must never pause for more than the usual drain window.
+    let drain_until = partition.consensus().message_bus().monotonic_now() + HANDOVER_DRAIN_DEADLINE;
+    partition.begin_handover_drain(deadline.min(drain_until));
+    info!(
+        operation_id = record.operation_id,
+        namespace_raw = record.namespace,
+        "Partition {} drains for move {}.",
+        record.namespace,
+        record.operation_id
+    );
+}
+
+/// A source can re-anchor on restart without changing its op. For an empty
+/// reserved tail, require exact durable learner proof while admission is drained.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a progress header is 256 bytes"
+)]
+fn check_cut_append<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+    cut: &GroupCut,
+    now: Instant,
+) -> Option<HandoverAction> {
+    let consensus = partition.consensus();
+    let reservation = (consensus.replica_count() == 1)
+        .then(|| partition.handover_append_reservation())
+        .flatten();
+    let Some(append) = reservation else {
+        let _probe = handovers.append_probes.remove(&record.namespace);
+        return None;
+    };
+    let members = cut.target.members();
+    let (Some(target), Some(&target_disk), Some(deadline)) = (
+        members.node(cut.designated),
+        cut.target.incarnations().get(usize::from(cut.designated)),
+        partition.handover_drain_deadline(),
+    ) else {
+        return Some(HandoverAction::Idle);
+    };
+    let op = consensus.commit_min();
+    if partition.durable_applied_op() != Some(op)
+        || consensus
+            .learners()
+            .learner(target)
+            .is_none_or(|learner| learner.incarnation != target_disk)
+    {
+        return Some(HandoverAction::Idle);
+    }
+    let scope = AppendProbeScope {
+        operation: record.operation_id,
+        copy: partition.incarnation(),
+        epoch: consensus.configuration_epoch(),
+        view: consensus.view(),
+        op,
+        append,
+        target,
+        target_disk,
+        deadline,
+    };
+    match handovers.append_probe(record.namespace, scope, now) {
+        AppendProbeStep::Wait => Some(HandoverAction::Idle),
+        AppendProbeStep::Ready => None,
+        AppendProbeStep::Send(nonce) => {
+            let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+                |_, probe: &mut PrepareProgressHeader| {
+                    probe.command = Command::PrepareProgress;
+                    probe.size = HEADER_SIZE as u32;
+                    probe.cluster = consensus.cluster();
+                    probe.group = record.namespace;
+                    probe.partition_incarnation = partition.created_revision();
+                    probe.replica = consensus.replica();
+                    probe.configuration_epoch = scope.epoch;
+                    probe.view = scope.view;
+                    probe.kind = PrepareProgressHeader::LEARNER_APPEND_PROBE;
+                    probe.nonce = nonce;
+                    probe.commit_op = scope.op;
+                    probe.observed_op = scope.append;
+                    probe.seal();
+                },
+            );
+            Some(HandoverAction::ProbeAppend { target, message })
+        }
+    }
 }
 
 fn expire_handover_drain<B: MessageBus, SB: SuperblockStore>(
@@ -861,6 +1343,8 @@ fn expire_handover_drain<B: MessageBus, SB: SuperblockStore>(
     now: Instant,
 ) {
     partition.end_handover_drain();
+    let _check = handovers.cut_checks.remove(&record.operation_id);
+    let _probe = handovers.append_probes.remove(&record.namespace);
     let _: Option<Instant> = handovers
         .drain_retry_at
         .insert(namespace, now + DRAIN_RETRY_BACKOFF);
@@ -1323,13 +1807,306 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy_common::StorageIncarnation;
+    use crate::partition_placement_tests::{PlacementShard, insert, owner};
+    use crate::sender_binding::{Delivery, FrameOrigin};
+    use consensus::{ConsensusClock, Learner, LocalPipeline, ReplicaSet, VsrConsensus};
+    use iggy_common::{PartitionStats, StorageIncarnation};
     use metadata::stm::cluster::{
         BootstrapPhase, ClusterState, MetadataTransitionRecord, StoredConfiguration,
     };
+    use server_common::MessageBag;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     const OPERATION: u64 = 41;
+
+    #[test]
+    fn given_a_cut_proof_when_admitting_should_spend_only_its_remaining_freshness() {
+        let (shard, _inbox) = owner(0);
+        let namespace = insert(&shard, 0, 1, 0);
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        partition.set_places_batches(true);
+        let cut = group_cut(&move_record(&[0, 1, 2], &[0, 1, 3], 0)).unwrap();
+        let started = shard.bus.monotonic_now();
+        let completed = started + Duration::from_millis(750);
+        let expected = started + HANDOVER_DRAIN_DEADLINE;
+        let mut handovers = Handovers::default();
+        let _old = handovers.cut_checks.insert(
+            OPERATION,
+            CutStoreCheck {
+                copy: partition.incarnation(),
+                view: partition.consensus().view(),
+                cut,
+                probe: Rc::new(partition.handover_store_probe()),
+                result: Rc::new(RefCell::new(Some((
+                    completed,
+                    Ok(expected),
+                    HandoverVersions::default(),
+                )))),
+                _scope: TierScope::new(),
+            },
+        );
+        assert_eq!(
+            handovers.store_cut_deadline(OPERATION, partition, &cut, DrainStep::Begin, completed),
+            Some(expected)
+        );
+        assert_eq!(
+            handovers.store_cut_deadline(OPERATION, partition, &cut, DrainStep::Cut, expected),
+            None
+        );
+    }
+
+    fn append_probe_scope(now: Instant) -> AppendProbeScope {
+        AppendProbeScope {
+            operation: OPERATION,
+            copy: PartitionIncarnation::default(),
+            epoch: 1,
+            view: 2,
+            op: 3,
+            append: 200,
+            target: 1,
+            target_disk: StorageIncarnation::from(1_u128),
+            deadline: now + HANDOVER_DRAIN_DEADLINE,
+        }
+    }
+
+    #[test]
+    fn given_a_drained_source_when_learner_proves_an_old_append_position_should_keep_the_cut_closed()
+     {
+        let now = Instant::now();
+        let scope = append_probe_scope(now);
+        let mut handovers = Handovers::default();
+        let group = 42;
+        let AppendProbeStep::Send(nonce) = handovers.append_probe(group, scope, now) else {
+            panic!("a new cut must challenge the learner");
+        };
+        let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, reply: &mut PrepareProgressHeader| {
+                reply.command = Command::PrepareProgress;
+                reply.size = u32::try_from(HEADER_SIZE).unwrap();
+                reply.replica = u8::MAX;
+                reply.ready = 1;
+                reply.group = group;
+                reply.kind = PrepareProgressHeader::LEARNER_APPEND_REPLY;
+                reply.configuration_epoch = scope.epoch;
+                reply.view = scope.view;
+                reply.commit_op = scope.op;
+                reply.observed_op = 100;
+                reply.nonce = nonce;
+                reply.seal();
+            },
+        );
+        let mut reply = *message.header();
+        handovers.note_append_proof(group, scope.target, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Wait
+        );
+
+        reply.observed_op = scope.append;
+        handovers.note_append_proof(group, scope.target + 1, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Wait
+        );
+
+        reply.nonce = nonce ^ 1;
+        handovers.note_append_proof(group, scope.target, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Wait
+        );
+
+        reply.nonce = nonce;
+        handovers.note_append_proof(group, scope.target, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Ready
+        );
+        assert!(matches!(
+            handovers.append_probe(group, AppendProbeScope { view: 3, ..scope }, now),
+            AppendProbeStep::Send(_)
+        ));
+    }
+
+    #[test]
+    fn given_an_unanswered_append_probe_when_retried_should_keep_its_nonce_until_the_drain_ends() {
+        let now = Instant::now();
+        let scope = append_probe_scope(now);
+        let mut handovers = Handovers::default();
+        let AppendProbeStep::Send(nonce) = handovers.append_probe(42, scope, now) else {
+            panic!("a new cut must challenge the learner");
+        };
+        assert_eq!(
+            handovers.append_probe(42, scope, now),
+            AppendProbeStep::Wait
+        );
+        assert_eq!(
+            handovers.append_probe(42, scope, now + STEP_RESEND_INTERVAL),
+            AppendProbeStep::Send(nonce)
+        );
+        assert_eq!(
+            handovers.append_probe(42, scope, scope.deadline),
+            AppendProbeStep::Wait
+        );
+    }
+
+    #[test]
+    fn given_a_learner_at_the_same_op_when_the_append_position_differs_should_restage() {
+        assert_eq!(
+            learner_append_action(None, 3, Some(100), 200),
+            LearnerAppendAction::Wait
+        );
+        assert_eq!(
+            learner_append_action(Some(2), 3, Some(100), 200),
+            LearnerAppendAction::Wait
+        );
+        assert_eq!(
+            learner_append_action(Some(3), 3, Some(100), 200),
+            LearnerAppendAction::Restage
+        );
+        assert_eq!(
+            learner_append_action(Some(3), 3, None, 200),
+            LearnerAppendAction::Restage
+        );
+        assert_eq!(
+            learner_append_action(Some(3), 3, Some(200), 200),
+            LearnerAppendAction::Reply
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_bound_learner_append_probe_when_the_cursor_is_missing_should_request_transfer()
+    {
+        Box::pin(probe_learner_with_append_mismatch(false)).await;
+    }
+
+    #[compio::test]
+    async fn given_a_learner_append_refresh_when_a_slot_frees_should_retry_without_another_probe() {
+        Box::pin(probe_learner_with_append_mismatch(true)).await;
+    }
+
+    async fn probe_learner_with_append_mismatch(fill_slots: bool) {
+        let (shard, _inbox) = owner(0);
+        shard.set_repair_retry_ticks(1);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let members = ReplicaSet::all(1);
+        let learner = Learner {
+            node: 1,
+            incarnation: StorageIncarnation::from(1_u128),
+        };
+        let consensus = VsrConsensus::learner(
+            1,
+            learner.node,
+            GroupConfiguration::derived(members),
+            LearnerSet::new(&members, &[learner]).unwrap(),
+            namespace.inner(),
+            shard.bus.clone(),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .unwrap();
+        consensus.init();
+        let partitions = shard.plane.partitions();
+        let mut learner_partition = IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            partitions.config().segment_size,
+        );
+        learner_partition.set_created_revision(1);
+        let _inserted = partitions.insert(namespace, learner_partition);
+        let message = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, probe: &mut PrepareProgressHeader| {
+                probe.command = Command::PrepareProgress;
+                probe.size = u32::try_from(HEADER_SIZE).unwrap();
+                probe.cluster = 1;
+                probe.group = namespace.inner();
+                probe.partition_incarnation = 1;
+                probe.kind = PrepareProgressHeader::LEARNER_APPEND_PROBE;
+                probe.nonce = 1;
+                probe.observed_op = 200;
+                probe.seal();
+            },
+        );
+        let frame = MessageBag::PrepareProgress(message);
+        let origin = |link_node| FrameOrigin {
+            link_node,
+            queued_at: consensus::configuration_installs(),
+            link: None,
+        };
+        assert_eq!(shard.bind_replica_frame(&frame, origin(2)), None);
+        assert_eq!(
+            shard.bind_replica_frame(&frame, origin(0)),
+            Some(Delivery::LearnerAppend)
+        );
+        {
+            let partition = partitions.get_by_ns(&namespace).unwrap();
+            assert_eq!(partition.durable_applied_op(), Some(0));
+            assert!(partition.transfer().is_none());
+        }
+        let slots = if fill_slots {
+            (0..crate::PARTITION_TRANSFERS_INFLIGHT_MAX)
+                .map(|_| {
+                    partitions
+                        .try_transfer_slot(crate::PARTITION_TRANSFERS_INFLIGHT_MAX)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        shard.on_replica_frame(frame, origin(0)).await;
+        if fill_slots {
+            assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+            let waiting = partitions.get_by_ns(&namespace).unwrap();
+            assert!(waiting.holds_known_commits());
+            assert!(waiting.transfer_rearm.is_some());
+            assert!(waiting.transfer().is_none());
+            drop(slots);
+            advance_transfer_retry(&shard).await;
+        }
+        let updated = partitions.get_by_ns(&namespace).unwrap();
+        assert_eq!(updated.transfer().map(|session| session.peer), Some(0));
+        if fill_slots {
+            assert_restage_survives_another_deferral(&shard, namespace).await;
+        }
+    }
+
+    async fn assert_restage_survives_another_deferral(
+        shard: &PlacementShard,
+        namespace: IggyNamespace,
+    ) {
+        let partitions = shard.plane.partitions();
+        // Staging capacity can defer an already-started session too.
+        partitions
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .schedule_transfer_rearm(0, 1);
+        assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+        assert!(
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .transfer_rearm
+                .is_some()
+        );
+        advance_transfer_retry(shard).await;
+        assert!(
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .transfer()
+                .is_some()
+        );
+    }
+
+    async fn advance_transfer_retry(shard: &PlacementShard) {
+        for _ in 0..3 {
+            shard.plane.partitions().tick_clock().advance();
+            assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+    }
 
     #[test]
     fn given_a_kept_primary_when_cutting_should_wait_until_every_incoming_member_staged() {
@@ -1430,6 +2207,34 @@ mod tests {
         assert!(store_gates(&MovePhase::Staging));
         assert!(!store_gates(&cut_committed));
         assert!(!store_gates(&confirmed));
+    }
+
+    #[test]
+    fn given_a_store_check_when_the_move_commits_its_cut_should_cancel_it() {
+        let mut record = move_record(&[0, 1, 2], &[0, 1, 3], 0);
+        let mut handovers = Handovers::default();
+        let scope = TierScope::new();
+        let token = scope.token();
+        let _: Option<StoreCheck> = handovers.store_checks.insert(
+            record.operation_id,
+            StoreCheck {
+                copy: PartitionIncarnation::default(),
+                epoch: 0,
+                last: None,
+                result: Rc::new(RefCell::new(None)),
+                _scope: scope,
+            },
+        );
+        handovers.retain(std::slice::from_ref(&record));
+        assert!(!token.is_cancelled());
+        record.phase = MovePhase::CutCommitted {
+            cut_op: 7,
+            cut_checksum: 9,
+            cut_view: 0,
+            target_view: 3,
+        };
+        handovers.retain(&[record]);
+        assert!(token.is_cancelled());
     }
 
     #[test]
@@ -1621,21 +2426,21 @@ mod tests {
 
         // First probe starts with no prior result.
         assert_eq!(
-            handovers.poll_store_check(OPERATION, copy, 0, now, |cell| probes.push(cell)),
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell, _, _| probes.push(cell)),
             None
         );
         assert_eq!(probes.len(), 1);
         // While first probe is in flight, no second probe starts.
         assert_eq!(
-            handovers.poll_store_check(OPERATION, copy, 0, now, |cell| probes.push(cell)),
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell, _, _| probes.push(cell)),
             None
         );
         assert_eq!(probes.len(), 1);
 
         // First probe finishes healthy.
-        probes[0].set(Some((now, Ok(()))));
+        let _previous = probes[0].replace(Some((now, Ok(()), HandoverVersions::default())));
         assert_eq!(
-            handovers.poll_store_check(OPERATION, copy, 0, now, |cell| probes.push(cell)),
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell, _, _| probes.push(cell)),
             Some(Ok(()))
         );
         assert_eq!(probes.len(), 1);
@@ -1643,26 +2448,30 @@ mod tests {
         // Once the first probe expires, a refresh starts while keeping the last Ok(()).
         let later = now + STEP_RESEND_INTERVAL;
         assert_eq!(
-            handovers.poll_store_check(OPERATION, copy, 0, later, |cell| probes.push(cell)),
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell, _, _| probes.push(cell)),
             Some(Ok(()))
         );
         assert_eq!(probes.len(), 2);
         // Subsequent ticks while the refresh is still in flight keep returning Ok(()).
         assert_eq!(
-            handovers.poll_store_check(OPERATION, copy, 0, later, |cell| probes.push(cell)),
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell, _, _| probes.push(cell)),
             Some(Ok(()))
         );
         assert_eq!(probes.len(), 2);
 
         // When the refreshed probe fails, the new error replaces the last result.
-        probes[1].set(Some((later, Err(PartitionStoreBlocker::UnverifiedRoot))));
+        let _old = probes[1].replace(Some((
+            later,
+            Err(PartitionStoreBlocker::UnverifiedRoot),
+            HandoverVersions::default(),
+        )));
         assert_eq!(
-            handovers.poll_store_check(OPERATION, copy, 0, later, |cell| probes.push(cell)),
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell, _, _| probes.push(cell)),
             Some(Err(PartitionStoreBlocker::UnverifiedRoot))
         );
         // Changing epoch drops the cached result.
         assert_eq!(
-            handovers.poll_store_check(OPERATION, copy, 1, later, |cell| probes.push(cell)),
+            handovers.poll_store_check(OPERATION, copy, 1, later, |cell, _, _| probes.push(cell)),
             None
         );
         assert_eq!(probes.len(), 3);

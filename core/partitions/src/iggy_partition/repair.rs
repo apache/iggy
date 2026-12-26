@@ -19,11 +19,12 @@ use super::{
     CheckpointTrigger, IggyPartition, RepairAnchor, SuperblockIntent, checked_batch_last_offset,
     nth_oldest_sealed_end, prepare_body_length,
 };
-use crate::PartitionsConfig;
+use crate::segment_chain::EmptyFrontTrim;
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
+use crate::{PartitionRecoveryError, PartitionRecoveryRefusal, PartitionsConfig};
 use consensus::{
-    Consensus, DvcHeaderKind, RepairEvidence, dvc_header_kind, repair_session_live,
-    repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common,
+    Consensus, DvcHeaderKind, RepairEvidence, Sequencer, dvc_header_kind, repair_session_live,
+    repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common, verify_prepare_integrity,
 };
 use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
@@ -98,12 +99,12 @@ where
     /// frontier and would put the first mint inside it.
     ///
     /// # Errors
-    /// [`IggyError`] when the fresh segment cannot be created, leaving the
-    /// partition without a serviceable chain.
+    /// A structural refusal when the segment chain prevents the move, or an I/O
+    /// error when the checkpoint, trim append, unlink, or plant fails.
     pub async fn reanchor_to_offset_frontier(
         &mut self,
         config: &PartitionsConfig,
-    ) -> Result<(), IggyError> {
+    ) -> Result<(), PartitionRecoveryError> {
         if let Some(persistence) = self.persistence.as_ref().map(Rc::clone) {
             // Retained WAL bodies still belong to the old chain. Materialize
             // and checkpoint them before moving the append point past it.
@@ -111,11 +112,11 @@ where
                 let before = self.consensus.commit_min();
                 self.commit_journal(config).await;
                 if self.consensus.commit_min() == before {
-                    return Err(IggyError::CannotSyncFile);
+                    return Err(IggyError::CannotSyncFile.into());
                 }
             }
             if !self.flush_committed_messages(config).await? {
-                return Err(IggyError::CannotSyncFile);
+                return Err(IggyError::CannotSyncFile.into());
             }
             persistence.request_checkpoint();
             let _: Option<CheckpointTrigger> = self.checkpoint_persistence(config).await;
@@ -124,7 +125,7 @@ where
                 .await
                 .map_err(|_| IggyError::CannotSyncFile)?;
             if self.fatal.is_some() || persistence.checkpoint_op() != persistence.head() {
-                return Err(IggyError::CannotSyncFile);
+                return Err(IggyError::CannotSyncFile.into());
             }
         }
         // Where the next append will land: the counter, or an armed mint floor
@@ -135,6 +136,9 @@ where
             return Ok(());
         }
         let namespace = self.namespace();
+        self.persist_committed_frontier_before_reanchor(frontier)
+            .await?;
+        self.trim_before_reanchoring_empty_front(frontier).await?;
         let retired = self.unlink_empty_tail_segments(frontier, namespace).await?;
         // Durable before anything is planted beside them: a crash in between
         // would boot the stale name back into the chain. Refused, not logged:
@@ -154,7 +158,7 @@ where
                 "boot re-anchor could not fsync the partition dir after unlinking; \
                  refusing to plant beside a name that may come back"
             );
-            return Err(IggyError::CannotSyncFile);
+            return Err(IggyError::CannotSyncFile.into());
         }
         self.plant_at_offset_frontier(config, frontier, namespace)
             .await?;
@@ -170,6 +174,106 @@ where
                 .await
                 .map_err(|error| {
                     warn!(target: "partitions::iggy_partition", %error, "cannot reanchor the partition WAL at its reserved offset");
+                    IggyError::CannotSyncFile
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn persist_committed_frontier_before_reanchor(
+        &self,
+        frontier: u64,
+    ) -> Result<(), IggyError> {
+        let committed = self.offset_frontier();
+        // The old checkpoint can be the last evidence of committed data
+        // below the trim. An empty cursor at the reservation cannot replace it.
+        if self
+            .persistence
+            .as_ref()
+            .and_then(|persistence| persistence.segment_checkpoint())
+            .is_some_and(|cursor| cursor.next_offset < frontier)
+            && committed > self.durable_offset_frontier.get()
+            && !self
+                .complete_superblock_intent(SuperblockIntent::Advance {
+                    frontier: committed,
+                    reserved: self.durable_offset_reserved.get(),
+                })
+                .await
+        {
+            return Err(IggyError::CannotSyncFile);
+        }
+        Ok(())
+    }
+
+    /// A reservation does not make the new front recoverable on its own:
+    /// boot requires it to follow the durable trim. Advance it before the
+    /// unlink, as an empty-front rotation does. A crash after the append
+    /// can leave the old empty file, which recovery can safely sweep.
+    async fn trim_before_reanchoring_empty_front(
+        &mut self,
+        frontier: u64,
+    ) -> Result<(), PartitionRecoveryError> {
+        let [front] = self.log.segments().as_slice() else {
+            return Ok(());
+        };
+        if front.size.as_bytes_u64() != 0 || front.start_offset >= frontier {
+            return Ok(());
+        }
+        let tiered_floor = self.tiered_floor();
+        let namespace = self.namespace();
+        let Some(chain) = self.segment_chain.as_mut() else {
+            return Ok(());
+        };
+        let trim = chain
+            .prepare_empty_front_trim(front.start_offset, frontier, tiered_floor)
+            .map_err(|source| PartitionRecoveryError::Refused {
+                dir: self.partition_dir.as_deref().unwrap_or_default().into(),
+                stream_id: namespace.stream_id(),
+                topic_id: namespace.topic_id(),
+                partition_id: namespace.partition_id(),
+                reason: PartitionRecoveryRefusal::EmptyReanchorConflict {
+                    old_start: front.start_offset,
+                    new_start: frontier,
+                    source,
+                },
+            })?;
+        match trim {
+            EmptyFrontTrim::Untracked => return Ok(()),
+            EmptyFrontTrim::Covered => chain.sync_file().await.map_err(|error| {
+                error!(
+                    namespace_raw = namespace.inner(),
+                    offset_frontier = frontier,
+                    %error,
+                    "cannot sync the boot re-anchor's existing trim"
+                );
+                IggyError::CannotSyncFile
+            })?,
+            EmptyFrontTrim::Append(append) => {
+                append.execute().await.map_err(|error| {
+                    error!(
+                        namespace_raw = namespace.inner(),
+                        path = append.path,
+                        offset_frontier = frontier,
+                        %error,
+                        "cannot persist the boot re-anchor's trim before replacing the empty front"
+                    );
+                    IggyError::CannotWriteToFile
+                })?;
+                let _: Vec<u64> = chain.note_appended(&append.record);
+            }
+        }
+        // A valid chain can also be visible after a rename that did not sync
+        // its directory. Make the name durable before relying on the trim.
+        if let Some(directory) = &self.partition_dir {
+            crate::state_transfer::fsync_dir(directory)
+                .await
+                .map_err(|error| {
+                    error!(
+                        namespace_raw = namespace.inner(),
+                        partition_dir = directory,
+                        %error,
+                        "cannot sync the boot re-anchor's chain directory"
+                    );
                     IggyError::CannotSyncFile
                 })?;
         }
@@ -377,11 +481,11 @@ where
             .checked_mul(size_of::<u32>() + size_of::<u8>())
     }
 
-    pub(crate) fn capture_offset_cleanup(
+    pub(crate) fn capture_offset_cleanup<T>(
         &self,
         kind: ConsumerKind,
         retained: Vec<u32>,
-    ) -> Result<crate::PartitionIoJob<SB>, IggyError> {
+    ) -> Result<crate::PartitionIoJob<T>, IggyError> {
         let mut known = HashSet::with_capacity(
             self.offset_cleanup_known_count(kind)
                 .ok_or(IggyError::CannotDeleteFile)?,
@@ -554,8 +658,70 @@ where
             self.consensus.note_repaired_view_header(header, evidence);
             return RepairIngest::Handled;
         }
+        if let Some(outcome) = self.check_learner_repair_append(&message, &session, evidence) {
+            if matches!(outcome, RepairIngest::NeedsSnapshot { .. }) {
+                // A slot or the store may not be available yet. The old
+                // repair session must stop even when transfer is deferred.
+                self.set_repair(None);
+            }
+            return outcome;
+        }
         self.journal_repaired_prepare(message, header, evidence)
             .await
+    }
+
+    fn check_learner_repair_append(
+        &self,
+        message: &Message<PrepareHeader>,
+        session: &RepairSession,
+        evidence: RepairEvidence,
+    ) -> Option<RepairIngest> {
+        let header = message.header();
+        let consensus = self.consensus();
+        if header.operation != Operation::SendMessages
+            || !consensus.is_learner()
+            || consensus.replica_count() != 1
+        {
+            return None;
+        }
+        let [tail] = self.log.segments().as_slice() else {
+            return None;
+        };
+        let append = self.mint_frontier();
+        if tail.size.as_bytes_u64() != 0 || tail.start_offset != append {
+            return None;
+        }
+        let batch = self.decode_received_batch(message).ok()?;
+        if batch.linked.is_some()
+            || batch.header.message_count == 0
+            || batch.header.base_offset <= append
+        {
+            return None;
+        }
+        // An out-of-order body may need a preceding data op, not a new
+        // cursor. Neither case can be appended to this empty tail as is.
+        let peer = consensus.primary_index(header.view);
+        if self.transfer_rearm.is_some()
+            || self.history_is_busy()
+            || !consensus.is_normal_backup()
+            || header.cluster != consensus.cluster()
+            || header.configuration_epoch != consensus.configuration_epoch()
+            || header.view != consensus.view()
+            || header.replica != peer
+            || session.peer != peer
+            || header.op > session.commit_to_op
+            || consensus.sequencer().current_sequence().checked_add(1) != Some(header.op)
+        {
+            return Some(RepairIngest::Handled);
+        }
+        if evidence != RepairEvidence::Proven
+            || !header.anchors_chain()
+            || header.parent != consensus.last_prepare_checksum()
+            || verify_prepare_integrity(header, message.as_slice()).is_err()
+        {
+            return Some(RepairIngest::Unvouched);
+        }
+        Some(RepairIngest::NeedsSnapshot { peer })
     }
 
     /// Journal a repaired prepare that its evidence vouches for, unless repair
@@ -808,7 +974,7 @@ where
         // combinations.
         let stand_in = durable_end
             .map(|durable| durable.saturating_add(1))
-            .max(self.installed_frontier);
+            .max(self.installed_frontier.map(u64::from));
         let committed_shape = self
             .log
             .journal()

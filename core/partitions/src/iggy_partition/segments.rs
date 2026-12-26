@@ -369,7 +369,8 @@ where
         };
         let mut job = self.prepare_empty_segment(config, start_offset);
         if retires_empty {
-            job.retired = Some(Box::new(self.retired_segment_files(segment.start_offset)));
+            job.deferred.get_or_insert_with(Box::default).retired =
+                Some(self.retired_segment_files(segment.start_offset));
         } else if self.persistence.is_some() {
             job.old_index.clone_from(&target.index_writer);
         }
@@ -1036,7 +1037,8 @@ where
     /// The run starts after the segments already remote and stops at the first
     /// of: the active segment, a segment the WAL checkpoint still reaches, one
     /// ending above `floor`, one whose hash no floor advance matched, or one the
-    /// envelope keeps. A partition without a chain evicts nothing.
+    /// envelope keeps. The job also confirms the objects in the store before
+    /// unlinking each segment. A partition without a chain or store evicts nothing.
     ///
     /// Capped per call like [`Self::remove_sealed_segments_up_to`], with the
     /// same split between the I/O lane and an idle partition without a
@@ -1051,21 +1053,17 @@ where
         let Some(through) = self.eviction_end(now, floor, envelope) else {
             return SegmentEviction::default();
         };
-        self.maintenance.eviction = Some(
-            self.maintenance
-                .eviction
-                .map_or(through, |previous| previous.max(through)),
-        );
+        self.queue_eviction(through);
         if self.has_io_dispatcher() || self.history_is_busy() {
             self.notify_io();
             return SegmentEviction::default();
         }
         let mut eviction = SegmentEviction::default();
         for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
-            if !self.eviction_is_ready(through) {
+            if !self.eviction_is_ready(through) || !self.confirm_isolated_eviction().await {
                 break;
             }
-            let Some(job) = self.capture_segment_eviction() else {
+            let Some(job) = self.segment_eviction_job() else {
                 break;
             };
             if !matches!(self.accept_segment_eviction(job.execute().await), Ok(true)) {
@@ -1074,7 +1072,7 @@ where
             eviction.segments += 1;
         }
         eviction.budget_spent = self.eviction_is_ready(through);
-        self.maintenance.eviction = None;
+        self.stop_eviction();
         self.maintenance.release_if_idle();
         eviction
     }
@@ -1087,6 +1085,9 @@ where
         floor: u64,
         envelope: LocalEnvelope,
     ) -> Option<u64> {
+        if !self.has_remote_segments() {
+            return None;
+        }
         let chain = self.segment_chain.as_ref()?;
         let sealed = self.log.segments().split_last()?.1;
         let mut local: u64 = sealed
@@ -1237,7 +1238,9 @@ where
         {
             return None;
         }
-        let trim_point = self.chain_trim_point()?;
+        let trim_point = self
+            .chain_trim_point()?
+            .min(self.offset_frontier().checked_sub(1)?);
         let above_floor = self.tiered_floor().is_none_or(|floor| trim_point > floor);
         (above_floor && Some(trim_point) > committed_up_to).then_some(trim_point)
     }

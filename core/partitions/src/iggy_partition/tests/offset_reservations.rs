@@ -599,6 +599,7 @@ async fn given_an_append_point_above_every_message_when_an_offer_arrives_should_
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 1_030,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),

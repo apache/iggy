@@ -50,6 +50,7 @@ async fn given_empty_transfer_frontier_when_incoming_offsets_are_clamped_out_sho
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(7, 5)],
         groups: vec![(8, 5)],

@@ -25,9 +25,11 @@ use crate::journal::BodyPosition;
 use crate::log::JournalInfo;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{IggyByteSize, IggyError};
+use journal::partition_journal::SegmentPosition;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use tracing::warn;
@@ -190,7 +192,7 @@ where
         let mut through_op = self.consensus.commit_max().min(through_op);
         // Forced flushes (shutdown, transfer offers) reach here without the walk:
         // nothing above an unproven window may land in a segment.
-        if self.view_fenced() {
+        if self.view_fenced() || self.consensus.view_log_unproven() {
             through_op = through_op.min(self.consensus.commit_min());
         }
         let prefix_len = self.materializable_prefix_len(through_op);
@@ -230,6 +232,31 @@ where
             self.consensus.note_journal_mutation();
         }
         journal.committed_prefix_len(self.consensus.commit_min(), through)
+    }
+
+    /// Prove that this prefix can be written without changing the active segment.
+    /// Used only while a checkpoint is staging, so ordinary commits do not plan
+    /// their materialization twice.
+    pub(super) fn materialization_may_rotate(&self, prefix_len: usize) -> bool {
+        if prefix_len == 0 {
+            return false;
+        }
+        let segment = self.log.active_segment();
+        if segment.size >= segment.max_size
+            || !matches!(self.next_batch_starts_after_gap(0, prefix_len), Ok(None))
+        {
+            return true;
+        }
+        !self
+            .plan_materialization_chunk(0, prefix_len, None)
+            .is_ok_and(|chunk| {
+                chunk.end_entry == prefix_len
+                    && segment
+                        .size
+                        .as_bytes_u64()
+                        .saturating_add(chunk.info.size.as_bytes_u64())
+                        < segment.max_size.as_bytes_u64()
+            })
     }
 
     #[expect(
@@ -550,6 +577,7 @@ where
             index: None,
             info: JournalInfo::default(),
             placed: segment.holds_placed,
+            first_after_gap: false,
         };
         // Reference-WAL bodies can run ahead while an index job waits. Bound
         // each index's span without writing those bodies a second time.
@@ -616,6 +644,7 @@ where
                 }
                 chunk.end_entry += 1;
                 if chunk.index.is_none() {
+                    chunk.first_after_gap = meta.starts_after_gap;
                     chunk.index = Some(crate::iggy_index::IggyIndex::new(
                         meta.base_offset,
                         meta.base_timestamp,
@@ -718,7 +747,20 @@ where
                 start_offset,
                 after_gap,
             } => {
-                let (target, job) = self.prepare_rotation(config, start_offset, after_gap);
+                let (target, mut job) = self.prepare_rotation(config, start_offset, after_gap);
+                let pending = self
+                    .materialization
+                    .as_ref()
+                    .expect("materialization exists");
+                let seal = self.capture_seal_barrier(
+                    &target,
+                    job.segment_size.as_bytes_u64(),
+                    pending.prefix_len,
+                );
+                if let Some(seal) = seal {
+                    job.wait_for_seal_barrier(seal);
+                    self.start_persistence();
+                }
                 self.materialization
                     .as_mut()
                     .expect("materialization exists")
@@ -729,6 +771,92 @@ where
             | MaterializationPhase::Saving(_)
             | MaterializationPhase::Rotating => Err(IggyError::CannotWriteToFile),
         }
+    }
+
+    fn capture_seal_barrier(
+        &self,
+        target: &crate::io::RotationTarget,
+        max_size: u64,
+        prefix_len: usize,
+    ) -> Option<crate::io::SealSuccessorBarrier> {
+        let persistence = self.persistence.as_ref()?;
+        let checkpoint = persistence.segment_checkpoint()?;
+        // Tiering can publish a seal later, even if this rotation has no
+        // chain yet. A checkpoint past the segment, or a full checkpoint
+        // that cannot take another batch, already protects it.
+        let full = checkpoint.start_offset == target.segment_start
+            && persistence.segment_checkpoint_is_full()
+            && target.segment_size >= max_size;
+        if full || checkpoint.start_offset > target.segment_start {
+            return None;
+        }
+        let replicated = self.consensus.replica_count() > 1;
+        let can_retire_reservation = target.planted_after_gap && self.log.segments().len() > 1;
+        let next_offset = if target.retires_empty {
+            target.segment_start
+        } else {
+            target.segment_end.checked_add(1)?
+        };
+        let exact = checkpoint.start_offset == target.segment_start
+            && checkpoint.length == target.segment_size
+            && checkpoint.next_offset == next_offset;
+        let could_reach_seal = checkpoint.start_offset < target.segment_start
+            || (checkpoint.start_offset == target.segment_start
+                && checkpoint.length <= target.segment_size
+                && checkpoint.next_offset <= next_offset);
+        // A queued rewrite can advance from an earlier segment or from a
+        // shorter prefix. The WAL writer checks the exact boundary in order.
+        let checkpoint_pending = self.persistence_checkpoint_pending();
+        let pin = replicated
+            && could_reach_seal
+            && (exact || checkpoint_pending)
+            && (!target.retires_empty
+                || (can_retire_reservation
+                    && (checkpoint_pending || persistence.segment_checkpoint_is_reserved())));
+        let through_op = self.log.journal().inner.with_entries(|entries| {
+            entries
+                .range(..prefix_len)
+                .rev()
+                .find(|entry| {
+                    matches!(
+                        peek_operation(entry),
+                        Operation::SendMessages | Operation::RollSegment
+                    )
+                })
+                .map_or(0, peek_op)
+        });
+        // Singletons replay their entire durable suffix; replicas also need
+        // proof that this part of their suffix is not replaceable.
+        if !replicated && persistence.is_durable_through(through_op) {
+            return None;
+        }
+        let gap_directory = if target.planted_after_gap {
+            self.partition_dir()
+        } else {
+            None
+        };
+        Some(crate::io::SealSuccessorBarrier {
+            persistence: Rc::clone(persistence),
+            completed: persistence.prepare_seal(
+                if replicated {
+                    crate::persistence::SealProtection::Replicated {
+                        segment: SegmentPosition {
+                            start_offset: target.segment_start,
+                            length: target.segment_size,
+                            next_offset,
+                            ..Default::default()
+                        },
+                        try_pin: pin,
+                    }
+                } else {
+                    crate::persistence::SealProtection::Singleton
+                },
+                target.planted_start,
+                through_op,
+                max_size,
+                gap_directory,
+            ),
+        })
     }
 
     #[expect(
@@ -840,6 +968,9 @@ where
         }
         if index.position == 0 {
             segment.holds_placed = chunk.placed;
+            // A recovered pin may have already opened the gap's segment
+            // without a batch, so replay need not pass through rotation.
+            segment.starts_after_gap = chunk.first_after_gap;
         }
         segment.end_timestamp = chunk.info.end_timestamp;
         segment.max_timestamp = segment.max_timestamp.max(chunk.info.max_timestamp);

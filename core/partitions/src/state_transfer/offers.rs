@@ -26,7 +26,7 @@ use crate::IggyPartition;
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
 use crate::segment::{Segment, SegmentLocation};
-use crate::segment_chain::SegmentRecord;
+use crate::segment_chain::{ChainRecord, SegmentRecord};
 use crate::state_transfer::TransferPeer;
 use crate::types::PartitionsConfig;
 use consensus::state_manifest::artifact_kind;
@@ -265,6 +265,9 @@ where
     /// equal.
     #[must_use]
     pub fn serves_state_transfer(&self) -> bool {
+        if self.fatal().is_some() || self.read_history_is_changing() {
+            return false;
+        }
         if self.has_io_dispatcher() {
             consensus::is_settled_primary(self.consensus())
         } else {
@@ -566,13 +569,30 @@ where
                 ),
             });
         }
+        let mut offsets = self.offsets_wire_snapshot()?;
+        offsets.reserved_append_offset = self.handover_append_reservation();
+        let mut chain = self.segment_chain_snapshot(&without_log, offsets.next_offset);
+        if offsets.reserved_append_offset.is_some()
+            && let Some(chain) = &mut chain
+        {
+            chain.records.retain_mut(|record| {
+                let ChainRecord::TrimPoint(trim) = record else {
+                    return true;
+                };
+                let Some(last_committed) = offsets.next_offset.checked_sub(1) else {
+                    return false;
+                };
+                *trim = (*trim).min(last_committed);
+                true
+            });
+        }
         Ok(TransferPlan {
             commit_op: self.consensus().commit_min(),
             segments,
             // The same pass decides which segments send bytes and which the
             // chain marks remote, so the two never name one segment twice.
-            chain: self.segment_chain_snapshot(&without_log),
-            offsets: self.offsets_wire_snapshot()?,
+            chain,
+            offsets,
         })
     }
 
@@ -588,12 +608,16 @@ where
             (Some(remote), Some(prefix)) if !on_disk.is_empty() => {
                 let check = StoredFrontCheck::default();
                 let held = Rc::clone(&check.held);
+                let scope = check.scope.token();
                 let remote = Rc::clone(remote);
-                // Off the frame body: the store's answer takes a network round
-                // trip, and the build's next round reads it.
+                // An abandoned offer must stop reading at the store as well.
                 self.consensus().message_bus().spawn(async move {
-                    let front = remote.stored_front(prefix, on_disk).await;
-                    *held.borrow_mut() = Some(front);
+                    if let Ok(front) = scope
+                        .run_until_cancelled(remote.stored_front(prefix, on_disk))
+                        .await
+                    {
+                        *held.borrow_mut() = Some(front);
+                    }
                 });
                 check
             }
@@ -895,6 +919,7 @@ where
             checkpoint_prepare,
             prepare_checksum,
             next_offset,
+            reserved_append_offset: None,
             emptied_at: self.durable_consumer_offsets.emptied_at(),
             consumers,
             groups,

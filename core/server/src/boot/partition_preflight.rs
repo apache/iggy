@@ -18,9 +18,9 @@
 use super::recovery::{refuse_retired_durability, refuse_unreadable_topics};
 use super::topology::TcpTopology;
 use crate::partition_helpers::{
-    GroupPlacement, StorageDates, decode_partition_superblock, history_record_pending, keeps_chain,
-    partition_initialization_path, partition_retirement_fence, prepare_history_missing,
-    read_anchors, validate_recorded_group,
+    GroupPlacement, StorageDates, committed_segment_checkpoint, decode_partition_superblock,
+    history_record_pending, keeps_chain, partition_initialization_path, partition_retirement_fence,
+    prepare_history_missing, read_anchors, validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -32,7 +32,6 @@ use consensus::VsrState;
 use iggy_common::{IggyByteSize, TopicRuntimeOptions};
 use iggy_object_store::{FsStore, KeyLayout};
 use journal::durable_storage::DurableStorage;
-use journal::partition_journal::SegmentPosition;
 use journal::read_only_storage::ReadOnlyStorage;
 use journal::superblock::PingPongSuperblock;
 use metadata::ReplicaIdentity;
@@ -49,9 +48,10 @@ use partitions::state_machine::StateMachines;
 use partitions::state_transfer::materialization_is_missing;
 use partitions::{
     CREATED_REVISION_FILE, ChainLoss, LocalFront, PartitionPathLayout, PartitionPersistence,
-    PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentFiles,
-    SegmentInspection, SegmentInspectionError, StoreViewRequest, chain_loss, inspect_segments,
-    install_backup, object_prefix, read_revision_record, read_store_view, rebuild_front,
+    PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentInspection,
+    SegmentInspectionError, StoreViewRequest, WalRecoveryEvidence, chain_loss,
+    inspect_wal_segments, install_backup, object_prefix, read_revision_record, read_store_view,
+    rebuild_front,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
@@ -59,6 +59,7 @@ use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What the preflight found for the partition copies metadata assigns to the
@@ -138,7 +139,8 @@ struct WalFacts {
     proven_commit: u64,
     tiered_floor: Option<u64>,
     import_end: Option<u64>,
-    segment_checkpoint: Option<SegmentPosition>,
+    checkpoint_start: Option<u64>,
+    committed_checkpoint_next_offset: Option<u64>,
     data_end: Option<u64>,
 }
 
@@ -312,8 +314,8 @@ impl Preflight<'_> {
         )
         .await
         .map_err(RefusalReason::MaterializationRecord)?;
-        let wal = self
-            .open_wal(
+        let (wal, segments) = self
+            .inspect_wal_and_segments(
                 copy,
                 &located,
                 machines,
@@ -323,7 +325,7 @@ impl Preflight<'_> {
             )
             .await?;
         let verdict = self
-            .inspect_files(copy, &located, state.as_ref(), &wal, initialized)
+            .inspect_files(copy, &located, state.as_ref(), &wal, segments, initialized)
             .await?;
         if pending || (replicated && !initialized && copy.metadata.configuration_epoch != 0) {
             return Err(RefusalReason::HistoryPending);
@@ -454,9 +456,8 @@ impl Preflight<'_> {
         }
     }
 
-    /// Open the prepare WAL through the read-only view as boot opens it, and
-    /// check its receipt checkpoint and the commands it recovered.
-    async fn open_wal(
+    /// Validate the WAL and plan segment recovery using one read-only view.
+    async fn inspect_wal_and_segments(
         &self,
         copy: &OwnedCopy,
         located: &LocatedCopy,
@@ -464,7 +465,7 @@ impl Preflight<'_> {
         replicas: u8,
         recovered: Option<&VsrState>,
         missing: bool,
-    ) -> Result<WalFacts, RefusalReason> {
+    ) -> Result<(WalFacts, SegmentInspection), RefusalReason> {
         let OwnedCopy {
             namespace,
             metadata,
@@ -473,7 +474,17 @@ impl Preflight<'_> {
         } = copy;
         let created_revision = metadata.created_revision;
         let wal_directory = &located.wal_directory;
-        let (persistence, prepares) = PartitionPersistence::open_with_capacity(
+        let effective = located.effective.to_string_lossy();
+        let evidence = WalRecoveryEvidence::read(
+            &effective,
+            *namespace,
+            created_revision,
+            recovered.map_or(0, |state| state.offset_frontier),
+            self.config.partition.disk_io,
+        )
+        .await
+        .map_err(|error| RefusalReason::Segments(SegmentInspectionError::Recovery(error)))?;
+        let (mut persistence, prepares) = PartitionPersistence::open_with_recovery_chain(
             wal_directory,
             namespace.inner(),
             created_revision,
@@ -483,47 +494,13 @@ impl Preflight<'_> {
                 .topic
                 .preallocate_segments
                 .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
+            Some(&evidence),
         )
         .await
         .map_err(RefusalReason::PrepareWal)?;
-        if located.history_required && !persistence.recovered_frontier() {
-            return Err(RefusalReason::MissingFrontier);
-        }
-        if let Some(log_view) = persistence.certified_log_view()
-            && log_view != 0
-            && log_view < metadata.created_view
-        {
-            return Err(RefusalReason::WalViewBelowCreation {
-                log_view,
-                created_view: metadata.created_view,
-            });
-        }
+        inspect_wal_checkpoint(copy, located, machines, &persistence, missing).await?;
         let checkpoint_op = persistence.checkpoint_op();
-        let _: bool = inspect_retry_checkpoint(
-            &located.storage,
-            wal_directory,
-            namespace.inner(),
-            created_revision,
-            checkpoint_op,
-            copy.release_floor,
-            machines,
-        )
-        .await
-        .map_err(|source| RefusalReason::RetryCheckpoint {
-            op: checkpoint_op,
-            source,
-        })?;
-        if missing {
-            return Err(RefusalReason::MaterializationMissing);
-        }
-        let required = recovered.map_or(metadata.created_view, |state| state.log_view);
-        if (recovered.is_some() || persistence.head() != 0)
-            && persistence
-                .certified_log_view()
-                .is_none_or(|view| view < required)
-        {
-            return Err(RefusalReason::UncertifiedHistory { required });
-        }
+        inspect_wal_view(metadata.created_view, recovered, &persistence)?;
         if let Some(command) = unowned_commands(&prepares, machines).first() {
             return Err(RefusalReason::UnsupportedCommand {
                 op: command.op,
@@ -539,29 +516,51 @@ impl Preflight<'_> {
             copy.linked,
         )
         .map_err(RefusalReason::Replay)?;
-        let commit_max = recovered.map_or(0, |state| state.commit_max);
         let head = persistence.head();
-        if replicas == 1 && commit_max > head {
-            if metadata.configuration_epoch == 0
-                && runtime.topic.durability.is_persisted()
-                && runtime.topic.consumer_offset_durability.is_persisted()
-            {
-                return Err(RefusalReason::MissingCommits { commit_max, head });
-            }
-            eprintln!(
-                "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
-                PartitionCopy(*namespace)
-            );
-        }
+        let commit_max = inspect_recorded_commit(copy, recovered, replicas, head)?;
         let proven_commit = persistence.replay_commit(&prepares, replicas);
-        Ok(WalFacts {
+        let tiered_floor =
+            recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit);
+        let import_end = recovered_import_end(machines, &prepares, checkpoint_op, proven_commit);
+        let empty_reanchor = (replicas == 1
+            && !runtime.topic.durability.is_persisted()
+            && data_end.is_none())
+        .then(|| {
+            (
+                projected_singleton_mint(&persistence, recovered, runtime.topic.geo_link_shadow),
+                tiered_floor,
+            )
+        });
+        let segments = inspect_wal_segments(
+            &self.partitions_config(&runtime.topic),
+            *namespace,
+            &effective,
+            runtime.topic,
+            &located.storage,
+            Rc::get_mut(&mut persistence).ok_or_else(|| {
+                RefusalReason::PrepareWal(io::Error::other("inspection does not own the WAL"))
+            })?,
+            evidence,
+            (replicas > 1).then_some(prepares.as_slice()),
+            empty_reanchor,
+        )
+        .await
+        .map_err(RefusalReason::Segments)?;
+        let committed_checkpoint_next_offset =
+            committed_segment_checkpoint(&persistence, recovered)
+                .map(|checkpoint| checkpoint.next_offset);
+        let wal = WalFacts {
             head,
             proven_commit: proven_commit.max(commit_max),
-            tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
-            import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
-            segment_checkpoint: persistence.segment_checkpoint(),
+            tiered_floor,
+            import_end,
+            checkpoint_start: persistence
+                .segment_checkpoint()
+                .map(|checkpoint| checkpoint.start_offset),
+            committed_checkpoint_next_offset,
             data_end,
-        })
+        };
+        Ok((wal, segments))
     }
 
     /// Check the segments and the stored offsets of the copy, and settle
@@ -572,6 +571,7 @@ impl Preflight<'_> {
         located: &LocatedCopy,
         state: Option<&VsrState>,
         wal: &WalFacts,
+        mut segments: SegmentInspection,
         initialized: bool,
     ) -> Result<Verdict, RefusalReason> {
         let OwnedCopy {
@@ -579,24 +579,6 @@ impl Preflight<'_> {
         } = copy;
         let runtime = &runtime.topic;
         let partitions_config = self.partitions_config(runtime);
-        let files = if runtime.keeps_long_term_log() {
-            SegmentFiles::EitherShape
-        } else if keeps_chain(*runtime) {
-            SegmentFiles::TieredLogs
-        } else {
-            SegmentFiles::Logs
-        };
-        let mut segments = inspect_segments(
-            &partitions_config,
-            *namespace,
-            &located.effective.to_string_lossy(),
-            runtime.durability.is_persisted(),
-            wal.segment_checkpoint,
-            files,
-            &located.storage,
-        )
-        .await
-        .map_err(RefusalReason::Segments)?;
         located.check_verified_logs(&segments).await?;
         let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace)
             .await
@@ -614,8 +596,7 @@ impl Preflight<'_> {
                 }
             }),
             segments.next_offset,
-            wal.segment_checkpoint
-                .map(|checkpoint| checkpoint.next_offset),
+            wal.committed_checkpoint_next_offset,
             wal.data_end,
             wal.import_end,
         ]
@@ -765,7 +746,7 @@ impl Preflight<'_> {
                 created_revision,
                 anchors: &anchors,
                 local_sealed: &segments.local_sealed,
-                checkpoint_start: wal.segment_checkpoint.map(|position| position.start_offset),
+                checkpoint_start: wal.checkpoint_start,
                 front_gap_start: segments.first_gap_start,
             },
         )
@@ -960,6 +941,103 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
     })
 }
 
+async fn inspect_wal_checkpoint(
+    copy: &OwnedCopy,
+    located: &LocatedCopy,
+    machines: &mut StateMachines,
+    persistence: &PartitionPersistence<ReadOnlyStorage>,
+    missing: bool,
+) -> Result<(), RefusalReason> {
+    if located.history_required && !persistence.recovered_frontier() {
+        return Err(RefusalReason::MissingFrontier);
+    }
+    if let Some(log_view) = persistence.certified_log_view()
+        && log_view != 0
+        && log_view < copy.metadata.created_view
+    {
+        return Err(RefusalReason::WalViewBelowCreation {
+            log_view,
+            created_view: copy.metadata.created_view,
+        });
+    }
+    let checkpoint_op = persistence.checkpoint_op();
+    let _: bool = inspect_retry_checkpoint(
+        &located.storage,
+        &located.wal_directory,
+        copy.namespace.inner(),
+        copy.metadata.created_revision,
+        checkpoint_op,
+        copy.release_floor,
+        machines,
+    )
+    .await
+    .map_err(|source| RefusalReason::RetryCheckpoint {
+        op: checkpoint_op,
+        source,
+    })?;
+    if missing {
+        return Err(RefusalReason::MaterializationMissing);
+    }
+    Ok(())
+}
+
+fn inspect_wal_view(
+    creation_view: u32,
+    recovered: Option<&VsrState>,
+    persistence: &PartitionPersistence<ReadOnlyStorage>,
+) -> Result<(), RefusalReason> {
+    let required = recovered.map_or(creation_view, |state| state.log_view);
+    if (recovered.is_some() || persistence.head() != 0)
+        && persistence
+            .certified_log_view()
+            .is_none_or(|view| view < required)
+    {
+        return Err(RefusalReason::UncertifiedHistory { required });
+    }
+    Ok(())
+}
+
+fn projected_singleton_mint(
+    persistence: &PartitionPersistence<ReadOnlyStorage>,
+    recovered: Option<&VsrState>,
+    geo_link_shadow: bool,
+) -> u64 {
+    // Boot restores the mint counter from the superblock and committed cursor.
+    let recorded = recovered.map_or(0, |state| {
+        if geo_link_shadow {
+            state.offset_frontier
+        } else {
+            state.offset_frontier.max(state.offset_reserved)
+        }
+    });
+    let cursor =
+        committed_segment_checkpoint(persistence, recovered).map_or(0, |cursor| cursor.next_offset);
+    recorded.max(cursor)
+}
+
+fn inspect_recorded_commit(
+    copy: &OwnedCopy,
+    recovered: Option<&VsrState>,
+    replicas: u8,
+    head: u64,
+) -> Result<u64, RefusalReason> {
+    let commit_max = recovered.map_or(0, |state| state.commit_max);
+    if replicas == 1 && commit_max > head {
+        let runtime = copy.runtime.topic;
+        if copy.metadata.configuration_epoch == 0
+            && runtime.durability.is_persisted()
+            && runtime.consumer_offset_durability.is_persisted()
+        {
+            return Err(RefusalReason::MissingCommits { commit_max, head });
+        }
+        eprintln!(
+            "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
+            PartitionCopy(copy.namespace)
+        );
+    }
+    Ok(commit_max)
+}
+
 fn classify_history(
     result: Result<Verdict, RefusalReason>,
     replicated: bool,
@@ -1027,6 +1105,50 @@ fn refuse_links(directory: &Path) -> Result<(), RefusalReason> {
 }
 
 #[cfg(test)]
+pub async fn inspect_fixture_wal(
+    load: &crate::partition_helpers::PartitionLoad<'_>,
+    replicas: u8,
+    linked: bool,
+) -> Result<(Vec<partitions::SegmentRepair>, Option<u64>), RefusalReason> {
+    let mut topology = super::topology::resolve_tcp_topology(load.config, None, None).unwrap();
+    topology.cluster_id = load.cluster_id;
+    topology.replica_count = replicas;
+    let preflight = Preflight {
+        config: load.config,
+        topology: &topology,
+        dates: load.dates,
+        store: None,
+    };
+    let copy = OwnedCopy {
+        namespace: load.namespace,
+        metadata: load.partition_metadata.clone(),
+        runtime: load.topic_runtime,
+        linked,
+        movement: None,
+        release_floor: None,
+    };
+    let placement = GroupPlacement::committed(&copy.metadata, None, replicas).unwrap();
+    let ControlFlow::Continue(located) = preflight.locate(&copy, true, &placement).await? else {
+        panic!("fixture must be on disk");
+    };
+    let state = preflight
+        .superblock(&located.effective, &copy, &placement)
+        .await?;
+    let (wal, segments) = preflight
+        .inspect_wal_and_segments(
+            &copy,
+            &located,
+            &mut builtin_state_machines().unwrap(),
+            replicas,
+            state.as_ref(),
+            false,
+        )
+        .await?;
+    located.check_verified_logs(&segments).await?;
+    Ok((segments.repairs, wal.committed_checkpoint_next_offset))
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         OwnedCopy, PartitionsReport, Preflight, RefusalReason, Verdict, builtin_state_machines,
@@ -1043,13 +1165,61 @@ mod tests {
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
     use metadata::stm::stream::Partition;
-    use partitions::{CREATED_REVISION_FILE, write_revision_record};
+    use partitions::segment_chain::create_chain;
+    use partitions::{
+        CREATED_REVISION_FILE, PartitionRecoveryError, PartitionRecoveryRefusal,
+        SegmentInspectionError, object_prefix, write_revision_record,
+    };
     use server_common::Message;
     use server_common::sharding::IggyNamespace;
     use std::fs;
     use std::io;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
+
+    #[compio::test]
+    async fn given_a_foreign_chain_when_inspecting_should_refuse_without_modifying_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.path = root.path().display().to_string();
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates: StorageDates::default(),
+            store: None,
+        };
+        let path = preflight.partition_directory(namespace);
+        fs::create_dir_all(&path).unwrap();
+        create_chain(&path.to_string_lossy(), &object_prefix(namespace, 3))
+            .await
+            .unwrap();
+        let chain = partitions::segment_chain::chain_path(&path.to_string_lossy());
+        let before = fs::read(&chain).unwrap();
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
+        metadata.members = Some(ReplicaSet::all(1));
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: TopicRuntimeOptions::default().into(),
+            linked: false,
+            movement: None,
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
+                PartitionRecoveryError::Refused {
+                    reason: PartitionRecoveryRefusal::ForeignChain { .. },
+                    ..
+                }
+            )))
+        ));
+        assert_eq!(fs::read(chain).unwrap(), before);
+        assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+    }
 
     #[compio::test]
     async fn given_a_copy_older_than_the_disk_when_its_initialization_is_gone_should_require_history()

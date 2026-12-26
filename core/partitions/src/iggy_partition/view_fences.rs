@@ -565,7 +565,7 @@ where
                 self.recovered_durable_offset
                     .map_or(0, |offset| offset.saturating_add(1)),
             )
-            .max(self.installed_frontier.unwrap_or(0));
+            .max(self.installed_frontier.map_or(0, u64::from));
         let restored_position = active_size
             .checked_add(retained_info.size.as_bytes_u64())
             .ok_or(IggyError::CannotAppendMessage)?;

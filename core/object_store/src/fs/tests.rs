@@ -545,6 +545,138 @@ fn given_damaged_body_when_reading_should_return_it_as_it_is() {
     assert_eq!(head.crc32c, Some(crc32c::crc32c(b"body")));
 }
 
+#[test]
+fn given_a_body_with_a_short_final_chunk_when_verifying_should_check_its_exact_bytes() {
+    let (directory, store) = store();
+    let key = "a/object";
+    let mut body = vec![1; 2 * WRITE_LEN + 7];
+    body[WRITE_LEN..2 * WRITE_LEN].fill(2);
+    body[2 * WRITE_LEN..].fill(3);
+    let checksum = crc32c::crc32c(&body);
+    let size = body.len() as u64;
+
+    shard_runtime().block_on(async {
+        store
+            .put(key, PutBody::from_bytes(body), &PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.head_verified(key, size).await.unwrap().crc32c,
+            Some(checksum)
+        );
+
+        let path = directory.path().join(key);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(store.head(key).await.unwrap().crc32c, Some(checksum));
+        assert!(is_malformed(&store.head_verified(key, size).await));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_split_indexed_header_when_verifying_should_recheck_the_index_file() {
+    struct Check {
+        replace: std::cell::Cell<Option<(PathBuf, PathBuf)>>,
+    }
+
+    impl IndexedLogCheck for Check {
+        fn entry_len(&self) -> usize {
+            size_of::<u64>()
+        }
+
+        fn header_len(&self) -> usize {
+            2
+        }
+
+        fn position(&self, _previous: Option<&[u8]>, entry: &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(entry.try_into().ok()?))
+        }
+
+        fn matches(&self, _entry: &[u8], header: &[u8]) -> bool {
+            if let Some((replacement, original)) = self.replace.take() {
+                std::fs::rename(replacement, original).unwrap();
+            }
+            header == b"AB"
+        }
+    }
+
+    let (directory, store) = store();
+    let (log, index) = ("a/log", "a/index");
+    let mut body = vec![0; WRITE_LEN + 1];
+    body[WRITE_LEN - 1..].copy_from_slice(b"AB");
+    let size = body.len() as u64;
+    let position = (WRITE_LEN - 1) as u64;
+    let check = Check {
+        replace: std::cell::Cell::new(None),
+    };
+    shard_runtime().block_on(async {
+        store
+            .put(log, PutBody::from_bytes(body), &PutOptions::default())
+            .await
+            .unwrap();
+        store
+            .put(
+                index,
+                PutBody::from_bytes(position.to_le_bytes().to_vec()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .head_verified_indexed(log, index, size, &check)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let path = directory.path().join(index);
+        let replacement = directory.path().join("a/replacement");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        check.replace.set(Some((replacement, path)));
+        assert!(matches!(
+            store.head_verified_indexed(log, index, size, &check).await,
+            Err(ObjectStoreError::Contended { key }) if key == index
+        ));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_replaced_file_with_preserved_header_and_mtime_should_refuse_the_old_revision() {
+    let (directory, store) = store();
+    let path = directory.path().join("a/object");
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"body").await;
+        let verified = store.open_object("a/object").await.unwrap();
+        verified.verify_body("a/object").await.unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let temporary = directory.path().join("a/replacement");
+        std::fs::write(&temporary, bytes).unwrap();
+        std::fs::File::open(&temporary)
+            .unwrap()
+            .set_modified(verified.last_modified)
+            .unwrap();
+        std::fs::rename(temporary, &path).unwrap();
+
+        let current = store.open_object("a/object").await.unwrap();
+        assert_eq!(
+            current.header.etag.to_string(),
+            verified.header.etag.to_string()
+        );
+        assert_eq!(current.last_modified, verified.last_modified);
+        assert!(!verified.same_version(&current));
+    });
+}
+
 /// A put syncs the directories of its key once per store, then its scratch
 /// file. It publishes the scratch file, then syncs its directory.
 #[test]

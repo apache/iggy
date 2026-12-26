@@ -524,7 +524,7 @@ The keys below bound and retry the calls that each shard sends to the store. A c
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `request_timeout` | `"30 s"` | Longest wait for one attempt at a head, a read, a listing or a delete. From 1 s to 1 h. |
+| `request_timeout` | `"30 s"` | Time limit for one attempt at a head, read, listing or delete, from 1 s to 1 h. On the `fs` backend, a verified head adds one second per 64 MiB it may scan, rounded up (16 seconds for a 1 GiB log). A combined log and index check also budgets the index read. The caller can impose a separate overall deadline that includes time waiting for a tier service slot. |
 | `progress_timeout` | `"30 s"` | A put that streams from a file fails when the store takes no piece of its body, or gives no answer after the last piece, for this long. It has no total deadline. Each attempt at an overwrite held in memory, such as a manifest, waits the same. From 1 s to 1 h. |
 | `max_attempts` | `3` | Attempts at a call that keeps failing for a transient reason, the first one included: heads, reads, listings, deletes and the create-only puts whose body the node holds in memory. Every request of a put counts, a second attempt too. An overwrite is sent again only when its request never left the node. |
 | `retry_delay` | `"200 ms"` | Wait before the first retry, doubled for each retry after it. From 1 ms to 1 h. |

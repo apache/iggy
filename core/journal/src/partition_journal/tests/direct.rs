@@ -370,6 +370,49 @@ async fn given_a_padded_tail_when_reanchoring_should_seal_the_previous_segment()
 }
 
 #[compio::test]
+async fn given_a_padded_direct_tail_when_the_wal_is_behind_should_reopen_in_either_mode() {
+    const BODY: usize = PARTITION_WAL_BLOCK_SIZE - 17;
+    let root = tempdir().unwrap();
+    if !direct_test_supported(root.path()).await {
+        return;
+    }
+    let direct = DiskStorage::new(DiskIo::Direct);
+    for mode in [DiskIo::Buffered, DiskIo::Direct] {
+        let partition = root.path().join(mode.to_string());
+        std::fs::create_dir(&partition).unwrap();
+        let directory = partition.join("prepares-7");
+        let log = partition.join("00000000000000000000.log");
+        let mut journal = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, direct)
+            .await
+            .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), (4 * BODY) as u64, None)
+            .await
+            .unwrap();
+        let prepare = segment_prepare(1, 0, 0, BODY);
+        let original = prepare.body().to_vec();
+        journal.append(prepare.into_frozen()).await.unwrap();
+        journal.checkpoint(1).await.unwrap();
+        drop(journal);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), BLOCK_SIZE as u64);
+
+        let reopened = PartitionPrepareJournal::open_with_segment_guard(
+            &directory,
+            42,
+            7,
+            DiskStorage::new(mode),
+            WalOpenOptions::default(),
+            2,
+            &|_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.head(), 1);
+        assert_eq!(std::fs::read(&log).unwrap(), original);
+    }
+}
+
+#[compio::test]
 async fn given_an_unaligned_direct_tail_when_reopening_should_rebuild_the_prefix_after_a_cut() {
     const BODY: usize = PARTITION_WAL_BLOCK_SIZE - 33;
     const SEGMENT_BYTES: u64 = (4 * BODY) as u64;

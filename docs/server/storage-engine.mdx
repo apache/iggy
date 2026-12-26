@@ -145,6 +145,8 @@ With `replicated`, completion does not wait for an additional stable-storage bar
 
 Under both policies, the partition WAL references message bodies in segment files and retains those files by hard link until reclamation. Checkpoints synchronize materialized files before reclaiming WAL history. See [Durability](/docs/server/durability) and [Cluster Durability](/docs/clustering/durability) for completion guarantees and failure behavior.
 
+Preserve hard links when backing up and restoring a stopped replica's data directory. Recovery may require the WAL's retained segment and the corresponding `.log` to be two names for the same file.
+
 ## Boot-time segment recovery
 
 At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because a crash can leave later writes intact while losing earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.

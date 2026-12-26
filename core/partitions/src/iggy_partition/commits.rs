@@ -625,9 +625,17 @@ where
             headers.truncate(index);
         }
         let applied_floor = self.consensus.commit_min();
+        let apply_unblocks_flush = self
+            .maintenance
+            .flush_through
+            .is_some_and(|through| through > applied_floor);
         if self.transition.is_some()
             || self.commit_waits_for_checkpoint()
-            || matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted))
+            // An offer cannot drive a parked flush, and shutdown no longer
+            // drives offers. In either case the apply walk can go first.
+            || (!self.is_shutting_down()
+                && !apply_unblocks_flush
+                && matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted)))
             || self.consensus.is_transferring()
             || self.io_active.is_retiring()
             || headers
@@ -645,10 +653,14 @@ where
         let has_sends = headers
             .iter()
             .any(|header| header.operation == Operation::SendMessages);
-        if headers
-            .last()
-            .is_some_and(|last| self.running_flush_blocks_commit(last.op, has_sends, config))
-        {
+        let flush_due = self.commit_flush_due(has_sends, config);
+        let materialize = flush_due && self.commit_materializes();
+        if headers.last().is_some_and(|last| {
+            self.running_flush_blocks_commit(last.op, has_sends, config)
+                || (materialize
+                    && self.checkpoint_staging_precedes(last.op)
+                    && self.materialization_may_rotate(self.materializable_prefix_len(last.op)))
+        }) {
             return false;
         }
         let from_pipeline = self.consensus.pipeline_head_header().as_ref() == headers.first();
@@ -661,8 +673,6 @@ where
         let Some(retirements) = self.validate_committed_entries(&headers, &batch_stats) else {
             return false;
         };
-        let flush_due = self.commit_flush_due(has_sends, config);
-        let materialize = flush_due && self.commit_materializes();
         if !has_sends && during_checkpoint && self.control_ops_due(config) {
             // The flush would write the files that the checkpoint syncs.
             self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);

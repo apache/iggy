@@ -43,7 +43,8 @@ where
         bytes: Vec<u8>,
         prefix: Option<SeededPrefix>,
     ) -> LocalWork<Result<SpilledSegment, SpillError>> {
-        let job = self.plan_segment_spill(entry, bytes, prefix);
+        let hash_seals = self.transfer().is_some_and(|session| session.hash_seals);
+        let job = self.plan_segment_spill(entry, bytes, prefix, hash_seals);
         self.spawn_staging_work(segment_spill_stopped, move |cancelled| async move {
             job?.run(&cancelled).await
         })
@@ -69,6 +70,7 @@ where
         entry: &consensus::StateArtifact,
         bytes: Vec<u8>,
         prefix: Option<SeededPrefix>,
+        hash_seals: bool,
     ) -> Result<SegmentSpillJob, SpillError> {
         let partition_dir = self
             .partition_dir
@@ -81,6 +83,7 @@ where
         Ok(SegmentSpillJob {
             disk_io: self.disk_io(),
             placed: self.keeps_long_term_log(),
+            hash_seals,
             partition_dir,
             entry: *entry,
             bytes,
@@ -94,8 +97,9 @@ where
         bytes: Vec<u8>,
         prefix: Option<SeededPrefix>,
     ) -> Result<StagedSegmentMeta, SpillError> {
+        // Direct recovery callers may supply a chain without a transfer session.
         let spilled = self
-            .plan_segment_spill(entry, bytes, prefix)?
+            .plan_segment_spill(entry, bytes, prefix, true)?
             .run(&Cell::new(false))
             .await?;
         Ok(self.accept_transfer_segment_spill(spilled))
@@ -175,6 +179,9 @@ where
         Some(ReuseScanJob {
             disk_io: self.disk_io(),
             placed: self.keeps_long_term_log(),
+            hash_seals: manifest
+                .iter()
+                .any(|entry| entry.kind == artifact_kind::SEGMENT_CHAIN),
             partition_dir,
             namespace_raw: self.consensus().group(),
             memoized,
@@ -304,12 +311,15 @@ where
                 else {
                     return false;
                 };
+                let hash_seals = transfer.hash_seals;
                 let placed = self.keeps_long_term_log();
                 let disk_io = self.disk_io();
                 let read =
                     self.spawn_local_work(prefix_read_stopped, move |cancelled| async move {
-                        read_segment_prefix(&log_path, entry, len, placed, &cancelled, disk_io)
-                            .await
+                        read_segment_prefix(
+                            &log_path, entry, len, placed, hash_seals, &cancelled, disk_io,
+                        )
+                        .await
                     });
                 if let Some(session) = self.transfer_mut() {
                     session.seed = Some(PrefixSeed::Reading { artifact, read });

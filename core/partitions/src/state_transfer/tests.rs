@@ -118,10 +118,11 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_VERSION_MIN,
             CONSUMER_OFFSETS_VERSION,
             CONSUMER_OFFSETS_ACTIVATED_VERSION,
+            CONSUMER_OFFSETS_RESERVATION_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
-        (23, *b"ICO1", 8, 9, 12, b"IGGYSMS1".as_slice(), 2)
+        (24, *b"ICO1", 8, 9, 12, 13, b"IGGYSMS1".as_slice(), 2)
     );
 }
 
@@ -226,6 +227,7 @@ fn table() -> ConsumerOffsetsWire {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 43,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(1, 10), (7, 42)],
         groups: vec![(2, 5)],
@@ -417,6 +419,7 @@ fn given_empty_table_when_encoded_should_round_trip() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -491,10 +494,42 @@ fn given_truncated_bytes_when_decoded_should_reject() {
 }
 
 #[test]
+fn given_a_reserved_append_position_when_transferring_should_keep_the_committed_frontier() {
+    let wire = ConsumerOffsetsWire {
+        next_offset: 1,
+        reserved_append_offset: Some(100),
+        ..Default::default()
+    };
+    let bytes = wire.encode();
+    assert_eq!(
+        bytes[CONSUMER_OFFSETS_MAGIC.len()],
+        CONSUMER_OFFSETS_RESERVATION_VERSION
+    );
+    let legacy = wire.encode_for_checkpoint();
+    assert_eq!(ConsumerOffsetsWire::decode(&bytes), Ok(wire));
+    let decoded = ConsumerOffsetsWire::decode(&legacy).unwrap();
+    assert_eq!(decoded.next_offset, 1);
+    assert_eq!(decoded.reserved_append_offset, None);
+    assert_eq!(decoded.encode(), legacy);
+
+    for invalid in [0, 1] {
+        let wire = ConsumerOffsetsWire {
+            next_offset: 1,
+            reserved_append_offset: Some(invalid),
+            ..Default::default()
+        };
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&wire.encode()),
+            Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+        );
+    }
+}
+
+#[test]
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_ACTIVATED_VERSION + 1,
+        CONSUMER_OFFSETS_RESERVATION_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;
@@ -525,6 +560,7 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
         prepare_checksum: Some(1),
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(1, 0)],
         groups: vec![(1, 0)],
@@ -665,6 +701,7 @@ fn given_unordered_dedup_clients_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -691,6 +728,7 @@ fn given_reserved_client_in_dedup_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -831,6 +869,7 @@ fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(5, 1), (5, 2)],
         groups: Vec::new(),
@@ -856,6 +895,7 @@ fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: vec![(9, 1), (4, 2)],

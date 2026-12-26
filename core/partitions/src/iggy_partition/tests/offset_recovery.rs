@@ -1345,6 +1345,201 @@ async fn shutdown_keeps_wal_enqueue_paused_after_a_late_commit_flush() {
 }
 
 #[compio::test]
+async fn shutdown_applies_a_committed_prepare_when_a_transfer_plan_is_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    let config = repair_config();
+    partition.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"committed");
+    let expected = prepare.as_slice()[size_of::<PrepareHeader>()..].to_vec();
+    partition
+        .append_repaired_send_messages(prepare)
+        .await
+        .unwrap();
+    partition.consensus.sequencer().set_sequence(1);
+    partition.consensus.advance_commit_max(1);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    assert!(
+        partition
+            .request_transfer_plan(&config)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    partition.begin_shutdown_io();
+    settle_partition_io(&mut partition, &config).await;
+
+    assert_eq!(partition.consensus.commit_min(), 1);
+    assert!(partition.shutdown_io_complete());
+    assert_eq!(
+        std::fs::read(directory.path().join("00000000000000000000.log")).unwrap(),
+        expected
+    );
+}
+
+#[compio::test]
+async fn shutdown_flushes_the_proven_prefix_and_drains_the_unproven_wal_tail() {
+    shutdown_drains_tail_that_needs_peer_work(false).await;
+}
+
+#[compio::test]
+async fn shutdown_drains_the_wal_while_awaiting_an_inbound_transfer() {
+    shutdown_drains_tail_that_needs_peer_work(true).await;
+}
+
+async fn shutdown_drains_tail_that_needs_peer_work(inbound_transfer: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    let mut config = repair_config();
+    config.messages_required_to_save = u32::MAX;
+    partition.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+    partition.runtime_options.durability = iggy_common::Durability::Persisted;
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.open_persistence().await.unwrap();
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let first = checksummed_segment_prepare(1, 0, 0, b"proven");
+    let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"unproven");
+    let tail = checksummed_segment_prepare(3, second.header().checksum, 2, b"buffered");
+    let prefix_size = (first.as_slice().len() - size_of::<PrepareHeader>()) as u64;
+    let expected_second = *second.header();
+    let expected_tail = *tail.header();
+    for prepare in [first, second] {
+        persistence
+            .append(prepare.clone().into_frozen(), true)
+            .unwrap();
+        partition
+            .append_repaired_send_messages(prepare)
+            .await
+            .unwrap();
+    }
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    persistence
+        .append(tail.clone().into_frozen(), false)
+        .unwrap();
+    partition.append_repaired_send_messages(tail).await.unwrap();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.durable_op(), 2);
+    assert_eq!(persistence.head(), 3);
+    partition.consensus.sequencer().set_sequence(3);
+    partition.consensus.advance_commit_max(1);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.consensus.commit_min(), 1);
+    if inbound_transfer {
+        assert!(partition.consensus.view_log_entry_proven(2));
+        partition.consensus.begin_state_transfer_await();
+    } else {
+        partition.fence_view_window(2, None);
+        assert!(partition.view_fenced());
+    }
+    partition.consensus.advance_commit_max(2);
+    assert!(!partition.flush_committed_messages(&config).await.unwrap());
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.consensus.commit_min(), 1);
+    assert_eq!(partition.maintenance.flush_through, Some(2));
+
+    partition.begin_shutdown_io();
+    settle_partition_io(&mut partition, &config).await;
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    settle_partition_io(&mut partition, &config).await;
+
+    assert!(
+        partition.shutdown_io_complete(),
+        "shutdown waited for peer work: inbound_transfer={inbound_transfer}"
+    );
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.consensus.commit_min(), 1);
+    assert_eq!(partition.flush_completed_through, Some(1));
+    assert_eq!(partition.offset_frontier(), 1);
+    assert_eq!(
+        partition.log.active_segment().size.as_bytes_u64(),
+        prefix_size
+    );
+    assert_eq!(persistence.durable_op(), 3);
+    assert!(persistence.is_quiescent());
+    let revision = partition.created_revision();
+    let group = partition.namespace().inner();
+    drop(partition);
+    drop(persistence);
+    let (_, recovered) = crate::persistence::PartitionPersistence::open(
+        &directory.path().join(format!("prepares-{revision}")),
+        group,
+        revision,
+    )
+    .await
+    .unwrap();
+    let recovered_headers: Vec<_> = recovered.iter().map(|prepare| *prepare.header()).collect();
+    assert!(recovered_headers.ends_with(&[expected_second, expected_tail]));
+}
+
+#[compio::test]
+async fn a_parked_force_flush_does_not_redefer_a_start_view() {
+    for shutting_down in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut partition, _) = recording_partition_at(1, 3);
+        let mut config = repair_config();
+        config.messages_required_to_save = u32::MAX;
+        partition.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+        partition.log.retire_front().unwrap();
+        partition.install_empty_segment(&config, 0).await.unwrap();
+        partition
+            .append_repaired_send_messages(checksummed_segment_prepare(1, 0, 0, b"committed"))
+            .await
+            .unwrap();
+        partition.consensus.sequencer().set_sequence(1);
+        partition.consensus.advance_commit_max(1);
+        partition.set_io_notifier(
+            Rc::new(|_, _| {}),
+            crate::largest_legal_job_charge().unwrap(),
+        );
+        assert!(!partition.flush_committed_messages(&config).await.unwrap());
+        let start_view = Message::<StartViewHeader>::new(size_of::<StartViewHeader>())
+            .transmute_header(|_, header: &mut StartViewHeader| {
+                header.command = Command::StartView;
+                header.size = u32::try_from(size_of::<StartViewHeader>()).unwrap();
+                header.cluster = TEST_CLUSTER;
+                header.group = partition.namespace().inner();
+                header.view = 3;
+                header.op = 1;
+                header.commit = 1;
+            });
+        partition.defer_view_transition(server_common::MessageBag::StartView(start_view));
+        if shutting_down {
+            partition.begin_shutdown_io();
+        }
+
+        assert!(matches!(
+            partition.resume_io(&config).await,
+            crate::PartitionIoStep::Transition(server_common::MessageBag::StartView(_))
+        ));
+        assert_eq!(partition.maintenance.flush_through, Some(1));
+        assert!(
+            !partition.history_is_busy(),
+            "the view would be deferred again"
+        );
+        settle_partition_io(&mut partition, &config).await;
+        assert_eq!(partition.consensus.commit_min(), 1);
+        assert_eq!(partition.flush_completed_through, Some(1));
+        assert_eq!(partition.shutdown_io_complete(), shutting_down);
+    }
+}
+
+#[compio::test]
 async fn shutdown_ignores_commit_heartbeats_beyond_the_local_journal() {
     let directory = tempfile::tempdir().unwrap();
     let (mut partition, _) = recording_partition_at(1, 3);

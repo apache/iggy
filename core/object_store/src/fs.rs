@@ -27,9 +27,10 @@ use std::mem;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
+use compio::buf::{self, IntoInner};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use futures::channel::oneshot;
@@ -37,10 +38,12 @@ use futures::lock::Mutex;
 use futures::{Stream, StreamExt};
 
 use crate::error::ObjectStoreError;
+#[cfg(unix)]
+use crate::store::FilesystemRevision;
 use crate::store::{
-    DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN, ObjectMeta,
-    ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome, validate_delete,
-    validate_key, validate_metadata, validate_prefix, validate_range,
+    DeleteFailure, DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN,
+    ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome,
+    validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
 };
 
 use header::{Etag, Header, HeaderError, MAX_HEADER_LEN, PendingHeader};
@@ -57,6 +60,9 @@ const SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
 /// memory comes in small pieces, for the deadlines of a remote store, which
 /// would otherwise cost one write each.
 const WRITE_LEN: usize = 1024 * 1024;
+/// A large verification gets time to read a slow disk without keeping a
+/// cleanup slot forever if its filesystem hangs.
+const VERIFICATION_BYTES_PER_SECOND: u64 = 64 * 1024 * 1024;
 
 // A scratch name adds two dots and the 32 hex digits of an etag to the last
 // segment of a key, and a file name holds 255 bytes.
@@ -122,6 +128,21 @@ struct OpenObject<'a> {
     /// The first bytes of the file: the header, then the start of the body.
     start: Bytes,
     last_modified: SystemTime,
+    #[cfg(unix)]
+    revision: FilesystemRevision,
+}
+
+#[cfg(unix)]
+impl FilesystemRevision {
+    fn of(metadata: &compio::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 /// A file opened for a read. Dropped, it joins the leftovers, whose task
@@ -350,6 +371,8 @@ impl FsStore {
             header,
             start: Bytes::from(start),
             last_modified,
+            #[cfg(unix)]
+            revision: FilesystemRevision::of(&metadata),
         })
     }
 
@@ -455,22 +478,81 @@ impl ObjectStore for FsStore {
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         validate_key(key)?;
-        let head = self.open_object(key).await.map(
-            |OpenObject {
-                 header,
-                 last_modified,
-                 ..
-             }| ObjectMeta {
-                size: header.body_len,
-                etag: header.etag.to_string(),
-                last_modified,
-                metadata: header.metadata,
-                crc32c: Some(header.crc32c),
-            },
-        );
+        let head = self.open_object(key).await.map(OpenObject::into_meta);
         // The read left its file for the cleanup to close.
         self.clean_up();
         head
+    }
+
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        validate_key(key)?;
+        let result = async {
+            let object = self.open_object(key).await?;
+            if object.header.body_len != size {
+                return Err(ObjectStoreError::Malformed(format!(
+                    "{key:?}: unexpected body length"
+                )));
+            }
+            object.verify_body(key).await?;
+            // Keep the verified file open until the new name resolves, so
+            // replacement cannot recycle its inode during the comparison.
+            let current = self.open_object(key).await?;
+            if !object.same_version(&current) {
+                return Err(ObjectStoreError::Contended {
+                    key: key.to_owned(),
+                });
+            }
+            Ok(current.into_meta())
+        }
+        .await;
+        self.clean_up();
+        result
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        Duration::from_secs(size.div_ceil(VERIFICATION_BYTES_PER_SECOND))
+    }
+
+    async fn head_verified_indexed(
+        &self,
+        log_key: &str,
+        index_key: &str,
+        size: u64,
+        check: &dyn IndexedLogCheck,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        validate_key(log_key)?;
+        validate_key(index_key)?;
+        let result = async {
+            let (log, index) =
+                futures::try_join!(self.open_object(log_key), self.open_object(index_key))?;
+            if log.header.body_len != size {
+                return Err(ObjectStoreError::Malformed(format!(
+                    "{log_key:?}: unexpected body length"
+                )));
+            }
+            let mut walk = IndexWalk::new(index_key, &index, check, size)?;
+            log.verify_body_chunks(log_key, async |offset, bytes| {
+                walk.accept(offset, bytes).await
+            })
+            .await?;
+            // Resolve both names again, holding both original files open.
+            let (current_log, current_index) =
+                futures::try_join!(self.open_object(log_key), self.open_object(index_key))?;
+            for (key, original, current) in [
+                (log_key, &log, &current_log),
+                (index_key, &index, &current_index),
+            ] {
+                if !original.same_version(current) {
+                    return Err(ObjectStoreError::Contended {
+                        key: key.to_owned(),
+                    });
+                }
+            }
+            Ok(Some((current_log.into_meta(), current_index.into_meta())))
+        }
+        .await;
+        self.clean_up();
+        result
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -533,7 +615,192 @@ impl ObjectStore for FsStore {
     }
 }
 
+struct IndexWalk<'a, 'store> {
+    key: &'a str,
+    index: &'a OpenObject<'store>,
+    check: &'a dyn IndexedLogCheck,
+    log_size: u64,
+    entries: Bytes,
+    next_entry: usize,
+    read_through: u64,
+    previous: Vec<u8>,
+    tail: Vec<u8>,
+    split_header: Vec<u8>,
+}
+
+impl<'a, 'store> IndexWalk<'a, 'store> {
+    fn new(
+        key: &'a str,
+        index: &'a OpenObject<'store>,
+        check: &'a dyn IndexedLogCheck,
+        log_size: u64,
+    ) -> Result<Self, ObjectStoreError> {
+        let size = index.header.body_len;
+        let entry_len = check.entry_len();
+        if !(1..=WRITE_LEN).contains(&entry_len)
+            || !(1..=WRITE_LEN).contains(&check.header_len())
+            || size == 0
+            || !size.is_multiple_of(entry_len as u64)
+            || size > check.index_read_bound(log_size)
+        {
+            return Err(invalid_pair(key));
+        }
+        Ok(Self {
+            key,
+            index,
+            check,
+            log_size,
+            entries: Bytes::new(),
+            next_entry: 0,
+            read_through: 0,
+            previous: Vec::new(),
+            tail: Vec::new(),
+            split_header: Vec::new(),
+        })
+    }
+
+    async fn accept(&mut self, offset: u64, log: &[u8]) -> Result<(), ObjectStoreError> {
+        let entry_len = self.check.entry_len();
+        let header_len = self.check.header_len();
+        let through = offset + log.len() as u64;
+        loop {
+            if self.next_entry == self.entries.len() {
+                if self.read_through == self.index.header.body_len {
+                    return Ok(());
+                }
+                let chunk = (WRITE_LEN / entry_len * entry_len) as u64;
+                let end = self
+                    .read_through
+                    .saturating_add(chunk)
+                    .min(self.index.header.body_len);
+                self.entries = self.index.read(self.key, self.read_through..end).await?;
+                self.read_through = end;
+                self.next_entry = 0;
+            }
+            let entry = &self.entries[self.next_entry..self.next_entry + entry_len];
+            let previous = (!self.previous.is_empty()).then_some(self.previous.as_slice());
+            let position = self
+                .check
+                .position(previous, entry)
+                .ok_or_else(|| invalid_pair(self.key))?;
+            let end = position
+                .checked_add(header_len as u64)
+                .filter(|end| *end <= self.log_size)
+                .ok_or_else(|| invalid_pair(self.key))?;
+            if end > through {
+                break;
+            }
+            let header_end = end
+                .checked_sub(offset)
+                .and_then(|len| usize::try_from(len).ok())
+                .filter(|len| *len != 0)
+                .ok_or_else(|| invalid_pair(self.key))?;
+            let header = if position < offset {
+                // The preceding checksum chunk ended inside this header.
+                let start = usize::try_from(offset - position)
+                    .ok()
+                    .and_then(|len| self.tail.len().checked_sub(len))
+                    .ok_or_else(|| invalid_pair(self.key))?;
+                self.split_header.clear();
+                self.split_header.extend_from_slice(&self.tail[start..]);
+                self.split_header.extend_from_slice(&log[..header_end]);
+                &self.split_header
+            } else {
+                &log[header_end - header_len..header_end]
+            };
+            if !self.check.matches(entry, header) {
+                return Err(invalid_pair(self.key));
+            }
+            self.previous.clear();
+            self.previous.extend_from_slice(entry);
+            self.next_entry += entry_len;
+        }
+        self.tail.clear();
+        self.tail
+            .extend_from_slice(&log[log.len().saturating_sub(header_len - 1)..]);
+        Ok(())
+    }
+}
+
+fn invalid_pair(key: &str) -> ObjectStoreError {
+    ObjectStoreError::Malformed(format!("{key:?}: index does not describe its log"))
+}
+
 impl OpenObject<'_> {
+    fn same_version(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.revision != other.revision {
+            return false;
+        }
+        self.header == other.header && self.last_modified == other.last_modified
+    }
+
+    fn into_meta(self) -> ObjectMeta {
+        ObjectMeta {
+            size: self.header.body_len,
+            etag: self.header.etag.to_string(),
+            last_modified: self.last_modified,
+            #[cfg(unix)]
+            filesystem_revision: Some(self.revision),
+            #[cfg(not(unix))]
+            filesystem_revision: None,
+            metadata: self.header.metadata,
+            crc32c: Some(self.header.crc32c),
+        }
+    }
+
+    /// The checksum in the header describes the upload. Verify the body of
+    /// this same file, in bounded reads, before a caller relies on it.
+    async fn verify_body(&self, key: &str) -> Result<(), ObjectStoreError> {
+        self.verify_body_chunks(key, async |_, _| Ok(())).await
+    }
+
+    async fn verify_body_chunks(
+        &self,
+        key: &str,
+        mut accept: impl AsyncFnMut(u64, &[u8]) -> Result<(), ObjectStoreError>,
+    ) -> Result<(), ObjectStoreError> {
+        let mut checksum = 0;
+        let body_len = self.header.body_len;
+        let cached = usize::try_from(self.header.len)
+            .ok()
+            .and_then(|start| self.start.get(start..));
+        if let Some(bytes) = cached
+            && bytes.len() as u64 == body_len
+        {
+            checksum = crc32c::crc32c(bytes);
+            accept(0, bytes).await?;
+        } else {
+            let capacity = usize::try_from(body_len)
+                .unwrap_or(WRITE_LEN)
+                .min(WRITE_LEN);
+            let mut buffer = Vec::with_capacity(capacity);
+            let mut offset = 0;
+            while offset < body_len {
+                let len = usize::try_from(body_len - offset)
+                    .unwrap_or(WRITE_LEN)
+                    .min(WRITE_LEN);
+                let (read, bytes) = self
+                    .file
+                    .read_exact_at(buf::IoBuf::slice(buffer, ..len), self.header.len + offset)
+                    .await
+                    .into();
+                read.map_err(|error| io_error(key, "reading", &error))?;
+                checksum = crc32c::crc32c_append(checksum, &bytes);
+                accept(offset, &bytes).await?;
+                buffer = bytes.into_inner();
+                buffer.clear();
+                offset += len as u64;
+            }
+        }
+        if checksum != self.header.crc32c {
+            return Err(ObjectStoreError::Malformed(format!(
+                "{key:?}: stored body does not match its CRC32C"
+            )));
+        }
+        Ok(())
+    }
+
     /// The body's bytes in `range`, which lies inside the body.
     async fn read(&self, key: &str, range: Range<u64>) -> Result<Bytes, ObjectStoreError> {
         let start = self.header.len + range.start;

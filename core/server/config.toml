@@ -1738,8 +1738,11 @@ handshake_grace = "10 s"
 #access_key_id = ""
 #secret_access_key = ""
 # The tuning values below are provisional.
-# The longest wait for one attempt at a store call other than a put, from
-# 1 s to 1 h.
+# The base timeout for one attempt at a store call other than a put, from
+# 1 s to 1 h. On the fs backend, a verified head adds one second per 64 MiB
+# it may scan, rounded up. A combined log and index check also budgets the
+# index read. A caller's overall deadline can include time waiting for a
+# tier service slot.
 #request_timeout = "30 s"
 # If the store takes no piece of the body of a put that streams from a file,
 # a sealed segment, for this long, or gives no answer for this long after the

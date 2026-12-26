@@ -261,6 +261,8 @@ A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk kno
 
 A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags`, `incarnation` and `retired_nodes` are zero in kinds 0 and 1. In a recovery frame `retired_nodes` is a bitmask of node ids: in a metadata probe the nodes it asks the receiver to retire as lost, in a reply the nodes its sender retired.
 
+Starting with revision 24, kinds 4 and 5 check a singleton partition learner before cut. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. These frames do not count as voter acknowledgements.
+
 ### StartViewChangeHeader
 
 | Offset | Bytes | Field |
@@ -430,20 +432,22 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 and 23. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 24. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22 and 23 use the formats below.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 24 uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
 | 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, 30 with a migration record, and 31 with a released disk. Readers accept 21 through 31 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
-| 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, and 13 when an empty tail needs a reserved append position separate from its committed frontier. Readers accept 8 through 13 |
+| 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the records needed for the offered history. A local seal is included only if its end offset is below the offered `next_offset`. The artifact frontier is the offer's `commit_op` |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
 Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
+
+Revision 24 adds offsets artifact version 13. Its reserved append position follows the committed `next_offset` as a little-endian u64. When it is present, the transfer carries no segment data and its trim covers only the committed frontier.
 
 Revision 22 adds four `ReportClusterTransition` kinds that the metadata primary proposes. The body of kinds 35 and 36 is the kind followed by a u64 `operation_id`. Kind 35 releases the donors that an abandoned move retains for a partition that is gone. Kind 36 drops a closed metadata voter change from a full history. The body of kinds 37 and 38 is the kind followed by a u8 `node` and a u128 `incarnation`. Kind 37 records a disk that its slot released for good. Kind 38 drops the store duty release of a node whose evacuation was cancelled. The metadata snapshot lists the disks of kind 37 in a trailing field, which it writes only when there is one. A learner that restarted on its disk also sets bit 126 of the nonce in its `PrimaryRebalance` answer to a voter readiness probe. Revision 21 cannot decode the new kinds. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22).
 

@@ -562,6 +562,20 @@ impl DurableStorage for SimStorage {
         })
     }
 
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        self.perform(StorageOperation::Exists, |state, _| {
+            match (state.lookup(left), state.lookup(right)) {
+                (Ok(left), Ok(right)) => {
+                    Ok(left == right && matches!(state.inodes[left], Inode::File { .. }))
+                }
+                (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok(false)
+                }
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            }
+        })
+    }
+
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
         self.perform(StorageOperation::List, |state, _| {
             let inode = state.lookup(path)?;

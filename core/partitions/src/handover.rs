@@ -24,11 +24,13 @@
 //! target primary commits a [`GroupConfirm`], the first command of the
 //! target configuration.
 
+pub use crate::remote_segments::HandoverVersions;
+use crate::segment_chain::SegmentRecord;
 use crate::state_machine::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
     PartitionStateMachine,
 };
-use crate::{IggyPartition, SegmentLocation};
+use crate::{IggyPartition, RemoteSegments, SegmentLocation};
 use consensus::le_cursor::LeCursor;
 use consensus::{
     ConfigurationEpoch, Consensus, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX,
@@ -37,10 +39,12 @@ use consensus::{
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::StorageIncarnation;
+use iggy_object_store::ObjectPrefix;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
 use std::fmt;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -61,6 +65,128 @@ pub const ABANDON_MOVE: CommandKind = CommandKind(16);
 /// How long the source primary waits for accepted work to settle before it
 /// gives up a drain and admits writes again.
 pub const HANDOVER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Why a fresh store check cannot authorize the cut yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandoverCutError {
+    /// No stable proof yet. Keep the checked bodies and retry the version pass.
+    Retry,
+    /// The store no longer holds readable history.
+    Blocked(PartitionStoreBlocker),
+}
+
+/// The exact evicted history to check, captured without holding a partition
+/// borrow across object-store I/O.
+#[derive(Clone)]
+pub struct HandoverStoreProbe {
+    remote: Option<Rc<RemoteSegments>>,
+    prefix: Option<ObjectPrefix>,
+    records: Result<Vec<SegmentRecord>, PartitionStoreBlocker>,
+}
+
+impl fmt::Debug for HandoverStoreProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandoverStoreProbe")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HandoverStoreProbe {
+    /// Only providers that scan bodies require an extra probe just before the
+    /// cut. A newly uncheckable history must not bypass that gate either.
+    #[must_use]
+    pub fn requires_fresh_check(&self) -> bool {
+        match &self.records {
+            Ok(records) if records.is_empty() => false,
+            Ok(_) => {
+                self.prefix.is_none()
+                    || self
+                        .remote
+                        .as_ref()
+                        .is_none_or(|remote| remote.verifies_segment_bodies())
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// A check for a different source or record set cannot authorize the cut.
+    #[must_use]
+    pub fn same_history(&self, current: &Self) -> bool {
+        self.prefix == current.prefix
+            && self.records == current.records
+            && match (&self.remote, &current.remote) {
+                (Some(checked), Some(current)) => Rc::ptr_eq(checked, current),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// Return the first missing or unreadable remote segment. Pass an empty
+    /// cache to verify bodies even when their versions have not changed.
+    ///
+    /// # Errors
+    /// The first unreadable segment or an unverified root.
+    pub async fn check(
+        &self,
+        versions: &mut HandoverVersions,
+    ) -> Result<(), PartitionStoreBlocker> {
+        self.check_bodies(versions, false).await
+    }
+
+    async fn check_bodies(
+        &self,
+        versions: &mut HandoverVersions,
+        for_cut: bool,
+    ) -> Result<(), PartitionStoreBlocker> {
+        let records = self.records.as_deref().map_err(|error| *error)?;
+        if records.is_empty() {
+            *versions = HandoverVersions::default();
+            return Ok(());
+        }
+        let (Some(remote), Some(prefix)) = (&self.remote, self.prefix) else {
+            return Err(PartitionStoreBlocker::UnverifiedRoot);
+        };
+        if let Some(start_offset) = remote
+            .check_handover(prefix, records, versions, for_cut)
+            .await
+        {
+            return Err(PartitionStoreBlocker::UnreadableSegment { start_offset });
+        }
+        Ok(())
+    }
+
+    /// Verify the current records, reusing only scans from this cut attempt,
+    /// then return when its proof expires. The final pass and the handoff
+    /// after it each have their own deadline.
+    ///
+    /// # Errors
+    /// The first unreadable or changed segment, or an unverified root.
+    pub async fn check_for_cut(
+        &self,
+        versions: &mut HandoverVersions,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<Instant, HandoverCutError> {
+        self.check_bodies(versions, true)
+            .await
+            .map_err(HandoverCutError::Blocked)?;
+        let (Some(remote), Some(prefix), Ok(records)) = (&self.remote, self.prefix, &self.records)
+        else {
+            return Ok(now() + HANDOVER_DRAIN_DEADLINE);
+        };
+        if records.is_empty() {
+            return Ok(now() + HANDOVER_DRAIN_DEADLINE);
+        }
+        // A large history needs more metadata I/O. The write drain still
+        // gets at most its own one second, after this pass finishes.
+        let budget = Duration::from_secs(5)
+            + Duration::from_millis(10) * u32::try_from(records.len()).unwrap_or(u32::MAX);
+        remote
+            .recheck_handover(prefix, records, versions, budget)
+            .await?;
+        Ok(now() + HANDOVER_DRAIN_DEADLINE)
+    }
+}
 
 /// `authorized_op u64 | source_epoch u64 | target_epoch u64 | designated u8 | count u8`.
 const CUT_FIXED_SIZE: usize = 3 * size_of::<u64>() + 2;
@@ -813,6 +939,13 @@ where
     pub fn handover_store_check(
         &self,
     ) -> impl Future<Output = Result<(), PartitionStoreBlocker>> + 'static + use<B, SB> {
+        let probe = self.handover_store_probe();
+        async move { probe.check(&mut HandoverVersions::default()).await }
+    }
+
+    /// Capture the evicted history for a background store probe.
+    #[must_use]
+    pub fn handover_store_probe(&self) -> HandoverStoreProbe {
         let remote = self.remote_segments().cloned();
         let prefix = self.object_prefix();
         let records = self
@@ -828,17 +961,10 @@ where
                 )
             })
             .collect::<Result<Vec<_>, _>>();
-        async move {
-            let records = records?;
-            if !records.is_empty() {
-                let (Some(remote), Some(prefix)) = (remote, prefix) else {
-                    return Err(PartitionStoreBlocker::UnverifiedRoot);
-                };
-                if let Some(start_offset) = remote.unreadable_segment(prefix, records).await {
-                    return Err(PartitionStoreBlocker::UnreadableSegment { start_offset });
-                }
-            }
-            Ok(())
+        HandoverStoreProbe {
+            remote,
+            prefix,
+            records,
         }
     }
 

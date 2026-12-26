@@ -164,6 +164,41 @@ pub trait ObjectStore {
     /// error the store returns.
     fn head(&self, key: &str) -> impl Future<Output = Result<ObjectMeta, ObjectStoreError>>;
 
+    /// Like [`Self::head`], for a caller about to discard another copy.
+    /// Providers that keep the upload checksum beside an independently
+    /// mutable body must verify that body before reporting the checksum.
+    ///
+    /// # Errors
+    /// As [`Self::head`], or if the provider detects a damaged body.
+    fn head_verified(
+        &self,
+        key: &str,
+        _size: u64,
+    ) -> impl Future<Output = Result<ObjectMeta, ObjectStoreError>> {
+        self.head(key)
+    }
+
+    /// Validate a fixed-width sparse index during the log's checksum pass
+    /// where verification reads the body locally. `None` means the caller
+    /// must use its ordinary HEAD and range-read verification.
+    ///
+    /// # Errors
+    /// As for [`Self::head_verified`], or for a malformed or replaced pair.
+    fn head_verified_indexed(
+        &self,
+        _log: &str,
+        _index: &str,
+        _size: u64,
+        _check: &dyn IndexedLogCheck,
+    ) -> impl Future<Output = Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
+        std::future::ready(Ok(None))
+    }
+
+    /// Extra time to verify `size` bytes when the provider must read the body.
+    fn verification_read_budget(&self, _size: u64) -> Duration {
+        Duration::ZERO
+    }
+
     /// Deletes the objects under up to [`MAX_KEYS_PER_REQUEST`] keys.
     ///
     /// A missing key counts as deleted, so a caller can send a failed batch
@@ -796,6 +831,27 @@ impl PutOutcome {
     }
 }
 
+/// Format-specific checks for a sparse index over a checksummed log.
+pub trait IndexedLogCheck {
+    /// Encoded length of one index entry.
+    fn entry_len(&self) -> usize;
+
+    /// Encoded length of one log header.
+    fn header_len(&self) -> usize;
+
+    /// Validate entry ordering and return the position of its log header.
+    fn position(&self, previous: Option<&[u8]>, entry: &[u8]) -> Option<u64>;
+
+    /// Whether the header at that position matches the index entry.
+    fn matches(&self, entry: &[u8], header: &[u8]) -> bool;
+
+    /// Upper bound on index bytes: at most one entry per header-sized
+    /// portion of the body. Use this also to budget the combined read.
+    fn index_read_bound(&self, log_size: u64) -> u64 {
+        (log_size / self.header_len().max(1) as u64).saturating_mul(self.entry_len() as u64)
+    }
+}
+
 /// What [`ObjectStore::head`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectMeta {
@@ -808,6 +864,9 @@ pub struct ObjectMeta {
     /// second or finer. Housekeeping compares it with its grace period, so it
     /// is never a time that a writer chose.
     pub last_modified: SystemTime,
+    /// Identity of a filesystem object whose upload `ETag` and mtime can
+    /// be preserved by an out-of-band file replacement. Not a write token.
+    pub filesystem_revision: Option<FilesystemRevision>,
     /// The user metadata that the put stored with the object.
     pub metadata: UserMetadata,
     /// CRC32C that the store computed over the bytes it holds, never one that
@@ -817,6 +876,15 @@ pub struct ObjectMeta {
     /// the store keeps no CRC32C, as Azure Blob does, and the caller then
     /// reads the object back to compare it.
     pub crc32c: Option<u32>,
+}
+
+/// An observed file identity and change time. Compare only observations of
+/// the same key on the same store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesystemRevision {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) changed: (i64, i64),
 }
 
 /// What [`ObjectStore::get_range`] returns: the bytes of a range, and the

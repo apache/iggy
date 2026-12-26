@@ -68,6 +68,7 @@ use server_common::{
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map};
 use std::fmt;
+use std::num::NonZeroU64;
 
 use std::ops::{Deref, DerefMut};
 
@@ -183,6 +184,8 @@ where
     pub(crate) segment_chain: Option<Box<crate::segment_chain::SegmentChain>>,
     /// Where polls read segments whose `.log` left the disk.
     remote_segments: Option<Rc<crate::RemoteSegments>>,
+    /// Cancellable store work owned by this partition, outside the file lane.
+    eviction_check: Option<Box<uploads::EvictionCheck>>,
     /// How the polls of this incarnation read the store through the shard's
     /// cache, shared with each plan so that it reads the latest.
     read_policy: crate::remote_segments::ReadPolicy,
@@ -218,7 +221,7 @@ where
     /// The offset after the last segment this primary stored, when uploads
     /// have run oldest first up to it. Only where the search for the next
     /// upload starts: see [`Self::slot_after_uploaded`].
-    upload_cursor: Option<u64>,
+    upload_cursor: Option<NonZeroU64>,
     /// Set when a sealed segment became uploadable, for the shard to turn into
     /// an upload pass: the partition cannot send itself a frame.
     upload_wanted: Cell<bool>,
@@ -379,7 +382,7 @@ where
     /// Deliberately separate from [`Self::recovered_durable_offset`], which
     /// also gates repaired-batch persistence -- overstating THAT field would
     /// silently drop the `(commit_op, commit_max]` replay window.
-    pub installed_frontier: Option<u64>,
+    pub installed_frontier: Option<NonZeroU64>,
     /// Set once a local commit fails for an op the cluster already committed.
     /// Fences the partition: every path that would advance or serve it turns
     /// into a no-op, so the shard's tick can observe the fault and shut the
@@ -583,6 +586,8 @@ where
     /// The last transfer arm found this node unable to read its object store,
     /// so it did not request. Kept so each wait logs once.
     transfer_waits_for_store: bool,
+    /// The current learner needs a snapshot even when it holds every known op.
+    append_restage: bool,
     /// A scheduled transfer re-arm. Owned by the shard tick sweep. While one is
     /// pending, the repair-refusal trigger must not arm concurrently.
     pub transfer_rearm: Option<PendingTransferRearm>,
@@ -932,6 +937,7 @@ struct PendingPartitionMaintenance {
     /// The last op of the commit that found a flush due while a checkpoint
     /// synced the files that the flush writes.
     flush_after_checkpoint: Option<u64>,
+    flush_needs_drain: bool,
     flush_drain: Option<crate::PersistenceDrain>,
     transfer_flush: bool,
     shutdown: Option<PartitionShutdownPhase>,
@@ -949,6 +955,7 @@ impl PendingPartitionMaintenance {
     const IDLE: Self = Self {
         flush_through: None,
         flush_after_checkpoint: None,
+        flush_needs_drain: false,
         flush_drain: None,
         transfer_flush: false,
         shutdown: None,
@@ -967,6 +974,7 @@ impl PendingPartitionMaintenance {
         let Self {
             flush_through,
             flush_after_checkpoint,
+            flush_needs_drain,
             flush_drain,
             transfer_flush,
             shutdown,
@@ -980,6 +988,7 @@ impl PendingPartitionMaintenance {
         } = self;
         flush_through.is_none()
             && flush_after_checkpoint.is_none()
+            && !*flush_needs_drain
             && flush_drain.is_none()
             && !*transfer_flush
             && shutdown.is_none()
@@ -1125,6 +1134,8 @@ pub enum SuperblockIntent {
     Advance { frontier: u64, reserved: u64 },
     /// Drop a local reservation to the installed group's committed frontier.
     Install(u64),
+    /// Install a committed frontier and the separate append position of its empty tail.
+    InstallReserved { frontier: u64, reserved: u64 },
     /// Bypass retry backoff before moving the frontier's corroborating files.
     Quarantine(u64),
     /// After a successful shutdown flush, retain only the consumed reservation.
@@ -1163,6 +1174,7 @@ struct MaterializationChunk {
     /// Whether the chunk's batches are placed. A chunk holds one shape, as
     /// the segment it extends does.
     placed: bool,
+    first_after_gap: bool,
 }
 
 enum MaterializationStep {

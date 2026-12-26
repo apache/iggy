@@ -642,7 +642,33 @@ pub struct SegmentIoJob {
     pub(crate) segment_bodies: bool,
     pub(crate) old_index: Option<Rc<IggyIndexWriter>>,
     pub(crate) chain_append: Option<crate::segment_chain::ChainAppend>,
-    pub(crate) retired: Option<Box<RetiredSegmentFiles>>,
+    pub(crate) deferred: Option<Box<RotationIo>>,
+}
+
+/// A rotation's pending durable successor proof in the serialized WAL writer.
+pub struct SealSuccessorBarrier {
+    pub(crate) persistence: Rc<crate::PartitionPersistence>,
+    pub(crate) completed: futures::channel::oneshot::Receiver<()>,
+}
+
+#[derive(Default)]
+pub struct RotationIo {
+    pub(crate) retired: Option<RetiredSegmentFiles>,
+    seal: Option<SealSuccessorBarrier>,
+}
+
+impl SealSuccessorBarrier {
+    async fn wait(self) -> Result<(), IggyError> {
+        let drain = self
+            .persistence
+            .drain_with_timeout(compio::runtime::time::sleep);
+        match futures::future::select(self.completed, std::pin::pin!(drain)).await {
+            futures::future::Either::Left((Ok(()), _)) => Ok(()),
+            futures::future::Either::Left((Err(_), _)) | futures::future::Either::Right(_) => {
+                Err(IggyError::CannotSyncFile)
+            }
+        }
+    }
 }
 
 /// The files of an empty segment that a rotation takes out of the log: the
@@ -694,6 +720,7 @@ pub enum TransferFileJob {
         directory: String,
         begin: bool,
         synced_files: std::collections::BTreeSet<std::path::PathBuf>,
+        proof: Option<crate::state_transfer::RemoteReplacementProof>,
     },
     Sweep {
         directory: String,
@@ -1263,7 +1290,8 @@ impl TransferFileJob {
                 directory,
                 begin,
                 synced_files,
-            } => Self::backup(directory, begin, synced_files).await,
+                proof,
+            } => Self::backup(directory, begin, synced_files, proof).await,
             Self::Sweep {
                 directory,
                 keep,
@@ -1350,7 +1378,14 @@ impl TransferFileJob {
         directory: String,
         begin: bool,
         synced_files: std::collections::BTreeSet<std::path::PathBuf>,
+        proof: Option<crate::state_transfer::RemoteReplacementProof>,
     ) -> TransferFileResult {
+        if let Some(error) = proof
+            .as_ref()
+            .and_then(crate::state_transfer::RemoteReplacementProof::expired)
+        {
+            return TransferFileResult::Finished(Err(error));
+        }
         let path = std::path::Path::new(&directory);
         let outcome = if begin {
             crate::install_backup::begin(path, &synced_files).await
@@ -1638,7 +1673,18 @@ impl TransferFileJob {
 }
 
 impl SegmentIoJob {
-    pub(crate) async fn execute(self) -> Result<InstalledSegment, IggyError> {
+    pub(crate) fn wait_for_seal_barrier(&mut self, seal: SealSuccessorBarrier) {
+        self.deferred.get_or_insert_with(Box::default).seal = Some(seal);
+    }
+
+    pub(crate) async fn execute(mut self) -> Result<InstalledSegment, IggyError> {
+        if let Some(seal) = self
+            .deferred
+            .as_mut()
+            .and_then(|deferred| deferred.seal.take())
+        {
+            seal.wait().await?;
+        }
         if let Some(append) = &self.chain_append {
             append.execute().await.map_err(|error| {
                 warn!(path = append.path, %error, "cannot append the sealed segment's chain record");
@@ -1648,7 +1694,11 @@ impl SegmentIoJob {
         if let Some(writer) = &self.old_index {
             writer.fsync().await?;
         }
-        if let Some(retired) = &self.retired {
+        if let Some(retired) = self
+            .deferred
+            .as_ref()
+            .and_then(|deferred| deferred.retired.as_ref())
+        {
             retired.remove().await?;
         }
         let Self {
@@ -2077,7 +2127,7 @@ mod tests {
                 segment_bodies: false,
                 old_index: None,
                 chain_append: None,
-                retired: None,
+                deferred: None,
             },
         }
         .execute()

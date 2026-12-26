@@ -79,6 +79,9 @@ where
                 reserved.max(self.durable_offset_reserved.get()),
             ),
             SuperblockIntent::Install(frontier) => (self.advanced_frontier(frontier), frontier),
+            SuperblockIntent::InstallReserved { frontier, reserved } => {
+                (self.advanced_frontier(frontier), reserved)
+            }
             SuperblockIntent::Quarantine(frontier) => {
                 (frontier, self.durable_offset_reserved.get())
             }
@@ -301,6 +304,7 @@ where
         }
         let frontier = state.offset_frontier;
         let reserved = if self.consensus.replica_count() == 1
+            && !self.consensus.is_learner()
             && !self.durability().is_persisted()
             && !self.linked
         {
@@ -349,6 +353,38 @@ where
         // nothing.
         self.offset_space.committed_seeded |= frontier > 0;
         self.publish_poll_visibility();
+    }
+
+    /// Restore the append-only frontier of an empty cursor validated against the WAL
+    /// and superblock. A replicated learner must not consume a local lease.
+    pub fn restore_reserved_append_position(&mut self, position: u64) {
+        if position > self.mint_frontier() {
+            self.dirty_offset.store(position - 1, Ordering::Relaxed);
+            self.note_append_live();
+        }
+    }
+
+    /// The WAL-backed empty append position above the committed frontier,
+    /// distinct from the end of an unused lease.
+    #[must_use]
+    pub fn handover_append_reservation(&self) -> Option<u64> {
+        let [tail] = self.log.segments().as_slice() else {
+            return None;
+        };
+        let position = tail.start_offset;
+        (tail.size.as_bytes_u64() == 0
+            && position > self.offset_frontier()
+            && position == self.mint_frontier()
+            && position <= self.durable_offset_reserved.get()
+            && self.persistence.as_ref().is_some_and(|wal| {
+                wal.segment_checkpoint_is_reserved()
+                    && wal.segment_checkpoint().is_some_and(|cursor| {
+                        cursor.length == 0
+                            && cursor.start_offset == position
+                            && cursor.next_offset == position
+                    })
+            }))
+        .then_some(position)
     }
 
     /// Path of the anchor whose lifecycle is this segment's.
@@ -887,6 +923,7 @@ where
     pub fn needs_offset_reservation_extension(&self) -> bool {
         // The shutdown collapse must stay the last superblock write.
         if self.consensus.replica_count() > 1
+            || self.consensus.is_learner()
             || self.superblock.is_none()
             || self.maintenance.shutdown.is_some()
         {

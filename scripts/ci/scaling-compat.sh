@@ -44,6 +44,8 @@ esac
 # Pin the source tree, which stays identical when a squash changes only history.
 # Once tagged, use the published tree even if the development commit is gone.
 if [[ "$partition" != storage ]]; then
+  # The edge.16 release tag is wire 22; pin a known wire 23 build separately.
+  revision_23=1b88e7db8b912c089a05e2ee7632ab8eccb13738
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
   revision_edge_13=96cac3ac56f15bd6c19ac15a1f1b13e8e33f4a82
@@ -447,6 +449,7 @@ if [[ "$partition" != storage ]]; then
   build_historical 19 "$revision_edge_13" edge13
   build_historical 20 "$revision_edge_14" edge14
   build_historical 21 "$revision_edge_15" edge15
+  build_historical 23 "$revision_23"
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -627,14 +630,14 @@ for edge in 4 11 12 13 14 15; do
     14) select_build OLD edge14 20 ;;
     15) select_build OLD edge15 21 ;;
   esac
-  select_build NEW candidate
+  select_build NEW 23
   restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
   candidate_case "Edge.$edge to wire 23 edge.16 stopped restart" "$restart" ignored evidence
 done
-use_pair edge9 candidate
-candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
-use_pair edge10 candidate
-candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
+use_pair edge9 23
+candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 23
+candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
 use_chain

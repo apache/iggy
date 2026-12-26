@@ -455,7 +455,7 @@ async fn given_queued_offset_mutations_when_failed_install_converges_should_clea
     // without a WAL the partition converges instead of fencing.
     let missing_staged_segment = crate::state_transfer::StagedSegmentMeta {
         start_offset: 0,
-        end_offset: 0,
+        end_offset: OFFERED_NEXT_OFFSET - 1,
         index_size: 0,
         size: 8,
         start_timestamp: 0,
@@ -464,6 +464,7 @@ async fn given_queued_offset_mutations_when_failed_install_converges_should_clea
         log_staging: directory.path().join("00000000000000000000.log.staging"),
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -685,7 +686,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
     // preflight, forcing recovery to replace the served log with an empty one.
     let missing_staged_segment = crate::state_transfer::StagedSegmentMeta {
         start_offset: 0,
-        end_offset: 0,
+        end_offset: 1,
         index_size: 0,
         size: 8,
         start_timestamp: 0,
@@ -694,6 +695,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         log_staging: directory.path().join("00000000000000000000.log.staging"),
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -708,6 +710,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 2,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),

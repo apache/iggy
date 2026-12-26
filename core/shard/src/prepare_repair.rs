@@ -638,6 +638,16 @@ where
             .view_log_repair_op()
             .is_none_or(|op| op == header.op);
         let ingest = partition.apply_repaired_prepare(msg).await;
+        if let RepairIngest::NeedsSnapshot { peer } = ingest {
+            tracing::debug!(
+                target: "iggy.placement",
+                namespace_raw = header.group,
+                op = header.op,
+                "learner repair cannot cross the source's newer reserved gap; refreshing the snapshot"
+            );
+            self.arm_partition_transfer(partition, peer).await;
+            return;
+        }
         if closes_proof_gap {
             prove_partition_view_log_again(self.id, partition).await;
         }

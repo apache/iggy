@@ -444,6 +444,27 @@ fn given_a_recovery_challenge_without_progress_fields_when_validating_should_acc
 }
 
 #[test]
+fn given_an_append_witness_when_validating_should_keep_it_out_of_voter_progress() {
+    let mut probe = control_header::<PrepareProgressHeader>();
+    probe.group = crate::namespace::METADATA_GROUP ^ 1;
+    probe.kind = PrepareProgressHeader::LEARNER_APPEND_PROBE;
+    probe.nonce = 1;
+    probe.observed_op = 200;
+    assert_eq!(probe.validate(), Ok(()));
+
+    let mut reply = probe;
+    reply.kind = PrepareProgressHeader::LEARNER_APPEND_REPLY;
+    reply.replica = u8::MAX;
+    reply.ready = 1;
+    assert_eq!(reply.validate(), Ok(()));
+
+    reply.received_op = 1;
+    assert!(reply.validate().is_err());
+    probe.group = crate::namespace::METADATA_GROUP;
+    assert!(probe.validate().is_err());
+}
+
+#[test]
 fn given_a_malformed_recovery_frame_when_validating_should_reject_each_rule() {
     let malformed = |kind: u8, patch: fn(&mut PrepareProgressHeader)| {
         let mut header = recovery_progress(kind);
@@ -453,7 +474,10 @@ fn given_a_malformed_recovery_frame_when_validating_should_reject_each_rule() {
     let probe = PrepareProgressHeader::RECOVERY_PROBE;
     let reply = PrepareProgressHeader::RECOVERY_REPLY;
     for (header, case) in [
-        (malformed(reply + 1, |_| {}), "unknown kind"),
+        (
+            malformed(PrepareProgressHeader::LEARNER_APPEND_REPLY + 1, |_| {}),
+            "unknown kind",
+        ),
         (
             malformed(reply, |header| header.ready = 2),
             "ready above one",
