@@ -17,7 +17,7 @@
 
 //! Fetch (API key 1).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
@@ -237,7 +237,7 @@ async fn fetch(
     // A shared probe will do: an offset past it goes to a poll, not straight to a 1.
     let since = state.probe_board.recent(started);
     let probes = fetch.probe_all(since).await;
-    let (mut answers, mut slot) = fetch.read(&probes, &Runs::new()).await;
+    let (mut answers, mut slot) = fetch.read(&probes, &Watched::default()).await;
     if waits(request, &answers) {
         // No slot while it waits.
         drop(slot);
@@ -246,11 +246,11 @@ async fn fetch(
             .map(|answer| retried_at_once(answer.error_code))
             .collect();
         let wait_until = started + fetch.max_wait;
-        let (probes, runs) = fetch
+        let (probes, watched) = fetch
             .wait(probes, &held, request.min_bytes, since, wait_until)
             .await;
         // Kafka reads again when the wait ends, too.
-        (answers, slot) = fetch.read(&probes, &runs).await;
+        (answers, slot) = fetch.read(&probes, &watched).await;
     }
     (group(request, &fetch.wanted, answers), slot)
 }
@@ -591,8 +591,8 @@ impl<'a> Fetch<'a> {
     /// waits in Iggy cover the Fetch there (see [`WaitGuard::covered`]). Such a write stays open
     /// until the waits see records of its topic after it, and it probes when they stop covering the
     /// Fetch first. A record that the record watch of a topic sees past a partition that waits
-    /// wakes it with no probe, and a write to another partition wakes nothing. A topic not probed
-    /// keeps its last probe.
+    /// wakes it with no probe, also while it waits for one, and a write to another partition wakes
+    /// nothing. A topic not probed keeps its last probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
@@ -600,8 +600,7 @@ impl<'a> Fetch<'a> {
     /// not show in the probes, and subscribing marks it seen, so those topics probe at once. An
     /// older probe, kept when a refresh failed, is stale by the first round.
     ///
-    /// Returns the probes, and the records that record waits read for the Fetch, which the read
-    /// after the wait serves with no poll.
+    /// Returns the probes, and what the record waits did for the Fetch. See [`Watched`].
     async fn wait(
         &self,
         mut probes: Probes,
@@ -609,13 +608,13 @@ impl<'a> Fetch<'a> {
         min_bytes: i32,
         probed_since: Instant,
         wait_until: Instant,
-    ) -> (Probes, Runs) {
+    ) -> (Probes, Watched) {
         let board = &self.state.probe_board;
         if held.iter().all(|&held| held) {
             sleep_until(wait_until).await;
             return (
                 self.probe_all(board.recent(Instant::now())).await,
-                Runs::new(),
+                Watched::default(),
             );
         }
         let min_bytes = u64::try_from(min_bytes).unwrap_or(0);
@@ -644,15 +643,23 @@ impl<'a> Fetch<'a> {
         }
         let mut missed = writes_since(&writes, probed_since);
         let mut left = LeftWrites::default();
-        let mut turn = 0;
+        // The topics to probe, each with the oldest start that a probe of it can have. A record
+        // that a watch sees cuts the probes short, and the rest stay here.
+        let mut due: VecDeque<(usize, Instant)> = VecDeque::new();
+        let (mut turn, mut in_round) = (0, false);
         // Kept across write wakes, so steady writes to one topic do not stop the rounds.
         let mut round_at = (Instant::now() + board.interval()).min(wait_until);
         // A record that a watch saw before the waits were on the board marked its end there.
         let mut seen_first = watched;
-        while Instant::now() < wait_until {
+        let uncovered = loop {
+            if Instant::now() >= wait_until {
+                break self.last_look(held, &waits, &mut probes);
+            }
             let cause = if seen_first {
                 seen_first = false;
                 Woke::Missed
+            } else if !due.is_empty() {
+                Woke::CutShort
             } else if missed.is_empty() {
                 tokio::select! {
                     () = sleep_until(round_at) => Woke::Round,
@@ -662,33 +669,39 @@ impl<'a> Fetch<'a> {
             } else {
                 Woke::Written(std::mem::take(&mut missed))
             };
-            let timed = matches!(cause, Woke::Round);
             // A write needs a probe that started after it, unless the record waits cover the Fetch
             // there: they read the records of the write and wake it with them. A round needs a
             // probe newer than the last.
-            let due = match cause {
-                Woke::Missed | Woke::Seen => Vec::new(),
-                Woke::Written(written) => left.leave_covered(written, &waits),
+            match cause {
+                Woke::Missed | Woke::CutShort | Woke::Seen => {}
+                Woke::Written(written) => due.extend(left.leave_covered(written, &waits)),
                 Woke::Round => {
-                    turn += 1;
                     let since = board.recent(Instant::now());
-                    round(turn - 1, self.topics.len())
-                        .map(|topic| (topic, since))
-                        .collect()
+                    due.extend(round(turn, self.topics.len()).map(|topic| (topic, since)));
+                    turn += 1;
+                    in_round = true;
                 }
-            };
+            }
             // Whether a probe or a record wait brought news.
             let mut fresh = false;
-            for (topic, since) in due {
-                // A probe late for the round still lands on the board for the next Fetch.
+            while let Some(&(topic, since)) = due.front() {
                 let probe = self.probe_topic(self.topics[topic], since, wait_until);
-                if let Some(snapshot) = probe.await {
+                // A probe that is cut short or late still lands on the board for the next one.
+                let snapshot = tokio::select! {
+                    biased;
+                    snapshot = probe => snapshot,
+                    // The records that the watch read are in the mailbox already.
+                    () = wake.notified() => break,
+                };
+                let _: Option<(usize, Instant)> = due.pop_front();
+                if let Some(snapshot) = snapshot {
                     left.probed(topic, snapshot.started);
                     probes[topic] = readable(&snapshot, Instant::now());
                     fresh = true;
                 }
             }
-            if timed {
+            if in_round && due.is_empty() {
+                in_round = false;
                 round_at = (Instant::now() + board.interval()).min(wait_until);
             }
             let now = Instant::now();
@@ -700,23 +713,72 @@ impl<'a> Fetch<'a> {
             // size estimate can reach `min_bytes` while the read did not, and a wake with nothing
             // new, as when a record wait ends with no records, must not end the wait on it.
             if fresh && ready(&self.wanted, held, &probes, self.response_bytes, min_bytes) {
-                break;
+                // A wait that ended early leaves the idle partitions to the next Fetch.
+                break HashSet::new();
             }
             missed.extend(left.lapsed(&waits));
             if watched {
                 self.wait_on(&mut waits, held, &probes, (&wake, &mailbox));
             }
-        }
+        };
         drop(waits);
-        (probes, mailbox.take())
+        let runs = mailbox.take();
+        (probes, Watched { runs, uncovered })
+    }
+
+    /// Raises `probes` to the ends that record waits saw, once the wait ran out, and returns the
+    /// partitions that wait, except the `held` ones and those that `waits` cover. None without a
+    /// cluster: the probes then read the counters that the writes update.
+    fn last_look(
+        &self,
+        held: &[bool],
+        waits: &BTreeMap<usize, WaitGuard>,
+        probes: &mut Probes,
+    ) -> HashSet<(usize, u32)> {
+        let now = Instant::now();
+        let clustered = !self.bridge.iggy_is_unclustered();
+        let mut uncovered = HashSet::new();
+        for (&topic, wait) in waits {
+            let (seen, missed) = wait.seen_and_uncovered(now);
+            let _: bool = raise_to_seen(&mut probes[topic], &seen);
+            if clustered {
+                uncovered.extend(missed.into_iter().map(|partition| (topic, partition)));
+            }
+        }
+        if clustered {
+            let unwatched = self
+                .wanted
+                .iter()
+                .zip(held)
+                .filter(|&(_, &held)| !held)
+                .filter_map(|(want, _)| want.probe_at.ok())
+                .filter(|at| !waits.contains_key(&at.topic))
+                .map(|at| (at.topic, at.index));
+            uncovered.extend(unwatched);
+        }
+        uncovered
     }
 
     /// One answer per requested partition, in request order, and the read slot, if taken. A
-    /// partition with a run of records in `runs` from its offset on serves them with no first
+    /// partition with a run of records in `watched` from its offset on serves them with no first
     /// poll.
-    async fn read(&self, probes: &Probes, runs: &Runs) -> (Vec<PartitionData>, Option<FetchSlot>) {
-        Reader::new(self).read_all(probes, runs).await
+    async fn read(
+        &self,
+        probes: &Probes,
+        watched: &Watched,
+    ) -> (Vec<PartitionData>, Option<FetchSlot>) {
+        Reader::new(self).read_all(probes, watched).await
     }
+}
+
+/// What the record waits did for a waiting Fetch, for the read after its wait.
+#[derive(Debug, Default)]
+struct Watched {
+    /// The records that they read for it. The read serves them with no poll.
+    runs: Runs,
+    /// The partitions, by topic index and partition, that none of them covered when the wait ran
+    /// out. In a cluster, records can be there that the probe does not show, so the read polls.
+    uncovered: HashSet<(usize, u32)>,
 }
 
 /// The records that record waits read for a waiting Fetch, by topic index and partition. See
@@ -788,6 +850,8 @@ impl LeftWrites {
 enum Woke {
     /// Nothing: the first look, for records that a watch saw before the Fetch waited.
     Missed,
+    /// Nothing: a record cut the probes short, and some are left.
+    CutShort,
     /// A record watch saw a record past a partition that the Fetch waits on.
     Seen,
     /// Gateway writes to these topics, each with the time that it ended.
@@ -1145,20 +1209,20 @@ impl<'a> Reader<'a> {
     }
 
     /// One answer per requested partition, in request order, and the slot, if taken. A partition
-    /// with a run in `runs` from its offset on serves its records in place of its first poll.
+    /// with a run in `watched` from its offset on serves its records in place of its first poll.
     ///
     /// The slot bounds the reads that decode and encode records at once, so a read takes one for
     /// kept records too.
     async fn read_all(
         mut self,
         probes: &Probes,
-        runs: &Runs,
+        watched: &Watched,
     ) -> (Vec<PartitionData>, Option<FetchSlot>) {
-        let fetch = self.fetch;
+        let (fetch, runs) = (self.fetch, &watched.runs);
         let positions: Vec<Position> = fetch
             .wanted
             .iter()
-            .map(|want| self.place(want, probes))
+            .map(|want| self.place(want, probes, &watched.uncovered))
             .collect();
         // Decoded only in their turn, so a run past the budget costs nothing.
         let kept: Vec<Option<&Run>> = if runs.is_empty() {
@@ -1242,9 +1306,25 @@ impl<'a> Reader<'a> {
     /// [`UNPLACED_GRACE`], and for one that stalls (see [`PollRecord`]). -1 while this connection
     /// holds the partition at the offset.
     ///
-    /// Past the grace a poll decides a load, so counters that drifted cannot stall a consumer.
-    fn place(&self, want: &Wanted<'_>, probes: &Probes) -> Position {
-        let position = position(want, probes);
+    /// Past the grace a poll decides a load, so counters that drifted cannot stall a consumer. A
+    /// poll also decides whether the consumer of an `uncovered` partition is at the end. See
+    /// [`Watched::uncovered`].
+    fn place(
+        &self,
+        want: &Wanted<'_>,
+        probes: &Probes,
+        uncovered: &HashSet<(usize, u32)>,
+    ) -> Position {
+        let mut position = position(want, probes);
+        if let Position::CaughtUp { at, probe } = position
+            && uncovered.contains(&(at.topic, at.index))
+        {
+            position = Position::Unsure {
+                at,
+                offset: probe.high_watermark,
+                probe,
+            };
+        }
         if let Position::Loading { at, .. } = position
             && self.fetch.loading(want.topic, at.index)
         {
@@ -1467,7 +1547,8 @@ impl<'a> Reader<'a> {
     ///
     /// - Records: serve them. The probe missed them.
     /// - Nothing, and Iggy's commit ends just before `offset`: caught up. A commit that ends at 0
-    ///   needs one more read. See [`Self::written_ends`].
+    ///   is that of an empty partition too, so the probe has to agree. If it does not, an offset of
+    ///   1 needs one more read. See [`Self::written_ends`].
     /// - Nothing else: a probe taken after the poll decides. See [`Self::decide`].
     ///
     /// No poll when nothing that fits could come back and no record is owed. `first` stands in
@@ -1515,7 +1596,7 @@ impl<'a> Reader<'a> {
                 polled.add(page);
                 self.read(want, at, offset, probe, polled, None).await
             }
-            Page::Polled(Ok(page)) if caught_up(offset, page.current_offset) => {
+            Page::Polled(Ok(page)) if caught_up(offset, page.current_offset, probe) => {
                 self.placed(want, at);
                 Read::Done(served(want.partition, offset, Bytes::new()))
             }
@@ -1526,7 +1607,7 @@ impl<'a> Reader<'a> {
                     before: probe,
                     asked,
                 };
-                if offset == 1 && page.current_offset == 0 {
+                if offset == 1 && page.current_offset == 0 && !probe.is_loading() {
                     Read::MaybeExpired(read)
                 } else {
                     Read::Empty(read)
@@ -1971,10 +2052,16 @@ impl PagePoll {
 }
 
 /// Whether an empty poll at `offset` proves the consumer is at the end: Iggy's commit counter,
-/// `current_offset`, ends just before it. A 0 proves nothing, since an empty partition and a failed
-/// read send 0 too.
-const fn caught_up(offset: u64, current_offset: u64) -> bool {
-    current_offset > 0 && current_offset.saturating_add(1) == offset
+/// `current_offset`, ends just before it.
+///
+/// A 0 alone proves nothing, since an empty partition, one with a single record and a failed read
+/// all send it. So `probe`, from before the poll, has to end at `offset` too, and one that loads
+/// shows no end.
+const fn caught_up(offset: u64, current_offset: u64, probe: PartitionProbe) -> bool {
+    if current_offset > 0 {
+        return current_offset.saturating_add(1) == offset;
+    }
+    offset <= 1 && offset == probe.high_watermark && !probe.is_loading()
 }
 
 /// What an empty poll proves.
