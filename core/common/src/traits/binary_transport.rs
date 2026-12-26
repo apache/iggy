@@ -295,6 +295,17 @@ pub trait BinaryTransport {
         Err(IggyError::FeatureUnavailable)
     }
 
+    /// Lets a binary transport invalidate stale cached route counts for other spellings of
+    /// `details` after reading fresh topic details.
+    #[doc(hidden)]
+    fn observe_topic_partition_count(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _details: &crate::TopicDetails,
+    ) {
+    }
+
     /// Route a poll with bounded server wait and response size.
     async fn send_poll_with_response_and_options(
         &self,

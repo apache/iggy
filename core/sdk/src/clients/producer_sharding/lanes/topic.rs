@@ -40,8 +40,22 @@ pub(super) struct TopicLanes {
     refusals: Refusals,
 }
 
-/// What the later batches of a partition fail with, because it takes no write any more.
-pub(super) type Refusals = HashMap<u32, IggyError>;
+/// What the later batches of a partition or later keyed counts fail with, because they take no
+/// write any more.
+#[derive(Default)]
+pub(super) struct Refusals {
+    partitions: HashMap<u32, IggyError>,
+    /// Refusal for keyed batches that saw a later partition count than a keyed write whose
+    /// outcome stayed unknown: `(failed_keyed_count_id, failed_partitions_count, error)`.
+    /// `failed_keyed_count_id == 0` marks a refusal restored after the topic went idle.
+    keyed: Option<(u64, u32, IggyError)>,
+}
+
+impl Refusals {
+    pub(super) fn is_empty(&self) -> bool {
+        self.partitions.is_empty() && self.keyed.is_none()
+    }
+}
 
 /// A write that can start once the worker has a slot for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +132,10 @@ impl Alone {
 }
 
 impl TopicLanes {
-    pub(super) fn with_refusals(refusals: Refusals) -> Self {
+    pub(super) fn with_refusals(mut refusals: Refusals) -> Self {
+        if let Some((failed_id, _, _)) = &mut refusals.keyed {
+            *failed_id = 0;
+        }
         Self {
             refusals,
             ..Self::default()
@@ -202,15 +219,52 @@ impl TopicLanes {
     /// Keeps the batches that can go to another partition away from `partition_id`, and gives the
     /// others `error` as their [`refusal`](Self::refusal).
     pub(super) fn refuse(&mut self, partition_id: u32, error: IggyError) {
-        let _: Option<IggyError> = self.refusals.insert(partition_id, error);
+        let _: Option<IggyError> = self.refusals.partitions.insert(partition_id, error);
+    }
+
+    /// Refuses keyed batches that saw a later partition count than the keyed write currently in
+    /// flight on `partition_id`, because its outcome stayed unknown and a later write for the same
+    /// key on another partition could land before it.
+    pub(super) fn refuse_later_keyed(&mut self, partition_id: u32, error: IggyError) {
+        if let Some(lane) = self.lanes.get(&partition_id)
+            && let LaneState::Writing {
+                target:
+                    SendTarget::Keyed {
+                        partitions_count, ..
+                    },
+                keyed_count: Some(id),
+            } = lane.state
+        {
+            let _: &mut (u64, u32, IggyError) =
+                self.refusals
+                    .keyed
+                    .get_or_insert((id, partitions_count, error));
+        }
     }
 
     /// The error that the batches of `start` fail with instead of a write.
     pub(super) fn refusal(&self, start: Start) -> Option<&IggyError> {
-        match start {
-            Start::Partition(partition_id) => self.refusals.get(&partition_id),
-            Start::Alone => None,
+        let Start::Partition(partition_id) = start else {
+            return None;
+        };
+        if let Some(error) = self.refusals.partitions.get(&partition_id) {
+            return Some(error);
         }
+        if let Some((failed_id, failed_count, error)) = &self.refusals.keyed
+            && let Some(lane) = self.lanes.get(&partition_id)
+            && let LaneState::Writing {
+                target:
+                    SendTarget::Keyed {
+                        partitions_count, ..
+                    },
+                keyed_count: Some(id),
+            } = lane.state
+            && id > *failed_id
+            && (*failed_id > 0 || partitions_count != *failed_count)
+        {
+            return Some(error);
+        }
+        None
     }
 
     /// Frees what the write of `start` held.
@@ -386,7 +440,7 @@ impl TopicLanes {
     /// Whether `partition_id` can take the balanced batches that saw `partitions_count`
     /// partitions. One with a refusal takes them only when all of those partitions have one.
     fn takes_balanced(&self, partition_id: u32, partitions_count: u32) -> bool {
-        let refuses = |id| self.refusals.contains_key(&id);
+        let refuses = |id| self.refusals.partitions.contains_key(&id);
         !refuses(partition_id) || (0..partitions_count).all(refuses)
     }
 

@@ -33,11 +33,12 @@ use iggy_common::{
     ConsumerGroupClientState, ConsumerKind, DiagnosticEvent, EncryptorKind, Identifier, IggyError,
     MessageClient, NonZeroIggyDuration, PollOptions, PolledMessages, PollingKind, PollingStrategy,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout_at};
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
+use crate::driver::{STORE_DEADLINE, with_deadline};
 use membership::Membership;
 use progress::{Progress, in_close};
 use worker::Worker;
@@ -95,15 +96,15 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(10);
 /// - With `OnRead`, the reader reads each partition from its stored offset after a delivery, so
 ///   the server refuses the commit of an older read once the offset moved. A read whose reply is
 ///   lost can still have stored its offset. The reader then abandons its operation, and while it
-///   holds that lost read, a next read that starts past the last delivered message makes it read
-///   the skipped messages again by offset without a commit and hand them over first. Without a
-///   lost read, such a read goes on from where it starts, because the application or another
-///   session stored that offset. Messages that a lost read committed are lost when the reader
-///   cannot read them again: a rebalance moved their partition to another member before that,
-///   the partition no longer holds them, or lasting refusals or a lost history stopped the
-///   partition. The reader then returns one error with their range in [`ReadError::lost`],
-///   then a batch that it holds after the range, and then, for a stopped partition, the error
-///   that stopped it.
+///   holds that lost read, a next read that skips messages makes it read the skipped messages
+///   again by offset without a commit and hand them over first, unless the partition now has a
+///   different owner whose stored progress moved past the lost read's range. Without a lost read,
+///   such a read goes on from where it starts, because the application or another session stored
+///   that offset. Messages that a lost read committed are lost when the reader cannot read them
+///   again: a rebalance moved their partition to another member before that, the partition no
+///   longer holds them, or lasting refusals or a lost history stopped the partition. The reader
+///   then returns one error with their range in [`ReadError::lost`], then a batch that it holds
+///   after the range, and then, for a stopped partition, the error that stopped it.
 /// - Dropping the reader stops its tasks without waiting, and it moves no offset back.
 pub struct PartitionReader {
     config: Arc<Config>,
@@ -125,7 +126,8 @@ pub struct PartitionReader {
 /// stores of one partition go out in order.
 struct Committer {
     stop: Arc<Notify>,
-    task: JoinHandle<()>,
+    drain_deadline: watch::Sender<Option<Instant>>,
+    task: JoinHandle<Result<(), IggyError>>,
 }
 
 /// An error of a read. The reader stays usable after it and retries by itself.
@@ -146,8 +148,12 @@ pub struct ReadError {
     /// messages before it arrive in a batch before this error. `None` for every other error.
     pub skip: Option<PollingStrategy>,
     /// For a message that does not decode: its offset, when its frame decoded and a later step
-    /// failed. `None` when the framing is malformed, so no record can be isolated.
+    /// failed. `None` when decoding stopped before the offset or for any other error.
     pub offset: Option<u64>,
+    /// For an unresolved `OnRead` read whose partition left or stopped before a later read could
+    /// bound the gap: the first offset that may be missing. `None` when unknown or for any other
+    /// error.
+    pub first_missing: Option<u64>,
     /// For a message that does not decode: the record as the reply carried it, its frame
     /// header, payload and user headers before any decryption. For malformed framing, the rest
     /// of the records from where decoding stopped. For an HTTP reply that is not JSON, the
@@ -449,7 +455,7 @@ impl PartitionReader {
     async fn move_to(&self, partition: u32, start: PollingStrategy) -> Result<(), IggyError> {
         let progress = Arc::clone(&self.shared.progress);
         if !self.config.on_read() {
-            let _: u64 = progress.seek(partition, start);
+            let _: Option<u64> = progress.seek(partition, start);
             self.shared.progress.wake.notify_one();
             return Ok(());
         }
@@ -466,12 +472,12 @@ impl PartitionReader {
             return Err(IggyError::PartitionLaneBlocked(partition, operation));
         }
         if !writes {
-            let _: u64 = progress.seek(partition, start);
+            let _: Option<u64> = progress.seek(partition, start);
             return Ok(());
         }
         let start = self.timestamp_as_offset(partition, start).await?;
         if start.kind != PollingKind::Offset {
-            let _: u64 = progress.seek(partition, start);
+            let _: Option<u64> = progress.seek(partition, start);
             return Ok(());
         }
         // A seek to offset 0 deletes the stored offset, and a seek above 0 stores the offset
@@ -486,13 +492,14 @@ impl PartitionReader {
                 })
                 .map(|delivered| delivered.context())
         });
+        let assignment = hold.assignment();
         let Some(before) = start.value.checked_sub(1) else {
             let stored = progress.stored_offset(partition).await?;
             hold.keep_before(stored);
             return hold
                 .finish(async move {
                     progress.delete_stored(partition, stored, context).await?;
-                    let _: u64 = progress.seek(partition, start);
+                    let _: Option<u64> = progress.seek_in(partition, start, assignment);
                     Ok(())
                 })
                 .await;
@@ -504,7 +511,7 @@ impl PartitionReader {
                 Some(_) => progress.store(stored).await?,
                 None => progress.store_offset(partition, before).await?,
             }
-            progress.resume_after(stored, start);
+            progress.resume_after_in(stored, start, assignment);
             Ok(())
         })
         .await
@@ -643,7 +650,7 @@ impl PartitionReader {
         };
         self.count_uncounted();
         if let Some(committer) = self.committer.take() {
-            committer.stop().await;
+            let _: Option<()> = committer.stop().await.ok();
             result = in_close(budget, self.shared.progress.flush_counted()).await;
         }
         // The server refuses a store from a member that left, so the rewind goes first.
@@ -659,18 +666,40 @@ impl PartitionReader {
         }
     }
 
-    /// Under `CommitPolicy::Auto`, stops the store task once its store in flight ends, which ends
-    /// the retries of that store, and stores the latest counted position of each partition. The
-    /// reader stores nothing more after it, also not in [`close`](Self::close). So these are
-    /// stores of the close, with a budget of their own from the start of the flush.
-    pub(crate) async fn flush(&mut self) -> Result<(), IggyError> {
+    /// Under `CommitPolicy::Auto`, stops the store task by `deadline` and stores the latest
+    /// counted position of each partition within `deadline`. The deadline is propagated into the
+    /// driver and background committer so a timed-out store finishes cleanly through
+    /// `abandon_unknown` instead of leaving its partition lane blocked. The reader stores nothing
+    /// more after it, also not in [`close`](Self::close).
+    pub(crate) async fn flush_until(&mut self, deadline: Instant) -> Result<(), IggyError> {
         let Some(committer) = self.committer.take() else {
             return Ok(());
         };
-        let budget = Instant::now() + CLOSE_BUDGET;
+        let budget = deadline.min(Instant::now() + CLOSE_BUDGET);
         self.shared.progress.stop_retries();
-        committer.stop().await;
-        in_close(budget, self.shared.progress.flush_counted()).await
+        let committer_result = committer.stop_by(deadline).await;
+        let (_, drain) = watch::channel(Some(deadline));
+        let flush_result = STORE_DEADLINE
+            .scope(
+                drain,
+                with_deadline(
+                    deadline,
+                    in_close(budget, self.shared.progress.flush_counted()),
+                ),
+            )
+            .await;
+        committer_result.and(flush_result)
+    }
+
+    /// Stops the background store task immediately without running a final flush, used when
+    /// `offset_drain_timeout` is zero. Any in-flight binary store is signalled to stop at once so
+    /// it abandons an uncertain operation cleanly rather than leaving its partition lane blocked.
+    pub(crate) async fn skip_flush(&mut self) {
+        let Some(committer) = self.committer.take() else {
+            return;
+        };
+        self.shared.progress.stop_retries();
+        let _: Option<()> = committer.stop_by(Instant::now()).await.ok();
     }
 
     /// Under `CommitAfter::Processing`, the batch that the application took last counts once
@@ -783,7 +812,9 @@ impl Committer {
     fn spawn(progress: Arc<Progress>, interval: Option<NonZeroIggyDuration>) -> Self {
         let stop = Arc::new(Notify::new());
         let stopped = Arc::clone(&stop);
-        let task = tokio::spawn(async move {
+        let (drain_deadline, drain_rx) = watch::channel(None);
+        let drain_check = drain_rx.clone();
+        let task = tokio::spawn(STORE_DEADLINE.scope(drain_rx, async move {
             let mut ticks = interval.map(|interval| {
                 let period = interval.get_duration();
                 let mut ticks = interval_at(Instant::now() + period, period);
@@ -794,22 +825,42 @@ impl Committer {
                 // A flush after the stop would race the final one.
                 tokio::select! {
                     biased;
-                    () = stopped.notified() => return,
+                    () = stopped.notified() => return Ok(()),
                     () = progress.store_due() => {}
                     () = next_tick(&mut ticks) => {}
                 }
-                // The flush logs each failure, and the next one stores the position again.
-                let _: Option<()> = progress.flush_counted().await.ok();
+                let result = progress.flush_counted().await;
+                if drain_check.borrow().is_some() {
+                    return result;
+                }
             }
-        });
-        Self { stop, task }
+        }));
+        Self {
+            stop,
+            drain_deadline,
+            task,
+        }
     }
 
     /// Lets a flush in flight finish, so its stores never race the final one.
-    async fn stop(mut self) {
+    async fn stop(mut self) -> Result<(), IggyError> {
         self.stop.notify_one();
         // A task that panicked stored what it could, and the final flush stores the rest.
-        let _: Option<()> = (&mut self.task).await.ok();
+        (&mut self.task).await.unwrap_or(Ok(()))
+    }
+
+    /// Signals `deadline` to any in-flight binary store so it ends cleanly and abandons its
+    /// operation instead of being dropped with a retained lane ticket.
+    async fn stop_by(mut self, deadline: Instant) -> Result<(), IggyError> {
+        let _: Option<Instant> = self.drain_deadline.send_replace(Some(deadline));
+        self.stop.notify_one();
+        // Binary stores finish at `deadline` via `STORE_DEADLINE` and run `abandon_unknown`.
+        // The fallback timeout bounds HTTP stores, which retain no operations on the client.
+        match timeout_at(deadline + Duration::from_secs(1), &mut self.task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Ok(()),
+            Err(_) => Err(IggyError::TransientNotCommitted),
+        }
     }
 }
 
@@ -830,6 +881,7 @@ impl ReadError {
             error,
             skip: None,
             offset: None,
+            first_missing: None,
             record: None,
             lost: None,
         }

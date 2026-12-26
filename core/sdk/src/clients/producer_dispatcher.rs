@@ -561,9 +561,9 @@ impl ProducerDispatcher {
             .map_err(|_| IggyError::BackgroundSendBufferOverflow)
     }
 
-    /// Flushes each shard's buffer and stops its worker. Dropping the
-    /// dispatcher instead of calling this silently discards any buffered,
-    /// not-yet-sent messages.
+    /// Flushes each shard's buffer and waits for every worker to stop.
+    /// Dropping the dispatcher instead of awaiting this still routes each
+    /// shard's buffer before its worker stops, without waiting for completion.
     pub async fn shutdown(mut self) {
         if self.closed.swap(true, Ordering::Relaxed) {
             return;

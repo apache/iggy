@@ -165,8 +165,15 @@ pub struct ReadError {
     partition_id: Option<u32>,
     error: Py<PyAny>,
     skip: Option<RustPollingStrategy>,
+    /// For a message that does not decode: its offset, when its frame decoded and a later step
+    /// failed. `None` when decoding stopped before the offset or for any other error.
     #[pyo3(get)]
     offset: Option<u64>,
+    /// For an unresolved `OnRead` read whose partition left or stopped before a later read could
+    /// bound the gap: the first offset that may be missing. `None` when unknown or for any other
+    /// error.
+    #[pyo3(get)]
+    first_missing: Option<u64>,
     record: Option<Bytes>,
     /// Whether the reader stopped the partition after six refusals in a row that a retry does
     /// not change, such as `Unauthorized` (41), or after one `TieredReadFailed` (96). A `seek()`
@@ -290,6 +297,7 @@ fn read_error_value(py: Python<'_>, error: RustReadError) -> PyClassInitializer<
         error: runtime_error_value(py, &error.error),
         skip: error.skip,
         offset: error.offset,
+        first_missing: error.first_missing,
         record: error.record,
         is_lasting_refusal,
         lost: error.lost.map(RangeInclusive::into_inner),
@@ -3093,7 +3101,8 @@ impl IggyClient {
     /// once, and no offset stored. With `CommitPolicy.OnRead()`, the server stores the
     /// offset of the last message as part of the reply. If that reply is lost, the poll raises
     /// `PendingOperationError` of kind `fetch_progress_uncertain`, and every later poll of the
-    /// partition raises it of kind `lane_blocked` until `abandon_operation()` releases it. A
+    /// partition raises it of kind `lane_blocked` until a definitive late binary reply settles
+    /// it or `abandon_operation()` releases it. A
     /// cancelled `OnRead` poll that already sent its request blocks the partition the same way,
     /// so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
     /// with `InvalidConfiguration` (2): a one-shot poll has nothing to count.

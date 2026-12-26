@@ -301,6 +301,15 @@ impl ProducerCore {
             .join(&key, || count_lookup(self.client.clone(), key.clone()));
         let count = lookup.clone().await;
         self.count_lookups.forget(&key, &lookup);
+        if matches!(
+            count,
+            Err(IggyError::StreamIdNotFound(..)
+                | IggyError::StreamNameNotFound(..)
+                | IggyError::TopicIdNotFound(..)
+                | IggyError::TopicNameNotFound(..))
+        ) {
+            self.topic_orders.invalidate(stream, topic);
+        }
         count
     }
 }

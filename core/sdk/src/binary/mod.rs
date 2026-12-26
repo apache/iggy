@@ -44,16 +44,14 @@ macro_rules! impl_binary_client {
             }
 
             async fn disconnect(&self) -> Result<(), iggy_common::IggyError> {
-                self.driver.session().forget();
-                let result = self.driver.session().reset().map(|_| ());
+                let result = self.driver.session().forget_and_reset();
                 self.driver.links().disconnect();
                 result
             }
 
             async fn shutdown(&self) -> Result<(), iggy_common::IggyError> {
                 self.driver.links().shutdown().await;
-                self.driver.session().forget();
-                self.driver.session().reset().map(|_| ())
+                self.driver.session().forget_and_reset()
             }
 
             async fn subscribe_events(
@@ -189,6 +187,16 @@ macro_rules! impl_binary_client {
                 self.driver
                     .count_by_route(stream_id, topic_id, partition_id, deadline)
                     .await
+            }
+
+            fn observe_topic_partition_count(
+                &self,
+                stream_id: &iggy_common::Identifier,
+                topic_id: &iggy_common::Identifier,
+                details: &iggy_common::TopicDetails,
+            ) {
+                self.driver
+                    .observe_partition_count(stream_id, topic_id, details);
             }
 
             fn get_heartbeat_interval(&self) -> iggy_common::NonZeroIggyDuration {

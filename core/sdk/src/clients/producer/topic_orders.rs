@@ -20,11 +20,12 @@
 use super::{ProducerCore, write_retry_pause};
 use crate::client_wrappers::client_wrapper::TopicIdentity;
 use crate::clients::producer_sharding::Destination;
+use crate::driver::ROUTE_IDLE_MAX;
 use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{IdKind, Identifier, IggyError, binary_operation_deadline, with_binary_deadline};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use tokio::time::{sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 
 /// How many names [`LiveTopics`] holds before it drops the ones without a batch.
 const PRUNE_FROM: usize = 64;
@@ -34,13 +35,33 @@ const PRUNE_FROM: usize = 64;
 #[derive(Default)]
 pub(super) struct TopicOrders(Mutex<LiveTopics>);
 
+struct LiveOrder {
+    order: Weak<Destination>,
+    /// Shared group id when two or more spellings (name and number) share this order.
+    /// `None` while only one spelling uses this order, keeping single-spelling claims O(1).
+    shared_group: Option<u64>,
+}
+
+struct SharedOrder {
+    order: Weak<Destination>,
+    members: Vec<Destination>,
+    identity: TopicIdentity,
+    /// When the shared aliases were last verified against the server; `None` once invalidated.
+    verified_at: Option<Instant>,
+    /// Route cache incarnation-change epoch at the time of verification.
+    incarnation_epoch: u64,
+}
+
 #[derive(Default)]
 struct LiveTopics {
     /// Two names of one topic differ in the kind of the stream or of the topic, so a name is
     /// compared only with the names of other kinds.
-    by_kinds: HashMap<(IdKind, IdKind), HashMap<Destination, Weak<Destination>>>,
+    by_kinds: HashMap<(IdKind, IdKind), HashMap<Destination, LiveOrder>>,
+    shared: HashMap<u64, SharedOrder>,
     len: usize,
     prune_at: usize,
+    next_generation: u64,
+    next_group: u64,
 }
 
 /// What the server told about the topics of some names, `None` for a name without a topic.
@@ -65,7 +86,14 @@ impl ProducerCore {
         topic: &Arc<Identifier>,
     ) -> Result<Arc<Destination>, IggyError> {
         let name = self.requested_topic(stream, topic).await?;
-        let mut ask = match self.topic_orders.claim(&name, &Identities::new()) {
+        if let Some(order) = self.topic_orders.claim_unshared(&name) {
+            return Ok(order);
+        }
+        let incarnation_epoch = self.route_incarnation_changes().await?;
+        let mut ask = match self
+            .topic_orders
+            .claim(&name, &Identities::new(), incarnation_epoch)
+        {
             Claim::Order(order) => return Ok(order),
             Claim::Ask(names) => names,
         };
@@ -86,7 +114,8 @@ impl ProducerCore {
                         .await
                         .is_err(),
                 };
-                ask = match self.topic_orders.claim(&name, &identities) {
+                let current_epoch = self.route_incarnation_changes().await.unwrap_or(0);
+                ask = match self.topic_orders.claim(&name, &identities, current_epoch) {
                     Claim::Order(order) => return Ok(order),
                     Claim::Ask(names) => names,
                 };
@@ -99,6 +128,12 @@ impl ProducerCore {
             }
         })
         .await
+    }
+
+    async fn route_incarnation_changes(&self) -> Result<u64, IggyError> {
+        crate::clients::with_client!(self, client => {
+            Ok::<_, IggyError>(client.route_incarnation_changes().await)
+        })
     }
 
     /// `stream` and `topic` as the server reads them from a request. It takes a number in an HTTP
@@ -134,6 +169,9 @@ impl ProducerCore {
         for (name, identity) in answers {
             match identity {
                 Ok(identity) => {
+                    if identity.is_none() {
+                        self.topic_orders.invalidate(&name.stream, &name.topic);
+                    }
                     let _: Option<Option<TopicIdentity>> = identities.insert(name, identity);
                 }
                 Err(error) => failure = Some(error),
@@ -149,26 +187,59 @@ impl TopicOrders {
         self.live().order(name)
     }
 
-    /// The order of `name`, once `identities` tells every name apart that could mean its topic.
-    fn claim(&self, name: &Destination, identities: &Identities) -> Claim {
+    /// Drops the cached verification of any shared order referencing `(stream, topic)` so the
+    /// next claim re-verifies its aliases against the server.
+    pub(super) fn invalidate(&self, stream: &Identifier, topic: &Identifier) {
         let mut live = self.live();
-        if let Some(order) = live.order(name) {
-            return Claim::Order(order);
-        }
+        live.shared.retain(|_, shared| {
+            if shared.order.strong_count() == 0 {
+                return false;
+            }
+            if shared
+                .members
+                .iter()
+                .any(|member| member.stream.as_ref() == stream && member.topic.as_ref() == topic)
+            {
+                shared.verified_at = None;
+            }
+            true
+        });
+    }
+
+    /// O(1) fast path for a live order that is not shared with another spelling.
+    fn claim_unshared(&self, name: &Destination) -> Option<Arc<Destination>> {
+        let live = self.live();
+        let order = live
+            .by_kinds
+            .get(&kinds(name))
+            .and_then(|orders| orders.get(name))
+            .filter(|entry| entry.shared_group.is_none())
+            .and_then(|entry| entry.order.upgrade());
+        drop(live);
+        order
+    }
+
+    /// The order of `name`, once `identities` tells every name apart that could mean its topic.
+    fn claim(&self, name: &Destination, identities: &Identities, incarnation_epoch: u64) -> Claim {
+        let mut live = self.live();
         let own = identities.get(name).copied();
+        let existing = match live.check_existing(name, identities, incarnation_epoch) {
+            ExistingCheck::Resolved(claim) => return claim,
+            ExistingCheck::Proceed(existing) => existing,
+        };
         let mut ask = Vec::new();
         let mut undecided = false;
-        let mut same_topic = None;
-        for (other, order) in live.other_kinds(name) {
+        let mut same_topic: Option<(Arc<Destination>, Destination, TopicIdentity)> = None;
+        for (other, entry) in live.other_kinds(name) {
             if !may_mean_one_topic(name, other) {
                 continue;
             }
-            let Some(order) = order.upgrade() else {
+            let Some(order) = entry.order.upgrade() else {
                 continue;
             };
             match (own, identities.get(other).copied()) {
-                (Some(Some(own)), Some(Some(identity))) if own == identity => {
-                    same_topic = Some(order);
+                (Some(Some(own_id)), Some(Some(identity))) if own_id == identity => {
+                    same_topic = Some((order, other.clone(), identity));
                     break;
                 }
                 (Some(_), Some(_)) | (Some(None), None) | (None, Some(None)) => {}
@@ -186,8 +257,18 @@ impl TopicOrders {
             }
             return Claim::Ask(ask);
         }
-        let order = same_topic.unwrap_or_else(|| Arc::new(name.clone()));
-        live.insert(name.clone(), &order);
+        let (order, shared_group) = if let Some((order, other, identity)) = same_topic {
+            let group_id = live.share_order(&order, &other, name, identity, incarnation_epoch);
+            (order, Some(group_id))
+        } else {
+            let mut fresh = name.clone();
+            if existing.is_some() {
+                live.next_generation = live.next_generation.saturating_add(1);
+                fresh.generation = live.next_generation;
+            }
+            (Arc::new(fresh), None)
+        };
+        live.insert(name.clone(), &order, shared_group);
         drop(live);
         Claim::Order(order)
     }
@@ -197,15 +278,90 @@ impl TopicOrders {
     }
 }
 
+enum ExistingCheck {
+    Resolved(Claim),
+    Proceed(Option<Arc<Destination>>),
+}
+
 impl LiveTopics {
-    fn order(&self, name: &Destination) -> Option<Arc<Destination>> {
-        self.by_kinds.get(&kinds(name))?.get(name)?.upgrade()
+    fn check_existing(
+        &mut self,
+        name: &Destination,
+        identities: &Identities,
+        incarnation_epoch: u64,
+    ) -> ExistingCheck {
+        let own = identities.get(name).copied();
+        let Some((order, shared_group)) = self
+            .entry(name)
+            .and_then(|entry| Some((entry.order.upgrade()?, entry.shared_group)))
+        else {
+            return ExistingCheck::Proceed(None);
+        };
+        let Some(group_id) = shared_group else {
+            return ExistingCheck::Resolved(Claim::Order(order));
+        };
+        let alias = self
+            .shared
+            .get(&group_id)
+            .and_then(|shared| {
+                shared.members.iter().find(|other| {
+                    *other != name
+                        && may_mean_one_topic(name, other)
+                        && self
+                            .entry(other)
+                            .is_some_and(|entry| entry.order.as_ptr() == Arc::as_ptr(&order))
+                })
+            })
+            .cloned();
+        let Some(alias) = alias else {
+            if let Some(entry) = self.entry_mut(name) {
+                entry.shared_group = None;
+            }
+            let _: Option<SharedOrder> = self.shared.remove(&group_id);
+            return ExistingCheck::Resolved(Claim::Order(order));
+        };
+        let cached_valid = self.shared.get(&group_id).is_some_and(|shared| {
+            shared.incarnation_epoch == incarnation_epoch
+                && shared
+                    .verified_at
+                    .is_some_and(|verified_at| verified_at.elapsed() < ROUTE_IDLE_MAX)
+        });
+        if cached_valid {
+            return ExistingCheck::Resolved(Claim::Order(order));
+        }
+        if identities.is_empty() {
+            return ExistingCheck::Resolved(Claim::Ask(vec![alias, name.clone()]));
+        }
+        if let Some(Some(identity)) = own
+            && identities.get(&alias) == Some(&Some(identity))
+        {
+            if let Some(shared) = self.shared.get_mut(&group_id) {
+                shared.identity = identity;
+                shared.verified_at = Some(Instant::now());
+                shared.incarnation_epoch = incarnation_epoch;
+            }
+            return ExistingCheck::Resolved(Claim::Order(order));
+        }
+        if let Some(shared) = self.shared.get_mut(&group_id) {
+            shared.members.retain(|member| member != name);
+            shared.verified_at = None;
+        }
+        ExistingCheck::Proceed(Some(order))
     }
 
-    fn other_kinds(
-        &self,
-        name: &Destination,
-    ) -> impl Iterator<Item = (&Destination, &Weak<Destination>)> {
+    fn entry(&self, name: &Destination) -> Option<&LiveOrder> {
+        self.by_kinds.get(&kinds(name))?.get(name)
+    }
+
+    fn entry_mut(&mut self, name: &Destination) -> Option<&mut LiveOrder> {
+        self.by_kinds.get_mut(&kinds(name))?.get_mut(name)
+    }
+
+    fn order(&self, name: &Destination) -> Option<Arc<Destination>> {
+        self.entry(name)?.order.upgrade()
+    }
+
+    fn other_kinds(&self, name: &Destination) -> impl Iterator<Item = (&Destination, &LiveOrder)> {
         let own = kinds(name);
         self.by_kinds
             .iter()
@@ -213,19 +369,62 @@ impl LiveTopics {
             .flat_map(|(_, orders)| orders)
     }
 
-    fn insert(&mut self, name: Destination, order: &Arc<Destination>) {
+    fn share_order(
+        &mut self,
+        order: &Arc<Destination>,
+        other: &Destination,
+        name: &Destination,
+        identity: TopicIdentity,
+        incarnation_epoch: u64,
+    ) -> u64 {
+        let existing_group = self.entry(other).and_then(|entry| entry.shared_group);
+        if let Some(group_id) = existing_group
+            && let Some(shared) = self.shared.get_mut(&group_id)
+        {
+            if !shared.members.iter().any(|member| member == name) {
+                shared.members.push(name.clone());
+            }
+            shared.identity = identity;
+            shared.verified_at = Some(Instant::now());
+            shared.incarnation_epoch = incarnation_epoch;
+            group_id
+        } else {
+            self.next_group = self.next_group.saturating_add(1);
+            let group_id = self.next_group;
+            let _: Option<SharedOrder> = self.shared.insert(
+                group_id,
+                SharedOrder {
+                    order: Arc::downgrade(order),
+                    members: vec![other.clone(), name.clone()],
+                    identity,
+                    verified_at: Some(Instant::now()),
+                    incarnation_epoch,
+                },
+            );
+            if let Some(other_entry) = self.entry_mut(other) {
+                other_entry.shared_group = Some(group_id);
+            }
+            group_id
+        }
+    }
+
+    fn insert(&mut self, name: Destination, order: &Arc<Destination>, shared_group: Option<u64>) {
         if self.len >= self.prune_at.max(PRUNE_FROM) {
             for orders in self.by_kinds.values_mut() {
-                orders.retain(|_, held| held.strong_count() > 0);
+                orders.retain(|_, held| held.order.strong_count() > 0);
             }
+            self.shared
+                .retain(|_, shared| shared.order.strong_count() > 0);
             self.len = self.by_kinds.values().map(HashMap::len).sum();
             self.prune_at = self.len.saturating_mul(2);
         }
-        let replaced = self
-            .by_kinds
-            .entry(kinds(&name))
-            .or_default()
-            .insert(name, Arc::downgrade(order));
+        let replaced = self.by_kinds.entry(kinds(&name)).or_default().insert(
+            name,
+            LiveOrder {
+                order: Arc::downgrade(order),
+                shared_group,
+            },
+        );
         if replaced.is_none() {
             self.len += 1;
         }
@@ -265,10 +464,7 @@ mod tests {
     use super::*;
 
     fn name(stream: &Identifier, topic: &Identifier) -> Destination {
-        Destination {
-            stream: Arc::new(stream.clone()),
-            topic: Arc::new(topic.clone()),
-        }
+        Destination::new(Arc::new(stream.clone()), Arc::new(topic.clone()))
     }
 
     fn named(value: &str) -> Identifier {
@@ -322,11 +518,35 @@ mod tests {
         let orders = TopicOrders::default();
         let by_name = name(&named("stream"), &named("topic"));
         let by_number = name(&named("stream"), &numeric(1));
-        let _live = order(orders.claim(&by_name, &Identities::new()));
+        let _live = order(orders.claim(&by_name, &Identities::new(), 0));
 
-        let names = asked(orders.claim(&by_number, &Identities::new()));
+        let names = asked(orders.claim(&by_number, &Identities::new(), 0));
 
         assert_eq!(names, [by_name, by_number]);
+    }
+
+    #[test]
+    fn given_a_shared_order_when_rechecking_should_ask_only_for_the_shared_aliases() {
+        let orders = TopicOrders::default();
+        let by_name = name(&named("stream"), &named("topic"));
+        let by_number = name(&named("stream"), &numeric(1));
+        let other = name(&named("stream"), &numeric(2));
+        let _first = order(orders.claim(&by_number, &Identities::new(), 0));
+        let _other = order(orders.claim(&other, &Identities::new(), 0));
+        let same = Some(TopicIdentity::Incarnation(7));
+        let identities = Identities::from([(by_name.clone(), same), (by_number.clone(), same)]);
+        let shared = order(orders.claim(&by_name, &identities, 0));
+        // Cached verification serves without re-asking while fresh and unchanged.
+        assert!(Arc::ptr_eq(
+            &order(orders.claim(&by_name, &Identities::new(), 0)),
+            &shared
+        ));
+        // Invalidation asks only for the shared aliases, not unrelated live topics.
+        orders.invalidate(&by_name.stream, &by_name.topic);
+        assert_eq!(
+            asked(orders.claim(&by_name, &Identities::new(), 0)),
+            [by_number, by_name]
+        );
     }
 
     #[test]
@@ -334,15 +554,25 @@ mod tests {
         let orders = TopicOrders::default();
         let by_name = name(&named("stream"), &named("topic"));
         let by_number = name(&numeric(1), &numeric(1));
-        let live = order(orders.claim(&by_name, &Identities::new()));
+        let live = order(orders.claim(&by_name, &Identities::new(), 0));
         let one_topic = Some(TopicIdentity::Incarnation(7));
-        let identities = Identities::from([(by_name, one_topic), (by_number.clone(), one_topic)]);
+        let identities =
+            Identities::from([(by_name.clone(), one_topic), (by_number.clone(), one_topic)]);
 
-        let shared = order(orders.claim(&by_number, &identities));
+        let shared = order(orders.claim(&by_number, &identities, 0));
 
         assert!(Arc::ptr_eq(&shared, &live));
         assert!(Arc::ptr_eq(
-            &order(orders.claim(&by_number, &Identities::new())),
+            &order(orders.claim(&by_number, &Identities::new(), 0)),
+            &live
+        ));
+        // An incarnation change epoch bump triggers re-verification.
+        assert_eq!(
+            asked(orders.claim(&by_number, &Identities::new(), 1)),
+            [by_name, by_number.clone()]
+        );
+        assert!(Arc::ptr_eq(
+            &order(orders.claim(&by_number, &identities, 1)),
             &live
         ));
     }
@@ -352,14 +582,14 @@ mod tests {
         let orders = TopicOrders::default();
         let by_name = name(&named("stream"), &named("topic"));
         let by_number = name(&named("stream"), &numeric(2));
-        let live = order(orders.claim(&by_name, &Identities::new()));
+        let live = order(orders.claim(&by_name, &Identities::new(), 0));
         for other in [Some(TopicIdentity::Incarnation(8)), None] {
             let identities = Identities::from([
                 (by_name.clone(), Some(TopicIdentity::Incarnation(7))),
                 (by_number.clone(), other),
             ]);
 
-            let own = order(orders.claim(&by_number, &identities));
+            let own = order(orders.claim(&by_number, &identities, 0));
 
             assert!(!Arc::ptr_eq(&own, &live));
         }
@@ -369,13 +599,21 @@ mod tests {
     fn given_names_that_cannot_mean_one_topic_when_both_are_live_should_not_ask() {
         let orders = TopicOrders::default();
         let _live = [
-            order(orders.claim(&name(&named("stream"), &named("topic")), &Identities::new())),
-            order(orders.claim(&name(&named("stream"), &named("other")), &Identities::new())),
+            order(orders.claim(
+                &name(&named("stream"), &named("topic")),
+                &Identities::new(),
+                0,
+            )),
+            order(orders.claim(
+                &name(&named("stream"), &named("other")),
+                &Identities::new(),
+                0,
+            )),
         ];
 
         // The stream differs, and both name it.
         let _other_stream =
-            order(orders.claim(&name(&named("second"), &numeric(1)), &Identities::new()));
+            order(orders.claim(&name(&named("second"), &numeric(1)), &Identities::new(), 0));
     }
 
     #[test]
@@ -384,9 +622,10 @@ mod tests {
         drop(order(orders.claim(
             &name(&named("stream"), &named("topic")),
             &Identities::new(),
+            0,
         )));
 
-        let _own = order(orders.claim(&name(&named("stream"), &numeric(1)), &Identities::new()));
+        let _own = order(orders.claim(&name(&named("stream"), &numeric(1)), &Identities::new(), 0));
     }
 
     #[test]
@@ -396,6 +635,7 @@ mod tests {
             drop(order(orders.claim(
                 &name(&numeric(1), &numeric(number)),
                 &Identities::new(),
+                0,
             )));
         }
 

@@ -271,6 +271,19 @@ impl ClientWrapper {
         }
     }
 
+    /// Monotonic count of topic incarnation changes observed in the binary route cache.
+    pub(crate) async fn route_incarnation_changes(&self) -> u64 {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(client.client.read().await.route_incarnation_changes()).await
+            }
+            Self::Http(_) => 0,
+            Self::Tcp(client) => client.driver.incarnation_changes(),
+            Self::Quic(client) => client.driver.incarnation_changes(),
+            Self::WebSocket(client) => client.driver.incarnation_changes(),
+        }
+    }
+
     /// What the cached routes of the topic tell a send with `partitioning` about the partition
     /// count, without a request. HTTP has no routes, and its server picks the partition, so there
     /// it is [`IggyError::FeatureUnavailable`].

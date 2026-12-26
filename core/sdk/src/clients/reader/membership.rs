@@ -41,6 +41,8 @@ pub struct Membership {
     /// Only `IggyConsumer` creates a missing group.
     create: bool,
     joined: AtomicBool,
+    /// Set by `leave`, so a late-scheduled join task never rejoins or recreates a deleted group.
+    closed: AtomicBool,
     /// Runs around each join after the first one.
     rejoin_check: OnceLock<RejoinCheck>,
     joined_before: AtomicBool,
@@ -65,6 +67,7 @@ impl Membership {
             group,
             create,
             joined: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             rejoin_check: OnceLock::new(),
             joined_before: AtomicBool::new(false),
             forgets: AtomicU64::new(0),
@@ -93,11 +96,17 @@ impl Membership {
     /// outcome is abandoned at once: the next join looks the group up and joins again, which
     /// changes nothing when the lost one landed.
     pub(crate) async fn join(&self) -> Result<(), IggyError> {
+        if self.closed.load(ORDERING) {
+            return Err(IggyError::ClientShutdown);
+        }
         if self.joined.load(ORDERING) {
             return Ok(());
         }
         let forgets = self.forgets.load(ORDERING);
         let _turn = self.turn.lock().await;
+        if self.closed.load(ORDERING) {
+            return Err(IggyError::ClientShutdown);
+        }
         let check = self
             .rejoin_check
             .get()
@@ -183,6 +192,7 @@ impl Membership {
     /// session that joined can still hold the member. It abandons a leave with an unknown
     /// outcome, as a join does.
     pub(crate) async fn leave(&self) {
+        self.closed.store(true, ORDERING);
         self.joined.store(false, ORDERING);
         let _turn = self.turn.lock().await;
         self.leave_group().await;

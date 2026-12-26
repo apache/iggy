@@ -29,15 +29,15 @@ use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
     ConnectionString, ConnectionStringUtils, ConsumerGroupClientState, DecodeError,
     DeferredPollOptions, DiagnosticEvent, HttpConnectionStringOptions, HttpMethod, Identifier,
-    IdentityInfo, PartitionContext, PollMessages, PolledMessages, PollingKind, TransportProtocol,
-    UndecodedRecord, validate_api_url,
+    IdentityInfo, PartitionContext, PollMessages, PolledMessages, PollingKind,
+    SendMessagesResponse, TransportProtocol, UndecodedRecord, validate_api_url,
 };
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, RequestBuilder};
 use reqwest_retry::{
-    DefaultRetryableStrategy, RetryTransientMiddleware, Retryable, RetryableStrategy,
-    policies::ExponentialBackoff,
+    DefaultRetryableStrategy, RetryDecision, RetryPolicy, RetryTransientMiddleware, Retryable,
+    RetryableStrategy, policies::ExponentialBackoff,
 };
 use reqwest_tracing::{SpanBackendWithUrl, TracingMiddleware};
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,63 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::{Instant, sleep, timeout_at};
+
+#[derive(Clone, Copy, Default)]
+enum WriteState {
+    #[default]
+    Unsent,
+    InFlight,
+    Committed,
+    Cancelled,
+}
+
+tokio::task_local! {
+    static HTTP_WRITE: Arc<Mutex<WriteState>>;
+}
+
+/// Runs an HTTP message write under `deadline`, tracking whether the request body has left the
+/// client so expiry before the send yields `TransientNotAccepted`, expiry after the send yields
+/// `TransientNotCommitted`, and expiry after a 2xx response succeeds without confirmations.
+pub(crate) async fn track_http_write(
+    send: impl Future<Output = Result<SendMessagesResponse, IggyError>>,
+    deadline: impl Future<Output = ()>,
+) -> Result<SendMessagesResponse, IggyError> {
+    let state = Arc::<Mutex<WriteState>>::default();
+    tokio::select! {
+        biased;
+        result = HTTP_WRITE.scope(Arc::clone(&state), send) => result,
+        () = deadline => {
+            let previous = std::mem::replace(&mut *state.lock().unwrap_or_else(PoisonError::into_inner), WriteState::Cancelled);
+            match previous {
+                WriteState::Committed => Ok(crate::clients::producer::no_confirmations()),
+                WriteState::InFlight => Err(IggyError::TransientNotCommitted),
+                WriteState::Unsent | WriteState::Cancelled => Err(IggyError::TransientNotAccepted),
+            }
+        }
+    }
+}
+
+fn with_json_body(request: RequestBuilder, body: Bytes) -> RequestBuilder {
+    let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let Ok(state) = HTTP_WRITE.try_with(Arc::clone) else {
+        return request.body(body);
+    };
+    let length = body.len();
+    let stream = futures::stream::once(async move {
+        let mut current = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*current, WriteState::Cancelled) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
+        *current = WriteState::InFlight;
+        drop(current);
+        Ok(body)
+    });
+    request
+        .header(CONTENT_LENGTH, length)
+        .body(reqwest::Body::wrap_stream(stream))
+}
 
 /// The first pause before a request refused with [`IggyError::LifecycleBusy`] or
 /// [`IggyError::FreeSpaceReserveReached`] is sent again.
@@ -670,11 +725,7 @@ impl HttpClient {
             method,
             url,
             true,
-            |request| {
-                request
-                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-                    .body(body.clone())
-            },
+            |request| with_json_body(request, body.clone()),
             Self::handle_response,
             deadline,
         )
@@ -714,19 +765,33 @@ impl HttpClient {
         R: Future<Output = Result<Response, IggyError>> + Send,
     {
         let outcome_unknown = Arc::new(AtomicBool::new(false));
-        let client = self.retrying_client(may_commit, &outcome_unknown);
+        let in_flight = may_commit
+            .then(|| HTTP_WRITE.try_with(Arc::clone).ok())
+            .flatten();
+        let client = if in_flight.is_some() {
+            ClientBuilder::new(self.client.clone())
+                .with(TracingMiddleware::<SpanBackendWithUrl>::new())
+                .build()
+        } else {
+            self.retrying_client(may_commit, &outcome_unknown)
+        };
         let mut pause = REFUSAL_RETRY_INTERVAL;
         loop {
-            // The token is copied into the request, so no pause or slow reply holds its lock.
-            let request = {
-                let token = self.access_token.read().await;
-                decorate(
-                    client
-                        .request(method.clone(), url.clone())
-                        .bearer_auth(token.as_str()),
-                )
+            let response = if let Some(flag) = &in_flight {
+                self.send_tracked_write(&client, &method, &url, &decorate, &outcome_unknown, flag)
+                    .await
+            } else {
+                // The token is copied into the request, so no pause or slow reply holds its lock.
+                let request = {
+                    let token = self.access_token.read().await;
+                    decorate(
+                        client
+                            .request(method.clone(), url.clone())
+                            .bearer_auth(token.as_str()),
+                    )
+                };
+                request.send().await
             };
-            let response = request.send().await;
             // The middleware stops at such an attempt, so it was the last one.
             if outcome_unknown.load(Ordering::Relaxed) {
                 return Err(IggyError::TransientNotCommitted);
@@ -738,6 +803,9 @@ impl HttpClient {
                 let body = refusal_body(response, deadline).await;
                 if !body.as_deref().is_some_and(is_free_space_refusal) {
                     return Err(IggyError::TransientNotCommitted);
+                }
+                if let Some(flag) = &in_flight {
+                    *flag.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
                 }
                 IggyError::FreeSpaceReserveReached
             } else {
@@ -762,6 +830,62 @@ impl HttpClient {
                 return Err(error);
             }
             pause = (pause * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
+        }
+    }
+
+    /// Executes a committing HTTP write with the same retry policy and safety strategy as
+    /// [`Self::retrying_client`], resetting `state` to [`WriteState::Unsent`] while sleeping
+    /// between retries that proved nothing reached the server.
+    async fn send_tracked_write<F>(
+        &self,
+        client: &ClientWithMiddleware,
+        method: &Method,
+        url: &Url,
+        decorate: &F,
+        outcome_unknown: &Arc<AtomicBool>,
+        state: &Mutex<WriteState>,
+    ) -> Result<Response, reqwest_middleware::Error>
+    where
+        F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
+    {
+        let strategy = SafeResends {
+            may_commit: true,
+            outcome_unknown: Arc::clone(outcome_unknown),
+        };
+        let mut past_retries = 0_u32;
+        loop {
+            let request = {
+                let token = self.access_token.read().await;
+                decorate(
+                    client
+                        .request(method.clone(), url.clone())
+                        .bearer_auth(token.as_str()),
+                )
+            };
+            let result = request.send().await;
+            let is_507 = result
+                .as_ref()
+                .is_ok_and(|response| response.status() == StatusCode::INSUFFICIENT_STORAGE);
+            if result
+                .as_ref()
+                .is_ok_and(|response| response.status().is_success())
+            {
+                *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Committed;
+            } else if !is_507 && !may_have_committed(&result) {
+                *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
+            }
+            if !matches!(strategy.handle(&result), Some(Retryable::Transient)) {
+                return result;
+            }
+            let now = SystemTime::now();
+            match self.retry_policy.should_retry(now, past_retries) {
+                RetryDecision::Retry { execute_after } => {
+                    let wait = execute_after.duration_since(now).unwrap_or_default();
+                    sleep(wait).await;
+                    past_retries = past_retries.saturating_add(1);
+                }
+                RetryDecision::DoNotRetry => return result,
+            }
         }
     }
 

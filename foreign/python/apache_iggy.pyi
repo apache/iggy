@@ -4261,7 +4261,8 @@ class IggyClient:
         once, and no offset stored. With `CommitPolicy.OnRead()`, the server stores the
         offset of the last message as part of the reply. If that reply is lost, the poll raises
         `PendingOperationError` of kind `fetch_progress_uncertain`, and every later poll of the
-        partition raises it of kind `lane_blocked` until `abandon_operation()` releases it. A
+        partition raises it of kind `lane_blocked` until a definitive late binary reply settles
+        it or `abandon_operation()` releases it. A
         cancelled `OnRead` poll that already sent its request blocks the partition the same way,
         so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
         with `InvalidConfiguration` (2): a one-shot poll has nothing to count.
@@ -4646,12 +4647,13 @@ class IggyConsumer:
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""
         Shuts the consumer down. Under `CommitPolicy.Auto` it stores the latest counted position
-        of each partition first, then it closes the reader and leaves the consumer group. With
-        `CommitPolicy.OnRead()`, it moves the offset back to the last yielded message, which a
-        dropped consumer does not do.
+        of each partition first within `offset_drain_timeout` (zero skips that wait), then it
+        closes the reader and leaves the consumer group. With `CommitPolicy.OnRead()`, it moves
+        the offset back to the last yielded message, which a dropped consumer does not do.
         It ends a parked iteration at once, which then raises `StopAsyncIteration`, and it waits
         for a running `consume_messages()` to end. Repeated calls are safe.
-        Raises `IggyError` for the first failed store of the `OnRead` close, or else
+        Raises `IggyError` for a failed auto-commit drain store (with a non-zero
+        `offset_drain_timeout`) or the first failed store of the `OnRead` close, or else
         `PendingOperationError` for a partition with an unknown outcome: abandon its operation
         before another consumer reads the partition. Raises `RuntimeError` in a
         `consume_messages()` callback of this consumer, because the run waits for the callback:
@@ -7008,7 +7010,18 @@ class ReadError(IggyError):
         The partition of the error, or `None` for an error of the whole reader.
         """
     @property
-    def offset(self) -> builtins.int | None: ...
+    def offset(self) -> builtins.int | None:
+        r"""
+        For a message that does not decode: its offset, when its frame decoded and a later step
+        failed. `None` when decoding stopped before the offset or for any other error.
+        """
+    @property
+    def first_missing(self) -> builtins.int | None:
+        r"""
+        For an unresolved `OnRead` read whose partition left or stopped before a later read could
+        bound the gap: the first offset that may be missing. `None` when unknown or for any other
+        error.
+        """
     @property
     def is_lasting_refusal(self) -> builtins.bool:
         r"""

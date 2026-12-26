@@ -183,7 +183,8 @@ fn looked_up(worker: &Worker, partition: u32, stored: Result<bool, IggyError>) -
         epoch: worker.epoch,
         partition,
         generation: worker.generation(partition),
-        stored,
+        verify_seq: None,
+        stored: stored.map(|found| found.then_some(0)),
     })
 }
 

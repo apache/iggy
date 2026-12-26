@@ -410,7 +410,12 @@ async fn given_a_store_in_flight_when_the_close_or_the_flush_is_dropped_should_e
         let dropped = if close {
             timeout(CANCEL_AFTER, fed.reader.close()).await.is_err()
         } else {
-            timeout(CANCEL_AFTER, fed.reader.flush()).await.is_err()
+            timeout(
+                CANCEL_AFTER,
+                fed.reader.flush_until(Instant::now() + CLOSE_BUDGET),
+            )
+            .await
+            .is_err()
         };
         sleep(CANCEL_AFTER).await;
 
@@ -444,7 +449,7 @@ async fn given_a_due_store_when_the_store_task_stops_should_start_no_flush() {
             1,
             true,
         );
-        committer.stop().await;
+        committer.stop().await.unwrap();
     }
 
     assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
@@ -892,15 +897,14 @@ async fn given_undelivered_batches_of_two_histories_when_closing_should_rewind_e
 const JOIN_OP: u64 = 5;
 
 /// A session change installs the owner again under a higher generation, so a seek before the
-/// first delivery of the new session names owner 0. The server binds owner 0 only under a
-/// metadata op at or after the installation.
+/// first delivery of the new session probes the installed owner and stores under it.
 #[tokio::test]
-async fn given_a_session_change_when_seeking_before_the_first_new_delivery_should_store_under_owner_0_at_the_session_watermark()
+async fn given_a_session_change_when_seeking_before_the_first_new_delivery_should_store_under_the_installed_owner_at_the_session_watermark()
  {
     let (sought, stores) = seek_after_a_session_change(CONTEXT.incarnation).await;
 
     sought.unwrap();
-    assert_eq!(stores, [(CONTEXT.incarnation, 0, JOIN_OP)]);
+    assert_eq!(stores, [(CONTEXT.incarnation, 2, JOIN_OP)]);
 }
 
 /// The history of the route must not take the place of the history of the delivered message,
@@ -944,11 +948,17 @@ async fn seek_after_a_session_change(
         )
         .await
         .unwrap();
-    cluster.install_owner(PartitionContext {
+    let installed = PartitionContext {
         incarnation: history,
         owner_generation: INSTALLED_OWNER,
         metadata_op: JOIN_OP,
-    });
+    };
+    cluster.install_owner(installed);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], installed)],
+    );
     // A route read after the join carries at least its op.
     if let Some(route) = cluster.route.lock().unwrap().as_mut() {
         (route.incarnation, route.metadata_op) = (history, JOIN_OP);
@@ -1670,7 +1680,7 @@ async fn given_auto_commit_when_a_store_of_the_last_flush_is_refused_as_not_owne
         [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
     );
 
-    let flushed = fed.reader.flush().await;
+    let flushed = fed.reader.flush_until(Instant::now() + CLOSE_BUDGET).await;
 
     assert_eq!(flushed, Ok(()));
     assert_eq!(
@@ -1950,6 +1960,7 @@ async fn given_a_message_that_does_not_decode_when_reading_should_return_its_pre
             error: IggyError::CannotDecryptData,
             skip: Some(skip),
             offset: None,
+            first_missing: None,
             record: None,
             lost: None,
         },
@@ -2352,3 +2363,5 @@ fn histories(cluster: &FakeCluster, code: u32) -> Vec<(u64, u64)> {
 fn history(context: PartitionContext) -> (u64, u64) {
     (context.incarnation, context.owner_generation)
 }
+
+mod ownership;

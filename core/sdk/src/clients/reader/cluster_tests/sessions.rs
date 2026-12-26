@@ -265,3 +265,23 @@ async fn publish(reader: &PartitionReader, events: &[DiagnosticEvent]) {
         client.publish_event(*event).await;
     }
 }
+
+#[tokio::test]
+async fn given_a_left_membership_when_join_runs_afterwards_should_send_no_request() {
+    let (client, cluster) = connect_to_three_replicas().await;
+    let membership = crate::clients::reader::membership::Membership::new(
+        IggyRwLock::new(ClientWrapper::Tcp(client)),
+        Arc::new(identifier(STREAM_ID)),
+        Arc::new(identifier(TOPIC_ID)),
+        Identifier::named("recreated-group").unwrap(),
+        true,
+    );
+
+    membership.leave().await;
+    let joined = membership.join().await;
+
+    assert_eq!(joined, Err(IggyError::ClientShutdown));
+    assert_eq!(cluster.count(GET_CONSUMER_GROUP_CODE), 0);
+    assert_eq!(cluster.count(CREATE_CONSUMER_GROUP_CODE), 0);
+    assert_eq!(cluster.count(JOIN_CONSUMER_GROUP_CODE), 0);
+}

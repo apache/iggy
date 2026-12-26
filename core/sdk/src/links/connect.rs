@@ -21,9 +21,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex as StdMutex, PoisonError};
-use tokio::sync::Notify;
+use std::sync::{Mutex as StdMutex, MutexGuard, PoisonError};
+use tokio::sync::watch;
 
 /// Bound on all the name lookups that match one link to a replica.
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -181,98 +180,103 @@ pub const fn accepts_state(
     }
 }
 
+#[derive(Debug, Default)]
+enum ConnectState {
+    #[default]
+    Idle,
+    Active(watch::Receiver<Option<Result<(), IggyError>>>),
+    Abandoned,
+}
+
 /// Coordinates callers of one client's complete connect and authentication
 /// sequence. Only the owner runs connection work. Concurrent callers receive
 /// that exact result instead of treating `Connecting` as success.
 #[derive(Debug)]
 pub struct ConnectCoordinator {
-    active: AtomicBool,
-    abandoned: AtomicBool,
-    generation: AtomicU64,
-    result: StdMutex<Option<(u64, Result<(), IggyError>)>>,
-    changed: Notify,
+    state: StdMutex<ConnectState>,
 }
 
 impl ConnectCoordinator {
     pub(crate) fn new() -> Self {
         Self {
-            active: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            result: StdMutex::new(None),
-            changed: Notify::new(),
+            state: StdMutex::default(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn run<F, Fut>(&self, operation: F) -> Result<(), IggyError>
     where
         F: FnOnce(bool) -> Fut,
         Fut: Future<Output = Result<(), IggyError>>,
     {
-        let observed_generation = self.generation.load(Ordering::SeqCst);
-        if self
-            .active
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            let abandoned = self.abandoned.swap(false, Ordering::SeqCst);
-            let mut owner = ConnectOwner {
-                coordinator: self,
-                completed: false,
-            };
-            let result = operation(abandoned).await;
-            owner.complete(result.clone());
-            return result;
-        }
+        self.run_with_cancel(operation, || {}).await
+    }
 
+    /// Runs `operation` as the single active connect owner, or waits for the
+    /// active owner's result. If the active owner is dropped before completing,
+    /// `on_cancel` runs synchronously before waiters wake, and each waiter
+    /// loops to start its own attempt.
+    pub(crate) async fn run_with_cancel<F, Fut, C>(
+        &self,
+        operation: F,
+        on_cancel: C,
+    ) -> Result<(), IggyError>
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: Future<Output = Result<(), IggyError>>,
+        C: FnOnce(),
+    {
         loop {
-            let changed = self.changed.notified();
-            let generation = self.generation.load(Ordering::SeqCst);
-            if generation > observed_generation {
-                return self.result_for(generation);
+            let attempt = {
+                let mut state = self.state();
+                if let ConnectState::Active(waiter) = &*state {
+                    Err(waiter.clone())
+                } else {
+                    let abandoned = matches!(*state, ConnectState::Abandoned);
+                    let (sender, receiver) = watch::channel(None);
+                    *state = ConnectState::Active(receiver);
+                    drop(state);
+                    Ok((sender, abandoned))
+                }
+            };
+            match attempt {
+                Ok((sender, abandoned)) => {
+                    let mut owner = ConnectOwner {
+                        coordinator: self,
+                        on_cancel: Some(on_cancel),
+                        sender: Some(sender),
+                    };
+                    let result = operation(abandoned).await;
+                    owner.complete(result.clone());
+                    return result;
+                }
+                Err(mut waiter) => {
+                    if waiter.changed().await.is_ok()
+                        && let Some(result) = waiter.borrow().as_ref()
+                    {
+                        return result.clone();
+                    }
+                }
             }
-            changed.await;
         }
     }
 
-    /// Whether the last owner was dropped before its operation completed.
-    /// The next owner sees it and starts again from a clean state.
     pub(crate) fn is_abandoned(&self) -> bool {
-        self.abandoned.load(Ordering::SeqCst)
+        matches!(*self.state(), ConnectState::Abandoned)
     }
 
     pub(crate) async fn wait_until_inactive(&self) {
         loop {
-            let changed = self.changed.notified();
-            if !self.active.load(Ordering::SeqCst) {
-                return;
-            }
-            changed.await;
+            let mut waiter = match &*self.state() {
+                ConnectState::Active(waiter) => waiter.clone(),
+                ConnectState::Idle | ConnectState::Abandoned => return,
+            };
+            let _: Option<()> = waiter.changed().await.ok();
         }
     }
 
-    fn result_for(&self, generation: u64) -> Result<(), IggyError> {
-        self.result
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|(completed_generation, _)| *completed_generation >= generation)
-            .map_or(Err(IggyError::Disconnected), |(_, result)| result.clone())
-    }
-
-    fn finish(&self, result: Result<(), IggyError>, abandoned: bool) {
-        if abandoned {
-            self.abandoned.store(true, Ordering::SeqCst);
-        }
-        let generation = self.generation.load(Ordering::SeqCst) + 1;
-        let _: Option<(u64, Result<(), IggyError>)> = self
-            .result
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace((generation, result));
-        self.generation.store(generation, Ordering::SeqCst);
-        self.active.store(false, Ordering::SeqCst);
-        self.changed.notify_waiters();
+    fn state(&self) -> MutexGuard<'_, ConnectState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -282,23 +286,29 @@ impl Default for ConnectCoordinator {
     }
 }
 
-struct ConnectOwner<'a> {
+struct ConnectOwner<'a, C: FnOnce()> {
     coordinator: &'a ConnectCoordinator,
-    completed: bool,
+    on_cancel: Option<C>,
+    sender: Option<watch::Sender<Option<Result<(), IggyError>>>>,
 }
 
-impl ConnectOwner<'_> {
+impl<C: FnOnce()> ConnectOwner<'_, C> {
     fn complete(&mut self, result: Result<(), IggyError>) {
-        self.coordinator.finish(result, false);
-        self.completed = true;
+        self.on_cancel = None;
+        *self.coordinator.state() = ConnectState::Idle;
+        if let Some(sender) = self.sender.take() {
+            let _: Option<Result<(), IggyError>> = sender.send_replace(Some(result));
+        }
     }
 }
 
-impl Drop for ConnectOwner<'_> {
+impl<C: FnOnce()> Drop for ConnectOwner<'_, C> {
     fn drop(&mut self) {
-        if !self.completed {
-            self.coordinator.finish(Err(IggyError::Disconnected), true);
+        if let Some(on_cancel) = self.on_cancel.take() {
+            on_cancel();
+            *self.coordinator.state() = ConnectState::Abandoned;
         }
+        drop(self.sender.take());
     }
 }
 
@@ -311,8 +321,9 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::sync::Notify;
     use tokio::time::Instant;
 
     const PORT: u16 = 8090;
@@ -483,6 +494,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_waiters_when_another_connect_completes_first_should_keep_the_original_result() {
+        let coordinator = ConnectCoordinator::new();
+        let release = Notify::new();
+        let mut owner = Box::pin(coordinator.run(|_| async {
+            release.notified().await;
+            Err(IggyError::InvalidCredentials)
+        }));
+        assert!(futures::poll!(&mut owner).is_pending());
+        let mut first = Box::pin(coordinator.run(|_| async { Ok(()) }));
+        let mut second = Box::pin(coordinator.run(|_| async { Ok(()) }));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        release.notify_one();
+        assert_eq!(owner.await, Err(IggyError::InvalidCredentials));
+        coordinator.run(|_| async { Ok(()) }).await.unwrap();
+        assert_eq!(first.await, Err(IggyError::InvalidCredentials));
+        assert_eq!(second.await, Err(IggyError::InvalidCredentials));
+    }
+
+    #[tokio::test]
     async fn concurrent_connect_callers_share_the_owners_result() {
         let coordinator = Arc::new(ConnectCoordinator::new());
         let operations = Arc::new(AtomicUsize::new(0));
@@ -550,27 +581,91 @@ mod tests {
             })
         };
         started.notified().await;
+        let waiter_abandoned = Arc::new(AtomicBool::new(false));
         let waiter = {
             let coordinator = Arc::clone(&coordinator);
-            tokio::spawn(async move { coordinator.run(|_| async { Ok(()) }).await })
+            let marker = Arc::clone(&waiter_abandoned);
+            tokio::spawn(async move {
+                coordinator
+                    .run(|abandoned| {
+                        let marker = Arc::clone(&marker);
+                        async move {
+                            marker.store(abandoned, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    })
+                    .await
+            })
         };
         tokio::task::yield_now().await;
         owner.abort();
 
-        assert!(matches!(
-            waiter.await.unwrap(),
-            Err(IggyError::Disconnected)
-        ));
+        assert!(matches!(waiter.await.unwrap(), Ok(())));
+        assert!(waiter_abandoned.load(Ordering::SeqCst));
         let observed_abandoned = Arc::new(AtomicBool::new(false));
         let marker = Arc::clone(&observed_abandoned);
         coordinator
-            .run(|abandoned| async move {
-                marker.store(abandoned, Ordering::SeqCst);
-                Ok(())
+            .run(|abandoned| {
+                let marker = Arc::clone(&marker);
+                async move {
+                    marker.store(abandoned, Ordering::SeqCst);
+                    Ok(())
+                }
             })
             .await
             .unwrap();
-        assert!(observed_abandoned.load(Ordering::SeqCst));
+        assert!(!observed_abandoned.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn given_cancelled_owner_when_waiter_wakes_should_observe_on_cancel_already_ran() {
+        let coordinator = Arc::new(ConnectCoordinator::new());
+        let started = Arc::new(Notify::new());
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let owner = {
+            let coordinator = Arc::clone(&coordinator);
+            let started = Arc::clone(&started);
+            let cleaned_up = Arc::clone(&cleaned_up);
+            tokio::spawn(async move {
+                coordinator
+                    .run_with_cancel(
+                        |_| async move {
+                            started.notify_one();
+                            std::future::pending::<Result<(), IggyError>>().await
+                        },
+                        move || cleaned_up.store(true, Ordering::SeqCst),
+                    )
+                    .await
+            })
+        };
+        started.notified().await;
+
+        let saw_cleanup = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let coordinator = Arc::clone(&coordinator);
+            let cleaned_up = Arc::clone(&cleaned_up);
+            let saw_cleanup = Arc::clone(&saw_cleanup);
+            tokio::spawn(async move {
+                coordinator
+                    .run_with_cancel(
+                        |_| {
+                            let cleaned = cleaned_up.load(Ordering::SeqCst);
+                            let saw_cleanup = Arc::clone(&saw_cleanup);
+                            async move {
+                                saw_cleanup.store(cleaned, Ordering::SeqCst);
+                                Ok(())
+                            }
+                        },
+                        || {},
+                    )
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        owner.abort();
+
+        waiter.await.unwrap().unwrap();
+        assert!(saw_cleanup.load(Ordering::SeqCst));
     }
 
     #[test]

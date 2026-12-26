@@ -39,7 +39,13 @@ from apache_iggy import (
 )
 from apache_iggy import SendMessage as Message
 
-from .utils import wait_for_consumer_group_assignment
+from .utils import (
+    get_quic_server_config,
+    get_server_config,
+    wait_for_consumer_group_assignment,
+    wait_for_ping,
+    wait_for_server,
+)
 
 INVALID_CONFIGURATION = 2
 INVALID_COMMAND = 3
@@ -460,7 +466,45 @@ class TestMessageOperations:
         self, iggy_client: IggyClient, unique_name
     ):
         """Test a cancelled OnRead poll settles its partition through its one reply."""
+        await self._assert_cancelled_on_read_poll_settles(iggy_client, unique_name)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scheme", ["tcp", "quic"])
+    async def test_cancelled_on_read_poll_settles_over_binary_transports(
+        self, scheme: str, unique_name
+    ):
+        """Test cancelling an OnRead poll over TCP or QUIC settles without panicking."""
+        if scheme == "tcp":
+            host, port = get_server_config()
+            wait_for_server(host, port)
+            query = ""
+        else:
+            host, port = get_quic_server_config()
+            query = "?reconnection_max_retries=0"
+        client = IggyClient.from_connection_string(
+            f"iggy+{scheme}://iggy:iggy@{host}:{port}{query}"
+        )
+        await client.connect()
+        await wait_for_ping(client)
+        await client.login_user("iggy", "iggy")
         stream_name = unique_name()
+        try:
+            await self._assert_cancelled_on_read_poll_settles(
+                client, unique_name, stream_name=stream_name
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                await client.delete_stream(stream_name)
+            await client.disconnect()
+
+    async def _assert_cancelled_on_read_poll_settles(
+        self,
+        iggy_client: IggyClient,
+        unique_name,
+        *,
+        stream_name: str | None = None,
+    ):
+        stream_name = stream_name or unique_name()
         topic_name = unique_name()
         partition_id = 0
         consumer = Consumer.Single(1)
