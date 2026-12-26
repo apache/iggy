@@ -1084,6 +1084,44 @@ async fn create_topics_with_unauthorized_principal_is_denied() {
     assert!(streams.is_empty(), "unauthorized topic must not be created");
 }
 
+/// Kafka answers a repeated name before it authorizes the rest (`ControllerApis.createTopics`).
+#[tokio::test]
+#[serial]
+async fn given_a_denied_principal_when_a_topic_name_repeats_should_answer_42_for_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server).await;
+    let topics = [
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("payments", 1),
+        TopicSpec::new("orders", 1),
+    ];
+
+    let outcome = create_topics::handle(
+        &state,
+        &ConnectionState::default(),
+        Some(&AuthenticatedPrincipal::anonymous()),
+        REQUEST_VERSION,
+        build_request(&topics, false),
+    )
+    .await;
+    assert_eq!(
+        decode_all_results(outcome.expect_response("CreateTopics answers")),
+        vec![
+            (Some("orders".to_string()), ERROR_INVALID_REQUEST),
+            (
+                Some("payments".to_string()),
+                ERROR_TOPIC_AUTHORIZATION_FAILED
+            ),
+            (Some("orders".to_string()), ERROR_INVALID_REQUEST),
+        ]
+    );
+
+    let raw = raw_client(&server).await;
+    let streams = raw.get_streams().await.expect("get_streams call");
+    assert!(streams.is_empty(), "no topic of the request is created");
+}
+
 /// Refuses every login: these tests only need a SASL listener to exist beside the one they use.
 #[derive(Debug)]
 struct NoLogins;

@@ -277,6 +277,44 @@ async fn delete_topics_every_occurrence_of_a_duplicate_name_is_rejected() {
     );
 }
 
+/// Kafka answers a repeated name before it authorizes the rest (`ControllerApis.deleteTopics`).
+#[tokio::test]
+#[serial]
+async fn given_a_denied_principal_when_a_topic_name_repeats_should_answer_42_for_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server).await;
+    let bridge = state.bridge.as_ref().expect("a connected bridge");
+    for name in ["orders", "payments"] {
+        bridge
+            .create_kafka_topic(name, 1)
+            .await
+            .expect("create the topic");
+    }
+
+    let outcome = delete_topics::handle(
+        &state,
+        &ConnectionState::default(),
+        Some(&AuthenticatedPrincipal::anonymous()),
+        REQUEST_VERSION,
+        build_request(&["orders", "payments", "orders"]),
+    )
+    .await;
+    assert_eq!(
+        decode_all_results(outcome.expect_response("DeleteTopics request always answers")),
+        vec![
+            (Some("orders".to_string()), ERROR_INVALID_REQUEST),
+            (
+                Some("payments".to_string()),
+                ERROR_TOPIC_AUTHORIZATION_FAILED
+            ),
+            (Some("orders".to_string()), ERROR_INVALID_REQUEST),
+        ]
+    );
+    let topics = bridge.list_kafka_topics().await.expect("list call");
+    assert_eq!(topics.len(), 2, "no topic of the request is deleted");
+}
+
 /// One missing topic in a batch must not block an unrelated, existing topic from being deleted.
 #[tokio::test]
 #[serial]

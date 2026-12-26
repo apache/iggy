@@ -120,12 +120,14 @@ pub async fn handle(
         );
     }
 
-    if let Some(results) = authorize(principal, &req.topics) {
+    let names: RequestedNames = req.topics.iter().map(|topic| topic.name.as_str()).collect();
+
+    // Kafka's `ControllerApis.createTopics` order: a repeated name is answered before the
+    // authorization looks at the rest.
+    if let Some(results) = authorize(principal, &req.topics, &names.duplicates) {
         let resp = CreateTopicsResponse::default().with_topics(results);
         return respond_or_close(encode_message(&resp, api_version, 256), "CreateTopics");
     }
-
-    let names: RequestedNames = req.topics.iter().map(|topic| topic.name.as_str()).collect();
 
     // A repeated name counts once, as in the other admin APIs, so a request over the cap
     // creates nothing even when the names it repeats are left out.
@@ -202,12 +204,7 @@ async fn create_all_topics(
     let mut deadline_exceeded = false;
     for topic in topics {
         if duplicate_names.contains(topic.name.as_str()) {
-            results.push(
-                CreatableTopicResult::default()
-                    .with_name(topic.name.clone())
-                    .with_error_code(ERROR_INVALID_REQUEST)
-                    .with_error_message(None),
-            );
+            results.push(duplicate_result(topic));
             continue;
         }
         if deadline_exceeded || Instant::now() >= deadline {
@@ -690,9 +687,12 @@ fn assignment_replicas_are_valid(assignments: &[CreatableReplicaAssignment], nod
 /// or when its permissions could not be read. `None` means SASL is off, which this gateway
 /// treats as no principal to enforce against - the same choice `DeleteTopics` and
 /// `AlterConfigs` make when authentication itself is not configured.
+///
+/// A name in `duplicate_names` gets `INVALID_REQUEST`, as for a principal that is allowed to.
 fn authorize(
     principal: Option<&AuthenticatedPrincipal>,
     topics: &[CreatableTopic],
+    duplicate_names: &HashSet<&str>,
 ) -> Option<Vec<CreatableTopicResult>> {
     if may_manage_topics(principal, "CreateTopics") {
         return None;
@@ -703,6 +703,9 @@ fn authorize(
         topics
             .iter()
             .map(|topic| {
+                if duplicate_names.contains(topic.name.as_str()) {
+                    return duplicate_result(topic);
+                }
                 CreatableTopicResult::default()
                     .with_name(topic.name.clone())
                     .with_error_code(ERROR_TOPIC_AUTHORIZATION_FAILED)
@@ -710,6 +713,14 @@ fn authorize(
             })
             .collect(),
     )
+}
+
+/// The answer to each occurrence of a topic name that the request repeats.
+fn duplicate_result(topic: &CreatableTopic) -> CreatableTopicResult {
+    CreatableTopicResult::default()
+        .with_name(topic.name.clone())
+        .with_error_code(ERROR_INVALID_REQUEST)
+        .with_error_message(None)
 }
 
 /// Well-formed `CreateTopics` response with a single placeholder topic.
@@ -1107,14 +1118,14 @@ mod tests {
 
     #[test]
     fn no_principal_is_not_gated() {
-        assert!(authorize(None, &[creatable_topic(1, 1)]).is_none());
+        assert!(authorize(None, &[creatable_topic(1, 1)], &HashSet::new()).is_none());
     }
 
     #[test]
     fn a_principal_with_manage_topics_is_allowed() {
         let mut principal = AuthenticatedPrincipal::anonymous();
         principal.permissions.manage_topics = true;
-        assert!(authorize(Some(&principal), &[creatable_topic(1, 1)]).is_none());
+        assert!(authorize(Some(&principal), &[creatable_topic(1, 1)], &HashSet::new()).is_none());
     }
 
     #[test]
@@ -1126,6 +1137,7 @@ mod tests {
                 CreatableTopic::default().with_name(topic_name("orders")),
                 CreatableTopic::default().with_name(topic_name("payments")),
             ],
+            &HashSet::new(),
         )
         .expect("denied");
         assert_eq!(results.len(), 2);
@@ -1142,7 +1154,8 @@ mod tests {
     fn a_principal_whose_permissions_were_never_read_is_denied() {
         let mut principal = AuthenticatedPrincipal::anonymous();
         principal.permissions_known = false;
-        let results = authorize(Some(&principal), &[creatable_topic(1, 1)]).expect("denied");
+        let results =
+            authorize(Some(&principal), &[creatable_topic(1, 1)], &HashSet::new()).expect("denied");
         assert_eq!(results[0].error_code, ERROR_TOPIC_AUTHORIZATION_FAILED);
         assert_eq!(
             results[0].error_message.as_deref(),
