@@ -24,6 +24,7 @@ import type {
   ClientProvider,
   RawClient,
   SendCommandOptions,
+  SessionChange,
 } from '../../client/client.type.js';
 import {
   ConsumerKind,
@@ -87,11 +88,13 @@ const getGroupState = (client: RawClient): GroupState => {
     endedSessions: 0,
   };
   groupStates.set(client, state);
-  client.on('sessionReset', (signedIn) => {
+  client.on('session', (event) => {
+    const change = event as SessionChange | undefined;
+    if (change?.state === 'active') return;
     state.cursors.clear();
     state.pendingJoin = undefined;
     state.sessionGeneration += 1;
-    if (signedIn) state.endedSessions += 1;
+    if (change?.signedIn) state.endedSessions += 1;
   });
   client.on('heartbeat', () => {
     // Expire instead of delete so an unchanged assignment keeps its

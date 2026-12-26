@@ -371,7 +371,7 @@ describe("SendMessages partition resolution", () => {
     const send = sendMessages(async () => client);
     await send(request);
     (client as unknown as EventEmitter).emit("partitionRoute", {
-      topic: serializePartitionRoute(1, 2, 0).subarray(0, -4).toString('hex'), count: 3
+      topic: serializePartitionRoute(1, 2, 0).subarray(0, -4).toString('hex'), count: 3, metadataOp: 1n
     });
     await send(request);
     await send(request);
@@ -390,10 +390,9 @@ describe("SendMessages partition resolution", () => {
     assert.ok(rest.every((partition) => partition >= 0 && partition < 4));
   });
 
-  it("reads the partition count again after a refused send", async () => {
+  it("reads the partition count again and retries after a history-unavailable send refusal", async () => {
     const { client, sent } = sendClient(2, true);
     const send = sendMessages(async () => client);
-    await assert.rejects(send(request));
     await send(request);
     assert.equal(countOf(sent, COMMAND_CODE.GetPartitionRoute), 2);
   });
@@ -406,6 +405,44 @@ describe("SendMessages partition resolution", () => {
     await send(request);
     assert.equal(countOf(sent, COMMAND_CODE.GetPartitionRoute), 2);
     assert.deepEqual(sentPartitions(sent), [0, 1], "the round-robin position survives");
+  });
+
+  it("does not share an interrupted partition count lookup with the next session", async () => {
+    const { client, sent } = sendClient(2);
+    const send = sendMessages(async () => client);
+    let rejectLookup!: (error: Error) => void;
+    const lookup = new Promise<number>((_, reject) => { rejectLookup = reject; });
+    let reads = 0;
+    client.partitionCount = async () => ++reads === 1 ? lookup : 2;
+    const previous = assert.rejects(send(request), { errorCode: 40 });
+    await Promise.resolve();
+    (client as unknown as EventEmitter).emit("session", { state: "disconnected", signedIn: true });
+    const next = send(request);
+    rejectLookup(responseError(COMMAND_CODE.GetPartitionRoute, 40));
+    await Promise.all([previous, next]);
+    assert.deepEqual(sentPartitions(sent), [0]);
+    assert.equal(reads, 2);
+  });
+
+  it("reads the partition count again after a session reset and after the 30 s TTL expires", async (context) => {
+    const { client, sent } = sendClient(2);
+    const send = sendMessages(async () => client);
+    await send(request);
+    assert.equal(countOf(sent, COMMAND_CODE.GetPartitionRoute), 1);
+
+    (client as unknown as EventEmitter).emit("session", { state: "disconnected", signedIn: true });
+    await send(request);
+    assert.equal(countOf(sent, COMMAND_CODE.GetPartitionRoute), 2);
+
+    // Advance wall clock past the 30 s TTL and issue two concurrent sends: one shared refresh runs.
+    const realNow = Date.now;
+    let now = realNow();
+    context.mock.method(Date, "now", () => now);
+    await send(request);
+    now += 31_000;
+    await Promise.all([send(request), send(request)]);
+    assert.equal(countOf(sent, COMMAND_CODE.GetPartitionRoute), 3);
+    assert.deepEqual(sentPartitions(sent), [0, 1, 0, 1, 0], "the round-robin position survives TTL refresh");
   });
 
   it("holds the raw client across the route read and the send", async () => {

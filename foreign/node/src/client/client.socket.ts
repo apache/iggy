@@ -18,7 +18,7 @@
 import { EventEmitter } from 'node:events';
 import type {
   ClientConfig, ClientConfigOrString, ClientCredentials, CommandResponse, ConnectionInfo,
-  PasswordCredentials, RawClient, SendCommandOptions, TokenCredentials
+  PasswordCredentials, RawClient, SendCommandOptions, SessionChange, SessionState, TokenCredentials
 } from './client.type.js';
 import { DeserializeError, ResponseError, responseError } from '../wire/error.utils.js';
 import { IggyConnection, endpointKey, type Endpoint } from './client.connection.js';
@@ -69,6 +69,7 @@ const RETRY_INTERVAL_MS = 50;
 const MAX_RETRY_INTERVAL_MS = 1_000;
 const MAX_LIFECYCLE_INTERVAL_MS = 1_000;
 const MAX_RECONNECT_INTERVAL_MS = 10_000;
+const LINK_SILENCE_TIMEOUT_MS = OPERATION_TIMEOUT_MS;
 const MAX_REPLICAS = 256;
 const MAX_CONCURRENT_DIALS = 4;
 const MAX_PARTITION_ROUTES = 4096;
@@ -104,6 +105,18 @@ const REPLICA_REFUSED_CODES = new Set<number>([
 const EPOCH_ROUTES_REQUIRED = 98;
 const INCOMPATIBLE_PROTOCOL_VERSION = 14003;
 const INVALID_SESSION_BINDING = 14004;
+const INVALID_FORMAT = 4;
+const INVALID_CREDENTIALS = 42;
+const INVALID_USERNAME = 43;
+const INVALID_PASSWORD = 44;
+const USER_INACTIVE = 47;
+const INVALID_PERSONAL_ACCESS_TOKEN = 53;
+const PERSONAL_ACCESS_TOKEN_EXPIRED = 54;
+// Matches rejects_credentials in core/sdk/src/links/replicas.rs.
+const CREDENTIAL_REFUSALS = new Set([
+  INVALID_FORMAT, UNAUTHENTICATED, INVALID_CREDENTIALS, INVALID_USERNAME,
+  INVALID_PASSWORD, USER_INACTIVE, INVALID_PERSONAL_ACCESS_TOKEN, PERSONAL_ACCESS_TOKEN_EXPIRED
+]);
 const ROUTE_NAMESPACE_MISSING = new Set([1009, 1010, 2010, 2011, 3007]);
 const POLL_OPTIONS_SIZE = 9 + 4 + 1;
 const POLL_COUNT_SIZE = 4;
@@ -121,7 +134,7 @@ const RAW_SEND_NEEDS_PARTITION =
   'Raw sends need an explicit partition id. Use the typed send API for Balanced or MessageKey partitioning.';
 
 const TOPIC_DISCOVERY_RESETS = new Set<number>([
-  COMMAND_CODE.DeleteStream, COMMAND_CODE.DeleteTopic,
+  COMMAND_CODE.DeleteStream, COMMAND_CODE.CreateTopic, COMMAND_CODE.DeleteTopic,
   COMMAND_CODE.CreatePartitions, COMMAND_CODE.DeletePartitions
 ]);
 const READ_COMMANDS = new Set<number>([
@@ -202,6 +215,9 @@ export class CommandResponseStream extends EventEmitter {
   private sessionLifetime = new AbortController();
   private bootstrap?: IggyConnection;
   private bootstrapPromise?: Promise<IggyConnection>;
+  private bootstrapAbort?: AbortController;
+  private bootstrapWaiters = 0;
+  private bootstrapPinned = false;
   /**
    * What the running bootstrap reports when it gives up: the bind failure of
    * the last endpoint that accepted a dial, else NotConnectedError with the
@@ -210,8 +226,11 @@ export class CommandResponseStream extends EventEmitter {
   private bootstrapFailure?: unknown;
   private authenticationPromise?: Promise<boolean>;
   private sessionAction: Promise<unknown> = Promise.resolve();
+  private sessionActions = 0;
   private recoveryPromise?: Promise<void>;
+  private pendingRecoveryGeneration?: number;
   private rosterPromise?: Promise<void>;
+  private rosterCommit?: bigint;
   private clustered = false;
   /**
    * Whom the client signs in as by itself: the caller's last sign-in, else the
@@ -236,6 +255,7 @@ export class CommandResponseStream extends EventEmitter {
   private activeDials = 0;
   private pendingSubmissions = 0;
   private heartbeatIntervalHandler?: NodeJS.Timeout;
+  private _sessionState: SessionState = 'idle';
   isAuthenticated = false;
   userId?: number;
 
@@ -248,6 +268,13 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   get lineage(): number { return this.sessionLineage; }
+
+  get sessionState(): SessionState { return this._sessionState; }
+
+  get canAuthenticate(): boolean {
+    return !this.lifetime.signal.aborted && (this.isAuthenticated || this.authenticationPromise !== undefined ||
+      this.recoveryPromise !== undefined || this.signInCredentials !== undefined);
+  }
 
   get busy(): boolean { return this.pendingSubmissions > 0; }
 
@@ -276,14 +303,20 @@ export class CommandResponseStream extends EventEmitter {
         this.signInCredentials = undefined;
         return await this.serializeSession(async () => {
           this.ensureLineage(signedOut, command);
+          const generation = this.routingGeneration;
+          let confirmed = false;
           try {
             if (!this.isAuthenticated)
               throw responseError(command, UNAUTHENTICATED);
-            return await this.drive(command, payload, options, deadline, signal, signedOut);
+            const response = await this.drive(command, payload, options, deadline, signal, signedOut);
+            confirmed = true;
+            return response;
           } finally {
             if (signedOut === this.lineage) {
               this.signInCredentials = undefined;
-              this.resetSession();
+              this.resetSession('loggedOut');
+            } else if (confirmed && generation === this.routingGeneration) {
+              this.resetSession('loggedOut');
             }
           }
         });
@@ -344,9 +377,11 @@ export class CommandResponseStream extends EventEmitter {
   /** Waits for a session of `lineage` and for the roster that routes a call of it. */
   private async ready(command: number, lineage: number, deadline: number, signal: AbortSignal): Promise<void> {
     if (lineage !== this.lineage) throw responseError(command, UNAUTHENTICATED);
-    if (!this.isAuthenticated && command !== PING.code) {
-      void this.signIn();
+    if (command !== PING.code && (!this.isAuthenticated || this.sessionActions > 0 || this.authenticationPromise !== undefined)) {
+      if (!this.isAuthenticated && this.authenticationPromise === undefined && this.signInCredentials)
+        void this.signIn();
       await this.nextSession(command, lineage, deadline, signal);
+      if (lineage !== this.lineage) throw responseError(command, UNAUTHENTICATED);
     }
     if (this.isAuthenticated && this.replicas.size === 0) {
       const generation = this.routingGeneration;
@@ -357,6 +392,14 @@ export class CommandResponseStream extends EventEmitter {
         throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
       });
     }
+    if (this.isAuthenticated && this.rosterCommit !== undefined && !this.authenticationPromise)
+      this.activateSession();
+  }
+
+  private activateSession(): void {
+    if (this._sessionState === 'active') return;
+    this._sessionState = 'active';
+    this.emit('session', { state: 'active', signedIn: true } satisfies SessionChange);
   }
 
   async resolveOperation(operationId: bigint, options: SendCommandOptions = {}): Promise<void> {
@@ -490,7 +533,8 @@ export class CommandResponseStream extends EventEmitter {
               selected = undefined;
               lastRefusal = responseError(command, TRANSIENT_NOT_ACCEPTED);
               lastRefusal.fromServer = true;
-              retryDelay = await backOff(retryDelay, deadline, signal);
+              try { retryDelay = await backOff(retryDelay, deadline, sessionSignal); }
+              catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
               continue;
             }
             if (callerContext) {
@@ -557,13 +601,14 @@ export class CommandResponseStream extends EventEmitter {
         let exchanged = false;
         let lookupFence = 0;
         try {
+          const forcedRoute = refresh && target !== undefined;
           if (refresh && target)
             selected = await this.routeFor(target, deadline, attemptSignal, generation, true, roster);
           else if (refresh && options.replica === undefined)
             await this.refreshRoster(deadline, attemptSignal);
           refresh = false;
           const link = target
-            ? await this.primaryLink(selected!, deadline, attemptSignal, roster.refreshed)
+            ? await this.primaryLink(selected!, deadline, attemptSignal, roster.refreshed, forcedRoute)
             : options.replica !== undefined
               ? await this.replicaLink(command, options.replica, deadline, attemptSignal)
               : await this.readyLink(deadline, attemptSignal, safeRead ? previousLink : undefined);
@@ -607,7 +652,11 @@ export class CommandResponseStream extends EventEmitter {
             attempt.response!.fetchProgress = { operationId: operation.id, partitions: uncertain };
           }
           mayHaveCommitted = false;
-          this.ensureLineage(lineage, command);
+          if (lineage !== this.lineage) {
+            if (uncertain.size > 0)
+              throw new FetchProgressUncertainError(operation.id, responseError(command, UNAUTHENTICATED));
+            throw responseError(command, UNAUTHENTICATED);
+          }
         } else if (commits && !attempt.error) {
           mayHaveCommitted = false;
         }
@@ -644,13 +693,15 @@ export class CommandResponseStream extends EventEmitter {
             throw new OperationUncertainError(operation.id, new Error('reply does not prove the retained result'));
           if (isRouteCommand(command) &&
               !this.rememberRoute({ query: body, key: body.toString('hex') }, attempt.response!, command, generation, previousLink!, lookupFence)) {
-            retryDelay = await backOff(retryDelay, deadline, signal);
+            try { retryDelay = await backOff(retryDelay, deadline, sessionSignal); }
+            catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
             continue;
           }
           if (lineage === this.lineage) this._rememberCredentials(command, body);
-          if (command === GET_CLUSTER_METADATA.code)
-            this.installRoster(attempt.response!);
-          if (TOPIC_DISCOVERY_RESETS.has(command)) {
+          if (command === GET_CLUSTER_METADATA.code && options.replica === undefined)
+            this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit));
+          if (TOPIC_DISCOVERY_RESETS.has(command) ||
+              (command === COMMAND_CODE.UpdateResource && body.length > 0 && body[0] !== OptionsScope.User)) {
             for (const route of this.partitionRoutes.values()) route.stale = true;
             this.emit('topicDiscoveryReset');
           }
@@ -685,7 +736,8 @@ export class CommandResponseStream extends EventEmitter {
           if (code === NOT_PRIMARY && !repeatedNotPrimary) continue;
         } else if (code === HISTORY_UNAVAILABLE && !operation?.uncertain) {
           if (selected) this.invalidateRoute(selected, false);
-          if (target && command === COMMAND_CODE.SendMessages && !callerContext && !historyRefreshed) {
+          if (target && command === COMMAND_CODE.SendMessages && !callerContext &&
+              !options.skipHistoryRetry && !historyRefreshed) {
             historyRefreshed = true;
             if (operation) {
               this.lanes.complete(operation);
@@ -709,7 +761,8 @@ export class CommandResponseStream extends EventEmitter {
           frame = undefined;
           selected = undefined;
           context = callerContext ? { ...callerContext } : undefined;
-          await waitWithin(pause(lifecycleDelay, signal), deadline, signal);
+          try { await waitWithin(pause(lifecycleDelay, sessionSignal), deadline, sessionSignal); }
+          catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
           lifecycleDelay = Math.min(lifecycleDelay * 2, MAX_LIFECYCLE_INTERVAL_MS);
           continue;
         } else if (code !== undefined && ROUTE_NAMESPACE_MISSING.has(code) && attempt.started &&
@@ -745,7 +798,8 @@ export class CommandResponseStream extends EventEmitter {
             throw error;
           refresh = true;
         }
-        retryDelay = await backOff(retryDelay, deadline, signal);
+        try { retryDelay = await backOff(retryDelay, deadline, sessionSignal); }
+        catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
       }
     } catch (error) {
       if (operation?.fetchProgress && mayHaveCommitted) {
@@ -798,9 +852,11 @@ export class CommandResponseStream extends EventEmitter {
         break;
       }
       for (const route of historyless) this.invalidateRoute(route, false);
+      const sessionAbort = this.sessionLifetime.signal;
       try {
-        retryDelay = await backOff(retryDelay, deadline, signal);
+        retryDelay = await backOff(retryDelay, deadline, AbortSignal.any([signal, sessionAbort]));
       } catch (error) {
+        if (sessionAbort.aborted && !signal.aborted) continue;
         // No request of these targets went out.
         throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
       }
@@ -933,13 +989,13 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private async control(link: IggyConnection, command: number, body: Buffer,
-    deadline: number, signal: AbortSignal): Promise<CommandResponse> {
+    deadline: number, signal: AbortSignal): Promise<{ response: CommandResponse, raw: Buffer }> {
     let frame: Buffer | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
     for (;;) {
       const attempt = await this.exchange(link, command, () => frame ??= this.vsrSession.encode(command, body,
         { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
-      if (!attempt.error) return attempt.response!;
+      if (!attempt.error) return { response: attempt.response!, raw: attempt.raw! };
       if (!(attempt.error instanceof ResponseError) || !attempt.error.fromServer ||
           !isTransient(attempt.error.errorCode))
         throw attempt.error;
@@ -975,6 +1031,7 @@ export class CommandResponseStream extends EventEmitter {
         previous = undefined;
         try { retryDelay = await backOff(retryDelay, deadline, signal); }
         catch (error) { throw error instanceof VsrResponseTimeoutError && lastRefusal ? lastRefusal : error; }
+        roster.refreshed = false;
         continue;
       }
       visited.add(link);
@@ -1028,9 +1085,8 @@ export class CommandResponseStream extends EventEmitter {
   /**
    * Whether the replica that answered a namespace miss on `link` is the
    * metadata primary. The belief can predate a view change, so one roster read
-   * on `link`, without a retry or another link, must still name that replica.
-   * No lookup reaches a believed metadata primary without a link, so then that
-   * roster also moves the belief.
+   * on `link` must still name that replica, and when another connected replica
+   * exists it must agree on that leader without installing that second roster.
    */
   private async isMetadataPrimary(link: IggyConnection, generation: number, deadline: number,
     signal: AbortSignal): Promise<boolean> {
@@ -1044,12 +1100,29 @@ export class CommandResponseStream extends EventEmitter {
         { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
       if (attempt.error) throw attempt.error;
       this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
-      this.installRoster(attempt.response!);
+      this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit));
     } catch (error) {
       debug('roster read after a namespace miss failed', error);
       return false;
     }
-    return replica !== undefined && replica === this.metadataReplica;
+    if (replica === undefined || replica !== this.metadataReplica) return false;
+    const other = [...this.replicas.values()].find((slot) =>
+      slot.attached && slot.connection?.connected && slot.connection !== link)?.connection;
+    if (!other) return true;
+    try {
+      const second = await this.exchange(other, GET_CLUSTER_METADATA.code, () => this.vsrSession.encode(
+        GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
+        { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
+      if (second.error) return false;
+      this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
+      const metadata = GET_CLUSTER_METADATA.deserialize(second.response!);
+      const leader = metadata.nodes.find((node) =>
+        node.endpoints.tcp !== 0 && node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
+      return leader === replica;
+    } catch (error) {
+      debug('second-opinion roster read after a namespace miss failed', error);
+      return false;
+    }
   }
 
   private rememberRoute(target: PartitionTarget, response: CommandResponse, command: number,
@@ -1095,7 +1168,11 @@ export class CommandResponseStream extends EventEmitter {
     if (this.partitionRoutes.size >= MAX_PARTITION_ROUTES)
       this.partitionRoutes.delete(this.partitionRoutes.keys().next().value!);
     this.partitionRoutes.set(target.key, entry);
-    this.emit('partitionRoute', { topic: target.query.subarray(0, -PARTITION_ID_SIZE).toString('hex'), count: route.partitionsCount });
+    this.emit('partitionRoute', {
+      topic: target.query.subarray(0, -PARTITION_ID_SIZE).toString('hex'),
+      count: route.partitionsCount,
+      metadataOp: route.context.metadataOp
+    });
     return entry;
   }
 
@@ -1110,20 +1187,24 @@ export class CommandResponseStream extends EventEmitter {
     }
   }
 
-  private async primaryLink(route: CachedRoute, deadline: number, signal: AbortSignal, refreshed: boolean): Promise<IggyConnection> {
+  private async primaryLink(route: CachedRoute, deadline: number, signal: AbortSignal,
+    refreshed: boolean, forced = false): Promise<IggyConnection> {
     for (;;) {
       const slot = this.replicas.get(route.route.primaryReplica);
       if (slot?.attached && slot.connection?.connected) return slot.connection;
-      if (slot?.failure instanceof ResponseError) throw slot.failure;
-      if (slot?.failure instanceof TypeError) throw slot.failure;
+      if (slot?.failure instanceof ResponseError || slot?.failure instanceof TypeError) {
+        route.stale = true;
+        throw slot.failure;
+      }
       if (!slot || !slot.initial) {
-        if (!refreshed && (!slot || slot.dialFailed)) {
+        if (!refreshed && (!slot || slot.dialFailed || slot.failure instanceof ReconnectExhaustedError)) {
           refreshed = true;
           await this.refreshRoster(deadline, signal);
           this.ensureGeneration(route.generation, COMMAND_CODE.GetPartitionRoute);
           continue;
         }
         route.stale = true;
+        if (forced && slot?.failure instanceof ReconnectExhaustedError) throw slot.failure;
         const error = responseError(COMMAND_CODE.GetPartitionRoute, TRANSIENT_NOT_ACCEPTED);
         error.fromServer = true;
         throw error;
@@ -1144,14 +1225,14 @@ export class CommandResponseStream extends EventEmitter {
     for (;;) {
       const slot = this.replicas.get(replica);
       if (slot?.attached && slot.connection?.connected) return slot.connection;
-      if (slot?.failure instanceof ResponseError) throw slot.failure;
-      if (slot?.failure instanceof TypeError) throw slot.failure;
-      if (!slot || (slot.dialFailed && !rosterRead)) {
+      if (slot?.failure instanceof ResponseError || slot?.failure instanceof TypeError) throw slot.failure;
+      if (!slot || ((slot.dialFailed || slot.failure instanceof ReconnectExhaustedError) && !rosterRead)) {
         if (rosterRead) throw responseError(command, INVALID_IDENTIFIER);
         rosterRead = true;
         await this.refreshRoster(deadline, signal);
         continue;
       }
+      if (slot.failure instanceof ReconnectExhaustedError) throw slot.failure;
       try { await waitWithin(this.changed.promise, deadline, signal); }
       catch (error) {
         if (!(error instanceof VsrResponseTimeoutError)) throw error;
@@ -1162,7 +1243,8 @@ export class CommandResponseStream extends EventEmitter {
     }
   }
 
-  private async readyLink(deadline: number, signal: AbortSignal, avoid?: IggyConnection): Promise<IggyConnection> {
+  private async readyLink(deadline: number, signal: AbortSignal, avoid?: IggyConnection,
+    pinBootstrap = false): Promise<IggyConnection> {
     for (;;) {
       if (avoid) {
         const ready = [...this.replicas.values()].filter((slot) => slot.attached && slot.connection?.connected);
@@ -1174,7 +1256,8 @@ export class CommandResponseStream extends EventEmitter {
       for (const slot of this.replicas.values())
         if (slot.attached && slot.connection?.connected && slot.connection !== avoid) return slot.connection;
       if (this.bootstrap?.connected && !this.bootstrapPromise) return this.bootstrap;
-      if (!this.isAuthenticated || this.replicas.size === 0) return await this.connectBootstrap(deadline, signal);
+      if (!this.isAuthenticated || this.replicas.size === 0)
+        return await this.connectBootstrap(deadline, signal, !pinBootstrap);
       if ([...this.replicas.values()].every((slot) => slot.failure))
         throw [...this.replicas.values()][0]?.failure ?? new Error('no replica endpoints');
       await waitWithin(this.changed.promise, deadline, signal);
@@ -1186,21 +1269,23 @@ export class CommandResponseStream extends EventEmitter {
       const generation = this.routingGeneration;
       const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
       const pending = (async () => {
-        const link = await this.readyLink(Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
-        const response = await this.control(link, GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
+        const link = await this.readyLink(Date.now() + OPERATION_TIMEOUT_MS, ownerSignal, undefined, true);
+        const { response, raw } = await this.control(link, GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
           Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
         this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
-        this.installRoster(response);
+        this.installRoster(response, raw.readBigUInt64LE(REPLY_OFFSET.commit));
       })().finally(() => { if (this.rosterPromise === pending) this.rosterPromise = undefined; });
       this.rosterPromise = pending;
     }
     await waitWithin(this.rosterPromise, deadline, signal);
   }
 
-  private installRoster(response: CommandResponse): void {
+  private installRoster(response: CommandResponse, commit: bigint): void {
+    if (this.rosterCommit !== undefined && commit < this.rosterCommit) return;
     const metadata = GET_CLUSTER_METADATA.deserialize(response);
     if (metadata.nodes.length === 0 || metadata.nodes.length > MAX_REPLICAS || new Set(metadata.nodes.map((node) => node.replicaId)).size !== metadata.nodes.length)
       throw responseError(GET_CLUSTER_METADATA.code, INVALID_COMMAND, 'invalid replica roster');
+    this.rosterCommit = commit;
     this.clustered ||= metadata.nodes.length > 1 || (this.replicas.size > 0 && !this.replicas.has(metadata.nodes[0].replicaId));
     metadata.nodes = metadata.nodes.filter((node) => node.endpoints.tcp !== 0);
     this.metadataReplica = metadata.nodes.find((node) => node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
@@ -1253,6 +1338,7 @@ export class CommandResponseStream extends EventEmitter {
         signal.throwIfAborted();
         if (!slot.connection) {
           let permit = false;
+          let bound = false;
           try {
             while (this.activeDials >= MAX_CONCURRENT_DIALS)
               await waitWithin(this.changed.promise, Date.now() + OPERATION_TIMEOUT_MS, signal);
@@ -1262,17 +1348,21 @@ export class CommandResponseStream extends EventEmitter {
             const connection = this.connectionFor(slot.dialEndpoint);
             slot.connection = connection;
             await connection.connect(signal);
-            slot.dialFailed = false;
             this.activeDials -= 1;
             permit = false;
             this.changed.pulse();
             await this.bindSession(connection, slot.generation, Date.now() + OPERATION_TIMEOUT_MS, signal);
+            bound = true;
+            slot.dialFailed = false;
+            slot.failure = undefined;
             slot.attached = true;
             failures = 0;
             this.changed.pulse();
           } catch (error) {
             if (permit) slot.dialFailed = true;
+            else if (!bound) slot.dialFailed = !(error instanceof ResponseError);
             slot.connection?._destroy();
+            slot.connection = undefined;
             if (isSessionFailure(error, true)) {
               this.recoverSession(slot.generation);
               return;
@@ -1281,6 +1371,7 @@ export class CommandResponseStream extends EventEmitter {
             if (error instanceof TypeError || (error instanceof ResponseError &&
                 !isTransient(error.errorCode) && error.errorCode !== STALE_CLIENT)) {
               slot.failure = error;
+              slot.restartable = reconnect.enabled;
               return;
             }
           } finally {
@@ -1314,6 +1405,7 @@ export class CommandResponseStream extends EventEmitter {
     } finally {
       slot.attached = false;
       slot.connection?._destroy();
+      slot.connection = undefined;
       this.changed.pulse();
     }
   }
@@ -1332,14 +1424,17 @@ export class CommandResponseStream extends EventEmitter {
     return connection;
   }
 
-  private async connectBootstrap(deadline: number, signal: AbortSignal): Promise<IggyConnection> {
+  private async connectBootstrap(deadline: number, signal: AbortSignal, cancellable = true): Promise<IggyConnection> {
     // A caller that already gave up must not start a dial that nobody waits for.
     signal.throwIfAborted();
     if (deadline <= Date.now()) throw new VsrResponseTimeoutError(0);
     if (this.bootstrap?.connected && !this.bootstrapPromise) return this.bootstrap;
     if (!this.bootstrapPromise) {
       const generation = this.routingGeneration;
-      const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
+      const cancel = new AbortController();
+      this.bootstrapAbort = cancel;
+      this.bootstrapPinned = !cancellable;
+      const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal, cancel.signal]);
       this.bootstrapFailure = undefined;
       const pending = (async () => {
         const endpoints = [...new Map([this.configuredEndpoint, ...this.knownEndpoints].map((endpoint) => [endpointKey(endpoint), endpoint])).values()];
@@ -1356,9 +1451,11 @@ export class CommandResponseStream extends EventEmitter {
               this.bootstrapFailure = undefined;
               if (this.isAuthenticated)
                 await this.bindSession(link, generation, Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
+              if (ownerSignal.aborted) throw ownerSignal.reason;
               return link;
             } catch (error) {
               link._destroy();
+              if (this.bootstrap === link) this.bootstrap = undefined;
               if (this.isAuthenticated && isSessionFailure(error, true)) {
                 this.recoverSession(generation);
                 throw error;
@@ -1373,23 +1470,45 @@ export class CommandResponseStream extends EventEmitter {
           const base = Math.min(reconnect.interval * 2 ** Math.min(pass, 16), MAX_RECONNECT_INTERVAL_MS);
           await pause(Math.floor(Math.random() * (base + 1)), ownerSignal, true);
         }
-      })().finally(() => { if (this.bootstrapPromise === pending) this.bootstrapPromise = undefined; });
+      })().finally(() => {
+        if (this.bootstrapPromise === pending) {
+          this.bootstrapPromise = undefined;
+          this.bootstrapAbort = undefined;
+          this.bootstrapPinned = false;
+        }
+      });
+      void pending.catch(() => undefined);
       this.bootstrapPromise = pending;
+    } else if (!cancellable) {
+      this.bootstrapPinned = true;
     }
+    const pending = this.bootstrapPromise;
+    const cancel = this.bootstrapAbort;
+    this.bootstrapWaiters += 1;
     try {
-      return await waitWithin(this.bootstrapPromise, deadline, signal);
+      return await waitWithin(pending, deadline, signal);
     } catch (error) {
+      // Read the last dial/bind failure before cancelling the shared attempt.
+      const failure = this.bootstrapFailure;
       // With the default reconnect values the deadline usually ends the dials
       // before the retry budget does, so it reports the last failure the same way.
-      if (error instanceof VsrResponseTimeoutError && this.bootstrapFailure !== undefined)
-        throw this.bootstrapFailure;
+      if (error instanceof VsrResponseTimeoutError && failure !== undefined)
+        throw failure;
       throw error;
+    } finally {
+      this.bootstrapWaiters -= 1;
+      if (this.bootstrapWaiters === 0 && !this.bootstrapPinned && this.bootstrapPromise === pending) {
+        this.bootstrapPromise = undefined;
+        this.bootstrapAbort = undefined;
+        cancel?.abort();
+      }
     }
   }
 
   private serializeSession<T>(action: () => Promise<T>): Promise<T> {
+    this.sessionActions += 1;
     const pending = this.sessionAction.then(action, action);
-    this.sessionAction = pending.catch(() => undefined);
+    this.sessionAction = pending.catch(() => undefined).finally(() => { this.sessionActions -= 1; });
     return pending;
   }
 
@@ -1399,7 +1518,7 @@ export class CommandResponseStream extends EventEmitter {
       this.ensureGeneration(generation, COMMAND_CODE.BindSession);
       const body = this.vsrSession.resumePayload(this.metadataWatermark, version);
       if (!body) throw responseError(COMMAND_CODE.BindSession, UNAUTHENTICATED);
-      const reply = readRegisteredResponse(await this.control(link, COMMAND_CODE.BindSession, body, deadline, signal));
+      const reply = readRegisteredResponse((await this.control(link, COMMAND_CODE.BindSession, body, deadline, signal)).response);
       this.ensureGeneration(generation, COMMAND_CODE.BindSession);
       if (reply.session !== this.vsrSession.sessionId)
         throw responseError(COMMAND_CODE.BindSession, INVALID_SESSION_BINDING);
@@ -1432,22 +1551,38 @@ export class CommandResponseStream extends EventEmitter {
     if (registeredVersion !== undefined) this.vsrSession.setProtocolVersion(declared);
   }
 
-  private async login(command: number, body: Buffer, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse> {
+  private async login(command: number, body: Buffer, deadline: number, signal: AbortSignal,
+    lineage: number, automatic = false): Promise<CommandResponse> {
     this.ensureLineage(lineage, command);
     signal.throwIfAborted();
-    if (this.isAuthenticated)
-      await this.drive(LOGOUT.code, LOGOUT.serialize(), {}, deadline,
-        AbortSignal.any([signal, this.sessionLifetime.signal]), lineage);
+    if (this.isAuthenticated) {
+      const logoutGeneration = this.routingGeneration;
+      let confirmed = false;
+      try {
+        await this.drive(LOGOUT.code, LOGOUT.serialize(), {}, deadline,
+          AbortSignal.any([signal, this.sessionLifetime.signal]), lineage);
+        confirmed = true;
+      } finally {
+        if (confirmed && logoutGeneration === this.routingGeneration) this.resetSession('loggedOut');
+      }
+    }
     this.ensureLineage(lineage, command);
     // A client without a session signs in on the link that `connect` dialed.
-    if (this.isAuthenticated || this.vsrSession.hasActivity) this.resetSession();
+    if (this.isAuthenticated || this.vsrSession.hasActivity) this.resetSession(automatic ? 'lost' : 'loggedOut');
     const generation = this.routingGeneration;
     const sessionSignal = AbortSignal.any([signal, this.sessionLifetime.signal]);
     const prepared = prepareVsrCommand(command, body, this.vsrSession.bindSecret);
     let frame: Buffer | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
     for (;;) {
-      const link = await this.connectBootstrap(deadline, sessionSignal);
+      let link: IggyConnection;
+      try {
+        link = await this.connectBootstrap(deadline, sessionSignal);
+      } catch (error) {
+        if (automatic && lineage === this.lineage && error instanceof TypeError)
+          this.signInCredentials = undefined;
+        throw error;
+      }
       this.ensureLineage(lineage, command);
       const attempt = await this.exchange(link, prepared.command,
         () => frame ??= this.vsrSession.encode(prepared.command, prepared.payload), deadline, sessionSignal);
@@ -1456,33 +1591,88 @@ export class CommandResponseStream extends EventEmitter {
       if (!attempt.error) {
         const registered = readRegisteredResponse(attempt.response!);
         this.vsrSession.bind(registered.session);
-        await this.bindSession(link, generation, deadline, sessionSignal,
-          negotiatedProtocolVersion(registered.serverProtocolVersion));
+        try {
+          await this.bindSession(link, generation, deadline, sessionSignal,
+            negotiatedProtocolVersion(registered.serverProtocolVersion));
+        } catch (error) {
+          if (automatic && lineage === this.lineage && generation === this.routingGeneration)
+            this.resetSession('lost');
+          throw error;
+        }
         this.ensureLineage(lineage, command);
         this.ensureGeneration(generation, command);
         this.userId = registered.userId;
         this.isAuthenticated = true;
         this.heartbeat(this.options.heartbeatInterval);
-        await this.refreshRoster(deadline, sessionSignal);
+        try {
+          await this.refreshRoster(deadline, sessionSignal);
+        } catch (error) {
+          if (automatic && (error instanceof ResponseError || error instanceof VsrEvictionError) &&
+              lineage === this.lineage && generation === this.routingGeneration) {
+            if (this.recoveryPromise && isSessionFailure(error))
+              this.pendingRecoveryGeneration = generation;
+            this.resetSession('lost');
+          }
+          throw error;
+        }
         this.ensureLineage(lineage, command);
         this._rememberCredentials(command, body);
+        this.activateSession();
         return attempt.response!;
       }
       if (attempt.error instanceof ResponseError && !isTransient(attempt.error.errorCode)) {
+        if (automatic && lineage === this.lineage && CREDENTIAL_REFUSALS.has(attempt.error.errorCode))
+          this.signInCredentials = undefined;
         throw attempt.error;
       }
-      if (attempt.error instanceof VsrEvictionError || attempt.error instanceof TypeError) throw attempt.error;
+      if (attempt.error instanceof VsrEvictionError || attempt.error instanceof TypeError) {
+        if (automatic && lineage === this.lineage) this.signInCredentials = undefined;
+        throw attempt.error;
+      }
       retryDelay = await backOff(retryDelay, deadline, sessionSignal);
     }
   }
 
   private recoverSession(generation: number): void {
-    if (generation !== this.routingGeneration || this.recoveryPromise || this.lifetime.signal.aborted) return;
-    this.resetSession();
+    if (generation !== this.routingGeneration || this.lifetime.signal.aborted) return;
+    if (this.recoveryPromise) {
+      this.pendingRecoveryGeneration = generation;
+      return;
+    }
+    const lineage = this.lineage;
+    this.pendingRecoveryGeneration = undefined;
+    this.resetSession('lost');
     this.authenticationPromise = undefined;
-    this.recoveryPromise = this.signIn().then(() => undefined)
-      .catch((error) => { debug('session recovery failed', error); })
-      .finally(() => { this.recoveryPromise = undefined; });
+    let delay = RETRY_INTERVAL_MS;
+    const recovery = (async () => {
+      for (;;) {
+        try {
+          await this.signIn();
+        } catch (error) {
+          debug('session recovery failed', error);
+        }
+        const pending = this.pendingRecoveryGeneration;
+        this.pendingRecoveryGeneration = undefined;
+        if (pending === undefined || lineage !== this.lineage ||
+            this.lifetime.signal.aborted || !this.signInCredentials)
+          return;
+        if (pending === this.routingGeneration) {
+          this.resetSession('lost');
+          this.authenticationPromise = undefined;
+        } else if (this.isAuthenticated) {
+          return;
+        }
+        try {
+          await pause(Math.floor(Math.random() * (delay + 1)), this.lifetime.signal);
+        } catch {
+          return;
+        }
+        if (lineage !== this.lineage || this.lifetime.signal.aborted || !this.signInCredentials)
+          return;
+        delay = Math.min(delay * 2, MAX_RETRY_INTERVAL_MS);
+      }
+    })().finally(() => { if (this.recoveryPromise === recovery) this.recoveryPromise = undefined; });
+    this.recoveryPromise = recovery;
   }
 
   /**
@@ -1510,12 +1700,14 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   /**
-   * The `sessionReset` event says whether the reset ended a signed-in session.
-   * A reset after a refused sign-in ends none.
+   * Emits a `session` event with the new state and whether it ended a
+   * signed-in session. `disconnected` and `destroyed` always emit so open
+   * readers pause or stop even when no session was bound yet.
    */
-  private resetSession(): void {
+  private resetSession(state: Exclude<SessionState, 'idle' | 'active'> = 'lost'): void {
     const signedIn = this.isAuthenticated;
     const hadActivity = signedIn || this.vsrSession.hasActivity;
+    this._sessionState = state;
     this.routingGeneration += 1;
     this.sessionLifetime.abort(responseError(0, TRANSIENT_NOT_ACCEPTED));
     this.sessionLifetime = new AbortController();
@@ -1527,8 +1719,12 @@ export class CommandResponseStream extends EventEmitter {
     this.replicas.clear();
     this.bootstrap?._destroy();
     this.bootstrap = undefined;
+    this.bootstrapAbort?.abort();
+    this.bootstrapAbort = undefined;
     this.bootstrapPromise = undefined;
+    this.bootstrapPinned = false;
     this.rosterPromise = undefined;
+    this.rosterCommit = undefined;
     this.partitionRoutes.clear();
     this.groupAssignments.clear();
     this.metadataReplica = undefined;
@@ -1538,7 +1734,8 @@ export class CommandResponseStream extends EventEmitter {
     clearInterval(this.heartbeatIntervalHandler);
     this.heartbeatIntervalHandler = undefined;
     this.changed.pulse();
-    if (hadActivity) this.emit('sessionReset', signedIn);
+    if (hadActivity || state === 'disconnected' || state === 'destroyed')
+      this.emit('session', { state, signedIn } satisfies SessionChange);
   }
 
   private ensureLineage(lineage: number, command: number): void {
@@ -1635,13 +1832,24 @@ export class CommandResponseStream extends EventEmitter {
     const release = this.hold();
     const deadline = options.deadline ?? Date.now() + OPERATION_TIMEOUT_MS;
     const signal = AbortSignal.any([this.lifetime.signal, ...(options.signal ? [options.signal] : [])]);
+    let bumped = false;
     try {
       const body = payload();
       let admit!: () => void;
       const admitted = new Promise<void>((resolve) => { admit = resolve; });
-      const pending = this.serializeSession(() => {
+      const pending = this.serializeSession(async () => {
         admit();
-        return this.login(command, body, deadline, signal, lineage);
+        try {
+          return await this.login(command, body, deadline, signal, lineage);
+        } catch (error) {
+          if (lineage === this.lineage) {
+            bumped = true;
+            this.sessionLineage += 1;
+            this.signInCredentials = undefined;
+            this.resetSession('loggedOut');
+          }
+          throw error;
+        }
       });
       const authentication = pending.then(() => true)
         .finally(() => { if (this.authenticationPromise === authentication) this.authenticationPromise = undefined; });
@@ -1652,10 +1860,12 @@ export class CommandResponseStream extends EventEmitter {
       return await pending;
     } catch (error) {
       // A later sign-in, sign-out or disconnect of the caller ends this one with 40, whatever stage it waits at.
-      this.ensureLineage(lineage, command);
-      this.sessionLineage += 1;
-      this.signInCredentials = undefined;
-      this.resetSession();
+      if (!bumped) {
+        this.ensureLineage(lineage, command);
+        this.sessionLineage += 1;
+        this.signInCredentials = undefined;
+        this.resetSession('loggedOut');
+      }
       if (error instanceof VsrResponseTimeoutError)
         throw responseError(command, TRANSIENT_NOT_ACCEPTED);
       throw error;
@@ -1673,16 +1883,16 @@ export class CommandResponseStream extends EventEmitter {
         if (this.isAuthenticated) return true;
         if (!identity) return false;
         const command = 'token' in identity ? LOGIN_WITH_TOKEN : LOGIN;
+        let body: Buffer;
         try {
-          const body = 'token' in identity ? LOGIN_WITH_TOKEN.serialize(identity) : LOGIN.serialize(identity);
-          await this.login(command.code, body, Date.now() + OPERATION_TIMEOUT_MS, this.lifetime.signal, lineage);
-          return this.isAuthenticated;
+          body = 'token' in identity ? LOGIN_WITH_TOKEN.serialize(identity) : LOGIN.serialize(identity);
         } catch (error) {
-          if (lineage === this.lineage && (error instanceof TypeError || error instanceof VsrEvictionError ||
-              (error instanceof ResponseError && !isTransient(error.errorCode))))
+          if (lineage === this.lineage && error instanceof TypeError)
             this.signInCredentials = undefined;
           throw error;
         }
+        await this.login(command.code, body, Date.now() + OPERATION_TIMEOUT_MS, this.lifetime.signal, lineage, true);
+        return this.isAuthenticated;
       }).finally(() => { if (this.authenticationPromise === pending) this.authenticationPromise = undefined; });
       this.authenticationPromise = pending;
     }
@@ -1705,31 +1915,50 @@ export class CommandResponseStream extends EventEmitter {
     clearInterval(this.heartbeatIntervalHandler);
     this.heartbeatIntervalHandler = undefined;
     if (interval && this.isAuthenticated) {
+      let readings = new Map<IggyConnection, { heard: number, at: number }>();
       this.heartbeatIntervalHandler = setInterval(() => {
+        const now = Date.now();
+        const nextReadings = new Map<IggyConnection, { heard: number, at: number }>();
         for (const slot of this.replicas.values()) {
           // A retry budget limits one reconnect burst, not the life of the
           // session, so a long outage cannot leave the client down for good.
           if (slot.restartable) {
             slot.restartable = false;
-            slot.failure = undefined;
+            if (slot.failure instanceof NotConnectedError || slot.failure instanceof ReconnectExhaustedError)
+              slot.failure = undefined;
             void this.runReplica(slot);
           }
-          if (!slot.attached || !slot.connection?.connected || slot.heartbeat) continue;
+          if (!slot.attached || !slot.connection?.connected) continue;
+          const connection = slot.connection;
+          const previous = readings.get(connection);
+          const reading = !previous || previous.heard !== connection.received
+            ? { heard: connection.received, at: now } : previous;
+          if (now - reading.at >= LINK_SILENCE_TIMEOUT_MS) {
+            connection._destroy();
+            continue;
+          }
+          nextReadings.set(connection, reading);
+          if (slot.heartbeat) continue;
           slot.heartbeat = true;
           const signal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal, slot.lifetime.signal]);
-          void this.control(slot.connection, PING.code, PING.serialize(), Date.now() + OPERATION_TIMEOUT_MS, signal)
+          void this.control(connection, PING.code, PING.serialize(), now + OPERATION_TIMEOUT_MS, signal)
             .then(() => { this.emit('heartbeat'); })
             .catch((error) => {
               if (isSessionFailure(error)) this.recoverSession(slot.generation);
+              else if (error instanceof VsrResponseTimeoutError && connection.connected &&
+                  connection.received === reading.heard && Date.now() - reading.at >= LINK_SILENCE_TIMEOUT_MS)
+                connection._destroy();
               debug('replica heartbeat failed', error);
             }).finally(() => { slot.heartbeat = false; });
         }
+        readings = nextReadings;
       }, interval);
       this.heartbeatIntervalHandler.unref();
     }
     // A link that used its budget reports whether a heartbeat restarts it.
     for (const slot of this.replicas.values())
-      if (slot.restartable) slot.failure = this.budgetFailure(slot);
+      if (slot.restartable && (slot.failure instanceof NotConnectedError || slot.failure instanceof ReconnectExhaustedError))
+        slot.failure = this.budgetFailure(slot);
   }
 
   /**
@@ -1762,7 +1991,7 @@ export class CommandResponseStream extends EventEmitter {
     this.sessionLineage += 1;
     // A later call starts a sign-in of its own and does not wait for an ended one.
     this.authenticationPromise = undefined;
-    this.resetSession();
+    this.resetSession('disconnected');
   }
 
   /**
@@ -1785,7 +2014,7 @@ export class CommandResponseStream extends EventEmitter {
   destroy(): void {
     this.signInCredentials = undefined;
     this.lifetime.abort(new Error('client destroyed'));
-    this.resetSession();
+    this.resetSession('destroyed');
   }
 }
 

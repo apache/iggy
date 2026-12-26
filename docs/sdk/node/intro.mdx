@@ -196,6 +196,8 @@ The client constructor accepts a few options:
 
 - **reconnect**: automatic reconnection with `{ enabled, interval, maxRetries }`.
 - **heartbeatInterval**: the client pings the server every 5 seconds by default. `0` disables heartbeats. When server heartbeat eviction is enabled, silent consumer-group members can be evicted, so keep it well below the server's heartbeat timeout.
+
+  > Unreleased: while heartbeats are enabled, the client also closes any replica link that receives no bytes for 30 seconds so half-open connections fail over. Setting `heartbeatInterval` to `0` disables this silence check as well.
 - **maxResponseFrameSize**: response frames larger than this limit (default 64 MiB) are rejected and close the connection. Raise it when polling very large batches.
 - **poolSize**: the client currently supports exactly one pooled connection. `min`/`max` above 1 throw.
 - **TLS**: set `transport: 'TLS'` and pass Node `tls.ConnectionOptions` in `options`. See the [tcp-tls example](https://github.com/apache/iggy/tree/server-0.10.0/examples/node/src/tcp-tls).
@@ -223,6 +225,8 @@ If shutdown fails, for example because the final offset could not be stored, the
 stream emits an `error` event before `close`. An existing stream error, including
 one passed to `destroy(error)`, takes precedence. A shutdown rejection that is
 not an `Error` is available as the emitted error's `cause`.
+
+> Unreleased: an early stream end caused by `break` out of a `for await` loop or `stream/promises` `pipeline` (`ABORT_ERR` or `ERR_STREAM_PREMATURE_CLOSE`) does not hide a failed shutdown. `singleConsumerStream` and `groupConsumerStream` also emit failed offset rewinds on destroy before `close`, while keeping refused group leaves silent.
 
 ```javascript
 const readable = consumer.toReadable();

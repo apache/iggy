@@ -121,6 +121,7 @@ export class IggyConnection extends EventEmitter {
   socket!: Socket;
   connected = false;
   ending = false;
+  received = 0;
   failure?: unknown;
   readonly closed: Promise<void>;
   private close!: () => void;
@@ -281,6 +282,8 @@ export class IggyConnection extends EventEmitter {
     try {
       if (!Buffer.isBuffer(data))
         throw new ProtocolFrameError('socket returned text instead of binary data');
+      if (data.length > 0)
+        this.received += 1;
       const frames = this.decoder.push(data);
       if (!this.decoder.hasBufferedData) {
         clearTimeout(this.frameTimer);

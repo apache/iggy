@@ -18,10 +18,13 @@
 import type { Id } from '../identifier.utils.js';
 import type { ClientProvider, CommandResponse } from '../../client/index.js';
 import { wrapCommand } from '../command.utils.js';
+import { ResponseError } from '../error.utils.js';
 import { createGroup } from './create-group.command.js';
 import { GET_GROUP, type GetGroup } from './get-group.command.js';
 import { deserializeConsumerGroup, type ConsumerGroup } from './group.utils.js';
 import { joinGroup } from './join-group.command.js';
+
+const CONSUMER_GROUP_NAME_ALREADY_EXISTS = 5004;
 
 /**
  * Creates a virtual command that ensures a consumer group exists.
@@ -37,9 +40,15 @@ export const ensureConsumerGroup = (c: ClientProvider) =>
     groupName: string
   ): Promise<ConsumerGroup> {
     const group = await findGroup(c)({ streamId, topicId, groupId: groupName });
-    if (!group)
+    if (group) return group;
+    try {
       return await createGroup(c)({ streamId, topicId, name: groupName });
-    return group;
+    } catch (error) {
+      if (!(error instanceof ResponseError) || error.errorCode !== CONSUMER_GROUP_NAME_ALREADY_EXISTS) throw error;
+      const created = await findGroup(c)({ streamId, topicId, groupId: groupName });
+      if (!created) throw error;
+      return created;
+    }
   }
 
 /**

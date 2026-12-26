@@ -33,11 +33,15 @@ import type { DeferredPollOptions } from '../wire/message/deferred-poll.utils.js
 import { CommitPolicy, pollOptions, type PollOptions } from '../wire/message/poll-options.js';
 import type { PolledBatch } from '../wire/message/checkpoint.js';
 import { ReadError, type PartitionReader } from './partition-reader.js';
+import { chooseStreamCloseError } from './iggy-consumer.js';
 
 const DEFAULT_POLLING_RETRY_INTERVAL_MS = 1_000;
 // A closing stream keeps its client this long for the rewind and the leave of
 // its reader. A membership that it could not leave ends with the session lease.
 const CLOSE_TIMEOUT_MS = 5_000;
+// Stop owner probe retries shortly before the hard close limit so a final write
+// attempt and group leave can still run.
+const CLOSE_OWNER_BUDGET_MS = 4_000;
 const STALE_CLIENT = 30;
 const UNAUTHENTICATED = 40;
 const TRANSIENT_NOT_COMMITTED = 57;
@@ -169,21 +173,45 @@ const readerStream = async (
       });
     },
     destroy(error, callback) {
+      let settled = false;
       let released = false;
       const release = () => {
         if (released) return;
         released = true;
         raw.destroy();
       };
-      for (const batch of pushed.slice(pushed.length - this.readableLength).reverse()) reader.returned(batch);
-      // A client without a session can neither rewind nor leave, so it goes at once.
-      if (!raw.isAuthenticated) release();
-      const timer = setTimeout(release, CLOSE_TIMEOUT_MS);
-      reader.close().catch(() => undefined).finally(() => {
-        clearTimeout(timer);
+      const finish = (closeFailure?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(ownerTimer);
+        clearTimeout(closeTimer);
         release();
-        callback(error);
-      });
+        callback(chooseStreamCloseError(error, closeFailure));
+      };
+      for (const batch of pushed.slice(pushed.length - this.readableLength).reverse()) reader.returned(batch);
+      const needsRewind = reader.hasPendingRewind();
+      // A client that cannot sign in can neither rewind nor leave, and without a pending rewind
+      // an unauthenticated client does not wait for a sign-in.
+      if (!raw.isAuthenticated && !(raw.canAuthenticate && needsRewind)) {
+        release();
+        void reader.close().catch(() => undefined);
+        settled = true;
+        callback(chooseStreamCloseError(error,
+          needsRewind ? new Error('consumer stream closed without a session before rewinding offsets') : undefined));
+        return;
+      }
+      const ownerBudget = new AbortController();
+      const ownerTimer = setTimeout(() => ownerBudget.abort(), CLOSE_OWNER_BUDGET_MS);
+      const closeTimer = setTimeout(() => {
+        ownerBudget.abort();
+        release();
+        if (needsRewind && reader.hasPendingRewind())
+          finish(new Error('consumer stream close timed out before rewinding offsets'));
+      }, CLOSE_TIMEOUT_MS);
+      reader.close({ signal: ownerBudget.signal }).then(
+        () => finish(),
+        (failure: unknown) => finish(failure)
+      );
     }
   });
 };
