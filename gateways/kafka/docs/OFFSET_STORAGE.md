@@ -42,6 +42,18 @@ leaves it behind.
   and the next commit creates it again. In a cluster, the node that holds the partition can learn of
   the new group a moment later. So the second store names the metadata that the node must have, and
   Iggy takes the store only then.
+- A commit counts only for the topic that it came for. At the first commit for a topic, the gateway
+  reads the topic from Iggy, with the incarnation of each partition: a number that Iggy never gives
+  to a partition again. Each store names it, and Iggy refuses the store for any other. So if the
+  topic is deleted and created again while a commit is on its way, the commit answers 14, and its
+  offset does not land on the new topic. After a 14, the client sends the offset again, and that
+  retry counts for the new topic: the gateway reads that one and stores the offset there.
+  OffsetCommit v2 to v9 names a topic without its id, so the gateway cannot tell that the offset is
+  from the older topic. The Iggy group that such a commit creates can stay on the new topic without
+  an offset.
+- The gateway checks later commits against what it read, as Kafka checks a commit against its
+  metadata. It reads the topic again when Iggy's change log shows another one or more partitions,
+  when a commit names a partition that it does not know, and after Iggy refused a store.
 - A principal that a SASL or certificate listener signs in needs a read or manage permission to
   commit to a topic. It can be global on topics or streams, or on the topic's stream, or on the
   topic. Iggy needs the same from a user that creates a consumer group. `DescribeAcls` shows the
@@ -211,14 +223,9 @@ log decides each offset:
 - When the log refuses a commit, Iggy keeps what it holds. When the log holds a commit and Iggy
   fails, the client gets the error. Its next commit of that offset stores it in Iggy again.
 - At the first commit for a topic, the gateway reads the topic from Iggy. Then it waits until the
-  change log shows that topic, so the log names the topic's incarnation. A commit that the change
-  log does not catch up with in the request's time answers `COORDINATOR_LOAD_IN_PROGRESS` (14).
-  The gateway checks later commits against what it read, as Kafka checks a commit against its
-  metadata. It reads the topic again when the number of partitions changes.
-- The change log shows a topic that was created again up to about a second later. So the store in
-  Iggy names the incarnation of the partition, and Iggy refuses it for any other. The commit then
-  answers 14, the client tries again, and the gateway reads the new topic. So no offset counts for
-  a topic that is gone.
+  change log shows that topic, so the log names the topic's incarnation. The change log shows a
+  topic that was created again up to about a second later. A commit that the change log does not
+  catch up with in the request's time answers `COORDINATOR_LOAD_IN_PROGRESS` (14).
 - The coordinator checks the member and its generation twice: when the commit arrives, and when
   the commit enters the queue of the log. The group cannot change between the second check and the
   queue. So a commit that waited never replaces a commit of a later generation. It answers the

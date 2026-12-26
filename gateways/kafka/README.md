@@ -1159,8 +1159,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   The Java admin client does not retry that code by itself: `kafka-topics.sh` and
   `Admin.createPartitions` report a `TimeoutException`, and the caller must retry.
 - OffsetCommit and OffsetFetch cost one Iggy call per partition, spread over the offset slots. In a
-  cluster, an offset commit client can also open one connection per node for stores. With the
-  coordinator log, the first commit for a topic also reads the topic from Iggy.
+  cluster, an offset commit client can also open one connection per node for stores. The first
+  commit for a topic also reads the topic from Iggy.
 - Order: with `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` on (the default), an idempotent producer keeps its
   order. The partition refuses a batch that does not follow with 45, and the producer sends it
   again. With the switch off, every producer, the idempotent Java default too, needs

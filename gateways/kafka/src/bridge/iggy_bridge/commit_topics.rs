@@ -17,14 +17,15 @@
 
 //! The Iggy topic that the commits of a Kafka topic go to, with the incarnation of each partition.
 //!
-//! The coordinator log names the incarnation of the topic with each offset, and gets it from Iggy's
-//! change log. A topic that was deleted and created again under its name shows there a moment later.
-//! So a commit can name the older topic in the log, while the name alone leads its store to the newer
-//! one. The deletion of the older topic then removes the offset from the log. To prevent that, each
-//! store names the incarnation of its partition, and Iggy refuses it for any other.
+//! A topic can be deleted and created again under its name while a commit is on its way, and the
+//! name alone then leads the store to the newer topic. So each store names the incarnation of its
+//! partition, and Iggy refuses it for any other. The bridge reads the topic from Iggy at its first
+//! commit, and keeps it until Iggy's change log shows another one or Iggy refuses a store.
 //!
-//! The change log does not name the incarnations of partitions, so the bridge reads the topic once
-//! from Iggy. The creation time tells whether both name the same topic.
+//! The coordinator log names the incarnation of the topic with each offset, and gets it from the
+//! change log. A topic that was created again shows there a moment later. A commit that names the
+//! older topic in the log would go with it, so the bridge waits until the change log shows the
+//! topic that it read. The creation time tells whether both name the same topic.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,11 +39,20 @@ use super::group_offsets::{OffsetCalls, slot_of};
 use super::{IggyBridge, TopicShapes};
 use crate::bridge::error::BridgeError;
 
+/// How many topics [`CommitTopics`] keeps while the bridge may not read the change log. Only a
+/// refused store then tells that a topic is gone, so the topics that no group commits to any more
+/// would stay.
+const MAX_UNSHOWN_TOPICS: usize = 10_000;
+
+/// How many topics go once more than [`MAX_UNSHOWN_TOPICS`] are kept: those that no commit used
+/// for the longest time. Several go at once, because finding them looks at each kept topic.
+const UNSHOWN_TOPICS_DROPPED: usize = MAX_UNSHOWN_TOPICS / 10;
+
 /// The Iggy topic that the commits of a Kafka topic go to.
 #[derive(Debug, Clone)]
 pub struct CommitTopic {
-    /// See [`TopicShape::incarnation`]. `None` when the change log cannot tell it, because the
-    /// bridge may no longer read it.
+    /// See [`TopicShape::incarnation`]. `None` when the change log did not show the topic, because
+    /// the bridge may not read it, or because no coordinator log waits for it.
     pub(crate) incarnation: Option<u64>,
     partitions: Arc<[PartitionContext]>,
 }
@@ -55,36 +65,76 @@ impl CommitTopic {
     }
 }
 
-/// The topics that the bridge read for commits, by Kafka name.
+/// The topics that the bridge read for commits.
 #[derive(Default)]
-pub(super) struct CommitTopics(Mutex<HashMap<String, ReadTopic>>);
+pub(super) struct CommitTopics(Mutex<KeptTopics>);
+
+#[derive(Default)]
+struct KeptTopics {
+    /// By Kafka name.
+    topics: HashMap<String, KeptTopic>,
+    /// Counts the uses of all topics, so each use has its own number.
+    uses: u64,
+}
+
+struct KeptTopic {
+    read: ReadTopic,
+    /// The number of its last use.
+    used: u64,
+}
 
 impl CommitTopics {
     /// Keeps `topic` as `kafka_topic`. Drops the topics that `shown` does not show, once more are
-    /// kept than it shows, since [`IggyBridge::commit_topic`] never returns those.
-    fn keep(&self, kafka_topic: &str, topic: ReadTopic, shown: &TopicShapes) {
-        let mut topics = self.lock();
-        let _: Option<ReadTopic> = topics.insert(kafka_topic.to_owned(), topic);
-        if topics.len() > shown.len() {
-            topics.retain(|kept, _| shown.contains_key(kept));
+    /// kept than it shows, since [`IggyBridge::commit_topic`] never returns those. Without `shown`,
+    /// it drops [`UNSHOWN_TOPICS_DROPPED`] of them past [`MAX_UNSHOWN_TOPICS`], and their next
+    /// commits read them again.
+    fn keep(&self, kafka_topic: &str, topic: ReadTopic, shown: Option<&TopicShapes>) {
+        let mut kept = self.lock();
+        kept.uses += 1;
+        let topic = KeptTopic {
+            read: topic,
+            used: kept.uses,
+        };
+        let _: Option<KeptTopic> = kept.topics.insert(kafka_topic.to_owned(), topic);
+        match shown {
+            Some(shown) if kept.topics.len() > shown.len() => {
+                kept.topics.retain(|name, _| shown.contains_key(name));
+            }
+            None if kept.topics.len() > MAX_UNSHOWN_TOPICS => {
+                kept.drop_unused(UNSHOWN_TOPICS_DROPPED);
+            }
+            Some(_) | None => {}
         }
     }
 
-    /// The topic kept as `kafka_topic`, when it is the one that `shape` shows.
-    fn shown_as(&self, kafka_topic: &str, shape: &TopicShape) -> Option<ReadTopic> {
-        self.lock()
-            .get(kafka_topic)
-            .filter(|topic| topic.is_shown_as(shape))
-            .cloned()
+    fn kept(&self, kafka_topic: &str) -> Option<ReadTopic> {
+        let mut kept = self.lock();
+        kept.uses += 1;
+        let used = kept.uses;
+        let read = kept.topics.get_mut(kafka_topic).map(|topic| {
+            topic.used = used;
+            topic.read.clone()
+        });
+        drop(kept);
+        read
     }
 
     fn forget(&self, kafka_topic: &str) {
-        let _: Option<ReadTopic> = self.lock().remove(kafka_topic);
+        let _: Option<KeptTopic> = self.lock().topics.remove(kafka_topic);
     }
 
     /// Each update is whole, so the topics stay sound after a panic elsewhere.
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, ReadTopic>> {
+    fn lock(&self) -> MutexGuard<'_, KeptTopics> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl KeptTopics {
+    /// Drops the `count` topics whose last use is the longest ago. More than `count` are kept.
+    fn drop_unused(&mut self, count: usize) {
+        let mut uses: Vec<u64> = self.topics.values().map(|topic| topic.used).collect();
+        let (_, &mut first_kept, _) = uses.select_nth_unstable(count);
+        self.topics.retain(|_, topic| topic.used >= first_kept);
     }
 }
 
@@ -120,18 +170,23 @@ impl From<TopicDetails> for ReadTopic {
 
 impl IggyBridge {
     /// The Iggy topic of `kafka_topic` from the last [`Self::read_commit_topic`], when the change
-    /// log still shows that one. Makes no Iggy call.
+    /// log still shows that one. While the bridge may not read the change log, it is the one of the
+    /// last read until [`Self::forget_commit_topic`]. Makes no Iggy call.
     pub(crate) fn commit_topic(&self, kafka_topic: &str) -> Option<CommitTopic> {
-        let shape = self.topic_shape(kafka_topic)?;
-        let read = self.commit_topics.shown_as(kafka_topic, &shape)?;
-        Some(CommitTopic {
-            incarnation: Some(shape.incarnation),
+        let read = self.commit_topics.kept(kafka_topic)?;
+        let incarnation = self
+            .topic_shape(kafka_topic)
+            .filter(|shape| read.is_shown_as(shape))
+            .map(|shape| shape.incarnation);
+        (incarnation.is_some() || !self.follows_topics()).then_some(CommitTopic {
+            incarnation,
             partitions: read.partitions,
         })
     }
 
-    /// Reads the Iggy topic of `kafka_topic` on an offset slot, and waits until the change log
-    /// shows it. `None` when Iggy holds no such topic.
+    /// Reads the Iggy topic of `kafka_topic` on an offset slot. `for_log` waits until the change
+    /// log shows the topic, because the coordinator log names its incarnation. `None` when Iggy
+    /// holds no such topic.
     ///
     /// # Errors
     ///
@@ -140,6 +195,7 @@ impl IggyBridge {
     pub(crate) async fn read_commit_topic(
         &self,
         kafka_topic: &str,
+        for_log: bool,
         calls: &OffsetCalls,
     ) -> Result<Option<CommitTopic>, BridgeError> {
         let target = self.topic_target(kafka_topic)?;
@@ -158,11 +214,14 @@ impl IggyBridge {
             return Ok(None);
         };
         let read = ReadTopic::from(details);
-        let incarnation = self
-            .shown_incarnation(kafka_topic, read.created_at, calls.deadline())
-            .await?;
-        self.commit_topics
-            .keep(kafka_topic, read.clone(), &self.topic_shapes.borrow());
+        let incarnation = if for_log {
+            self.shown_incarnation(kafka_topic, read.created_at, calls.deadline())
+                .await?
+        } else {
+            refuse_replaced(self.topic_shape(kafka_topic), read.created_at)?;
+            None
+        };
+        self.keep_commit_topic(kafka_topic, read.clone());
         Ok(Some(CommitTopic {
             incarnation,
             partitions: read.partitions,
@@ -172,6 +231,17 @@ impl IggyBridge {
     /// Makes the next commit for `kafka_topic` read its topic from Iggy again.
     pub(crate) fn forget_commit_topic(&self, kafka_topic: &str) {
         self.commit_topics.forget(kafka_topic);
+    }
+
+    fn keep_commit_topic(&self, kafka_topic: &str, read: ReadTopic) {
+        let shown = self.follows_topics().then(|| self.topic_shapes.borrow());
+        self.commit_topics
+            .keep(kafka_topic, read, shown.as_deref().map(AsRef::as_ref));
+    }
+
+    /// Whether the change log shows each topic that Iggy creates or deletes.
+    fn follows_topics(&self) -> bool {
+        self.offset_group_source() == OffsetGroupSource::ChangeLog
     }
 
     /// The incarnation of the topic that Iggy created at `created_at` as `kafka_topic`, once the
@@ -186,23 +256,33 @@ impl IggyBridge {
         let mut changes = self.topic_shapes();
         loop {
             let shown = changes.borrow_and_update().get(kafka_topic).copied();
-            match shown {
-                Some(shape) if shape.created_at == created_at => {
-                    return Ok(Some(shape.incarnation));
-                }
-                // The node that answered the read lags behind the one that serves the change log.
-                Some(shape) if shape.created_at > created_at => {
-                    return Err(BridgeError::Iggy(IggyError::TransientNotAccepted));
-                }
-                Some(_) | None => {}
+            refuse_replaced(shown, created_at)?;
+            if let Some(shape) = shown.filter(|shape| shape.created_at == created_at) {
+                return Ok(Some(shape.incarnation));
             }
-            if self.offset_group_source() != OffsetGroupSource::ChangeLog {
+            if !self.follows_topics() {
                 return Ok(None);
             }
             if !matches!(timeout_at(deadline, changes.changed()).await, Ok(Ok(()))) {
                 return Err(BridgeError::Timeout);
             }
         }
+    }
+}
+
+/// Refuses a topic that a read returned, created at `created_at`, when the change log shows a newer
+/// one of the name, `shown`. The node that answered the read then lags behind the one that serves
+/// the change log.
+///
+/// # Errors
+///
+/// [`IggyError::TransientNotAccepted`], so the client tries again.
+const fn refuse_replaced(shown: Option<TopicShape>, created_at: u64) -> Result<(), BridgeError> {
+    match shown {
+        Some(shape) if shape.created_at > created_at => {
+            Err(BridgeError::Iggy(IggyError::TransientNotAccepted))
+        }
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -239,9 +319,7 @@ mod tests {
                 })
                 .collect(),
         };
-        bridge
-            .commit_topics
-            .keep("orders", topic, &bridge.topic_shapes.borrow());
+        bridge.keep_commit_topic("orders", topic);
     }
 
     /// The change log can show a new topic a moment after Iggy created it. Logged before then, an
@@ -328,6 +406,56 @@ mod tests {
         assert!(bridge.commit_topic("orders").is_none(), "forgotten");
     }
 
+    /// Only a refused store tells then that the topic is another one, see
+    /// [`IggyBridge::forget_commit_topic`].
+    #[tokio::test]
+    async fn given_no_change_log_should_keep_a_topic_until_it_is_forgotten() {
+        let bridge = IggyBridge::offline();
+
+        read(&bridge, &shape(7, 2));
+
+        let topic = bridge.commit_topic("orders").unwrap();
+        assert_eq!(topic.incarnation, None, "no change log names it");
+        assert_eq!(topic.partition(1).unwrap().incarnation, 8);
+        bridge.forget_commit_topic("orders");
+        assert!(bridge.commit_topic("orders").is_none(), "forgotten");
+    }
+
+    /// Without the coordinator log, nothing waits for the change log. The older topic would still
+    /// be the one that the next commits use.
+    #[test]
+    fn given_a_read_of_an_older_topic_than_the_change_log_shows_should_be_refused() {
+        for (shown, accepted) in [(None, true), (Some(7), true), (Some(9), false)] {
+            let answer = refuse_replaced(shown.map(|created_at| shape(created_at, 1)), 7);
+            assert_eq!(answer.is_ok(), accepted, "the change log shows {shown:?}");
+        }
+    }
+
+    #[test]
+    fn given_no_change_log_when_too_many_topics_are_kept_should_drop_only_those_unused_longest() {
+        let topics = CommitTopics::default();
+        let topic = ReadTopic {
+            created_at: 7,
+            partitions: Arc::default(),
+        };
+        let name = |number: usize| format!("orders-{number}");
+        for number in 0..MAX_UNSHOWN_TOPICS {
+            topics.keep(&name(number), topic.clone(), None);
+        }
+        assert!(topics.kept(&name(0)).is_some(), "a commit uses it again");
+
+        topics.keep("payments", topic, None);
+
+        let kept = topics.lock();
+        let dropped: Vec<usize> = (0..MAX_UNSHOWN_TOPICS)
+            .filter(|number| !kept.topics.contains_key(&name(*number)))
+            .collect();
+        let unused: Vec<usize> = (1..=UNSHOWN_TOPICS_DROPPED).collect();
+        assert_eq!(dropped, unused);
+        assert!(kept.topics.contains_key("payments"));
+        drop(kept);
+    }
+
     #[test]
     fn given_more_kept_topics_than_the_change_log_shows_should_drop_the_ones_it_does_not() {
         let topics = CommitTopics::default();
@@ -341,10 +469,10 @@ mod tests {
                 .map(|name| ((*name).to_string(), shape(7, 0)))
                 .collect()
         };
-        topics.keep("orders", topic.clone(), &shown(&["orders"]));
-        topics.keep("payments", topic, &shown(&["payments"]));
+        topics.keep("orders", topic.clone(), Some(&shown(&["orders"])));
+        topics.keep("payments", topic, Some(&shown(&["payments"])));
 
-        let kept: Vec<String> = topics.lock().keys().cloned().collect();
+        let kept: Vec<String> = topics.lock().topics.keys().cloned().collect();
         assert_eq!(kept, ["payments"]);
     }
 }
