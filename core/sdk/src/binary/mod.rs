@@ -189,6 +189,16 @@ macro_rules! impl_binary_client {
                     .await
             }
 
+            fn observe_topic_partition_count(
+                &self,
+                stream_id: &iggy_common::Identifier,
+                topic_id: &iggy_common::Identifier,
+                details: &iggy_common::TopicDetails,
+            ) {
+                self.driver
+                    .observe_partition_count(stream_id, topic_id, details);
+            }
+
             fn get_heartbeat_interval(&self) -> iggy_common::NonZeroIggyDuration {
                 self.config.heartbeat_interval
             }

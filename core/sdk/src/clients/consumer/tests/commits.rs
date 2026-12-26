@@ -1404,3 +1404,34 @@ async fn given_auto_commit_with_slow_store_past_drain_timeout_when_shutting_down
         replacement.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_zero_offset_drain_timeout_when_shutting_down_with_pending_auto_commit_should_skip_drain_and_return_ok()
+ {
+    let (client, cluster) = connect_to_three_replicas().await;
+    let client_ref = IggyRwLock::new(ClientWrapper::Tcp(client));
+    answer_lookups(&cluster);
+    script_primary(
+        &cluster,
+        FETCH_MESSAGES_CODE,
+        [reply_of(&[0]), Answer::Silence],
+    );
+    let mut consumer = IggyConsumerBuilder::new(
+        client_ref,
+        "consumer".to_owned(),
+        standalone(),
+        Identifier::numeric(1).unwrap(),
+        Identifier::numeric(1).unwrap(),
+        None,
+    )
+    .partitions([POLLED_PARTITION])
+    .polling_strategy(PollingStrategy::first())
+    .poll_options(auto_options(auto(CommitAfter::Delivery)))
+    .offset_drain_timeout(IggyDuration::from(Duration::ZERO))
+    .build();
+    consumer.init().await.unwrap();
+    assert_eq!(next_message(&mut consumer).await.message.header.offset, 0);
+
+    consumer.shutdown().await.unwrap();
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+}

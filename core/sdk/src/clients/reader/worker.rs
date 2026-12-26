@@ -36,7 +36,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior, timeout_at};
 use tracing::{error, warn};
 
-use super::progress::{PendingCommit, same_incarnation_and_owner};
+use super::progress::{OwnerVerifyResult, PendingCommit, same_incarnation_and_owner};
 use super::{Config, FetchCapacity, ORDERING, ReadError, Refusal, Reply, Shared, first_as_offset};
 use crate::driver::{
     DEFERRED_CONSUMER_CAPACITY, MAX_DEFERRED_REQUESTS_PER_CONSUMER, with_deadline,
@@ -71,9 +71,9 @@ struct CompletedLookup {
     partition: u32,
     /// The generation of the partition when the lookup started.
     generation: u64,
-    /// Whether this lookup verifies ownership after a new owner generation rather than resolving
-    /// an initial `OnRead` start.
-    verify_owner: bool,
+    /// Store-activity sequence captured when this lookup verifies ownership after a new owner
+    /// generation, or `None` when resolving an initial `OnRead` start.
+    verify_seq: Option<u64>,
     /// The stored offset returned by the server, `None` when no offset is stored.
     stored: Result<Option<u64>, IggyError>,
 }
@@ -83,6 +83,7 @@ struct CompletedLookup {
 struct LostRead {
     operation: u64,
     first_offset: Option<u64>,
+    last_offset: Option<u64>,
     owner_generation: u64,
     /// `FetchProgressUncertain` is silenced while retrying; if the partition leaves before a
     /// subsequent read resolves it, `apply` must report it. Other errors were already reported.
@@ -266,6 +267,8 @@ pub(super) struct Worker {
     positions: BTreeMap<u32, PollingStrategy>,
     /// The generation of each position.
     generations: BTreeMap<u32, u64>,
+    /// Group partitions whose initial stored offset has already been observed in this assignment.
+    seeded_ownership: BTreeSet<u32>,
     /// The position that the generation of a partition started at: that of a seek, or the
     /// first message that a `Last` or `Timestamp` start resolved to.
     seek_starts: BTreeMap<u32, PollingStrategy>,
@@ -341,6 +344,7 @@ impl Worker {
             joining: is_group,
             positions: BTreeMap::new(),
             generations,
+            seeded_ownership: BTreeSet::new(),
             seek_starts: BTreeMap::new(),
             retry_at: BTreeMap::new(),
             partitions: Vec::new(),
@@ -814,7 +818,7 @@ impl Worker {
                             Some(partition),
                             IggyError::FetchProgressUncertain(lost.operation),
                         );
-                        error.offset = lost.first_offset;
+                        error.first_missing = lost.first_offset;
                         self.report_for_generation(error, generation);
                     }
                     let _: Option<u64> = self.reported_blocks.remove(&partition);
@@ -826,6 +830,7 @@ impl Worker {
             }
             let stays = |partition: &u32| staying.binary_search(partition).is_ok();
             self.positions.retain(|partition, _| stays(partition));
+            self.seeded_ownership.retain(stays);
             self.checked_empty.retain(stays);
             self.seek_starts.retain(|partition, _| stays(partition));
             self.stopped.retain(stays);
@@ -990,9 +995,11 @@ impl Worker {
             let partition = self.partitions[index];
             if self.is_idle(partition) {
                 if self.needs_lookup(partition) {
-                    self.spawn_lookup(partition, false);
-                } else if self.needs_owner_verification(partition) {
-                    self.spawn_lookup(partition, true);
+                    self.spawn_lookup(partition, None);
+                } else if self.needs_owner_verification(partition)
+                    && let Some(verify_seq) = self.shared.progress.owner_verify_token(partition)
+                {
+                    self.spawn_lookup(partition, Some(verify_seq));
                 }
             }
         }
@@ -1019,7 +1026,7 @@ impl Worker {
                 return;
             }
             let partition = self.partitions[(start + index) % self.partitions.len()];
-            if !self.is_idle(partition) {
+            if !self.is_idle(partition) || self.needs_owner_verification(partition) {
                 continue;
             }
             let Some(capacity) = self.reserve_recovery(partition) else {
@@ -1278,7 +1285,7 @@ impl Worker {
                 break;
             }
             let partition = self.partitions[(start + index) % self.partitions.len()];
-            if !self.is_idle(partition) {
+            if !self.is_idle(partition) || self.needs_owner_verification(partition) {
                 continue;
             }
             let on_read = self.config.on_read();
@@ -1338,6 +1345,7 @@ impl Worker {
     fn fetched_by_group(&self, partition: u32) -> bool {
         !self.probing.contains(&partition)
             && !self.needs_start(partition)
+            && !self.needs_owner_verification(partition)
             && !self.read_alone.contains(&partition)
             && self.catching_up(partition).is_none()
             && fetched_by_group_kind(self.recorded(partition).kind)
@@ -1666,7 +1674,7 @@ impl Worker {
         }
     }
 
-    fn spawn_lookup(&mut self, partition: u32, verify_owner: bool) {
+    fn spawn_lookup(&mut self, partition: u32, verify_seq: Option<u64>) {
         let progress = Arc::clone(&self.shared.progress);
         let epoch = self.epoch;
         let generation = self.generation(partition);
@@ -1678,7 +1686,7 @@ impl Worker {
                 epoch,
                 partition,
                 generation,
-                verify_owner,
+                verify_seq,
                 stored,
             })
         });
@@ -1804,6 +1812,7 @@ impl Worker {
                 .checked_add(1)
                 .map(|next| continuation_at(partition, next, context)),
             offset: record.as_ref().and_then(|record| record.offset),
+            first_missing: None,
             record: record.map(|record| record.bytes),
             lost: None,
         });
@@ -1840,6 +1849,10 @@ impl Worker {
                 self.shared
                     .progress
                     .record_committed_read(partition, section.next_offset.saturating_sub(1));
+            } else if sent.kind == PollingKind::Next && self.seeded_ownership.insert(partition) {
+                self.shared
+                    .progress
+                    .observe_initial_stored(partition, section_start(section).checked_sub(1));
             }
             let _: Option<u64> = self.served.insert(partition, self.replies);
             let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
@@ -1856,7 +1869,7 @@ impl Worker {
             epoch,
             partition,
             generation,
-            verify_owner,
+            verify_seq,
             stored,
         } = completed;
         let _: Option<Active> = self.active.remove(&partition);
@@ -1866,33 +1879,39 @@ impl Worker {
         if !self.is_current(epoch)
             || self.generation(partition) != generation
             || self.held.contains(&partition)
-            || (!verify_owner && self.positions.contains_key(&partition))
+            || (verify_seq.is_none() && self.positions.contains_key(&partition))
         {
             return;
         }
-        match stored {
-            Ok(stored) if verify_owner => {
-                if let Err(new_generation) = self
-                    .shared
-                    .progress
-                    .verify_owner_offset(partition, generation, stored)
-                {
-                    let _: Option<u64> = self.generations.insert(partition, new_generation);
-                    let _: Option<PollingStrategy> = self.seek_starts.remove(&partition);
-                    let _: bool = self.stopped.remove(&partition);
-                    let _: bool = self.backlogged.remove(&partition);
-                    let _: bool = self.read_alone.remove(&partition);
-                    let _: Option<u64> = self.read_alone_until.remove(&partition);
-                    let resume = stored.map_or(self.config.start, |offset| {
-                        PollingStrategy::offset(offset.saturating_add(1))
-                    });
-                    self.set_position(partition, resume);
+        match (stored, verify_seq) {
+            (Ok(stored), Some(expected_seq)) => {
+                match self.shared.progress.verify_owner_offset(
+                    partition,
+                    generation,
+                    expected_seq,
+                    stored,
+                ) {
+                    OwnerVerifyResult::Verified | OwnerVerifyResult::Retry => {}
+                    OwnerVerifyResult::Ended(new_generation) => {
+                        let _: Option<u64> = self.generations.insert(partition, new_generation);
+                        let _: bool = self.seeded_ownership.insert(partition);
+                        let _: Option<PollingStrategy> = self.seek_starts.remove(&partition);
+                        let _: bool = self.stopped.remove(&partition);
+                        let _: bool = self.backlogged.remove(&partition);
+                        let _: bool = self.read_alone.remove(&partition);
+                        let _: Option<u64> = self.read_alone_until.remove(&partition);
+                        let resume = stored.map_or(self.config.start, |offset| {
+                            PollingStrategy::offset(offset.saturating_add(1))
+                        });
+                        self.set_position(partition, resume);
+                    }
                 }
             }
-            Ok(stored) => {
+            (Ok(stored), None) => {
                 self.shared
                     .progress
                     .observe_initial_stored(partition, stored);
+                let _: bool = self.seeded_ownership.insert(partition);
                 let start = if stored.is_some() {
                     PollingStrategy::next()
                 } else {
@@ -1900,11 +1919,11 @@ impl Worker {
                 };
                 self.set_position(partition, start);
             }
-            Err(IggyError::LaneBlocked(operation)) => self.refuse(
+            (Err(IggyError::LaneBlocked(operation)), _) => self.refuse(
                 &[partition],
                 IggyError::PartitionLaneBlocked(partition, operation),
             ),
-            Err(error) => self.refuse(&[partition], error),
+            (Err(error), _) => self.refuse(&[partition], error),
         }
     }
 
@@ -1937,6 +1956,13 @@ impl Worker {
                     && completed.strategy == self.position(partition)
                     && let Some(first) = polled.messages.first()
                 {
+                    if completed.strategy.kind == PollingKind::Next
+                        && self.seeded_ownership.insert(partition)
+                    {
+                        self.shared
+                            .progress
+                            .observe_initial_stored(partition, first.header.offset.checked_sub(1));
+                    }
                     let position = if completed.strategy.kind == PollingKind::Next {
                         self.continue_at(partition, first.header.offset, polled.context())
                     } else {
@@ -2149,8 +2175,8 @@ impl Worker {
             }
         }
         // As in `complete_fetch`, only a `Next` read ends the lost read.
-        if current && commits {
-            self.confirm_poll(partition, last, completed.strategy.kind);
+        if current {
+            self.record_poll_progress(partition, completed.strategy.kind, commits, first, last);
         }
         // The server starts a read below the history it holds at its first message, as after
         // retention, so the offsets before that message are gone. The reply is not delivered:
@@ -2195,10 +2221,23 @@ impl Worker {
         Vec::new()
     }
 
-    fn confirm_poll(&mut self, partition: u32, last: u64, kind: PollingKind) {
-        self.shared.progress.record_committed_read(partition, last);
-        if kind == PollingKind::Next {
-            let _: Option<LostRead> = self.lost_operations.remove(&partition);
+    fn record_poll_progress(
+        &mut self,
+        partition: u32,
+        kind: PollingKind,
+        commits: bool,
+        first: u64,
+        last: u64,
+    ) {
+        if commits {
+            self.shared.progress.record_committed_read(partition, last);
+            if kind == PollingKind::Next {
+                let _: Option<LostRead> = self.lost_operations.remove(&partition);
+            }
+        } else if kind == PollingKind::Next && self.seeded_ownership.insert(partition) {
+            self.shared
+                .progress
+                .observe_initial_stored(partition, first.checked_sub(1));
         }
     }
 
@@ -2279,7 +2318,11 @@ impl Worker {
                 polled.current_offset.saturating_add(1),
                 context,
             ) {
-                if self.lost_read_under_other_owner(partition, context) {
+                if self.skipped_by_other_owner(
+                    partition,
+                    polled.current_offset.saturating_add(1),
+                    context,
+                ) {
                     let operation = self
                         .lost_operations
                         .remove(&partition)
@@ -2609,7 +2652,7 @@ impl Worker {
             Some(partition),
             IggyError::FetchProgressUncertain(lost.operation),
         );
-        error.offset = lost.first_offset;
+        error.first_missing = lost.first_offset;
         self.report(error);
         true
     }

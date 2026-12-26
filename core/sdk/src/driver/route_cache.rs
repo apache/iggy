@@ -132,18 +132,31 @@ pub struct RouteCache {
     /// All `(stream_id, topic_id)` spellings currently holding a route for each topic incarnation,
     /// so `partition_count` sees the newest usable count learned under any spelling of that topic.
     incarnation_spellings: HashMap<u64, Vec<(Identifier, Identifier)>>,
+    /// Bumped whenever a route lookup replaces an entry with a different topic incarnation.
+    incarnation_changes: u64,
     lookups: u64,
     refusals: u64,
 }
 
 impl RouteCache {
-    pub(super) fn observe_partition_count(&mut self, details: &iggy_common::TopicDetails) {
+    pub(crate) const fn incarnation_changes(&self) -> u64 {
+        self.incarnation_changes
+    }
+    pub(super) fn observe_partition_count(
+        &mut self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        details: &iggy_common::TopicDetails,
+    ) {
         for partition in &details.partitions {
             let context = partition.context;
             let Some(aliases) = self.incarnation_spellings.get(&context.incarnation) else {
                 continue;
             };
             for (stream, topic) in aliases {
+                if stream == stream_id && topic == topic_id {
+                    continue;
+                }
                 if let Some(entry) = self
                     .streams
                     .get_mut(stream)
@@ -344,6 +357,7 @@ impl RouteCache {
             }
             let _: Option<PartitionKey> = self.by_lookup.remove(&replaced.lookup);
             if replaced.cached.route.incarnation != route.incarnation {
+                self.incarnation_changes = self.incarnation_changes.wrapping_add(1);
                 let still_present =
                     self.topic(&key.stream_id, &key.topic_id)
                         .is_some_and(|routes| {

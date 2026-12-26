@@ -242,12 +242,18 @@ impl Worker {
             let current = committing && sent == self.position(partition);
             let start = section_start(&section);
             if current && self.skipped_by_lost_read(partition, &sent, start, section.context) {
-                if self.lost_read_under_other_owner(partition, section.context) {
+                if self.skipped_by_other_owner(partition, start, section.context) {
                     let operation = self
                         .lost_operations
                         .remove(&partition)
                         .map_or(0, |entry| entry.operation);
-                    self.report(lost_range(partition, operation, sent.value..=start - 1));
+                    self.deliver(
+                        Err(Refusal {
+                            error: lost_range(partition, operation, sent.value..=start - 1),
+                            generation: Some(generation),
+                        }),
+                        Arc::clone(capacity),
+                    );
                 } else {
                     let until = section.next_offset.saturating_sub(1);
                     self.start_catch_up(partition, sent.value, until, section.context);
@@ -365,12 +371,18 @@ impl Worker {
         mut polled: PolledMessages,
         capacity: Arc<FetchCapacity>,
     ) -> Result<(PolledMessages, Arc<FetchCapacity>), Vec<u32>> {
-        if self.lost_read_under_other_owner(partition, polled.context()) {
+        if self.skipped_by_other_owner(partition, first, polled.context()) {
             let operation = self
                 .lost_operations
                 .remove(&partition)
                 .map_or(0, |entry| entry.operation);
-            self.report(lost_range(partition, operation, strategy.value..=first - 1));
+            self.deliver(
+                Err(Refusal {
+                    error: lost_range(partition, operation, strategy.value..=first - 1),
+                    generation: Some(generation),
+                }),
+                Arc::clone(&capacity),
+            );
             return Ok((polled, capacity));
         }
         self.start_catch_up(partition, strategy.value, last, polled.context());
@@ -400,16 +412,24 @@ impl Worker {
                 owner_generation
             };
             let first_offset = known_offset(&recorded);
+            let last_offset = first_offset.map(|first| {
+                first.saturating_add(u64::from(self.config.options.count).saturating_sub(1))
+            });
             let _: &mut LostRead = self
                 .lost_operations
                 .entry(partition)
                 .and_modify(|entry| {
                     entry.operation = operation;
                     entry.unreported = true;
+                    entry.last_offset = match (entry.last_offset, last_offset) {
+                        (Some(existing), Some(new_last)) => Some(existing.max(new_last)),
+                        (existing, new_last) => existing.or(new_last),
+                    };
                 })
                 .or_insert(LostRead {
                     operation,
                     first_offset,
+                    last_offset,
                     owner_generation,
                     unreported: true,
                 });
@@ -433,16 +453,23 @@ impl Worker {
     }
 
     /// Whether the lost read held for `partition` ran under a different non-zero owner than
-    /// `context`, meaning another member may have processed the skipped range in between.
-    pub(super) fn lost_read_under_other_owner(
+    /// `context` AND the server's stored progress (`start - 1`) moved past the range that this
+    /// reader's lost read could have committed, proving another member processed the skipped range.
+    /// When `start - 1` still falls inside the lost read's range (such as after a server restart
+    /// or session expiry for the same member), the reader catches up instead of skipping it.
+    pub(super) fn skipped_by_other_owner(
         &self,
         partition: u32,
+        start: u64,
         context: PartitionContext,
     ) -> bool {
         self.lost_operations.get(&partition).is_some_and(|entry| {
             entry.owner_generation != 0
                 && context.owner_generation != 0
                 && entry.owner_generation != context.owner_generation
+                && entry
+                    .last_offset
+                    .is_none_or(|last| start.saturating_sub(1) > last)
         })
     }
 
@@ -462,7 +489,7 @@ impl Worker {
             Some(partition),
             IggyError::FetchProgressUncertain(operation),
         );
-        reported.offset = known_offset(sent);
+        reported.first_missing = known_offset(sent);
         self.report_for_generation(reported, Some(generation));
     }
 
@@ -482,10 +509,14 @@ impl Worker {
             owner_generation
         };
         let first_offset = known_offset(sent);
+        let last_offset = first_offset.map(|first| {
+            first.saturating_add(u64::from(self.config.options.count).saturating_sub(1))
+        });
         let unreported = matches!(error, IggyError::FetchProgressUncertain(_));
         let _: &mut LostRead = self.lost_operations.entry(partition).or_insert(LostRead {
             operation,
             first_offset,
+            last_offset,
             owner_generation,
             unreported,
         });

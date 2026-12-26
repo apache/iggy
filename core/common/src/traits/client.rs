@@ -47,9 +47,12 @@ pub trait Client:
     + Send
     + Debug
 {
-    /// Connect to the server. Depending on the selected transport and provided configuration it might also perform authentication, retry logic etc.
-    /// A connected binary client retries a temporary automatic sign-in failure.
-    /// A repeated connect on the live link after logout leaves the client signed out.
+    /// Connect to the server. If the client is already connected over HTTP or
+    /// already signed in on a binary transport, it does nothing. Depending on
+    /// the selected transport and provided configuration it might also perform
+    /// authentication and retry connection setup. Calling `connect()` again on
+    /// an already connected binary client retries a temporary automatic sign-in
+    /// failure, while calling it after logout leaves the client signed out.
     async fn connect(&self) -> Result<(), IggyError>;
 
     /// Disconnect from the server. Repeated calls are safe.
@@ -117,8 +120,11 @@ pub trait Client:
     /// Frees the lane that the retained operation `op` blocks, and the outcome
     /// of `op` stays unknown. A replay of `op` that is already running still
     /// keeps the outcome it proves for [`Self::resolve_operation`]. An operation
-    /// that is not retained gives `OperationNotRetained(op)`. A client that
-    /// retains no operations returns `FeatureUnavailable`.
+    /// that is not retained gives `OperationNotRetained(op)`. For a committing
+    /// fetch (`FetchProgressUncertain`), a definitive late binary reply can
+    /// settle and release the block before `abandon_operation` runs, in which
+    /// case `abandon_operation` also returns `OperationNotRetained(op)`. A
+    /// client that retains no operations returns `FeatureUnavailable`.
     /// For `FetchProgressUncertain`, this frees every affected progress lane,
     /// including after reconnect or session replacement. It does not stop an
     /// old server request. A later offset inspection cannot prove that it stopped.

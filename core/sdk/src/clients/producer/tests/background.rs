@@ -2241,7 +2241,13 @@ async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_giv
         };
         assert!(Arc::ptr_eq(&first_order, &shared_order));
 
-        // Now topic 0 is X and topic 1 is T while the old shared order is still live.
+        // Within ROUTE_IDLE_MAX, another claim reuses the cached shared order with zero lookups.
+        let cached = producer.core.topic_order(&stream, &name_t).await.unwrap();
+        assert!(Arc::ptr_eq(&cached, &first_order));
+        assert_eq!(server.requests().len(), 1);
+
+        // Once ROUTE_IDLE_MAX passes, topic 0 is X and topic 1 is T while the old order is live.
+        tokio::time::advance(crate::driver::ROUTE_IDLE_MAX).await;
         let detached = producer.core.topic_order(&stream, &name_t).await.unwrap();
         assert!(
             !Arc::ptr_eq(&detached, &first_order),
@@ -2262,6 +2268,16 @@ async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_giv
     let first_order = producer.core.topic_order(&stream, &num_one).await.unwrap();
     let shared_order = producer.core.topic_order(&stream, &name_t).await.unwrap();
     assert!(Arc::ptr_eq(&first_order, &shared_order));
+    let lookups_before = cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE);
+
+    // Within ROUTE_IDLE_MAX, dual-spelling claims reuse the verified alias with zero lookups.
+    let cached = producer.core.topic_order(&stream, &name_t).await.unwrap();
+    assert!(Arc::ptr_eq(&cached, &first_order));
+    assert_eq!(
+        cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
+        lookups_before,
+        "cached shared order must not issue extra route lookups within ROUTE_IDLE_MAX"
+    );
 
     let old_route = cluster.route.lock().unwrap().unwrap();
     let new_t_route = PartitionEpochRouteResponse {
@@ -2269,7 +2285,9 @@ async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_giv
         metadata_op: old_route.metadata_op + 1,
         ..old_route
     };
-    // `claim` asks for `[num_one, name_t]` -> num_one stays old_route, name_t is new_t_route.
+    // Invalidation (e.g. from PartitionNotFound or a route incarnation change) triggers immediate
+    // re-verification: `claim` asks for `[num_one, name_t]` -> num_one stays old_route, name_t is new_t_route.
+    producer.core.topic_orders.invalidate(&stream, &name_t);
     cluster.script(
         &endpoint(0),
         GET_PARTITION_EPOCH_ROUTE_CODE,

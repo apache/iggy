@@ -17,6 +17,7 @@
 
 //! Ownership, seek revocation, and concurrent commit regression tests for `PartitionReader`.
 
+use super::super::progress::OwnerVerifyResult;
 use super::*;
 use crate::http::scripted_server::{Reply as HttpReply, ScriptedServer};
 
@@ -26,14 +27,16 @@ async fn given_a_lost_read_when_a_later_commit_rules_it_out_should_not_accept_it
     fed.assign(&[PARTITION]);
     let progress = fed.progress();
     let generation = progress.generation(PARTITION).unwrap();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
     progress.record_committed_read(PARTITION, 4);
     progress.record_uncertain_read(PARTITION, 5, 3);
     progress.record_committed_read(PARTITION, 5);
-    assert!(
-        progress
-            .verify_owner_offset(PARTITION, generation, Some(7))
-            .is_err()
-    );
+    progress.lose_owners();
+    let token = progress.owner_verify_token(PARTITION).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(PARTITION, generation, token, Some(7)),
+        OwnerVerifyResult::Ended(_)
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -94,6 +97,8 @@ async fn given_a_partition_moved_away_and_back_between_refreshes_when_committing
     cluster.install_owner(CURRENT_OWNER);
     let mut fed = FedReader::new(builder_on(client, group()));
     fed.assign(&[PARTITION]);
+    fed.progress()
+        .observe_initial_stored(PARTITION, START_OFFSET.checked_sub(1));
     fed.send(Ok(vec![fed.batch(
         PARTITION,
         START_OFFSET..=DELIVERED_OFFSET,
@@ -134,6 +139,8 @@ async fn given_a_session_change_with_other_member_progress_when_committing_old_c
     cluster.install_owner(CURRENT_OWNER);
     let mut fed = FedReader::new(builder_on(client, group()));
     fed.assign(&[PARTITION]);
+    fed.progress()
+        .observe_initial_stored(PARTITION, START_OFFSET.checked_sub(1));
     fed.send(Ok(vec![fed.batch(
         PARTITION,
         START_OFFSET..=DELIVERED_OFFSET,
@@ -242,4 +249,147 @@ async fn given_overlapping_commits_when_higher_offset_is_held_should_not_store_l
         [STORED_OFFSET],
         "overlapping lower commit must not overwrite the higher offset"
     );
+}
+
+#[tokio::test]
+async fn given_new_session_owner_already_seen_when_committing_stale_then_fresh_should_probe_only_once()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    cluster.install_owner(CURRENT_OWNER);
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress.lose_owners();
+    // Fetch loop already saw the new session's owner before the first stale commit arrives.
+    progress.see_owner(PARTITION, CURRENT_OWNER);
+
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(PARTITION, None)],
+    );
+
+    let first = fed.checkpoint(PARTITION, DELIVERED_OFFSET, REPLACED_OWNER);
+    progress.commit(first).await.unwrap();
+    assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
+    assert_eq!(cluster.count(GET_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+
+    // Subsequent commits in the same session (both stale-context via renew and fresh-context)
+    // must reuse the verified owner with zero extra probes or lookups.
+    let second = fed.checkpoint(PARTITION, LOWER_OFFSET, REPLACED_OWNER);
+    progress.commit(second).await.unwrap();
+    let third = fed.checkpoint(PARTITION, STORED_OFFSET, CURRENT_OWNER);
+    progress.commit(third).await.unwrap();
+    assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
+    assert_eq!(cluster.count(GET_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 3);
+}
+
+#[tokio::test]
+async fn given_a_store_racing_verify_owner_lookup_when_lookup_completes_should_drop_stale_answer() {
+    let (client, cluster) = connect_to_one_replica().await;
+    cluster.install_owner(CURRENT_OWNER);
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    let generation = progress.generation(PARTITION).unwrap();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress.observe_initial_stored(PARTITION, Some(LOWER_OFFSET));
+    progress.lose_owners();
+    progress.see_owner(PARTITION, CURRENT_OWNER);
+
+    // Lookup captures token before a non-stale store of STORED_OFFSET runs (which does not go
+    // through the owner probe and leaves `partition` in `unverified_owners`).
+    let token = progress.owner_verify_token(PARTITION).unwrap();
+    progress
+        .commit(fed.checkpoint(PARTITION, STORED_OFFSET, CURRENT_OWNER))
+        .await
+        .unwrap();
+    // Stale lookup answer (LOWER_OFFSET) must not end the assignment.
+    assert!(matches!(
+        progress.verify_owner_offset(PARTITION, generation, token, Some(LOWER_OFFSET)),
+        OwnerVerifyResult::Retry
+    ));
+    assert_eq!(progress.generation(PARTITION), Some(generation));
+
+    // Re-running with the updated token and server value succeeds.
+    let fresh_token = progress.owner_verify_token(PARTITION).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(PARTITION, generation, fresh_token, Some(STORED_OFFSET)),
+        OwnerVerifyResult::Verified
+    ));
+}
+
+#[tokio::test]
+async fn given_manual_reader_without_prior_lookup_or_store_when_session_changes_should_not_end_assignment()
+ {
+    let (client, _cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let generation = fed.progress().generation(PARTITION).unwrap();
+    fed.send(Ok(vec![fed.batch(PARTITION, 10..=14, REPLACED_OWNER)]));
+    let _batch = fed.reader.next().await.unwrap();
+    fed.progress().see_owner(PARTITION, REPLACED_OWNER);
+    fed.progress().lose_owners();
+
+    let token = fed.progress().owner_verify_token(PARTITION).unwrap();
+    // Server holds an unrelated offset (e.g. reader started at explicit offset or keeps offsets
+    // externally); ownership record is empty so verify_owner_offset must keep the assignment.
+    assert!(matches!(
+        fed.progress()
+            .verify_owner_offset(PARTITION, generation, token, Some(99)),
+        OwnerVerifyResult::Verified
+    ));
+    assert_eq!(fed.progress().generation(PARTITION), Some(generation));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_already_committed_counted_offset_when_draining_with_expired_deadline_should_succeed()
+{
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(
+        standalone_on(client, [PARTITION]).options(auto(None, CommitAfter::Delivery)),
+    );
+    let checkpoint = fed.checkpoint(PARTITION, DELIVERED_OFFSET, CONTEXT);
+    fed.reader.count(checkpoint, 1, true);
+    fed.progress().commit(checkpoint).await.unwrap();
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+
+    let expired = Instant::now();
+    let result = fed.reader.flush_until(expired).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+}
+
+#[tokio::test]
+async fn given_probe_lookup_failure_with_unchanged_assignment_when_committing_should_return_lookup_error()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    cluster.install_owner(CURRENT_OWNER);
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress.lose_owners();
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [Answer::Refuse(IggyError::Unauthorized)],
+    );
+
+    let checkpoint = fed.checkpoint(PARTITION, LOWER_OFFSET, REPLACED_OWNER);
+    let err = progress.commit(checkpoint).await.unwrap_err();
+    assert_eq!(err, IggyError::Unauthorized);
 }

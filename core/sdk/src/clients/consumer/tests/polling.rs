@@ -278,6 +278,7 @@ async fn given_a_message_that_does_not_decode_when_consuming_callbacks_should_en
             error: IggyError::InvalidMessagesCount,
             skip: Some(skip),
             offset: None,
+            first_missing: None,
             record: Some(Bytes::from_static(b"\0")),
             lost: None,
         }))
@@ -336,6 +337,7 @@ async fn given_a_committing_next_continuation_that_does_not_decode_when_consumin
                 PartitionContext::default()
             )),
             offset: None,
+            first_missing: None,
             record: None,
             lost: None,
         }))

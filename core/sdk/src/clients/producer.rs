@@ -993,12 +993,24 @@ impl ProducerCore {
                         && part.kind != PartitioningKind::PartitionId
                         && !self.retries_ended() =>
                 {
+                    self.topic_orders.invalidate(stream, topic);
                     Err(PartitionSendError::Missing {
                         batch: PartitionBatch::resumed(msgs, Some(attempts.transforms)),
                         error: self.make_failed_error(error, Vec::new(), 0, Vec::new()),
                     })
                 }
                 Err(mut error) => {
+                    if matches!(
+                        error,
+                        IggyError::PartitionNotFound(..)
+                            | IggyError::HistoryUnavailable
+                            | IggyError::StreamIdNotFound(..)
+                            | IggyError::StreamNameNotFound(..)
+                            | IggyError::TopicIdNotFound(..)
+                            | IggyError::TopicNameNotFound(..)
+                    ) {
+                        self.topic_orders.invalidate(stream, topic);
+                    }
                     // A batch that failed before the client took it still owes the transforms.
                     if !attempts.uncertain && !leaves_unknown(&error) {
                         let owed = self.transform_unsent(attempts.transforms, &mut msgs);

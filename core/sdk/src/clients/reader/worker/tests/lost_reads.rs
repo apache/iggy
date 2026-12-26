@@ -40,7 +40,8 @@ async fn given_an_initial_offset_without_context_when_a_lost_read_leaves_should_
         worker.flush_errors();
         let error = next_error(&mut receiver);
         assert_eq!(error.error, IggyError::FetchProgressUncertain(OPERATION));
-        assert_eq!(error.offset, Some(17));
+        assert_eq!(error.offset, None);
+        assert_eq!(error.first_missing, Some(17));
     }
 }
 
@@ -51,7 +52,7 @@ async fn given_an_unseen_reassignment_when_a_store_detects_progress_should_resum
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
     worker.set_position(0, continuation_at(0, 5, EARLIER_OWNER));
     let progress = Arc::clone(&worker.shared.progress);
-    progress.observe_batch_start(0, 0);
+    progress.observe_initial_stored(0, None);
     let old = worker.generation(0);
     let checkpoint = Checkpoint::stamped(0, 4, EARLIER_OWNER, Some(progress.stamp(old)));
     cluster.install_owner(NEW_OWNER);
@@ -277,7 +278,7 @@ async fn given_a_lost_read_of_an_earlier_session_when_closing_before_a_new_read_
 }
 
 #[tokio::test]
-async fn given_a_lost_read_of_an_earlier_session_when_a_new_read_follows_should_report_the_gap_without_catch_up()
+async fn given_a_lost_read_of_an_earlier_session_when_a_new_read_follows_should_name_no_stale_owner_and_still_catch_up()
  {
     for owner_changes_again in [false, true] {
         let (client, _cluster) = connect_to_one_replica().await;
@@ -308,13 +309,10 @@ async fn given_a_lost_read_of_an_earlier_session_when_a_new_read_follows_should_
         worker.flush_errors();
         assert_eq!(
             worker.catching_up(0),
-            None,
-            "the read under a new owner does not re-read offsets another member may have processed"
+            Some(9),
+            "when start - 1 falls within the lost read's range, catch-up delivers those messages"
         );
-        assert_eq!(offsets(&next_batches(&mut receiver)[0]), [8, 9]);
-        let err = next_error(&mut receiver);
-        assert_eq!(err.partition_id, Some(0));
-        assert_eq!(err.lost, Some(5..=7));
+        assert!(receiver.is_empty());
 
         if owner_changes_again {
             // A second session change, or a move away and back, installed the owner again,
@@ -672,7 +670,8 @@ async fn given_a_lost_committing_read_when_partition_leaves_before_or_after_time
         let err = next_error(&mut receiver);
         assert_eq!(err.partition_id, Some(0));
         assert_eq!(err.error, IggyError::FetchProgressUncertain(OPERATION));
-        assert_eq!(err.offset, Some(5));
+        assert_eq!(err.offset, None);
+        assert_eq!(err.first_missing, Some(5));
     }
 
     // Case 2: partition leaves while the committing read is still in flight, then the read fails.
@@ -696,15 +695,22 @@ async fn given_a_lost_committing_read_when_partition_leaves_before_or_after_time
         let err = next_error(&mut receiver);
         assert_eq!(err.partition_id, Some(0));
         assert_eq!(err.error, IggyError::FetchProgressUncertain(OPERATION));
-        assert_eq!(err.offset, Some(5));
+        assert_eq!(err.offset, None);
+        assert_eq!(err.first_missing, Some(5));
     }
 }
 
 #[tokio::test]
-async fn given_a_lost_read_when_next_read_has_a_new_owner_and_skips_offsets_should_not_redeliver_skipped_range()
+async fn given_a_lost_read_when_next_read_has_a_new_owner_and_skips_past_lost_range_should_report_lost_before_batch()
  {
     let (client, _cluster) = connect_to_one_replica().await;
-    let (mut worker, mut receiver) = worker_of(committing(builder_on(client, group())));
+    // Lost read starting at 5 with count 2 can only explain stored offsets 5..=6.
+    // Another member advancing to 7 (next read starts at 8) proves other-member progress.
+    let (mut worker, mut receiver) = worker_of(builder_on(client, group()).options(PollOptions {
+        count: 2,
+        commit: CommitPolicy::OnRead,
+        ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+    }));
     read_under_the_earlier_owner(&mut worker);
     let _: Vec<PolledMessages> = next_batches(&mut receiver);
     lose_the_next_read(&mut worker);
@@ -725,10 +731,11 @@ async fn given_a_lost_read_when_next_read_has_a_new_owner_and_skips_offsets_shou
     assert_eq!(
         worker.catching_up(0),
         None,
-        "must not re-read offsets another member may have processed under a new owner"
+        "must not re-read offsets another member processed past the lost read's range"
     );
-    assert_eq!(offsets(&next_batches(&mut receiver)[0]), [8, 9]);
+    // Lost range report must precede the new batch, matching every SDK contract.
     let err = next_error(&mut receiver);
     assert_eq!(err.partition_id, Some(0));
     assert_eq!(err.lost, Some(5..=7));
+    assert_eq!(offsets(&next_batches(&mut receiver)[0]), [8, 9]);
 }

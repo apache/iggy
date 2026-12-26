@@ -920,9 +920,11 @@ pub enum IggyError {
         cause: Box<Self>,
         /// The messages of the send that no confirmation covers, in send order.
         failed: Arc<Vec<IggyMessage>>,
-        /// How many messages at the start of `failed` may have committed.
-        /// This can be positive even with `LaneBlocked` when another operation
-        /// blocked a retry after the first attempt lost its reply.
+        /// How many messages at the start of `failed` may have committed: those
+        /// carried by an `OperationUncertain` or `TransientNotCommitted` cause,
+        /// or by a `LaneBlocked` cause when another operation blocked an
+        /// idempotent retry after an earlier attempt lost its reply. Zero for
+        /// any other cause.
         uncertain: usize,
         /// Confirmations of the chunks that committed before `cause`; the
         /// durable prefix of a send that was split into several requests.

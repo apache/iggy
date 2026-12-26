@@ -96,7 +96,7 @@ tokio::task_local! {
     pub(crate) static STORE_DEADLINE: watch::Receiver<Option<Instant>>;
 }
 
-pub use route_cache::PartitionKey;
+pub use route_cache::{PartitionKey, ROUTE_IDLE_MAX};
 
 pub use iggy_common::{
     binary_operation_deadline as operation_deadline, with_binary_deadline as with_deadline,
@@ -207,8 +207,18 @@ impl OperationDriver {
         )
     }
 
-    pub(crate) fn observe_partition_count(&self, details: &iggy_common::TopicDetails) {
-        self.routes().observe_partition_count(details);
+    pub(crate) fn observe_partition_count(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        details: &iggy_common::TopicDetails,
+    ) {
+        self.routes()
+            .observe_partition_count(stream_id, topic_id, details);
+    }
+
+    pub(crate) fn incarnation_changes(&self) -> u64 {
+        self.routes().incarnation_changes()
     }
 
     /// The partition count of a topic once the route of `partition_id` is usable. The write to
@@ -306,8 +316,9 @@ impl OperationDriver {
     }
 
     /// An `auto_commit` poll whose outcome is unknown after it left the client
-    /// ends with `FetchProgressUncertain` and blocks its partition until an
-    /// abandon, because the server can still store its offset.
+    /// ends with `FetchProgressUncertain` and blocks its partition until a
+    /// definitive late binary reply arrives or the caller abandons it, because
+    /// the server can still store its offset.
     pub(crate) async fn poll_with_options(
         &self,
         request: &PollMessagesRequest,
@@ -723,6 +734,18 @@ impl OperationDriver {
         if call.code != iggy_binary_protocol::codes::LOGOUT_USER_CODE {
             return self.drive_attempts(&mut call, attempts, started).await;
         }
+        if !started.bound
+            && started.sign_in_owed
+            && self
+                .session
+                .end_unbound_sign_out(lineage, || self.links.signed_out())
+        {
+            return Ok(CallReply {
+                body: Bytes::new(),
+                uncertain_fetch: None,
+                commit: 0,
+            });
+        }
         self.session.begin_sign_out(lineage);
         let mut guard = SignOutGuard {
             driver: self,
@@ -817,7 +840,7 @@ impl OperationDriver {
                 {
                     self.session.refresh_password_matching(
                         &user,
-                        Some(&request.current_password),
+                        &request.current_password,
                         &request.new_password,
                     );
                 }
@@ -985,30 +1008,6 @@ impl OperationDriver {
         tokio::time::sleep_until(deadline).await;
     }
 
-    async fn watch_or_store_deadline(
-        &self,
-        watched: Option<(&PartitionKey, PartitionEpochRouteResponse)>,
-        lineage: u64,
-        deadline: Instant,
-        is_store: bool,
-    ) {
-        match (watched, is_store) {
-            (Some((key, route)), true) => {
-                tokio::select! {
-                    () = self.watch_route(key, route, lineage, deadline) => {}
-                    () = Self::store_deadline_reached() => {}
-                }
-            }
-            (Some((key, route)), false) => {
-                self.watch_route(key, route, lineage, deadline).await;
-            }
-            (None, true) => {
-                Self::store_deadline_reached().await;
-            }
-            (None, false) => pending().await,
-        }
-    }
-
     /// The route that [`Self::watch_route`] follows while `call` waits for
     /// its reply on `hop`: that of a replicated partition write that the
     /// driver routes by epoch routes.
@@ -1033,12 +1032,38 @@ impl OperationDriver {
         deadline: Instant,
         is_store: bool,
     ) -> Option<Result<Reply, IggyError>> {
-        if watched.is_none() && !is_store {
-            return Some(send.await);
+        if is_store {
+            return Box::pin(self.reply_or_move_store(send, watched, lineage, deadline)).await;
         }
+        let has_watch = watched.is_some();
+        let watch = async {
+            if let Some((key, route)) = watched {
+                self.watch_route(key, route, lineage, deadline).await;
+            }
+        };
         tokio::select! {
             result = send => Some(result),
-            () = Box::pin(self.watch_or_store_deadline(watched, lineage, deadline, is_store)) => None,
+            () = watch, if has_watch => None,
+        }
+    }
+
+    async fn reply_or_move_store(
+        &self,
+        send: impl Future<Output = Result<Reply, IggyError>>,
+        watched: Option<(&PartitionKey, PartitionEpochRouteResponse)>,
+        lineage: u64,
+        deadline: Instant,
+    ) -> Option<Result<Reply, IggyError>> {
+        let has_watch = watched.is_some();
+        let watch = async {
+            if let Some((key, route)) = watched {
+                self.watch_route(key, route, lineage, deadline).await;
+            }
+        };
+        tokio::select! {
+            result = send => Some(result),
+            () = watch, if has_watch => None,
+            () = Self::store_deadline_reached() => None,
         }
     }
 
@@ -1217,8 +1242,8 @@ impl OperationDriver {
             return Err(Next::Fail(IggyError::Unauthenticated));
         }
         let requires_session = started.bound || started.sign_in_owed;
-        if self.session.sign_in_credentials().is_none() {
-            return if requires_session {
+        if self.session.sign_in_target().is_none() {
+            return if requires_session || self.session.sign_in_credentials().is_some() {
                 Err(Next::Fail(IggyError::Unauthenticated))
             } else {
                 Ok(())
@@ -1837,7 +1862,7 @@ impl OperationDriver {
             if let Some(error) = self.stopped() {
                 return Err(error);
             }
-            if !self.session.epoch().bound && self.session.sign_in_credentials().is_none() {
+            if !self.session.epoch().bound && self.session.sign_in_target().is_none() {
                 return Err(IggyError::Unauthenticated);
             }
         }

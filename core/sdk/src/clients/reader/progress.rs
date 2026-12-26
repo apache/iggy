@@ -156,7 +156,41 @@ impl OwnershipRecord {
 enum OwnerResolution {
     Ready(OffsetMutation),
     AssignmentEnded,
-    Unresolved,
+    Failed(IggyError),
+}
+
+pub enum OwnerVerifyResult {
+    Verified,
+    Retry,
+    Ended(u64),
+}
+
+#[derive(Clone, Copy, Default)]
+struct StoreActivity {
+    active: usize,
+    seq: u64,
+}
+
+struct StoreActivityGuard<'a> {
+    progress: &'a Progress,
+    partition: u32,
+}
+
+impl Drop for StoreActivityGuard<'_> {
+    fn drop(&mut self) {
+        let mut generations = self.progress.generations();
+        let entry = generations
+            .store_activity
+            .entry(self.partition)
+            .or_default();
+        entry.active = entry.active.saturating_sub(1);
+        entry.seq = entry.seq.wrapping_add(1);
+        let wake = entry.active == 0 && generations.unverified_owners.contains(&self.partition);
+        drop(generations);
+        if wake {
+            self.progress.wake.notify_one();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -193,6 +227,9 @@ struct Generations {
     /// Group partitions whose owner became stale and whose stored offset has not yet been
     /// verified against `ownership`.
     unverified_owners: BTreeSet<u32>,
+    /// Per-partition store/delete activity sequence used to reject owner-verification lookups
+    /// that raced with an offset write.
+    store_activity: BTreeMap<u32, StoreActivity>,
 }
 
 /// The state of the hold that a seek has on the reads of its partition.
@@ -385,11 +422,6 @@ impl Progress {
         Some(next)
     }
 
-    /// Records the first offset observed in a batch of `partition` in the current assignment.
-    pub(crate) fn observe_batch_start(&self, partition: u32, first_offset: u64) {
-        self.observe_initial_stored(partition, first_offset.checked_sub(1));
-    }
-
     pub(crate) fn observe_initial_stored(&self, partition: u32, stored: Option<u64>) {
         if self.consumer.kind == ConsumerKind::ConsumerGroup {
             let _: &mut OwnershipRecord = self
@@ -421,19 +453,60 @@ impl Progress {
             && self.generations().unverified_owners.contains(&partition)
     }
 
-    /// Checks a stored offset lookup run by the worker after an ownership change. Returns `Ok(())`
-    /// when the offset still matches this reader's progress, or `Err(new_generation)` when another
-    /// member made progress and the assignment was ended.
+    /// Returns the store sequence token for spawning an owner-verification lookup on `partition`,
+    /// or `None` while an offset store or delete is currently in flight for `partition`.
+    pub(crate) fn owner_verify_token(&self, partition: u32) -> Option<u64> {
+        if self.consumer.kind != ConsumerKind::ConsumerGroup {
+            return None;
+        }
+        let generations = self.generations();
+        if !generations.unverified_owners.contains(&partition) {
+            return None;
+        }
+        let activity = generations
+            .store_activity
+            .get(&partition)
+            .copied()
+            .unwrap_or_default();
+        drop(generations);
+        (activity.active == 0).then_some(activity.seq)
+    }
+
+    fn begin_store_activity(&self, partition: u32) -> StoreActivityGuard<'_> {
+        let mut generations = self.generations();
+        let entry = generations.store_activity.entry(partition).or_default();
+        entry.active = entry.active.saturating_add(1);
+        entry.seq = entry.seq.wrapping_add(1);
+        drop(generations);
+        StoreActivityGuard {
+            progress: self,
+            partition,
+        }
+    }
+
+    /// Checks a stored offset lookup run by the worker after an ownership change. Drops the
+    /// answer and asks the worker to retry if an offset store or delete ran concurrently.
     pub(crate) fn verify_owner_offset(
         &self,
         partition: u32,
         generation: u64,
+        expected_seq: u64,
         stored: Option<u64>,
-    ) -> Result<(), u64> {
+    ) -> OwnerVerifyResult {
         let assignment = {
             let mut generations = self.generations();
-            if generations.current.get(&partition).copied() != Some(generation) {
-                return Ok(());
+            if generations.current.get(&partition).copied() != Some(generation)
+                || !generations.unverified_owners.contains(&partition)
+            {
+                return OwnerVerifyResult::Verified;
+            }
+            let activity = generations
+                .store_activity
+                .get(&partition)
+                .copied()
+                .unwrap_or_default();
+            if activity.active > 0 || activity.seq != expected_seq {
+                return OwnerVerifyResult::Retry;
             }
             let matches = generations
                 .ownership
@@ -441,15 +514,15 @@ impl Progress {
                 .is_none_or(|record| record.allows(stored));
             if matches {
                 let _: bool = generations.unverified_owners.remove(&partition);
-                return Ok(());
+                return OwnerVerifyResult::Verified;
             }
             generations.joined.get(&partition).copied()
         };
         if let Some(new_generation) = self.end_assignment(partition, assignment, None) {
             self.observe_initial_stored(partition, stored);
-            return Err(new_generation);
+            return OwnerVerifyResult::Ended(new_generation);
         }
-        Ok(())
+        OwnerVerifyResult::Verified
     }
 
     fn stored_matches_ours(
@@ -559,6 +632,9 @@ impl Progress {
     fn see_verified_owner(&self, partition: u32, context: PartitionContext) {
         let mut owners = self.owners.entry(partition).or_default();
         owners.seen = owners.seen.max(context.owner_generation);
+        if context.owner_generation > 0 {
+            owners.stale = owners.stale.min(context.owner_generation - 1);
+        }
         owners.verified = Some(context);
         drop(owners);
         let _: bool = self.generations().unverified_owners.remove(&partition);
@@ -598,6 +674,33 @@ impl Progress {
         let had_owner = if let Some(mut owners) = self.owners.get_mut(&partition) {
             owners.stale = owners.seen;
             owners.verified = None;
+            owners.seen > 0
+        } else {
+            false
+        };
+        if had_owner && self.consumer.kind == ConsumerKind::ConsumerGroup {
+            let mut generations = self.generations();
+            if generations.current.contains_key(&partition) {
+                let _: bool = generations.unverified_owners.insert(partition);
+            }
+        }
+    }
+
+    /// Marks owners up to `rejected_owner` (or up to `seen` when `rejected_owner == 0`) stale
+    /// after a not-owned refusal, without clobbering a newer generation already seen by reads.
+    fn lose_owner_at(&self, partition: u32, rejected_owner: u64) {
+        if rejected_owner == 0 {
+            self.lose_owner(partition);
+            return;
+        }
+        let had_owner = if let Some(mut owners) = self.owners.get_mut(&partition) {
+            owners.stale = owners.stale.max(rejected_owner);
+            if owners
+                .verified
+                .is_some_and(|verified| verified.owner_generation <= owners.stale)
+            {
+                owners.verified = None;
+            }
             owners.seen > 0
         } else {
             false
@@ -1091,7 +1194,6 @@ impl Progress {
     /// With `OnRead`, the server stored the offset of a batch that the reader hands over.
     pub(crate) fn record_commit(&self, checkpoint: Checkpoint) {
         let _: Option<Checkpoint> = self.committed.insert(checkpoint.partition_id(), checkpoint);
-        self.observe_initial_stored(checkpoint.partition_id(), Some(checkpoint.offset()));
     }
 
     /// Stores the offset of a checkpoint that this reader delivered. A checkpoint of an older
@@ -1114,6 +1216,9 @@ impl Progress {
         checkpoint: Checkpoint,
         check_generation: bool,
     ) -> Result<bool, IggyError> {
+        if (check_generation && !self.is_current(&checkpoint)) || self.commit_covers(&checkpoint) {
+            return Ok(false);
+        }
         let lane = Arc::clone(
             &self
                 .commit_lanes
@@ -1442,6 +1547,7 @@ impl Progress {
     /// Stores the offset of `checkpoint` without the generation rule, so it can move the
     /// server offset back.
     pub(crate) async fn store(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
+        let _activity = self.begin_store_activity(checkpoint.partition_id());
         match self
             .mutate_offset(OffsetMutation::StorePosition(checkpoint))
             .await
@@ -1476,6 +1582,7 @@ impl Progress {
         partition_id: u32,
         offset: u64,
     ) -> Result<(), IggyError> {
+        let _activity = self.begin_store_activity(partition_id);
         match self
             .mutate_offset(OffsetMutation::Store {
                 partition_id,
@@ -1501,6 +1608,7 @@ impl Progress {
     /// Deletes the stored offset of `partition_id`. For `None` the server resolves the
     /// partition, so every commit record goes.
     pub(crate) async fn delete_offset(&self, partition_id: Option<u32>) -> Result<(), IggyError> {
+        let _activity = partition_id.map(|partition| self.begin_store_activity(partition));
         // Cancellation can hide a committed delete, so a later store must reach the server.
         match partition_id {
             Some(partition_id) => {
@@ -1547,6 +1655,7 @@ impl Progress {
         stored: Option<u64>,
         context: Option<PartitionContext>,
     ) -> Result<(), IggyError> {
+        let _activity = self.begin_store_activity(partition_id);
         // Cancellation can hide a committed delete, so a later store must reach the server.
         let removed = self.committed.remove(&partition_id);
         if stored.is_none() {
@@ -1667,16 +1776,15 @@ impl Progress {
     async fn mutate_offset(&self, mutation: OffsetMutation) -> Result<(), IggyError> {
         let assignment = self.assignment_of(mutation);
         if self.needs_owner_probe(mutation) {
-            return match self.for_installed_owner(mutation, assignment).await {
+            return match self.for_installed_owner(mutation, assignment, true).await {
                 OwnerResolution::Ready(installed) => crate::clients::with_client!(self, client => {
                     self.send_in_lane(&client, installed).await
                 }),
-                OwnerResolution::AssignmentEnded | OwnerResolution::Unresolved => {
-                    Err(IggyError::ConsumerGroupPartitionNotOwned(
-                        0,
-                        partition_of(mutation).unwrap_or_default(),
-                    ))
-                }
+                OwnerResolution::AssignmentEnded => Err(IggyError::ConsumerGroupPartitionNotOwned(
+                    0,
+                    partition_of(mutation).unwrap_or_default(),
+                )),
+                OwnerResolution::Failed(error) => Err(error),
             };
         }
         let (mutation, result) = crate::clients::with_client!(self, client => {
@@ -1688,11 +1796,11 @@ impl Progress {
         }
         // Each request after the refusal has a deadline of its own, as the retries of the read
         // for the installed owner can outlast one.
-        match self.for_installed_owner(mutation, assignment).await {
+        match self.for_installed_owner(mutation, assignment, false).await {
             OwnerResolution::Ready(installed) => crate::clients::with_client!(self, client => {
                 self.send_in_lane(&client, installed).await
             }),
-            OwnerResolution::AssignmentEnded | OwnerResolution::Unresolved => result,
+            OwnerResolution::AssignmentEnded | OwnerResolution::Failed(_) => result,
         }
     }
 
@@ -1778,15 +1886,16 @@ impl Progress {
         &self,
         mutation: OffsetMutation,
         assignment: Option<u64>,
+        from_probe: bool,
     ) -> OwnerResolution {
-        let (partition, offset, history) = match mutation {
+        let (partition, offset, history, mutation_owner) = match mutation {
             OffsetMutation::Store {
                 partition_id,
                 offset,
-            } => (partition_id, offset, None),
+            } => (partition_id, offset, None, 0),
             OffsetMutation::Delete { partition_id } => match partition_id {
-                Some(partition_id) => (partition_id, 0, None),
-                None => return OwnerResolution::Unresolved,
+                Some(partition_id) => (partition_id, 0, None, 0),
+                None => return OwnerResolution::Failed(IggyError::InvalidCommand),
             },
             // A context without an incarnation names the history of the route, as none does.
             OffsetMutation::StorePosition(checkpoint)
@@ -1794,12 +1903,15 @@ impl Progress {
                 checkpoint.partition_id(),
                 checkpoint.offset(),
                 Some(checkpoint.context()).filter(|context| context.incarnation != 0),
+                checkpoint.context().owner_generation,
             ),
         };
         if assignment.is_none() || self.assignment(partition, None) != assignment {
-            return OwnerResolution::Unresolved;
+            return OwnerResolution::AssignmentEnded;
         }
-        self.lose_owner(partition);
+        if !from_probe {
+            self.lose_owner_at(partition, mutation_owner);
+        }
         self.request_refresh();
         let strategy = history.map_or_else(
             || PollingStrategy::offset(offset),
@@ -1816,30 +1928,33 @@ impl Progress {
             },
         );
         // A read answered as its retries end leads to no write either.
-        let Some(installed) = (tokio::select! {
+        let installed = match tokio::select! {
             biased;
-            () = self.cancelled() => None,
+            () = self.cancelled() => Err(IggyError::TransientNotAccepted),
             installed = self.installed_context(partition, &strategy) => installed,
-        }) else {
-            return OwnerResolution::Unresolved;
+        } {
+            Ok(installed) => installed,
+            Err(error) => return OwnerResolution::Failed(error),
         };
         // A partition that left during the read and came back started a new assignment.
-        if self.assignment(partition, None) != assignment
-            || history.is_some_and(|context| context.incarnation != installed.incarnation)
-        {
-            return OwnerResolution::Unresolved;
+        if self.assignment(partition, None) != assignment {
+            return OwnerResolution::AssignmentEnded;
+        }
+        if history.is_some_and(|context| context.incarnation != installed.incarnation) {
+            return OwnerResolution::Failed(IggyError::HistoryUnavailable);
         }
         // Verify that the server's stored offset still matches this reader's own progress in
         // this assignment; otherwise another member made progress while the partition was away.
-        let Some(stored) = (tokio::select! {
+        let stored = match tokio::select! {
             biased;
-            () = self.cancelled() => None,
-            stored = self.stored_offset(partition) => stored.ok(),
-        }) else {
-            return OwnerResolution::Unresolved;
+            () = self.cancelled() => Err(IggyError::TransientNotAccepted),
+            stored = self.stored_offset(partition) => stored,
+        } {
+            Ok(stored) => stored,
+            Err(error) => return OwnerResolution::Failed(error),
         };
         if self.assignment(partition, None) != assignment {
-            return OwnerResolution::Unresolved;
+            return OwnerResolution::AssignmentEnded;
         }
         if !self.stored_matches_ours(partition, assignment, stored) {
             let _: Option<u64> =
@@ -1866,7 +1981,7 @@ impl Progress {
         &self,
         partition: u32,
         strategy: &PollingStrategy,
-    ) -> Option<PartitionContext> {
+    ) -> Result<PartitionContext, IggyError> {
         /// The smallest read: only the context of the reply counts.
         const PROBE_COUNT: u32 = 1;
         let probe = PollOptions {
@@ -1887,14 +2002,14 @@ impl Progress {
                     .await
             });
             match installed {
-                Ok(installed) => return Some(installed),
+                Ok(installed) => return Ok(installed),
                 Err(error)
                     if transient_refusal(&error) && Instant::now() < operation_deadline() =>
                 {
                     sleep_until((Instant::now() + self.retry_interval).min(operation_deadline()))
                         .await;
                 }
-                Err(_) => return None,
+                Err(error) => return Err(error),
             }
         }
     }

@@ -159,7 +159,12 @@ answer 503 with code 58. See
 A committed password change or rename of the signed-in user updates the
 credentials that the client signs in with again. This holds for a typed call, a
 raw request and a change that `resolve_operation` proves. A committed rejection,
-such as a wrong current password, leaves them unchanged.
+such as a wrong current password, leaves them unchanged. If an automatic
+sign-in resolves on the server to a different user id than the remembered or
+previously verified user (for example after a cluster wipe where users are
+recreated with new ids), the client logs out that session, closes the link,
+logs both user ids as a warning, and blocks automatic sign-in with
+`Unauthenticated` until an explicit login runs.
 
 The client defaults to 256 active or retained mutations and 64 MiB of frozen
 request frames. Configure positive limits through `PendingOperationsConfig`
@@ -422,8 +427,9 @@ picks one of three policies:
   `consume_messages()` without counting its message. Stores only move forward, drop positions of an
   older generation, and also happen on close, on shutdown and before a rebalance takes a partition
   away. A store with an unknown outcome is abandoned on the client, so the next store goes out.
-  At shutdown, stores run within `offset_drain_timeout`, any store still uncertain at that
-  deadline is abandoned so the partition stays unblocked, and `shutdown()` returns the failure.
+  At shutdown, stores run within `offset_drain_timeout` (zero skips that wait), any store still
+  uncertain at a non-zero deadline is abandoned so the partition stays unblocked, and `shutdown()`
+  returns the failure.
   `AutoCommit::default()` stores every 10,000 messages or 5 s after processing. A one-shot
   `poll_messages` refuses `Auto` with `InvalidConfiguration`, because it has nothing to count.
 - `OnRead`: the server stores the offset of the last message of each read as part of the read, in
@@ -521,13 +527,18 @@ a read, and it returns `FetchProgressUncertain` without I/O. `PartitionLaneBlock
 offset store or delete with an unknown outcome, and `resolve_operation` can prove that one (see
 [mutation recovery](#mutation-recovery)).
 
-`PartitionReader` and `IggyConsumer` abandon a lost read and use the next read to check its outcome. Under the same owner, they read skipped messages again by offset without committing and hand them over first. A later `Next` read at the expected offset ends recovery because its store fences out the lost read. Without a lost read, the reader accepts a jump in the stored offset.
+`PartitionReader` and `IggyConsumer` abandon a lost read and use the next read to check its outcome. They read skipped messages again by offset without committing and hand them over first, unless a different owner now holds the partition and stored progress moved past the lost read's range. A later `Next` read at the expected offset ends recovery because its store fences out the lost read. Without a lost read, the reader accepts a jump in the stored offset.
 
 With `OnRead`, `IggyConsumer::store_offset` holds the partition like a seek and moves the reader to the message after the stored offset. Once `shutdown()` starts, new stores fail with `InvalidConfiguration`. Shutdown waits for a store that already started.
 
-A change of owner, retention, repeated refusals or loss of partition history can prevent recovery. The reader reports the skipped range in `ReadError::lost` with `FetchProgressUncertain`. If the partition leaves before the range is known, `offset` gives the first potentially missing offset when available.
-
-Under a new owner the reader can deliver a new batch before the gap report. During catch-up under the same owner, the reader reports the gap before the retained batch. A seek drops a retained batch that the application has not taken. If the partition stops, the error that stopped it follows the batch. Check `lost` first. A range report requires neither abandonment nor a seek.
+Progress past the lost read's range under a new owner, retention, repeated refusals or loss of
+partition history can prevent recovery. The reader reports the skipped range in `ReadError::lost`
+with `FetchProgressUncertain`, followed by any batch it holds after the range. A seek before the
+application takes that batch drops it. If the reader stopped the partition, the error that stopped
+it comes after that batch. Earlier versions gave this error a `skip` after the range. Code that
+handles `FetchProgressUncertain` with an abandon and a `seek` must now check `lost` first and do
+neither for this error. If a partition leaves or stops before a later read bounds the gap,
+`ReadError::first_missing` gives the first potentially missing offset when available.
 
 `close()` and `shutdown()` cancel each `OnRead` read in flight on TCP, QUIC and
 WebSocket and take its one reply, which tells what the server stored, so a read that waits on the

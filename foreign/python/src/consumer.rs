@@ -228,12 +228,13 @@ impl IggyConsumer {
     }
 
     /// Shuts the consumer down. Under `CommitPolicy.Auto` it stores the latest counted position
-    /// of each partition first, then it closes the reader and leaves the consumer group. With
-    /// `CommitPolicy.OnRead()`, it moves the offset back to the last yielded message, which a
-    /// dropped consumer does not do.
+    /// of each partition first within `offset_drain_timeout` (zero skips that wait), then it
+    /// closes the reader and leaves the consumer group. With `CommitPolicy.OnRead()`, it moves
+    /// the offset back to the last yielded message, which a dropped consumer does not do.
     /// It ends a parked iteration at once, which then raises `StopAsyncIteration`, and it waits
     /// for a running `consume_messages()` to end. Repeated calls are safe.
-    /// Raises `IggyError` for the first failed store of the `OnRead` close, or else
+    /// Raises `IggyError` for a failed auto-commit drain store (with a non-zero
+    /// `offset_drain_timeout`) or the first failed store of the `OnRead` close, or else
     /// `PendingOperationError` for a partition with an unknown outcome: abandon its operation
     /// before another consumer reads the partition. Raises `RuntimeError` in a
     /// `consume_messages()` callback of this consumer, because the run waits for the callback:

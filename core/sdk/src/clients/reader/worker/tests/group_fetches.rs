@@ -212,6 +212,7 @@ async fn given_a_message_that_does_not_decrypt_when_polled_should_deliver_the_me
             error: IggyError::CannotDecryptData,
             skip: Some(skip),
             offset: None,
+            first_missing: None,
             record: None,
             lost: None,
         }
@@ -748,6 +749,7 @@ async fn fetched_batch_that_does_not_decrypt_keeps_its_position() {
             error: IggyError::CannotDecryptData,
             skip: Some(at(0, 4)),
             offset: Some(3),
+            first_missing: None,
             record: Some(Bytes::from(vec![0; BATCH_MESSAGE_HEADER_SIZE])),
             lost: None,
         },
@@ -921,6 +923,7 @@ async fn section_that_does_not_decode_is_read_again_from_its_start() {
                 error: IggyError::InvalidMessagesCount,
                 skip: Some(at(0, 4)),
                 offset: None,
+                first_missing: None,
                 record: None,
                 lost: None,
             }
@@ -1108,6 +1111,7 @@ async fn given_a_committed_section_that_does_not_decode_when_read_alone_should_d
             error: IggyError::CannotReadMessagePayload,
             skip: Some(at(0, BAD + 1)),
             offset: None,
+            first_missing: None,
             record: None,
             lost: None,
         }

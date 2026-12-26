@@ -1035,9 +1035,10 @@ impl IggyConsumer {
     /// - Under [`CommitPolicy::Auto`], the message that the stream yielded last counts under
     ///   [`CommitAfter::Processing`], and the latest counted position of each partition is
     ///   stored. The stores wait at most
-    ///   [`offset_drain_timeout`](crate::prelude::IggyConsumerBuilder::offset_drain_timeout).
-    ///   Any store left uncertain at that deadline is abandoned on the client so the partition is
-    ///   not left blocked, and a failure is logged and returned.
+    ///   [`offset_drain_timeout`](crate::prelude::IggyConsumerBuilder::offset_drain_timeout);
+    ///   zero skips that wait and returns `Ok(())` for the drain. Any store left uncertain at
+    ///   a non-zero deadline is abandoned on the client so the partition is not left blocked,
+    ///   and a failure is logged and returned.
     /// - The reader closes with [`PartitionReader::close`]: with [`CommitPolicy::OnRead`] it
     ///   moves the offset back to the last message that the consumer yielded, and a group
     ///   member leaves its group, so the server gives its partitions to the remaining members
@@ -1081,16 +1082,22 @@ impl IggyConsumer {
             return Ok(());
         };
         // The stores go out while the member still owns its partitions, before the close leaves
-        // the group. The drain deadline runs inside the flush so timed-out stores abandon their
-        // operations instead of leaving partition lanes blocked.
-        let drain_deadline = time::Instant::now() + self.offset_drain_timeout.get_duration();
-        let flush_result = reader.flush_until(drain_deadline).await;
-        if let Err(error) = &flush_result {
-            warn!(
-                "Failed to store the counted offsets of consumer: {}. {error}",
-                self.consumer_name
-            );
-        }
+        // the group. A zero drain timeout skips the final flush wait while still stopping the
+        // background committer cleanly.
+        let flush_result = if self.offset_drain_timeout.is_zero() {
+            reader.skip_flush().await;
+            Ok(())
+        } else {
+            let drain_deadline = time::Instant::now() + self.offset_drain_timeout.get_duration();
+            let result = reader.flush_until(drain_deadline).await;
+            if let Err(error) = &result {
+                warn!(
+                    "Failed to store the counted offsets of consumer: {}. {error}",
+                    self.consumer_name
+                );
+            }
+            result
+        };
         let close_result = reader.close().await;
         info!("Consumer: {} has been shut down.", self.consumer_name);
         flush_result.and(close_result)

@@ -62,6 +62,9 @@ tokio::task_local! {
     static HTTP_WRITE: Arc<Mutex<WriteState>>;
 }
 
+/// Runs an HTTP message write under `deadline`, tracking whether the request body has left the
+/// client so expiry before the send yields `TransientNotAccepted`, expiry after the send yields
+/// `TransientNotCommitted`, and expiry after a 2xx response succeeds without confirmations.
 pub(crate) async fn track_http_write(
     send: impl Future<Output = Result<SendMessagesResponse, IggyError>>,
     deadline: impl Future<Output = ()>,
@@ -73,7 +76,7 @@ pub(crate) async fn track_http_write(
         () = deadline => {
             let previous = std::mem::replace(&mut *state.lock().unwrap_or_else(PoisonError::into_inner), WriteState::Cancelled);
             match previous {
-                WriteState::Committed => Ok(SendMessagesResponse { confirmations: Vec::new() }),
+                WriteState::Committed => Ok(crate::clients::producer::no_confirmations()),
                 WriteState::InFlight => Err(IggyError::TransientNotCommitted),
                 WriteState::Unsent | WriteState::Cancelled => Err(IggyError::TransientNotAccepted),
             }
@@ -831,8 +834,8 @@ impl HttpClient {
     }
 
     /// Executes a committing HTTP write with the same retry policy and safety strategy as
-    /// [`Self::retrying_client`], keeping `in_flight` false while sleeping between retries that
-    /// proved nothing reached the server.
+    /// [`Self::retrying_client`], resetting `state` to [`WriteState::Unsent`] while sleeping
+    /// between retries that proved nothing reached the server.
     async fn send_tracked_write<F>(
         &self,
         client: &ClientWithMiddleware,
@@ -840,7 +843,7 @@ impl HttpClient {
         url: &Url,
         decorate: &F,
         outcome_unknown: &Arc<AtomicBool>,
-        in_flight: &Mutex<WriteState>,
+        state: &Mutex<WriteState>,
     ) -> Result<Response, reqwest_middleware::Error>
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
@@ -867,9 +870,9 @@ impl HttpClient {
                 .as_ref()
                 .is_ok_and(|response| response.status().is_success())
             {
-                *in_flight.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Committed;
+                *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Committed;
             } else if !is_507 && !may_have_committed(&result) {
-                *in_flight.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
+                *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
             }
             if !matches!(strategy.handle(&result), Some(Retryable::Transient)) {
                 return result;

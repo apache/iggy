@@ -511,7 +511,7 @@ impl ReplicaLinks {
         let stopped = {
             let epoch = self.shared.session.epoch();
             let has_credentials =
-                epoch.sign_in_owed && self.shared.session.sign_in_credentials().is_some();
+                epoch.sign_in_owed && self.shared.session.sign_in_target().is_some();
             let table = self.shared.table();
             self.shared.keepalive_restarts_with(epoch, has_credentials)
                 && (table.state == ClientState::Disconnected
@@ -863,7 +863,8 @@ impl LinksShared {
                 ClientState::Connected
                 | ClientState::Authenticating
                 | ClientState::Authenticated => {
-                    let needs_sign_in = epoch.sign_in_owed || has_credentials;
+                    let needs_sign_in = has_credentials
+                        || (epoch.sign_in_owed && self.session.sign_in_target().is_some());
                     if epoch.bound
                         || (!needs_sign_in
                             && table
@@ -1238,11 +1239,11 @@ impl LinksShared {
                     info!("Signed in.");
                     return Ok(());
                 }
-                Err(RegisterError::UserMismatch) => {
+                Err(RegisterError::UserMismatch { expected, returned }) => {
                     self.set_state_on(link, ClientState::Connected);
                     self.session.refuse_user_mismatch(started);
                     warn!(
-                        "The server resolved the automatic sign-in to a different user id; refusing sign-in."
+                        "Automatic sign-in resolved to user id {returned} instead of expected user id {expected}. Refusing sign-in until an explicit login."
                     );
                     return Err(SignInFailure {
                         error: IggyError::Unauthenticated,
@@ -1339,14 +1340,35 @@ impl LinksShared {
         };
         let registered = LoginRegisterResponse::decode_from(&reply)
             .map_err(|_| RegisterError::Other(IggyError::InvalidFormat))?;
-        if expected_user_id.is_some_and(|expected| expected != registered.user_id) {
+        if let Some(expected) = expected_user_id
+            && expected != registered.user_id
+        {
+            self.logout_mismatched_session(link, registered.session, deadline)
+                .await;
             link.close();
-            return Err(RegisterError::UserMismatch);
+            return Err(RegisterError::UserMismatch {
+                expected,
+                returned: registered.user_id,
+            });
         }
         self.bind_registered(link, started.fence, &registered, declared)
             .await
             .map_err(RegisterError::Other)?;
         Ok(registered.user_id)
+    }
+
+    async fn logout_mismatched_session(
+        &self,
+        link: &Arc<Link>,
+        registered_session: u64,
+        deadline: Instant,
+    ) {
+        const LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
+        let Ok(frame) = self.session.encode_logout_for_session(registered_session) else {
+            return;
+        };
+        let logout_deadline = deadline.min(Instant::now() + LOGOUT_TIMEOUT);
+        let _: Option<_> = link.send(frame, logout_deadline, &mut false).await.ok();
     }
 
     async fn bind_registered(
@@ -1607,6 +1629,7 @@ impl LinksShared {
     /// redial after a stable link resets the backoff.
     async fn run_slot(self: Arc<Self>, id: u8, endpoint: String, start: SlotStart) {
         let mut signs_in_at = None;
+        let mut signing_in_guard = None;
         let mut retry = 0_u32;
         let mut ipc_failures = 0_u32;
         let (mut adopted, mut jitter) = match start {
@@ -1625,7 +1648,10 @@ impl LinksShared {
                     sleep(self.policy.pause(retry)).await;
                 }
                 jitter = true;
-                if let Some(link) = self.open(id, &endpoint, &mut signs_in_at).await {
+                if let Some(link) = self
+                    .open(id, &endpoint, &mut signs_in_at, &mut signing_in_guard)
+                    .await
+                {
                     link
                 } else {
                     retry = retry.saturating_add(1);
@@ -1661,7 +1687,10 @@ impl LinksShared {
                         "The shared memory link to replica {id} closed {IPC_MAX_LINK_FAILURES} times in a row, so the replica stays on TCP until its connection restarts, for example after disconnect() and connect()."
                     );
                 }
-                match self.open(id, &endpoint, &mut signs_in_at).await {
+                match self
+                    .open(id, &endpoint, &mut signs_in_at, &mut signing_in_guard)
+                    .await
+                {
                     Some(tcp) => adopted = Some(tcp),
                     None if self.policy.enabled => {}
                     None => break,
@@ -1677,17 +1706,19 @@ impl LinksShared {
                 retry.saturating_add(1)
             };
         }
+        drop(signing_in_guard);
         self.slot_stopped(id);
     }
 
     /// Dials replica `id` and binds the session there. If the bind finds the
     /// session gone and this task resets it, this task signs in on its new
     /// link, and it owes that sign-in until one succeeds.
-    async fn open(
-        &self,
+    async fn open<'a>(
+        &'a self,
         id: u8,
         endpoint: &str,
         signs_in_at: &mut Option<u64>,
+        signing_in_guard: &mut Option<SigningInGuard<'a>>,
     ) -> Option<Arc<Link>> {
         let owed = *signs_in_at;
         // An extra link has no use without a session.
@@ -1700,6 +1731,7 @@ impl LinksShared {
         let link = match self.dialer.dial(endpoint).await {
             Ok(link) => Arc::new(link),
             Err(error) => {
+                *signing_in_guard = None;
                 warn!("Failed to connect to replica {id} at {endpoint}: {error}");
                 return None;
             }
@@ -1709,6 +1741,7 @@ impl LinksShared {
             let error = match self.bind_session(&link).await {
                 Ok(()) => {
                     *signs_in_at = None;
+                    *signing_in_guard = None;
                     return self.install(id, link, Some(epoch.fence));
                 }
                 Err(error) => error,
@@ -1728,15 +1761,23 @@ impl LinksShared {
             };
             warn!("The session ended ({error}). Replica {id} signs in again.");
             *signs_in_at = Some(fence);
+            let _: &mut SigningInGuard<'a> =
+                signing_in_guard.get_or_insert_with(|| SigningInGuard::new(self));
         } else if *signs_in_at != Some(epoch.fence) {
+            *signs_in_at = None;
+            *signing_in_guard = None;
             link.close();
             return None;
         }
-        let _signing_in = SigningInGuard::new(self);
+        let _: &mut SigningInGuard<'a> =
+            signing_in_guard.get_or_insert_with(|| SigningInGuard::new(self));
         let link = self.install(id, link, None)?;
         match self.sign_in(&link).await {
             Err(failure) if failure.link_lost => link.close(),
-            _ => *signs_in_at = None,
+            _ => {
+                *signs_in_at = None;
+                *signing_in_guard = None;
+            }
         }
         Some(link)
     }
@@ -2239,7 +2280,7 @@ async fn close_when_expired(link: Weak<Link>) {
 }
 
 enum RegisterError {
-    UserMismatch,
+    UserMismatch { expected: u32, returned: u32 },
     Other(IggyError),
 }
 

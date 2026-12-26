@@ -184,6 +184,7 @@ async fn fresh_topic_partition_count<B: BinaryClient>(
     let details = TopicClient::get_topic(client, stream_id, topic_id)
         .await?
         .ok_or_else(|| IggyError::TopicIdNotFound(topic_id.clone(), stream_id.clone()))?;
+    client.observe_topic_partition_count(stream_id, topic_id, &details);
     Ok(details.partitions_count)
 }
 

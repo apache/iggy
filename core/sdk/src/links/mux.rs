@@ -327,19 +327,7 @@ impl MuxLink {
             .shared
             .wait_for(request, waiter, frame.response_body_limit())?;
         entry.reply = Some(reply);
-        let closed = self.closed();
-        let queued = timeout_at(deadline, async {
-            tokio::select! {
-                biased;
-                () = closed => false,
-                enqueued = self.queue.send(QueuedFrame {
-                    frame,
-                    uses_write_permit: true,
-                }) => enqueued.is_ok(),
-            }
-        })
-        .await;
-        if !matches!(queued, Ok(true)) {
+        if !self.enqueue_frame(frame, deadline).await {
             return Err(IggyError::NotConnected);
         }
         // A successful enqueue transfers the permit to the writer. A failed
@@ -391,7 +379,55 @@ impl MuxLink {
         }
     }
 
+    async fn enqueue_frame(&self, frame: Frame, deadline: Instant) -> bool {
+        if *self.shared.closed.borrow() {
+            return false;
+        }
+        let queued_frame = QueuedFrame {
+            frame,
+            uses_write_permit: true,
+        };
+        match self.queue.try_send(queued_frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(queued_frame)) => {
+                Box::pin(self.enqueue_frame_slow(queued_frame, deadline)).await
+            }
+        }
+    }
+
+    async fn enqueue_frame_slow(&self, queued_frame: QueuedFrame, deadline: Instant) -> bool {
+        let closed = self.closed();
+        matches!(
+            timeout_at(deadline, async {
+                tokio::select! {
+                    biased;
+                    () = closed => false,
+                    enqueued = self.queue.send(queued_frame) => enqueued.is_ok(),
+                }
+            })
+            .await,
+            Ok(true)
+        )
+    }
+
     async fn reserve_cancel_slot(
+        &self,
+        deadline: Instant,
+    ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {
+        if *self.shared.closed.borrow() {
+            return Err(IggyError::NotConnected);
+        }
+        match self.queue.clone().try_reserve_owned() {
+            Ok(permit) => Ok(permit),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(IggyError::NotConnected),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Box::pin(self.reserve_cancel_slot_slow(deadline)).await
+            }
+        }
+    }
+
+    async fn reserve_cancel_slot_slow(
         &self,
         deadline: Instant,
     ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {

@@ -505,7 +505,8 @@ impl SessionOwner {
 }
 
 /// Replays cannot cross a session reset. Local fetch blocks do not depend on a
-/// replay receipt and remain until explicit abandonment.
+/// replay receipt and remain until a definitive late binary reply settles them
+/// or the caller abandons them.
 pub(super) fn drop_retained(lanes: &mut Lanes) {
     lanes.retain(|_, lane| {
         lane.retained = None;

@@ -528,7 +528,7 @@ returns the same outcome without a request.
 
 A committing fetch with an unknown outcome raises code 14010 and kind `"fetch_progress_uncertain"`. Its local ID and affected progress blocks survive reconnect and session replacement.
 
-`resolve_operation` returns the same error without sending anything. Explicit `abandon_operation` releases all its local blocks and accepts the unknown outcome. It does not stop the old server request.
+`resolve_operation` returns the same error without sending anything. On binary transports, a definitive late reply can settle and release the block on its own. Otherwise explicit `abandon_operation` releases all its local blocks and accepts the unknown outcome. It does not stop the old server request.
 
 GetOffset and stateless reads remain available for inspection. Raw partial replies preserve their wire section statuses. A later progress call on an affected target raises code 14009 with its partition and recovery ID. Consumers report the block and stop affected targets. Abandon explicitly before starting a replacement consumer.
 
@@ -683,7 +683,7 @@ instead of reading the new partition. With
 `PollOptions(commit=CommitPolicy.OnRead())`, the server stores the offset of the
 last message as part of the reply, so `PollingStrategy.Next()` reads on after a
 restart. A lost reply then blocks the partition with a `PendingOperationError`
-until `abandon_operation()`, as described above. `poll_messages()` refuses
+until a definitive late binary reply settles it or `abandon_operation()` releases it, as described above. `poll_messages()` refuses
 `CommitPolicy.Auto`, which only a reader or a consumer can count.
 
 `reader()` returns a `PartitionReader`, which reads the partitions of a topic
@@ -749,7 +749,8 @@ processing. With `CommitAfter.Processing`, a `consume_messages()` callback that
 raises ends the run with its exception, and its message is read again by the
 next run. A reader takes the same `commit`. Call `shutdown()` before you drop the
 consumer, or use it in `async with`, which shuts it down. Shutdown waits up to
-five seconds for pending automatic offset stores by default. Pass
+five seconds for pending automatic offset stores by default, and raises if a
+drain store fails. Pass
 `offset_drain_timeout` to `consumer_group()` to change that wait; zero skips it.
 Closing the reader and leaving the group still run after the wait expires.
 This timeout is not a deadline for the entire shutdown. `shutdown()` also ends

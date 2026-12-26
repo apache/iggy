@@ -96,16 +96,15 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(10);
 /// - With `OnRead`, the reader reads each partition from its stored offset after a delivery, so
 ///   the server refuses the commit of an older read once the offset moved. A read whose reply is
 ///   lost can still have stored its offset. The reader then abandons its operation, and while it
-///   holds that lost read, a next read under the same owner that skips messages makes it read
-///   the skipped messages again by offset without a commit and hand them over first. Without a
-///   lost read, such a read goes on from where it starts, because the application or another
-///   session stored that offset. Messages that a lost read committed are lost when the reader
-///   cannot read them again: a rebalance moved their partition to another member before that,
-///   the partition no longer holds them, or lasting refusals or a lost history stopped the
-///   partition. The reader then returns one error with their range in [`ReadError::lost`],
-///   then a batch that it holds after the range, and then, for a stopped partition, the error
-///   that stopped it. If the next read shows a different owner, the reader delivers the new
-///   batch without catch-up and can report the gap after the batch.
+///   holds that lost read, a next read that skips messages makes it read the skipped messages
+///   again by offset without a commit and hand them over first, unless the partition now has a
+///   different owner whose stored progress moved past the lost read's range. Without a lost read,
+///   such a read goes on from where it starts, because the application or another session stored
+///   that offset. Messages that a lost read committed are lost when the reader cannot read them
+///   again: a rebalance moved their partition to another member before that, the partition no
+///   longer holds them, or lasting refusals or a lost history stopped the partition. The reader
+///   then returns one error with their range in [`ReadError::lost`], then a batch that it holds
+///   after the range, and then, for a stopped partition, the error that stopped it.
 /// - Dropping the reader stops its tasks without waiting, and it moves no offset back.
 pub struct PartitionReader {
     config: Arc<Config>,
@@ -149,9 +148,12 @@ pub struct ReadError {
     /// messages before it arrive in a batch before this error. `None` for every other error.
     pub skip: Option<PollingStrategy>,
     /// For a message that does not decode: its offset, when its frame decoded and a later step
-    /// failed. For an unresolved read when its partition leaves, the first offset that
-    /// may be missing. `None` when the reader cannot identify the offset.
+    /// failed. `None` when decoding stopped before the offset or for any other error.
     pub offset: Option<u64>,
+    /// For an unresolved `OnRead` read whose partition left or stopped before a later read could
+    /// bound the gap: the first offset that may be missing. `None` when unknown or for any other
+    /// error.
+    pub first_missing: Option<u64>,
     /// For a message that does not decode: the record as the reply carried it, its frame
     /// header, payload and user headers before any decryption. For malformed framing, the rest
     /// of the records from where decoding stopped. For an HTTP reply that is not JSON, the
@@ -163,7 +165,6 @@ pub struct ReadError {
     /// no [`seek`](PartitionReader::seek). A batch that the reader holds after the range
     /// follows the report, and a seek before the application takes it drops it. If the reader
     /// stopped the partition, the error that stopped it comes after that batch.
-    /// Under a different owner, the reader can deliver the new batch before the report.
     pub lost: Option<RangeInclusive<u64>>,
 }
 
@@ -665,24 +666,11 @@ impl PartitionReader {
         }
     }
 
-    /// Under `CommitPolicy::Auto`, stops the store task once its store in flight ends, which ends
-    /// the retries of that store, and stores the latest counted position of each partition. The
-    /// reader stores nothing more after it, also not in [`close`](Self::close). So these are
-    /// stores of the close, with a budget of their own from the start of the flush.
-    #[cfg(test)]
-    pub(crate) async fn flush(&mut self) -> Result<(), IggyError> {
-        let Some(committer) = self.committer.take() else {
-            return Ok(());
-        };
-        let budget = Instant::now() + CLOSE_BUDGET;
-        self.shared.progress.stop_retries();
-        let _: Option<()> = committer.stop().await.ok();
-        in_close(budget, self.shared.progress.flush_counted()).await
-    }
-
-    /// [`Self::flush`] bounded by `deadline`, passed inside the driver and background committer
-    /// so a timed-out store finishes cleanly through `abandon_unknown` instead of leaving its
-    /// partition lane blocked.
+    /// Under `CommitPolicy::Auto`, stops the store task by `deadline` and stores the latest
+    /// counted position of each partition within `deadline`. The deadline is propagated into the
+    /// driver and background committer so a timed-out store finishes cleanly through
+    /// `abandon_unknown` instead of leaving its partition lane blocked. The reader stores nothing
+    /// more after it, also not in [`close`](Self::close).
     pub(crate) async fn flush_until(&mut self, deadline: Instant) -> Result<(), IggyError> {
         let Some(committer) = self.committer.take() else {
             return Ok(());
@@ -701,6 +689,17 @@ impl PartitionReader {
             )
             .await;
         committer_result.and(flush_result)
+    }
+
+    /// Stops the background store task immediately without running a final flush, used when
+    /// `offset_drain_timeout` is zero. Any in-flight binary store is signalled to stop at once so
+    /// it abandons an uncertain operation cleanly rather than leaving its partition lane blocked.
+    pub(crate) async fn skip_flush(&mut self) {
+        let Some(committer) = self.committer.take() else {
+            return;
+        };
+        self.shared.progress.stop_retries();
+        let _: Option<()> = committer.stop_by(Instant::now()).await.ok();
     }
 
     /// Under `CommitAfter::Processing`, the batch that the application took last counts once
@@ -740,11 +739,6 @@ impl PartitionReader {
         };
         if !hold.is_current() {
             return None;
-        }
-        if let Some(first) = batch.messages.first().map(|message| message.header.offset) {
-            self.shared
-                .progress
-                .observe_batch_start(batch.partition_id, first);
         }
         if hold.on_read
             && let Some(checkpoint) = batch.checkpoint()
@@ -887,6 +881,7 @@ impl ReadError {
             error,
             skip: None,
             offset: None,
+            first_missing: None,
             record: None,
             lost: None,
         }
