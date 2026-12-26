@@ -188,6 +188,90 @@ impl SuperblockStore for HeldInstallSuperblock {
     }
 }
 
+async fn isolated_install_receiver<SB: SuperblockStore>(
+    config: &PartitionsConfig,
+    directory: &str,
+) -> IggyPartition<IggyMessageBus, SB> {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        namespace.inner(),
+        IggyMessageBus::new(0),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut receiver = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    );
+    set_offset_dirs_under(&mut receiver, Path::new(directory));
+    receiver.set_partition_dir(directory.to_owned());
+    receiver.log.retire_front().unwrap();
+    receiver.install_empty_segment(config, 0).await.unwrap();
+    receiver
+}
+
+#[compio::test]
+async fn given_cancelled_queued_superblock_write_when_resuming_should_finish_install() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    let mut receiver = Box::pin(isolated_install_receiver(&config, &directory)).await;
+    let (started, mut entered) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    receiver.set_superblock(
+        Rc::new(HeldInstallSuperblock {
+            inner: PingPongSuperblock::open(Path::new(&directory))
+                .await
+                .unwrap(),
+            first: RefCell::new(Some((started, released))),
+            persist_first: true,
+        }),
+        None,
+    );
+    receiver
+        .queue_state_transfer_install(1, Vec::new(), &empty_install_wire(42).encode(), 0)
+        .unwrap();
+
+    for _ in 0..16 {
+        let step = match futures::future::select(
+            &mut entered,
+            Box::pin(receiver.resume_io(&config)),
+        )
+        .await
+        {
+            futures::future::Either::Left((Ok(()), pending)) => {
+                drop(pending);
+                break;
+            }
+            futures::future::Either::Left((Err(_), _)) => panic!("superblock write was dropped"),
+            futures::future::Either::Right((step, _)) => step,
+        };
+        if matches!(step, crate::PartitionIoStep::Progress) {
+            continue;
+        }
+        let crate::PartitionIoStep::Ready(plan) = step else {
+            panic!("install stopped before the superblock write");
+        };
+        Box::pin(execute_partition_io_plan(&mut receiver, &config, plan)).await;
+    }
+    assert!(receiver.inline_install_io_pending());
+    assert_eq!(receiver.durable_offset_frontier.get(), 0);
+    release.send(()).unwrap();
+
+    assert!(matches!(
+        Box::pin(receiver.resume_io(&config)).await,
+        crate::PartitionIoStep::Progress
+    ));
+    assert_eq!(receiver.durable_offset_frontier.get(), 42);
+    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    assert_eq!(receiver.offset_frontier(), 42);
+}
+
 #[compio::test]
 async fn given_cancelled_superblock_io_when_retrying_should_settle_the_write_before_admission() {
     for persist_first in [true, false] {
@@ -195,25 +279,7 @@ async fn given_cancelled_superblock_io_when_retrying_should_settle_the_write_bef
         let mut config = repair_config();
         config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
         let directory = config.get_partition_path(1, 1, 0);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let consensus = VsrConsensus::new(
-            TEST_CLUSTER,
-            0,
-            3,
-            namespace.inner(),
-            IggyMessageBus::new(0),
-            LocalPipeline::new(),
-        );
-        consensus.init();
-        let mut receiver = IggyPartition::with_in_memory_storage(
-            Arc::new(PartitionStats::default()),
-            consensus,
-            IggyByteSize::from(1024 * 1024),
-        );
-        set_offset_dirs_under(&mut receiver, Path::new(&directory));
-        receiver.set_partition_dir(directory.clone());
-        receiver.log.retire_front().unwrap();
-        receiver.install_empty_segment(&config, 0).await.unwrap();
+        let mut receiver = Box::pin(isolated_install_receiver(&config, &directory)).await;
         let (started, entered) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let store = Rc::new(HeldInstallSuperblock {
