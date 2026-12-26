@@ -40,8 +40,8 @@ use message_bus::client_listener::RequestHandler;
 use message_bus::client_listener::tcp_tls::{bind, bind_with_client_auth, run};
 use message_bus::transports::tcp_tls::TcpTlsTransportConn;
 use message_bus::transports::tls::{
-    ClientCertPolicy, client_cert_verifier, client_config_builder, install_default_crypto_provider,
-    self_signed_for_loopback,
+    ClientCertPolicy, client_cert_verifier, client_config_builder, default_crypto_provider,
+    install_default_crypto_provider, self_signed_for_loopback,
 };
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{AcceptedTlsClientFn, BusMessage};
@@ -230,11 +230,20 @@ async fn request_outcome(
     listener: &TestListener,
     identity: Option<ClientIdentity>,
 ) -> ClientOutcome {
+    request_outcome_over(listener, identity, &[&rustls::version::TLS13]).await
+}
+
+async fn request_outcome_over(
+    listener: &TestListener,
+    identity: Option<ClientIdentity>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> ClientOutcome {
     let mut roots = RootCertStore::empty();
     for certificate in &listener.server_chain {
         roots.add(certificate.clone()).unwrap();
     }
-    let builder = client_config_builder()
+    let builder = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(versions)
         .unwrap()
         .with_root_certificates(Arc::new(roots));
     let client_config = Arc::new(match identity {
@@ -379,6 +388,25 @@ async fn given_required_client_auth_when_the_certificate_is_not_for_clients_shou
     let identity = client_identity(&ca, ClientCertFlaw::ServerAuthOnly);
 
     assert_refused(&listener, Some(identity)).await;
+    shut_down(listener).await;
+}
+
+#[compio::test]
+async fn given_required_client_auth_when_the_client_speaks_tls_1_2_should_check_its_certificate() {
+    let ca = test_ca("Client CA");
+    let listener = start_listener(Some((&ca, ClientCertPolicy::Required)));
+
+    let served = request_outcome_over(
+        &listener,
+        Some(client_identity(&ca, ClientCertFlaw::None)),
+        &[&rustls::version::TLS12],
+    )
+    .await;
+    assert_eq!(served, ClientOutcome::Replied);
+
+    let refused = request_outcome_over(&listener, None, &[&rustls::version::TLS12]).await;
+    assert_eq!(refused, ClientOutcome::Closed);
+
     shut_down(listener).await;
 }
 
