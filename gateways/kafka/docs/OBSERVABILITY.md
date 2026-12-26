@@ -108,9 +108,11 @@ about 100 ms and the time of one more round. In a cluster, a probe can miss a ne
 second, and the Fetch then returns it at the end of its wait. See the Fetch limits in the
 [README](../README.md).
 
-A send is in doubt in two cases. Its answer did not come back by the deadline, or the connection
-broke during the send. The client gets `REQUEST_TIMED_OUT` (7) and retries. The
-records can still land, so a client that is not idempotent can write them twice.
+A send is in doubt when it went out and its answer did not come back by the deadline, also when the
+connection broke meanwhile. The client gets `REQUEST_TIMED_OUT` (7) and retries. The records can
+still land, so a client that is not idempotent can write them twice. A send that never went out does
+not count. That is a send without a connection to Iggy, which answers `NOT_LEADER_OR_FOLLOWER` (6),
+or one behind an earlier send in doubt, which answers 7.
 
 The pools, the Produce metrics and the in-doubt count appear only with the bridge.
 

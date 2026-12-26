@@ -594,12 +594,13 @@ async fn send_by(
     let sent = match sent {
         Ok(base_offset) => Ok(base_offset),
         // The SDK retries a send until the deadline, and then ends it with one of these: not
-        // sent, refused for disk space, or in doubt.
+        // sent, refused for disk space, behind an earlier send in doubt, or in doubt itself.
         Err(
             error @ (BridgeError::Timeout
             | BridgeError::Iggy(
                 IggyError::TransientNotAccepted
                 | IggyError::FreeSpaceReserveReached
+                | IggyError::LaneBlocked(_)
                 | IggyError::OperationUncertain(_),
             )),
         ) => {

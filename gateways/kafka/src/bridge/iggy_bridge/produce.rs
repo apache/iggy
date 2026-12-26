@@ -406,8 +406,9 @@ impl IggyBridge {
     }
 
     /// Sends since the bridge connected whose outcome is unknown: the send went out, and its
-    /// answer did not come back by the deadline or the connection broke. The client got
-    /// `REQUEST_TIMED_OUT`, and the records may have landed.
+    /// answer did not come back by the deadline, also when the connection broke. The client got
+    /// `REQUEST_TIMED_OUT`, and the records may have landed. A send that never went out does not
+    /// count.
     #[must_use]
     pub fn sends_in_doubt(&self) -> u64 {
         self.produce_pool.in_doubt.load(Ordering::Relaxed)
@@ -437,10 +438,10 @@ impl IggyBridge {
     /// # Errors
     ///
     /// [`BridgeError::Timeout`] if `deadline` passes. The send may have landed.
-    /// [`BridgeError::SendLost`] if the connection broke during the send. It may have landed.
-    /// [`BridgeError::Iggy`] if the session cannot connect, if the stream, topic or partition is
-    /// missing, or if the send is too large. Also when the SDK stopped the send at `deadline`:
-    /// `OperationUncertain` if it went out, so it may have landed, and its refusal if it did not.
+    /// [`BridgeError::Iggy`] if the session cannot connect or lost its connection before the send,
+    /// if the stream, topic or partition is missing, or if the send is too large. Also when the SDK
+    /// stopped the send at `deadline`: `OperationUncertain` if it went out, so it may have landed,
+    /// `LaneBlocked` if it waited behind an earlier send in doubt, and else its refusal.
     pub async fn send_records<K: Send + 'static>(
         &self,
         send_turn: ProduceTurn,
@@ -503,12 +504,13 @@ impl IggyBridge {
                                     .await
                             }
                         };
-                        match sent {
-                            Err(IggyError::LaneBlocked(operation)) => {
-                                resolve_blocker(&client, operation, sdk_deadline.into_std())
-                                    .await?;
-                            }
-                            result => return result,
+                        let Err(IggyError::LaneBlocked(operation)) = sent else {
+                            return sent;
+                        };
+                        match resolve_blocker(&client, operation, sdk_deadline.into_std()).await {
+                            // The earlier send stays in doubt. This one never went out.
+                            Err(IggyError::OperationUncertain(_)) => return sent,
+                            settled => settled?,
                         }
                     }
                 }
@@ -519,7 +521,7 @@ impl IggyBridge {
         // The SDK cannot cancel a send. One that outlives this call keeps the turn in its task,
         // so the next one waits for it here instead of queueing its batch inside the SDK.
         let finished = in_slot(send_turn, deadline, send).await;
-        if may_have_landed(finished.as_ref().map(|((response, _), _)| response)) {
+        if in_doubt(finished.as_ref().map(|((response, _), _)| response)) {
             let _: u64 = self.produce_pool.in_doubt.fetch_add(1, Ordering::Relaxed);
         }
         let Some(((response, kept), turn)) = finished else {
@@ -548,7 +550,7 @@ async fn within_slot_limit<T, K>(
     send: impl Future<Output = Result<T, IggyError>>,
 ) -> (Result<T, BridgeError>, Option<K>) {
     match timeout(SLOT_LIMIT, send).await {
-        Ok(result) => (result.map_err(send_error), Some(kept)),
+        Ok(result) => (result.map_err(BridgeError::Iggy), Some(kept)),
         Err(_elapsed) => {
             // Not across the close: that waits for the SDK's write, which a server that stopped
             // reading can hold up without end.
@@ -559,29 +561,15 @@ async fn within_slot_limit<T, K>(
     }
 }
 
-/// The SDK does not replay a send after these, so it may have landed. `StaleClient` is not one:
-/// the SDK returns it only for a send that Iggy rejected, so it answers 6.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "`IggyError` is `#[non_exhaustive]` with about 300 variants, and only the three \
-              named ones mean that the send may have landed"
-)]
-const fn send_error(error: IggyError) -> BridgeError {
-    match error {
-        IggyError::Disconnected | IggyError::EmptyResponse | IggyError::TcpError => {
-            BridgeError::SendLost(error)
-        }
-        error => BridgeError::Iggy(error),
-    }
-}
-
 /// Whether a send can have landed although its caller gets an error: it still ran when the
-/// caller gave up (`None`), or it went out and its answer was lost.
-fn may_have_landed<T>(sent: Option<&Result<T, BridgeError>>) -> bool {
+/// caller gave up (`None`), or it went out and its answer was lost. The SDK ends each such send as
+/// `OperationUncertain`, also when its connection broke. A connection error means that the send
+/// never went out.
+fn in_doubt<T>(sent: Option<&Result<T, BridgeError>>) -> bool {
     sent.is_none_or(|response| {
         matches!(
             response,
-            Err(BridgeError::SendLost(_) | BridgeError::Iggy(IggyError::OperationUncertain(_)))
+            Err(BridgeError::Iggy(IggyError::OperationUncertain(_)))
         )
     })
 }
@@ -594,6 +582,7 @@ fn may_have_landed<T>(sent: Option<&Result<T, BridgeError>>) -> bool {
     reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
+    use std::str::FromStr;
     use std::sync::Weak;
 
     use iggy::prelude::{IggyClientBuilder, SystemClient};
@@ -713,8 +702,9 @@ mod tests {
         );
     }
 
+    /// The SDK refuses a send while it has no connection, before the send leaves.
     #[tokio::test]
-    async fn given_a_send_refused_before_it_left_should_not_count_it_in_doubt() {
+    async fn given_a_send_without_a_connection_should_answer_6_and_not_count_it_in_doubt() {
         let bridge = IggyBridge::offline();
         with_client(&bridge.produce_pool.take(id(1)).session).await;
         let target = bridge.topic_target("orders").expect("a valid topic");
@@ -722,7 +712,7 @@ mod tests {
         let batch = PartitionBatch {
             partition: 0,
             producer: None,
-            messages: Vec::new(),
+            messages: vec![IggyMessage::from_str("v").expect("a message")],
         };
 
         let (sent, _) = bridge
@@ -737,7 +727,12 @@ mod tests {
                 deadline,
             )
             .await;
-        assert!(sent.is_err(), "the client never dialed");
+        let error = sent.expect_err("the client never dialed");
+        assert!(
+            matches!(error, BridgeError::Iggy(IggyError::Disconnected)),
+            "{error}"
+        );
+        assert_eq!(error.to_produce_error_code(), ERROR_NOT_LEADER_OR_FOLLOWER);
         assert_eq!(bridge.sends_in_doubt(), 0);
     }
 
@@ -745,18 +740,19 @@ mod tests {
     /// own deadline is still running when the caller gives up.
     #[test]
     fn given_a_send_still_running_at_its_deadline_should_count_it_in_doubt() {
-        assert!(may_have_landed::<u64>(None), "it can still land");
-        assert!(may_have_landed::<u64>(Some(&Err(BridgeError::SendLost(
-            IggyError::Disconnected
-        )))));
-        assert!(may_have_landed::<u64>(Some(&Err(BridgeError::Iggy(
+        assert!(in_doubt::<u64>(None), "it can still land");
+        assert!(in_doubt::<u64>(Some(&Err(BridgeError::Iggy(
             IggyError::OperationUncertain(1)
         )))));
-        assert!(!may_have_landed(Some(&Ok(7_u64))));
-        assert!(
-            !may_have_landed::<u64>(Some(&Err(BridgeError::Iggy(IggyError::NotConnected)))),
-            "a send that never went out cannot land"
-        );
+        assert!(!in_doubt(Some(&Ok(7_u64))));
+        for never_sent in [
+            IggyError::Disconnected,
+            IggyError::NotConnected,
+            IggyError::LaneBlocked(1),
+        ] {
+            let sent = Err::<u64, _>(BridgeError::Iggy(never_sent));
+            assert!(!in_doubt(Some(&sent)), "it cannot land: {sent:?}");
+        }
     }
 
     #[tokio::test]
@@ -770,25 +766,6 @@ mod tests {
             (census.own, census.limit, census.shared),
             (1, 1, 2),
             "{census:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn given_a_lost_connection_when_sending_should_say_the_send_may_have_landed() {
-        let session = ProduceSession::new();
-        let lost = async { Err::<u64, IggyError>(IggyError::Disconnected) };
-
-        assert!(matches!(
-            within_slot_limit(&session, &unconnected(), 7, lost).await,
-            (Err(BridgeError::SendLost(IggyError::Disconnected)), Some(7))
-        ));
-    }
-
-    #[test]
-    fn given_a_stale_client_rejection_when_sending_should_answer_not_leader_or_follower() {
-        assert_eq!(
-            send_error(IggyError::StaleClient).to_kafka_error_code(),
-            ERROR_NOT_LEADER_OR_FOLLOWER
         );
     }
 
