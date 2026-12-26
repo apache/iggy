@@ -49,7 +49,7 @@ use iggy::prelude::{
     Consumer, ConsumerGroupClient, ConsumerOffsetClient, Identifier, Permissions, StreamClient,
     StreamPermissions, TopicClient, UserClient, UserCreateOptions, UserStatus,
 };
-use iggy_binary_protocol::codes::GET_CONSUMER_GROUP_CODE;
+use iggy_binary_protocol::codes::{GET_CONSUMER_GROUP_CODE, GET_TOPIC_CODE};
 use iggy_binary_protocol::consensus::Operation;
 use secrecy::SecretString;
 use serial_test::serial;
@@ -887,6 +887,69 @@ async fn given_a_commit_in_doubt_delete_groups_should_wait_until_its_outcome_is_
     assert!(
         !offset_group_on(&server, "orders").await,
         "no late commit brings the group back"
+    );
+}
+
+/// Another gateway or an Iggy client can delete the Iggy group between the moment that the first
+/// commit of a group creates it and the store of that commit. The commit stored nothing then, so
+/// its client tries again, and the next commit creates the group again.
+#[tokio::test]
+#[serial]
+async fn given_a_group_deleted_before_the_store_of_its_first_commit_should_answer_14_and_take_the_next()
+ {
+    const NEW_GROUP: &str = "audit-app";
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    seed_topic(&server, "orders").await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = state_with(relay.config(&server)).await;
+    // Until the change log shows the topic, a commit also reads the topic before the create.
+    let bridge = state.bridge.as_ref().expect("a bridge");
+    let soon = tokio::time::Instant::now() + Duration::from_secs(10);
+    assert_eq!(bridge.follows_change_log(soon).await, Some(true));
+    commit(&state, GROUP, "orders", 5).await;
+    let raw = iggy_server::raw_client(&server).await;
+    let iggy_id = |name: &str| Identifier::named(name).expect("valid Iggy name");
+    let (stream, topic, group) = (
+        iggy_id("kafka"),
+        iggy_id("orders"),
+        iggy_id("kafka.cg.audit-app"),
+    );
+    // Between the create and the store, the commit reads the topic.
+    relay.stall_reads(Some(GET_TOPIC_CODE));
+    let created = async {
+        while raw
+            .get_consumer_group(&stream, &topic, &group)
+            .await
+            .expect("get the Iggy group")
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let delete_the_created_group = async {
+        tokio::time::timeout(Duration::from_secs(10), created)
+            .await
+            .expect("the commit creates the group");
+        raw.delete_consumer_group(&stream, &topic, &group)
+            .await
+            .expect("delete the Iggy group");
+        relay.stall_reads(None);
+    };
+
+    let (code, ()) = tokio::join!(
+        commit_partition(&state, NEW_GROUP, "orders", 0, 3),
+        delete_the_created_group
+    );
+
+    assert_eq!(code, ERROR_COORDINATOR_LOAD_IN_PROGRESS);
+    commit(&state, NEW_GROUP, "orders", 3).await;
+    assert!(
+        raw.get_consumer_group(&stream, &topic, &group)
+            .await
+            .expect("get the Iggy group")
+            .is_some(),
+        "the next commit created the group again"
     );
 }
 

@@ -1351,7 +1351,14 @@ async fn commit_on(
                 created(id);
             }
             let context = context_with_group(client, write, stop).await?;
-            landed(store(context).await)
+            match store(context).await {
+                // A deletion by another gateway or an Iggy client took the group in between. The
+                // store wrote nothing, and the client's retry creates the group again.
+                Err(IggyError::ConsumerGroupNameNotFound(..)) => {
+                    Err(BridgeError::Iggy(IggyError::TransientNotAccepted))
+                }
+                stored => landed(stored),
+            }
         }
         stored => landed(stored),
     }
