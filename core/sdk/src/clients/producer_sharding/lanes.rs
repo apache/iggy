@@ -25,12 +25,13 @@ use crate::clients::producer_error_callback::ErrorCtx;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
-use iggy_common::{IggyError, with_binary_lineage};
+use iggy_common::{IggyError, with_binary_deadline, with_binary_lineage};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::{Arc, Weak};
 use std::task::Poll;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout_at};
 use topic::{Numbered, Refusals, Start, TopicLanes};
 use tracing::error;
 
@@ -56,7 +57,7 @@ pub(super) struct PartitionLanes<C> {
     ready: VecDeque<(Arc<Destination>, Start)>,
     /// The wait for a slot while `ready` has a write and no slot is free. The batches stay in
     /// their lanes meanwhile, so they count as queued and can still merge.
-    slot: Option<BoxFuture<'static, Option<OwnedSemaphorePermit>>>,
+    slot: Option<SlotWait>,
     lookups: FuturesUnordered<BoxFuture<'static, Targeted>>,
     writes: FuturesUnordered<BoxFuture<'static, Written>>,
     queued: usize,
@@ -93,12 +94,21 @@ pub(super) struct Written {
     end: WriteEnd,
 }
 
+struct SlotWait {
+    future: BoxFuture<'static, Option<OwnedSemaphorePermit>>,
+    bounded: bool,
+}
+
 enum WriteEnd {
     /// The write is done, and its failure is reported.
     Done,
     /// The write failed, its failure is reported, and the next write to the same partition most
     /// likely fails with the error here, after up to a whole operation deadline.
-    Refused(IggyError),
+    Refused {
+        error: IggyError,
+        /// Whether the failed write may have landed on the server.
+        unknown_outcome: bool,
+    },
     /// The partition of the batches is gone, so nothing of them was written.
     Missing {
         batches: Vec<Numbered>,
@@ -177,7 +187,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                 return Poll::Ready(Some(Event::Written(written)));
             }
             if let Some(slot) = &mut self.slot
-                && let Poll::Ready(permit) = slot.poll_unpin(context)
+                && let Poll::Ready(permit) = slot.future.poll_unpin(context)
             {
                 self.slot = None;
                 return Poll::Ready(Some(Event::Slot(permit)));
@@ -202,7 +212,8 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                 }
             }
             Event::Written(written) => self.written(written).await,
-            Event::Slot(permit) => self.start_next(permit),
+            Event::Slot(Some(permit)) => self.start_next(permit),
+            Event::Slot(None) => self.fail_expired(),
         }
         self.start_ready();
     }
@@ -211,6 +222,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     pub(super) async fn finish(&mut self) {
         self.finishing = true;
         self.core.end_write_retries();
+        self.slot = None;
         self.start_ready();
         while let Some(event) = self.next_event().await {
             self.handle(event).await;
@@ -259,11 +271,20 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         };
         match (start, end) {
             (_, WriteEnd::Done) => lanes.finish(start),
-            (_, WriteEnd::Refused(error)) => {
+            (
+                _,
+                WriteEnd::Refused {
+                    error,
+                    unknown_outcome,
+                },
+            ) => {
                 // One deadline each would add up to a shutdown that takes as many as batches wait.
                 // The next batch without a known partition can go to another one.
                 if retries_ended && let Start::Partition(partition_id) = start {
-                    lanes.refuse(partition_id, error);
+                    lanes.refuse(partition_id, error.clone());
+                    if unknown_outcome {
+                        lanes.refuse_later_keyed(partition_id, error);
+                    }
                 }
                 lanes.finish(start);
             }
@@ -315,25 +336,101 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         }
     }
 
+    fn shutdown_deadline(&self) -> Option<Instant> {
+        (self.finishing || self.core.write_retries_ended())
+            .then(|| self.core.write_deadline())
+            .flatten()
+    }
+
     fn start_ready(&mut self) {
+        let deadline = self.shutdown_deadline();
+        if deadline.is_some() && self.slot.as_ref().is_some_and(|slot| !slot.bounded) {
+            self.slot = None;
+        }
         while self.slot.is_none() && !self.ready.is_empty() {
-            match Arc::clone(&self.slots).try_acquire_owned() {
-                Ok(permit) => self.start_next(Some(permit)),
-                Err(_) => {
-                    // The semaphore is never closed, so the wait ends with a permit.
-                    self.slot = Some(
-                        Arc::clone(&self.slots)
-                            .acquire_owned()
-                            .map(Result::ok)
-                            .boxed(),
-                    );
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                let is_partition = self
+                    .ready
+                    .front()
+                    .is_some_and(|(_, start)| matches!(start, Start::Partition(_)));
+                if is_partition {
+                    if let Some((topic, start)) = self.ready.pop_front() {
+                        self.fail_ready(topic, start);
+                    }
+                    continue;
                 }
+                match Arc::clone(&self.slots).try_acquire_owned() {
+                    Ok(permit) => self.start_next(permit),
+                    Err(_) => {
+                        if let Some((topic, start)) = self.ready.pop_front() {
+                            self.fail_ready(topic, start);
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() {
+                self.start_next(permit);
+            } else {
+                let slots = Arc::clone(&self.slots);
+                self.slot = Some(match deadline {
+                    Some(limit) => SlotWait {
+                        future: Box::pin(async move {
+                            timeout_at(limit, slots.acquire_owned())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }),
+                        bounded: true,
+                    },
+                    None => SlotWait {
+                        // The semaphore is never closed, so the wait ends with a permit.
+                        future: slots.acquire_owned().map(Result::ok).boxed(),
+                        bounded: false,
+                    },
+                });
             }
         }
     }
 
+    /// Fails ready writes that never obtained a write slot before the shutdown deadline.
+    fn fail_expired(&mut self) {
+        while let Some((topic, start)) = self.ready.pop_front() {
+            self.fail_ready(topic, start);
+        }
+    }
+
+    /// Reports a ready write as unsent without consuming a write slot.
+    fn fail_ready(&mut self, topic: Arc<Destination>, start: Start) {
+        let Some(lanes) = self.topics.get_mut(&topic) else {
+            return;
+        };
+        let Some(batches) = lanes.start(start, self.merge_bytes_max) else {
+            return;
+        };
+        let refusal = lanes
+            .refusal(start)
+            .cloned()
+            .unwrap_or(IggyError::TransientNotAccepted);
+        self.queued -= batches.len();
+        let core = Arc::clone(&self.core);
+        let err_sender = self.err_sender.clone();
+        self.writes.push(Box::pin(async move {
+            for Numbered { mut batch, .. } in batches {
+                let error = fail_unsent(&*core, &mut batch, refusal.clone()).await;
+                report_failure(error, &batch.inner, &err_sender).await;
+            }
+            Written {
+                topic,
+                start,
+                end: WriteEnd::Done,
+            }
+        }));
+    }
+
     /// Starts the first write in line, and returns the slot when none is left.
-    fn start_next(&mut self, permit: Option<OwnedSemaphorePermit>) {
+    fn start_next(&mut self, permit: OwnedSemaphorePermit) {
+        let deadline = self.shutdown_deadline();
         while let Some((topic, start)) = self.ready.pop_front() {
             let Some(lanes) = self.topics.get_mut(&topic) else {
                 continue;
@@ -345,6 +442,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             self.queued -= batches.len();
             let core = Arc::clone(&self.core);
             let err_sender = self.err_sender.clone();
+            let write_deadline = matches!(start, Start::Partition(_))
+                .then_some(deadline)
+                .flatten();
             self.writes.push(Box::pin(async move {
                 let _permit = permit;
                 let end = if let Some(error) = refusal {
@@ -353,6 +453,8 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                         report_failure(error, &batch.inner, &err_sender).await;
                     }
                     WriteEnd::Done
+                } else if let Some(limit) = write_deadline {
+                    with_binary_deadline(limit, write(&*core, batches, start, &err_sender)).await
                 } else {
                     write(&*core, batches, start, &err_sender).await
                 };
@@ -454,7 +556,12 @@ async fn write<C: ProducerCoreBackend>(
         Err(PartitionSendError::Failed(error)) => {
             let next = next_failure(&error);
             report_failure(error, &first.inner, err_sender).await;
-            next.map_or(WriteEnd::Done, WriteEnd::Refused)
+            next.map_or(WriteEnd::Done, |(cause, unknown_outcome)| {
+                WriteEnd::Refused {
+                    error: cause,
+                    unknown_outcome,
+                }
+            })
         }
         Err(PartitionSendError::Missing { batch, error }) => {
             let (mut unwritten, transforms) = batch.into_parts();
@@ -474,11 +581,13 @@ async fn write<C: ProducerCoreBackend>(
     }
 }
 
-/// What a write right after one that failed with `error` fails with, or `None` when the failure
-/// says nothing about the next write.
-fn next_failure(error: &IggyError) -> Option<IggyError> {
+/// What a write right after one that failed with `error` fails with, together with whether the
+/// failed write may have landed on the server, or `None` when the failure says nothing about the
+/// next write.
+fn next_failure(error: &IggyError) -> Option<(IggyError, bool)> {
     let IggyError::ProducerSendFailed {
         cause,
+        uncertain,
         stream_name,
         topic_name,
         ..
@@ -486,6 +595,11 @@ fn next_failure(error: &IggyError) -> Option<IggyError> {
     else {
         return None;
     };
+    let unknown_outcome = *uncertain > 0
+        || matches!(
+            **cause,
+            IggyError::OperationUncertain(_) | IggyError::TransientNotCommitted
+        );
     let cause = if matches!(
         **cause,
         IggyError::TransientNotAccepted
@@ -499,14 +613,17 @@ fn next_failure(error: &IggyError) -> Option<IggyError> {
     } else {
         return None;
     };
-    Some(IggyError::ProducerSendFailed {
-        cause: Box::new(cause),
-        failed: Arc::default(),
-        uncertain: 0,
-        committed: Arc::default(),
-        stream_name: stream_name.clone(),
-        topic_name: topic_name.clone(),
-    })
+    Some((
+        IggyError::ProducerSendFailed {
+            cause: Box::new(cause),
+            failed: Arc::default(),
+            uncertain: 0,
+            committed: Arc::default(),
+            stream_name: stream_name.clone(),
+            topic_name: topic_name.clone(),
+        },
+        unknown_outcome,
+    ))
 }
 
 /// Moves the messages of a batch that is never written into `error`, as a send that fails with it

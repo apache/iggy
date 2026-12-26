@@ -71,8 +71,22 @@ struct CompletedLookup {
     partition: u32,
     /// The generation of the partition when the lookup started.
     generation: u64,
-    /// Whether the server holds an offset of the partition.
-    stored: Result<bool, IggyError>,
+    /// Whether this lookup verifies ownership after a new owner generation rather than resolving
+    /// an initial `OnRead` start.
+    verify_owner: bool,
+    /// The stored offset returned by the server, `None` when no offset is stored.
+    stored: Result<Option<u64>, IggyError>,
+}
+
+/// Metadata kept for a committing read whose outcome stayed unknown.
+#[derive(Clone, Copy, Debug)]
+struct LostRead {
+    operation: u64,
+    first_offset: Option<u64>,
+    owner_generation: u64,
+    /// `FetchProgressUncertain` is silenced while retrying; if the partition leaves before a
+    /// subsequent read resolves it, `apply` must report it. Other errors were already reported.
+    unreported: bool,
 }
 
 /// A poll of one partition.
@@ -190,12 +204,14 @@ pub(super) struct Worker {
     capacity: Arc<Semaphore>,
     recovery_capacity: Arc<Semaphore>,
     retained_batches: BTreeMap<u32, RetainedBatch>,
-    /// With `OnRead`: the operation of a committing read of each partition whose outcome is
-    /// unknown, 0 when its error names none. Only while one is held does a `Next` read that
-    /// starts past the expected offset read the skipped messages again. A later committing read
-    /// that returns messages from the expected offset ends it: its store fences out the lost
-    /// read on the server.
-    lost_operations: BTreeMap<u32, u64>,
+    /// With `OnRead`: the operation and owner of a committing read of each partition whose
+    /// outcome is unknown, 0 when its error names none. Only while one is held under the same
+    /// owner does a `Next` read that starts past the expected offset read the skipped messages
+    /// again. A later committing read that returns messages from the expected offset ends it.
+    lost_operations: BTreeMap<u32, LostRead>,
+    /// Partition lane blocks already reported as `ReadError`, so a block seen by both a write
+    /// and a fetch is surfaced once.
+    reported_blocks: BTreeMap<u32, u64>,
     /// With `OnRead`: the partitions whose seek write had an unknown outcome, until a batch
     /// arrives. A lost read only moves the stored offset forward, which the next `Next` read
     /// detects, but the write can have moved it back or deleted it. So an empty read by offset
@@ -298,6 +314,7 @@ impl Worker {
             recovery_capacity: Arc::new(Semaphore::new(1)),
             retained_batches: BTreeMap::new(),
             lost_operations: BTreeMap::new(),
+            reported_blocks: BTreeMap::new(),
             read_by_offset_after_lost_write: BTreeSet::new(),
             request_capacity: Arc::new(Semaphore::new(MAX_DEFERRED_REQUESTS_PER_CONSUMER)),
             epoch: shared.epoch.load(ORDERING),
@@ -383,6 +400,7 @@ impl Worker {
             }
             self.abandon_lost().await;
             self.shared.progress.unblock_abandoned().await;
+            self.report_pending_blocks();
             self.answer_holds();
             let enabled = self.shared.can_poll.load(ORDERING)
                 || !self.config.client.read().await.can_recover().await;
@@ -602,7 +620,8 @@ impl Worker {
             let _: Option<u64> = self.read_alone_until.remove(&partition);
             let _: Option<u64> = self.catch_up.remove(&partition);
             let _: Option<RetainedBatch> = self.retained_batches.remove(&partition);
-            let _: Option<u64> = self.lost_operations.remove(&partition);
+            let _: Option<LostRead> = self.lost_operations.remove(&partition);
+            let _: Option<u64> = self.reported_blocks.remove(&partition);
             let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
             let _: Option<u32> = self.lasting_refusals.remove(&partition);
             let _: bool = self.probing.remove(&partition);
@@ -787,6 +806,18 @@ impl Worker {
                 self.shared.progress.retire_counted(&leaving);
                 for partition in leaving {
                     self.interrupt_catch_up(partition);
+                    if let Some(lost) = self.lost_operations.remove(&partition)
+                        && lost.unreported
+                    {
+                        let generation = self.generations.get(&partition).copied();
+                        let mut error = ReadError::new(
+                            Some(partition),
+                            IggyError::FetchProgressUncertain(lost.operation),
+                        );
+                        error.offset = lost.first_offset;
+                        self.report_for_generation(error, generation);
+                    }
+                    let _: Option<u64> = self.reported_blocks.remove(&partition);
                 }
             }
             self.invalidate();
@@ -877,6 +908,10 @@ impl Worker {
         let generation = error
             .partition_id
             .map(|partition| self.generation(partition));
+        self.report_for_generation(error, generation);
+    }
+
+    fn report_for_generation(&mut self, error: ReadError, generation: Option<u64>) {
         let refusal = Refusal { error, generation };
         if refusal.error.lost.is_some() {
             self.pending_losses.push_back(refusal);
@@ -953,10 +988,21 @@ impl Worker {
                 return;
             }
             let partition = self.partitions[index];
-            if self.needs_lookup(partition) && self.is_idle(partition) {
-                self.spawn_lookup(partition);
+            if self.is_idle(partition) {
+                if self.needs_lookup(partition) {
+                    self.spawn_lookup(partition, false);
+                } else if self.needs_owner_verification(partition) {
+                    self.spawn_lookup(partition, true);
+                }
             }
         }
+    }
+
+    fn needs_owner_verification(&self, partition: u32) -> bool {
+        self.config.is_group()
+            && !self.config.on_read()
+            && self.positions.contains_key(&partition)
+            && self.shared.progress.needs_owner_verification(partition)
     }
 
     /// Without readiness groups, each committing poll stores the offset of its batch. The
@@ -1620,7 +1666,7 @@ impl Worker {
         }
     }
 
-    fn spawn_lookup(&mut self, partition: u32) {
+    fn spawn_lookup(&mut self, partition: u32, verify_owner: bool) {
         let progress = Arc::clone(&self.shared.progress);
         let epoch = self.epoch;
         let generation = self.generation(partition);
@@ -1632,7 +1678,8 @@ impl Worker {
                 epoch,
                 partition,
                 generation,
-                stored: stored.map(|stored| stored.is_some()),
+                verify_owner,
+                stored,
             })
         });
         let _: Option<Active> = self.active.insert(
@@ -1789,6 +1836,11 @@ impl Worker {
             let _: bool = self.backlogged.remove(&partition);
         }
         if section.messages_count > 0 {
+            if self.config.on_read() {
+                self.shared
+                    .progress
+                    .record_committed_read(partition, section.next_offset.saturating_sub(1));
+            }
             let _: Option<u64> = self.served.insert(partition, self.replies);
             let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
         }
@@ -1804,6 +1856,7 @@ impl Worker {
             epoch,
             partition,
             generation,
+            verify_owner,
             stored,
         } = completed;
         let _: Option<Active> = self.active.remove(&partition);
@@ -1813,13 +1866,34 @@ impl Worker {
         if !self.is_current(epoch)
             || self.generation(partition) != generation
             || self.held.contains(&partition)
-            || self.positions.contains_key(&partition)
+            || (!verify_owner && self.positions.contains_key(&partition))
         {
             return;
         }
         match stored {
+            Ok(stored) if verify_owner => {
+                if let Err(new_generation) = self
+                    .shared
+                    .progress
+                    .verify_owner_offset(partition, generation, stored)
+                {
+                    let _: Option<u64> = self.generations.insert(partition, new_generation);
+                    let _: Option<PollingStrategy> = self.seek_starts.remove(&partition);
+                    let _: bool = self.stopped.remove(&partition);
+                    let _: bool = self.backlogged.remove(&partition);
+                    let _: bool = self.read_alone.remove(&partition);
+                    let _: Option<u64> = self.read_alone_until.remove(&partition);
+                    let resume = stored.map_or(self.config.start, |offset| {
+                        PollingStrategy::offset(offset.saturating_add(1))
+                    });
+                    self.set_position(partition, resume);
+                }
+            }
             Ok(stored) => {
-                let start = if stored {
+                self.shared
+                    .progress
+                    .observe_initial_stored(partition, stored);
+                let start = if stored.is_some() {
                     PollingStrategy::next()
                 } else {
                     self.config.start
@@ -1904,9 +1978,17 @@ impl Worker {
         if let Err(error) = &completed.result
             && commits
             && may_hide_commit(&error.error)
-            && self.is_current_generation(partition, completed.generation)
         {
-            self.lose(partition, &completed.strategy, &error.error);
+            if self.is_current_generation(partition, completed.generation) {
+                self.lose(partition, &completed.strategy, &error.error);
+            } else if self.keeps(partition, completed.generation) {
+                self.report_lost_after_leave(
+                    partition,
+                    &completed.strategy,
+                    completed.generation,
+                    &error.error,
+                );
+            }
         }
         // Dropped unsettled, it forgets the commit of its partition, so the close rewinds.
         let commit = completed.commit.take().filter(|_| {
@@ -2001,7 +2083,7 @@ impl Worker {
     /// again at once.
     fn complete_on_demand(
         &mut self,
-        completed: CompletedPoll,
+        mut completed: CompletedPoll,
         alone: bool,
         commits: bool,
         cancelled: bool,
@@ -2050,20 +2132,25 @@ impl Worker {
         if current
             && self.skipped_by_lost_read(partition, &completed.strategy, first, polled.context())
         {
-            self.start_catch_up(partition, completed.strategy.value, last, polled.context());
-            polled.set_stamp(self.shared.progress.stamp(completed.generation));
-            let _: Option<RetainedBatch> = self.retained_batches.insert(
+            match self.handle_on_demand_lost_skip(
                 partition,
-                RetainedBatch {
-                    batch: polled,
-                    capacity: completed.capacity,
-                },
-            );
-            return vec![partition];
+                &completed.strategy,
+                first,
+                last,
+                completed.generation,
+                polled,
+                completed.capacity,
+            ) {
+                Ok((kept, cap)) => {
+                    polled = kept;
+                    completed.capacity = cap;
+                }
+                Err(retained) => return retained,
+            }
         }
         // As in `complete_fetch`, only a `Next` read ends the lost read.
-        if current && commits && completed.strategy.kind == PollingKind::Next {
-            let _: Option<u64> = self.lost_operations.remove(&partition);
+        if current && commits {
+            self.confirm_poll(partition, last, completed.strategy.kind);
         }
         // The server starts a read below the history it holds at its first message, as after
         // retention, so the offsets before that message are gone. The reply is not delivered:
@@ -2087,8 +2174,7 @@ impl Worker {
             let operation = self
                 .lost_operations
                 .get(&partition)
-                .copied()
-                .unwrap_or_default();
+                .map_or(0, |lost| lost.operation);
             self.deliver(
                 Err(Refusal {
                     error: lost_range(partition, operation, lost_offsets),
@@ -2107,6 +2193,13 @@ impl Worker {
             completed.capacity,
         );
         Vec::new()
+    }
+
+    fn confirm_poll(&mut self, partition: u32, last: u64, kind: PollingKind) {
+        self.shared.progress.record_committed_read(partition, last);
+        if kind == PollingKind::Next {
+            let _: Option<LostRead> = self.lost_operations.remove(&partition);
+        }
     }
 
     /// A `Next` read of `partition` from `strategy` whose reply the worker cannot hand over.
@@ -2186,6 +2279,21 @@ impl Worker {
                 polled.current_offset.saturating_add(1),
                 context,
             ) {
+                if self.lost_read_under_other_owner(partition, context) {
+                    let operation = self
+                        .lost_operations
+                        .remove(&partition)
+                        .map_or(0, |lost| lost.operation);
+                    self.report(lost_range(
+                        partition,
+                        operation,
+                        strategy.value..=polled.current_offset,
+                    ));
+                    let next = polled.current_offset.saturating_add(1);
+                    self.set_position(partition, self.continue_at(partition, next, context));
+                    self.pause_idle(&[partition]);
+                    return Vec::new();
+                }
                 self.start_catch_up(partition, strategy.value, polled.current_offset, context);
                 return vec![partition];
             }
@@ -2258,7 +2366,7 @@ impl Worker {
             Some(_) => {
                 let _: Option<u64> = self.catch_up.remove(&partition);
                 let _: Option<RetainedBatch> = self.retained_batches.remove(&partition);
-                let _: Option<u64> = self.lost_operations.remove(&partition);
+                let _: Option<LostRead> = self.lost_operations.remove(&partition);
                 self.continue_at(partition, next, context)
             }
             None => self.continue_at(partition, next, context),
@@ -2285,20 +2393,6 @@ impl Worker {
             .remember_undecoded(Checkpoint::new(partition, from, context));
     }
 
-    /// A committing read from the `Next` continuation `sent` whose reply starts at `start` in the
-    /// history `context` skipped messages that a lost read of the partition committed. Without
-    /// a lost read, the application or another session stored that offset, so the read goes on
-    /// from there.
-    fn skipped_by_lost_read(
-        &self,
-        partition: u32,
-        sent: &PollingStrategy,
-        start: u64,
-        context: PartitionContext,
-    ) -> bool {
-        self.lost_operations.contains_key(&partition) && skipped(sent, start, context)
-    }
-
     /// A committing read whose outcome is unknown blocks its partitions on the client until its
     /// operation is abandoned, also after a seek or a new fetch state dropped its reply.
     fn abandon_stale(&mut self, partitions: &[u32], error: &IggyError) {
@@ -2306,96 +2400,6 @@ impl Worker {
             && self.config.on_read()
         {
             self.abandoning.push((*operation, partitions.to_vec()));
-        }
-    }
-
-    /// Marks a committing read of `partition` from `sent` that failed with `error` as lost,
-    /// unless an earlier lost read is still held. The read can have stored its offset in any
-    /// fetch state, so the close rewinds before `sent` until a delivery replaces that point.
-    fn lose(&mut self, partition: u32, sent: &PollingStrategy, error: &IggyError) {
-        let operation = if let IggyError::FetchProgressUncertain(operation) = error {
-            *operation
-        } else {
-            0
-        };
-        let _: &mut u64 = self.lost_operations.entry(partition).or_insert(operation);
-        // A read from an explicit offset learns the history only from its reply.
-        let context = sent
-            .context()
-            .or_else(|| (sent.kind == PollingKind::Offset).then(PartitionContext::default));
-        if let Some(context) = context {
-            self.shared
-                .progress
-                .remember_undecoded(Checkpoint::new(partition, sent.value, context));
-        }
-    }
-
-    /// A catch-up read that found nothing: the history no longer holds the rest of the range,
-    /// so the reader reports it lost once and reads on after the retained batch.
-    fn end_catch_up(&mut self, partition: u32, until: u64, context: PartitionContext) {
-        let resume = self
-            .retained_batches
-            .get(&partition)
-            .and_then(|retained| retained.batch.messages.last())
-            .map_or(until, |last| last.header.offset)
-            .saturating_add(1);
-        self.interrupt_catch_up(partition);
-        self.shared.progress.forget_undecoded(partition);
-        let position = self.continue_at(partition, resume, context);
-        self.set_position(partition, position);
-    }
-
-    /// The last offset of the catch-up of `partition`, which ends at `until`, that no retained
-    /// batch holds.
-    fn lost_end(&self, partition: u32, until: u64) -> u64 {
-        self.retained_batches
-            .get(&partition)
-            .and_then(|retained| retained.batch.messages.first())
-            .map_or(until, |first| first.header.offset.saturating_sub(1))
-    }
-
-    /// Ends the catch-up of `partition`: reports the range that it did not read again, then
-    /// hands over the rest of the retained batch. A caller that stops the partition reports its
-    /// own error after this. The application then takes the batch before it seeks, so the seek
-    /// that resumes the partition drops nothing.
-    fn interrupt_catch_up(&mut self, partition: u32) {
-        let Some(until) = self.catch_up.remove(&partition) else {
-            return;
-        };
-        let position = self.position(partition);
-        if let Some(active) = self.active.remove(&partition) {
-            active.task.abort();
-        }
-        let lost_end = self.lost_end(partition, until);
-        let retained = self.retained_batches.remove(&partition);
-        let operation = self.lost_operations.remove(&partition).unwrap_or_default();
-        if position.value <= lost_end {
-            error!(
-                "Partition: {partition} lost offsets from: {} to: {lost_end} during read recovery",
-                position.value
-            );
-            let error = lost_range(partition, operation, position.value..=lost_end);
-            if let Some(retained) = &retained {
-                self.deliver(
-                    Err(Refusal {
-                        error,
-                        generation: retained.batch.stamp().map(|stamp| stamp.generation),
-                    }),
-                    Arc::clone(&retained.capacity),
-                );
-            } else {
-                self.report(error);
-            }
-        }
-        if let Some(mut retained) = retained {
-            retained
-                .batch
-                .messages
-                .retain(|message| message.header.offset >= position.value);
-            retained.batch.count = u32::try_from(retained.batch.messages.len()).unwrap_or(u32::MAX);
-            if !retained.batch.messages.is_empty() {
-                self.deliver(Ok(vec![retained.batch]), retained.capacity);
-            }
         }
     }
 
@@ -2472,14 +2476,7 @@ impl Worker {
         }
         match error {
             IggyError::FetchProgressUncertain(operation) if self.config.on_read() => {
-                warn!(
-                    "A read of partitions: {partitions:?} lost its reply. Operation: {operation} needs recovery."
-                );
-                for &partition in partitions {
-                    let _: Option<u64> = self.lost_operations.insert(partition, operation);
-                }
-                self.abandoning.push((operation, partitions.to_vec()));
-                self.retry(partitions);
+                self.record_uncertain_fetch(partitions, operation);
             }
             // The server refused the commit of a committing read, which stored nothing.
             IggyError::TransientNotAccepted if self.config.on_read() => self.retry(partitions),
@@ -2491,7 +2488,9 @@ impl Worker {
             }
             IggyError::PartitionLaneBlocked(partition, operation) => {
                 self.block(partition, operation);
-                self.report(ReadError::new(Some(partition), error));
+                if self.reported_blocks.insert(partition, operation) != Some(operation) {
+                    self.report(ReadError::new(Some(partition), error));
+                }
             }
             IggyError::NotPrimary => {
                 self.retry(partitions);
@@ -2603,13 +2602,15 @@ impl Worker {
     /// pending, and a seek to `Next` would then skip its range without a word. So the stop
     /// reports the lost read instead of its own error. Returns whether it did.
     fn report_pending_loss(&mut self, partition: u32) -> bool {
-        let Some(&operation) = self.lost_operations.get(&partition) else {
+        let Some(&lost) = self.lost_operations.get(&partition) else {
             return false;
         };
-        self.report(ReadError::new(
+        let mut error = ReadError::new(
             Some(partition),
-            IggyError::FetchProgressUncertain(operation),
-        ));
+            IggyError::FetchProgressUncertain(lost.operation),
+        );
+        error.offset = lost.first_offset;
+        self.report(error);
         true
     }
 

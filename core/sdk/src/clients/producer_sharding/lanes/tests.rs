@@ -243,6 +243,20 @@ fn send_failed(cause: IggyError) -> IggyError {
     }
 }
 
+#[test]
+fn given_a_blocked_resend_when_the_first_attempt_is_uncertain_should_hold_later_keyed_batches() {
+    let mut error = send_failed(IggyError::LaneBlocked(7));
+    assert!(!super::next_failure(&error).unwrap().1);
+    if let IggyError::ProducerSendFailed { uncertain, .. } = &mut error {
+        *uncertain = 1;
+    }
+    let (later, unknown) = super::next_failure(&error).unwrap();
+    assert!(unknown);
+    assert!(
+        matches!(later, IggyError::ProducerSendFailed {uncertain: 0, cause, ..} if *cause == IggyError::LaneBlocked(7))
+    );
+}
+
 fn missing_partition(partition_id: u32) -> IggyError {
     IggyError::PartitionNotFound(
         partition_id as usize,
@@ -1101,10 +1115,10 @@ async fn given_two_names_of_one_topic_when_the_first_batch_is_unanswered_should_
         "b",
         Some(Partitioning::partition_id(0)),
     );
-    let topic = Arc::new(Destination {
-        stream: Arc::clone(&numbered.stream),
-        topic: Arc::clone(&numbered.topic),
-    });
+    let topic = Arc::new(Destination::new(
+        Arc::clone(&numbered.stream),
+        Arc::clone(&numbered.topic),
+    ));
 
     for batch in [numbered, named] {
         shard
@@ -1162,5 +1176,39 @@ async fn given_many_keys_of_one_unanswered_partition_when_it_answers_should_writ
     assert_eq!(
         backend.asks.load(Ordering::SeqCst),
         u32::try_from(BATCHES).unwrap()
+    );
+}
+
+// Key `d` (100) maps to partition 1 of 3 and partition 0 of 4.
+#[tokio::test]
+async fn given_a_keyed_write_ending_uncertain_on_stop_when_the_partition_count_changed_should_not_write_the_later_keyed_batch()
+ {
+    let mut backend = GatedBackend::new(3, &[1]);
+    backend.failing.insert(1, IggyError::OperationUncertain(7));
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+
+    send(&shard, "k1", Some(key("d"))).await;
+    wait_for(&backend, "start p1 k1").await;
+    backend.keyed_count.store(4, Ordering::SeqCst);
+    backend.existing.store(4, Ordering::SeqCst);
+    send(&shard, "k2", Some(key("d"))).await;
+    wait_for_asks(&backend, 2).await;
+    stop_tx.send(()).unwrap();
+    wait_for_stop(&backend).await;
+    backend.release(1);
+    timeout(WAIT_MAX, shard.handle).await.unwrap().unwrap();
+
+    assert_eq!(
+        failures(&failed),
+        [
+            (Bytes::from_static(b"k1"), IggyError::OperationUncertain(7)),
+            (Bytes::from_static(b"k2"), IggyError::LaneBlocked(7)),
+        ]
+    );
+    assert!(
+        !backend.events().iter().any(|event| event.ends_with(" k2")),
+        "later keyed batch must not be written: {:?}",
+        backend.events()
     );
 }

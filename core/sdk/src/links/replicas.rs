@@ -31,7 +31,7 @@ use super::connect::{
 use super::dial::{Upgrade, UpgradeTarget};
 use super::{
     Dialer, Link, OPERATION_TIMEOUT, Transport, backoff, event_channel, exchange, lost_link,
-    pause_before_retry,
+    pause_before_retry, read_reply,
 };
 use crate::SDK_VERSION;
 use crate::session_owner::{SessionEpoch, SessionOwner};
@@ -53,7 +53,7 @@ use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     MAX_DEFERRED_POLL_TIMEOUT_US, QuicClientReconnectionConfig, TcpClientReconnectionConfig,
     WebSocketClientReconnectionConfig, binary_operation_deadline, decode_session_binding,
-    server_endpoints, sign_in_request, with_binary_deadline,
+    server_endpoints, with_binary_deadline,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -236,6 +236,8 @@ struct Table {
     /// Counts bootstrap links, TCP starts on the IPC slot and roster changes
     /// that remove that slot. Each can interrupt a measurement over IPC.
     tcp_link_starts: u64,
+    /// Slot tasks currently executing an automatic sign-in on a live link.
+    signing_in_slots: usize,
 }
 
 #[derive(Debug)]
@@ -354,6 +356,7 @@ impl ReplicaLinks {
             ipc_replica: None,
             retired: Vec::new(),
             tcp_link_starts: 0,
+            signing_in_slots: 0,
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -386,7 +389,10 @@ impl ReplicaLinks {
         }
         shared
             .coordinator
-            .run(|abandoned| shared.sweep_in(shared.session.epoch().lineage, abandoned, true))
+            .run_with_cancel(
+                |abandoned| shared.sweep_in(shared.session.epoch().lineage, abandoned, true),
+                || shared.cancel_unbound_connect(),
+            )
             .await
     }
 
@@ -401,10 +407,13 @@ impl ReplicaLinks {
             let mut owner = false;
             let result = shared
                 .coordinator
-                .run(|abandoned| {
-                    owner = true;
-                    shared.sweep_in(lineage, abandoned, false)
-                })
+                .run_with_cancel(
+                    |abandoned| {
+                        owner = true;
+                        shared.sweep_in(lineage, abandoned, false)
+                    },
+                    || shared.cancel_unbound_connect(),
+                )
                 .await;
             if owner {
                 return result;
@@ -501,11 +510,14 @@ impl ReplicaLinks {
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         let stopped = {
             let epoch = self.shared.session.epoch();
+            let has_credentials =
+                epoch.sign_in_owed && self.shared.session.sign_in_credentials().is_some();
             let table = self.shared.table();
-            self.shared.keepalive_restarts(epoch)
+            self.shared.keepalive_restarts_with(epoch, has_credentials)
                 && (table.state == ClientState::Disconnected
                     || self.shared.coordinator.is_abandoned()
-                    || table.slots.values().any(|slot| slot.task.is_none()))
+                    || table.slots.values().any(|slot| slot.task.is_none())
+                    || (epoch.sign_in_owed && table.signing_in_slots == 0))
         };
         if stopped && let Err(error) = self.connect().await {
             warn!("Failed to restart the stopped links: {error}");
@@ -711,6 +723,19 @@ impl ReplicaLinks {
         }
     }
 
+    /// Publishes the local end of a session without undoing a disconnect or shutdown.
+    pub(crate) fn signed_out(&self) {
+        let mut table = self.shared.table();
+        if matches!(
+            table.state,
+            ClientState::Authenticated | ClientState::Authenticating
+        ) {
+            table.state = ClientState::Connected;
+            self.shared.publish(DiagnosticEvent::SignedOut);
+        }
+        drop(table);
+    }
+
     /// The endpoint of the metadata primary, else of the bootstrap link, else
     /// the configured one.
     pub(crate) fn connection_address(&self) -> String {
@@ -762,6 +787,19 @@ impl LinksShared {
         self.policy.enabled && (epoch.bound || epoch.sign_in_owed)
     }
 
+    const fn keepalive_restarts_with(&self, epoch: SessionEpoch, has_credentials: bool) -> bool {
+        self.policy.enabled && (epoch.bound || (epoch.sign_in_owed && has_credentials))
+    }
+
+    /// Tears down a half-finished connect attempt on an unbound client before
+    /// any waiting connect caller takes over.
+    fn cancel_unbound_connect(&self) {
+        let epoch = self.session.epoch();
+        if !epoch.bound && !epoch.sign_in_owed {
+            self.disconnect();
+        }
+    }
+
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the state changes and the links leave the table under one lock"
@@ -792,14 +830,19 @@ impl LinksShared {
         automatic_sign_in: bool,
     ) -> Result<(), IggyError> {
         let mut epoch = self.session.subscribe_epoch();
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = epoch.wait_for(|epoch| epoch.lineage != lineage) => {
                 self.disconnect();
-                Err(IggyError::Unauthenticated)
+                return Err(IggyError::Unauthenticated);
             }
             result = self.sweep(abandoned, automatic_sign_in) => result,
+        };
+        if result.is_ok() && self.session.epoch().lineage != lineage {
+            self.disconnect();
+            return Err(IggyError::Unauthenticated);
         }
+        result
     }
 
     async fn sweep(
@@ -811,6 +854,7 @@ impl LinksShared {
             // The last sweep lost its caller halfway.
             self.disconnect();
         }
+        let has_credentials = automatic_sign_in && self.session.sign_in_target().is_some();
         let ((candidates, unpassed), stopped) = {
             let epoch = self.session.epoch();
             let mut table = self.table();
@@ -819,8 +863,9 @@ impl LinksShared {
                 ClientState::Connected
                 | ClientState::Authenticating
                 | ClientState::Authenticated => {
+                    let needs_sign_in = epoch.sign_in_owed || has_credentials;
                     if epoch.bound
-                        || (!epoch.sign_in_owed
+                        || (!needs_sign_in
                             && table
                                 .primary_link(epoch)
                                 .is_some_and(|ready| ready.link.closed().now_or_never().is_none()))
@@ -831,7 +876,7 @@ impl LinksShared {
                     // Unbound slot tasks wait for a session, so only a
                     // bootstrap sweep can carry the next sign-in. A live
                     // primary link serves a sign-in by the caller, but an
-                    // owed sign-in has no caller.
+                    // owed or automatic sign-in has no caller to run Register.
                 }
                 ClientState::Disconnected | ClientState::Connecting => {}
             }
@@ -945,7 +990,6 @@ impl LinksShared {
             link.close();
             return Err(Attempt::Failed(error));
         }
-        self.publish(DiagnosticEvent::Connected);
         info!("Connected to {endpoint}.");
 
         if !self.session.epoch().bound {
@@ -1023,6 +1067,7 @@ impl LinksShared {
         });
         table.count_tcp_start(link);
         table.state = ClientState::Connected;
+        self.publish(DiagnosticEvent::Connected);
         Ok(())
     }
 
@@ -1118,9 +1163,26 @@ impl LinksShared {
         if epoch.bound {
             match self.bind_session(link).await {
                 Ok(()) => {
-                    self.mark_bound(link, epoch.fence);
-                    self.set_state_on(link, ClientState::Authenticated);
-                    self.publish(DiagnosticEvent::SignedIn);
+                    let resumed = {
+                        let current_fence = self.session.fence();
+                        let mut table = self.table();
+                        let found = current_fence == epoch.fence
+                            && table.find_mut(link).is_some_and(|ready| {
+                                ready.bound_fence = Some(epoch.fence);
+                                true
+                            });
+                        if found {
+                            table.state = ClientState::Authenticated;
+                            self.publish(DiagnosticEvent::SignedIn);
+                        }
+                        drop(table);
+                        found
+                    };
+                    if !resumed {
+                        link.close();
+                        return Err(IggyError::Disconnected.into());
+                    }
+                    self.wake_requests();
                     info!("Resumed the session.");
                     return Ok(());
                 }
@@ -1162,18 +1224,32 @@ impl LinksShared {
             if epoch.fence != started.fence || epoch.lineage != started.lineage {
                 return Err(IggyError::Unauthenticated.into());
             }
-            let Some(credentials) = self.session.sign_in_credentials() else {
+            let Some((credentials, expected_user_id)) = self.session.sign_in_target() else {
                 info!("No credentials to sign in with.");
                 return Ok(());
             };
             self.set_state_on(link, ClientState::Authenticating);
-            let error = match self.register(link, &credentials).await {
+            let error = match self
+                .register(link, started, &credentials, expected_user_id)
+                .await
+            {
                 Ok(user_id) => {
                     self.finish_sign_in(link, started.fence, user_id)?;
                     info!("Signed in.");
                     return Ok(());
                 }
-                Err(error) => error,
+                Err(RegisterError::UserMismatch) => {
+                    self.set_state_on(link, ClientState::Connected);
+                    self.session.refuse_user_mismatch(started);
+                    warn!(
+                        "The server resolved the automatic sign-in to a different user id; refusing sign-in."
+                    );
+                    return Err(SignInFailure {
+                        error: IggyError::Unauthenticated,
+                        link_lost: false,
+                    });
+                }
+                Err(RegisterError::Other(error)) => error,
             };
             let failure = SignInFailure::from(error);
             if !failure.link_lost {
@@ -1218,6 +1294,7 @@ impl LinksShared {
         if remembered {
             Ok(())
         } else {
+            link.close();
             Err(IggyError::Disconnected.into())
         }
     }
@@ -1228,16 +1305,26 @@ impl LinksShared {
     async fn register(
         &self,
         link: &Arc<Link>,
+        started: SessionEpoch,
         credentials: &Credentials,
-    ) -> Result<u32, IggyError> {
-        let fence = self.session.fence();
-        let info = self.session.sdk_version_info(SDK_VERSION)?;
-        let declared = info.protocol_version;
-        let (code, body) = sign_in_request(credentials, info, self.session.bind_secret()?)?;
+        expected_user_id: Option<u32>,
+    ) -> Result<u32, RegisterError> {
+        let (frame, declared) = self
+            .session
+            .encode_register_at(started, credentials, SDK_VERSION)
+            .map_err(RegisterError::Other)?;
         let deadline = binary_operation_deadline();
         let mut retry = 0_u32;
         let reply = loop {
-            let error = match exchange(&self.session, link, code, body.clone(), deadline).await {
+            let epoch = self.session.epoch();
+            if epoch.fence != started.fence || epoch.lineage != started.lineage || epoch.bound {
+                return Err(RegisterError::Other(IggyError::Unauthenticated));
+            }
+            let error = match link
+                .send(frame.clone(), deadline, &mut false)
+                .await
+                .and_then(|reply| read_reply(&self.session, reply))
+            {
                 Ok(reply) => break reply,
                 Err(error) => error,
             };
@@ -1246,14 +1333,19 @@ impl LinksShared {
                 IggyError::TransientNotCommitted | IggyError::TransientNotAccepted
             ) || !pause_before_retry(retry, deadline, rand::random()).await
             {
-                return Err(error);
+                return Err(RegisterError::Other(error));
             }
             retry = retry.saturating_add(1);
         };
-        let registered =
-            LoginRegisterResponse::decode_from(&reply).map_err(|_| IggyError::InvalidFormat)?;
-        self.bind_registered(link, fence, &registered, declared)
-            .await?;
+        let registered = LoginRegisterResponse::decode_from(&reply)
+            .map_err(|_| RegisterError::Other(IggyError::InvalidFormat))?;
+        if expected_user_id.is_some_and(|expected| expected != registered.user_id) {
+            link.close();
+            return Err(RegisterError::UserMismatch);
+        }
+        self.bind_registered(link, started.fence, &registered, declared)
+            .await
+            .map_err(RegisterError::Other)?;
         Ok(registered.user_id)
     }
 
@@ -1264,6 +1356,10 @@ impl LinksShared {
         registered: &LoginRegisterResponse,
         declared: u32,
     ) -> Result<(), IggyError> {
+        if self.session.fence() != fence {
+            link.close();
+            return Err(IggyError::InvalidSession(registered.session));
+        }
         let version = server_protocol(registered.server_protocol_version);
         if declared != version {
             let identity = SessionIdentity {
@@ -1274,9 +1370,13 @@ impl LinksShared {
             let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
         }
         self.mark_bound(link, fence);
-        let _: bool = self
+        if let Err(error) = self
             .session
-            .publish_registered(fence, registered.session, version)?;
+            .publish_registered(fence, registered.session, version)
+        {
+            link.close();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1632,6 +1732,7 @@ impl LinksShared {
             link.close();
             return None;
         }
+        let _signing_in = SigningInGuard::new(self);
         let link = self.install(id, link, None)?;
         match self.sign_in(&link).await {
             Err(failure) if failure.link_lost => link.close(),
@@ -2134,6 +2235,29 @@ async fn close_when_expired(link: Weak<Link>) {
         && let Some(link) = link.upgrade()
     {
         link.close();
+    }
+}
+
+enum RegisterError {
+    UserMismatch,
+    Other(IggyError),
+}
+
+struct SigningInGuard<'a> {
+    shared: &'a LinksShared,
+}
+
+impl<'a> SigningInGuard<'a> {
+    fn new(shared: &'a LinksShared) -> Self {
+        shared.table().signing_in_slots += 1;
+        Self { shared }
+    }
+}
+
+impl Drop for SigningInGuard<'_> {
+    fn drop(&mut self) {
+        let mut table = self.shared.table();
+        table.signing_in_slots = table.signing_in_slots.saturating_sub(1);
     }
 }
 

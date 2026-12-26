@@ -2023,3 +2023,384 @@ fn two_partitions(cluster: &FakeCluster) {
         std::iter::repeat_with(|| Answer::Body(topic_body(2))).take(REFUSALS),
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_that_grew_when_sending_one_key_by_name_and_by_number_should_keep_using_the_new_partition()
+ {
+    for added_partition in [false, true] {
+        send_after_growth(added_partition).await;
+    }
+}
+
+async fn send_after_growth(added_partition: bool) {
+    let (cluster, plain) = connected_producer().await;
+    two_partitions(&cluster);
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .linger_time(IggyDuration::from(0))
+                .batch_length(1)
+                .build(),
+        )
+        .build();
+    let stream = producer.core.stream_id.clone();
+    let by_name = Arc::new(Identifier::named("topic").unwrap());
+    let by_number = producer.core.topic_id.clone();
+    // Pick a key that hashes to a different partition under 2 vs 3 partitions.
+    let key_str = (0u32..10_000)
+        .map(|i| format!("key-{i}"))
+        .find(|candidate| {
+            let hash = calculate_32(candidate.as_bytes());
+            hash % 2 != hash % 3 && (hash % 3 == 2) == added_partition
+        })
+        .unwrap();
+    let expected_new_partition = calculate_32(key_str.as_bytes()) % 3;
+    let key = Arc::new(Partitioning::messages_key_str(&key_str).unwrap());
+
+    producer
+        .send_to(
+            Arc::clone(&stream),
+            Arc::clone(&by_name),
+            vec![message(b"before")],
+            Some(Arc::clone(&key)),
+        )
+        .await
+        .unwrap();
+    eventually("first send lands", || {
+        cluster.count(SEND_MESSAGES_CODE) == 1
+    })
+    .await;
+
+    // Another client adds a 3rd partition.
+    {
+        let mut route = cluster.route.lock().unwrap();
+        let entry = route.as_mut().unwrap();
+        entry.partitions_count = 3;
+        entry.metadata_op += 1;
+        if added_partition {
+            entry.incarnation += 1;
+        }
+    }
+    cluster.unscript(&endpoint(0), GET_TOPIC_CODE);
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        std::iter::repeat_with(|| Answer::Body(topic_body(3))).take(REFUSALS),
+    );
+
+    producer
+        .send_to(
+            Arc::clone(&stream),
+            Arc::clone(&by_number),
+            vec![message(b"by-number")],
+            Some(Arc::clone(&key)),
+        )
+        .await
+        .unwrap();
+    eventually("numbered send lands", || {
+        cluster.count(SEND_MESSAGES_CODE) == 2
+    })
+    .await;
+    producer
+        .send_to(
+            Arc::clone(&stream),
+            Arc::clone(&by_name),
+            vec![message(b"by-name")],
+            Some(Arc::clone(&key)),
+        )
+        .await
+        .unwrap();
+    producer.shutdown().await;
+
+    let sends = cluster.received(SEND_MESSAGES_CODE);
+    assert_eq!(sends.len(), 3);
+    assert_eq!(
+        sent_partition(&sends[1].body),
+        WirePartitioning::PartitionId(expected_new_partition)
+    );
+    assert_eq!(
+        sent_partition(&sends[2].body),
+        WirePartitioning::PartitionId(expected_new_partition),
+        "named spelling must observe the newer partition count learned by numeric spelling"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_recreated_topic_with_a_cached_route_when_sending_by_name_and_then_by_number_should_keep_send_order()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .partitioning(Partitioning::partition_id(0))
+        .background(
+            BackgroundConfig::builder()
+                .linger_time(IggyDuration::from(0))
+                .batch_length(1)
+                .build(),
+        )
+        .build();
+    let stream = producer.core.stream_id.clone();
+    let by_name = Arc::new(Identifier::named("topic").unwrap());
+    let by_number = producer.core.topic_id.clone();
+
+    // Warm the route cache for `by_name` at incarnation 7.
+    producer
+        .send_to(
+            Arc::clone(&stream),
+            Arc::clone(&by_name),
+            vec![message(b"warm")],
+            None,
+        )
+        .await
+        .unwrap();
+    eventually("warm send lands", || cluster.count(SEND_MESSAGES_CODE) == 1).await;
+
+    // Another client deletes and recreates the topic (incarnation 8, metadata_op + 1).
+    {
+        let mut route = cluster.route.lock().unwrap();
+        let entry = route.as_mut().unwrap();
+        entry.incarnation += 1;
+        entry.metadata_op += 1;
+    }
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [
+            Answer::Refuse(IggyError::HistoryUnavailable),
+            confirmation(0),
+            confirmation(1),
+        ],
+    );
+    cluster.hold(SEND_MESSAGES_CODE);
+
+    // Send A by name (uses cached old route first, hits HistoryUnavailable), then B by number.
+    producer
+        .send_to(
+            Arc::clone(&stream),
+            Arc::clone(&by_name),
+            vec![message(b"A")],
+            None,
+        )
+        .await
+        .unwrap();
+    eventually("A arrives at server", || {
+        cluster.count(SEND_MESSAGES_CODE) == 2
+    })
+    .await;
+    producer
+        .send_to(
+            Arc::clone(&stream),
+            Arc::clone(&by_number),
+            vec![message(b"B")],
+            None,
+        )
+        .await
+        .unwrap();
+    cluster.release(SEND_MESSAGES_CODE);
+    producer.shutdown().await;
+
+    let sends = cluster.received(SEND_MESSAGES_CODE);
+    let committed: Vec<String> = sends
+        .iter()
+        .skip(2)
+        .map(|req| String::from_utf8_lossy(&req.body).into_owned())
+        .collect();
+    assert_eq!(committed.len(), 2, "{committed:?}");
+    assert!(
+        committed[0].contains('A'),
+        "A must commit before B: {committed:?}"
+    );
+    assert!(
+        committed[1].contains('B'),
+        "B must commit after A: {committed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_give_the_name_its_own_order()
+ {
+    // Test HTTP (where topic 0 is initially T, then X takes 0 and T becomes 1) in both directions.
+    for name_first in [false, true] {
+        let server = ScriptedServer::start(vec![
+            Reply::stream_of(&["T".to_owned()]),
+            Reply::stream_of(&["X".to_owned(), "T".to_owned()]),
+        ])
+        .await;
+        let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let stream = Arc::new(Identifier::numeric(1).unwrap());
+        let num_zero = Arc::new(Identifier::numeric(0).unwrap());
+        let name_t = Arc::new(Identifier::named("T").unwrap());
+
+        let (first_order, shared_order) = if name_first {
+            let a = producer.core.topic_order(&stream, &name_t).await.unwrap();
+            let b = producer.core.topic_order(&stream, &num_zero).await.unwrap();
+            (a, b)
+        } else {
+            let a = producer.core.topic_order(&stream, &num_zero).await.unwrap();
+            let b = producer.core.topic_order(&stream, &name_t).await.unwrap();
+            (a, b)
+        };
+        assert!(Arc::ptr_eq(&first_order, &shared_order));
+
+        // Now topic 0 is X and topic 1 is T while the old shared order is still live.
+        let detached = producer.core.topic_order(&stream, &name_t).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&detached, &first_order),
+            "name_first={name_first}: recreated topic must detach from the old shared order"
+        );
+        assert_ne!(
+            *detached, *first_order,
+            "name_first={name_first}: detached order must not collide in PartitionLanes"
+        );
+    }
+
+    // Test binary (TCP) as well.
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let stream = producer.core.stream_id.clone();
+    let num_one = producer.core.topic_id.clone();
+    let name_t = Arc::new(Identifier::named("T").unwrap());
+    let first_order = producer.core.topic_order(&stream, &num_one).await.unwrap();
+    let shared_order = producer.core.topic_order(&stream, &name_t).await.unwrap();
+    assert!(Arc::ptr_eq(&first_order, &shared_order));
+
+    let old_route = cluster.route.lock().unwrap().unwrap();
+    let new_t_route = PartitionEpochRouteResponse {
+        incarnation: old_route.incarnation + 1,
+        metadata_op: old_route.metadata_op + 1,
+        ..old_route
+    };
+    // `claim` asks for `[num_one, name_t]` -> num_one stays old_route, name_t is new_t_route.
+    cluster.script(
+        &endpoint(0),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [old_route, new_t_route].map(|r| Answer::Body(r.to_bytes().to_vec())),
+    );
+    let detached = producer.core.topic_order(&stream, &name_t).await.unwrap();
+    assert!(!Arc::ptr_eq(&detached, &first_order));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_max_in_flight_and_silent_partitions_when_shutting_down_should_end_within_one_deadline()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster
+        .route
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .partitions_count = 4;
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::repeat_with(|| Answer::Silence).take(32),
+    );
+    let (failures, failed) = flume::unbounded();
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .linger_time(IggyDuration::from(0))
+                .batch_length(1)
+                .max_in_flight(1)
+                .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                .build(),
+        )
+        .build();
+
+    for partition_id in 0..4 {
+        producer
+            .send_with_partitioning(
+                vec![message(b"m")],
+                Some(Arc::new(Partitioning::partition_id(partition_id))),
+            )
+            .await
+            .unwrap();
+    }
+    eventually("first silent write arrives", || {
+        cluster.count(SEND_MESSAGES_CODE) == 1
+    })
+    .await;
+    let stopped = Instant::now();
+
+    producer.shutdown().await;
+
+    assert!(
+        stopped.elapsed() <= OPERATION_TIMEOUT + Duration::from_secs(1),
+        "shutdown took {:?}, expected at most one deadline",
+        stopped.elapsed()
+    );
+    let reported: Vec<_> = failed.drain().collect();
+    assert_eq!(reported.len(), 4);
+    assert!(
+        reported
+            .iter()
+            .filter(|ctx| matches!(*ctx.cause, IggyError::TransientNotAccepted))
+            .count()
+            >= 2,
+        "waiting writes that never got a slot must fail as TransientNotAccepted: {reported:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_committed_http_write_when_confirmations_stall_should_keep_success() {
+    let server = ScriptedServer::start(vec![Reply::text(201, "{}").stalled_body()]).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    producer.core.end_write_retries();
+    let sent = write_unrouted(&producer).await.unwrap();
+    assert_eq!(sent.confirmations.len(), 0);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stalled_tls_handshake_when_retries_end_should_report_an_unsent_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpClient::create(Arc::new(HttpClientConfig {
+        api_url: format!("https://{}", listener.local_addr().unwrap()),
+        jwt: Some("token".to_owned()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
+    producer.core.end_write_retries();
+    let mut write = Box::pin(write_unrouted(&producer));
+    let (mut socket, _) = tokio::select! {
+        connection = listener.accept() => connection.unwrap(),
+        sent = &mut write => panic!("write finished before connect: {sent:?}"),
+    };
+    tokio::select! {
+        handshake = socket.read_u8() => {handshake.unwrap();},
+        sent = &mut write => panic!("write finished before handshake: {sent:?}"),
+    }
+    assert_eq!(cause_of(write.await), IggyError::TransientNotAccepted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_closed_http_port_with_many_retries_when_retries_end_should_report_a_known_outcome()
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let client = HttpClient::create(Arc::new(HttpClientConfig {
+        api_url: closed_url,
+        retries: 30,
+        jwt: Some("token".to_owned()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
+    producer.core.end_write_retries();
+
+    let result = tokio::time::timeout(2 * OPERATION_TIMEOUT, write_unrouted(&producer))
+        .await
+        .expect("write ends at the last deadline");
+
+    let Err(IggyError::ProducerSendFailed {
+        cause, uncertain, ..
+    }) = result
+    else {
+        panic!("closed port write must fail: {result:?}");
+    };
+    assert_eq!(uncertain, 0, "never left client, cause={cause:?}");
+    assert_ne!(*cause, IggyError::TransientNotCommitted);
+    assert_eq!(*cause, IggyError::TransientNotAccepted);
+}

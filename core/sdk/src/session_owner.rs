@@ -88,15 +88,29 @@ pub struct SessionEpoch {
 struct SignIn {
     /// Explicit attempts and credential refusals require another caller sign-in.
     blocked: bool,
+    signed_out: bool,
     /// Lets a reconnect, to this node or after a failover to another one,
     /// sign in again instead of surfacing `Unauthenticated`. A logout and an
     /// explicit disconnect clear it.
     remembered: Option<RememberedSignIn>,
+    /// In-flight `LogoutUser` requests for a lineage. While non-empty, losing
+    /// the session must not schedule an automatic sign-in that would undo the
+    /// logout.
+    signing_out: Option<(u64, usize)>,
     /// A committed change for the user of a configured `AutoLogin`. The
     /// configuration cannot be rewritten, and every login replaces
     /// `remembered`, so only here does the change reach every later sign-in.
     configured_password: Option<SecretString>,
     configured_username: Option<String>,
+    /// User id verified for the configured `AutoLogin` user, so a stale
+    /// username refresh cannot switch automatic sign-in to another user.
+    configured_user_id: Option<u32>,
+}
+
+impl SignIn {
+    const fn is_signing_out(&self, lineage: u64) -> bool {
+        matches!(self.signing_out, Some((active, count)) if active == lineage && count > 0)
+    }
 }
 
 /// The sign-in a login on this client succeeded with. A password change can
@@ -246,8 +260,10 @@ impl SessionOwner {
 
     /// [`Self::reset`], but only while the fence is `fence`. So when every
     /// link finds the session gone, only one of them resets it. Returns the
-    /// new fence if this call reset the session. That session owes a sign-in
-    /// if `sign_in_owed`, which is false when a caller signs in next.
+    /// new fence if this call reset the session and the caller should sign in
+    /// again. While an explicit sign-in or a logout is in flight, a lost
+    /// session still resets without scheduling an automatic sign-in or ending
+    /// the caller's lineage.
     pub(crate) fn reset_if_fence(
         &self,
         fence: u64,
@@ -257,29 +273,94 @@ impl SessionOwner {
         if self.fence() != fence {
             return Ok(None);
         }
+        let suppress_auto = sign_in_owed && {
+            let sign_in = self.sign_in();
+            sign_in.blocked || sign_in.is_signing_out(self.epoch().lineage)
+        };
+        if suppress_auto {
+            self.replace(&mut session, false, false);
+            return Ok(None);
+        }
         self.replace(&mut session, sign_in_owed, !sign_in_owed);
         Ok(Some(self.fence()))
     }
 
     /// One caller lineage owns preparation, Register and final publication.
+    /// Returns the lineage and whether existing links may already have sent a
+    /// Register for an earlier unbound attempt and must be disconnected first.
     pub(crate) fn begin_sign_in(&self) -> Result<(BinaryOperationLineage, bool), IggyError> {
         let mut session = self.session()?;
-        let owed = self.epoch().sign_in_owed;
-        {
+        let epoch = self.epoch();
+        let was_blocked = {
             let mut sign_in = self.sign_in();
+            let was = sign_in.blocked;
+            sign_in.signed_out = false;
             sign_in.remembered = None;
             sign_in.blocked = true;
-        }
-        if self.epoch().bound {
-            self.epoch.send_modify(|epoch| epoch.lineage += 1);
+            sign_in.signing_out = None;
+            was
+        };
+        let needs_fresh_link = epoch.sign_in_owed || (!epoch.bound && was_blocked);
+        if epoch.bound {
+            self.epoch.send_modify(|current| current.lineage += 1);
             self.consumer_group_state.clear_session_scoped();
         } else {
             self.replace(&mut session, false, true);
         }
         Ok((
             BinaryOperationLineage::new(self.operation_owner, self.epoch().lineage),
-            owed,
+            needs_fresh_link,
         ))
+    }
+
+    pub(crate) fn begin_sign_out(&self, lineage: u64) {
+        let Ok(_session) = self.session() else {
+            return;
+        };
+        if self.epoch().lineage != lineage {
+            return;
+        }
+        let mut sign_in = self.sign_in();
+        sign_in.signing_out = match sign_in.signing_out {
+            Some((active, count)) if active == lineage => Some((lineage, count.saturating_add(1))),
+            _ => Some((lineage, 1)),
+        };
+    }
+
+    /// Completes or cancels an in-flight logout attempt. When `uncertain` is
+    /// true, the server may have committed the logout, so remembered
+    /// credentials are dropped and the session ends without an owed sign-in.
+    /// An explicit login that is logging out its old session keeps its own
+    /// lineage so it can proceed to Register.
+    pub(crate) fn end_sign_out(&self, lineage: u64, uncertain: bool, on_uncertain: impl FnOnce()) {
+        let Ok(mut session) = self.session() else {
+            return;
+        };
+        let blocked = {
+            let mut sign_in = self.sign_in();
+            if let Some((active, count)) = sign_in.signing_out
+                && active == lineage
+            {
+                sign_in.signing_out = count
+                    .checked_sub(1)
+                    .filter(|&left| left > 0)
+                    .map(|left| (lineage, left));
+            }
+            if uncertain && self.epoch().lineage == lineage {
+                sign_in.signed_out = !sign_in.blocked;
+                sign_in.remembered = None;
+                sign_in.signing_out = None;
+            }
+            sign_in.blocked
+        };
+        if uncertain && self.epoch().lineage == lineage {
+            if !blocked {
+                self.replace(&mut session, false, true);
+                on_uncertain();
+            } else if self.epoch().bound {
+                self.replace(&mut session, false, false);
+            }
+        }
     }
 
     pub(crate) fn reset_for_sign_in(&self, lineage: u64) -> Result<(), IggyError> {
@@ -343,7 +424,12 @@ impl SessionOwner {
         if self.epoch().lineage != lineage {
             return Ok(());
         }
-        self.sign_in().remembered = None;
+        {
+            let mut sign_in = self.sign_in();
+            sign_in.remembered = None;
+            sign_in.signing_out = None;
+            sign_in.signed_out = !signing_in;
+        }
         self.replace(&mut session, false, !signing_in);
         publish();
         Ok(())
@@ -417,18 +503,30 @@ impl SessionOwner {
     }
 
     /// Keeps committed credential updates that completed while Register was in flight.
-    /// The lock also prevents a late recovery from undoing an explicit forget.
+    /// The lock also prevents a late recovery from undoing an explicit forget or
+    /// switching the remembered sign-in to a different user id.
     pub(crate) fn remember_recovered_unless(
         &self,
         withdrawn: impl FnOnce() -> bool,
         user_id: u32,
     ) -> bool {
         let mut sign_in = self.sign_in();
-        let Some(credentials) = self.credentials(&sign_in) else {
+        let Some((credentials, expected_user_id)) = self.credentials_with_user(&sign_in) else {
             return false;
         };
+        if expected_user_id.is_some_and(|expected| expected != user_id) {
+            return false;
+        }
         if withdrawn() {
             return false;
+        }
+        if sign_in.remembered.is_none()
+            && matches!(
+                self.auto_login,
+                AutoLogin::Enabled(Credentials::UsernamePassword(..))
+            )
+        {
+            sign_in.configured_user_id = Some(user_id);
         }
         sign_in.remembered = Some(RememberedSignIn {
             credentials,
@@ -437,20 +535,25 @@ impl SessionOwner {
         true
     }
 
-    /// Also clears an owed sign-in, so that after a logout or a disconnect the
-    /// keepalive does not sign in again.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the sign-in and the epoch change under one lock"
-    )]
-    pub(crate) fn forget(&self) {
-        if let Ok(_session) = self.session() {
+    /// Clears remembered credentials and replaces the session under one lock,
+    /// so a racing login cannot store its credentials after disconnect begins.
+    pub(crate) fn forget_and_reset(&self) -> Result<(), IggyError> {
+        let mut session = self.session()?;
+        {
             let mut sign_in = self.sign_in();
             sign_in.remembered = None;
-            let _: bool = self
-                .epoch
-                .send_if_modified(|epoch| std::mem::take(&mut epoch.sign_in_owed));
+            sign_in.signing_out = None;
+            sign_in.signed_out = false;
         }
+        self.replace(&mut session, false, true);
+        Ok(())
+    }
+
+    /// Also ends the session and clears an owed sign-in under one lock, so
+    /// neither a racing login nor a keepalive can resurrect credentials.
+    #[cfg(test)]
+    pub(crate) fn forget(&self) {
+        let _: Option<()> = self.forget_and_reset().ok();
     }
 
     /// [`Self::forget`] for a sign-in of the session at `fence` that the
@@ -459,11 +562,22 @@ impl SessionOwner {
     /// that comes after another sign-in replaced or bound that session leaves
     /// the newer sign-in alone. Returns true when a committed credential update
     /// superseded the rejected credentials and the same owner should retry.
+    pub(crate) fn refuse_sign_in(&self, started: SessionEpoch, rejected: &Credentials) -> bool {
+        self.refuse_sign_in_with(started, Some(rejected))
+    }
+
+    /// Refuses an automatic sign-in whose server reply named a different user
+    /// id than the remembered or configured user. Never retries with those
+    /// credentials.
+    pub(crate) fn refuse_user_mismatch(&self, started: SessionEpoch) {
+        let _: bool = self.refuse_sign_in_with(started, None);
+    }
+
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the sign-in and the epoch change under one lock"
     )]
-    pub(crate) fn refuse_sign_in(&self, started: SessionEpoch, rejected: &Credentials) -> bool {
+    fn refuse_sign_in_with(&self, started: SessionEpoch, rejected: Option<&Credentials>) -> bool {
         let Ok(_session) = self.session() else {
             return false;
         };
@@ -472,14 +586,20 @@ impl SessionOwner {
             return false;
         }
         let mut sign_in = self.sign_in();
-        if self
-            .credentials(&sign_in)
-            .is_some_and(|current| !same_credentials(&current, rejected))
+        if let Some(rejected) = rejected
+            && self
+                .credentials(&sign_in)
+                .is_some_and(|current| !same_credentials(&current, rejected))
         {
             return true;
         }
         sign_in.remembered = None;
         sign_in.blocked = true;
+        if rejected.is_none() {
+            sign_in.configured_password = None;
+            sign_in.configured_username = None;
+            sign_in.configured_user_id = None;
+        }
         self.consumer_group_state.clear_session_scoped();
         self.epoch.send_modify(|current| {
             current.sign_in_owed = false;
@@ -488,13 +608,52 @@ impl SessionOwner {
         false
     }
 
+    /// Encodes a Register frame from the exact session checked against
+    /// `started`, so a concurrent explicit login cannot swap the client id
+    /// between the epoch check and header encoding.
+    pub(crate) fn encode_register_at(
+        &self,
+        started: SessionEpoch,
+        credentials: &Credentials,
+        sdk_version: &str,
+    ) -> Result<(crate::links::Frame, u32), IggyError> {
+        let mut session = self.session()?;
+        let epoch = self.epoch();
+        if epoch.fence != started.fence || epoch.lineage != started.lineage || epoch.bound {
+            return Err(IggyError::Unauthenticated);
+        }
+        let info = self.sdk_version_info(sdk_version)?;
+        let declared = info.protocol_version;
+        let (code, body) = iggy_common::sign_in_request(credentials, info, session.bind_secret())?;
+        let (header, _) = crate::vsr::encode_request_header(&mut session, code, &body)?;
+        drop(session);
+        Ok((crate::links::Frame { header, body }, declared))
+    }
+
     /// The last successful sign-in, else the configured `AutoLogin` with the
     /// changes this client committed for its user.
     pub(crate) fn sign_in_credentials(&self) -> Option<Credentials> {
         self.credentials(&self.sign_in())
     }
 
+    /// Like [`Self::sign_in_credentials`], together with the user id expected
+    /// for automatic recovery when one was previously verified.
+    pub(crate) fn sign_in_target(&self) -> Option<(Credentials, Option<u32>)> {
+        let sign_in = self.sign_in();
+        if sign_in.signed_out || sign_in.signing_out.is_some() {
+            return None;
+        }
+        let target = self.credentials_with_user(&sign_in);
+        drop(sign_in);
+        target
+    }
+
     fn credentials(&self, sign_in: &SignIn) -> Option<Credentials> {
+        self.credentials_with_user(sign_in)
+            .map(|(credentials, _)| credentials)
+    }
+
+    fn credentials_with_user(&self, sign_in: &SignIn) -> Option<(Credentials, Option<u32>)> {
         if sign_in.blocked {
             return None;
         }
@@ -502,11 +661,11 @@ impl SessionOwner {
         // the sign-in the caller last asked for. A configured `AutoLogin`
         // signs in through this path too.
         if let Some(remembered) = &sign_in.remembered {
-            return Some(remembered.credentials.clone());
+            return Some((remembered.credentials.clone(), Some(remembered.user_id)));
         }
         match &self.auto_login {
-            AutoLogin::Enabled(Credentials::UsernamePassword(username, password)) => {
-                Some(Credentials::UsernamePassword(
+            AutoLogin::Enabled(Credentials::UsernamePassword(username, password)) => Some((
+                Credentials::UsernamePassword(
                     sign_in
                         .configured_username
                         .clone()
@@ -515,20 +674,34 @@ impl SessionOwner {
                         .configured_password
                         .clone()
                         .unwrap_or_else(|| password.clone()),
-                ))
-            }
-            AutoLogin::Enabled(credentials) => Some(credentials.clone()),
+                ),
+                sign_in.configured_user_id,
+            )),
+            AutoLogin::Enabled(credentials) => Some((credentials.clone(), None)),
             AutoLogin::Disabled => None,
         }
     }
 
     /// Applies a committed password change to the remembered sign-in and to
     /// the configured `AutoLogin`, each only if the change targets its user.
+    #[cfg(test)]
+    pub(crate) fn refresh_password(&self, user: &Identifier, new_password: &str) {
+        self.refresh_password_matching(user, None, new_password);
+    }
+
+    /// [`Self::refresh_password`] with the `current_password` submitted on the
+    /// wire. For a string identifier, a mismatched current password proves the
+    /// name resolved to another user even before reconnect.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the remembered and the configured sign-in change under one lock"
     )]
-    pub(crate) fn refresh_password(&self, user: &Identifier, new_password: &str) {
+    pub(crate) fn refresh_password_matching(
+        &self,
+        user: &Identifier,
+        current_password: Option<&str>,
+        new_password: &str,
+    ) {
         let mut sign_in = self.sign_in();
         let SignIn {
             remembered,
@@ -541,7 +714,10 @@ impl SessionOwner {
             Some(RememberedSignIn {
                 credentials: Credentials::UsernamePassword(username, password),
                 user_id,
-            }) if matches_session_user(user, *user_id, username) => {
+            }) if matches_session_user(user, *user_id, username)
+                && (user.kind == IdKind::Numeric
+                    || current_password.is_none_or(|cur| cur == password.expose_secret())) =>
+            {
                 *password = SecretString::from(new_password.to_owned());
                 Some(username.as_str())
             }
@@ -551,13 +727,22 @@ impl SessionOwner {
         else {
             return;
         };
+        let configured_current = match &self.auto_login {
+            AutoLogin::Enabled(Credentials::UsernamePassword(_, password)) => configured_password
+                .as_ref()
+                .unwrap_or(password)
+                .expose_secret(),
+            AutoLogin::Disabled | AutoLogin::Enabled(Credentials::PersonalAccessToken(_)) => return,
+        };
         // Only the remembered login reports a user id, so a numeric id names
         // the configured user only through the signed-in user. A change made
         // from another user's session has to name the configured user.
         let targets_configured_user = match user.kind {
-            IdKind::String => user
-                .get_cow_str_value()
-                .is_ok_and(|name| name.as_ref() == configured),
+            IdKind::String => {
+                user.get_cow_str_value()
+                    .is_ok_and(|name| name.as_ref() == configured)
+                    && current_password.is_none_or(|cur| cur == configured_current)
+            }
             IdKind::Numeric => session_username == Some(configured),
         };
         if targets_configured_user {
@@ -722,6 +907,36 @@ mod tests {
     }
 
     #[test]
+    fn given_a_disconnect_when_an_older_login_finishes_should_not_remember_its_credentials() {
+        let owner = SessionOwner::new(AutoLogin::Disabled);
+        let (lineage, _) = owner.begin_sign_in().unwrap();
+        owner.bind(BOUND_SESSION).unwrap();
+
+        owner.forget();
+        let finished = owner.finish_sign_in(
+            lineage.lineage(),
+            user_password("alice", "secret"),
+            SESSION_USER_ID,
+            || {},
+        );
+
+        assert_eq!(finished, Err(IggyError::Unauthenticated));
+        assert!(owner.sign_in_credentials().is_none());
+    }
+
+    #[test]
+    fn given_a_replaced_session_when_encoding_register_at_old_epoch_should_refuse_it() {
+        let owner = owner_with_auto_login("iggy", "iggy");
+        let started = owner.epoch();
+        let (credentials, _) = owner.sign_in_target().unwrap();
+
+        let _: (BinaryOperationLineage, bool) = owner.begin_sign_in().unwrap();
+        let encoded = owner.encode_register_at(started, &credentials, crate::SDK_VERSION);
+
+        assert_eq!(encoded.unwrap_err(), IggyError::Unauthenticated);
+    }
+
+    #[test]
     fn given_a_session_reset_when_old_replies_arrive_should_not_complete_new_calls() {
         let owner = SessionOwner::new(AutoLogin::Disabled);
         owner.bind(BOUND_SESSION).unwrap();
@@ -826,6 +1041,17 @@ mod tests {
                 "for user: {user}"
             );
         }
+    }
+
+    #[test]
+    fn given_a_remembered_sign_in_when_recovered_under_another_user_id_should_refuse_it() {
+        let owner = SessionOwner::new(AutoLogin::Disabled);
+        owner.remember(user_password("alice", "old"), SESSION_USER_ID);
+        owner.refresh_password(&Identifier::named("alice").unwrap(), "other-new");
+
+        let accepted = owner.remember_recovered_unless(|| false, SESSION_USER_ID + 1);
+
+        assert!(!accepted);
     }
 
     #[test]

@@ -841,6 +841,25 @@ async fn given_disconnect_when_late_sign_in_steps_run_should_keep_the_client_dis
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_disconnect_after_resume_bind_reply_when_connect_finishes_should_not_publish_signed_in_or_return_ok()
+ {
+    let cluster = FakeCluster::new(1);
+    let links = connected(&cluster, 1).await;
+    // Dial a fresh link representing the bootstrap link whose BindSession reply arrived
+    // right as disconnect() cleared the table.
+    let link = Arc::new(cluster.dialer().dial(&endpoint(0)).await.unwrap());
+    let mut events = links.subscribe();
+    while events.try_recv().is_ok() {}
+    links.disconnect();
+
+    let resumed = links.shared.resume_or_sign_in(&link, true).await;
+
+    assert!(resumed.is_err(), "resume returned Ok after disconnect");
+    let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(published, [DiagnosticEvent::Disconnected]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_reconnect_sweep_when_shutdown_should_stop_before_the_next_dial() {
     let cluster = FakeCluster::new(1);
     cluster.down.lock().unwrap().insert(endpoint(0));
@@ -1261,5 +1280,56 @@ async fn given_a_sweep_owner_cancelled_in_its_pause_when_keepalive_ticks_should_
 
     links.keepalive().await.unwrap();
 
+    assert_eq!(links.state(), ClientState::Authenticated);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_cancelled_first_connect_when_dropped_should_be_disconnected_and_not_recoverable() {
+    let cluster = FakeCluster::new(1);
+    cluster.down.lock().unwrap().insert(endpoint(0));
+    let links = links(&cluster, &endpoint(0), policy());
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), links.connect())
+            .await
+            .is_err()
+    );
+
+    assert_eq!(links.state(), ClientState::Disconnected);
+    assert!(!links.can_recover());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_two_connect_callers_when_the_owner_is_cancelled_should_let_the_waiter_connect() {
+    let cluster = FakeCluster::new(1);
+    cluster
+        .held_registers
+        .lock()
+        .unwrap()
+        .insert("iggy".to_owned());
+    let links = Arc::new(links(&cluster, &endpoint(0), policy()));
+
+    let owner = tokio::spawn({
+        let links = Arc::clone(&links);
+        async move { tokio::time::timeout(Duration::from_millis(500), links.connect()).await }
+    });
+    eventually("first connect sent Register", || {
+        cluster.count(LOGIN_REGISTER_CODE) == 1
+    })
+    .await;
+    let waiter = tokio::spawn({
+        let links = Arc::clone(&links);
+        async move { links.connect().await }
+    });
+    tokio::task::yield_now().await;
+    sleep(Duration::from_millis(600)).await;
+    assert!(owner.await.unwrap().is_err());
+
+    cluster.held_registers.lock().unwrap().clear();
+    let waiter_result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter should complete its own connect")
+        .unwrap();
+    assert_eq!(waiter_result, Ok(()));
     assert_eq!(links.state(), ClientState::Authenticated);
 }

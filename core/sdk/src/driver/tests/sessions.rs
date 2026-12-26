@@ -773,6 +773,28 @@ async fn given_a_raw_call_waiting_for_the_first_sign_in_when_the_server_rejects_
     assert_eq!(cluster.count(GET_STREAMS_CODE), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_lost_session_with_all_links_down_when_logging_in_as_another_user_should_succeed_with_one_register()
+ {
+    let f = Fixture::new().await;
+    let client = TcpClient::from_links(f.driver.links);
+    let registers_before = f.cluster.count(LOGIN_REGISTER_CODE);
+    *f.cluster.session.lock().unwrap() = None;
+    for replica in 0..REPLICAS {
+        f.cluster.drop_connections(&endpoint(replica));
+    }
+    eventually("all links dropped", || {
+        client.driver.links().ready_replicas().is_empty()
+    })
+    .await;
+
+    client.login_user(OTHER_USER, OTHER_PASSWORD).await.unwrap();
+
+    assert_eq!(f.cluster.count(LOGIN_REGISTER_CODE), registers_before + 1);
+    assert_eq!(client.driver.links().state(), ClientState::Authenticated);
+    assert!(client.driver.session().epoch().bound);
+}
+
 /// A driver signed in with `credentials` on every replica, after the
 /// server lost the session. Every replica refuses each later read of the
 /// streams or the roster as unauthenticated.
@@ -871,4 +893,70 @@ async fn given_a_first_attempt_when_a_reply_rejects_it_with_stale_client_should_
         assert_eq!(published.last(), Some(&DiagnosticEvent::SignedIn), "{case}");
         f.call_to(code).await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_owed_sign_in_refused_until_deadline_when_keepalive_ticks_should_sign_in_again() {
+    let f = Fixture::new().await;
+    let fence = f.driver.session.fence();
+    *f.cluster.session.lock().unwrap() = None;
+    for replica in 0..REPLICAS {
+        f.cluster.script(
+            &endpoint(replica),
+            LOGIN_REGISTER_CODE,
+            repeat_n(Answer::Refuse(IggyError::TransientNotAccepted), ENDLESS),
+        );
+    }
+    f.cluster.drop_connections(&endpoint(0));
+    eventually("slot 0 starts the owed sign-in", || {
+        f.driver.session.fence() > fence && f.cluster.count(LOGIN_REGISTER_CODE) >= 2
+    })
+    .await;
+    // Wait past the sign-in deadline so the slot gives up while keeping its link up.
+    sleep(OPERATION_TIMEOUT + Duration::from_secs(5)).await;
+    assert!(!f.driver.session.epoch().bound);
+    assert!(f.driver.session.epoch().sign_in_owed);
+
+    for replica in 0..REPLICAS {
+        f.cluster.unscript(&endpoint(replica), LOGIN_REGISTER_CODE);
+    }
+    let registers_before = f.cluster.count(LOGIN_REGISTER_CODE);
+    f.driver.links.keepalive().await.unwrap();
+
+    assert!(f.cluster.count(LOGIN_REGISTER_CODE) > registers_before);
+    assert!(f.driver.session.epoch().bound);
+    f.driver
+        .send(GET_STREAMS_CODE, Bytes::new(), RequestTarget::Metadata)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_owed_sign_in_on_a_dead_replica_when_keepalive_ticks_should_sign_in_on_a_healthy_replica()
+ {
+    let f = Fixture::new().await;
+    let fence = f.driver.session.fence();
+    *f.cluster.session.lock().unwrap() = None;
+    f.cluster
+        .hang_up_on_register
+        .lock()
+        .unwrap()
+        .insert(endpoint(2));
+    f.cluster.drop_connections(&endpoint(2));
+    eventually("slot 2 starts the owed sign-in and loses its link", || {
+        f.driver.session.fence() > fence && f.cluster.count(LOGIN_REGISTER_CODE) >= 2
+    })
+    .await;
+    f.cluster.down.lock().unwrap().insert(endpoint(2));
+    sleep(Duration::from_secs(5)).await;
+    assert!(!f.driver.session.epoch().bound);
+    assert!(f.driver.session.epoch().sign_in_owed);
+
+    f.driver.links.keepalive().await.unwrap();
+
+    assert!(f.driver.session.epoch().bound);
+    f.driver
+        .send(GET_STREAMS_CODE, Bytes::new(), RequestTarget::Metadata)
+        .await
+        .unwrap();
 }

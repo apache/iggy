@@ -265,9 +265,25 @@ impl ClientWrapper {
                 .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Tcp(client) => look_up_partition_count(client, stream, topic, idle).await,
-            Self::Quic(client) => look_up_partition_count(client, stream, topic, idle).await,
-            Self::WebSocket(client) => look_up_partition_count(client, stream, topic, idle).await,
+            Self::Tcp(client) if idle.is_some() => {
+                look_up_partition_count(client, stream, topic, idle).await
+            }
+            Self::Quic(client) if idle.is_some() => {
+                look_up_partition_count(client, stream, topic, idle).await
+            }
+            Self::WebSocket(client) if idle.is_some() => {
+                look_up_partition_count(client, stream, topic, idle).await
+            }
+            Self::Tcp(TcpClient { driver, .. })
+            | Self::Quic(QuicClient { driver, .. })
+            | Self::WebSocket(WebSocketClient { driver, .. }) => {
+                let details = self
+                    .get_topic(stream, topic)
+                    .await?
+                    .ok_or_else(|| IggyError::TopicIdNotFound(topic.clone(), stream.clone()))?;
+                driver.observe_partition_count(&details);
+                Ok(details.partitions_count)
+            }
         }
     }
 

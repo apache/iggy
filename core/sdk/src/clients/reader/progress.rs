@@ -26,9 +26,9 @@ use dashmap::mapref::one::RefMut;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    AutoCommit, Checkpoint, Client, CommitEvery, CommitPolicy, Consumer, ConsumerOffsetClient,
-    Identifier, IggyError, PollOptions, PolledMessages, PollingKind, PollingStrategy, ReaderStamp,
-    binary_deadline_in_force,
+    AutoCommit, Checkpoint, Client, CommitEvery, CommitPolicy, Consumer, ConsumerKind,
+    ConsumerOffsetClient, Identifier, IggyError, PollOptions, PolledMessages, PollingKind,
+    PollingStrategy, ReaderStamp, binary_deadline_in_force,
 };
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
@@ -37,7 +37,7 @@ use tracing::{error, warn};
 use super::ORDERING;
 use super::worker::transient_refusal;
 use crate::client_wrappers::client_wrapper::ClientWrapper;
-use crate::driver::{operation_deadline, with_deadline};
+use crate::driver::{OperationDriver, STORE_DEADLINE, operation_deadline, with_deadline};
 
 /// Reader ids start at 1, so no reader shares an id within the process.
 static NEXT_READER: AtomicU64 = AtomicU64::new(1);
@@ -88,6 +88,10 @@ pub struct Progress {
     /// The operation of an unknown outcome that blocks the progress of a partition until the
     /// caller abandons it.
     blocked: DashMap<u32, u64>,
+    /// Blocks discovered on offset writes that the fetch loop must surface once as `ReadError`.
+    pending_blocks: Mutex<Vec<(u32, u64)>>,
+    /// Per-partition lock serializing monotonic `commit` and `flush_counted` checks and stores.
+    commit_lanes: DashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     /// With `OnRead`: the first offset of a committed section that did not decode.
     undecoded: DashMap<u32, Checkpoint>,
     /// The owner generations that the reads of each partition named.
@@ -123,6 +127,36 @@ struct Counted {
 struct Owners {
     seen: u64,
     stale: u64,
+    /// Exact non-stale owner context verified against the server's stored offset for the current
+    /// assignment, reused by subsequent stores without another probe or lookup.
+    verified: Option<PartitionContext>,
+}
+
+/// What this reader has observed, stored, or may have stored on a partition during its current
+/// assignment. Used to tell a harmless owner change from another member making progress.
+#[derive(Clone, Default)]
+struct OwnershipRecord {
+    confirmed: Option<u64>,
+    uncertain_stores: BTreeSet<u64>,
+    uncertain_read: Option<(u64, u64)>,
+}
+
+impl OwnershipRecord {
+    fn allows(&self, server_stored: Option<u64>) -> bool {
+        server_stored.is_none_or(|offset| {
+            self.confirmed == Some(offset)
+                || self.uncertain_stores.contains(&offset)
+                || self
+                    .uncertain_read
+                    .is_some_and(|(first, last)| (first..=last).contains(&offset))
+        })
+    }
+}
+
+enum OwnerResolution {
+    Ready(OffsetMutation),
+    AssignmentEnded,
+    Unresolved,
 }
 
 #[derive(Default)]
@@ -154,6 +188,11 @@ struct Generations {
     /// The partitions that stopped because the server lost the history of their position. Until
     /// a seek, the last delivered message of such a partition names that history.
     lost_histories: BTreeSet<u32>,
+    /// Per-partition ownership progress for the current assignment.
+    ownership: BTreeMap<u32, OwnershipRecord>,
+    /// Group partitions whose owner became stale and whose stored offset has not yet been
+    /// verified against `ownership`.
+    unverified_owners: BTreeSet<u32>,
 }
 
 /// The state of the hold that a seek has on the reads of its partition.
@@ -210,6 +249,8 @@ impl Progress {
             due: Notify::new(),
             committed: DashMap::new(),
             blocked: DashMap::new(),
+            pending_blocks: Mutex::new(Vec::new()),
+            commit_lanes: DashMap::new(),
             undecoded: DashMap::new(),
             owners: DashMap::new(),
             generations: Mutex::new(Generations::default()),
@@ -287,6 +328,12 @@ impl Progress {
         generations
             .lost_histories
             .retain(|partition| staying.binary_search(partition).is_ok());
+        generations
+            .ownership
+            .retain(|partition, _| staying.binary_search(partition).is_ok());
+        generations
+            .unverified_owners
+            .retain(|partition| staying.binary_search(partition).is_ok());
         for partition in assigned {
             if staying.binary_search(partition).is_err()
                 || !generations.current.contains_key(partition)
@@ -294,9 +341,160 @@ impl Progress {
                 generations.last += 1;
                 let _: Option<u64> = generations.current.insert(*partition, generations.last);
                 let _: Option<u64> = generations.joined.insert(*partition, generations.last);
+                let _: Option<OwnershipRecord> = generations.ownership.remove(partition);
+                let _: bool = generations.unverified_owners.remove(partition);
             }
         }
         generations.current.clone()
+    }
+
+    /// Ends the current assignment of `partition` (if it still matches `expected_assignment`)
+    /// after observing that another member advanced the stored offset. Starts a fresh generation
+    /// and clears stale assignment state so old checkpoints and close rewinds cannot overwrite
+    /// the other member's progress.
+    fn end_assignment(
+        &self,
+        partition: u32,
+        expected_assignment: Option<u64>,
+        resume: Option<PollingStrategy>,
+    ) -> Option<u64> {
+        let mut generations = self.generations_mut();
+        if expected_assignment.is_some()
+            && generations.joined.get(&partition).copied() != expected_assignment
+        {
+            return None;
+        }
+        generations.last += 1;
+        let next = generations.last;
+        let _: Option<u64> = generations.current.insert(partition, next);
+        let _: Option<u64> = generations.joined.insert(partition, next);
+        if let Some(start) = resume {
+            let _: Option<PollingStrategy> = generations.seeks.insert(partition, start);
+        } else {
+            let _: Option<PollingStrategy> = generations.seeks.remove(&partition);
+        }
+        let _: Option<Option<u64>> = generations.restores.remove(&partition);
+        let _: bool = generations.lost_histories.remove(&partition);
+        let _: Option<OwnershipRecord> = generations.ownership.remove(&partition);
+        let _: bool = generations.unverified_owners.remove(&partition);
+        drop(generations);
+        if let Some(mut owners) = self.owners.get_mut(&partition) {
+            owners.verified = None;
+        }
+        self.request_refresh();
+        Some(next)
+    }
+
+    /// Records the first offset observed in a batch of `partition` in the current assignment.
+    pub(crate) fn observe_batch_start(&self, partition: u32, first_offset: u64) {
+        self.observe_initial_stored(partition, first_offset.checked_sub(1));
+    }
+
+    pub(crate) fn observe_initial_stored(&self, partition: u32, stored: Option<u64>) {
+        if self.consumer.kind == ConsumerKind::ConsumerGroup {
+            let _: &mut OwnershipRecord = self
+                .generations()
+                .ownership
+                .entry(partition)
+                .or_insert_with(|| OwnershipRecord {
+                    confirmed: stored,
+                    ..OwnershipRecord::default()
+                });
+        }
+    }
+
+    pub(crate) fn record_uncertain_read(&self, partition: u32, first: u64, count: u32) {
+        if self.consumer.kind == ConsumerKind::ConsumerGroup {
+            let last = first.saturating_add(u64::from(count).saturating_sub(1));
+            self.generations()
+                .ownership
+                .entry(partition)
+                .or_default()
+                .uncertain_read = Some((first, last));
+        }
+    }
+
+    /// Whether the fetch loop should verify the stored offset of `partition` before continuing
+    /// to read from a saved `Offset` position after an ownership change.
+    pub(crate) fn needs_owner_verification(&self, partition: u32) -> bool {
+        self.consumer.kind == ConsumerKind::ConsumerGroup
+            && self.generations().unverified_owners.contains(&partition)
+    }
+
+    /// Checks a stored offset lookup run by the worker after an ownership change. Returns `Ok(())`
+    /// when the offset still matches this reader's progress, or `Err(new_generation)` when another
+    /// member made progress and the assignment was ended.
+    pub(crate) fn verify_owner_offset(
+        &self,
+        partition: u32,
+        generation: u64,
+        stored: Option<u64>,
+    ) -> Result<(), u64> {
+        let assignment = {
+            let mut generations = self.generations();
+            if generations.current.get(&partition).copied() != Some(generation) {
+                return Ok(());
+            }
+            let matches = generations
+                .ownership
+                .get(&partition)
+                .is_none_or(|record| record.allows(stored));
+            if matches {
+                let _: bool = generations.unverified_owners.remove(&partition);
+                return Ok(());
+            }
+            generations.joined.get(&partition).copied()
+        };
+        if let Some(new_generation) = self.end_assignment(partition, assignment, None) {
+            self.observe_initial_stored(partition, stored);
+            return Err(new_generation);
+        }
+        Ok(())
+    }
+
+    fn stored_matches_ours(
+        &self,
+        partition: u32,
+        assignment: Option<u64>,
+        stored: Option<u64>,
+    ) -> bool {
+        let generations = self.generations();
+        if assignment.is_some() && generations.joined.get(&partition).copied() != assignment {
+            return false;
+        }
+        generations
+            .ownership
+            .get(&partition)
+            .is_none_or(|record| record.allows(stored))
+    }
+
+    pub(crate) fn record_committed_read(&self, partition: u32, offset: u64) {
+        self.record_stored_value(partition, Some(offset));
+    }
+
+    fn record_stored_value(&self, partition: u32, offset: Option<u64>) {
+        if self.consumer.kind == ConsumerKind::ConsumerGroup {
+            let mut generations = self.generations();
+            let record = generations.ownership.entry(partition).or_default();
+            record.confirmed = offset;
+            record.uncertain_read = None;
+            record.uncertain_stores.clear();
+            drop(generations);
+        }
+    }
+
+    fn record_uncertain_store_value(&self, partition: u32, offset: Option<u64>) {
+        if self.consumer.kind == ConsumerKind::ConsumerGroup
+            && let Some(offset) = offset
+        {
+            let _: bool = self
+                .generations()
+                .ownership
+                .entry(partition)
+                .or_default()
+                .uncertain_stores
+                .insert(offset);
+        }
     }
 
     /// The generation that started the current assignment of `partition`, if `stamp` belongs to
@@ -349,23 +547,66 @@ impl Progress {
     pub(crate) fn see_owner(&self, partition: u32, context: PartitionContext) {
         let mut owners = self.owners.entry(partition).or_default();
         owners.seen = owners.seen.max(context.owner_generation);
+        if context.owner_generation > owners.stale
+            && owners
+                .verified
+                .is_some_and(|verified| verified.owner_generation < context.owner_generation)
+        {
+            owners.verified = None;
+        }
+    }
+
+    fn see_verified_owner(&self, partition: u32, context: PartitionContext) {
+        let mut owners = self.owners.entry(partition).or_default();
+        owners.seen = owners.seen.max(context.owner_generation);
+        owners.verified = Some(context);
+        drop(owners);
+        let _: bool = self.generations().unverified_owners.remove(&partition);
+    }
+
+    /// Last non-zero owner generation seen on `partition`.
+    pub(crate) fn last_seen_owner(&self, partition: u32) -> u64 {
+        self.owners.get(&partition).map_or(0, |owners| owners.seen)
     }
 
     /// After a session change, the server installs the owner of each partition again under a
     /// higher generation. The owners that the reads named so far are stale, and a seek write in
     /// flight changes nothing.
     pub(crate) fn lose_owners(&self) {
+        let mut to_verify = Vec::new();
         for mut owners in self.owners.iter_mut() {
             owners.stale = owners.seen;
+            owners.verified = None;
+            if owners.seen > 0 {
+                to_verify.push(*owners.key());
+            }
         }
-        self.generations_mut().session += 1;
+        let mut generations = self.generations_mut();
+        generations.session += 1;
+        if self.consumer.kind == ConsumerKind::ConsumerGroup {
+            for partition in to_verify {
+                if generations.current.contains_key(&partition) {
+                    let _: bool = generations.unverified_owners.insert(partition);
+                }
+            }
+        }
     }
 
     /// After a not-owned refusal of a read, the server can have installed the owner of
     /// `partition` again under a higher generation, as after a session change.
     pub(crate) fn lose_owner(&self, partition: u32) {
-        if let Some(mut owners) = self.owners.get_mut(&partition) {
+        let had_owner = if let Some(mut owners) = self.owners.get_mut(&partition) {
             owners.stale = owners.seen;
+            owners.verified = None;
+            owners.seen > 0
+        } else {
+            false
+        };
+        if had_owner && self.consumer.kind == ConsumerKind::ConsumerGroup {
+            let mut generations = self.generations();
+            if generations.current.contains_key(&partition) {
+                let _: bool = generations.unverified_owners.insert(partition);
+            }
         }
     }
 
@@ -390,15 +631,35 @@ impl Progress {
     }
 
     /// Starts a new generation of `partition` that reads from `start`, and returns it.
-    pub(crate) fn seek(&self, partition: u32, start: PollingStrategy) -> u64 {
+    /// For a group reader, skips a partition that is no longer in the current assignment.
+    pub(crate) fn seek(&self, partition: u32, start: PollingStrategy) -> Option<u64> {
+        self.seek_in(partition, start, self.assignment(partition, None))
+    }
+
+    /// [`Self::seek`] guarded by `expected_assignment` for group readers so a seek whose write
+    /// finished after a revocation (even if the partition returned later) does not resurrect or
+    /// overwrite the assignment.
+    pub(crate) fn seek_in(
+        &self,
+        partition: u32,
+        start: PollingStrategy,
+        expected_assignment: Option<u64>,
+    ) -> Option<u64> {
         let mut generations = self.generations_mut();
+        if self.consumer.kind == ConsumerKind::ConsumerGroup
+            && (!generations.current.contains_key(&partition)
+                || generations.joined.get(&partition).copied() != expected_assignment)
+        {
+            return None;
+        }
         generations.last += 1;
         let generation = generations.last;
         let _: Option<u64> = generations.current.insert(partition, generation);
         let _: Option<PollingStrategy> = generations.seeks.insert(partition, start);
         let _: Option<u64> = generations.sought.insert(partition, generation);
         let _: bool = generations.lost_histories.remove(&partition);
-        generation
+        drop(generations);
+        Some(generation)
     }
 
     /// With `OnRead`: the application stored the offset of `stored`, so the reader reads the
@@ -421,8 +682,24 @@ impl Progress {
     /// from `start` in a new generation, and `stored` is the last delivered message of that
     /// generation and its commit record, which the close keeps.
     pub(crate) fn resume_after(&self, stored: Checkpoint, start: PollingStrategy) {
+        self.resume_after_in(
+            stored,
+            start,
+            self.assignment(stored.partition_id(), stored.stamp()),
+        );
+    }
+
+    /// [`Self::resume_after`] guarded by `expected_assignment` for group readers.
+    pub(crate) fn resume_after_in(
+        &self,
+        stored: Checkpoint,
+        start: PollingStrategy,
+        expected_assignment: Option<u64>,
+    ) {
         let partition = stored.partition_id();
-        let generation = self.seek(partition, start);
+        let Some(generation) = self.seek_in(partition, start, expected_assignment) else {
+            return;
+        };
         let stored = Checkpoint::stamped(
             partition,
             stored.offset(),
@@ -461,10 +738,11 @@ impl Progress {
         let mut hold = self.take_turn(partition).await?;
         self.wake.notify_one();
         self.quiet(partition).await?;
-        (hold.generation, hold.session) = {
+        (hold.generation, hold.assignment, hold.session) = {
             let generations = self.generations();
             (
                 generations.current.get(&partition).copied(),
+                generations.joined.get(&partition).copied(),
                 generations.session,
             )
         };
@@ -494,6 +772,7 @@ impl Progress {
             progress: Arc::clone(self),
             partition,
             generation: None,
+            assignment: None,
             session: 0,
             before: None,
         })
@@ -760,10 +1039,7 @@ impl Progress {
         let mut failure = None;
         let retiring = std::mem::take(&mut *self.retiring_guard());
         for checkpoint in retiring {
-            if self.commit_covers(&checkpoint) {
-                continue;
-            }
-            if let Err(error) = self.abandon_unknown(self.store(checkpoint).await).await {
+            if let Err(error) = self.commit_checkpoint(checkpoint, false).await {
                 error!(
                     "Failed to store the counted offset of a partition that a rebalance took away: {checkpoint:?}. {error}"
                 );
@@ -778,15 +1054,13 @@ impl Progress {
             since_store,
         } in counted
         {
-            if self.commit_covers(&checkpoint) {
-                continue;
-            }
-            match self.abandon_unknown(self.store(checkpoint).await).await {
-                Ok(()) => {
+            match self.commit_checkpoint(checkpoint, true).await {
+                Ok(true) => {
                     if let Some(mut entry) = self.counted.get_mut(&checkpoint.partition_id()) {
                         entry.since_store = entry.since_store.saturating_sub(since_store);
                     }
                 }
+                Ok(false) => {}
                 Err(error) => {
                     error!("Failed to store the counted offset: {checkpoint:?}. {error}");
                     let _: &mut IggyError = failure.get_or_insert(error);
@@ -817,23 +1091,45 @@ impl Progress {
     /// With `OnRead`, the server stored the offset of a batch that the reader hands over.
     pub(crate) fn record_commit(&self, checkpoint: Checkpoint) {
         let _: Option<Checkpoint> = self.committed.insert(checkpoint.partition_id(), checkpoint);
+        self.observe_initial_stored(checkpoint.partition_id(), Some(checkpoint.offset()));
     }
 
     /// Stores the offset of a checkpoint that this reader delivered. A checkpoint of an older
     /// generation, or at or below the last commit of its generation, stores nothing.
     pub(crate) async fn commit(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
-        let Some(stamp) = checkpoint
+        if checkpoint
             .stamp()
-            .filter(|stamp| stamp.reader == self.reader)
-        else {
-            return Err(IggyError::InvalidCommand);
-        };
-        if self.generation(checkpoint.partition_id()) != Some(stamp.generation)
-            || self.commit_covers(&checkpoint)
+            .is_none_or(|stamp| stamp.reader != self.reader)
         {
-            return Ok(());
+            return Err(IggyError::InvalidCommand);
         }
-        self.abandon_unknown(self.store(checkpoint).await).await
+        let _: bool = self.commit_checkpoint(checkpoint, true).await?;
+        Ok(())
+    }
+
+    /// Serializes monotonic commit checks, stores, and commit recording per partition so an
+    /// overlapping lower commit never overwrites a higher one.
+    async fn commit_checkpoint(
+        &self,
+        checkpoint: Checkpoint,
+        check_generation: bool,
+    ) -> Result<bool, IggyError> {
+        let lane = Arc::clone(
+            &self
+                .commit_lanes
+                .entry(checkpoint.partition_id())
+                .or_default(),
+        );
+        let _guard = tokio::select! {
+            biased;
+            () = OperationDriver::store_deadline_reached() => return Err(IggyError::TransientNotAccepted),
+            guard = lane.lock() => guard,
+        };
+        if (check_generation && !self.is_current(&checkpoint)) || self.commit_covers(&checkpoint) {
+            return Ok(false);
+        }
+        self.abandon_unknown(self.store(checkpoint).await).await?;
+        Ok(true)
     }
 
     /// A write of the reader with an unknown outcome stays open on the client, which keeps every
@@ -855,6 +1151,25 @@ impl Progress {
 
     pub(crate) fn block(&self, partition: u32, operation: u64) {
         let _: Option<u64> = self.blocked.insert(partition, operation);
+    }
+
+    fn block_from_write(&self, partition: u32, operation: u64) {
+        if self.blocked.insert(partition, operation) != Some(operation) {
+            self.pending_blocks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((partition, operation));
+            self.wake.notify_one();
+        }
+    }
+
+    pub(crate) fn take_pending_blocks(&self) -> Vec<(u32, u64)> {
+        std::mem::take(
+            &mut *self
+                .pending_blocks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn blocked(&self, partition: u32) -> Option<u64> {
@@ -1009,8 +1324,11 @@ impl Progress {
             if !rewound.insert(history) {
                 continue;
             }
+            let assignment = self.assignment(partition_id, first.stamp());
             let _: bool = rewound_partitions.insert(partition_id);
-            if let Err(error) = self.abandon_unknown(self.rewind_before(first).await).await {
+            if let Err(error) = self.abandon_unknown(self.rewind_before(first).await).await
+                && !self.ended_by_other_member(partition_id, assignment, &error)
+            {
                 error!(
                     "Failed to rewind the offset before undelivered messages in partition: {partition_id}. {error}"
                 );
@@ -1063,11 +1381,15 @@ impl Progress {
             {
                 continue;
             }
+            let assignment = self.assignment(partition_id, start.stamp());
             match self
                 .abandon_unknown(self.rewind_undecoded(start).await)
                 .await
             {
                 Ok(()) => self.forget_undecoded(partition_id),
+                Err(error) if self.ended_by_other_member(partition_id, assignment, &error) => {
+                    self.forget_undecoded(partition_id);
+                }
                 Err(error) => {
                     error!(?start, %error, "Failed to rewind an undecoded committed fetch section");
                     let _: &mut IggyError = failure.get_or_insert(error);
@@ -1095,7 +1417,10 @@ impl Progress {
             {
                 continue;
             }
-            if let Err(error) = self.abandon_unknown(self.store(checkpoint).await).await {
+            let assignment = self.assignment(partition_id, checkpoint.stamp());
+            if let Err(error) = self.abandon_unknown(self.store(checkpoint).await).await
+                && !self.ended_by_other_member(partition_id, assignment, &error)
+            {
                 error!("Failed to store delivered position: {checkpoint:?}. {error}");
                 let _: &mut IggyError = failure.get_or_insert(error);
             }
@@ -1103,11 +1428,37 @@ impl Progress {
         failure
     }
 
+    fn ended_by_other_member(
+        &self,
+        partition_id: u32,
+        assignment: Option<u64>,
+        error: &IggyError,
+    ) -> bool {
+        assignment.is_some()
+            && matches!(error, IggyError::ConsumerGroupPartitionNotOwned(..))
+            && self.assignment(partition_id, None) != assignment
+    }
+
     /// Stores the offset of `checkpoint` without the generation rule, so it can move the
     /// server offset back.
     pub(crate) async fn store(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
-        self.mutate_offset(OffsetMutation::StorePosition(checkpoint))
-            .await?;
+        match self
+            .mutate_offset(OffsetMutation::StorePosition(checkpoint))
+            .await
+        {
+            Ok(()) => {
+                self.record_stored_value(checkpoint.partition_id(), Some(checkpoint.offset()));
+            }
+            Err(error) => {
+                if unknown_outcome(&error).is_some() {
+                    self.record_uncertain_store_value(
+                        checkpoint.partition_id(),
+                        Some(checkpoint.offset()),
+                    );
+                }
+                return Err(error);
+            }
+        }
         let _: Option<Checkpoint> = self.committed.insert(checkpoint.partition_id(), checkpoint);
         let _: Option<(u32, Checkpoint)> =
             self.undecoded
@@ -1125,11 +1476,21 @@ impl Progress {
         partition_id: u32,
         offset: u64,
     ) -> Result<(), IggyError> {
-        self.mutate_offset(OffsetMutation::Store {
-            partition_id,
-            offset,
-        })
-        .await?;
+        match self
+            .mutate_offset(OffsetMutation::Store {
+                partition_id,
+                offset,
+            })
+            .await
+        {
+            Ok(()) => self.record_stored_value(partition_id, Some(offset)),
+            Err(error) => {
+                if unknown_outcome(&error).is_some() {
+                    self.record_uncertain_store_value(partition_id, Some(offset));
+                }
+                return Err(error);
+            }
+        }
         let _: Option<Checkpoint> = self.committed.insert(
             partition_id,
             Checkpoint::new(partition_id, offset, PartitionContext::default()),
@@ -1147,8 +1508,19 @@ impl Progress {
             }
             None => self.committed.clear(),
         }
-        self.mutate_offset(OffsetMutation::Delete { partition_id })
-            .await
+        let result = self
+            .mutate_offset(OffsetMutation::Delete { partition_id })
+            .await;
+        if let Some(partition_id) = partition_id {
+            match &result {
+                Ok(()) => self.record_stored_value(partition_id, None),
+                Err(error) if unknown_outcome(error).is_some() => {
+                    self.record_uncertain_store_value(partition_id, None);
+                }
+                Err(_) => {}
+            }
+        }
+        result
     }
 
     /// With `OnRead`: deletes the stored offset of `partition_id` under `context` when the
@@ -1187,6 +1559,13 @@ impl Progress {
             |context| OffsetMutation::DeletePosition(Checkpoint::new(partition_id, 0, context)),
         );
         let result = self.mutate_offset(mutation).await;
+        match &result {
+            Ok(()) => self.record_stored_value(partition_id, None),
+            Err(error) if unknown_outcome(error).is_some() => {
+                self.record_uncertain_store_value(partition_id, None);
+            }
+            Err(_) => {}
+        }
         // A refused delete leaves the offset on the server, so its record comes back, unless a
         // newer commit wrote one.
         if let (Err(error), Some((_, record))) = (&result, removed)
@@ -1287,6 +1666,19 @@ impl Progress {
     )]
     async fn mutate_offset(&self, mutation: OffsetMutation) -> Result<(), IggyError> {
         let assignment = self.assignment_of(mutation);
+        if self.needs_owner_probe(mutation) {
+            return match self.for_installed_owner(mutation, assignment).await {
+                OwnerResolution::Ready(installed) => crate::clients::with_client!(self, client => {
+                    self.send_in_lane(&client, installed).await
+                }),
+                OwnerResolution::AssignmentEnded | OwnerResolution::Unresolved => {
+                    Err(IggyError::ConsumerGroupPartitionNotOwned(
+                        0,
+                        partition_of(mutation).unwrap_or_default(),
+                    ))
+                }
+            };
+        }
         let (mutation, result) = crate::clients::with_client!(self, client => {
             let mutation = self.renew(mutation, client.metadata_watermark().await);
             Ok::<_, IggyError>((mutation, self.send_in_lane(&client, mutation).await))
@@ -1297,11 +1689,37 @@ impl Progress {
         // Each request after the refusal has a deadline of its own, as the retries of the read
         // for the installed owner can outlast one.
         match self.for_installed_owner(mutation, assignment).await {
-            Some(installed) => crate::clients::with_client!(self, client => {
+            OwnerResolution::Ready(installed) => crate::clients::with_client!(self, client => {
                 self.send_in_lane(&client, installed).await
             }),
-            None => result,
+            OwnerResolution::AssignmentEnded | OwnerResolution::Unresolved => result,
         }
+    }
+
+    fn needs_owner_probe(&self, mutation: OffsetMutation) -> bool {
+        if self.consumer.kind != ConsumerKind::ConsumerGroup {
+            return false;
+        }
+        let (OffsetMutation::StorePosition(checkpoint)
+        | OffsetMutation::DeletePosition(checkpoint)) = mutation
+        else {
+            return false;
+        };
+        let context = checkpoint.context();
+        if context == PartitionContext::default()
+            || !self.is_stale(checkpoint.partition_id(), context)
+        {
+            return false;
+        }
+        !self
+            .owners
+            .get(&checkpoint.partition_id())
+            .and_then(|owners| owners.verified)
+            .is_some_and(|verified| {
+                verified.incarnation == context.incarnation
+                    && verified.owner_generation > 0
+                    && !self.is_stale(checkpoint.partition_id(), verified)
+            })
     }
 
     /// The generation that started the assignment of the partition of `mutation`, while the
@@ -1327,7 +1745,7 @@ impl Progress {
         let deadline = operation_deadline();
         match self.send_offset_mutation(client, mutation).await {
             Err(IggyError::PartitionLaneBlocked(partition, operation)) => {
-                self.block(partition, operation);
+                self.block_from_write(partition, operation);
                 Err(IggyError::PartitionLaneBlocked(partition, operation))
             }
             Err(IggyError::LaneBlocked(op)) => {
@@ -1360,13 +1778,16 @@ impl Progress {
         &self,
         mutation: OffsetMutation,
         assignment: Option<u64>,
-    ) -> Option<OffsetMutation> {
+    ) -> OwnerResolution {
         let (partition, offset, history) = match mutation {
             OffsetMutation::Store {
                 partition_id,
                 offset,
             } => (partition_id, offset, None),
-            OffsetMutation::Delete { partition_id } => (partition_id?, 0, None),
+            OffsetMutation::Delete { partition_id } => match partition_id {
+                Some(partition_id) => (partition_id, 0, None),
+                None => return OwnerResolution::Unresolved,
+            },
             // A context without an incarnation names the history of the route, as none does.
             OffsetMutation::StorePosition(checkpoint)
             | OffsetMutation::DeletePosition(checkpoint) => (
@@ -1376,7 +1797,7 @@ impl Progress {
             ),
         };
         if assignment.is_none() || self.assignment(partition, None) != assignment {
-            return None;
+            return OwnerResolution::Unresolved;
         }
         self.lose_owner(partition);
         self.request_refresh();
@@ -1395,20 +1816,39 @@ impl Progress {
             },
         );
         // A read answered as its retries end leads to no write either.
-        let installed = tokio::select! {
+        let Some(installed) = (tokio::select! {
             biased;
             () = self.cancelled() => None,
             installed = self.installed_context(partition, &strategy) => installed,
-        }?;
+        }) else {
+            return OwnerResolution::Unresolved;
+        };
         // A partition that left during the read and came back started a new assignment.
         if self.assignment(partition, None) != assignment
             || history.is_some_and(|context| context.incarnation != installed.incarnation)
         {
-            return None;
+            return OwnerResolution::Unresolved;
         }
-        self.see_owner(partition, installed);
+        // Verify that the server's stored offset still matches this reader's own progress in
+        // this assignment; otherwise another member made progress while the partition was away.
+        let Some(stored) = (tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            stored = self.stored_offset(partition) => stored.ok(),
+        }) else {
+            return OwnerResolution::Unresolved;
+        };
+        if self.assignment(partition, None) != assignment {
+            return OwnerResolution::Unresolved;
+        }
+        if !self.stored_matches_ours(partition, assignment, stored) {
+            let _: Option<u64> =
+                self.end_assignment(partition, assignment, Some(PollingStrategy::next()));
+            return OwnerResolution::AssignmentEnded;
+        }
+        self.see_verified_owner(partition, installed);
         let checkpoint = Checkpoint::new(partition, offset, installed);
-        Some(match mutation {
+        OwnerResolution::Ready(match mutation {
             OffsetMutation::Store { .. } | OffsetMutation::StorePosition(_) => {
                 OffsetMutation::StorePosition(checkpoint)
             }
@@ -1459,9 +1899,9 @@ impl Progress {
         }
     }
 
-    /// A write of a stale owner names owner 0 in the history of its context. The server binds
-    /// owner 0 only under a metadata op at or after the installation of the owner, and after a
-    /// session change the reply of the join raised the session watermark past it.
+    /// Upgrades a stale owner to a previously verified exact installed owner of the same history.
+    /// Never rewrites a group member's stale owner to owner 0, so a subsequent unseen move is
+    /// refused by the server.
     fn renew(&self, mutation: OffsetMutation, watermark: u64) -> OffsetMutation {
         let (OffsetMutation::StorePosition(checkpoint)
         | OffsetMutation::DeletePosition(checkpoint)) = mutation
@@ -1476,14 +1916,30 @@ impl Progress {
         {
             return mutation;
         }
-        let renewed = Checkpoint::new(
-            checkpoint.partition_id(),
-            checkpoint.offset(),
+        let target_context = if self.consumer.kind == ConsumerKind::ConsumerGroup {
+            let Some(verified) = self
+                .owners
+                .get(&checkpoint.partition_id())
+                .and_then(|owners| owners.verified)
+                .filter(|verified| verified.incarnation == context.incarnation)
+            else {
+                return mutation;
+            };
+            PartitionContext {
+                metadata_op: verified.metadata_op.max(watermark),
+                ..verified
+            }
+        } else {
             PartitionContext {
                 owner_generation: 0,
                 metadata_op: context.metadata_op.max(watermark),
                 ..context
-            },
+            }
+        };
+        let renewed = Checkpoint::new(
+            checkpoint.partition_id(),
+            checkpoint.offset(),
+            target_context,
         );
         match mutation {
             OffsetMutation::StorePosition(_) => OffsetMutation::StorePosition(renewed),
@@ -1519,9 +1975,21 @@ impl Progress {
                     .await
             }
             OffsetMutation::StorePosition(checkpoint) => {
-                client
-                    .store_consumer_position(&self.consumer, &self.stream, &self.topic, &checkpoint)
-                    .await
+                let store = client.store_consumer_position(
+                    &self.consumer,
+                    &self.stream,
+                    &self.topic,
+                    &checkpoint,
+                );
+                if STORE_DEADLINE.try_with(|_| ()).is_ok() && client.is_http().await {
+                    tokio::select! {
+                        biased;
+                        () = OperationDriver::store_deadline_reached() => Err(IggyError::TransientNotCommitted),
+                        result = store => result,
+                    }
+                } else {
+                    store.await
+                }
             }
             OffsetMutation::DeletePosition(checkpoint) => {
                 client
@@ -1558,6 +2026,8 @@ pub struct SeekHold {
     partition: u32,
     /// The generation of the partition when the fetch loop answered the hold, so at the write.
     generation: Option<u64>,
+    /// The assignment of the partition when the hold was acquired.
+    assignment: Option<u64>,
     /// The session at the write. In a new session another member can have stored progress.
     session: u64,
     /// See [`LostWrite::before`].
@@ -1569,6 +2039,9 @@ pub struct SeekHold {
 }
 
 impl SeekHold {
+    pub(crate) const fn assignment(&self) -> Option<u64> {
+        self.assignment
+    }
     /// For a position that names no offset, or a partition without a delivered message, looks
     /// up the stored offset before the writes. After a write with an unknown outcome, a position
     /// that names no offset moves to it, so the next read skips no message, and the close puts
@@ -1702,6 +2175,16 @@ const fn unknown_outcome(error: &IggyError) -> Option<Option<u64>> {
         IggyError::OperationUncertain(operation) => Some(Some(*operation)),
         IggyError::TransientNotCommitted => Some(None),
         _ => None,
+    }
+}
+
+const fn partition_of(mutation: OffsetMutation) -> Option<u32> {
+    match mutation {
+        OffsetMutation::Store { partition_id, .. } => Some(partition_id),
+        OffsetMutation::Delete { partition_id } => partition_id,
+        OffsetMutation::StorePosition(checkpoint) | OffsetMutation::DeletePosition(checkpoint) => {
+            Some(checkpoint.partition_id())
+        }
     }
 }
 

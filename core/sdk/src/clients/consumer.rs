@@ -1035,8 +1035,9 @@ impl IggyConsumer {
     /// - Under [`CommitPolicy::Auto`], the message that the stream yielded last counts under
     ///   [`CommitAfter::Processing`], and the latest counted position of each partition is
     ///   stored. The stores wait at most
-    ///   [`offset_drain_timeout`](crate::prelude::IggyConsumerBuilder::offset_drain_timeout),
-    ///   and a failure is logged.
+    ///   [`offset_drain_timeout`](crate::prelude::IggyConsumerBuilder::offset_drain_timeout).
+    ///   Any store left uncertain at that deadline is abandoned on the client so the partition is
+    ///   not left blocked, and a failure is logged and returned.
     /// - The reader closes with [`PartitionReader::close`]: with [`CommitPolicy::OnRead`] it
     ///   moves the offset back to the last message that the consumer yielded, and a group
     ///   member leaves its group, so the server gives its partitions to the remaining members
@@ -1049,9 +1050,10 @@ impl IggyConsumer {
     ///
     /// # Errors
     ///
-    /// The errors of [`PartitionReader::close`]: the first failed store of the `OnRead` close,
-    /// or else `PartitionLaneBlocked` for a partition that another call on the client left with
-    /// an unknown outcome. Explicitly abandon that operation on the client before starting a
+    /// Returns the first failed auto-commit drain store if one occurred, or the errors of
+    /// [`PartitionReader::close`]: the first failed store of the `OnRead` close, or else
+    /// `PartitionLaneBlocked` for a partition that another call on the client left with an
+    /// unknown outcome. Explicitly abandon that operation on the client before starting a
     /// replacement consumer. Group-leave failures are logged.
     pub async fn shutdown(&mut self) -> Result<(), IggyError> {
         if self.shutdown.swap(true, ORDERING) {
@@ -1079,21 +1081,19 @@ impl IggyConsumer {
             return Ok(());
         };
         // The stores go out while the member still owns its partitions, before the close leaves
-        // the group.
-        match time::timeout(self.offset_drain_timeout.get_duration(), reader.flush()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(
+        // the group. The drain deadline runs inside the flush so timed-out stores abandon their
+        // operations instead of leaving partition lanes blocked.
+        let drain_deadline = time::Instant::now() + self.offset_drain_timeout.get_duration();
+        let flush_result = reader.flush_until(drain_deadline).await;
+        if let Err(error) = &flush_result {
+            warn!(
                 "Failed to store the counted offsets of consumer: {}. {error}",
                 self.consumer_name
-            ),
-            Err(_) => warn!(
-                "Timed out storing the counted offsets of consumer: {} after {}.",
-                self.consumer_name, self.offset_drain_timeout
-            ),
+            );
         }
-        let result = reader.close().await;
+        let close_result = reader.close().await;
         info!("Consumer: {} has been shut down.", self.consumer_name);
-        result
+        flush_result.and(close_result)
     }
 
     /// Under `CommitAfter::Processing`, the message that the stream yielded last counts once the

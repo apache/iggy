@@ -18,6 +18,33 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn given_a_progress_read_when_retrying_before_freeze_should_keep_its_turn() {
+    let f = Fixture::new().await;
+    for code in [GET_CONSUMER_OFFSET_CODE, POLL_MESSAGES_CODE] {
+        let deadline = Instant::now() + TEST_BUDGET;
+        let mut read = Call::new(code, Bytes::new(), f.partition(None), deadline);
+        read.progress_poll = code == POLL_MESSAGES_CODE;
+        let context = ROUTE.context();
+        read.ticket = f.driver.ticket(&mut read, &context).await.ok();
+        assert!(read.ticket.is_some());
+        let mut store = Call::new(
+            STORE_CONSUMER_OFFSET_CODE,
+            Bytes::new(),
+            f.partition(None),
+            deadline,
+        );
+        let mut waiting = Box::pin(f.driver.ticket(&mut store, &context));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let mut retry = Box::pin(f.driver.ticket(&mut read, &context));
+        assert!(
+            futures::poll!(&mut retry).is_ready(),
+            "lost turn for {code}"
+        );
+        assert!(waiting.await.is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_first_polls_and_positions_when_sent_should_stamp_owner_0_or_the_poll_reply_owner() {
     let f = Fixture::new().await;
     let polled = PartitionContext {
@@ -385,6 +412,50 @@ async fn given_a_committing_poll_dropped_after_the_send_when_its_one_reply_arriv
             Err(IggyError::OperationNotRetained(op)),
             "{case}"
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_committing_poll_past_its_deadline_when_its_one_reply_arrives_should_open_its_partition()
+ {
+    let stored = PollMessagesResponseHeader {
+        partition_id: PARTITION_ID,
+        current_offset: 0,
+        messages_count: 0,
+        context: PartitionContext::default(),
+    }
+    .to_bytes()
+    .to_vec();
+    for (case, answer) in [
+        (
+            "cancel won",
+            Answer::Refuse(IggyError::TransientNotAccepted),
+        ),
+        ("store won", Answer::Body(stored)),
+    ] {
+        let f = Fixture::new().await;
+        f.cluster
+            .script(&endpoint(PRIMARY), POLL_MESSAGES_DEFERRED_CODE, [answer]);
+        f.cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+
+        let polled = f.call_to(POLL_MESSAGES_DEFERRED_CODE).await;
+
+        let op = f.cluster.received(POLL_MESSAGES_DEFERRED_CODE)[0]
+            .header
+            .request;
+        assert_eq!(polled, Err(IggyError::FetchProgressUncertain(op)), "{case}");
+        eventually("the cancel arrived", || {
+            f.cluster.count(CANCEL_DEFERRED_REQUEST_CODE) == 1
+        })
+        .await;
+        f.cluster.release(POLL_MESSAGES_DEFERRED_CODE);
+        eventually("the late reply settled the poll", || {
+            !f.driver.session.retains_operation(op)
+        })
+        .await;
+        f.call(STORE_CONSUMER_OFFSET_CODE, f.partition(None))
+            .await
+            .unwrap();
     }
 }
 

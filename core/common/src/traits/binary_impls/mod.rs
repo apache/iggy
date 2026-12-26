@@ -212,7 +212,23 @@ pub async fn logout_before_relogin<B: BinaryClient>(client: &B) -> Result<(), Ig
     if client.get_state().await == ClientState::Authenticated
         || client.session_identity().await.is_ok()
     {
-        users::logout(client, true).await?;
+        match users::logout(client, true).await {
+            Ok(()) => {}
+            Err(IggyError::Unauthenticated) => {
+                if client.session_identity().await.is_ok() {
+                    client.finish_sign_out(true).await?;
+                }
+                timeout_at(crate::binary_operation_deadline(), client.prepare_sign_in())
+                    .await
+                    .map_err(|_| IggyError::TransientNotAccepted)??;
+            }
+            Err(IggyError::TransientNotCommitted) if client.session_identity().await.is_err() => {
+                timeout_at(crate::binary_operation_deadline(), client.prepare_sign_in())
+                    .await
+                    .map_err(|_| IggyError::TransientNotAccepted)??;
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }

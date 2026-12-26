@@ -45,7 +45,7 @@ use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_common::IggyError;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{Instant, timeout_at};
 
@@ -157,24 +157,27 @@ struct FetchBlock {
 #[derive(Debug)]
 pub struct FetchSettlement {
     owner: Arc<SessionOwner>,
-    block: Arc<FetchBlock>,
+    block: Weak<FetchBlock>,
 }
 
 impl FetchSettlement {
     /// Every target keeps its block only when it is in `uncertain`.
     pub(crate) fn settle(self, uncertain: Vec<u32>) {
         let mut lanes = self.owner.lanes();
-        if self.block.settled.set(uncertain).is_err() {
+        let Some(block) = self.block.upgrade() else {
+            return;
+        };
+        if block.settled.set(uncertain).is_err() {
             return;
         }
-        let settled = self.block.settled.get().map_or(&[][..], Vec::as_slice);
+        let settled = block.settled.get().map_or(&[][..], Vec::as_slice);
         lanes.retain(|key, lane| {
             if let LaneKey::Progress { partition_id, .. } = key
                 && !settled.contains(partition_id)
                 && lane
                     .fetch_block
                     .as_ref()
-                    .is_some_and(|block| Arc::ptr_eq(block, &self.block))
+                    .is_some_and(|held| Arc::ptr_eq(held, &block))
             {
                 lane.fetch_block = None;
             }
@@ -541,6 +544,18 @@ impl LaneTicket {
         }
     }
 
+    /// Whether this ticket already holds the exact mutation and progress lanes
+    /// required by `key` and `progress`.
+    pub(crate) fn matches_lanes(&self, key: Option<LaneKey>, progress: &[LaneKey]) -> bool {
+        self.key == key
+            && self.progress.len() == progress.len()
+            && self
+                .progress
+                .iter()
+                .zip(progress)
+                .all(|(ticket, expected)| ticket.key == Some(*expected))
+    }
+
     /// Reserves client-wide capacity before allocating a request id. Reads and
     /// transient progress polls only use their ordinary link and lane bounds.
     pub(crate) async fn reserve(
@@ -588,7 +603,7 @@ impl LaneTicket {
     pub(crate) fn settlement(&self) -> Option<FetchSettlement> {
         self.fetch_block.as_ref().map(|block| FetchSettlement {
             owner: Arc::clone(&self.owner),
-            block: Arc::clone(block),
+            block: Arc::downgrade(block),
         })
     }
 
@@ -872,6 +887,34 @@ mod tests {
 
     fn lane_count(owner: &SessionOwner) -> usize {
         owner.lanes().len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_abandoned_fetch_when_the_reply_is_pending_should_free_the_only_slot() {
+        let owner = owner_with_limits(1, 4096);
+        let mut first = owner
+            .enter_progress_lanes(&[(PARTITION_ID, INCARNATION)], deadline())
+            .await
+            .unwrap();
+        first.reserve_fetch(deadline()).await.unwrap();
+        let frame = first
+            .freeze(
+                FETCH_MESSAGES_CODE,
+                Bytes::new(),
+                PartitionContext::default(),
+                None,
+            )
+            .unwrap();
+        *first.sent_flag() = true;
+        let late = first.settlement().unwrap();
+        drop(first);
+        owner.abandon(frame.header.request).unwrap();
+        let mut second = owner
+            .enter_progress_lanes(&[(OTHER_PARTITION_ID, INCARNATION)], deadline())
+            .await
+            .unwrap();
+        second.reserve_fetch(deadline()).await.unwrap();
+        late.settle(Vec::new());
     }
 
     #[tokio::test(start_paused = true)]

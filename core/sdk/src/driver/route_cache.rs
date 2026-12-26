@@ -19,10 +19,11 @@
 //! metadata primary, once [`ROUTE_IDLE_MAX`] passed since its own lookup and
 //! since its primary answered any request routed to it. A route goes stale
 //! after a refusal or a failure, and a stale route keeps its epoch and view as
-//! the lowest that its next lookup accepts. So a lookup never goes back to an
-//! older primary of the same partition history. A move starts a new epoch
-//! whose views can be lower than those of the sealed source, so routes of one
-//! history order by epoch, then by view.
+//! the lowest that its next lookup accepts while that partition stays in the
+//! cache (eviction past [`MAX_CACHED_ROUTES`] drops that floor, and the server's
+//! `NotPrimary` refusal still redirects to the current primary). A move starts
+//! a new epoch whose views can be lower than those of the sealed source, so
+//! routes of one history order by epoch, then by view.
 
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
@@ -128,11 +129,36 @@ pub struct RouteCache {
     refused: BTreeSet<RefusalKey>,
     /// When each replica last answered a request routed to it as a primary.
     answered: HashMap<u8, Instant>,
+    /// All `(stream_id, topic_id)` spellings currently holding a route for each topic incarnation,
+    /// so `partition_count` sees the newest usable count learned under any spelling of that topic.
+    incarnation_spellings: HashMap<u64, Vec<(Identifier, Identifier)>>,
     lookups: u64,
     refusals: u64,
 }
 
 impl RouteCache {
+    pub(super) fn observe_partition_count(&mut self, details: &iggy_common::TopicDetails) {
+        for partition in &details.partitions {
+            let context = partition.context;
+            let Some(aliases) = self.incarnation_spellings.get(&context.incarnation) else {
+                continue;
+            };
+            for (stream, topic) in aliases {
+                if let Some(entry) = self
+                    .streams
+                    .get_mut(stream)
+                    .and_then(|topics| topics.get_mut(topic))
+                    .and_then(|routes| routes.get_mut(&partition.id))
+                    && entry.cached.route.incarnation == context.incarnation
+                    && entry.cached.route.metadata_op <= context.metadata_op
+                    && entry.cached.route.partitions_count != details.partitions_count
+                {
+                    entry.stale = true;
+                }
+            }
+        }
+    }
+
     /// The partition count that the newest usable route of a topic names, unless all usable
     /// routes of the topic are idle for longer than [`ROUTE_IDLE_MAX`]. The topic can grow
     /// meanwhile, and the write that looks its idle route up would learn it only after its key
@@ -151,9 +177,36 @@ impl RouteCache {
         if !usable.clone().any(|entry| self.confirmed(entry)) {
             return None;
         }
-        usable
-            .max_by_key(|entry| (entry.cached.route.metadata_op, entry.lookup))
-            .map(|entry| entry.cached.route.partitions_count)
+        let newest = usable.max_by_key(|entry| (entry.cached.route.metadata_op, entry.lookup))?;
+        let incarnation = newest.cached.route.incarnation;
+        let mut best = (
+            newest.cached.route.metadata_op,
+            newest.lookup,
+            newest.cached.route.partitions_count,
+        );
+        if let Some(spellings) = self.incarnation_spellings.get(&incarnation) {
+            for (alias_stream, alias_topic) in spellings {
+                if alias_stream == stream_id && alias_topic == topic_id {
+                    continue;
+                }
+                let Some(routes) = self.topic(alias_stream, alias_topic) else {
+                    continue;
+                };
+                for entry in routes.values() {
+                    if entry.is_usable(fence, watermark)
+                        && entry.cached.route.incarnation == incarnation
+                        && (entry.cached.route.metadata_op, entry.lookup) > (best.0, best.1)
+                    {
+                        best = (
+                            entry.cached.route.metadata_op,
+                            entry.lookup,
+                            entry.cached.route.partitions_count,
+                        );
+                    }
+                }
+            }
+        }
+        Some(best.2)
     }
 
     /// [`Self::partition_count`] for one send, with the hash of its key if it has one.
@@ -290,6 +343,27 @@ impl RouteCache {
                 let _: bool = self.refused.remove(&index);
             }
             let _: Option<PartitionKey> = self.by_lookup.remove(&replaced.lookup);
+            if replaced.cached.route.incarnation != route.incarnation {
+                let still_present =
+                    self.topic(&key.stream_id, &key.topic_id)
+                        .is_some_and(|routes| {
+                            routes.values().any(|entry| {
+                                entry.cached.route.incarnation == replaced.cached.route.incarnation
+                            })
+                        });
+                if !still_present
+                    && let Some(spellings) = self
+                        .incarnation_spellings
+                        .get_mut(&replaced.cached.route.incarnation)
+                {
+                    spellings.retain(|(s, t)| s != &key.stream_id || t != &key.topic_id);
+                    if spellings.is_empty() {
+                        let _: Option<Vec<(Identifier, Identifier)>> = self
+                            .incarnation_spellings
+                            .remove(&replaced.cached.route.incarnation);
+                    }
+                }
+            }
         }
         if refused.is_some() {
             let _: bool = self
@@ -297,6 +371,16 @@ impl RouteCache {
                 .insert(((fence, route.incarnation, key.partition_id), self.lookups));
         }
         let _: Option<PartitionKey> = self.by_lookup.insert(self.lookups, key.clone());
+        let spellings = self
+            .incarnation_spellings
+            .entry(route.incarnation)
+            .or_default();
+        if !spellings
+            .iter()
+            .any(|(s, t)| s == &key.stream_id && t == &key.topic_id)
+        {
+            spellings.push((key.stream_id.clone(), key.topic_id.clone()));
+        }
         refused.is_none().then_some(route)
     }
 
@@ -454,10 +538,24 @@ impl RouteCache {
             return;
         };
         if let Some(routes) = topics.get_mut(&oldest.topic_id) {
-            if let Some(entry) = routes.remove(&oldest.partition_id)
-                && let Some(index) = entry.refusal_key(oldest.partition_id)
+            let mut removed_incarnation = None;
+            if let Some(entry) = routes.remove(&oldest.partition_id) {
+                removed_incarnation = Some(entry.cached.route.incarnation);
+                if let Some(index) = entry.refusal_key(oldest.partition_id) {
+                    let _: bool = self.refused.remove(&index);
+                }
+            }
+            if let Some(incarnation) = removed_incarnation
+                && !routes
+                    .values()
+                    .any(|entry| entry.cached.route.incarnation == incarnation)
+                && let Some(spellings) = self.incarnation_spellings.get_mut(&incarnation)
             {
-                let _: bool = self.refused.remove(&index);
+                spellings.retain(|(s, t)| s != &oldest.stream_id || t != &oldest.topic_id);
+                if spellings.is_empty() {
+                    let _: Option<Vec<(Identifier, Identifier)>> =
+                        self.incarnation_spellings.remove(&incarnation);
+                }
             }
             if routes.is_empty() {
                 let _: Option<TopicRoutes> = topics.remove(&oldest.topic_id);

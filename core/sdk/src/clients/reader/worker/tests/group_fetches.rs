@@ -163,6 +163,10 @@ async fn committing_member_retries_a_lost_fetch_until_the_partition_changes_owne
         retried,
         "`Next` would start after the batches that the server may have committed"
     );
+    worker.flush_errors();
+    let lost = next_error(&mut receiver);
+    assert_eq!(lost.partition_id, Some(1));
+    assert_eq!(lost.error, IggyError::FetchProgressUncertain(OPERATION));
 
     assert!(worker.apply(grouped(&worker, SESSION, VERSION + 2, Vec::new())));
     assert!(worker.apply(grouped(&worker, SESSION, VERSION + 3, vec![vec![0]])));
@@ -172,7 +176,10 @@ async fn committing_member_retries_a_lost_fetch_until_the_partition_changes_owne
         "a partition that moved away and back resolves its position again"
     );
     worker.flush_errors();
-    assert!(receiver.is_empty(), "a moved partition reports nothing");
+    assert!(
+        receiver.is_empty(),
+        "a moved partition without an unresolved lost read reports nothing"
+    );
 }
 
 #[tokio::test(start_paused = true)]

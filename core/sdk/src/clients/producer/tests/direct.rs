@@ -1,0 +1,251 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Direct producer regression tests for encryption, linger timing, and idempotent send errors.
+
+use super::*;
+use crate::clients::ORDERING;
+
+#[tokio::test(start_paused = true)]
+async fn given_an_encrypting_inner_client_when_a_multi_chunk_direct_send_fails_should_return_all_failed_messages_encrypted_once()
+ {
+    for second_answer in [Answer::Refuse(IggyError::Unauthorized), Answer::Silence] {
+        let cluster = FakeCluster::new(1);
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+            incarnation: 7,
+            configuration_epoch: 0,
+            metadata_op: 11,
+            view: 0,
+            partitions_count: 1,
+            primary_replica: 0,
+        });
+        let tcp = TcpClient::from_links(connected(&cluster, 1).await);
+        let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+            Aes256GcmEncryptor::new(&[7; 32]).unwrap(),
+        ));
+        let inner = IggyClient::builder()
+            .with_client(ClientWrapper::Tcp(tcp))
+            .with_encryptor(Arc::clone(&encryptor))
+            .build()
+            .unwrap();
+        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Iggy(inner)), 1);
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [confirmation(0), second_answer],
+        );
+
+        let Err(IggyError::ProducerSendFailed {
+            failed, committed, ..
+        }) = producer
+            .send(vec![message(b"m1"), message(b"m2"), message(b"m3")])
+            .await
+        else {
+            panic!("the second chunk must fail");
+        };
+
+        assert_eq!(committed.len(), 1);
+        assert_eq!(failed.len(), 2);
+        let decrypted: Vec<Vec<u8>> = failed
+            .iter()
+            .map(|msg| {
+                encryptor
+                    .decrypt(&msg.payload)
+                    .expect("every failed message must be encrypted exactly once")
+            })
+            .collect();
+        assert_eq!(decrypted, vec![b"m2".to_vec(), b"m3".to_vec()]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_last_sent_at_ahead_of_now_when_lingering_should_wait_the_full_linger_time() {
+    const LINGER: Duration = Duration::from_millis(500);
+    let (cluster, plain) = connected_producer().await;
+    let producer = IggyProducerBuilder::new(
+        plain.core.client.clone(),
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioning(Partitioning::partition_id(0))
+    .direct(
+        DirectConfig::builder()
+            .batch_length(1)
+            .linger_time(IggyDuration::new(LINGER))
+            .build(),
+    )
+    .build();
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [confirmation(0), confirmation(1)],
+    );
+    // Simulate a previous send timestamp far ahead of the current reading.
+    producer.core.last_sent_at.store(u64::MAX / 2, ORDERING);
+    let started = Instant::now();
+
+    producer.send(vec![message(b"first")]).await.unwrap();
+
+    assert!(
+        started.elapsed() >= LINGER,
+        "expected full linger wait, elapsed={:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_resend_refused_after_abandon_should_report_transient_not_committed() {
+    let (cluster, plain) = connected_producer().await;
+    let producer_under_test =
+        idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [
+            Answer::Silence,
+            Answer::Refuse(IggyError::ProducerEpochFenced),
+        ],
+    );
+
+    let Err(IggyError::ProducerSendFailed {
+        cause, uncertain, ..
+    }) = producer_under_test.send(vec![message(b"1")]).await
+    else {
+        panic!("the resend must fail");
+    };
+
+    assert_eq!(*cause, IggyError::TransientNotCommitted);
+    assert_eq!(uncertain, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_two_producers_when_idempotent_resend_hits_other_blocker_should_report_lane_blocked()
+{
+    let (cluster, plain) = connected_producer().await;
+    let idempotent = Arc::new(idempotent_producer(
+        plain.core.client.clone(),
+        Partitioning::partition_id(0),
+    ));
+    let other = Arc::new(producer_on(plain.core.client.clone()));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [Answer::Silence, Answer::Silence],
+    );
+
+    // First send from idempotent producer times out and abandons op1;
+    // while its resend is about to run, hold nothing and let `other` seize the lane first.
+    let first = tokio::spawn({
+        let idempotent = Arc::clone(&idempotent);
+        async move { idempotent.send(vec![message(b"idem")]).await }
+    });
+    eventually("first idempotent attempt sent", || {
+        cluster.count(SEND_MESSAGES_CODE) == 1
+    })
+    .await;
+    let op1 = cluster.received(SEND_MESSAGES_CODE)[0].header.request;
+    // Start `other` while op1 still blocks partition 0; `other` fails with LaneBlocked(op1)
+    // unless `other` runs right after op1 is abandoned. Hold `SEND_MESSAGES_CODE` so `other`
+    // grabs the lane after `idempotent` abandons op1 and before `idempotent`'s resend enters it.
+    let second = tokio::spawn({
+        let other = Arc::clone(&other);
+        async move {
+            loop {
+                match other.send(vec![message(b"other")]).await {
+                    Err(IggyError::ProducerSendFailed { cause, .. })
+                        if *cause == IggyError::LaneBlocked(op1) =>
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    result => return result,
+                }
+            }
+        }
+    });
+
+    let result = first.await.unwrap();
+    let other_result = second.await.unwrap();
+    let Err(IggyError::ProducerSendFailed {
+        cause: other_cause, ..
+    }) = other_result
+    else {
+        panic!("other producer must also end uncertain: {other_result:?}");
+    };
+    let IggyError::OperationUncertain(other_op) = *other_cause else {
+        panic!("expected other producer to leave OperationUncertain: {other_cause:?}");
+    };
+    let Err(IggyError::ProducerSendFailed {
+        cause, uncertain, ..
+    }) = result
+    else {
+        panic!("idempotent send must fail: {result:?}");
+    };
+    assert_eq!(*cause, IggyError::LaneBlocked(other_op));
+    assert_eq!(uncertain, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_producer_at_epoch_max_when_its_id_is_cleared_before_send_should_fetch_a_new_id()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster
+        .route
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .partitions_count = 2;
+    let producer_under_test =
+        idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+    let idempotence = producer_under_test.core.idempotence.as_ref().unwrap();
+    let topic_producer =
+        idempotence.topic_producer(producer_under_test.stream(), producer_under_test.topic());
+    topic_producer.set_producer_id(42);
+    // Advance to EPOCH_MAX so the next unwritten drop clears producer_id to None.
+    let seq_lock = topic_producer.sequence(0);
+    {
+        let mut seq = seq_lock.lock().await;
+        for _ in 0..BatchProducer::EPOCH_MAX {
+            let p = idempotence
+                .next_producer(&topic_producer, &mut seq)
+                .unwrap();
+            topic_producer.next_epoch(p);
+        }
+    }
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [Answer::Refuse(IggyError::ProducerUnknown), confirmation(0)],
+    );
+    // Sending at EPOCH_MAX gets ProducerUnknown -> next_epoch clears producer_id -> fetches a
+    // fresh producer_id and succeeds.
+    producer_under_test
+        .send(vec![message(b"at-max")])
+        .await
+        .unwrap();
+
+    let sent = sent_producers(&cluster);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], producer(42, BatchProducer::EPOCH_MAX, 0));
+    assert_ne!(sent[1].producer_id(), 42);
+    assert_eq!(sent[1].epoch(), 0);
+    assert_eq!(sent[1].base_sequence(), 0);
+}

@@ -48,7 +48,8 @@ pub trait Client:
     + Debug
 {
     /// Connect to the server. Depending on the selected transport and provided configuration it might also perform authentication, retry logic etc.
-    /// If the client is already connected, it will do nothing.
+    /// A connected binary client retries a temporary automatic sign-in failure.
+    /// A repeated connect on the live link after logout leaves the client signed out.
     async fn connect(&self) -> Result<(), IggyError>;
 
     /// Disconnect from the server. Repeated calls are safe.
@@ -97,8 +98,8 @@ pub trait Client:
     /// a later denial without committed-result proof cannot settle an earlier send.
     /// TCP, QUIC and WebSocket support recovery; HTTP returns `FeatureUnavailable`.
     /// A retained committing fetch instead returns `FetchProgressUncertain(op)`
-    /// without I/O. It has no replayable receipt and remains blocked until
-    /// [`Self::abandon_operation`] explicitly accepts its unknown outcome.
+    /// without I/O. A definitive late binary reply releases the block.
+    /// Otherwise [`Self::abandon_operation`] accepts the unknown outcome and releases it.
     ///
     /// The client keeps the proved outcomes of its last
     /// [`max_operations`](crate::PendingOperationsConfig::max_operations) replays,

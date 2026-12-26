@@ -92,7 +92,7 @@ impl Reply {
     }
 
     /// A body that is not the server's, as a proxy in front of it renders.
-    pub(super) fn text(status: u16, body: &str) -> Self {
+    pub(crate) fn text(status: u16, body: &str) -> Self {
         Self {
             body: body.to_owned(),
             ..Self::empty(status)
@@ -163,7 +163,7 @@ impl Reply {
     }
 
     /// This answer with its body held back after the head, so the client waits for it.
-    pub(super) fn stalled_body(self) -> Self {
+    pub(crate) fn stalled_body(self) -> Self {
         Self {
             cut: true,
             stall: true,

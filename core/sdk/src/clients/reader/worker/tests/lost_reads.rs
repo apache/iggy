@@ -17,6 +17,65 @@
 
 use super::*;
 
+#[tokio::test]
+async fn given_an_initial_offset_without_context_when_a_lost_read_leaves_should_name_the_offset() {
+    for leave_first in [true, false] {
+        let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
+        assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+        let sent = PollingStrategy::offset(17);
+        worker.set_position(0, sent);
+        let completed = reply(
+            &worker,
+            1,
+            vec![(0, sent, worker.generation(0))],
+            Err(IggyError::FetchProgressUncertain(OPERATION)),
+        );
+        if leave_first {
+            assert!(worker.apply(grouped(&worker, SESSION, VERSION + 1, vec![])));
+        }
+        worker.complete(completed);
+        if !leave_first {
+            assert!(worker.apply(grouped(&worker, SESSION, VERSION + 1, vec![])));
+        }
+        worker.flush_errors();
+        let error = next_error(&mut receiver);
+        assert_eq!(error.error, IggyError::FetchProgressUncertain(OPERATION));
+        assert_eq!(error.offset, Some(17));
+    }
+}
+
+#[tokio::test]
+async fn given_an_unseen_reassignment_when_a_store_detects_progress_should_resume_the_worker() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let (mut worker, _receiver) = worker_of(builder_on(client, group()));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    worker.set_position(0, continuation_at(0, 5, EARLIER_OWNER));
+    let progress = Arc::clone(&worker.shared.progress);
+    progress.observe_batch_start(0, 0);
+    let old = worker.generation(0);
+    let checkpoint = Checkpoint::stamped(0, 4, EARLIER_OWNER, Some(progress.stamp(old)));
+    cluster.install_owner(NEW_OWNER);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], NEW_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(150))],
+    );
+    assert!(matches!(
+        progress.commit(checkpoint).await,
+        Err(IggyError::ConsumerGroupPartitionNotOwned(..))
+    ));
+    assert_ne!(progress.generation(0), Some(old));
+    worker.apply_seeks();
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    assert_eq!(Some(worker.generation(0)), progress.generation(0));
+    assert_eq!(worker.position(0), PollingStrategy::next());
+}
+
 /// The owner of the reads before a session change.
 const EARLIER_OWNER: PartitionContext = PartitionContext {
     owner_generation: 7,
@@ -189,13 +248,18 @@ async fn given_a_lost_read_when_a_later_committing_read_returns_the_expected_off
 }
 
 #[tokio::test]
-async fn given_a_lost_read_of_an_earlier_session_when_closing_before_a_new_read_should_rewind_under_no_owner()
+async fn given_a_lost_read_of_an_earlier_session_when_closing_before_a_new_read_should_rewind_under_the_installed_owner()
  {
     let (client, cluster) = connect_to_one_replica().await;
     let (mut worker, _receiver) = worker_of(committing(builder_on(client, group())));
     read_under_the_earlier_owner(&mut worker);
     lose_the_next_read(&mut worker);
     assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], NEW_OWNER)],
+    );
 
     worker
         .shared
@@ -207,18 +271,19 @@ async fn given_a_lost_read_of_an_earlier_session_when_closing_before_a_new_read_
     assert_eq!(stored_offsets(&cluster), [4]);
     assert_eq!(
         stored_owners(&cluster),
-        [0],
-        "the server installed the owner again in the new session"
+        [NEW_OWNER.owner_generation],
+        "the close probes the installed owner and stores under it rather than owner 0"
     );
 }
 
 #[tokio::test]
-async fn given_a_lost_read_of_an_earlier_session_when_a_new_read_follows_should_name_no_stale_owner_and_still_rewind()
+async fn given_a_lost_read_of_an_earlier_session_when_a_new_read_follows_should_report_the_gap_without_catch_up()
  {
     for owner_changes_again in [false, true] {
-        let (client, cluster) = connect_to_one_replica().await;
-        let (mut worker, _receiver) = worker_of(committing(builder_on(client, group())));
+        let (client, _cluster) = connect_to_one_replica().await;
+        let (mut worker, mut receiver) = worker_of(committing(builder_on(client, group())));
         read_under_the_earlier_owner(&mut worker);
+        let _: Vec<PolledMessages> = next_batches(&mut receiver);
         lose_the_next_read(&mut worker);
         assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
         let read = worker.position(0);
@@ -240,50 +305,45 @@ async fn given_a_lost_read_of_an_earlier_session_when_a_new_read_follows_should_
             Ok(sections(&[section])),
         );
         worker.complete(completed);
+        worker.flush_errors();
         assert_eq!(
             worker.catching_up(0),
-            Some(9),
-            "the read of the new session reads the skipped offsets again"
+            None,
+            "the read under a new owner does not re-read offsets another member may have processed"
         );
-        let mut owner = NEW_OWNER;
+        assert_eq!(offsets(&next_batches(&mut receiver)[0]), [8, 9]);
+        let err = next_error(&mut receiver);
+        assert_eq!(err.partition_id, Some(0));
+        assert_eq!(err.lost, Some(5..=7));
+
         if owner_changes_again {
             // A second session change, or a move away and back, installed the owner again,
-            // so the server refuses the catch-up read.
+            // so the server refuses the next read.
             worker.refuse(&[0], IggyError::ConsumerGroupPartitionNotOwned(1, 0));
-            owner.owner_generation = 0;
             assert_eq!(
                 worker.position(0).context(),
-                Some(owner),
+                Some(PartitionContext {
+                    owner_generation: 0,
+                    ..NEW_OWNER
+                }),
                 "the next read names no owner that the refusal made stale"
             );
         }
-        worker
-            .shared
-            .progress
-            .rewind(Vec::new(), None)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            stored_offsets(&cluster),
-            [4],
-            "owner changes again: {owner_changes_again}: the lost read still moves the offset back"
-        );
-        assert_eq!(
-            stored_owners(&cluster),
-            [owner.owner_generation],
-            "owner changes again: {owner_changes_again}"
-        );
     }
 }
 
 #[tokio::test]
-async fn given_a_queued_batch_of_an_earlier_session_when_closing_should_rewind_before_it_under_no_owner()
+async fn given_a_queued_batch_of_an_earlier_session_when_closing_should_rewind_before_it_under_the_installed_owner()
  {
     let (client, cluster) = connect_to_one_replica().await;
     let (mut worker, mut receiver) = worker_of(committing(builder_on(client, group())));
     read_under_the_earlier_owner(&mut worker);
     assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], NEW_OWNER)],
+    );
 
     worker
         .shared
@@ -293,7 +353,7 @@ async fn given_a_queued_batch_of_an_earlier_session_when_closing_should_rewind_b
         .unwrap();
 
     assert_eq!(stored_offsets(&cluster), [2]);
-    assert_eq!(stored_owners(&cluster), [0]);
+    assert_eq!(stored_owners(&cluster), [NEW_OWNER.owner_generation]);
 }
 
 #[tokio::test]
@@ -319,6 +379,11 @@ async fn given_a_lost_read_when_the_next_read_is_not_owned_should_keep_its_rewin
         ),
         "the server can have installed the owner again"
     );
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], NEW_OWNER)],
+    );
     worker
         .shared
         .progress
@@ -326,6 +391,7 @@ async fn given_a_lost_read_when_the_next_read_is_not_owned_should_keep_its_rewin
         .await
         .unwrap();
     assert_eq!(stored_offsets(&cluster), [4]);
+    assert_eq!(stored_owners(&cluster), [NEW_OWNER.owner_generation]);
 }
 
 #[tokio::test]
@@ -581,4 +647,88 @@ async fn given_a_fetch_section_refused_for_its_byte_limit_when_scheduled_should_
             "on_read {on_read}: the other partitions of the group read beside the record"
         );
     }
+}
+
+#[tokio::test]
+async fn given_a_lost_committing_read_when_partition_leaves_before_or_after_timeout_should_report_fetch_progress_uncertain()
+ {
+    // Case 1: partition leaves after the committing read timed out (entry already in lost_operations).
+    {
+        let (client, _cluster) = connect_to_one_replica().await;
+        let (mut worker, mut receiver) = worker_of(committing(builder_on(client, group())));
+        read_under_the_earlier_owner(&mut worker);
+        let _: Vec<PolledMessages> = next_batches(&mut receiver);
+        let targets = vec![(0, worker.position(0), worker.generation(0))];
+        let completed = reply(
+            &worker,
+            1,
+            targets,
+            Err(IggyError::FetchProgressUncertain(OPERATION)),
+        );
+        worker.complete(completed);
+        assert!(worker.apply(grouped(&worker, SESSION, VERSION + 1, vec![])));
+        worker.flush_errors();
+
+        let err = next_error(&mut receiver);
+        assert_eq!(err.partition_id, Some(0));
+        assert_eq!(err.error, IggyError::FetchProgressUncertain(OPERATION));
+        assert_eq!(err.offset, Some(5));
+    }
+
+    // Case 2: partition leaves while the committing read is still in flight, then the read fails.
+    {
+        let (client, _cluster) = connect_to_one_replica().await;
+        let (mut worker, mut receiver) = worker_of(committing(builder_on(client, group())));
+        read_under_the_earlier_owner(&mut worker);
+        let _: Vec<PolledMessages> = next_batches(&mut receiver);
+        let sent = worker.position(0);
+        let generation = worker.generation(0);
+        let completed = reply(
+            &worker,
+            1,
+            vec![(0, sent, generation)],
+            Err(IggyError::FetchProgressUncertain(OPERATION)),
+        );
+        assert!(worker.apply(grouped(&worker, SESSION, VERSION + 1, vec![])));
+        worker.complete(completed);
+        worker.flush_errors();
+
+        let err = next_error(&mut receiver);
+        assert_eq!(err.partition_id, Some(0));
+        assert_eq!(err.error, IggyError::FetchProgressUncertain(OPERATION));
+        assert_eq!(err.offset, Some(5));
+    }
+}
+
+#[tokio::test]
+async fn given_a_lost_read_when_next_read_has_a_new_owner_and_skips_offsets_should_not_redeliver_skipped_range()
+ {
+    let (client, _cluster) = connect_to_one_replica().await;
+    let (mut worker, mut receiver) = worker_of(committing(builder_on(client, group())));
+    read_under_the_earlier_owner(&mut worker);
+    let _: Vec<PolledMessages> = next_batches(&mut receiver);
+    lose_the_next_read(&mut worker);
+    worker.refuse(&[0], IggyError::ConsumerGroupPartitionNotOwned(1, 0));
+    let read = worker.position(0);
+
+    let mut section = served(0, &[8, 9], 10);
+    section.0.context = NEW_OWNER;
+    let completed = reply(
+        &worker,
+        2,
+        vec![(0, read, worker.generation(0))],
+        Ok(sections(&[section])),
+    );
+    worker.complete(completed);
+    worker.flush_errors();
+
+    assert_eq!(
+        worker.catching_up(0),
+        None,
+        "must not re-read offsets another member may have processed under a new owner"
+    );
+    assert_eq!(offsets(&next_batches(&mut receiver)[0]), [8, 9]);
+    let err = next_error(&mut receiver);
+    assert_eq!(err.partition_id, Some(0));
+    assert_eq!(err.lost, Some(5..=7));
 }

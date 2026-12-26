@@ -41,6 +41,7 @@ struct LiveTopics {
     by_kinds: HashMap<(IdKind, IdKind), HashMap<Destination, Weak<Destination>>>,
     len: usize,
     prune_at: usize,
+    next_generation: u64,
 }
 
 /// What the server told about the topics of some names, `None` for a name without a topic.
@@ -152,10 +153,25 @@ impl TopicOrders {
     /// The order of `name`, once `identities` tells every name apart that could mean its topic.
     fn claim(&self, name: &Destination, identities: &Identities) -> Claim {
         let mut live = self.live();
-        if let Some(order) = live.order(name) {
-            return Claim::Order(order);
-        }
+        let existing = live.order(name);
         let own = identities.get(name).copied();
+        if let Some(order) = &existing {
+            let alias = live.other_kinds(name).find_map(|(other, other_order)| {
+                (may_mean_one_topic(name, other) && other_order.as_ptr() == Arc::as_ptr(order))
+                    .then_some(other)
+            });
+            let Some(alias) = alias else {
+                return Claim::Order(Arc::clone(order));
+            };
+            if identities.is_empty() {
+                return Claim::Ask(vec![alias.clone(), name.clone()]);
+            }
+            if let Some(Some(identity)) = own
+                && identities.get(alias) == Some(&Some(identity))
+            {
+                return Claim::Order(Arc::clone(order));
+            }
+        }
         let mut ask = Vec::new();
         let mut undecided = false;
         let mut same_topic = None;
@@ -186,7 +202,14 @@ impl TopicOrders {
             }
             return Claim::Ask(ask);
         }
-        let order = same_topic.unwrap_or_else(|| Arc::new(name.clone()));
+        let order = same_topic.unwrap_or_else(|| {
+            let mut fresh = name.clone();
+            if existing.is_some() {
+                live.next_generation = live.next_generation.saturating_add(1);
+                fresh.generation = live.next_generation;
+            }
+            Arc::new(fresh)
+        });
         live.insert(name.clone(), &order);
         drop(live);
         Claim::Order(order)
@@ -265,10 +288,7 @@ mod tests {
     use super::*;
 
     fn name(stream: &Identifier, topic: &Identifier) -> Destination {
-        Destination {
-            stream: Arc::new(stream.clone()),
-            topic: Arc::new(topic.clone()),
-        }
+        Destination::new(Arc::new(stream.clone()), Arc::new(topic.clone()))
     }
 
     fn named(value: &str) -> Identifier {
@@ -330,19 +350,41 @@ mod tests {
     }
 
     #[test]
+    fn given_a_shared_order_when_rechecking_should_ask_only_for_the_shared_aliases() {
+        let orders = TopicOrders::default();
+        let by_name = name(&named("stream"), &named("topic"));
+        let by_number = name(&named("stream"), &numeric(1));
+        let other = name(&named("stream"), &numeric(2));
+        let _first = order(orders.claim(&by_number, &Identities::new()));
+        let _other = order(orders.claim(&other, &Identities::new()));
+        let same = Some(TopicIdentity::Incarnation(7));
+        let identities = Identities::from([(by_name.clone(), same), (by_number.clone(), same)]);
+        let _shared = order(orders.claim(&by_name, &identities));
+        assert_eq!(
+            asked(orders.claim(&by_name, &Identities::new())),
+            [by_number, by_name]
+        );
+    }
+
+    #[test]
     fn given_names_of_one_topic_when_both_are_known_should_share_one_order() {
         let orders = TopicOrders::default();
         let by_name = name(&named("stream"), &named("topic"));
         let by_number = name(&numeric(1), &numeric(1));
         let live = order(orders.claim(&by_name, &Identities::new()));
         let one_topic = Some(TopicIdentity::Incarnation(7));
-        let identities = Identities::from([(by_name, one_topic), (by_number.clone(), one_topic)]);
+        let identities =
+            Identities::from([(by_name.clone(), one_topic), (by_number.clone(), one_topic)]);
 
         let shared = order(orders.claim(&by_number, &identities));
 
         assert!(Arc::ptr_eq(&shared, &live));
+        assert_eq!(
+            asked(orders.claim(&by_number, &Identities::new())),
+            [by_name, by_number.clone()]
+        );
         assert!(Arc::ptr_eq(
-            &order(orders.claim(&by_number, &Identities::new())),
+            &order(orders.claim(&by_number, &identities)),
             &live
         ));
     }

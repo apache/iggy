@@ -44,16 +44,14 @@ macro_rules! impl_binary_client {
             }
 
             async fn disconnect(&self) -> Result<(), iggy_common::IggyError> {
-                self.driver.session().forget();
-                let result = self.driver.session().reset().map(|_| ());
+                let result = self.driver.session().forget_and_reset();
                 self.driver.links().disconnect();
                 result
             }
 
             async fn shutdown(&self) -> Result<(), iggy_common::IggyError> {
                 self.driver.links().shutdown().await;
-                self.driver.session().forget();
-                self.driver.session().reset().map(|_| ())
+                self.driver.session().forget_and_reset()
             }
 
             async fn subscribe_events(

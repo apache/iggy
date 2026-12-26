@@ -41,7 +41,9 @@ The Rust automatic policy defaults to every 10,000 messages or five seconds, whi
 
 ## Cancellation and uncertain results
 
-Cancellation removes a parked request when the server receives it. If a committing poll loses its reply, the client cannot assume that its offset stayed unchanged. SDK recovery tracks the uncertain operation and blocks conflicting work until the application resolves or abandons it. Abandoning permits later work but does not undo an offset that already committed.
+Cancellation removes a parked request when the server receives it. A committing poll can still have stored an offset. On TCP, WebSocket and QUIC, a definitive late reply releases the block even after the caller times out. The poll has no replayable result. If the outcome stays unknown, `abandon_operation` lets other work proceed without undoing a committed offset.
+
+If a consumer group rebalance revokes a partition before an unresolved `OnRead` read finishes or is caught up, the reader reports `FetchProgressUncertain` for that partition with the first potentially missing offset when known. If the partition returns under a new owner number and the next read skips offsets after a lost read, the reader reports the skipped range in `ReadError::lost` instead of re-reading offsets that another member may have processed.
 
 ## HTTP reads
 

@@ -45,6 +45,9 @@ pub struct QuicLink {
     no_session_eviction: AtomicBool,
     /// A longer reply fails its request.
     response_buffer_size: usize,
+    /// Captured at link startup so `ReplyStream::drop` can spawn cancel and
+    /// late settlement even when dropped outside a Tokio runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 impl QuicLink {
@@ -56,11 +59,12 @@ impl QuicLink {
         self.connection.remote_address()
     }
 
-    pub(crate) const fn new(connection: Connection, response_buffer_size: usize) -> Self {
+    pub(crate) fn new(connection: Connection, response_buffer_size: usize) -> Self {
         Self {
             connection,
             no_session_eviction: AtomicBool::new(false),
             response_buffer_size,
+            runtime: tokio::runtime::Handle::current(),
         }
     }
 
@@ -98,6 +102,7 @@ impl QuicLink {
         let (cancel, late) = cancellation.zip(late).unzip();
         let mut reading = ReplyStream {
             connection: self.connection.clone(),
+            runtime: self.runtime.clone(),
             request,
             reply: Some(Box::pin(async move {
                 recv_stream.read_to_end(response_limit).await
@@ -135,7 +140,9 @@ impl QuicLink {
             reply.await
         })
         .await;
-        reading.late = None;
+        if read.is_ok() {
+            reading.late = None;
+        }
         let received = match read {
             Ok(Ok(received)) => received,
             Ok(Err(error)) => {
@@ -254,6 +261,7 @@ impl QuicLink {
 /// reply of this stream to the callback.
 struct ReplyStream {
     connection: Connection,
+    runtime: tokio::runtime::Handle,
     request: u64,
     reply: Option<BoxFuture<'static, Result<Vec<u8>, ReadToEndError>>>,
     cancel: Option<RequestHeader>,
@@ -268,7 +276,7 @@ impl Drop for ReplyStream {
         let connection = self.connection.clone();
         let request = self.request;
         let cancel = self.cancel.take();
-        drop(tokio::spawn(async move {
+        drop(self.runtime.spawn(async move {
             if let Some(cancel) = cancel
                 && let Err(error) = send_cancel(&connection, &cancel).await
             {
@@ -454,6 +462,78 @@ mod tests {
 
         assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
         assert_eq!((cancel.request, cancel.session), (1, BOUND_SESSION));
+        assert_eq!(settled.unwrap().body[..], *b"stored");
+    }
+
+    #[tokio::test]
+    async fn given_a_committing_deferred_request_past_its_deadline_when_its_reply_arrives_should_cancel_and_settle()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut left = false;
+        let (result, (stream, header)) = tokio::join!(
+            link.send_settled(
+                frame,
+                Instant::now() + LOST_REPLY_BUDGET,
+                &mut left,
+                Some(late)
+            ),
+            peer.read_request()
+        );
+        assert_eq!(header.request, 1);
+        assert_eq!(result.unwrap_err(), IggyError::Disconnected);
+
+        let (_, cancel) = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        answer(stream, &reply(1, b"stored")).await;
+        let settled = timeout(TEST_BUDGET, late_reply).await.unwrap().unwrap();
+
+        assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
+        assert_eq!((cancel.request, cancel.session), (1, BOUND_SESSION));
+        assert_eq!(settled.unwrap().body[..], *b"stored");
+    }
+
+    #[tokio::test]
+    async fn given_a_committing_deferred_request_when_dropped_outside_a_runtime_should_cancel_and_settle_without_panicking()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Arc::new(Link::Quic(link));
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut sent = Box::pin({
+            let link = Arc::clone(&link);
+            async move {
+                let mut left = false;
+                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late))
+                    .await
+            }
+        });
+        let stream = tokio::select! {
+            result = &mut sent => panic!("no reply was sent: {result:?}"),
+            (stream, header) = peer.read_request() => {
+                assert_eq!(header.request, 1);
+                stream
+            }
+        };
+
+        std::thread::spawn(move || drop(sent))
+            .join()
+            .expect("dropping a QUIC ReplyStream outside a Tokio runtime must not panic");
+
+        let (_, cancel) = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        answer(stream, &reply(1, b"stored")).await;
+        let settled = timeout(TEST_BUDGET, late_reply).await.unwrap().unwrap();
+
+        assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
         assert_eq!(settled.unwrap().body[..], *b"stored");
     }
 

@@ -95,6 +95,25 @@ async fn given_one_endpoint_when_it_refuses_the_sign_in_until_its_deadline_shoul
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_one_endpoint_refusing_first_connect_when_connecting_again_should_sign_in() {
+    let cluster = FakeCluster::new(1);
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, refusals.take(REFUSALS));
+    let links = links(&cluster, &endpoint(0), policy());
+
+    assert_eq!(links.connect().await, Err(IggyError::TransientNotAccepted));
+    assert!(!links.shared.session.epoch().bound);
+    let registers_before = cluster.count(LOGIN_REGISTER_CODE);
+
+    cluster.unscript(&endpoint(0), LOGIN_REGISTER_CODE);
+    links.connect().await.unwrap();
+
+    assert!(cluster.count(LOGIN_REGISTER_CODE) > registers_before);
+    assert!(links.shared.session.epoch().bound);
+    assert_eq!(links.state(), ClientState::Authenticated);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_seed_endpoints_when_only_the_second_reaches_a_single_node_should_redial_the_second()
 {
     // A port map in front of the node, which advertises an address that the

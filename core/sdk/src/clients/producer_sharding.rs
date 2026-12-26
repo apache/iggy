@@ -148,6 +148,9 @@ impl Sizeable for ShardMessage {
 pub(crate) struct Destination {
     pub(crate) stream: Arc<Identifier>,
     pub(crate) topic: Arc<Identifier>,
+    /// Distinguishes a detached topic order from an earlier shared order that still holds
+    /// batches under the same spelling.
+    pub(crate) generation: u64,
 }
 
 impl Destination {
@@ -157,6 +160,7 @@ impl Destination {
         Self {
             stream: with_length(stream),
             topic: with_length(topic),
+            generation: 0,
         }
     }
 }
@@ -235,6 +239,7 @@ impl ShardMessageWithPermit {
     fn shares_request_with(&self, next: &Self) -> bool {
         self.lineage == next.lineage
             && self.transforms == next.transforms
+            && self.topic_order == next.topic_order
             && Shard::same_destination(&self.inner, &next.inner)
     }
 
@@ -304,8 +309,9 @@ impl ShardMessageWithPermit {
 ///   so later sends fail with [`IggyError::ProducerClosed`], drains what is still
 ///   queued, flushes once, waits for every write, then ends the loop. A send that races the
 ///   stop signal can be queued after that drain and is lost without an error.
-///   Dropping the [`ProducerDispatcher`] instead of shutting it down provides no completion
-///   guarantee and can lose buffered messages.
+///   Dropping the [`ProducerDispatcher`] instead of awaiting shutdown still flushes what the
+///   shard already buffered before the worker stops, without waiting for those writes in the
+///   caller.
 ///
 /// [`ProducerDispatcher`]: crate::clients::producer_dispatcher::ProducerDispatcher
 pub struct Shard {
@@ -380,6 +386,7 @@ impl Shard {
                                 buffer_bytes = 0;
                             }
                         } else {
+                            lanes.route(Self::merge_batches(&mut buffer));
                             lanes.finish().await;
                             break;
                         }
@@ -487,6 +494,16 @@ mod tests {
             .await
             .unwrap();
         ShardMessageWithPermit::new(message, Some(permit))
+    }
+
+    #[tokio::test]
+    async fn given_adjacent_batches_when_the_topic_order_changes_should_keep_both_batches() {
+        let budget = Arc::new(Semaphore::new(10_000));
+        let first = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
+        let mut next = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
+        Arc::make_mut(&mut next.topic_order).generation = 1;
+        let batches = Shard::merge_batches(&mut vec![first, next]);
+        assert_eq!(batches.len(), 2);
     }
 
     #[tokio::test]
@@ -907,5 +924,58 @@ mod tests {
 
         let result = shard.send(wrapped).await;
         assert!(matches!(result, Err(IggyError::BackgroundSendError)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_buffered_message_when_stop_and_sender_drop_together_should_write_it() {
+        for round in 0..32 {
+            let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let writes_seen = Arc::clone(&writes);
+            let mut mock = MockProducerCoreBackend::sequential();
+            mock.expect_send_internal().returning(move |_, _, _, _| {
+                writes_seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(no_confirmations()) })
+            });
+
+            let config = Arc::new(
+                BackgroundConfig::builder()
+                    .batch_length(10)
+                    .batch_size(0)
+                    .linger_time(IggyDuration::new_from_secs(60))
+                    .build(),
+            );
+            let (stop_tx, stop_rx) = broadcast::channel(1);
+            let shard = Shard::new(
+                Arc::new(mock),
+                config,
+                Arc::new(Semaphore::new(100)),
+                flume::unbounded().0,
+                stop_rx,
+            );
+            let message = ShardMessage {
+                stream: dummy_identifier(),
+                topic: dummy_identifier(),
+                messages: vec![dummy_message(1)],
+                partitioning: None,
+            };
+            shard
+                .send(ShardMessageWithPermit::new(message, None))
+                .await
+                .unwrap();
+            // Let the worker move the message into its linger buffer before closing both channels.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            stop_tx.send(()).unwrap();
+            let Shard { tx, handle, .. } = shard;
+            drop(tx);
+            handle.await.unwrap();
+
+            assert_eq!(
+                writes.load(Ordering::SeqCst),
+                1,
+                "round {round} dropped buffered messages when the sender closed alongside stop"
+            );
+        }
     }
 }
