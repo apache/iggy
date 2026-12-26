@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -57,44 +56,36 @@ impl RemoteSegments {
         }
 
         let source = (Rc::downgrade(&self.objects), self.layout.clone(), prefix);
-        let mut previous = if versions
+        if !versions
             .source
             .as_ref()
             .is_some_and(|(objects, layout, old)| {
                 Weak::ptr_eq(objects, &source.0) && *layout == source.1 && *old == prefix
-            }) {
-            std::mem::take(&mut versions.segments)
-        } else {
+            })
+        {
             versions.segments.clear();
-            HashMap::new()
-        };
+        }
         versions.source = Some(source);
+        let mut verified = 0;
         for record in segments {
-            if let Some((checked, version)) = previous.remove(&record.start_offset)
-                && checked == *record
+            if let Some((checked, version)) = versions.segments.get(&record.start_offset)
+                && checked == record
             {
-                // A final version pass is mandatory for cut. Checking the
-                // same pair here would queue it twice on every retry.
-                let matched = if for_cut {
-                    Ok(true)
-                } else {
-                    self.check_segment_version(prefix, &version, true).await
-                };
-                match matched {
-                    Ok(false) => {}
-                    matched => {
-                        let _old = versions
-                            .segments
-                            .insert(record.start_offset, (checked, version));
-                        if matched.is_err() {
-                            // A stalled HEAD did not invalidate later body proofs.
-                            versions.segments.extend(previous);
-                            return Some(record.start_offset);
-                        }
+                // Cut must check these same versions in its final pass.
+                if for_cut {
+                    verified += 1;
+                    continue;
+                }
+                match self.check_segment_version(prefix, version, true).await {
+                    Ok(true) => {
+                        verified += 1;
                         continue;
                     }
+                    Ok(false) => {}
+                    Err(_) => return Some(record.start_offset),
                 }
             }
+            let _invalidated = versions.segments.remove(&record.start_offset);
             let Some((log, index)) = self
                 .checked_segment_objects(prefix, record, SegmentVerification::Handover)
                 .await
@@ -109,7 +100,17 @@ impl RemoteSegments {
                 let _old = versions
                     .segments
                     .insert(record.start_offset, (*record, version));
+                verified += 1;
             }
+        }
+        if verified != versions.segments.len() {
+            // The evicted prefix is in start-offset order. Keep unaffected
+            // proofs across stalled checks and drop obsolete records here.
+            versions.segments.retain(|start, _| {
+                segments
+                    .binary_search_by_key(start, |record| record.start_offset)
+                    .is_ok()
+            });
         }
         None
     }

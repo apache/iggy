@@ -2567,6 +2567,19 @@ mod tests {
                 .await,
             Ok(())
         );
+
+        versions.segments.reserve(64);
+        let capacity = versions.segments.capacity();
+        assert_eq!(versions.segments.len(), 2);
+        assert_eq!(
+            remote
+                .check_handover(prefix, &[added], &mut versions, false)
+                .await,
+            None
+        );
+        assert!(versions.segments.contains_key(&added.start_offset));
+        assert!(!versions.segments.contains_key(&record.start_offset));
+        assert_eq!(versions.segments.capacity(), capacity);
     }
 
     #[compio::test]

@@ -140,16 +140,18 @@ impl HandoverStoreProbe {
         for_cut: bool,
     ) -> Result<(), PartitionStoreBlocker> {
         let records = self.records.as_deref().map_err(|error| *error)?;
-        if !records.is_empty() {
-            let (Some(remote), Some(prefix)) = (&self.remote, self.prefix) else {
-                return Err(PartitionStoreBlocker::UnverifiedRoot);
-            };
-            if let Some(start_offset) = remote
-                .check_handover(prefix, records, versions, for_cut)
-                .await
-            {
-                return Err(PartitionStoreBlocker::UnreadableSegment { start_offset });
-            }
+        if records.is_empty() {
+            *versions = HandoverVersions::default();
+            return Ok(());
+        }
+        let (Some(remote), Some(prefix)) = (&self.remote, self.prefix) else {
+            return Err(PartitionStoreBlocker::UnverifiedRoot);
+        };
+        if let Some(start_offset) = remote
+            .check_handover(prefix, records, versions, for_cut)
+            .await
+        {
+            return Err(PartitionStoreBlocker::UnreadableSegment { start_offset });
         }
         Ok(())
     }

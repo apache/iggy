@@ -159,7 +159,7 @@ struct CutStoreCheck {
     copy: PartitionIncarnation,
     view: u32,
     cut: GroupCut,
-    probe: HandoverStoreProbe,
+    probe: Rc<HandoverStoreProbe>,
     result: CutCheckReply,
     _scope: TierScope,
 }
@@ -404,6 +404,7 @@ impl Handovers {
         if !readiness_finished {
             return None;
         }
+        let current = Rc::new(current);
         let result = Rc::new(RefCell::new(None));
         let scope = TierScope::new();
         let token = scope.token();
@@ -413,7 +414,7 @@ impl Handovers {
                 copy,
                 view,
                 cut: *cut,
-                probe: current.clone(),
+                probe: Rc::clone(&current),
                 result: Rc::clone(&result),
                 _scope: scope,
             },
@@ -1837,7 +1838,7 @@ mod tests {
                 copy: partition.incarnation(),
                 view: partition.consensus().view(),
                 cut,
-                probe: partition.handover_store_probe(),
+                probe: Rc::new(partition.handover_store_probe()),
                 result: Rc::new(RefCell::new(Some((
                     completed,
                     Ok(expected),
