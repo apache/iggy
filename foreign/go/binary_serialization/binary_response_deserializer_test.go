@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -441,6 +442,508 @@ func TestMapClientInfo_MapsEachTransportCode(t *testing.T) {
 			}
 			if readBytes != len(payload) {
 				t.Errorf("read %d bytes, want %d", readBytes, len(payload))
+			}
+		})
+	}
+}
+
+func TestDeserializeLogInResponse(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.IdentityInfo
+		wantErr error
+	}
+
+	valid := binary.LittleEndian.AppendUint32(nil, 123)
+
+	tests := []testCase{
+		{
+			name:    "valid response",
+			payload: valid,
+			want: &iggcon.IdentityInfo{
+				UserId: 123,
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "nil response",
+			payload: nil,
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name:    "empty response",
+			payload: []byte{},
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "trailing bytes",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint16(buf, 123)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+	}
+
+	for cut := 1; cut < len(valid); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: valid[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeLogInResponse(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeLogInResponse(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeLogInResponse(%x) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeserializeOffset(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.ConsumerOffsetInfo
+		wantErr error
+	}
+
+	validOffsetPayload := func() []byte {
+		buf := binary.LittleEndian.AppendUint32(nil, 1)
+		buf = binary.LittleEndian.AppendUint64(buf, 200)
+		buf = binary.LittleEndian.AppendUint64(buf, 10)
+		return buf
+	}
+
+	validOffset := &iggcon.ConsumerOffsetInfo{PartitionId: 1, CurrentOffset: 200, StoredOffset: 10}
+
+	tests := []testCase{
+		{
+			name:    "trailing bytes",
+			payload: binary.LittleEndian.AppendUint16(validOffsetPayload(), 123),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name:    "valid offset",
+			payload: validOffsetPayload(),
+			want:    validOffset,
+			wantErr: nil,
+		},
+		{
+			name:    "nil payload",
+			payload: nil,
+			want:    nil,
+			wantErr: nil,
+		},
+		{
+			name:    "empty payload",
+			payload: []byte{},
+			want:    nil,
+			wantErr: nil,
+		},
+	}
+
+	valid := validOffsetPayload()
+
+	for cut := 1; cut < len(valid); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: valid[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeOffset(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeOffset(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeOffset(%x) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+func TestDeserializeConsumerGroup_Deserialization(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.ConsumerGroupDetails
+		wantErr error
+	}
+
+	appendName := func(buf []byte, name string) []byte {
+		buf = append(buf, byte(len(name)))
+		buf = append(buf, name...)
+		return buf
+	}
+
+	valid := func() []byte {
+		// consumer group
+		buf := binary.LittleEndian.AppendUint32(nil, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 3)
+		buf = binary.LittleEndian.AppendUint32(buf, 2)
+		buf = appendName(buf, "ValidGroup")
+
+		// members
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 2)
+		buf = binary.LittleEndian.AppendUint32(buf, 101)
+		buf = binary.LittleEndian.AppendUint32(buf, 102)
+
+		buf = binary.LittleEndian.AppendUint32(buf, 2)
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 201)
+
+		return buf
+	}()
+
+	tests := []testCase{
+		{
+			name: "valid group, members in order",
+			payload: func() []byte {
+				// consumer group
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 3)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = appendName(buf, "ValidGroup")
+
+				// members
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 201)
+
+				return buf
+			}(),
+			want: &iggcon.ConsumerGroupDetails{
+				ConsumerGroup: iggcon.ConsumerGroup{
+					Id:              1,
+					PartitionsCount: 3,
+					MembersCount:    2,
+					Name:            "ValidGroup",
+				},
+				Members: []iggcon.ConsumerGroupMember{
+					{
+						ID:              1,
+						PartitionsCount: 2,
+						Partitions:      []uint32{101, 102},
+					},
+					{
+						ID:              2,
+						PartitionsCount: 1,
+						Partitions:      []uint32{201},
+					},
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "valid group, members out of order",
+			payload: func() []byte {
+				// consumer group
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 6)
+				buf = binary.LittleEndian.AppendUint32(buf, 3)
+				buf = appendName(buf, "ValidGroup")
+				// members
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 201)
+
+				buf = binary.LittleEndian.AppendUint32(buf, 3)
+				buf = binary.LittleEndian.AppendUint32(buf, 3)
+				buf = binary.LittleEndian.AppendUint32(buf, 301)
+				buf = binary.LittleEndian.AppendUint32(buf, 302)
+				buf = binary.LittleEndian.AppendUint32(buf, 303)
+
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+
+				return buf
+			}(),
+			want: &iggcon.ConsumerGroupDetails{
+				ConsumerGroup: iggcon.ConsumerGroup{
+					Id:              1,
+					PartitionsCount: 6,
+					MembersCount:    3,
+					Name:            "ValidGroup",
+				},
+				Members: []iggcon.ConsumerGroupMember{
+					{
+						ID:              1,
+						PartitionsCount: 2,
+						Partitions:      []uint32{101, 102},
+					},
+					{
+						ID:              2,
+						PartitionsCount: 1,
+						Partitions:      []uint32{201},
+					},
+					{
+						ID:              3,
+						PartitionsCount: 3,
+						Partitions:      []uint32{301, 302, 303},
+					},
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "string length byte points past payload",
+			payload: func() []byte {
+				// consumer group
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = append(buf, ^uint8(0))
+				buf = append(buf, "ValidGroup"...)
+				// members
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 201)
+
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "group with empty members",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 0)
+				buf = appendName(buf, "EmptyMembers")
+
+				return buf
+			}(),
+			want: &iggcon.ConsumerGroupDetails{
+				ConsumerGroup: iggcon.ConsumerGroup{
+					Id:              1,
+					PartitionsCount: 1,
+					MembersCount:    0,
+					Name:            "EmptyMembers",
+				},
+				Members: []iggcon.ConsumerGroupMember{},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "fewer members than declared",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = appendName(buf, "ValidGroup")
+				// members
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "trailing bytes",
+			payload: func() []byte {
+				// consumer group
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = appendName(buf, "TrailingGroup")
+
+				// members
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 201)
+
+				buf = binary.LittleEndian.AppendUint16(buf, 123)
+
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+	}
+
+	for cut := 1; cut < len(valid); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: valid[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeConsumerGroup(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeConsumerGroup(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeConsumerGroup(%x) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
+
+func TestDeserializeToConsumerGroupMember_Deserialization(t *testing.T) {
+	type testCase struct {
+		name      string
+		payload   []byte
+		pos       int
+		readBytes int
+		want      iggcon.ConsumerGroupMember
+		wantErr   error
+	}
+
+	tests := []testCase{
+		{
+			name: "valid consumer group member",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+				return buf
+			}(),
+			pos:       0,
+			readBytes: 16,
+			want:      iggcon.ConsumerGroupMember{ID: 1, PartitionsCount: 2, Partitions: []uint32{101, 102}},
+			wantErr:   nil,
+		},
+		{
+			name: "partition count exceeds remaining bytes",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, ^uint32(0))
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+				return buf
+			}(),
+			pos:       0,
+			readBytes: 0,
+			wantErr:   ierror.ErrInvalidFormat,
+		},
+		{
+			name: "partitions is nil when empty",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 0)
+				return buf
+			}(),
+			pos:       0,
+			readBytes: 8,
+			want:      iggcon.ConsumerGroupMember{ID: 1, PartitionsCount: 0, Partitions: nil},
+			wantErr:   nil,
+		},
+		{
+			name: "member at position > 0",
+			payload: func() []byte {
+				// first consumer
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+				// second consumer
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 3)
+				buf = binary.LittleEndian.AppendUint32(buf, 201)
+				buf = binary.LittleEndian.AppendUint32(buf, 202)
+				buf = binary.LittleEndian.AppendUint32(buf, 203)
+				return buf
+			}(),
+			pos:       16,
+			readBytes: 20,
+			want:      iggcon.ConsumerGroupMember{ID: 2, PartitionsCount: 3, Partitions: []uint32{201, 202, 203}},
+			wantErr:   nil,
+		},
+		{
+			name: "trailing bytes after member",
+			payload: func() []byte {
+				// first consumer
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 2)
+				buf = binary.LittleEndian.AppendUint32(buf, 101)
+				buf = binary.LittleEndian.AppendUint32(buf, 102)
+				// trailing
+				buf = binary.LittleEndian.AppendUint16(buf, 123)
+				return buf
+			}(),
+			pos:       0,
+			readBytes: 16,
+			want:      iggcon.ConsumerGroupMember{ID: 1, PartitionsCount: 2, Partitions: []uint32{101, 102}},
+			wantErr:   nil,
+		},
+	}
+
+	valid := func() []byte {
+		buf := binary.LittleEndian.AppendUint32(nil, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 2)
+		buf = binary.LittleEndian.AppendUint32(buf, 101)
+		buf = binary.LittleEndian.AppendUint32(buf, 102)
+		return buf
+	}()
+
+	for cut := 1; cut < len(valid); cut++ {
+		tests = append(tests, testCase{
+			name:      fmt.Sprintf("truncated to %d bytes", cut),
+			payload:   valid[:cut:cut],
+			pos:       0,
+			readBytes: 0,
+			want:      iggcon.ConsumerGroupMember{},
+			wantErr:   ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, read, err := DeserializeToConsumerGroupMember(tt.payload, tt.pos)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeToConsumerGroupMember(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if read != tt.readBytes {
+				t.Errorf("DeserializeToConsumerGroupMember(%x) read = %v, expected %v", tt.payload, read, tt.readBytes)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeToConsumerGroupMember(%x) = %v, want %v", tt.payload, got, tt.want)
 			}
 		})
 	}

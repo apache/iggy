@@ -32,16 +32,26 @@ import (
 	"github.com/klauspost/compress/s2"
 )
 
-func DeserializeLogInResponse(payload []byte) *iggcon.IdentityInfo {
+func DeserializeLogInResponse(payload []byte) (*iggcon.IdentityInfo, error) {
+	const logInResponseSize = 4
+	if len(payload) != logInResponseSize {
+		return nil, fmt.Errorf("%w: login response: expected %d bytes, got %d", ierror.ErrInvalidFormat, logInResponseSize, len(payload))
+	}
 	userId := binary.LittleEndian.Uint32(payload[0:4])
 	return &iggcon.IdentityInfo{
 		UserId: userId,
-	}
+	}, nil
 }
 
-func DeserializeOffset(payload []byte) *iggcon.ConsumerOffsetInfo {
+func DeserializeOffset(payload []byte) (*iggcon.ConsumerOffsetInfo, error) {
+	// partition_id: u32 (4) + current_offset: u64 (8) + stored_offset: u64 (8)
+	const consumerOffsetInfoFixedSize = 20
+
 	if len(payload) == 0 {
-		return nil
+		return nil, nil
+	}
+	if len(payload) != consumerOffsetInfoFixedSize {
+		return nil, fmt.Errorf("%w: consumer offset response: expected %d bytes, got %d", ierror.ErrInvalidFormat, consumerOffsetInfoFixedSize, len(payload))
 	}
 
 	partitionId := binary.LittleEndian.Uint32(payload[0:4])
@@ -52,7 +62,7 @@ func DeserializeOffset(payload []byte) *iggcon.ConsumerOffsetInfo {
 		PartitionId:   partitionId,
 		CurrentOffset: currentOffset,
 		StoredOffset:  storedOffset,
-	}
+	}, nil
 }
 
 func DeserializeStream(payload []byte) (*iggcon.StreamDetails, error) {
@@ -719,14 +729,14 @@ func DeserializeToConsumerGroup(payload []byte, position int) (iggcon.ConsumerGr
 	remaining := len(payload) - position
 	if remaining < consumerGroupFixedSize {
 		return iggcon.ConsumerGroup{}, 0, fmt.Errorf(
-			"not enough data to read consumer group header: need %d bytes, got %d",
-			consumerGroupFixedSize, remaining)
+			"%w: not enough data to read consumer group header: need %d bytes, got %d",
+			ierror.ErrInvalidFormat, consumerGroupFixedSize, remaining)
 	}
 	readBytes := consumerGroupFixedSize + int(payload[position+12])
 	if remaining < readBytes {
 		return iggcon.ConsumerGroup{}, 0, fmt.Errorf(
-			"not enough data to read consumer group name: need %d bytes, got %d",
-			readBytes, remaining)
+			"%w: not enough data to read consumer group name: need %d bytes, got %d",
+			ierror.ErrInvalidFormat, readBytes, remaining)
 	}
 
 	return iggcon.ConsumerGroup{
@@ -737,17 +747,30 @@ func DeserializeToConsumerGroup(payload []byte, position int) (iggcon.ConsumerGr
 	}, readBytes, nil
 }
 
+// id: u32 (4) + partition_count: u32 (4)
+const consumerGroupMemberFixedSize = 8
+
 func DeserializeConsumerGroup(payload []byte) (*iggcon.ConsumerGroupDetails, error) {
-	consumerGroup, pos, err := DeserializeToConsumerGroup(payload, 0)
+	consumerGroup, offset, err := DeserializeToConsumerGroup(payload, 0)
 	if err != nil {
 		return nil, err
 	}
-	members := make([]iggcon.ConsumerGroupMember, 0)
-	for pos < len(payload) {
-		m, readBytes := DeserializeToConsumerGroupMember(payload, pos)
+	members := make([]iggcon.ConsumerGroupMember, 0,
+		boundedCapacity(consumerGroup.MembersCount, len(payload)-offset, consumerGroupMemberFixedSize))
+
+	for i := 0; i < int(consumerGroup.MembersCount); i++ {
+		m, readBytes, err := DeserializeToConsumerGroupMember(payload, offset)
+		if err != nil {
+			return nil, fmt.Errorf("consumer group response: failed to deserialize consumer group %d member of %d: %w", i, consumerGroup.MembersCount, err)
+		}
 		members = append(members, m)
-		pos += readBytes
+		offset += readBytes
 	}
+
+	if offset != len(payload) {
+		return nil, fmt.Errorf("%w: consumer group response: found %d trailing bytes in payload", ierror.ErrInvalidFormat, len(payload)-offset)
+	}
+
 	sort.Slice(members, func(i, j int) bool {
 		return members[i].ID < members[j].ID
 	})
@@ -757,20 +780,34 @@ func DeserializeConsumerGroup(payload []byte) (*iggcon.ConsumerGroupDetails, err
 	}, nil
 }
 
-func DeserializeToConsumerGroupMember(payload []byte, position int) (iggcon.ConsumerGroupMember, int) {
+func DeserializeToConsumerGroupMember(payload []byte, position int) (iggcon.ConsumerGroupMember, int, error) {
+	if position < 0 || position > len(payload) {
+		return iggcon.ConsumerGroupMember{}, 0, fmt.Errorf("%w: consumer group member: out of bounds position", ierror.ErrInvalidFormat)
+	}
+
+	remaining := len(payload) - position
+	if remaining < consumerGroupMemberFixedSize {
+		return iggcon.ConsumerGroupMember{}, 0, fmt.Errorf("%w: consumer group member: expected at least %d bytes, got %d", ierror.ErrInvalidFormat, consumerGroupMemberFixedSize, remaining)
+	}
+
 	id := binary.LittleEndian.Uint32(payload[position : position+4])
 	partitionsCount := binary.LittleEndian.Uint32(payload[position+4 : position+8])
+	offset := position + consumerGroupMemberFixedSize
+	if uint32((remaining-consumerGroupMemberFixedSize)/4) < partitionsCount {
+		return iggcon.ConsumerGroupMember{}, 0, fmt.Errorf("%w: consumer group member: declares %d partitions, has space for %d", ierror.ErrInvalidFormat, partitionsCount, uint32((remaining-consumerGroupMemberFixedSize)/4))
+	}
 	var partitions []uint32
 	for i := 0; i < int(partitionsCount); i++ {
-		partitionId := binary.LittleEndian.Uint32(payload[position+8+i*4 : position+12+i*4])
+		partitionId := binary.LittleEndian.Uint32(payload[offset : offset+4])
 		partitions = append(partitions, partitionId)
+		offset += 4
 	}
-	readBytes := 4 + 4 + int(partitionsCount)*4
+	readBytes := consumerGroupMemberFixedSize + int(partitionsCount)*4
 	return iggcon.ConsumerGroupMember{
 		ID:              id,
 		PartitionsCount: partitionsCount,
 		Partitions:      partitions,
-	}, readBytes
+	}, readBytes, nil
 }
 
 func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {
