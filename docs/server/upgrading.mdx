@@ -387,7 +387,7 @@ Read `GET /cluster/members` on the metadata primary. The supervisor checks `iggy
 | `slots.http_tls` | Use an HTTPS origin. Set `server_name` and an optional `ca_file` for the HTTP listener. If the address differs from the name, give the origin an IP address and port. |
 | `slots.arguments`, `slots.environment`, `slots.working_directory` | Launch arguments, explicit environment and working directory of this process. |
 
-Use the same TLS settings for assessment, restart and restore. Certificate validation stays on. Rehearsal connects to the clones over loopback and keeps the configured certificate identities. A failed handshake does not trigger a retry in plaintext.
+Use the same TLS settings for assessment, restart and restore. Certificate validation stays on. Rehearsal connects to the clones over loopback and keeps the configured certificate identities. A failed handshake does not trigger a retry in plaintext. The supervisor reaches every node through the Rust SDK, which cannot present a client certificate. It refuses a `restart` before it stops any voter when a slot with `tcp_tls` runs with `tcp.tls.client_auth.mode = "required"`, whether the mode comes from the configuration file or from `IGGY_TCP_TLS_CLIENT_AUTH_MODE`. The `optional` and `disabled` modes pass.
 
 Before closing a maintenance window, the supervisor checks that the expected process returned on the assigned disk and caught up with metadata. A change of metadata primary requires a fresh observation. Before the roll finishes, every slot must report zero partitions waiting to load, recovering or holding an untrusted log. If the primary, membership or readiness changes during the final checks, let the cluster settle and run `resume` to repeat them.
 
@@ -484,7 +484,7 @@ The effective data path for both builds must resolve to the slot's `data_directo
 
 Rehearsal uses the same configuration file as the live launch, including a discovered `core/server/config.toml`. Both builds must log `server::boot` at `INFO` or more verbosely so the supervisor can verify the replica wire revision. Check `RUST_LOG`, `IGGY_LOGGING_LEVEL` and `logging.level` in that order.
 
-Rehearsal uses private loopback addresses, writes logs inside each clone and disables telemetry. Preserve `metadata.formation`, `metadata.bootstrap` and `join.record` on their original disks. After a membership change, both builds must support isolated rehearsal of those records. The supervisor refuses an invalid roster, configured geo peers or unsupported object stores. Include a backup for every filesystem store.
+Rehearsal uses private loopback addresses, writes logs inside each clone and disables telemetry. Preserve `metadata.formation`, `metadata.bootstrap` and `join.record` on their original disks. After a membership change, both builds must support isolated rehearsal of those records. The supervisor refuses an invalid roster, configured geo peers, unsupported object stores or a TCP TLS slot that requires client certificates. Include a backup for every filesystem store.
 
 Before target selection, the supervisor compares each preflight report with the assigned partition groups and checks the available history. Missing or conflicting evidence blocks selection. Each verification pass checks every slot, even without canaries. Every process must report its identity, reach the required metadata position and report zero copies waiting to load, recovering or holding untrusted logs.
 

@@ -138,7 +138,7 @@ mode = "required"
 ca_file = "/etc/iggy/client-ca.pem"
 ```
 
-With `required`, the server refuses a client whose certificate is missing, expired, signed by another CA or not valid for client authentication. With `optional`, a client without a certificate still connects, and a certificate that fails these checks ends the connection.
+With `required`, the server refuses a client whose certificate is missing, expired, signed by another CA or not valid for client authentication. A certificate that carries a Key Usage extension must include `digitalSignature`, or the server refuses it. With `optional`, a client without a certificate still connects, and a certificate that fails these checks ends the connection.
 
 Do not use `required` while a client of the listener cannot present a certificate:
 

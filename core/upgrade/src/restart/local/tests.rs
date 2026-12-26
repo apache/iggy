@@ -454,6 +454,58 @@ fn given_an_empty_tls_switch_in_the_environment_when_checking_transports_should_
 }
 
 #[test]
+fn given_no_client_certificate_checks_when_cloning_should_not_add_a_ca_file_variable() {
+    let root = TempDir::new().unwrap();
+    let rehearsal = root.path().join("rehearsal");
+    let build = PinnedBuild {
+        executable: root.path().join("server"),
+        digest: Digest::of(b"target"),
+        identity: crate::catalog::candidate_identity().unwrap(),
+        proof: IdentityProof::Reported,
+        configuration: None,
+    };
+    let tls_off = root.path().join("tls-off.toml");
+    fs::write(
+        &tls_off,
+        "[tcp.tls]\nenabled=false\n[tcp.tls.client_auth]\nmode='optional'\nca_file='ca.pem'\n",
+    )
+    .unwrap();
+
+    let mut disabled = tcp_tls_launch(&root, "disabled", Some("disabled"));
+    let mut omitted = tcp_tls_launch(&root, "omitted", None);
+    let mut without_tls = tcp_tls_launch(&root, "unused", None);
+    without_tls.configuration = Some(tls_off);
+    omitted.environment.extend([(
+        "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE".to_owned(),
+        "ca.pem".to_owned(),
+    )]);
+    for launch in [&mut disabled, &mut omitted, &mut without_tls] {
+        launch.environment.extend([(
+            DATA_PATH_VARIABLE.to_owned(),
+            root.path().display().to_string(),
+        )]);
+    }
+
+    let clones = clone_launches(&[disabled, omitted, without_tls], &build, &rehearsal).unwrap();
+    assert!(
+        !clones[0]
+            .environment
+            .contains_key("IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"),
+        "mode disabled never reads the file"
+    );
+    assert_eq!(
+        clones[1].environment["IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"], "ca.pem",
+        "an operator's own value stays untouched when nothing checks certificates"
+    );
+    assert!(
+        !clones[2]
+            .environment
+            .contains_key("IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"),
+        "with TCP TLS off the variable is unknown to the server"
+    );
+}
+
+#[test]
 fn given_a_relative_client_auth_ca_file_when_cloning_should_pass_an_absolute_path() {
     let root = TempDir::new().unwrap();
     let rehearsal = root.path().join("rehearsal");

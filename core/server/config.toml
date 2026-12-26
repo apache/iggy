@@ -245,8 +245,9 @@ cert_file = "core/certs/iggy_cert.pem"
 # Path to the TLS key file. Read together with cert_file.
 key_file = "core/certs/iggy_key.pem"
 
-# Client certificate checks of the TCP TLS listener. Applies only while
-# tcp.tls.enabled is true.
+# Client certificate checks of the TCP TLS listener. Any mode other than
+# `disabled` needs tcp.enabled = true, tcp.tls.enabled = true and a ca_file,
+# or the server does not start.
 [tcp.tls.client_auth]
 # Whether to ask clients for a certificate.
 # `disabled` requests none.

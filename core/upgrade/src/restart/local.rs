@@ -1809,16 +1809,7 @@ fn check_transports(
         ("http", "IGGY_HTTP_TLS_ENABLED"),
         ("tcp", "IGGY_TCP_TLS_ENABLED"),
     ] {
-        let tls = environment_override(launch, variable).map_or_else(
-            || {
-                config
-                    .get(transport)
-                    .and_then(|section| section.get("tls"))
-                    .and_then(|tls| tls.get("enabled"))
-                    .is_some_and(|value| value.as_bool() != Some(false))
-            },
-            |value| !value.eq_ignore_ascii_case("false"),
-        );
+        let tls = tls_enabled(launch, config, transport, variable);
         let required = endpoint.is_some_and(|endpoint| {
             if transport == "http" {
                 endpoint
@@ -1863,14 +1854,26 @@ fn environment_override<'a>(launch: &'a SlotLaunch, name: &str) -> Option<&'a st
         .filter(|value| !value.is_empty())
 }
 
-fn requires_client_certificate(launch: &SlotLaunch, config: &toml::Table) -> bool {
-    environment_override(launch, CLIENT_AUTH_MODE_VARIABLE).map_or_else(
+fn tls_enabled(launch: &SlotLaunch, config: &toml::Table, transport: &str, variable: &str) -> bool {
+    environment_override(launch, variable).map_or_else(
         || {
-            client_auth_setting(config, "mode")
-                .is_some_and(|mode| mode.eq_ignore_ascii_case("required"))
+            config
+                .get(transport)
+                .and_then(|section| section.get("tls"))
+                .and_then(|tls| tls.get("enabled"))
+                .is_some_and(|value| value.as_bool() != Some(false))
         },
-        |mode| mode.eq_ignore_ascii_case("required"),
+        |value| !value.eq_ignore_ascii_case("false"),
     )
+}
+
+fn client_auth_mode<'a>(launch: &'a SlotLaunch, config: &'a toml::Table) -> Option<&'a str> {
+    environment_override(launch, CLIENT_AUTH_MODE_VARIABLE)
+        .or_else(|| client_auth_setting(config, "mode"))
+}
+
+fn requires_client_certificate(launch: &SlotLaunch, config: &toml::Table) -> bool {
+    client_auth_mode(launch, config).is_some_and(|mode| mode.eq_ignore_ascii_case("required"))
 }
 
 fn client_auth_setting<'a>(config: &'a toml::Table, key: &str) -> Option<&'a str> {
@@ -1886,6 +1889,14 @@ fn client_auth_setting<'a>(config: &'a toml::Table, key: &str) -> Option<&'a str
 /// find the bundle the original server reads from its working directory.
 fn absolutize_client_auth_ca_file(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
     let config = launch_config(launch)?;
+    // A server that does not check client certificates never reads the file,
+    // and a build that predates the setting rejects the unknown variable.
+    let checks_client_certificates = tls_enabled(launch, &config, "tcp", "IGGY_TCP_TLS_ENABLED")
+        && client_auth_mode(launch, &config)
+            .is_some_and(|mode| !mode.eq_ignore_ascii_case("disabled"));
+    if !checks_client_certificates {
+        return Ok(());
+    }
     let absolute = environment_override(launch, CLIENT_AUTH_CA_FILE_VARIABLE)
         .or_else(|| client_auth_setting(&config, "ca_file"))
         .map(str::trim)
