@@ -21,9 +21,9 @@ use super::trimmed::{
     verify_live_plan, verify_trimmed_front, verify_trimmed_prefix, verify_trimmed_records,
 };
 use super::{
-    PartitionIdentity, PartitionRecoveryError, PlannedSegment, ScanScratch, SegmentFiles,
-    SweptDirectory, WalRecoveryEvidence, ensure_contiguous_chain, file_len, plan_local_segment,
-    sweep_scratch_files_and_collect_offsets, tiered_prefix,
+    PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
+    ScanScratch, SegmentFiles, SweptDirectory, WalRecoveryEvidence, ensure_contiguous_chain,
+    file_len, plan_local_segment, sweep_scratch_files_and_collect_offsets, tiered_prefix,
 };
 use crate::PartitionsConfig;
 use crate::segment_chain::{Chain, SegmentRecord};
@@ -49,6 +49,7 @@ pub(super) async fn plan_segments(
     files: SegmentFiles,
     load: &SegmentLoad<'_>,
     evidence: &WalRecoveryEvidence,
+    checkpoint_seal: Option<&SegmentRecord>,
 ) -> Result<SegmentPlan, PartitionRecoveryError> {
     let identity = load.identity;
     let trim_point = evidence.chain.as_ref().and_then(Chain::trim_point);
@@ -103,7 +104,19 @@ pub(super) async fn plan_segments(
     }
     for &start_offset in local_starts {
         let previous_end = planned.last().map(|previous| previous.segment.end_offset);
-        planned.push(plan_local_segment(load, start_offset, previous_end, &mut scratch).await?);
+        let checkpoint_seal = checkpoint_seal.filter(|seal| {
+            seal.start_offset == start_offset && local_starts.last() == Some(&start_offset)
+        });
+        planned.push(
+            plan_local_segment(
+                load,
+                start_offset,
+                previous_end,
+                checkpoint_seal,
+                &mut scratch,
+            )
+            .await?,
+        );
     }
 
     if let Some(trim_point) = trim_point {
@@ -130,6 +143,36 @@ pub(super) async fn plan_segments(
         },
         scratch,
     })
+}
+
+pub(super) fn verify_checkpoint_prefix(
+    identity: PartitionIdentity<'_>,
+    checkpoint: SegmentPosition,
+    bounds: Option<(u64, u64)>,
+) -> Result<(), PartitionRecoveryError> {
+    let validated_bytes = bounds.map_or(0, |(size, _)| size);
+    if validated_bytes != checkpoint.length {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::CheckpointSizeMismatch {
+                start_offset: checkpoint.start_offset,
+                validated_bytes,
+                expected_bytes: checkpoint.length,
+            }),
+        );
+    }
+    if let Some((_, end_offset)) = bounds
+        && validated_bytes > 0
+        && end_offset.checked_add(1) != Some(checkpoint.next_offset)
+    {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::CheckpointOffsetMismatch {
+                start_offset: checkpoint.start_offset,
+                end_offset,
+                next_offset: checkpoint.next_offset,
+            }),
+        );
+    }
+    Ok(())
 }
 
 /// What pass A reads every local segment of one partition load with.

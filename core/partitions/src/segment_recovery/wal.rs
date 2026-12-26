@@ -24,7 +24,8 @@ use super::{
 };
 use crate::segment::SegmentLocation;
 use crate::segment_chain::{
-    Chain, ChainError, ChainRecord, ObjectPrefix, hash_segment_file, object_prefix, read_chain,
+    Chain, ChainError, ChainRecord, ObjectPrefix, SegmentHashes, SegmentRecord, object_prefix,
+    read_chain,
 };
 use crate::{PartitionPersistence, PartitionsConfig};
 use iggy_binary_protocol::PrepareHeader;
@@ -281,6 +282,7 @@ async fn publish_recovered_tail(
         &next_load,
         next.start_offset,
         cursor.next_offset.checked_sub(1),
+        None,
         scratch,
     )
     .await?;
@@ -334,13 +336,46 @@ async fn read_partition_chain(
     Ok(chain)
 }
 
-pub(super) async fn plan_active_tail<S: DurableStorage>(
+/// Only a checkpoint that can need seal repair pays for both digests during
+/// the local batch walk. The complete plan below still must authorize repair.
+pub(super) fn checkpoint_seal_for_repair<'a, S: DurableStorage>(
+    load: &SegmentLoad<'_>,
+    evidence: &'a WalRecoveryEvidence,
+    wal: Option<&PartitionPersistence<S>>,
+    has_replicated_prepares: bool,
+) -> Option<&'a SegmentRecord> {
+    let cursor = load.checkpoint?;
+    let wal = wal?;
+    let tail = wal.recovered_segment_tail()?;
+    if evidence.committed_frontier > tail.next_offset
+        || checkpoint_fills_segment(load, wal, cursor)
+        || (tail.start_offset != cursor.start_offset && !has_replicated_prepares)
+    {
+        return None;
+    }
+    evidence
+        .live
+        .get(&cursor.start_offset)
+        .and_then(ChainRecord::segment)
+        .filter(|seal| seal.end_offset.checked_add(1) == Some(cursor.next_offset))
+}
+
+const fn checkpoint_fills_segment<S: DurableStorage>(
+    load: &SegmentLoad<'_>,
+    wal: &PartitionPersistence<S>,
+    cursor: SegmentPosition,
+) -> bool {
+    wal.segment_checkpoint_is_full() && cursor.length >= load.max_size.as_bytes_u64()
+}
+
+pub(super) fn plan_active_tail<S: DurableStorage>(
     load: &SegmentLoad<'_>,
     live: &BTreeMap<u64, ChainRecord>,
     planned: &mut [PlannedSegment],
     wal: Option<&PartitionPersistence<S>>,
     committed_frontier: u64,
     replicated_prepares: Option<&[Message<PrepareHeader>]>,
+    sealed_checkpoint_hashes: Option<SegmentHashes>,
 ) -> Result<Option<SealedTailRepair>, PartitionRecoveryError> {
     let identity = load.identity;
     let Some(last) = planned.last_mut() else {
@@ -385,7 +420,7 @@ pub(super) async fn plan_active_tail<S: DurableStorage>(
             if committed_frontier > tail.next_offset {
                 return Err(refuse("the committed frontier is past the WAL tail"));
             }
-            if wal.segment_checkpoint_is_full() && cursor.length >= load.max_size.as_bytes_u64() {
+            if checkpoint_fills_segment(load, wal, cursor) {
                 // The next body must roll by size even if the retained
                 // operations disappear during a view change.
                 return Ok(None);
@@ -408,13 +443,12 @@ pub(super) async fn plan_active_tail<S: DurableStorage>(
                 // A singleton replays the roll without a view truncation.
                 return Ok(None);
             };
-            let hashes = hash_segment_file(&last.messages_path, seal.size, identity.disk_io)
-                .await
-                .map_err(|error| {
-                    error!(path = %last.messages_path, %error, "cannot verify sealed checkpoint");
-                    IggyError::CannotReadFile
-                })?;
-            if (hashes.blake3, hashes.crc32c) != (seal.hash, seal.crc32c) {
+            if sealed_checkpoint_hashes
+                != Some(SegmentHashes {
+                    blake3: seal.hash,
+                    crc32c: seal.crc32c,
+                })
+            {
                 return Err(refuse("the local log digest differs from its seal"));
             }
             return Ok(Some(SealedTailRepair {

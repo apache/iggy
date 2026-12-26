@@ -17,10 +17,11 @@
 
 //! Verify and reclaim local files left behind by a durable segment trim.
 
+use super::plan::verify_checkpoint_prefix;
 use super::{
     ChainRecord, FileScanner, PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal,
     PlannedSegment, ScanScratch, SegmentLoad, fsync_dir, open_messages_file,
-    verify_checkpoint_prefix, walk_chain_from_anchor,
+    walk_chain_from_anchor,
 };
 use crate::{IggyIndex, segment::SegmentLocation};
 use compio::fs;

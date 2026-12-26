@@ -66,6 +66,7 @@ impl<'scan> FileScanner<'scan> {
             window,
             spill,
             probe_budget,
+            ..
         } = scratch;
         window.clear();
         Self {
