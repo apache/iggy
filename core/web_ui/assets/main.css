@@ -875,6 +875,10 @@ td .ordinal {
   font-size: 0.8rem;
 }
 
+.chart p.chart-partial {
+  color: var(--danger);
+}
+
 .chart-plot {
   position: relative;
   height: 200px;

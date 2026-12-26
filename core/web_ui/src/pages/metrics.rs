@@ -29,7 +29,9 @@ use crate::components::{
 };
 use crate::listener::{page_is_visible, use_page_shown};
 use crate::metrics::exposition::{Family, Kind, SeriesKey};
-use crate::metrics::history::{Chart, History, MAX_CHARTS, NodeKey, PollTime, Window};
+use crate::metrics::history::{
+    Chart, History, MAX_CHARTS, NodeKey, PollTime, SummedHistogram, Window,
+};
 use crate::metrics::poll::Poll;
 use crate::settings::MIN_REFRESH_INTERVAL_MS;
 
@@ -327,11 +329,20 @@ fn SeriesChart(
 ) -> Element {
     let title = chart.key.to_string();
     let summary = chart_summary(chart.family.kind, names.len());
-    let label = format!("{title}. {summary}");
+    let mut label = format!("{title}. {summary}");
+    let mut partial = None;
     let unit = chart.key.unit();
     let plot = if chart.family.kind == Kind::Histogram {
         let nodes = names.keys().copied().collect();
-        let (upper_bounds, columns) = history.read().heatmap(&chart.key, &nodes);
+        let SummedHistogram {
+            upper_bounds,
+            columns,
+            left_out,
+        } = history.read().heatmap(&chart.key, &nodes);
+        partial = partial_sum(&names, &left_out);
+        if let Some(partial) = &partial {
+            label = format!("{label}. {partial}");
+        }
         let spec = HeatmapSpec {
             label,
             range,
@@ -365,6 +376,9 @@ fn SeriesChart(
                 }
             }
             p { class: "muted", "{summary}" }
+            if let Some(partial) = partial {
+                p { class: "chart-partial", "{partial}" }
+            }
             {plot}
         }
     }
@@ -374,13 +388,27 @@ const fn chart_summary(kind: Kind, nodes: usize) -> &'static str {
     match (kind, nodes > 1) {
         (Kind::Counter, true) => "Rate per second. Overall adds up the nodes that answer.",
         (Kind::Counter, false) => "Rate per second",
-        (Kind::Histogram, true) => {
-            "Observations per range and poll, summed over the nodes that answer"
-        }
+        (Kind::Histogram, true) => "Observations per range and poll, summed over nodes",
         (Kind::Histogram, false) => "Observations per range and poll",
         (Kind::Gauge | Kind::Other, true) => "Value of each node",
         (Kind::Gauge | Kind::Other, false) => "Value",
     }
+}
+
+/// What a combined histogram does not show, `None` when it has every node.
+fn partial_sum(names: &BTreeMap<NodeKey, String>, left_out: &BTreeSet<NodeKey>) -> Option<String> {
+    if left_out.is_empty() {
+        return None;
+    }
+    let left_out: Vec<_> = left_out
+        .iter()
+        .filter_map(|node| names.get(node))
+        .map(String::as_str)
+        .collect();
+    Some(format!(
+        "Partial data: the sum leaves out {}, because the histogram ranges differ between nodes. Pick a node to see it alone.",
+        left_out.join(", ")
+    ))
 }
 
 /// One line per node. A counter of several nodes also gets their sum, which a
@@ -491,6 +519,16 @@ mod tests {
                 ("iggy-1".to_owned(), LineColor::Member(1), Some(6.0)),
             ]
         );
+    }
+
+    #[test]
+    fn given_nodes_left_out_of_a_histogram_when_describing_should_name_them() {
+        let names =
+            BTreeMap::from([0, 1, 2].map(|id| (NodeKey::Replica(id), format!("iggy-{id}"))));
+        assert_eq!(partial_sum(&names, &BTreeSet::new()), None);
+        let left_out = BTreeSet::from([NodeKey::Replica(1), NodeKey::Replica(2)]);
+        let partial = partial_sum(&names, &left_out).unwrap();
+        assert!(partial.contains("leaves out iggy-1, iggy-2,"), "{partial}");
     }
 
     #[test]

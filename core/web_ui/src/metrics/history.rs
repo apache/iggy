@@ -113,6 +113,15 @@ pub struct Chart {
     pub family: Family,
 }
 
+/// A histogram over time, summed over nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummedHistogram {
+    pub upper_bounds: Vec<f64>,
+    pub columns: Vec<HeatColumn>,
+    /// The nodes that are not in the sum, because their buckets differ.
+    pub left_out: BTreeSet<NodeKey>,
+}
+
 /// One poll of the nodes.
 #[derive(Debug, Clone, PartialEq)]
 struct Round {
@@ -209,6 +218,9 @@ pub struct History {
     /// Whether the page added the charts that it opens with.
     opened: bool,
     rounds: VecDeque<Round>,
+    /// How many polls ran since the start or the last gap. Not read off
+    /// `rounds`, because the readings budget can leave fewer of them.
+    unbroken: usize,
     /// The number of the oldest round, counted from the first one ever.
     oldest: usize,
     tracks: BTreeMap<SeriesKey, BTreeMap<NodeKey, Track>>,
@@ -262,12 +274,14 @@ impl History {
         {
             self.rounds.clear();
             self.tracks.clear();
+            self.unbroken = 0;
         }
         // The longer interval, because a change of the setting is not a gap.
         let resumed = self.rounds.back().is_some_and(|last| {
             let idle_ms = time.started - last.at_ms;
             idle_ms > MAX_IDLE_INTERVALS * last.interval_ms.max(time.interval)
         });
+        self.unbroken = if resumed { 1 } else { self.unbroken + 1 };
         let number = self.oldest + self.rounds.len();
         let mut readings = 0;
         for (node, scrape) in scrapes {
@@ -290,14 +304,8 @@ impl History {
 
     /// Whether the polls since the start, or since the last gap, are still too
     /// few for a line, so the next one is worth taking early.
-    pub fn is_warming_up(&self) -> bool {
-        let unbroken = self
-            .rounds
-            .iter()
-            .rev()
-            .position(|round| round.resumed)
-            .map_or(self.rounds.len(), |newer| newer + 1);
-        unbroken < LINE_ROUNDS
+    pub const fn is_warming_up(&self) -> bool {
+        self.unbroken < LINE_ROUNDS
     }
 
     /// Returns how many numbers it stored.
@@ -415,28 +423,24 @@ impl History {
         line
     }
 
-    /// The counts of a histogram per bucket and poll, summed over `nodes`, with
-    /// the upper bounds of the buckets.
-    pub fn heatmap(
-        &self,
-        key: &SeriesKey,
-        nodes: &BTreeSet<NodeKey>,
-    ) -> (Vec<f64>, Vec<HeatColumn>) {
+    /// The counts of a histogram per bucket and poll, summed over `nodes`.
+    /// Nodes of two builds can have other buckets, which do not add up, so
+    /// only those with the buckets of the first node are in the sum.
+    pub fn heatmap(&self, key: &SeriesKey, nodes: &BTreeSet<NodeKey>) -> SummedHistogram {
         let tracks = self.tracks_of(key, nodes);
         let upper_bounds = tracks
             .first()
             .map_or_default(|(_, track)| track.upper_bounds.clone());
+        let (summed, others): (Vec<_>, Vec<_>) = tracks
+            .into_iter()
+            .partition(|(_, track)| track.upper_bounds == upper_bounds);
         let mut columns = Vec::new();
         for ((earlier_number, before), (later_number, after)) in self.steps() {
             if after.resumed {
                 continue;
             }
             let mut counts: Option<Vec<f64>> = None;
-            // Nodes of two builds can have other buckets, which do not add up.
-            for (_, track) in tracks
-                .iter()
-                .filter(|(_, track)| track.upper_bounds == upper_bounds)
-            {
+            for (_, track) in &summed {
                 let (Some(earlier), Some(later)) =
                     (track.row(earlier_number), track.row(later_number))
                 else {
@@ -460,7 +464,11 @@ impl History {
                 counts,
             }));
         }
-        (upper_bounds, columns)
+        SummedHistogram {
+            upper_bounds,
+            columns,
+            left_out: others.into_iter().map(|(node, _)| node).collect(),
+        }
     }
 
     fn numbered(&self) -> impl Iterator<Item = (usize, &Round)> {
@@ -562,6 +570,14 @@ mod tests {
             upper_bounds: vec![1.0, 2.0, f64::INFINITY],
             cumulative: cumulative.to_vec(),
             count: cumulative[2],
+        })
+    }
+
+    fn other_buckets(cumulative: &[f64]) -> Reading {
+        Reading::Buckets(Buckets {
+            upper_bounds: vec![5.0, f64::INFINITY],
+            cumulative: cumulative.to_vec(),
+            count: cumulative[1],
         })
     }
 
@@ -730,11 +746,15 @@ mod tests {
         let first = [(FIRST, counted(&[1.0, 3.0, 3.0]))];
         let second = [(FIRST, counted(&[2.0, 7.0, 8.0]))];
         let restarted = [(FIRST, counted(&[0.0, 1.0, 1.0]))];
-        let (upper_bounds, columns) =
+        let heatmap =
             history(&[&first, &second, &restarted]).heatmap(&series(), &BTreeSet::from([FIRST]));
-        let counts: Vec<_> = columns.iter().map(|column| &column.counts).collect();
+        let counts: Vec<_> = heatmap
+            .columns
+            .iter()
+            .map(|column| &column.counts)
+            .collect();
         assert_eq!(counts, [&vec![1.0, 3.0, 1.0], &vec![0.0, 1.0, 0.0]]);
-        assert_eq!(upper_bounds, [1.0, 2.0, f64::INFINITY]);
+        assert_eq!(heatmap.upper_bounds, [1.0, 2.0, f64::INFINITY]);
     }
 
     #[test]
@@ -747,24 +767,40 @@ mod tests {
             (FIRST, counted(&[1.0, 1.0, 1.0])),
             (SECOND, counted(&[7.0, 7.0, 8.0])),
         ];
-        let (_, columns) =
+        let heatmap =
             history(&[&first, &second]).heatmap(&series(), &BTreeSet::from([FIRST, SECOND]));
-        assert_eq!(columns[0].counts, [3.0, 0.0, 1.0]);
+        assert_eq!(heatmap.columns[0].counts, [3.0, 0.0, 1.0]);
+        assert_eq!(heatmap.left_out, BTreeSet::new());
+    }
+
+    #[test]
+    fn given_two_nodes_with_other_buckets_when_drawing_should_name_the_one_left_out() {
+        let first = [
+            (FIRST, counted(&[0.0, 0.0, 0.0])),
+            (SECOND, other_buckets(&[5.0, 5.0])),
+        ];
+        let second = [
+            (FIRST, counted(&[1.0, 1.0, 1.0])),
+            (SECOND, other_buckets(&[7.0, 8.0])),
+        ];
+        let history = history(&[&first, &second]);
+        let both = history.heatmap(&series(), &BTreeSet::from([FIRST, SECOND]));
+        assert_eq!(both.upper_bounds, [1.0, 2.0, f64::INFINITY]);
+        assert_eq!(both.columns[0].counts, [1.0, 0.0, 0.0]);
+        assert_eq!(both.left_out, BTreeSet::from([SECOND]));
+        let alone = history.heatmap(&series(), &BTreeSet::from([SECOND]));
+        assert_eq!(alone.upper_bounds, [5.0, f64::INFINITY]);
+        assert_eq!(alone.columns[0].counts, [2.0, 1.0]);
+        assert_eq!(alone.left_out, BTreeSet::new());
     }
 
     #[test]
     fn given_new_buckets_when_recording_should_start_the_histogram_over() {
-        let other = Reading::Buckets(Buckets {
-            upper_bounds: vec![5.0, f64::INFINITY],
-            cumulative: vec![1.0, 2.0],
-            count: 2.0,
-        });
         let first = [(FIRST, counted(&[1.0, 3.0, 3.0]))];
-        let second = [(FIRST, other)];
-        let (upper_bounds, columns) =
-            history(&[&first, &second]).heatmap(&series(), &BTreeSet::from([FIRST]));
-        assert_eq!(upper_bounds, [5.0, f64::INFINITY]);
-        assert_eq!(columns, []);
+        let second = [(FIRST, other_buckets(&[1.0, 2.0]))];
+        let heatmap = history(&[&first, &second]).heatmap(&series(), &BTreeSet::from([FIRST]));
+        assert_eq!(heatmap.upper_bounds, [5.0, f64::INFINITY]);
+        assert_eq!(heatmap.columns, []);
     }
 
     #[test]
@@ -862,6 +898,27 @@ mod tests {
         assert!(!warming_up(3_000.0));
         let after_a_gap = [60_000.0, 60_500.0, 61_000.0];
         assert_eq!(after_a_gap.map(&mut warming_up), [true, true, false]);
+    }
+
+    #[test]
+    fn given_budget_for_two_polls_when_polling_should_still_end_the_warm_up() {
+        let mut history = History::default();
+        let warming_up = [0.0, 500.0, 1_000.0, 3_000.0].map(|at_ms| {
+            let scrapes = BTreeMap::from([(FIRST, scrape(at_ms, Reading::Number(1.0)))]);
+            history.record(at(at_ms), &scrapes);
+            history.trim(f64::NEG_INFINITY, MIN_ROUNDS);
+            history.is_warming_up()
+        });
+        assert_eq!(history.rounds.len(), MIN_ROUNDS);
+        assert_eq!(warming_up, [true, true, false, false]);
+    }
+
+    #[test]
+    fn given_clock_that_steps_back_when_recording_should_warm_up_again() {
+        let mut history = long_history(3, 1_000.0);
+        assert!(!history.is_warming_up());
+        history.record(at(0.0), &BTreeMap::new());
+        assert!(history.is_warming_up());
     }
 
     #[test]
