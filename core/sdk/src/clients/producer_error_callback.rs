@@ -23,45 +23,59 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::error;
 
-/// Everything known about a background write that did not return a usable confirmation.
+/// Messages and recovery information for a failed background write.
 ///
-/// A [`background()`] producer returns from [`send()`] once the batch is queued. The write happens
-/// later on one of the dispatcher's worker [`Shard`]s, when there is no caller waiting for its
-/// result. The worker therefore sends an `ErrorCtx` to the dedicated error task, which invokes the
-/// [`ErrorCallback`] configured in [`BackgroundConfig::error_callback`].
-///
-/// # What to do with it
-///
-/// [`messages`](Self::messages) is the unconfirmed tail of the send. No further automatic retry will
-/// be attempted. A worker sends a refused write again and replays a write with an unknown outcome
-/// until the producer shuts down, so a refusal or an unknown outcome normally reaches the callback
-/// only from a write that failed after shutdown started. Two cases end an unknown outcome earlier
-/// with [`IggyError::OperationUncertain`]: the server refuses the replay for good, or the session
-/// that holds the request is lost. Depending on [`cause`](Self::cause), the retry
-/// budget may be exhausted, the failure may be deliberately non-retriable, or encryption or partitioning may have failed before a request
-/// was sent. The tail is not proof that nothing committed. A request can commit before its response
-/// is lost, and an HTTP confirmation decoding failure specifically occurs after a successful status.
-/// Resending `messages` is therefore an at-least-once operation and can create duplicates.
-/// Encryption mutates messages before the write, so this tail contains encrypted messages when the
-/// producer uses an encryptor. Passing them back through the same producer would encrypt them again.
-///
-/// When the cause is [`IggyError::OperationUncertain`], `messages` were one request that may have
-/// committed. [`Client::resolve_operation`] on the producer's client returns its proved outcome,
-/// also after the worker's next batch resolved it first, because the client keeps proved outcomes.
-/// `Ok(())` means that every message of `messages` committed, so none of them needs a resend.
+/// A [`background()`] producer returns from [`send()`] once it queues the batch. If the write
+/// fails and the producer has stopped retrying it, [`BackgroundConfig::error_callback`] receives
+/// the unconfirmed messages. The default [`LogErrorCallback`] logs the failure and drops them.
+/// A custom [`ErrorCallback`] can retain the messages, store them in a dead-letter queue or
+/// alert an operator.
 ///
 /// [`stream`](Self::stream) and [`topic`](Self::topic) identify the destination.
-/// [`partitioning`](Self::partitioning) contains only the per-send override passed to the dispatcher.
-/// `None` means the producer's configured or default partitioning was used, not that the request had
-/// no partitioning. A callback can retain the context, persist it in a dead-letter store, alert an
-/// operator, or retry it when duplicate delivery is acceptable. The default [`LogErrorCallback`]
-/// only logs the failure and then drops the context.
+/// [`partitioning`](Self::partitioning) records the per-send override. `None` means the producer
+/// used its configured or default partitioning.
+///
+/// # Merged requests
+///
+/// A single failed request can trigger multiple calls in submission order. Each call contains
+/// a consecutive group of unconfirmed messages with the same partitioning override.
+///
+/// For example, if a request containing keys `A`, `B`, `A` fails with all messages unconfirmed,
+/// the producer invokes the callback three times in that order. Only the first call includes any
+/// [`confirmations`](Self::committed) for earlier chunks.
+///
+/// # Uncertain outcomes
+///
+/// Check [`cause`](Self::cause) before resending [`messages`](Self::messages). Encryption or
+/// partitioning can fail before the producer sends a request. A server can also commit a write
+/// before its response is lost, and an HTTP confirmation can fail to decode after a successful
+/// status. Resending unconfirmed messages can therefore create duplicates.
+///
+/// Until shutdown, the producer retries writes that a partition refused temporarily and replays
+/// binary writes with an unknown outcome. Other refusals reach the callback at once. A replay
+/// ends early if the server permanently refuses it or the session holding the request is lost.
+///
+/// When the cause is [`IggyError::OperationUncertain`], all calls for the failed request share
+/// one operation ID. If [`Client::resolve_operation`] on the producer's client returns `Ok(())`,
+/// every message in that request committed. The client retains a bounded history of resolved
+/// outcomes, so you can also retrieve a result that another call resolved first.
+///
+/// While the client retains the operation, later sends to its partition can fail with
+/// [`IggyError::LaneBlocked`]. Resolve the operation, or call [`Client::abandon_operation`] to
+/// accept the unknown outcome and free the partition. Abandoning affects every call for the
+/// request. Later attempts to resolve it return [`IggyError::OperationNotRetained`] unless the
+/// client retained a proven outcome, including one from a replay already in progress.
+///
+/// # Encryption
+///
+/// If the producer uses an encryptor, [`messages`](Self::messages) contains encrypted messages.
+/// Sending them through the same producer would encrypt them again.
 ///
 /// [`background()`]: crate::clients::producer_builder::IggyProducerBuilder::background
 /// [`send()`]: crate::clients::producer::IggyProducer::send
 /// [`BackgroundConfig::error_callback`]: crate::clients::producer_config::BackgroundConfig::error_callback
+/// [`Client::abandon_operation`]: iggy_common::Client::abandon_operation
 /// [`Client::resolve_operation`]: iggy_common::Client::resolve_operation
-/// [`Shard`]: crate::clients::producer_sharding::Shard
 #[derive(Debug)]
 pub struct ErrorCtx {
     /// Error that ended the send. No further automatic retry will be attempted.
@@ -82,22 +96,18 @@ pub struct ErrorCtx {
     /// [`IggyProducer::send_to`](crate::clients::producer::IggyProducer::send_to), this may not name
     /// [`Self::topic`].
     pub topic_name: String,
-    /// Per-send partitioning override, or `None` when the producer configuration was used.
+    /// Partitioning override for every message in this call, or `None` for the producer default.
     pub partitioning: Option<Arc<Partitioning>>,
-    /// Unconfirmed tail of the send, see [`ErrorCtx`] for what resending it means.
+    /// Unconfirmed messages in this call. See [`ErrorCtx`] before resending them.
     pub messages: Arc<Vec<IggyMessage>>,
-    /// Confirmations returned for chunks before the failure.
+    /// Confirmations for earlier chunks. Only the first callback for a failure includes them.
     pub committed: Arc<Vec<SendMessagesConfirmationResponse>>,
 }
 
-/// Handles a background write failure after the queueing caller has returned.
+/// Handles unconfirmed messages from a failed background write.
 ///
-/// A [`background()`](crate::clients::producer_builder::IggyProducerBuilder::background) producer
-/// acknowledges a send once it is queued, so a later write failure cannot be returned by
-/// [`IggyProducer::send`]. The dispatcher owns one implementation of this trait, set with
-/// [`BackgroundConfig::error_callback`], and invokes it with an [`ErrorCtx`] whenever a worker's
-/// backend returns [`IggyError::ProducerSendFailed`]. Other error variants from a custom backend are
-/// logged by the worker without invoking this callback.
+/// Configure the callback through [`BackgroundConfig::error_callback`]. A failed request can
+/// trigger multiple calls. See [`ErrorCtx`] for grouping, ordering and recovery guarantees.
 ///
 /// # Implementing it
 ///
@@ -166,12 +176,9 @@ pub struct ErrorCtx {
 ///
 /// [`BackgroundConfig`]: crate::clients::producer_config::BackgroundConfig
 /// [`BackgroundConfig::error_callback`]: crate::clients::producer_config::BackgroundConfig::error_callback
-/// [`IggyProducer::send`]: crate::clients::producer::IggyProducer::send
 pub trait ErrorCallback: Send + Sync + Debug + 'static {
-    /// Handles one failed request described by `ctx`.
-    ///
-    /// The dispatcher's error task calls this once per failed request and awaits the returned future
-    /// before taking the next failure from the queue.
+    /// Handles the unconfirmed messages in `ctx`. The dispatcher awaits the returned future
+    /// before invoking the callback again.
     fn call(&self, ctx: ErrorCtx) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 }
 

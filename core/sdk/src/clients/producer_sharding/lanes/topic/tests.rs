@@ -18,7 +18,8 @@
 use super::{Numbered, Start, TopicLanes};
 use crate::clients::producer::SendTarget;
 use crate::clients::producer_sharding::{ShardMessage, ShardMessageWithPermit};
-use iggy_common::Identifier;
+use iggy_binary_protocol::batch::MAX_TIMESTAMP_DELTA_MICROS;
+use iggy_common::{Identifier, IggyMessage, Partitioning, SendTransforms};
 use std::sync::Arc;
 
 /// Where the model of a [`TopicLanes`] has a batch.
@@ -38,13 +39,16 @@ struct Model {
     lookups: Vec<Numbered>,
     ready: Vec<Start>,
     writes: Vec<(Start, Vec<Numbered>)>,
+    /// How many batches joined the write of an earlier one.
+    merged: usize,
     random: u64,
 }
 
 impl Model {
     const PARTITIONS: u32 = 3;
 
-    fn run(mut self, seed: u64) {
+    /// Returns how many batches joined the write of an earlier one.
+    fn run(mut self, seed: u64) -> usize {
         const BATCHES: usize = 200;
         let mut steps = 0;
         while self.stages.len() < BATCHES
@@ -60,6 +64,7 @@ impl Model {
             assert!(steps < 200 * BATCHES, "seed {seed}: {:?}", self.stages);
         }
         assert!(self.lanes.is_empty(), "seed {seed}");
+        self.merged
     }
 
     fn random(&mut self, bound: usize) -> usize {
@@ -112,14 +117,21 @@ impl Model {
         }
         let index = self.random(self.ready.len());
         let start = self.ready.swap_remove(index);
-        let Some(batches) = self.lanes.start(start, 0) else {
+        let two_batches = 2 * numbered(0).batch.extent.size_bytes;
+        let (merge_bytes_max, batches_max) =
+            [(0, 1), (two_batches, 2), (u64::MAX, usize::MAX)][self.random(3)];
+        let Some(batches) = self.lanes.start(start, merge_bytes_max) else {
             return;
         };
+        assert!(batches.len() <= batches_max, "{} batches", batches.len());
+        self.merged += batches.len() - 1;
+        let first = *self.stage(&batches[0]);
         for numbered in &batches {
             self.check_start(start, numbered.seq);
             let Stage::Waiting(target) = *self.stage(numbered) else {
                 panic!("batch {} started twice", numbered.seq);
             };
+            assert_eq!(first, Stage::Waiting(target), "one write, two targets");
             *self.stage(numbered) = Stage::Writing(target);
         }
         self.writes.push((start, batches));
@@ -223,6 +235,7 @@ fn same_lane(one: SendTarget, other: SendTarget) -> bool {
 
 #[test]
 fn given_batches_in_any_order_of_events_when_they_are_scheduled_should_write_each_once_in_order() {
+    let mut merged = 0;
     for seed in 1..=200_u64 {
         let model = Model {
             lanes: TopicLanes::default(),
@@ -230,10 +243,12 @@ fn given_batches_in_any_order_of_events_when_they_are_scheduled_should_write_eac
             lookups: Vec::new(),
             ready: Vec::new(),
             writes: Vec::new(),
+            merged: 0,
             random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
         };
-        model.run(seed);
+        merged += model.run(seed);
     }
+    assert!(merged > 0, "no seed merged batches");
 }
 
 #[test]
@@ -269,6 +284,92 @@ fn route(lanes: &mut TopicLanes, seq: u64, target: SendTarget) -> Vec<Start> {
     lanes.arrive(seq);
     lanes.targeted(numbered(seq), target);
     lanes.take_ready()
+}
+
+// A batch out of reroutes would prevent the others from retrying.
+#[test]
+fn given_keys_of_one_partition_when_their_reroutes_differ_should_not_share_a_write() {
+    for (counts, writes) in [([1, 1], vec![vec![0, 1]]), ([2, 1], vec![vec![0], vec![1]])] {
+        let batches = (0..).zip([("a", counts[0]), ("b", counts[1])]);
+        let batches = batches.map(|(seq, (key, reroutes))| {
+            let mut numbered = numbered(seq);
+            numbered.batch.inner.partitioning =
+                Some(Arc::new(Partitioning::messages_key_str(key).unwrap()));
+            numbered.batch.reroutes = reroutes;
+            numbered
+        });
+        assert_eq!(merged_writes(batches, u64::MAX), writes);
+    }
+}
+
+// One of them would be encrypted twice, or not at all.
+#[test]
+fn given_keys_of_one_partition_when_only_one_was_transformed_should_not_share_a_write() {
+    let transforms = [Some(SendTransforms::default()), None];
+    let batches = (0..).zip(transforms).map(|(seq, transforms)| {
+        let mut numbered = numbered(seq);
+        numbered.batch.transforms = transforms;
+        numbered
+    });
+
+    assert_eq!(merged_writes(batches, u64::MAX), [vec![0], vec![1]]);
+}
+
+#[test]
+fn given_keys_of_one_partition_when_their_timestamps_lie_too_far_apart_should_not_share_a_write() {
+    const OLD: u64 = 1_000;
+    const LAST: u64 = OLD + MAX_TIMESTAMP_DELTA_MICROS;
+    for (timestamps, writes) in [
+        (vec![OLD, LAST], vec![vec![0, 1]]),
+        (vec![OLD, LAST + 1], vec![vec![0], vec![1]]),
+        (vec![LAST + 1, OLD], vec![vec![0], vec![1]]),
+        // Each is close enough to the first, but the last two are not to each other.
+        (vec![LAST, OLD, LAST + 1], vec![vec![0, 1], vec![2]]),
+    ] {
+        let batches = (0..).zip(timestamps).map(|(seq, timestamp)| {
+            let mut message = IggyMessage::from("x");
+            message.header.origin_timestamp = timestamp;
+            let batch = ShardMessage {
+                messages: vec![message],
+                ..numbered(seq).batch.inner
+            };
+            Numbered {
+                seq,
+                batch: ShardMessageWithPermit::new(batch, None),
+            }
+        });
+        assert_eq!(merged_writes(batches, u64::MAX), writes);
+    }
+}
+
+#[test]
+fn given_keys_of_one_partition_when_a_write_reaches_the_size_limit_should_leave_the_rest_for_the_next()
+ {
+    let two_batches = 2 * numbered(0).batch.extent.size_bytes;
+    for (merge_bytes_max, writes) in [
+        (two_batches, vec![vec![0, 1], vec![2]]),
+        (two_batches - 1, vec![vec![0], vec![1], vec![2]]),
+    ] {
+        let batches = (0..3).map(numbered);
+        assert_eq!(merged_writes(batches, merge_bytes_max), writes);
+    }
+}
+
+/// The batches of each write when keys send all `batches` to partition 0, with merges of up to
+/// `merge_bytes_max` bytes.
+fn merged_writes(batches: impl Iterator<Item = Numbered>, merge_bytes_max: u64) -> Vec<Vec<u64>> {
+    let mut lanes = TopicLanes::default();
+    for numbered in batches {
+        lanes.arrive(numbered.seq);
+        lanes.targeted(numbered, keyed(0, 1));
+    }
+    let mut writes = Vec::new();
+    while let Some(write) = lanes.start(Start::Partition(0), merge_bytes_max) {
+        writes.push(write.iter().map(|numbered| numbered.seq).collect());
+        lanes.finish(Start::Partition(0));
+    }
+    drop(lanes);
+    writes
 }
 
 /// The batches of the write that starts in `partition_id`.

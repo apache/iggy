@@ -73,7 +73,7 @@ pub mod producer_config;
 /// The [`ProducerDispatcher`](crate::clients::producer_dispatcher::ProducerDispatcher), which
 /// queues the batches of a background producer on its worker shards.
 pub mod producer_dispatcher;
-/// The callback that receives each batch that a background producer failed to write.
+/// The callback that receives the messages that a background producer failed to write.
 pub mod producer_error_callback;
 pub(crate) mod producer_idempotence;
 /// The strategies that pick the worker shard of a background producer for each batch, and the

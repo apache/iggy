@@ -20,6 +20,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use iggy_binary_protocol::batch::MAX_TIMESTAMP_DELTA_MICROS;
 use iggy_common::{BinaryOperationLineage, SendTransforms, binary_operation_lineage};
 use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
@@ -172,6 +173,51 @@ fn with_length(identifier: Arc<Identifier>) -> Arc<Identifier> {
     }
 }
 
+/// The byte size before encryption and the origin timestamp range of a batch.
+///
+/// The wire format encodes each origin timestamp as a `u32` offset in microseconds from the
+/// earliest timestamp. A combined range that exceeds this limit would invalidate the request.
+#[derive(Debug, Clone, Copy)]
+struct RequestExtent {
+    size_bytes: u64,
+    earliest_timestamp: u64,
+    latest_timestamp: u64,
+}
+
+impl RequestExtent {
+    fn of(batch: &ShardMessage) -> Self {
+        // These bounds keep an empty batch from changing the combined timestamp range.
+        let (earliest_timestamp, latest_timestamp) = batch
+            .messages
+            .iter()
+            .map(|message| message.header.origin_timestamp)
+            .fold((u64::MAX, 0), |(earliest, latest), timestamp| {
+                (earliest.min(timestamp), latest.max(timestamp))
+            });
+        Self {
+            size_bytes: batch.get_size_bytes().as_bytes_u64(),
+            earliest_timestamp,
+            latest_timestamp,
+        }
+    }
+
+    /// Returns the combined extent if it fits the byte and timestamp limits. The request
+    /// frame uses a `u32` size field even when `size_bytes_max` allows larger values.
+    fn joined(self, other: Self, size_bytes_max: u64) -> Option<Self> {
+        let joined = Self {
+            size_bytes: self.size_bytes.checked_add(other.size_bytes)?,
+            earliest_timestamp: self.earliest_timestamp.min(other.earliest_timestamp),
+            latest_timestamp: self.latest_timestamp.max(other.latest_timestamp),
+        };
+        let timestamp_span = joined
+            .latest_timestamp
+            .saturating_sub(joined.earliest_timestamp);
+        (joined.size_bytes <= size_bytes_max.min(u64::from(u32::MAX))
+            && timestamp_span <= MAX_TIMESTAMP_DELTA_MICROS)
+            .then_some(joined)
+    }
+}
+
 /// A [`ShardMessage`] together with its charge against the dispatcher's byte budget.
 ///
 /// The optional permit is acquired before the message enters a shard queue and remains owned by
@@ -189,7 +235,7 @@ pub struct ShardMessageWithPermit {
     reroutes: usize,
     /// The error of the last such write.
     missing: Option<IggyError>,
-    size_bytes: u64,
+    extent: RequestExtent,
     lineage: Option<BinaryOperationLineage>,
     bytes_permit: Option<OwnedSemaphorePermit>,
     merged_bytes_permits: Vec<OwnedSemaphorePermit>,
@@ -217,39 +263,41 @@ impl ShardMessageWithPermit {
         msg: ShardMessage,
         bytes_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
-        let size_bytes = msg.get_size_bytes().as_bytes_u64();
+        let extent = RequestExtent::of(&msg);
         Self {
             inner: msg,
             topic_order,
             transforms: None,
             reroutes: 0,
             missing: None,
-            size_bytes,
+            extent,
             lineage: binary_operation_lineage(),
             bytes_permit,
             merged_bytes_permits: Vec::new(),
         }
     }
 
-    /// Whether one request can carry both batches, whatever their size.
+    /// Checks request compatibility independently of partitioning, size and timestamp limits.
     fn shares_request_with(&self, next: &Self) -> bool {
         self.lineage == next.lineage
             && self.transforms == next.transforms
-            && Shard::same_destination(&self.inner, &next.inner)
+            // A batch out of reroutes would prevent the others from retrying.
+            && self.reroutes == next.reroutes
+            && self.inner.stream == next.inner.stream
+            && self.inner.topic == next.inner.topic
     }
 
-    /// Whether `next` can join this batch, which one permit count has to cover.
-    fn merges_with(&self, next: &Self) -> bool {
-        self.shares_request_with(next)
-            && self
-                .size_bytes
-                .checked_add(next.size_bytes)
-                .is_some_and(|size_bytes| u32::try_from(size_bytes).is_ok())
+    /// Returns the combined extent if the batches can merge before partition selection.
+    fn merged_extent(&self, next: &Self) -> Option<RequestExtent> {
+        if !self.shares_request_with(next) || self.inner.partitioning != next.inner.partitioning {
+            return None;
+        }
+        self.extent.joined(next.extent, u64::MAX)
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, other: Self, extent: RequestExtent) {
         self.inner.messages.extend(other.inner.messages);
-        self.size_bytes += other.size_bytes;
+        self.extent = extent;
         // Tokio stores a merged permit count in a u32, so retain permits separately to avoid
         // overflowing when the buffer budget exceeds u32::MAX.
         self.merged_bytes_permits.extend(other.bytes_permit);
@@ -261,25 +309,29 @@ impl ShardMessageWithPermit {
 /// [`ProducerDispatcher`](crate::clients::producer_dispatcher::ProducerDispatcher),
 /// together with the channel (queue) that feeds it.
 ///
-/// Each shard owns a task that buffers sends routed to it, merges adjacent sends that share a
-/// destination, and writes them through [`ProducerCoreBackend::send_internal`].
+/// Each shard buffers sends and can merge adjacent sends with the same stream, topic and
+/// partitioning. It calls [`ProducerCoreBackend::target_partition`] for each resulting batch.
+/// Batches retain their order within a topic while lookups for other topics proceed independently.
 ///
-/// The task asks [`ProducerCoreBackend::target_partition`] for the partition of each merged
-/// batch, and goes on with its other sources while the backend looks it up. The batches of a
-/// topic keep their order meanwhile, and the other topics do not wait for them. The task writes
-/// one batch at a time per partition of a topic and different partitions concurrently, so a
-/// partition that answers late holds up only its own batches. The batches that wait for a
-/// partition are merged into one write of up to [`batch_size`](BackgroundConfig::batch_size)
-/// bytes when they share a destination. A batch without a known partition is written alone in its
-/// topic, and a batch whose lookup fails is reported to the error callback without a write.
+/// The shard calls [`ProducerCoreBackend::send_to_partition`] for known destinations. It issues
+/// one write at a time per partition and can write to different partitions concurrently.
+/// Consecutive batches targeting the same partition can share a request up to
+/// [`batch_size`](BackgroundConfig::batch_size) bytes. Keyed batches can merge across keys,
+/// explicit partition IDs are batched separately, and a custom partitioner can group sends
+/// regardless of their original partitioning. Neither merge can combine origin timestamps
+/// more than `u32::MAX` microseconds apart.
 ///
-/// When the partition of a write is gone, the task asks
+/// If the destination is unknown, the shard calls [`ProducerCoreBackend::send_internal`]
+/// with no other write to that topic in flight. If the lookup fails, the shard reports the
+/// failure without attempting a write.
+///
+/// When the partition of a write is gone, the shard asks
 /// [`ProducerCoreBackend::retarget_partition`] for another one. The batches of the topic that did
 /// not start yet wait for the answer, so a later batch for the new partition does not pass the
 /// batch that moves there. A write that is already in flight goes on.
 ///
 /// Once the retries ended, a partition that refuses a write or leaves its outcome unknown gets no
-/// other one from the task. The batches that wait for it go to the error callback, and the ones
+/// other one from the shard. The batches that wait for it go to the error callback, and the ones
 /// that can go to any partition go to the others. A batch without a known partition is still
 /// written.
 ///
@@ -356,7 +408,7 @@ impl Shard {
                             if buffer.is_empty() {
                                 linger_deadline = tokio::time::Instant::now() + config.linger_time.get_duration();
                             }
-                            buffer_bytes += msg.size_bytes as usize;
+                            buffer_bytes += msg.extent.size_bytes as usize;
                             buffer.push(msg);
                             debug!(
                                 buffer_len = buffer.len(),
@@ -407,14 +459,15 @@ impl Shard {
         Self { tx, closed, handle }
     }
 
-    /// Drains the buffer and combines adjacent messages with the same destination.
+    /// Drains the buffer and combines adjacent messages with the same stream, topic and
+    /// partitioning.
     fn merge_batches(buffer: &mut Vec<ShardMessageWithPermit>) -> Vec<ShardMessageWithPermit> {
         let mut merged_batches: Vec<ShardMessageWithPermit> = Vec::with_capacity(buffer.len());
         for message in buffer.drain(..) {
             if let Some(last) = merged_batches.last_mut()
-                && last.merges_with(&message)
+                && let Some(extent) = last.merged_extent(&message)
             {
-                last.merge(message);
+                last.merge(message, extent);
                 continue;
             }
             merged_batches.push(message);
@@ -435,12 +488,6 @@ impl Shard {
             error!("Failed to send_async: {e}");
             IggyError::BackgroundSendError
         })
-    }
-
-    fn same_destination(first: &ShardMessage, second: &ShardMessage) -> bool {
-        first.stream == second.stream
-            && first.topic == second.topic
-            && first.partitioning == second.partitioning
     }
 }
 
@@ -467,6 +514,15 @@ mod tests {
             .payload(Bytes::from(vec![0u8; size]))
             .build()
             .unwrap()
+    }
+
+    fn dummy_batch(message: IggyMessage) -> ShardMessage {
+        ShardMessage {
+            stream: dummy_identifier(),
+            topic: dummy_identifier(),
+            messages: vec![message],
+            partitioning: None,
+        }
     }
 
     async fn charged_batch(
@@ -516,29 +572,11 @@ mod tests {
     async fn test_merge_batches_keeps_more_than_u32_max_permits_charged() {
         let budget_size = u32::MAX as usize + 1;
         let budget = Arc::new(Semaphore::new(budget_size));
-        let stream = dummy_identifier();
-        let topic = dummy_identifier();
         let first_permit = budget.clone().acquire_many_owned(u32::MAX).await.unwrap();
         let second_permit = budget.clone().acquire_owned().await.unwrap();
         let mut buffer = vec![
-            ShardMessageWithPermit::new(
-                ShardMessage {
-                    stream: stream.clone(),
-                    topic: topic.clone(),
-                    messages: vec![dummy_message(1)],
-                    partitioning: None,
-                },
-                Some(first_permit),
-            ),
-            ShardMessageWithPermit::new(
-                ShardMessage {
-                    stream,
-                    topic,
-                    messages: vec![dummy_message(1)],
-                    partitioning: None,
-                },
-                Some(second_permit),
-            ),
+            ShardMessageWithPermit::new(dummy_batch(dummy_message(1)), Some(first_permit)),
+            ShardMessageWithPermit::new(dummy_batch(dummy_message(1)), Some(second_permit)),
         ];
 
         let merged = Shard::merge_batches(&mut buffer);
@@ -551,33 +589,53 @@ mod tests {
 
     #[test]
     fn test_merge_batches_splits_batches_above_u32_max_bytes() {
-        let stream = dummy_identifier();
-        let topic = dummy_identifier();
-        let mut first = ShardMessageWithPermit::new(
-            ShardMessage {
-                stream: stream.clone(),
-                topic: topic.clone(),
-                messages: vec![dummy_message(1)],
-                partitioning: None,
-            },
-            None,
-        );
-        first.size_bytes = u64::from(u32::MAX);
-        let mut second = ShardMessageWithPermit::new(
-            ShardMessage {
-                stream,
-                topic,
-                messages: vec![dummy_message(1)],
-                partitioning: None,
-            },
-            None,
-        );
-        second.size_bytes = 1;
+        let mut first = ShardMessageWithPermit::new(dummy_batch(dummy_message(1)), None);
+        first.extent.size_bytes = u64::from(u32::MAX);
+        let mut second = ShardMessageWithPermit::new(dummy_batch(dummy_message(1)), None);
+        second.extent.size_bytes = 1;
         let mut buffer = vec![first, second];
 
         let merged = Shard::merge_batches(&mut buffer);
 
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn test_merge_batches_keeps_streams_and_topics_apart() {
+        let mut buffer: Vec<_> = [(1, 1), (2, 1), (2, 2)]
+            .into_iter()
+            .map(|(stream, topic)| {
+                let batch = ShardMessage {
+                    stream: Arc::new(Identifier::numeric(stream).unwrap()),
+                    topic: Arc::new(Identifier::numeric(topic).unwrap()),
+                    ..dummy_batch(dummy_message(1))
+                };
+                ShardMessageWithPermit::new(batch, None)
+            })
+            .collect();
+
+        assert_eq!(Shard::merge_batches(&mut buffer).len(), 3);
+    }
+
+    #[test]
+    fn test_merge_batches_splits_batches_with_timestamps_too_far_apart() {
+        const OLD: u64 = 1_000;
+        const LAST: u64 = OLD + MAX_TIMESTAMP_DELTA_MICROS;
+        let mut buffer: Vec<_> = [LAST, OLD, LAST + 1]
+            .into_iter()
+            .map(|timestamp| {
+                let mut message = dummy_message(1);
+                message.header.origin_timestamp = timestamp;
+                ShardMessageWithPermit::new(dummy_batch(message), None)
+            })
+            .collect();
+
+        let merged: Vec<_> = Shard::merge_batches(&mut buffer)
+            .iter()
+            .map(|batch| batch.inner.messages.len())
+            .collect();
+
+        assert_eq!(merged, [2, 1]);
     }
 
     #[tokio::test]
