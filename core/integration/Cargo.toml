@@ -98,12 +98,14 @@ jsonwebtoken = { workspace = true }
 keyring-core = { workspace = true }
 peer_link = { workspace = true }
 predicates = { workspace = true }
+rustls = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serial_test = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+tokio-rustls = { workspace = true }
 twox-hash = { workspace = true }
 upgrade = { workspace = true }
 zip = { workspace = true }

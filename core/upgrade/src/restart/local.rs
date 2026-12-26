@@ -67,6 +67,8 @@ use tracing_subscriber::{EnvFilter, Registry};
 const DATA_PATH_VARIABLE: &str = "IGGY_PATH";
 const CONFIG_PATH_VARIABLE: &str = "IGGY_CONFIG_PATH";
 const ENV_PATH_VARIABLE: &str = "IGGY_ENV_PATH";
+const CLIENT_AUTH_MODE_VARIABLE: &str = "IGGY_TCP_TLS_CLIENT_AUTH_MODE";
+const CLIENT_AUTH_CA_FILE_VARIABLE: &str = "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE";
 const PREFLIGHT_FLAG: &str = "--storage-preflight";
 const WIRE_LOG_FIELD: &str = "replica_wire_revision=";
 const APPLIED_OP: &str = "applied op ";
@@ -1807,16 +1809,7 @@ fn check_transports(
         ("http", "IGGY_HTTP_TLS_ENABLED"),
         ("tcp", "IGGY_TCP_TLS_ENABLED"),
     ] {
-        let tls = launch.environment.get(variable).map_or_else(
-            || {
-                config
-                    .get(transport)
-                    .and_then(|section| section.get("tls"))
-                    .and_then(|tls| tls.get("enabled"))
-                    .is_some_and(|value| value.as_bool() != Some(false))
-            },
-            |value| !value.eq_ignore_ascii_case("false"),
-        );
+        let tls = tls_enabled(launch, config, transport, variable);
         let required = endpoint.is_some_and(|endpoint| {
             if transport == "http" {
                 endpoint
@@ -1838,6 +1831,81 @@ fn check_transports(
                 }
             )));
         }
+        // The supervisor reaches every node through the Rust SDK, which cannot
+        // present a client certificate. A target that requires one passes the
+        // check above and only fails once every voter has stopped.
+        if transport == "tcp" && tls && requires_client_certificate(launch, config) {
+            return Err(unavailable(format!(
+                "cannot verify {} over TCP with TLS while it requires client certificates",
+                launch.slot
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The value the server will see for `name`. It skips an empty variable, so
+/// the file value applies, and so must this check.
+fn environment_override<'a>(launch: &'a SlotLaunch, name: &str) -> Option<&'a str> {
+    launch
+        .environment
+        .get(name)
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn tls_enabled(launch: &SlotLaunch, config: &toml::Table, transport: &str, variable: &str) -> bool {
+    environment_override(launch, variable).map_or_else(
+        || {
+            config
+                .get(transport)
+                .and_then(|section| section.get("tls"))
+                .and_then(|tls| tls.get("enabled"))
+                .is_some_and(|value| value.as_bool() != Some(false))
+        },
+        |value| !value.eq_ignore_ascii_case("false"),
+    )
+}
+
+fn client_auth_mode<'a>(launch: &'a SlotLaunch, config: &'a toml::Table) -> Option<&'a str> {
+    environment_override(launch, CLIENT_AUTH_MODE_VARIABLE)
+        .or_else(|| client_auth_setting(config, "mode"))
+}
+
+fn requires_client_certificate(launch: &SlotLaunch, config: &toml::Table) -> bool {
+    client_auth_mode(launch, config).is_some_and(|mode| mode.eq_ignore_ascii_case("required"))
+}
+
+fn client_auth_setting<'a>(config: &'a toml::Table, key: &str) -> Option<&'a str> {
+    config
+        .get("tcp")?
+        .get("tls")?
+        .get("client_auth")?
+        .get(key)?
+        .as_str()
+}
+
+/// A clone runs in its own directory, so a relative `ca_file` would no longer
+/// find the bundle the original server reads from its working directory.
+fn absolutize_client_auth_ca_file(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
+    let config = launch_config(launch)?;
+    // A server that does not check client certificates never reads the file,
+    // and a build that predates the setting rejects the unknown variable.
+    let checks_client_certificates = tls_enabled(launch, &config, "tcp", "IGGY_TCP_TLS_ENABLED")
+        && client_auth_mode(launch, &config)
+            .is_some_and(|mode| !mode.eq_ignore_ascii_case("disabled"));
+    if !checks_client_certificates {
+        return Ok(());
+    }
+    let absolute = environment_override(launch, CLIENT_AUTH_CA_FILE_VARIABLE)
+        .or_else(|| client_auth_setting(&config, "ca_file"))
+        .map(str::trim)
+        .filter(|path| !path.is_empty() && Path::new(path).is_relative())
+        .map(|path| launch.working_directory.join(path).display().to_string());
+    if let Some(absolute) = absolute {
+        let _: Option<String> = launch
+            .environment
+            .insert(CLIENT_AUTH_CA_FILE_VARIABLE.to_owned(), absolute);
     }
     Ok(())
 }
@@ -2024,6 +2092,7 @@ fn clone_launches(
         .into_iter()
         .map(|mut launch| {
             resolve_environment(&mut launch)?;
+            absolutize_client_auth_ca_file(&mut launch)?;
             // An absolute path prevents Figment from loading a rehearsal ancestor's config.
             let config = launch
                 .configuration

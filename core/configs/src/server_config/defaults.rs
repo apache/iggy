@@ -38,7 +38,7 @@ use super::partition::PartitionConfig;
 use super::quic::{QuicCertificateConfig, QuicConfig};
 use super::server::ServerConfig;
 use super::sharding::ShardingConfig;
-use super::tcp::{TcpConfig, TcpTlsConfig};
+use super::tcp::{TcpConfig, TcpTlsClientAuthConfig, TcpTlsConfig};
 use super::tiered_storage::TieredStorageConfig;
 use super::websocket::{WebSocketConfig, WebSocketTlsConfig};
 use crate::common::defaults::server_config::cluster::nodes::values::Values as EmbeddedClusterNode;
@@ -388,6 +388,7 @@ impl Default for TcpTlsConfig {
             self_signed: SERVER_CONFIG.tcp.tls.self_signed,
             cert_file: SERVER_CONFIG.tcp.tls.cert_file.parse().unwrap(),
             key_file: SERVER_CONFIG.tcp.tls.key_file.parse().unwrap(),
+            client_auth: TcpTlsClientAuthConfig::default(),
         }
     }
 }

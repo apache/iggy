@@ -343,3 +343,219 @@ fn given_conflicting_settings_when_rehearsing_should_honor_the_child_environment
     let _default = launch.environment.remove("IGGY_TCP_TLS_ENABLED");
     assert!(isolate_nodes(&mut launch, &ports, None).is_err());
 }
+
+fn tcp_tls_launch(root: &TempDir, name: &str, client_auth_mode: Option<&str>) -> SlotLaunch {
+    let config = root.path().join(format!("{name}.toml"));
+    let client_auth = client_auth_mode.map_or_else(String::new, |mode| {
+        format!("[tcp.tls.client_auth]\nmode='{mode}'\nca_file='ca.pem'\n")
+    });
+    fs::write(&config, format!("[tcp.tls]\nenabled=true\n{client_auth}")).unwrap();
+    SlotLaunch {
+        slot: NodeSlot(0),
+        executable: root.path().join("server"),
+        data_directory: root.path().to_owned(),
+        working_directory: root.path().to_owned(),
+        log_file: root.path().join("log"),
+        environment: BTreeMap::new(),
+        configuration: Some(config),
+        arguments: Vec::new(),
+    }
+}
+
+fn tcp_tls_endpoint() -> ClusterEndpoint {
+    ClusterEndpoint {
+        slot: NodeSlot(0),
+        tcp: "127.0.0.1:8090".to_owned(),
+        http: None,
+        metrics_path: String::new(),
+        tcp_tls: Some(TlsSettings {
+            server_name: "localhost".to_owned(),
+            ca_file: None,
+        }),
+        http_tls: None,
+    }
+}
+
+fn transports_pass(launch: &SlotLaunch) -> bool {
+    let config = launch_config(launch).unwrap();
+    check_transports(launch, &config, Some(&tcp_tls_endpoint())).is_ok()
+}
+
+#[test]
+fn given_a_restart_that_only_changes_the_client_auth_mode_when_checking_transports_should_refuse_required()
+ {
+    let root = TempDir::new().unwrap();
+
+    let source = tcp_tls_launch(&root, "source", None);
+    let optional = tcp_tls_launch(&root, "optional", Some("optional"));
+    let disabled = tcp_tls_launch(&root, "disabled", Some("disabled"));
+    assert!(transports_pass(&source));
+    assert!(transports_pass(&optional));
+    assert!(transports_pass(&disabled));
+
+    let target = tcp_tls_launch(&root, "required", Some("required"));
+    assert!(
+        !transports_pass(&target),
+        "a target that requires client certificates must be refused before any voter stops"
+    );
+}
+
+#[test]
+fn given_a_client_auth_mode_in_the_environment_when_checking_transports_should_prefer_it_to_the_file()
+ {
+    let root = TempDir::new().unwrap();
+
+    let mut required_by_environment = tcp_tls_launch(&root, "disabled", Some("disabled"));
+    let _disabled_in_file = required_by_environment.environment.insert(
+        "IGGY_TCP_TLS_CLIENT_AUTH_MODE".to_owned(),
+        "required".to_owned(),
+    );
+    assert!(!transports_pass(&required_by_environment));
+
+    let mut disabled_by_environment = tcp_tls_launch(&root, "required", Some("required"));
+    let _required_in_file = disabled_by_environment.environment.insert(
+        "IGGY_TCP_TLS_CLIENT_AUTH_MODE".to_owned(),
+        "disabled".to_owned(),
+    );
+    assert!(transports_pass(&disabled_by_environment));
+}
+
+#[test]
+fn given_an_empty_client_auth_mode_in_the_environment_when_checking_transports_should_read_the_file()
+ {
+    let root = TempDir::new().unwrap();
+
+    let mut launch = tcp_tls_launch(&root, "required", Some("required"));
+    let _empty = launch
+        .environment
+        .insert("IGGY_TCP_TLS_CLIENT_AUTH_MODE".to_owned(), String::new());
+    assert!(
+        !transports_pass(&launch),
+        "the server skips an empty variable, so the file still requires certificates"
+    );
+}
+
+#[test]
+fn given_an_empty_tls_switch_in_the_environment_when_checking_transports_should_read_the_file() {
+    let root = TempDir::new().unwrap();
+    let tls_off = root.path().join("tls-off.toml");
+    fs::write(&tls_off, "[tcp.tls]\nenabled=false\n").unwrap();
+    let mut launch = tcp_tls_launch(&root, "unused", None);
+    launch.configuration = Some(tls_off);
+    let _empty = launch
+        .environment
+        .insert("IGGY_TCP_TLS_ENABLED".to_owned(), String::new());
+
+    let config = launch_config(&launch).unwrap();
+    assert!(
+        check_transports(&launch, &config, None).is_ok(),
+        "the server skips an empty variable, so TLS stays off as the file says"
+    );
+}
+
+#[test]
+fn given_no_client_certificate_checks_when_cloning_should_not_add_a_ca_file_variable() {
+    let root = TempDir::new().unwrap();
+    let rehearsal = root.path().join("rehearsal");
+    let build = PinnedBuild {
+        executable: root.path().join("server"),
+        digest: Digest::of(b"target"),
+        identity: crate::catalog::candidate_identity().unwrap(),
+        proof: IdentityProof::Reported,
+        configuration: None,
+    };
+    let tls_off = root.path().join("tls-off.toml");
+    fs::write(
+        &tls_off,
+        "[tcp.tls]\nenabled=false\n[tcp.tls.client_auth]\nmode='optional'\nca_file='ca.pem'\n",
+    )
+    .unwrap();
+
+    let mut disabled = tcp_tls_launch(&root, "disabled", Some("disabled"));
+    let mut omitted = tcp_tls_launch(&root, "omitted", None);
+    let mut without_tls = tcp_tls_launch(&root, "unused", None);
+    without_tls.configuration = Some(tls_off);
+    omitted.environment.extend([(
+        "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE".to_owned(),
+        "ca.pem".to_owned(),
+    )]);
+    for launch in [&mut disabled, &mut omitted, &mut without_tls] {
+        launch.environment.extend([(
+            DATA_PATH_VARIABLE.to_owned(),
+            root.path().display().to_string(),
+        )]);
+    }
+
+    let clones = clone_launches(&[disabled, omitted, without_tls], &build, &rehearsal).unwrap();
+    assert!(
+        !clones[0]
+            .environment
+            .contains_key("IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"),
+        "mode disabled never reads the file"
+    );
+    assert_eq!(
+        clones[1].environment["IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"], "ca.pem",
+        "an operator's own value stays untouched when nothing checks certificates"
+    );
+    assert!(
+        !clones[2]
+            .environment
+            .contains_key("IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"),
+        "with TCP TLS off the variable is unknown to the server"
+    );
+}
+
+#[test]
+fn given_a_relative_client_auth_ca_file_when_cloning_should_pass_an_absolute_path() {
+    let root = TempDir::new().unwrap();
+    let rehearsal = root.path().join("rehearsal");
+    let build = PinnedBuild {
+        executable: root.path().join("server"),
+        digest: Digest::of(b"target"),
+        identity: crate::catalog::candidate_identity().unwrap(),
+        proof: IdentityProof::Reported,
+        configuration: None,
+    };
+
+    let mut from_file = tcp_tls_launch(&root, "optional", Some("optional"));
+    from_file.environment.extend([(
+        DATA_PATH_VARIABLE.to_owned(),
+        root.path().display().to_string(),
+    )]);
+    let clones_from_file = clone_launches(&[from_file], &build, &rehearsal).unwrap();
+    assert_eq!(
+        Path::new(&clones_from_file[0].environment["IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"]),
+        root.path().join("ca.pem"),
+        "the clone runs in its own directory and must not look for the file there"
+    );
+
+    let mut from_environment = tcp_tls_launch(&root, "optional", Some("optional"));
+    from_environment.environment.extend([(
+        DATA_PATH_VARIABLE.to_owned(),
+        root.path().display().to_string(),
+    )]);
+    from_environment.environment.extend([(
+        "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE".to_owned(),
+        "certs/other.pem".to_owned(),
+    )]);
+    let clones_from_environment = clone_launches(&[from_environment], &build, &rehearsal).unwrap();
+    assert_eq!(
+        Path::new(&clones_from_environment[0].environment["IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"]),
+        root.path().join("certs/other.pem")
+    );
+
+    let mut absolute = tcp_tls_launch(&root, "optional", Some("optional"));
+    absolute.environment.extend([(
+        DATA_PATH_VARIABLE.to_owned(),
+        root.path().display().to_string(),
+    )]);
+    absolute.environment.extend([(
+        "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE".to_owned(),
+        "/etc/iggy/ca.pem".to_owned(),
+    )]);
+    let clones_from_absolute = clone_launches(&[absolute], &build, &rehearsal).unwrap();
+    assert_eq!(
+        clones_from_absolute[0].environment["IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"],
+        "/etc/iggy/ca.pem"
+    );
+}

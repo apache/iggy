@@ -221,6 +221,15 @@ TCP is the highest-throughput transport. These two keys, plus the TLS block belo
 | `cert_file` | `"core/certs/iggy_cert.pem"` | PEM certificate path. |
 | `key_file` | `"core/certs/iggy_key.pem"` | PEM key path. |
 
+#### `[tcp.tls.client_auth]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `mode` | `"disabled"` | `disabled` asks clients for no certificate. `optional` lets a client present one: a certificate that does not verify ends the connection, and a client without one connects as before. `required` refuses a client that has no verifying certificate. Any mode other than `disabled` needs `tcp.enabled = true`, `tcp.tls.enabled = true` and a `ca_file`. |
+| `ca_file` | `""` | PEM file with the CA certificates that client certificates must chain to. |
+
+A client certificate verifies when its chain ends in a certificate of `ca_file`, it is inside its validity period, and it may be used for client authentication. A certificate that carries a Key Usage extension must include `digitalSignature`. Revocation is not checked. See [Client certificates](/docs/server/security#client-certificates) for how to stop trusting a CA.
+
 ### `[quic]`
 
 | Key | Default | Description |

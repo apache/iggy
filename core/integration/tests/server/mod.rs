@@ -213,4 +213,5 @@ mod scoped_lists;
 // the sessions and tokens they revoke, on every transport.
 mod credential_revocation;
 mod specific;
+mod tcp_tls_client_auth;
 mod telemetry;
