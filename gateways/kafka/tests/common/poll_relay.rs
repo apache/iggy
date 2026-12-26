@@ -52,15 +52,16 @@ const CHUNK: usize = 64 * 1024;
 ///
 /// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
 /// [`Self::stall_waits`] holds, each of those polls that waits for messages. While
-/// [`Self::stall_sends`] holds, it keeps each send of messages. While [`Self::stall_reads`] holds a
-/// command code, it keeps each read with that code, and while [`Self::stall_writes`] holds an
-/// operation, each write of that kind. It sends the kept ones on when their stall ends.
-/// Iggy then answers them late, on the connections they came in on. While
-/// [`Self::stall_send_replies`] holds, the sends pass, but not their replies, and so do the reads of
-/// one kind while [`Self::stall_read_replies`] holds their command code. While [`Self::pace`]
-/// holds a rate, it passes replies back at that many bytes a second, and while [`Self::lag`] holds
-/// a time, that much later. [`Self::lose_next`] makes it lose one request. It counts the polls and
-/// the topic reads that pass, see [`Self::polls`] and [`Self::topic_reads`].
+/// [`Self::stall_sends`] holds, it keeps each send of messages, and while
+/// [`Self::stall_open_sends`] holds, those on the older connections. While [`Self::stall_reads`]
+/// holds a command code, it keeps each read with that code, and while [`Self::stall_writes`] holds
+/// an operation, each write of that kind. It sends the kept ones on when their stall ends. Iggy
+/// then answers them late, on the connections they came in on. While [`Self::stall_send_replies`]
+/// holds, the sends pass, but not their replies, and so do the reads of one kind while
+/// [`Self::stall_read_replies`] holds their command code. While [`Self::pace`] holds a rate, it
+/// passes replies back at that many bytes a second, and while [`Self::lag`] holds a time, that much
+/// later. [`Self::lose_next`] makes it lose one request. It counts the polls and the topic reads
+/// that pass, see [`Self::polls`] and [`Self::topic_reads`].
 pub struct PollRelay {
     address: String,
     stall: watch::Sender<Stalls>,
@@ -95,7 +96,7 @@ impl PollRelay {
         let counted = Arc::clone(&counts);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
-                accepted.fetch_add(1, Ordering::SeqCst);
+                let connection = accepted.fetch_add(1, Ordering::SeqCst);
                 let outbound = TcpStream::connect(&upstream).await.expect("upstream");
                 let (stalls, paces, lags) = (stalls.clone(), paces.clone(), lags.clone());
                 let counted = Arc::clone(&counted);
@@ -104,7 +105,7 @@ impl PollRelay {
                     let (mut responses, mut writes) = outbound.into_split();
                     let muted = AtomicBool::new(false);
                     let held = (&muted, stalls.clone(), &*counted);
-                    let stalls = (stalled, stalls);
+                    let stalls = ((stalled, connection), stalls);
                     tokio::select! {
                         () = pass_requests(requests, &mut writes, stalls, &muted, &counted) => {}
                         () = pass_replies(&mut responses, &mut replies, held, paces, lags) => {}
@@ -146,7 +147,15 @@ impl PollRelay {
 
     /// Starts or ends the stall of sends. Ending it sends on every send it kept.
     pub fn stall_sends(&self, stall: bool) {
-        self.stall.send_modify(|stalls| stalls.sends = stall);
+        let connections = stall.then_some(usize::MAX);
+        self.stall.send_modify(|stalls| stalls.sends = connections);
+    }
+
+    /// Starts the stall of the sends on the connections that are open now. Those on later ones
+    /// pass. [`Self::stall_sends`] ends it.
+    pub fn stall_open_sends(&self) {
+        let connections = Some(self.connections());
+        self.stall.send_modify(|stalls| stalls.sends = connections);
     }
 
     /// Starts the stall of the reads with the command code `code`, or ends it with `None`. Ending it
@@ -222,8 +231,8 @@ impl PollRelay {
 struct Stalls {
     /// The polls of the stalled partitions.
     polls: Option<StalledPolls>,
-    /// Every send of messages.
-    sends: bool,
+    /// Every send of messages on the first so many connections.
+    sends: Option<usize>,
     /// The reads with this command code.
     reads: Option<u32>,
     /// The writes with this operation.
@@ -243,14 +252,18 @@ enum StalledPolls {
 }
 
 impl Stalls {
-    fn hold(self, frame: &[u8], stalled: &[u32]) -> bool {
+    /// Whether `frame` waits, on the connection numbered `connection` from 0.
+    fn hold(self, frame: &[u8], (stalled, connection): (&[u32], usize)) -> bool {
         let polls = match self.polls {
             None => false,
             Some(StalledPolls::All) => true,
             Some(StalledPolls::Waiting) => waits(frame),
         };
         (polls && polled_partition(frame).is_some_and(|polled| stalled.contains(&polled)))
-            || (self.sends && is_send(frame))
+            || (self
+                .sends
+                .is_some_and(|connections| connection < connections)
+                && is_send(frame))
             || (self.reads.is_some() && self.reads == request_code(frame))
             || self.write.is_some_and(|write| is_write(frame, write))
     }
@@ -267,12 +280,13 @@ impl Stalls {
 }
 
 /// Passes request frames on until a side closes. Keeps each frame that `stalls` holds for the
-/// `stalled` partitions, and sends the kept ones on, in order, once it no longer does. Sets `muted`
-/// before a request whose reply `stalls` holds. Counts each poll and each topic read in `counts`.
+/// stalled partitions or the connection in `stalled`, and sends the kept ones on, in order, once it
+/// no longer does. Sets `muted` before a request whose reply `stalls` holds. Counts each poll and
+/// each topic read in `counts`.
 async fn pass_requests(
     requests: OwnedReadHalf,
     writes: &mut OwnedWriteHalf,
-    (stalled, mut stalls): (&[u32], watch::Receiver<Stalls>),
+    (stalled, mut stalls): ((&[u32], usize), watch::Receiver<Stalls>),
     muted: &AtomicBool,
     counts: &Counts,
 ) {

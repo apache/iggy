@@ -40,7 +40,8 @@ use iggy_common::Consumer;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{BinaryTransport, Client, HttpMethod, SystemClient};
 use iggy_common::{ConnectionStringUtils, DiagnosticEvent, Partitioner, TransportProtocol};
-use std::fmt::Debug;
+use std::error::Error;
+use std::fmt::{self, Debug, Display, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::spawn;
@@ -1183,6 +1184,60 @@ impl IggyClient {
             | ClientWrapper::Iggy(_) => Err(IggyError::FeatureUnavailable),
         }
     }
+
+    /// [`Client::resolve_operation`], which also tells when no later replay can prove the
+    /// outcome of `op`.
+    ///
+    /// The server can refuse a replay for good, for example after the topic of the operation was
+    /// deleted. [`Client::resolve_operation`] then returns `OperationUncertain(op)` each time, as
+    /// it does while the server is away. This method returns [`ReplayError::Refused`] instead.
+    /// The operation stays retained and keeps its lane, so a caller that gives up calls
+    /// [`Client::abandon_operation`].
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::Refused`] with that refusal, and else [`ReplayError::Failed`] with the
+    /// error that [`Client::resolve_operation`] returns.
+    pub async fn replay_operation(&self, op: u64, deadline: Instant) -> Result<(), ReplayError> {
+        iggy_common::with_binary_deadline(deadline.into(), async {
+            let client = timeout_at(iggy_common::binary_operation_deadline(), self.client.read())
+                .await
+                .map_err(|_| IggyError::OperationUncertain(op))?;
+            client.replay_operation(op, deadline).await
+        })
+        .await
+        .map_err(|failure| match failure.refusal() {
+            Some(refusal) => ReplayError::Refused(refusal.clone()),
+            None => ReplayError::Failed(failure.error),
+        })
+    }
+}
+
+/// Why [`IggyClient::replay_operation`] proved no successful commit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplayError {
+    /// The error that [`Client::resolve_operation`] returns for the replay. After
+    /// `OperationUncertain`, a later replay can still prove the outcome.
+    Failed(IggyError),
+    /// The refusal that each later replay meets again. The outcome stays unknown.
+    Refused(IggyError),
+}
+
+impl Display for ReplayError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(error) => Display::fmt(error, f),
+            Self::Refused(refusal) => write!(f, "the server refuses each replay: {refusal}"),
+        }
+    }
+}
+
+impl Error for ReplayError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Failed(error) | Self::Refused(error) => Some(error),
+        }
+    }
 }
 
 impl Drop for IggyClient {
@@ -1610,6 +1665,50 @@ mod tests {
         drop(guard);
         assert!(client_lock.read().await.retains_operation(op).await);
         client.abandon_operation(op).await.unwrap();
+    }
+
+    /// `OperationUncertain` alone would make a caller replay such an operation without end.
+    #[tokio::test(start_paused = true)]
+    async fn given_an_uncertain_operation_when_its_replay_is_refused_should_tell_a_refusal_for_good()
+     {
+        let cluster = FakeCluster::new(1);
+        let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
+            connected(&cluster, 1).await,
+        )));
+        let refuse = || Answer::Refuse(IggyError::Unauthorized);
+        cluster.script(
+            &endpoint(0),
+            CREATE_STREAM_CODE,
+            [Answer::Silence, Answer::Silence, refuse(), refuse()],
+        );
+        let created = client
+            .create_stream("stream", &StreamCreateOptions::default())
+            .await;
+        let Err(IggyError::OperationUncertain(op)) = created else {
+            panic!("a sent mutation must return its retained operation identity");
+        };
+        let soon = || (tokio::time::Instant::now() + Duration::from_secs(5)).into_std();
+        let uncertain = IggyError::OperationUncertain(op);
+
+        assert_eq!(
+            client.replay_operation(op, soon()).await,
+            Err(ReplayError::Failed(uncertain.clone())),
+            "no answer: a later replay can prove it"
+        );
+        assert_eq!(
+            client.replay_operation(op, soon()).await,
+            Err(ReplayError::Refused(IggyError::Unauthorized))
+        );
+        assert_eq!(
+            client.resolve_operation(op, soon()).await,
+            Err(uncertain),
+            "the refusal released nothing"
+        );
+        client.abandon_operation(op).await.unwrap();
+        assert_eq!(
+            client.replay_operation(op, soon()).await,
+            Err(ReplayError::Failed(IggyError::OperationNotRetained(op)))
+        );
     }
 
     #[test]
