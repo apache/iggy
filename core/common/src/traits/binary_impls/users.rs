@@ -20,7 +20,7 @@ use crate::wire_conversions::{identifier_to_wire, page_from_wire, permissions_to
 use crate::{
     BinaryClient, Credentials, Identifier, IdentityInfo, IggyError, NamedPageQuery, Page,
     Permissions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
-    UserUpdateOptions,
+    UserUpdateOptions, Validatable,
 };
 use bytes::Bytes;
 use iggy_binary_protocol::WireName;
@@ -89,6 +89,9 @@ impl<B: BinaryClient> UserClient for B {
         super::validate_username(username)?;
         super::validate_password(password)?;
         let wire_name = WireName::new(username).map_err(|_| IggyError::InvalidFormat)?;
+        if let Some(permissions) = &permissions {
+            permissions.validate()?;
+        }
         let wire_perms = permissions.as_ref().map(permissions_to_wire);
         let response = self
             .send_raw_with_response(
@@ -139,6 +142,9 @@ impl<B: BinaryClient> UserClient for B {
     ) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
         let wire_id = identifier_to_wire(user_id)?;
+        if let Some(permissions) = &permissions {
+            permissions.validate()?;
+        }
         let wire_perms = permissions.as_ref().map(permissions_to_wire);
         let _: Bytes = self
             .send_raw_with_response(
