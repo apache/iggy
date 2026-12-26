@@ -272,9 +272,13 @@ Crash durability follows the topic's `durability` policy: `replicated` confirms 
 
 The client exposes `CreateConsumerGroup`, `JoinConsumerGroup`, `LeaveConsumerGroup`, `GetConsumerGroups` and `SyncConsumerGroup`. A one-shot `PollMessages` reads an explicit partition. Use `reader.NewPartitionReader` or `reader.NewIggyConsumer` with `iggcon.NewGroupConsumer` to read the full assignment.
 
+When you build from source, a client can open only one reader or consumer for a given stream, topic and group. Both constructors return `ierror.ErrInvalidCommand` for a duplicate. A failed join or completed close releases the reservation. Use the same identifiers each time because the client treats names and numeric IDs as distinct.
+
 The reader joins, refreshes assignments and leaves on `Close`. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
 
 > Unreleased: if the group does not exist, the reader fails with `ierror.ErrConsumerGroupNameNotFound` (5003), which wraps the `ierror.ErrConsumerGroupIdNotFound` (5000) of the server. If the group disappears later, `Next` returns that error in a `reader.ReadError`. `v0.10.0` returns the 5000 alone, so `errors.Is(err, ierror.ErrConsumerGroupIdNotFound)` matches in both versions.
+
+If the client signs out, the reader reports `ierror.ErrUnauthenticated` once for all partitions. It retries and resumes after sign-in. Under `CommitAfterProcessing`, `Shutdown` waits for the running handler until the shutdown context ends. A handler can call `Shutdown` with its own context to request a stop. In that case, `Consume` counts the message after the handler succeeds, closes the reader and reports any close error.
 
 ## Geo topics and their shadow topics
 

@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
@@ -41,7 +43,7 @@ func TestTopicCache_DropStreamRestartsItsCursorsAndForgetsEveryCount(t *testing.
 	keys := []topicKey{doomed, doomedSibling, survivor}
 
 	for _, key := range keys {
-		cache.setPartitionsCount(key, 4)
+		cache.setPartitionsCount(key, 4, 0)
 		cache.nextBalanced(key, 4)
 	}
 
@@ -80,6 +82,25 @@ func TestTopologyChanges_DropTheCachedDiscoveryOfEveryAlias(t *testing.T) {
 			apply: func(client *IggyTcpClient) error { return client.CreatePartitions(ctx, streamId, topicId, 1) }},
 		{name: "partition delete", operation: vsr.OperationDeletePartitions,
 			apply: func(client *IggyTcpClient) error { return client.DeletePartitions(ctx, streamId, topicId, 1) }},
+		{name: "topic rename", operation: vsr.OperationUpdateResource,
+			apply: func(client *IggyTcpClient) error {
+				renamed := "renamed-topic"
+				return client.UpdateTopic(ctx, streamId, topicId, iggcon.TopicUpdate{Name: &renamed})
+			}},
+		{name: "stream rename", operation: vsr.OperationUpdateResource,
+			apply: func(client *IggyTcpClient) error {
+				renamed := "renamed-stream"
+				return client.UpdateStream(ctx, streamId, iggcon.StreamUpdate{Name: &renamed})
+			}},
+		{name: "raw partition create", operation: vsr.OperationCreatePartitions,
+			apply: func(client *IggyTcpClient) error {
+				payload, err := (&command.CreatePartitions{StreamId: streamId, TopicId: topicId, PartitionsCount: 1}).MarshalBinary()
+				if err != nil {
+					return err
+				}
+				_, err = client.SendBinaryRequest(ctx, uint32(command.CreatePartitionsCode), payload)
+				return err
+			}},
 	}
 	for _, change := range changes {
 		t.Run(change.name, func(t *testing.T) {
@@ -88,7 +109,7 @@ func TestTopologyChanges_DropTheCachedDiscoveryOfEveryAlias(t *testing.T) {
 				return replyFrame(change.operation, resultSection())
 			})
 			for _, key := range aliases {
-				client.topics.setPartitionsCount(key, 3)
+				client.topics.setPartitionsCount(key, 3, 0)
 				client.polls.routes = map[string]pollRoute{"cached": {}}
 			}
 
@@ -103,6 +124,48 @@ func TestTopologyChanges_DropTheCachedDiscoveryOfEveryAlias(t *testing.T) {
 			}
 		})
 	}
+	t.Run("resolved partition create", func(t *testing.T) {
+		var allowCommit atomic.Bool
+		var server *testListener
+		server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, managedLinkSession)
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return clusterMetadataFrame(t, 0, server.address())
+			case read.operation() == vsr.OperationCreatePartitions:
+				if !allowCommit.Load() {
+					return nil
+				}
+				return replyFrame(vsr.OperationCreatePartitions, resultSection())
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		})
+		client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+		require.NoError(t, client.Connect(ctx))
+		shortCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		err := client.CreatePartitions(shortCtx, streamId, topicId, 1)
+		var uncertain ierror.OperationUncertain
+		require.ErrorAs(t, err, &uncertain)
+
+		allowCommit.Store(true)
+		for _, key := range aliases {
+			client.topics.setPartitionsCount(key, 3, 0)
+			client.polls.routes = map[string]pollRoute{"cached": {}}
+		}
+		require.NoError(t, client.ResolveOperation(ctx, uncertain.OperationID))
+		for _, key := range aliases {
+			_, cached := client.topics.partitionsCount(key)
+			assert.False(t, cached, "the count cached under %+v", key)
+			for _, route := range client.polls.routes {
+				assert.NotEqual(t, client.polls.cleared, route.cleared, "the route is stale")
+			}
+		}
+	})
 }
 
 func TestDeleteStream_DropsTheCachedTopicsOfTheStream(t *testing.T) {
@@ -171,6 +234,66 @@ func TestBalancedSendRetriesThePartitionCountRouteWithoutChangingCoordinator(t *
 	assert.Equal(t, reads[0].clientID(), reads[2].clientID())
 }
 
+func TestBalancedSendSucceedsWhenTopicCacheClearsAfterLookup(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	serve(serverConn, func(_ int, read request) []byte {
+		if read.code() == uint32(command.GetPartitionRouteCode) {
+			return pollRoutingReply(t, read, 0, 10)
+		}
+		return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+	})
+	stream, topic, _ := groupConsumer(t)
+	message, err := iggcon.NewIggyMessage([]byte("balanced"))
+	require.NoError(t, err)
+
+	cleared := false
+	client.testHookCountLookup = func() {
+		client.topics.invalidateAll()
+		cleared = true
+	}
+	_, err = client.SendMessages(t.Context(), stream, topic, iggcon.None(), []iggcon.IggyMessage{message})
+	require.NoError(t, err)
+	require.True(t, cleared)
+}
+
+func TestBalancedSendRetriesPartitionCountLookupAfterTransientNotCommitted(t *testing.T) {
+	var rosterAttempts atomic.Int32
+	var server *testListener
+	server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.operation() == vsr.OperationRegister:
+			return registerReplyFrame(7, managedLinkSession)
+		case read.code() == uint32(command.BindSessionCode):
+			return bindReplyFrame(7, read.sessionID())
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			if rosterAttempts.Add(1) == 2 {
+				// Close connection during roster read so consumerRoute returns ErrTransientNotCommitted.
+				return nil
+			}
+			return clusterMetadataFrame(t, 0, server.address())
+		case read.code() == uint32(command.GetPartitionRouteCode):
+			return pollRoutingReply(t, read, 0, 10)
+		case read.operation() == vsr.OperationSendMessages:
+			return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+		default:
+			return replyFrame(read.operation(), nil)
+		}
+	})
+	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	// Clear hasRoster so topicPartitionsCount triggers a roster read whose link closes.
+	client.links.hasRoster.Store(false)
+
+	stream, topic, _ := groupConsumer(t)
+	message, err := iggcon.NewIggyMessage([]byte("balanced"))
+	require.NoError(t, err)
+	_, err = client.SendMessages(ctx, stream, topic, iggcon.None(), []iggcon.IggyMessage{message})
+	require.NoError(t, err, "topicPartitionsCount must retry after ErrTransientNotCommitted")
+	assert.GreaterOrEqual(t, rosterAttempts.Load(), int32(3))
+}
+
 func TestPartitionRouteRefreshReplacesTheCachedPartitionCount(t *testing.T) {
 	client, serverConn := newPipeClient(t)
 	routes, polls := 0, 0
@@ -205,7 +328,7 @@ func TestBalancedSendReselectsOnceAfterPartitionDisappears(t *testing.T) {
 	client.MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
 	stream, topic, _ := groupConsumer(t)
 	key := newTopicKey(stream, topic)
-	client.topics.setPartitionsCount(key, 4)
+	client.topics.setPartitionsCount(key, 4, 0)
 	for range 3 {
 		client.topics.nextBalanced(key, 4)
 	}
@@ -220,7 +343,7 @@ func TestBalancedSendReselectsOnceAfterPartitionDisappears(t *testing.T) {
 			return reply
 		}
 		sends = append(sends, read)
-		if len(sends) == 1 {
+		if read.partitionID(t) >= 2 {
 			return statusReplyFrame(read.operation(), uint32(ierror.PartitionNotFoundCode), nil)
 		}
 		return replyFrame(read.operation(), zeroConfirmations())
@@ -230,25 +353,73 @@ func TestBalancedSendReselectsOnceAfterPartitionDisappears(t *testing.T) {
 	require.NoError(t, err)
 	_, err = client.SendMessages(context.Background(), stream, topic, iggcon.None(), []iggcon.IggyMessage{message})
 	require.NoError(t, err)
-	require.Len(t, sends, 2)
+	require.Len(t, sends, 3)
 	require.Equal(t, uint32(3), sends[0].partitionID(t))
-	require.Equal(t, uint32(1), sends[1].partitionID(t))
-	require.Less(t, sends[0].requestID(), sends[1].requestID())
+	require.Equal(t, uint32(3), sends[1].partitionID(t))
+	require.Equal(t, sends[0].requestID(), sends[1].requestID())
+	require.Equal(t, uint32(1), sends[2].partitionID(t))
+	require.Less(t, sends[0].requestID(), sends[2].requestID())
 	firstBatch := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(sends[0].payload))
-	secondBatch := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(sends[1].payload))
-	require.Equal(t, sends[0].payload[firstBatch:], sends[1].payload[secondBatch:], "reselection preserves the encoded batch")
-	decoded, err := s2.Decode(nil, sends[1].payload[secondBatch+batch.HeaderSize+batch.MessageHeaderSize:])
+	secondBatch := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(sends[2].payload))
+	require.Equal(t, sends[0].payload[firstBatch:], sends[2].payload[secondBatch:], "reselection preserves the encoded batch")
+	decoded, err := s2.Decode(nil, sends[2].payload[secondBatch+batch.HeaderSize+batch.MessageHeaderSize:])
 	require.NoError(t, err)
 	require.Equal(t, payload, decoded)
 	require.Equal(t, uint32(0), client.topics.nextBalanced(key, 2), "reselection does not advance the producer cursor twice")
 	require.GreaterOrEqual(t, requestCount(server.recorded(), command.GetPartitionRouteCode), 2)
 }
 
+func TestBalancedSendReselectionPreservesMetadataFloorAgainstLaggingNode(t *testing.T) {
+	var leaderRefused atomic.Bool
+	fixture := newPrimaryPollFixture(t, func(primary, _ int, read request) ([]byte, bool) {
+		if read.code() == uint32(command.GetPartitionRouteCode) {
+			// Lagging backup still has the deleted topic's incarnation (5), older
+			// metadata op (100), and stale count (2).
+			reply := pollRoutingReply(t, read, uint8(primary+1), 100)
+			binary.LittleEndian.PutUint64(reply[vsr.HeaderSize:], 5)
+			binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+20:], 2)
+			return reply, true
+		}
+		return nil, false
+	}, func(_ int, read request) ([]byte, bool) {
+		if read.code() == uint32(command.GetPartitionRouteCode) {
+			if leaderRefused.CompareAndSwap(false, true) {
+				return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil), true
+			}
+			reply := pollRoutingReply(t, read, 1, 200)
+			binary.LittleEndian.PutUint64(reply[vsr.HeaderSize:], 20)
+			binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+20:], 3)
+			return reply, true
+		}
+		return nil, false
+	})
+	awaitReplicaLinks(t, fixture)
+	stream, topic, _ := groupConsumer(t)
+	key := newTopicKey(stream, topic)
+	query := binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 0)
+	// Seed a newer route for partition 0 of the recreated topic (incarnation 20, op 200, count 3).
+	_, err := fixture.client.acceptLookup(fixture.client.sessionFence, string(query), query, iggcon.PartitionRoute{
+		Incarnation:     20,
+		MetadataOp:      200,
+		PartitionsCount: 3,
+		PrimaryReplica:  1,
+	}, 0)
+	require.NoError(t, err)
+	// Forget the count (as after ErrPartitionNotFound) and re-read it.
+	fixture.client.topics.forgetCount(key)
+
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	count, err := fixture.client.topicPartitionsCount(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, uint32(3), count, "re-reading partition count must keep the metadata floor and reject lagging count 2")
+}
+
 func TestTopicCacheBoundsCountsAndBalancedCursors(t *testing.T) {
 	cache := topicCache{}
 	for index := 0; index <= maxCachedTopics; index++ {
 		key := topicKey{stream: "stream", topic: fmt.Sprint(index)}
-		cache.setPartitionsCount(key, 4)
+		cache.setPartitionsCount(key, 4, 0)
 		cache.nextBalanced(key, 4)
 	}
 	require.Len(t, cache.partitionsCounts, maxCachedTopics)
@@ -280,7 +451,7 @@ func TestBalancedSendDoesNotReselectAfterUncertaintyThenUnprovedMissingPartition
 	_, err = client.SendMessages(context.Background(), stream, topic, iggcon.None(), []iggcon.IggyMessage{message})
 	var uncertain ierror.OperationUncertain
 	require.ErrorAs(t, err, &uncertain)
-	require.Equal(t, 2, sends)
+	require.Equal(t, 3, sends)
 	require.Equal(t, 1, requestCount(server.recorded(), command.GetPartitionRouteCode))
 	_, cached := client.topics.partitionsCount(newTopicKey(stream, topic))
 	require.True(t, cached)

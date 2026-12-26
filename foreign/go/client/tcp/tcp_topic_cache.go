@@ -36,58 +36,86 @@ func newTopicKey(streamId, topicId iggcon.Identifier) topicKey {
 	return topicKey{stream: string(stream), topic: string(topic)}
 }
 
-// encodedStream is the stream half of a topicKey.
-func encodedStream(streamId iggcon.Identifier) string {
-	stream, _ := streamId.MarshalBinary()
-	return string(stream)
-}
-
 // topicCache holds partition counts and the producer round-robin cursors.
 const maxCachedTopics = 4096
 
+type cachedPartitionCount struct {
+	count uint32
+	// Lookups publish the floor under both polls.mu and mtx, so each cached
+	// route can check it while holding only polls.mu.
+	metadataOp uint64
+	evicted    bool
+}
+
 type topicCache struct {
 	mtx              sync.Mutex
-	partitionsCounts map[topicKey]uint32
+	partitionsCounts map[topicKey]*cachedPartitionCount
 	balancedCursors  map[topicKey]uint32
 }
 
 func (c *topicCache) partitionsCount(key topicKey) (uint32, bool) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	count, ok := c.partitionsCounts[key]
-	return count, ok
+	if entry := c.partitionsCounts[key]; entry != nil && entry.count != 0 {
+		return entry.count, true
+	}
+	return 0, false
 }
 
-func (c *topicCache) setPartitionsCount(key topicKey, count uint32) {
+func (c *topicCache) metadataFloor(key topicKey) uint64 {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	if c.partitionsCounts == nil {
-		c.partitionsCounts = make(map[topicKey]uint32)
+	if entry := c.partitionsCounts[key]; entry != nil {
+		return entry.metadataOp
 	}
-	if _, found := c.partitionsCounts[key]; !found && len(c.partitionsCounts) >= maxCachedTopics {
-		for old := range c.partitionsCounts {
-			delete(c.partitionsCounts, old)
-			break
-		}
-	}
-	c.partitionsCounts[key] = count
+	return 0
 }
 
-// forgetCount forgets the partition count of a topic.
+func (c *topicCache) setPartitionsCount(key topicKey, count uint32, metadataOp uint64) (*cachedPartitionCount, uint32) {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	entry := c.partitionsCounts[key]
+	if entry == nil {
+		if c.partitionsCounts == nil {
+			c.partitionsCounts = make(map[topicKey]*cachedPartitionCount)
+		}
+		if len(c.partitionsCounts) >= maxCachedTopics {
+			for old, value := range c.partitionsCounts {
+				value.evicted = true
+				delete(c.partitionsCounts, old)
+				break
+			}
+		}
+		entry = &cachedPartitionCount{}
+		c.partitionsCounts[key] = entry
+	}
+	if metadataOp < entry.metadataOp {
+		if entry.count == 0 {
+			return nil, 0
+		}
+		return entry, entry.count
+	}
+	entry.count = count
+	entry.metadataOp = metadataOp
+	return entry, count
+}
+
 func (c *topicCache) forgetCount(key topicKey) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	delete(c.partitionsCounts, key)
+	if entry := c.partitionsCounts[key]; entry != nil {
+		entry.count = 0
+	}
 }
 
-// invalidateAll forgets every partition count after the client
-// changed the topology itself. A name and a numeric id cache one topic under
-// two keys, so the change cannot tell which entries it made stale. The
-// balanced cursors survive.
+// Numeric and named identifiers can refer to the same topic. Keep each
+// metadata floor so a delayed lookup cannot restore an older count.
 func (c *topicCache) invalidateAll() {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	clear(c.partitionsCounts)
+	for _, entry := range c.partitionsCounts {
+		entry.count = 0
+	}
 }
 
 // drop restarts the balanced cursor of a deleted topic, then invalidates every

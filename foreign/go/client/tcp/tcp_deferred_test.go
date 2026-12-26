@@ -193,6 +193,51 @@ func TestPollMessagesDeferred_ACancelledCommittingPollReturnsTheReplyToItsCancel
 	}
 }
 
+func TestPollMessagesDeferred_CancellingWhileClosingDoesNotRaceSendersWaitGroup(t *testing.T) {
+	for range 30 {
+		client, serverConn := newPipeClient(t)
+		const workers = 8
+		parked := make(chan struct{}, workers)
+		servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+			if read.code() == uint32(command.PollMessagesDeferredCode) {
+				parked <- struct{}{}
+			}
+			return nil
+		})
+		cancels := make([]context.CancelFunc, workers)
+		early := make(chan error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancels[i] = cancel
+			partition := uint32(i + 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := client.pollMessagesDeferred(ctx, numericIdentifier(t, 1), numericIdentifier(t, 2),
+					iggcon.NewSingleConsumer(numericIdentifier(t, 3)), iggcon.NextPollingStrategy(), 1, true,
+					&partition, deferredOptions(5*time.Second, 10*time.Second))
+				early <- err
+			}()
+		}
+		timeout := time.After(deferredTestTimeout)
+		for range workers {
+			select {
+			case <-parked:
+			case err := <-early:
+				t.Fatalf("poll returned before all requests parked: %v", err)
+			case <-timeout:
+				t.Fatal("polls did not reach the server")
+			}
+		}
+		go func() { _ = serverConn.Close() }()
+		for _, cancel := range cancels {
+			go cancel()
+		}
+		wg.Wait()
+	}
+}
+
 // The server can have stored the offset of a committing poll whose reply is
 // lost, which only a later read shows.
 func TestPollMessages_ALostReplyOfACommittingPollIsUncertainProgress(t *testing.T) {
@@ -1882,6 +1927,191 @@ func TestClose_WaitsForTheReplyOfAFetchWithAutoCommit(t *testing.T) {
 	require.NoError(t, receive(t, fetched, "the fetch").err)
 	require.NoError(t, receive(t, closed, "Close"))
 	assert.Zero(t, requestCount(server.recorded(), command.CancelDeferredRequestCode))
+}
+
+func TestClose_PreservesTheRefusalOfASentFetch(t *testing.T) {
+	client, conn := newPipeClient(t)
+	parked := make(chan request, 1)
+	servePartitionOperations(t, conn, func(_ int, read request) []byte {
+		if read.code() == uint32(command.FetchMessagesCode) {
+			parked <- read
+		}
+		return nil
+	})
+	fetched := startFetch(t.Context(), client, newLaneCalls(t), iggcon.NextPollingStrategy(), true, 1)
+	request := receive(t, parked, "the sent fetch")
+	closed := make(chan error, 1)
+	go func() { closed <- client.Close() }()
+	receive(t, client.closed, "shutdown")
+	answerParked(t, conn, request, statusReplyFrame(request.operation(), uint32(ierror.InvalidSizeBytesCode), nil))
+	require.ErrorIs(t, receive(t, fetched, "the refused fetch").err, ierror.ErrInvalidSizeBytes)
+	require.NoError(t, receive(t, closed, "Close"))
+}
+
+func TestClose_EndsLaneWaitBeforeSentFetchSettles(t *testing.T) {
+	calls := newLaneCalls(t)
+	client, conn := newPipeClient(t)
+	parked := make(chan request, 2)
+	servePartitionOperations(t, conn, func(_ int, read request) []byte {
+		if read.code() == uint32(command.FetchMessagesCode) {
+			parked <- read
+		}
+		return nil
+	})
+	first := startFetch(t.Context(), client, calls, iggcon.NextPollingStrategy(), true, 1)
+	receive(t, parked, "the first fetch")
+	second := startFetch(t.Context(), client, calls, iggcon.NextPollingStrategy(), true, 1)
+	require.Eventually(t, func() bool {
+		client.operations.mu.Lock()
+		defer client.operations.mu.Unlock()
+		for _, lane := range client.operations.lanes {
+			if len(lane.waiters) > 0 {
+				return true
+			}
+		}
+		return false
+	}, time.Second, time.Millisecond)
+	closed := make(chan error, 1)
+	go func() { closed <- client.Close() }()
+	receive(t, client.closed, "shutdown")
+	select {
+	case result := <-second:
+		assert.ErrorIs(t, result.err, ierror.ErrClientShutdown)
+	case <-time.After(time.Second):
+		t.Error("unsent fetch still waits for the sent fetch")
+	}
+	require.NoError(t, conn.Close())
+	require.ErrorIs(t, receive(t, first, "lost reply").err, ierror.ErrFetchProgressUncertain)
+	require.ErrorIs(t, receive(t, closed, "Close"), ierror.ErrFetchProgressUncertain)
+}
+
+func TestClose_InterruptsInitialFetchRouteRetry(t *testing.T) {
+	client, conn := newPipeClient(t)
+	paused := make(chan struct{})
+	client.testHookPause = func(interval time.Duration) time.Duration {
+		close(paused)
+		<-client.closed
+		return interval
+	}
+	serve(conn, func(_ int, read request) []byte {
+		return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil)
+	})
+	fetched := startFetch(t.Context(), client, newLaneCalls(t), iggcon.NextPollingStrategy(), true, 1)
+	receive(t, paused, "route retry")
+	require.NoError(t, client.Close())
+	require.ErrorIs(t, receive(t, fetched, "interrupted fetch").err, ierror.ErrClientShutdown)
+}
+
+func TestClose_WakesACommittingFetchWithAFullWriterQueue(t *testing.T) {
+	client, _ := newPipeClient(t)
+	calls := newLaneCalls(t)
+	query := partitionQueryForTest(t, calls.stream, calls.topic, 1)
+	_, err := client.acceptLookup(client.sessionFence, string(query), query, iggcon.PartitionRoute{
+		Incarnation: routedIncarnation, MetadataOp: routedMetadataOp, PartitionsCount: 2,
+	}, 0)
+	require.NoError(t, err)
+	link := client.links.any()
+	for id := range cap(link.writes) + 1 {
+		link.writes <- linkTestFrame(uint64(id))
+	}
+	fetched := startFetch(t.Context(), client, calls, iggcon.NextPollingStrategy(), true, 1)
+	require.Eventually(t, func() bool { return link.writeSpace.Load() != nil }, time.Second, time.Millisecond)
+	require.NoError(t, client.Close())
+	require.ErrorIs(t, receive(t, fetched, "the queued fetch").err, ierror.ErrClientShutdown)
+}
+
+func TestClose_DoesNotWaitForUnsentFetchWithAutoCommit(t *testing.T) {
+	t.Run("stuck_in_roster_refresh", func(t *testing.T) {
+		calls := newLaneCalls(t)
+		client, serverConn := newPipeClient(t)
+		rosterHeld := make(chan struct{})
+		releaseRoster := make(chan struct{})
+		defer close(releaseRoster)
+		var once sync.Once
+		servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+			if read.code() == uint32(command.GetClusterMetadataCode) {
+				once.Do(func() { close(rosterHeld) })
+				<-releaseRoster
+				return nil
+			}
+			return nil
+		})
+		// Warm the partition route for replica 1 (which has no slot yet) so
+		// fetchMessages enters driveOperation and blocks in refreshRosterWalk.
+		query := partitionQueryForTest(t, calls.stream, calls.topic, 1)
+		_, err := client.acceptLookup(client.sessionFence, string(query), query, iggcon.PartitionRoute{
+			Incarnation:     routedIncarnation,
+			MetadataOp:      routedMetadataOp,
+			PartitionsCount: 2,
+			PrimaryReplica:  1,
+		}, 0)
+		require.NoError(t, err)
+
+		fetched := startFetch(context.Background(), client, calls, iggcon.OffsetPollingStrategy(0), true, 1)
+		select {
+		case <-rosterHeld:
+		case <-time.After(time.Second):
+			t.Fatal("fetch did not reach GetClusterMetadata")
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- client.Close() }()
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Close waited for a committing fetch that was never sent")
+		}
+		require.ErrorIs(t, receive(t, fetched, "the unsent fetch").err, ierror.ErrClientShutdown)
+	})
+
+	t.Run("stuck_waiting_for_link_capacity", func(t *testing.T) {
+		calls := newLaneCalls(t)
+		client, serverConn := newPipeClient(t)
+		servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+			return nil
+		})
+		// Warm the partition route before filling link.capacity so the fetch
+		// reaches link.exchange and blocks on capacity.
+		query := partitionQueryForTest(t, calls.stream, calls.topic, 1)
+		_, err := client.acceptLookup(client.sessionFence, string(query), query, iggcon.PartitionRoute{
+			Incarnation:     routedIncarnation,
+			MetadataOp:      routedMetadataOp,
+			PartitionsCount: 2,
+			PrimaryReplica:  0,
+		}, 0)
+		require.NoError(t, err)
+
+		link := client.links.any()
+		for range cap(link.capacity) {
+			link.capacity <- struct{}{}
+		}
+		defer func() {
+			for len(link.capacity) > 0 {
+				<-link.capacity
+			}
+		}()
+
+		fetched := startFetch(context.Background(), client, calls, iggcon.OffsetPollingStrategy(0), true, 1)
+		require.Eventually(t, func() bool {
+			return len(client.deferred) == 1
+		}, time.Second, time.Millisecond)
+
+		closed := make(chan error, 1)
+		go func() { closed <- client.Close() }()
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Close waited for a committing fetch blocked on link capacity")
+		}
+		require.ErrorIs(t, receive(t, fetched, "the unsent fetch").err, ierror.ErrClientShutdown)
+	})
+}
+
+func partitionQueryForTest(t *testing.T, stream, topic iggcon.Identifier, partition uint32) []byte {
+	t.Helper()
+	key := newTopicKey(stream, topic)
+	return binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), partition)
 }
 
 // A raw fetch takes the path of FetchMessages with the caps and the fences of

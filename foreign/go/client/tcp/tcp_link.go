@@ -59,6 +59,7 @@ type tcpLink struct {
 	pending    map[uint64]*linkPending
 	capacity   chan struct{}
 	writes     chan *operationFrame
+	writeSpace atomic.Pointer[chan struct{}]
 	closed     chan struct{}
 	senders    sync.WaitGroup
 	closeOnce  sync.Once
@@ -80,6 +81,18 @@ func newTCPLink(conn net.Conn, endpoint string) *tcpLink {
 }
 
 func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkReply, bool) {
+	return l.exchangeWithClose(ctx, nil, frame)
+}
+
+func (l *tcpLink) exchangeWithClose(
+	ctx context.Context,
+	client *IggyTcpClient,
+	frame *operationFrame,
+) (linkReply, bool) {
+	var closeDone <-chan struct{}
+	if client != nil {
+		closeDone = client.closed
+	}
 	slots := l.capacity
 	if frame.probe {
 		slots = l.probe
@@ -90,6 +103,8 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
 	case <-l.closed:
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
+	case <-closeDone:
+		return linkReply{err: ierror.ErrClientShutdown}, false
 	}
 	pending := &linkPending{reply: make(chan linkReply, 1)}
 	id := vsr.StampedRequestID(frame.data)
@@ -99,6 +114,10 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 		l.mu.Unlock()
 		<-slots
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
+	case <-closeDone:
+		l.mu.Unlock()
+		<-slots
+		return linkReply{err: ierror.ErrClientShutdown}, false
 	default:
 	}
 	// A select picks a ready case at random, so a cancelled caller must be refused before its frame is queued.
@@ -122,18 +141,24 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 		}
 	}()
 	queued := frame.acquire()
-	sent := false
-	select {
-	case l.writes <- queued:
-		sent = true
-	case <-ctx.Done():
-		queued.release()
-	case <-l.closed:
-		queued.release()
+	var err error
+	if client != nil && frame.uncancellable {
+		err = client.queueCommit(ctx, l, queued)
+	} else {
+		select {
+		case l.writes <- queued:
+		case <-ctx.Done():
+			err = ierror.ErrTransientNotAccepted
+		case <-l.closed:
+			err = ierror.ErrTransientNotAccepted
+		case <-closeDone:
+			err = ierror.ErrClientShutdown
+		}
 	}
 	l.senders.Done()
-	if !sent {
-		return linkReply{err: ierror.ErrTransientNotAccepted}, false
+	if err != nil {
+		queued.release()
+		return linkReply{err: err}, false
 	}
 	caller := ctx
 	ctx, stopWaiting := replyContext(ctx, frame)
@@ -219,7 +244,15 @@ func (l *tcpLink) queueCancellation(frame []byte) {
 	if !deferred {
 		return
 	}
+	l.mu.Lock()
+	select {
+	case <-l.closed:
+		l.mu.Unlock()
+		return
+	default:
+	}
 	l.senders.Add(1)
+	l.mu.Unlock()
 	go func() {
 		defer l.senders.Done()
 		select {
@@ -260,6 +293,9 @@ func (l *tcpLink) writeLoop() {
 		case <-l.closed:
 			return
 		case frame := <-l.writes:
+			if space := l.writeSpace.Load(); space != nil && l.writeSpace.CompareAndSwap(space, nil) {
+				close(*space)
+			}
 			remaining := frame.data
 			for len(remaining) > 0 {
 				count, err := l.conn.Write(remaining)

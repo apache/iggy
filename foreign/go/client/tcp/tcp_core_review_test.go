@@ -23,6 +23,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,6 +100,131 @@ func TestLogoutUser_StaysSignedOutThroughTheReconnectPath(t *testing.T) {
 	}
 	assert.Equal(t, 1, registers, "an explicit sign-out is not reversed by an automatic sign-in")
 	assert.Equal(t, 1, server.connections(), "no reconnect was attempted")
+}
+
+func TestLogoutUser_EndsTheSessionOnAnUnauthenticatedReply(t *testing.T) {
+	client, conn := newPipeClient(t)
+	serve(conn, func(_ int, read request) []byte {
+		return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, client.LogoutUser(ctx))
+	require.False(t, sessionBound(client))
+	require.ErrorIs(t, client.Ping(ctx), ierror.ErrUnauthenticated)
+}
+
+func TestLogoutUser_UnsentLogoutLeavesRecoveryActive(t *testing.T) {
+	client, _ := newPipeClient(t)
+	release := holdRecovery(t, client)
+	defer release()
+	recoverNow(client)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, client.LogoutUser(ctx), context.Canceled)
+	client.mtx.Lock()
+	recovery := client.recovery
+	client.mtx.Unlock()
+	require.NotNil(t, recovery)
+	require.NoError(t, recovery.Err())
+}
+
+func TestLogoutUser_LostReplyDoesNotResurrectSession(t *testing.T) {
+	t.Run("unknown_outcome_stays_signed_out", func(t *testing.T) {
+		var loggedOut atomic.Bool
+		var server *testListener
+		server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+			switch {
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return clusterMetadataFrame(t, 0, server.address())
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, 128)
+			case read.code() == uint32(command.BindSessionCode):
+				if loggedOut.Load() {
+					return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+				}
+				return bindReplyFrame(7, read.sessionID())
+			case read.operation() == vsr.OperationLogout:
+				loggedOut.Store(true)
+				// Commit the logout on the server and drop the connection before replying.
+				return nil
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		})
+
+		client := newDialingClient(t, server.address(),
+			WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+		require.NoError(t, client.Connect(context.Background()))
+
+		logoutCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		err := client.LogoutUser(logoutCtx)
+		if err != nil {
+			require.ErrorIs(t, err, ierror.ErrTransientNotCommitted)
+		}
+
+		client.mtx.Lock()
+		signedOut := client.loggedOut && client.recovery == nil && !client.rememberedLogin.enabled
+		client.mtx.Unlock()
+		require.True(t, signedOut)
+		assert.Len(t, registerRequests(server), 1, "lost logout reply must not trigger automatic sign-in")
+		assert.ErrorIs(t, client.Ping(context.Background()), ierror.ErrUnauthenticated)
+	})
+
+	t.Run("deadline_before_rebind_finishes_logout_locally", func(t *testing.T) {
+		logoutSeen := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		defer close(releaseHandler)
+		var once sync.Once
+		var server *testListener
+		server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+			switch {
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return clusterMetadataFrame(t, 0, server.address())
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, 128)
+			case read.code() == uint32(command.BindSessionCode):
+				return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+			case read.operation() == vsr.OperationLogout:
+				once.Do(func() { close(logoutSeen) })
+				// Swallow the reply without closing so the caller's deadline expires uncertain.
+				<-releaseHandler
+				return nil
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		})
+
+		client := newDialingClient(t, server.address(),
+			WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+		require.NoError(t, client.Connect(context.Background()))
+
+		logoutCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- client.LogoutUser(logoutCtx) }()
+		<-logoutSeen
+		cancel()
+
+		err := <-done
+		require.ErrorIs(t, err, ierror.ErrTransientNotCommitted)
+		assert.Len(t, registerRequests(server), 1, "cancelled logout after send must not resurrect session")
+		assert.ErrorIs(t, client.Ping(context.Background()), ierror.ErrUnauthenticated)
+	})
+
+	t.Run("not_sent_keeps_session", func(t *testing.T) {
+		var server *testListener
+		server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
+		client := newDialingClient(t, server.address(),
+			WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+		require.NoError(t, client.Connect(context.Background()))
+
+		expiredCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := client.LogoutUser(expiredCtx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NoError(t, client.Ping(context.Background()), "unsent logout must keep the active session")
+	})
 }
 
 func TestLoginUser_ClearsTheExplicitLogoutSuppression(t *testing.T) {
@@ -256,7 +382,7 @@ func TestLoginUser_DropsTheConnectionWhenTheBindFails(t *testing.T) {
 func TestTopicCache_ClearCountsKeepsTheBalancedCursors(t *testing.T) {
 	cache := topicCache{}
 	key := topicKey{stream: "s", topic: "t"}
-	cache.setPartitionsCount(key, 4)
+	cache.setPartitionsCount(key, 4, 0)
 	require.Equal(t, uint32(0), cache.nextBalanced(key, 4))
 	require.Equal(t, uint32(1), cache.nextBalanced(key, 4))
 

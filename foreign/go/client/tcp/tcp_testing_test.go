@@ -152,9 +152,13 @@ func resultSection(codes ...uint32) []byte {
 
 // registerReplyFrame builds the reply of a successful sign-in.
 func registerReplyFrame(userID uint32, session uint64) []byte {
+	return registerReplyFrameAt(userID, session, vsr.ProtocolVersionMin)
+}
+
+func registerReplyFrameAt(userID uint32, session uint64, protocol uint32) []byte {
 	body := binary.LittleEndian.AppendUint32(resultSection(), userID)
 	body = binary.LittleEndian.AppendUint64(body, session)
-	body = binary.LittleEndian.AppendUint32(body, vsr.ProtocolVersionMin)
+	body = binary.LittleEndian.AppendUint32(body, protocol)
 	body = append(body, byte(len("0.11.0-edge.1")))
 	body = append(body, "0.11.0-edge.1"...)
 	return replyFrame(vsr.OperationRegister, body)

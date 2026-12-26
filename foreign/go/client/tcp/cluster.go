@@ -20,6 +20,7 @@ package tcp
 import (
 	"context"
 	"encoding"
+	"errors"
 
 	binaryserialization "github.com/apache/iggy/foreign/go/binary_serialization"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -169,24 +170,132 @@ func (c *IggyTcpClient) RetireGeoOrigin(ctx context.Context, origin string) erro
 }
 
 func (c *IggyTcpClient) refreshRoster(ctx context.Context, link *tcpLink) error {
+	_, err := c.refreshRosterMetadata(ctx, link)
+	return err
+}
+
+func (c *IggyTcpClient) refreshRosterMetadata(ctx context.Context, link *tcpLink) (*iggcon.ClusterMetadata, error) {
 	if link == nil {
 		link = c.links.any()
 	}
 	if link == nil {
-		return ierror.ErrTransientNotAccepted
+		return nil, ierror.ErrTransientNotAccepted
 	}
 	c.mtx.Lock()
 	fence := c.sessionFence
 	c.mtx.Unlock()
 	body, err := c.readOnLink(ctx, link, command.GetClusterMetadataCode, nil, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var metadata iggcon.ClusterMetadata
 	if err = metadata.UnmarshalBinary(body); err != nil {
-		return err
+		return nil, err
 	}
-	return c.installRoster(fence, &metadata)
+	if err = c.installRoster(fence, &metadata); err != nil {
+		return nil, err
+	}
+	return &metadata, nil
+}
+
+func rosterLeader(metadata *iggcon.ClusterMetadata) (uint8, bool) {
+	if metadata == nil {
+		return 0, false
+	}
+	var leader uint8
+	found := false
+	for _, node := range metadata.Nodes {
+		if node.Endpoints.Tcp == 0 {
+			continue
+		}
+		if node.Role == iggcon.RoleLeader {
+			if found {
+				return 0, false
+			}
+			leader = node.ReplicaID
+			found = true
+		}
+	}
+	return leader, found
+}
+
+// refreshRosterWalk queries ready links in cursor order with a per-node
+// timeout, stopping as soon as accept reports true (or after the first good
+// roster when accept is nil). When wake closes and ready becomes true, the
+// current per-node read is cancelled early so the caller can use the link.
+func (c *IggyTcpClient) refreshRosterWalk(ctx context.Context, deprioritized map[*tcpLink]struct{}, wake <-chan struct{}, ready, accept func() bool) error {
+	candidates := c.links.rosterCandidates(deprioritized)
+	if len(candidates) == 0 {
+		return ierror.ErrTransientNotAccepted
+	}
+	var lastErr error = ierror.ErrTransientNotAccepted
+	succeeded := false
+	for _, link := range candidates {
+		if ready != nil && ready() {
+			return nil
+		}
+		if ctx.Err() != nil {
+			if succeeded {
+				return nil
+			}
+			return ierror.ErrTransientNotAccepted
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, partitionLookupTimeout)
+		var stopWake chan struct{}
+		if wake != nil && ready != nil {
+			stopWake = make(chan struct{})
+			go func() {
+				w := wake
+				for {
+					if ready() {
+						cancelAttempt()
+						return
+					}
+					select {
+					case <-w:
+						w = c.links.nextReadyLink()
+					case <-stopWake:
+						return
+					}
+				}
+			}()
+		}
+		err := c.refreshRoster(attemptCtx, link)
+		if stopWake != nil {
+			close(stopWake)
+		}
+		timedOut := err != nil && ctx.Err() == nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+		cancelAttempt()
+		if err == nil {
+			succeeded = true
+			if accept == nil {
+				if ready != nil && !ready() {
+					c.links.advanceRosterCursor(link)
+				}
+				return nil
+			}
+			if accept() {
+				return nil
+			}
+			c.links.advanceRosterCursor(link)
+			continue
+		}
+		if ready != nil && ready() {
+			return nil
+		}
+		lastErr = err
+		if isSessionError(err) && !errors.Is(err, ierror.ErrStaleClient) {
+			return err
+		}
+		c.links.advanceRosterCursor(link)
+		if timedOut && linkReady(link) {
+			c.links.invalidateMetadataPrimary(link)
+		}
+	}
+	if succeeded {
+		return nil
+	}
+	return lastErr
 }
 
 // installRoster installs metadata read under the session of fence, unless a

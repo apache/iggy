@@ -169,6 +169,10 @@ type IggyGeoConsumer struct {
 	// the waits for messages, and no join, whose outcome would stay unknown.
 	run  context.Context
 	stop context.CancelFunc
+	// shutdownCtx is shared by every child shutDown call and cancels when the
+	// first Shutdown context ends.
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 	// work counts the joins and the shutdowns of gone shadows, which Shutdown waits for.
 	work sync.WaitGroup
 
@@ -302,13 +306,16 @@ func startGeoConsumer(
 			ierror.ErrInvalidConfiguration)
 	}
 	run, stop := context.WithCancel(context.WithoutCancel(ctx))
+	shutdownCtx, shutdownCancel := context.WithCancel(context.WithoutCancel(ctx))
 	g := &IggyGeoConsumer{
 		name: name, sources: geo.Sources, discovery: geo.DiscoveryInterval, catalog: catalog, logger: logger, onRead: onRead,
-		run: run, stop: stop, changed: make(chan struct{}), closed: make(chan struct{}),
+		run: run, stop: stop, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel,
+		changed: make(chan struct{}), closed: make(chan struct{}),
 		joining: make(map[uint32]bool), refused: make(map[uint32]*refusedShadow), removing: make(map[uint32]bool),
 	}
 	if err := g.start(ctx); err != nil {
 		stop()
+		shutdownCancel()
 		return nil, err
 	}
 	return g, nil
@@ -373,9 +380,10 @@ func (g *IggyGeoConsumer) Messages(ctx context.Context) iter.Seq2[GeoReceivedMes
 			message, err := g.Next(ctx)
 			var readError *GeoReadError
 			if err != nil && !errors.As(err, &readError) {
-				if ctx.Err() != nil {
-					yield(message, err)
+				if errors.Is(err, ierror.ErrClientShutdown) && g.isClosing() {
+					return
 				}
+				yield(message, err)
 				return
 			}
 			if !yield(message, err) {
@@ -383,6 +391,12 @@ func (g *IggyGeoConsumer) Messages(ctx context.Context) iter.Seq2[GeoReceivedMes
 			}
 		}
 	}
+}
+
+func (g *IggyGeoConsumer) isClosing() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.closing
 }
 
 // Commit stores the offset of a checkpoint in the topic that handed it over,
@@ -430,13 +444,16 @@ func (g *IggyGeoConsumer) Seek(ctx context.Context, origin GeoOrigin, partitionI
 
 // Shutdown shuts down the consumer of each topic, see IggyConsumer.Shutdown,
 // also of the shadow topics that still join or leave. Each topic shuts down
-// whatever the others return, and Shutdown returns the first error, that of
-// the topic in this cluster first. A later Shutdown returns the same result,
-// or the error of its own ctx when that ends first.
+// whatever the others return, ctx bounds their owner-lookup retries, and the
+// first Shutdown waits for all leaves before returning the first error, that
+// of the topic in this cluster first. A later Shutdown returns the same
+// result, or the error of its own ctx when that ends first.
 func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 	g.mu.Lock()
-	if !g.closing {
+	first := !g.closing
+	if first {
 		g.closing = true
+		stopShutdown := context.AfterFunc(ctx, g.shutdownCancel)
 		g.stop()
 		logs := g.logs
 		if last := g.lastYielded; last != nil && last.dropped {
@@ -449,11 +466,13 @@ func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 			g.work.Add(1)
 			go func() {
 				defer g.work.Done()
-				g.shutDown(context.WithoutCancel(ctx), log.origin, log.stream, log.streamID, log.consumer, log.dropped)
+				g.shutDown(g.shutdownCtx, log.origin, log.stream, log.streamID, log.consumer, log.dropped)
 			}()
 		}
 		go func() {
 			g.work.Wait()
+			stopShutdown()
+			g.shutdownCancel()
 			g.mu.Lock()
 			for _, failure := range g.closeFailures {
 				if g.closeErr == nil || failure.Origin.IsLocal() {
@@ -465,6 +484,10 @@ func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 		}()
 	}
 	g.mu.Unlock()
+	if first {
+		<-g.closed
+		return g.closeErr
+	}
 	select {
 	case <-g.closed:
 		return g.closeErr
@@ -640,7 +663,7 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 	switch {
 	case g.closing && consumer != nil:
 		g.mu.Unlock()
-		g.shutDown(ctx, origin, shadow.name, shadow.id, consumer, replaced)
+		g.shutDown(g.shutdownCtx, origin, shadow.name, shadow.id, consumer, replaced)
 		return
 	case g.closing:
 	case consumer != nil && (replaced || obsolete):
@@ -764,6 +787,9 @@ func (g *IggyGeoConsumer) demandLocked() {
 	}
 	for _, log := range g.logs {
 		if log.parked && log.missing == nil {
+			if log.pause != nil {
+				log.pause()
+			}
 			log.parked = false
 			var demand context.Context
 			demand, log.pause = context.WithCancel(log.run)
@@ -855,7 +881,7 @@ func (g *IggyGeoConsumer) retireLocked(origin GeoOrigin, stream string, streamID
 	g.work.Add(1)
 	go func() {
 		defer g.work.Done()
-		g.shutDown(context.WithoutCancel(g.run), origin, stream, streamID, consumer, true)
+		g.shutDown(g.shutdownCtx, origin, stream, streamID, consumer, true)
 	}()
 }
 

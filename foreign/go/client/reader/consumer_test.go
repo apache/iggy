@@ -24,6 +24,7 @@ import (
 	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -80,6 +81,119 @@ func TestIggyConsumer_CountsAfterASuccessfulHandlerAndEndsOnAFailedOne(t *testin
 		"the failed message stays uncounted")
 }
 
+func TestIggyConsumer_ShutdownWaitsForRunningHandlerAndCountsItsMessage(t *testing.T) {
+	t.Run("waits for running handler", func(t *testing.T) {
+		client := newFakeClient()
+		consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)
+		go func() { client.nextRead(t).answer(section(1, 0, 1)) }()
+
+		inHandler := make(chan struct{})
+		release := make(chan struct{})
+		consumeDone := make(chan error, 1)
+		go func() {
+			consumeDone <- consumer.Consume(context.Background(), func(_ context.Context, _ ReceivedMessage) error {
+				close(inHandler)
+				<-release
+				return nil
+			})
+		}()
+
+		<-inHandler
+		shutdownDone := make(chan error, 1)
+		go func() { shutdownDone <- consumer.Shutdown(context.Background()) }()
+
+		require.Eventually(t, consumer.isStopping, testTimeout, time.Millisecond)
+		select {
+		case err := <-shutdownDone:
+			close(release)
+			t.Fatalf("Shutdown returned before running handler finished: %v", err)
+		default:
+		}
+
+		close(release)
+		require.NoError(t, <-shutdownDone)
+		require.NoError(t, <-consumeDone)
+		stores := client.recordedStores()
+		require.NotEmpty(t, stores)
+		assert.Equal(t, uint64(0), stores[len(stores)-1].offset, "handler message must be counted and stored on Shutdown")
+	})
+
+	t.Run("handler calling shutdown with its context does not deadlock", func(t *testing.T) {
+		client := newFakeClient()
+		consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)
+		go func() { client.nextRead(t).answer(section(1, 0)) }()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- consumer.Consume(context.Background(), func(ctx context.Context, _ ReceivedMessage) error {
+				return consumer.Shutdown(ctx)
+			})
+		}()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			assert.Equal(t, []store{{1, 0}}, client.recordedStores())
+		case <-time.After(testTimeout):
+			t.Fatal("Shutdown from inside handler deadlocked")
+		}
+	})
+}
+
+func TestIggyConsumer_WaitsForTheCurrentHandlerWithAnEarlierContext(t *testing.T) {
+	client := newFakeClient()
+	consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)
+	client.nextRead(t).answer(section(1, 0, 1))
+	previous := make(chan context.Context, 1)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		var prior context.Context
+		done <- consumer.Consume(t.Context(), func(ctx context.Context, message ReceivedMessage) error {
+			if prior == nil {
+				prior = ctx
+				return nil
+			}
+			previous <- prior
+			<-release
+			return nil
+		})
+	}()
+	earlier := <-previous
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- consumer.Shutdown(earlier) }()
+	require.Eventually(t, consumer.isStopping, testTimeout, time.Millisecond)
+	close(release)
+	require.NoError(t, <-done)
+	require.NoError(t, <-shutdown)
+	require.Equal(t, uint64(1), client.offsets[1])
+}
+
+func TestIggyConsumer_MessagesEndsWithoutErrorOnShutdown(t *testing.T) {
+	client := newFakeClient()
+	consumer := autoConsumer(t, client, iggcon.CommitAfterDelivery)
+	var yieldedErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, err := range consumer.Messages(context.Background()) {
+			if err != nil {
+				yieldedErr = err
+			}
+		}
+	}()
+	// Wait until Messages is waiting in Next.
+	require.Eventually(t, func() bool {
+		consumer.reader.mu.Lock()
+		defer consumer.reader.mu.Unlock()
+		return len(consumer.reader.waiters) > 0
+	}, testTimeout, 5*time.Millisecond)
+
+	require.NoError(t, consumer.Shutdown(context.Background()))
+	<-done
+	assert.NoError(t, yieldedErr, "Messages must end without yielding ErrClientShutdown on normal Shutdown")
+}
+
 // Under OnRead the server stored the whole batch, so Shutdown moves the offset back to the last message handed over.
 func TestIggyConsumer_MovesTheOffsetBackToTheLastMessageHandedOverAtShutdownUnderOnRead(t *testing.T) {
 	client := newFakeClient()
@@ -96,6 +210,23 @@ func TestIggyConsumer_MovesTheOffsetBackToTheLastMessageHandedOverAtShutdownUnde
 	require.NoError(t, consumer.Shutdown(context.Background()))
 
 	assert.Equal(t, []store{{1, 1}}, client.recordedStores())
+}
+
+func TestIggyConsumer_DoesNotHandOverHeldBatchAfterReaderCloses(t *testing.T) {
+	client := newFakeClient()
+	consumer, err := NewIggyConsumer(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewSingleConsumer(identifier(t, 3)), WithPartitions(1),
+		WithPollOptions(withCommit(waitOneSecond, iggcon.OnReadCommit())))
+	require.NoError(t, err)
+	go func() { client.nextRead(t).answer(section(1, 0, 1, 2)) }()
+	first, err := consumer.Next(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(0), first.Checkpoint.Offset())
+
+	require.NoError(t, consumer.reader.Close(context.Background()))
+
+	_, err = consumer.Next(context.Background())
+	assert.ErrorIs(t, err, ierror.ErrClientShutdown, "held batch must not be handed over after reader closes")
 }
 
 func TestIggyConsumer_ShutdownWaitsForAnAutomaticStoreWithoutCancellingIt(t *testing.T) {

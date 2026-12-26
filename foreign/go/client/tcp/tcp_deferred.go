@@ -301,8 +301,17 @@ func (c *IggyTcpClient) fenceTargets(ctx context.Context, fetch *fetchRequest) e
 	if len(unfenced) == 0 {
 		return nil
 	}
+	committing := storesOnRead(command.FetchMessagesCode, fetch.body)
+	if committing {
+		var stop context.CancelFunc
+		ctx, stop = c.closeBoundContext(ctx)
+		defer stop()
+	}
 	routes, err := c.partitionRoutes(ctx, fetch.topic, partitions)
 	if err != nil {
+		if committing && c.closeCtx.Err() != nil {
+			return ierror.ErrClientShutdown
+		}
 		return err
 	}
 	fetch.body = append([]byte(nil), fetch.body...)

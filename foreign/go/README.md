@@ -258,15 +258,11 @@ A committed 30 means that the replicated metadata ended the session, so the
 client drops the session at once. A committed 30 still settles an uncertain
 operation, like any other committed rejection.
 
-The client registers a new session with the credentials of the last explicit
-sign-in. After a successful session, `Disconnect` makes the client forget that
-sign-in. If automatic sign-in is allowed and the client has no remembered
-sign-in, it uses the `WithAutoLogin` credentials. After `LogoutUser`,
-only a new sign-in by the application, or a `Connect` after `Disconnect`,
-registers a session. When a password change or a rename of the user behind
-those credentials commits, the client updates them. This holds for typed calls,
-`SendBinaryRequest` and `ResolveOperation`. A rejected change leaves the
-credentials unchanged.
+The client registers a new session with the credentials of the last explicit sign-in. After a successful session, `Disconnect` makes the client forget that sign-in. If automatic sign-in is allowed and the client has no remembered sign-in, it uses the `WithAutoLogin` credentials.
+
+After `LogoutUser`, only an explicit sign-in or a `Connect` after `Disconnect` registers a new session. If the logout reply is lost, the client signs out locally and returns the error. A logout that never left the client preserves the sign-in and any automatic recovery in progress.
+
+When a password change or a rename of the signed-in user commits, the client updates its credentials. This applies to typed calls, `SendBinaryRequest` and `ResolveOperation`. A rejected change leaves the credentials unchanged.
 
 `SendBinaryRequestToReplica(ctx, code, payload, replicaID)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns.
 
@@ -383,7 +379,9 @@ A first message larger than `MaxBytes` comes alone in the reply, up to `iggcon.M
 
 When the context of a poll with `OnReadCommit` is cancelled, the SDK cancels the poll on the server and waits for its one reply: refused with `errors.ErrTransientNotAccepted` (58) when the cancel won and nothing was stored, or with what the server read and stored, which the call returns. Until then the offset calls of the partition wait, so they never race a late store.
 
-A reply that the connection loses ends the call with `errors.FetchProgressUncertain` (14010) and blocks the progress of the partition until `AbandonOperation`, as above. After the abandon the next `Next` poll starts after what the lost read stored. The client holds at most 64 deferred polls at once, a call waits for a free slot within its deadline, and `Close` waits for the reply of each poll that stores its offset.
+If the connection loses the reply, the call returns `errors.FetchProgressUncertain` (14010) and blocks progress on that partition until `AbandonOperation`. After the abandon, the next `Next` poll starts after the last offset the lost read stored.
+
+The client holds up to 64 deferred polls at once. A call waits for a free slot within its deadline. When `Close` starts, a committing poll or fetch that has yet to enter the write queue returns `errors.ErrClientShutdown`. For a queued request, `Close` waits for the result and reports any unresolved offset.
 
 ### Partition reader
 
@@ -399,18 +397,15 @@ Without one, it asks again after each retry interval, so that message can arrive
 
 It regroups after a primary moves, keeps a prefetch, and stays usable after an error. If a lookup of the groups fails, the partitions read on with the last good groups, and the lookup runs again after the retry interval. A partition that its primary refused waits for the end of the next lookup.
 
-A standalone consumer names its partitions with `reader.WithPartitions`.
-A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
-The server refuses the join of a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000), also for a group that the caller names.
-The reader reports it as `ierror.ErrConsumerGroupNameNotFound` (5003), as the Rust SDK does, and the error still wraps the refusal of the server.
-If the group disappears later, the join after the lost membership fails the same way, and `Next` returns that error in a `reader.ReadError`.
-A join or a leave with an unknown outcome blocks the metadata writes of the client, also the writes of the application.
-So the reader abandons such a join at once, and `Close` abandons such a leave.
-If the first join has an unknown outcome, `reader.NewPartitionReader` returns the error.
-If that join landed, the client stays a member of the group until its session ends.
-After a lost session the reader joins again. If that join has an unknown outcome, the next sync shows whether it landed, and the reader joins once more if it did not.
-A later or concurrent `Close` waits for the first one and returns its result.
-If its own context ends first, it returns the error of that context.
+A standalone consumer names its partitions with `reader.WithPartitions`. A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
+
+One client can open only one reader or consumer for the same stream, topic and group. A second open returns `ierror.ErrInvalidCommand`. A failed join or a completed close releases the reservation. Use the same identifiers each time. The client treats a name and a numeric ID as distinct, even if they identify the same resource.
+
+The server refuses a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000). The reader reports `ierror.ErrConsumerGroupNameNotFound` (5003) and wraps the server error. If the group disappears later, `Next` returns the same error in a `reader.ReadError`.
+
+An unknown join or leave outcome blocks metadata writes on the client. The reader abandons an uncertain join immediately and abandons an uncertain leave during `Close`. If the first join has an unknown outcome, `reader.NewPartitionReader` returns the error. If that join succeeded on the server, the client remains a member until its session ends.
+
+After a lost session, the reader joins again. If the result is unknown, the next sync checks membership and the reader retries the join if necessary. Later calls to `Close` wait for the first call and return its result unless their own context ends first.
 
 A fetch reads only from an offset or `Next`. So a partition at a timestamp or `Last` position first polls without a store. It reads on from the offset of the first message of the reply. A timestamp poll asks for one message. A `Last` poll asks for the `Count` of the reader, so a `Last` start delivers the last `Count` messages under every commit policy. Without such a message, the partition polls again.
 
@@ -443,7 +438,7 @@ err = partitionReader.Close(ctx)
   so the reads replay the partition.
   A seek to a timestamp first finds the first message at it with a read that stores nothing.
   Then it seeks to the offset of that message. Without such a message it stores nothing.
-  A seek to another strategy stores nothing.
+  Other seek strategies store nothing. A seek to `Last` reads by offset until it finishes the last `Count` messages, even across several replies. It then resumes at `Next`.
 
   The seek moves only after its writes succeed. A store or delete refused as not the owner first goes once more, as described for `errors.ErrConsumerGroupPartitionNotOwned` below. A refused store, lookup, delete or read fails the seek and leaves the partition as it was.
 
@@ -482,6 +477,8 @@ Until a read names the new owner, the reads and writes of the partition name own
 The sixth refusal in a row reports one error, and the count starts again. Only a leave that a new assignment shows drops the state of the partition.
 A refusal that a retry does not change is retried with a doubling wait and stops its partition after six in a row.
 
+The reader reports `errors.ErrUnauthenticated` once for the whole reader, including during partition discovery. It keeps retrying and resumes when the client signs in again.
+
 A store or delete refused as not the owner, of a partition that the reader still reads, is no leave either.
 The reader reads the partition once without a store, for the owner that the server installed,
 and sends the write once more under that owner.
@@ -498,17 +495,22 @@ At the end of the context of the first `Close`, or 10 s after its start, `Close`
 
 `reader.NewIggyConsumer` hands over one message at a time from a reader, as `Next`, as an iterator from `Messages`, or to a handler in `Consume`. Under `CommitAfterProcessing` a message counts when the next one is asked for, or after its handler succeeds in `Consume`. A handler that fails leaves its message uncounted and ends `Consume` with its error. `Consume` also ends when its context ends, between the messages of a batch too.
 
-`Shutdown` stops `Consume`, counts the last message, stores, moves `OnRead` offsets back and leaves the group.
+`Shutdown` waits for the current handler until the shutdown context ends. Under `CommitAfterProcessing` only a successful handler counts. The reader flushes pending offsets, restores the `OnRead` close point and leaves its group. If the deadline expires first, the handler's message can be delivered again.
+
+A handler can request a stop with `Shutdown(ctx)` using its own callback context or a context derived from it. That call returns immediately. Once the handler returns, `Consume` closes the reader and reports any close error. An unrelated context makes `Shutdown` wait for the handler, which can only finish that call when the context expires.
 
 ```go
 options := iggcon.WaitPollOptions(5 * time.Second)
 options.Commit = iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())
 consumer, err := reader.NewIggyConsumer(ctx, client, stream, topic, iggcon.NewGroupConsumer(group),
     reader.WithPollOptions(options))
+if err != nil {
+    return err
+}
 err = consumer.Consume(ctx, func(ctx context.Context, message reader.ReceivedMessage) error {
     return process(message.Message)
 })
-err = consumer.Shutdown(ctx)
+return errors.Join(err, consumer.Shutdown(context.WithoutCancel(ctx)))
 ```
 
 ### Geo consumer

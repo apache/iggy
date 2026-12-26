@@ -191,34 +191,46 @@ func (c *IggyTcpClient) topicPartitionsCount(
 	query := binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 0)
 	ctx, cancel := c.operationContext(ctx)
 	defer cancel()
-	c.polls.dropRoute(string(query))
+	c.polls.staleRoute(string(query))
 	for {
+		if ctx.Err() != nil {
+			return 0, ierror.ErrTransientNotAccepted
+		}
+		select {
+		case <-c.closed:
+			return 0, ierror.ErrClientShutdown
+		default:
+		}
 		if err := c.waitForRecovery(ctx); err != nil {
 			return 0, err
 		}
-		_, err := c.consumerRoute(ctx, query)
+		route, err := c.consumerRoute(ctx, query)
 		if err == nil {
-			break
+			if c.testHookCountLookup != nil {
+				c.testHookCountLookup()
+			}
+			if route.partitionsCount == 0 {
+				return 0, ierror.ErrTopicIdNotFound
+			}
+			return route.partitionsCount, nil
 		}
 		if c.sessionRecovers(ctx, err) {
 			continue
 		}
-		if !errors.Is(err, ierror.ErrTransientNotAccepted) {
+		if !retryBeforeAdmission(err) {
 			return 0, err
 		}
 		deadline, _ := ctx.Deadline()
 		if time.Until(deadline) <= replayInterval {
-			return 0, err
+			return 0, ierror.ErrTransientNotAccepted
 		}
 		if err := c.waitBeforeReplay(ctx, deadline); err != nil {
-			return 0, err
+			if errors.Is(err, ierror.ErrClientShutdown) {
+				return 0, err
+			}
+			return 0, ierror.ErrTransientNotAccepted
 		}
 	}
-	count, _ := c.topics.partitionsCount(key)
-	if count == 0 {
-		return 0, ierror.ErrTopicIdNotFound
-	}
-	return count, nil
 }
 
 func (c *IggyTcpClient) PollMessages(
