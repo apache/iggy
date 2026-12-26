@@ -290,8 +290,8 @@ pub struct TieredStorageConfig {
     /// The latency of the `mock_s3` backend.
     #[serde(default)]
     pub mock_s3: MockS3Config,
-    /// The longest wait for the answer to one attempt at a store call other
-    /// than a put. From 1 s to 1 h.
+    /// The base timeout for one attempt at a store call other than a put.
+    /// From 1 s to 1 h. A verified filesystem head adds time for the bytes it scans.
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[serde(default = "default_request_timeout")]
     #[config_env(leaf)]
