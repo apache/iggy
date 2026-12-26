@@ -50,6 +50,7 @@ use iggy::prelude::{
     StreamPermissions, TopicClient, TopicPermissions,
 };
 use iggy_binary_protocol::codes::GET_METADATA_CHANGES_CODE;
+use iggy_binary_protocol::consensus::Operation;
 use serial_test::serial;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -85,6 +86,13 @@ async fn connected_state(server: &TestServer) -> GatewayState {
 }
 
 async fn state_with(config: IggyBridgeConfig) -> GatewayState {
+    state_with_groups(config, GroupCoordinatorConfig::default()).await
+}
+
+async fn state_with_groups(
+    config: IggyBridgeConfig,
+    groups: GroupCoordinatorConfig,
+) -> GatewayState {
     let bridge = IggyBridge::connect(config)
         .await
         .expect("bridge should connect to a ready server");
@@ -92,7 +100,7 @@ async fn state_with(config: IggyBridgeConfig) -> GatewayState {
         Some(Arc::new(bridge)),
         TEST_MAX_FRAME_SIZE,
         0,
-        GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+        GroupCoordinator::new(groups, CancellationToken::new()),
     )
 }
 
@@ -558,6 +566,85 @@ async fn given_a_new_gateway_when_a_topic_name_has_a_dot_should_answer_14_until_
         fetch(&restarted, GROUP, DOTTED).await,
         (ERROR_NONE, 42, ERROR_NONE)
     );
+}
+
+/// Lets `time` pass for the timers of the gateway. The steps leave its connections the time to
+/// answer, so no call on them times out.
+async fn pass(time: Duration) {
+    const STEP: Duration = Duration::from_millis(500);
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        tokio::time::pause();
+        tokio::time::advance(STEP).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until `relay` kept `count` requests.
+async fn until_kept(relay: &PollRelay, count: usize) {
+    let kept = async {
+        while relay.kept() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), kept)
+        .await
+        .expect("the relay keeps the request");
+}
+
+/// The first commit of a group on a topic takes several Iggy calls. The store finds no Iggy group,
+/// so the gateway creates it and stores again. A newer commit of the partition gets its turn after
+/// 45 s. A store of the older one after that would take the offset back.
+#[tokio::test]
+#[serial]
+async fn given_a_slow_first_commit_when_a_newer_one_lands_should_not_store_after_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    seed_topic(&server, "orders").await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let groups = GroupCoordinatorConfig {
+        // An offset request gives up at half of it.
+        min_session_timeout: Duration::from_secs(1),
+        ..GroupCoordinatorConfig::default()
+    };
+    let state = state_with_groups(relay.config(&server), groups).await;
+    let raw = iggy_server::raw_client(&server).await;
+
+    for (group, newer, committed) in [("stores", 20, 20), ("deletes", -1, UNKNOWN_OFFSET)] {
+        let kept = relay.kept();
+        relay.stall_writes(Some(Operation::StoreConsumerOffset));
+        assert_eq!(
+            commit_as(&state, group, "orders", 10).await,
+            ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+            "the first commit of {group} runs past its deadline"
+        );
+        until_kept(&relay, kept + 1).await;
+        // Each call ends within the 30 s that the SDK allows one, and both take more than 45 s.
+        pass(Duration::from_secs(20)).await;
+        relay.stall_writes(Some(Operation::CreateConsumerGroup));
+        until_kept(&relay, kept + 2).await;
+        pass(Duration::from_secs(27)).await;
+
+        // The newer commit needs no creation, so it does not wait for the one that the relay keeps.
+        let iggy_group = format!("{OFFSET_GROUP_PREFIX}{group}");
+        raw.create_consumer_group(&iggy_id("kafka"), &iggy_id("orders"), &iggy_group)
+            .await
+            .expect("create the Iggy group");
+        assert_eq!(
+            commit_as(&state, group, "orders", newer).await,
+            ERROR_NONE,
+            "the newer commit of {group}"
+        );
+        relay.stall_writes(None);
+        // Time for a store of the older commit.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            fetch(&state, group, "orders").await,
+            (ERROR_NONE, committed, ERROR_NONE),
+            "the older commit of {group} came after the newer one"
+        );
+    }
 }
 
 /// The Java `Admin.listConsumerGroupOffsets` asks for a whole group with a null topic list. Only
