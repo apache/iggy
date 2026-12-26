@@ -248,6 +248,28 @@ where
         self.history_writes_pending() || !self.no_ack.is_empty()
     }
 
+    pub(crate) fn install_local_offset_count(&self) -> usize {
+        self.maintenance.install_offset_origin.unwrap_or_else(|| {
+            ConsumerKind::ALL
+                .into_iter()
+                .map(|kind| self.durable_consumer_offsets.count(kind))
+                .sum()
+        })
+    }
+
+    pub(crate) fn preserve_install_offset_count(&mut self) {
+        if self.maintenance.install_offset_origin.is_none() {
+            self.maintenance.install_offset_origin = Some(self.install_local_offset_count());
+        }
+    }
+
+    pub(crate) fn clear_install_offset_count(&mut self) {
+        if self.maintenance.install_offset_origin.is_some() {
+            self.maintenance.install_offset_origin = None;
+            self.maintenance.release_if_idle();
+        }
+    }
+
     pub(crate) fn discarded_install_op_floor(&self) -> u64 {
         self.maintenance.discarded_install_op_floor
     }

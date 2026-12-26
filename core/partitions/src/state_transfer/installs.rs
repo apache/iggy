@@ -1362,6 +1362,7 @@ where
 
     /// Clear the offset table for the installed one, which keeps `emptied_at`.
     fn clear_install_offsets(&mut self, emptied_at: u64) {
+        self.preserve_install_offset_count();
         self.consumer_offsets.get_mut().clear();
         self.consumer_group_offsets.get_mut().clear();
         self.last_polled_offsets.get_mut().clear();
@@ -1491,6 +1492,7 @@ where
         self.publish_installed_segments(install);
         self.stats.set_current_offset(end);
         self.forget_whole_end();
+        self.clear_install_offset_count();
         install.phase = InstallPhase::RetryCheckpoint;
     }
 
@@ -1931,10 +1933,7 @@ where
                 .offset_sections()
                 .iter()
                 .all(|entries| entries.is_empty());
-        let local_offsets: usize = ConsumerKind::ALL
-            .into_iter()
-            .map(|kind| self.durable_consumer_offsets.count(kind))
-            .sum();
+        let local_offsets = self.install_local_offset_count();
         // An op past the offer's own is not one the donor applied.
         let emptied_at = if offsets_wire.emptied_at <= commit_op {
             offsets_wire.emptied_at
