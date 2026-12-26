@@ -31,6 +31,7 @@ use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
 #[cfg(any(test, feature = "simulator"))]
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyByteSize};
+use journal::local_gate::LocalGate;
 use journal::superblock::{
     SUPERBLOCK_RETRY_BACKOFF_BASE_MICROS, SUPERBLOCK_RETRY_BACKOFF_MAX_MICROS,
     SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
@@ -43,6 +44,18 @@ use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "simulator"))]
 use tracing::error;
 
+pub(super) fn start_install_superblock<SB: SuperblockStore + 'static>(
+    superblock: Rc<SB>,
+    gate: Rc<LocalGate>,
+    state: consensus::VsrState,
+) -> crate::state_transfer::InlineInstallJob {
+    Box::pin(async move {
+        let _guard = gate.acquire().await;
+        let job = crate::io::SuperblockIoJob { superblock, state };
+        crate::PartitionIoResult::Superblock(job.execute().await)
+    })
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -53,7 +66,7 @@ where
     /// already says. Held messages, NOT [`Self::mint_frontier`], which stands a
     /// lease block above them after a reservation-seeded boot and names none of
     /// them.
-    fn advanced_frontier(&self, claim: u64) -> u64 {
+    pub(crate) fn advanced_frontier(&self, claim: u64) -> u64 {
         claim
             .max(self.held_offset_frontier())
             .max(self.durable_offset_frontier.get())
@@ -156,7 +169,28 @@ where
         if self.superblock_write_is_backed_off() && !intent.final_write() {
             return false;
         }
-        self.write_superblock_locked(superblock, intent).await
+        self.write_superblock_locked(&superblock.store, intent)
+            .await
+    }
+
+    pub(crate) fn capture_isolated_install_frontier(
+        &self,
+        frontier: u64,
+    ) -> Result<Option<crate::state_transfer::InlineInstallJob>, ()> {
+        let Some(superblock) = self.superblock.as_ref() else {
+            return Ok(None);
+        };
+        if self.superblock_write_is_backed_off() {
+            return Err(());
+        }
+        // This runs only without a dispatcher, after the previous inline
+        // job settled. Own the gate so a caller cancellation keeps the
+        // single-writer lease with the job.
+        Ok(Some((superblock.start_install)(
+            Rc::clone(&superblock.store),
+            Rc::clone(&self.superblock_lock),
+            self.superblock_state(SuperblockIntent::Install(frontier)),
+        )))
     }
 
     /// Write `intent` under `superblock_lock`. The caller owns the backoff gate.
@@ -173,7 +207,7 @@ where
         self.accept_superblock(result, inside_backoff_window)
     }
 
-    pub(super) fn accept_superblock(
+    pub(crate) fn accept_superblock(
         &self,
         result: crate::io::SuperblockIoResult,
         inside_backoff_window: bool,
@@ -993,7 +1027,9 @@ where
             let Some(superblock) = self.superblock.as_ref() else {
                 return true;
             };
-            return self.write_superblock_locked(superblock, intent).await;
+            return self
+                .write_superblock_locked(&superblock.store, intent)
+                .await;
         }
         self.complete_superblock_intent(intent).await
     }

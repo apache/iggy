@@ -50,6 +50,7 @@ async fn primary_with_refused_offset_prepare(
     partition.consumer_offset_dirs[ConsumerKind::Consumer.index()] =
         Some(directory.join("consumers").to_string_lossy().into_owned());
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.open_persistence().await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
 
@@ -375,6 +376,7 @@ async fn given_a_wal_that_refused_the_primary_prepare_when_the_prepare_timeout_f
 async fn given_replicated_partition_when_quorum_offset_is_stored_should_enter_vsr() {
     let (mut partition, sent_to_clients) = recording_partition_at(0, 3);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum),
@@ -397,6 +399,7 @@ async fn given_pending_offset_prepare_when_view_changes_should_rebuild_capacity_
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.set_consumer_offsets_max(1);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum),

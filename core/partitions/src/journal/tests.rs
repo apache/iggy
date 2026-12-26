@@ -2301,7 +2301,7 @@ async fn direct_floor_reserves_before_append_recovery_and_transfer_and_returns_r
     let message = build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN);
     let command = build_command_prepare(2);
     let installing = first
-        .reserve_install_floor(Operation::SendMessages, message.len())
+        .reserve_install_floor(Operation::SendMessages, message.len(), None)
         .unwrap();
     assert!(second.append(message.clone()).await.is_err());
     drop(installing);
@@ -2309,7 +2309,7 @@ async fn direct_floor_reserves_before_append_recovery_and_transfer_and_returns_r
     assert!(second.append(message.clone()).await.is_err());
     assert!(
         second
-            .reserve_install_floor(Operation::SendMessages, message.len())
+            .reserve_install_floor(Operation::SendMessages, message.len(), None)
             .is_err()
     );
     assert!(

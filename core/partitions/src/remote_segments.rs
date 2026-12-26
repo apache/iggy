@@ -1039,6 +1039,7 @@ impl RemoteSegments {
             let _: Option<()> = files.remove(&staging).await.ok();
             return Err(DiskFault::Retryable);
         }
+        let _publishing = fetch.begin_publication();
         let renamed = files.rename(&staging, index_path).await;
         if renamed.is_ok() && fetch.segment_retired() {
             // Retention unlinked the segment's files while the rename was in
@@ -1231,12 +1232,20 @@ pub struct IndexFetches {
     /// The segments whose fetch task has not ended, by the offsets that
     /// name their index file (see [`RemoteRange::index_file_name`]), so no
     /// second task writes the same file under the first.
-    running: RefCell<Vec<(u64, Option<u64>)>>,
+    running: RefCell<Vec<RunningIndexFetch>>,
     /// The fetches of `history` that polls can join, by start offset and store.
     /// They live here and not in a segment's read state, which the read cache
     /// replaces while a fetch still runs.
     joinable: RefCell<Vec<(u64, RemoteStoreKind, IndexFetch)>>,
 }
+
+struct RunningIndexFetch {
+    file: (u64, Option<u64>),
+    state: Rc<IndexFetchState>,
+}
+
+/// Ready when an in-flight index publication gives up the final path.
+pub type IndexPublication = Shared<oneshot::Receiver<()>>;
 
 impl IndexFetches {
     pub(crate) fn new(io: Rc<PartitionIoQuiescence>, history: PollHistoryId) -> Self {
@@ -1280,6 +1289,16 @@ impl IndexFetches {
     pub(crate) fn retire_through(&self, end_offset: u64) {
         self.retired_through
             .set(self.retired_through.get().max(Some(end_offset)));
+    }
+
+    /// Only a publisher can still touch the retired log's canonical index.
+    /// Fetches that are still staging must pass their fence before renaming.
+    pub(crate) fn publishing_index(&self, start_offset: u64) -> Option<IndexPublication> {
+        self.running
+            .borrow()
+            .iter()
+            .find(|fetch| fetch.file == (start_offset, None))
+            .and_then(|fetch| fetch.state.publishing.borrow().clone())
     }
 
     /// One segment took the place of the segments that start in `starts`.
@@ -1383,17 +1402,25 @@ impl IndexFetchFence {
         let fetches = &*self.fetches;
         let file = (start_offset, keyed_end_offset);
         if !self.serves(start_offset)
-            || fetches.running.borrow().contains(&file)
+            || fetches
+                .running
+                .borrow()
+                .iter()
+                .any(|fetch| fetch.file == file)
             || !fetches.io.begin_local_work()
         {
             return None;
         }
-        fetches.running.borrow_mut().push(file);
+        let state = Rc::new(IndexFetchState::default());
+        fetches.running.borrow_mut().push(RunningIndexFetch {
+            file,
+            state: Rc::clone(&state),
+        });
         Some(IndexFetchTask {
             fence: self.clone(),
             start_offset,
             keyed_end_offset,
-            state: Rc::default(),
+            state,
         })
     }
 
@@ -1436,6 +1463,7 @@ struct IndexFetchState {
     cancelled: Cell<bool>,
     /// The task put the index in place.
     succeeded: Cell<bool>,
+    publishing: RefCell<Option<IndexPublication>>,
 }
 
 impl IndexFetchTask {
@@ -1443,6 +1471,14 @@ impl IndexFetchTask {
     /// directory.
     fn may_publish(&self) -> bool {
         !self.state.cancelled.get() && self.fence.serves(self.start_offset)
+    }
+
+    fn begin_publication(&self) -> oneshot::Sender<()> {
+        let (publishing, settled) = oneshot::channel();
+        *self.state.publishing.borrow_mut() = Some(settled.shared());
+        // Dropping the sender signals that no more writes or unlinks of the
+        // final path can come from this fetch.
+        publishing
     }
 
     /// Whether retention retired the segment from the history the plan saw.
@@ -1459,7 +1495,7 @@ impl Drop for IndexFetchTask {
         fetches
             .running
             .borrow_mut()
-            .retain(|file| *file != (self.start_offset, self.keyed_end_offset));
+            .retain(|fetch| fetch.file != (self.start_offset, self.keyed_end_offset));
         fetches.io.settle_local_work();
     }
 }

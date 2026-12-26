@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,27 @@ pub struct MaterializationIoResult {
     pub(crate) digest: Option<Box<crate::segment_chain::SegmentDigest>>,
 }
 
+/// One attempt to finish a logically retired segment's local cleanup.
+pub struct RetentionIoJob {
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) paths: Arc<[Option<String>; 3]>,
+    pub(crate) trim: Option<crate::segment_chain::ChainAppend>,
+    pub(crate) index_publication: Option<crate::remote_segments::IndexPublication>,
+}
+
+/// The trim and the cleanup have separate durability boundaries.
+#[derive(Clone, Copy)]
+pub enum RetentionIoResult {
+    /// The trim could not be made durable. No unlink was attempted.
+    TrimFailed,
+    /// The trim is settled, but the log unlink or its directory sync failed.
+    LogPending,
+    /// The log, if any, is durably gone; an index or anchor still needs cleanup.
+    SidecarsPending,
+    /// The trim, unlinks and directory syncs are complete.
+    Cleaned,
+}
+
 /// File work that an owner captured for the partition's I/O lane. It runs
 /// without the partition, see [`Self::execute`].
 pub enum PartitionIoJob<SB = PingPongSuperblock> {
@@ -151,17 +173,15 @@ pub enum PartitionIoJob<SB = PingPongSuperblock> {
     SegmentDirectory(String),
     /// Sync the index file of this writer.
     IndexSync(Rc<IggyIndexWriter>),
-    /// Unlink the files of a segment that left the log.
+    /// Strictly unlink the log of a segment replaced by an install.
     RemoveSegment {
         /// The partition the segment belongs to, for the log lines.
         namespace: IggyNamespace,
-        /// The segment's files, `None` for one it does not have.
-        paths: [Option<String>; 3],
-        /// Whether a failed unlink fails the job. Otherwise it is only logged.
-        strict: bool,
-        /// The trim point that must be durable before anything is unlinked.
-        trim: Option<Box<crate::segment_chain::ChainAppend>>,
+        /// No path for a segment without a local log.
+        log: Option<Arc<str>>,
     },
+    /// Append a trim if needed, then unlink and sync a retired segment's files.
+    Retention(Box<RetentionIoJob>),
     /// Evict one sealed segment, see [`crate::segment_chain::EvictionJob`].
     EvictSegment(Box<crate::segment_chain::EvictionJob>),
     /// One step of tiering, see [`crate::segment_chain::TieringJob`].
@@ -241,6 +261,8 @@ pub enum PartitionIoResult {
     },
     /// The outcome of [`PartitionIoJob::RemoveSegment`].
     SegmentRemoved(Result<(), IggyError>),
+    /// The outcome of [`PartitionIoJob::Retention`].
+    Retention(RetentionIoResult),
     /// The outcome of [`PartitionIoJob::EvictSegment`].
     SegmentEvicted(crate::segment_chain::EvictionResult),
     /// The outcome of [`PartitionIoJob::Tiering`].
@@ -268,6 +290,22 @@ pub enum PartitionIoResult {
     },
 }
 
+impl PartitionIoResult {
+    /// The retention trim is durable, or none was required, even if file
+    /// cleanup is still pending.
+    #[must_use]
+    pub const fn retention_trim_settled(&self) -> bool {
+        matches!(
+            self,
+            Self::Retention(
+                RetentionIoResult::LogPending
+                    | RetentionIoResult::SidecarsPending
+                    | RetentionIoResult::Cleaned
+            )
+        )
+    }
+}
+
 /// Identifies the owner continuation that may accept a completed phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionIoContinuation {
@@ -285,8 +323,12 @@ pub enum PartitionIoContinuation {
     /// A receipt checkpoint: its write, the index sync and the removal of
     /// older checkpoints.
     Checkpoint,
-    /// The removal of a segment that retention dropped.
+    /// Retire a segment, or finish accepting its trim before other history writes.
     Retention,
+    /// Retry a retired segment whose log unlink is not yet durable.
+    RetentionCleanup,
+    /// Retry sidecar cleanup after the log is durably gone.
+    RetentionSidecars,
     /// The eviction of a sealed segment.
     Eviction,
     /// A step of turning tiering on, or of keeping the chain complete.
@@ -698,7 +740,10 @@ pub enum TransferFileJob {
     Sweep {
         directory: String,
         keep: Vec<std::path::PathBuf>,
-        bodies: bool,
+        untracked_logs: bool,
+        /// Sorted starts of the segments whose exact sidecar names must be clear.
+        sidecar_targets: Vec<u64>,
+        sidecars: crate::state_transfer::InstallSidecarSweep,
         /// The transferred chain's bytes, which replace the chain; `None`
         /// removes it.
         chain: Option<Vec<u8>>,
@@ -728,20 +773,37 @@ pub enum TransferFileJob {
         directory: String,
         offset_directories: [Option<String>; ConsumerKind::COUNT],
         emptied_marker: Option<String>,
-        // Keep recovery-only snapshots out of every file job's inline state.
-        stranded_offsets: Box<[HashSet<u32>; ConsumerKind::COUNT]>,
+        files: Box<ConvergenceFiles>,
         segment: SegmentIoJob,
     },
 }
 
+/// Keep recovery-only bookkeeping out of every transfer job's inline state.
+pub struct ConvergenceFiles {
+    pub(crate) stranded_offsets: [HashSet<u32>; ConsumerKind::COUNT],
+    pub(crate) sidecars: crate::state_transfer::InstallSidecarSweep,
+}
+
+struct ConvergedOffsets {
+    stranded: Option<(ConsumerKind, u32)>,
+    released: Vec<(ConsumerKind, u32)>,
+}
+
 pub enum TransferFileResult {
     Finished(Result<(), crate::state_transfer::PartitionInstallError>),
+    Swept(
+        Result<
+            crate::state_transfer::InstallSidecarSweep,
+            crate::state_transfer::PartitionInstallError,
+        >,
+    ),
     Directory(std::io::Result<File>),
     Opened(Result<InstalledSegment, crate::state_transfer::PartitionInstallError>),
     Converged {
         segment: Result<InstalledSegment, IggyError>,
         stranded: Option<(ConsumerKind, u32)>,
         released: Vec<(ConsumerKind, u32)>,
+        sidecars: crate::state_transfer::InstallSidecarSweep,
     },
 }
 
@@ -952,6 +1014,7 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
             | Self::OffsetDirectories(_)
             | Self::SegmentDirectory(_)
             | Self::RemoveSegment { .. }
+            | Self::Retention(_)
             | Self::EvictSegment(_)
             | Self::Tiering(_)
             | Self::EmptySegment(_)
@@ -985,34 +1048,14 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
                 let outcome = writer.fsync().await;
                 PartitionIoResult::IndexSync { writer, outcome }
             }
-            Self::RemoveSegment {
-                namespace,
-                paths,
-                strict,
-                trim,
-            } => {
-                // Boxed so the rarely taken append does not grow every job's future.
-                if let Some(trim) = &trim
-                    && let Err(error) = Box::pin(trim.execute()).await
-                {
-                    warn!(namespace_raw = namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
-                    return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotWriteToFile));
-                }
-                let mut outcome = Ok(());
-                for path in paths.into_iter().flatten() {
-                    match compio::fs::remove_file(&path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
-                            if strict {
-                                outcome = Err(IggyError::CannotDeleteFile);
-                            }
-                        }
-                    }
-                }
+            Self::RemoveSegment { namespace, log } => {
+                let outcome = match log {
+                    Some(path) => unlink_segment_file(namespace, &path).await,
+                    None => Ok(()),
+                };
                 PartitionIoResult::SegmentRemoved(outcome)
             }
+            Self::Retention(job) => PartitionIoResult::Retention(Box::pin(job.execute()).await),
             Self::EvictSegment(job) => {
                 PartitionIoResult::SegmentEvicted(Box::pin(job.execute()).await)
             }
@@ -1139,9 +1182,175 @@ pub fn file_phase_charge<'path, SB: SuperblockStore>(
 }
 
 async fn remove_if_present(path: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(unlink) = test_file_op::take(path) {
+        return match unlink.run(std::fs::remove_file::<String>).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            outcome => outcome,
+        };
+    }
     match compio::fs::remove_file(path).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         outcome => outcome,
+    }
+}
+
+async fn unlink_segment_file(namespace: IggyNamespace, path: &str) -> Result<(), IggyError> {
+    remove_if_present(path).await.map_err(|error| {
+        warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
+        IggyError::CannotDeleteFile
+    })
+}
+
+#[cfg(test)]
+pub mod test_file_op {
+    use futures::channel::oneshot;
+    use std::cell::RefCell;
+    use std::io;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        static NEXT: RefCell<Option<HeldFileOp>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct HeldFileOp {
+        path: String,
+        skip: usize,
+        started: oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+        finished: oneshot::Sender<()>,
+    }
+
+    pub fn hold(
+        path: String,
+        skip: usize,
+    ) -> (
+        oneshot::Receiver<()>,
+        mpsc::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (start, started) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let (finish, finished) = oneshot::channel();
+        NEXT.with_borrow_mut(|next| {
+            assert!(next.is_none());
+            *next = Some(HeldFileOp {
+                path,
+                skip,
+                started: start,
+                release: wait,
+                finished: finish,
+            });
+        });
+        (started, release, finished)
+    }
+
+    pub(super) fn take(path: &str) -> Option<HeldFileOp> {
+        NEXT.with_borrow_mut(|next| {
+            if let Some(unlink) = next.as_mut()
+                && unlink.path == path
+            {
+                if unlink.skip == 0 {
+                    return next.take();
+                }
+                unlink.skip -= 1;
+            }
+            None
+        })
+    }
+
+    /// Return a held rename for this source, if a test armed one.
+    pub fn held_rename(
+        source: &str,
+        target: &str,
+    ) -> Option<impl Future<Output = io::Result<()>> + use<>> {
+        let operation = take(source)?;
+        let target = target.to_owned();
+        Some(operation.run(move |staged_path| std::fs::rename(staged_path, target)))
+    }
+
+    impl HeldFileOp {
+        pub(super) async fn run(
+            self,
+            operation: impl FnOnce(String) -> io::Result<()> + Send + 'static,
+        ) -> io::Result<()> {
+            // Model a submitted blocking syscall: dropping its waiter cannot
+            // stop an already running worker. The syscall still hits disk.
+            compio::runtime::spawn_blocking(move || {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(30)).unwrap();
+                let outcome = operation(self.path);
+                self.finished.send(()).unwrap();
+                outcome
+            })
+            .await
+            .unwrap()
+        }
+    }
+}
+
+async fn unlink_segment_files(
+    namespace: IggyNamespace,
+    paths: &[Option<String>],
+) -> Result<(), IggyError> {
+    let mut outcome = Ok(());
+    for path in paths.iter().flatten() {
+        if let Err(error) = unlink_segment_file(namespace, path).await {
+            outcome = Err(error);
+        }
+    }
+    outcome
+}
+
+impl RetentionIoJob {
+    pub(crate) async fn execute(self) -> RetentionIoResult {
+        if let Some(publication) = self.index_publication {
+            // Before success or failure releases the lane, the old publisher
+            // must stop touching this name. A staged store read holds no permit.
+            let _: Option<()> = publication.await.ok();
+        }
+        if let Some(trim) = self.trim
+            && let Err(error) = trim.execute().await
+        {
+            warn!(namespace_raw = self.namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
+            return RetentionIoResult::TrimFailed;
+        }
+        let [log, sidecars @ ..] = self.paths.as_ref();
+        if let Some(log) = log
+            && unlink_segment_file(self.namespace, log).await.is_err()
+        {
+            return RetentionIoResult::LogPending;
+        }
+        let mut outcome = if unlink_segment_files(self.namespace, sidecars).await.is_ok() {
+            RetentionIoResult::Cleaned
+        } else {
+            RetentionIoResult::SidecarsPending
+        };
+        let directories = self.paths.each_ref().map(|path| {
+            path.as_deref().map(|path| {
+                Path::new(path)
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            })
+        });
+        // Even NotFound needs the barrier: a prior attempt may have unlinked
+        // the file and failed to make that directory change durable.
+        // Sync the log directory even if a sidecar unlink failed.
+        for (index, directory) in directories.iter().enumerate() {
+            if let Some(directory) = directory
+                && !directories[..index].contains(&Some(*directory))
+                && let Err(error) = DiskStorage::default().sync_directory(directory).await
+            {
+                warn!(namespace_raw = self.namespace.inner(), path = %directory.display(), %error, "failed to sync directory after retention unlinks");
+                if index == 0 {
+                    return RetentionIoResult::LogPending;
+                }
+                outcome = RetentionIoResult::SidecarsPending;
+            }
+        }
+        outcome
     }
 }
 
@@ -1267,9 +1476,21 @@ impl TransferFileJob {
             Self::Sweep {
                 directory,
                 keep,
-                bodies,
+                untracked_logs,
+                sidecar_targets,
+                sidecars,
                 chain,
-            } => Self::sweep(directory, keep, bodies, chain).await,
+            } => {
+                Self::sweep(
+                    directory,
+                    keep,
+                    untracked_logs,
+                    sidecar_targets,
+                    sidecars,
+                    chain,
+                )
+                .await
+            }
             Self::Rename {
                 from,
                 to,
@@ -1321,27 +1542,17 @@ impl TransferFileJob {
                 directory,
                 offset_directories,
                 emptied_marker,
-                mut stranded_offsets,
+                files,
                 segment,
             } => {
-                let mut stranded = None;
-                let mut released =
-                    Vec::with_capacity(stranded_offsets.iter().map(HashSet::len).sum());
-                let outcome = Self::converge(
-                    &directory,
+                Self::converge_files(
+                    directory,
                     offset_directories,
-                    emptied_marker.as_deref(),
-                    &mut stranded_offsets,
-                    &mut stranded,
-                    &mut released,
+                    emptied_marker,
+                    files,
                     segment,
                 )
-                .await;
-                TransferFileResult::Converged {
-                    segment: outcome,
-                    stranded,
-                    released,
-                }
+                .await
             }
         }
     }
@@ -1368,14 +1579,20 @@ impl TransferFileJob {
     async fn sweep(
         directory: String,
         keep: Vec<std::path::PathBuf>,
-        bodies: bool,
+        untracked_logs: bool,
+        sidecar_targets: Vec<u64>,
+        sidecars: crate::state_transfer::InstallSidecarSweep,
         chain: Option<Vec<u8>>,
     ) -> TransferFileResult {
         crate::state_transfer::sweep_staging_except(&directory, keep.into_iter().collect()).await;
         let outcome = async {
-            if bodies {
-                crate::state_transfer::remove_public_segment_files(&directory).await?;
-            }
+            let sidecars = crate::state_transfer::remove_public_segment_files(
+                &directory,
+                untracked_logs,
+                sidecar_targets,
+                sidecars,
+            )
+            .await?;
             // The chain describes the segments the install replaces.
             match chain {
                 Some(bytes) => {
@@ -1385,10 +1602,11 @@ impl TransferFileJob {
                     remove_if_present(&crate::segment_chain::chain_path(&directory)).await?;
                 }
             }
-            crate::state_transfer::fsync_dir(&directory).await
+            crate::state_transfer::fsync_dir(&directory).await?;
+            Ok(sidecars)
         }
         .await;
-        TransferFileResult::Finished(outcome.map_err(|source| {
+        TransferFileResult::Swept(outcome.map_err(|source| {
             crate::state_transfer::PartitionInstallError::SwapIo {
                 path: directory,
                 source,
@@ -1402,7 +1620,14 @@ impl TransferFileJob {
         directory: Option<File>,
     ) -> TransferFileResult {
         let outcome = async {
-            compio::fs::rename(from, &to).await?;
+            #[cfg(test)]
+            let renamed = match test_file_op::take(&to) {
+                Some(rename) => rename.run(move |path| std::fs::rename(from, path)).await,
+                None => compio::fs::rename(from, &to).await,
+            };
+            #[cfg(not(test))]
+            let renamed = compio::fs::rename(from, &to).await;
+            renamed?;
             if let Some(directory) = directory {
                 directory.sync_all().await?;
             }
@@ -1545,13 +1770,40 @@ impl TransferFileJob {
         TransferFileResult::Finished(results.into_iter().try_for_each(std::convert::identity))
     }
 
+    async fn converge_files(
+        directory: String,
+        offset_directories: [Option<String>; ConsumerKind::COUNT],
+        emptied_marker: Option<String>,
+        mut files: Box<ConvergenceFiles>,
+        segment: SegmentIoJob,
+    ) -> TransferFileResult {
+        let mut offsets = ConvergedOffsets {
+            stranded: None,
+            released: Vec::with_capacity(files.stranded_offsets.iter().map(HashSet::len).sum()),
+        };
+        let segment = Self::converge(
+            &directory,
+            offset_directories,
+            emptied_marker.as_deref(),
+            &mut files,
+            &mut offsets,
+            segment,
+        )
+        .await;
+        TransferFileResult::Converged {
+            segment,
+            stranded: offsets.stranded,
+            released: offsets.released,
+            sidecars: files.sidecars,
+        }
+    }
+
     async fn converge(
         directory: &str,
         offset_directories: [Option<String>; ConsumerKind::COUNT],
         emptied_marker: Option<&str>,
-        stranded_offsets: &mut [HashSet<u32>; ConsumerKind::COUNT],
-        stranded: &mut Option<(ConsumerKind, u32)>,
-        released: &mut Vec<(ConsumerKind, u32)>,
+        files: &mut ConvergenceFiles,
+        offsets: &mut ConvergedOffsets,
         segment: SegmentIoJob,
     ) -> Result<InstalledSegment, IggyError> {
         // First, because convergence discards the history the marker
@@ -1585,11 +1837,11 @@ impl TransferFileJob {
                     })
                     .await
                     {
-                        *stranded = Some((ConsumerKind::ALL[kind], id));
+                        offsets.stranded = Some((ConsumerKind::ALL[kind], id));
                         return Err(error);
                     }
-                    if stranded_offsets[kind].remove(&id) {
-                        released.push((ConsumerKind::ALL[kind], id));
+                    if files.stranded_offsets[kind].remove(&id) {
+                        offsets.released.push((ConsumerKind::ALL[kind], id));
                     }
                 } else if entry
                     .file_name()
@@ -1612,22 +1864,24 @@ impl TransferFileJob {
         for entry in std::fs::read_dir(directory).map_err(|_| IggyError::CannotReadPartitions)? {
             let entry = entry.map_err(|_| IggyError::CannotReadPartitions)?;
             let path = entry.path();
-            if path.to_str().is_some_and(|path| {
-                [
-                    ".log",
-                    ".index",
-                    crate::state_transfer::STAGING_SUFFIX,
-                    crate::segment_anchor::ANCHOR_SUFFIX,
-                    crate::segment_chain::CHAIN_FILE,
-                ]
-                .iter()
-                .any(|suffix| path.ends_with(suffix))
-            }) {
-                match compio::fs::remove_file(path).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(IggyError::CannotDeleteFile),
+            let sidecar = crate::state_transfer::is_segment_sidecar(&path);
+            if let Some(name) = path.to_str().filter(|path| {
+                sidecar
+                    || [
+                        ".log",
+                        crate::state_transfer::STAGING_SUFFIX,
+                        crate::segment_chain::CHAIN_FILE,
+                    ]
+                    .iter()
+                    .any(|suffix| path.ends_with(suffix))
+            }) && let Err(error) = remove_if_present(name).await
+            {
+                let start = crate::state_transfer::canonical_segment_stem(&path);
+                if !sidecar || start == Some(segment.start_offset) {
+                    return Err(IggyError::CannotDeleteFile);
                 }
+                files.sidecars.note_failure(start);
+                warn!(path = name, %error, "cannot sweep an orphan segment sidecar during convergence");
             }
         }
         crate::state_transfer::fsync_dir(directory)
@@ -1827,7 +2081,7 @@ impl OffsetDirectoriesIoJob {
             let Some(path) = path else {
                 continue;
             };
-            match crate::state_transfer::fsync_dir(path).await {
+            match sync_offset_kind_directory(path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -1869,11 +2123,56 @@ impl OffsetDirectoriesIoJob {
     }
 }
 
+async fn sync_offset_kind_directory(path: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(sync) = test_file_op::take(path) {
+        return sync
+            .run(|directory| std::fs::File::open(directory)?.sync_all())
+            .await;
+    }
+    crate::state_transfer::fsync_dir(path).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use journal::durable_storage::{OpenMode, RegularFiles, StorageEntry};
     use server_common::iobuf::Owned;
+
+    #[compio::test]
+    async fn given_many_install_sidecars_when_sweeping_should_allow_independent_filesystem_io() {
+        const SEGMENTS: usize = 128;
+        let directory = tempfile::tempdir().unwrap();
+        for start in 0..SEGMENTS {
+            for ext in ["index", crate::segment_anchor::ANCHOR_EXTENSION] {
+                std::fs::write(directory.path().join(format!("{start:020}.{ext}")), []).unwrap();
+            }
+        }
+        let path = directory.path().to_str().unwrap();
+        let mut sweep = std::pin::pin!(crate::state_transfer::remove_public_segment_files(
+            path,
+            false,
+            Vec::new(),
+            crate::state_transfer::InstallSidecarSweep::default(),
+        ));
+        let first_poll = futures::poll!(sweep.as_mut());
+
+        // Drive unrelated work on the same shard gate before polling the
+        // sweep again. A single worker for the entire sweep leaves no files.
+        let mut independent = std::pin::pin!(crate::state_transfer::segment_dir_entries(path));
+        let entries = independent.as_mut().await.unwrap();
+        assert!(
+            (1..2 * SEGMENTS).contains(&entries.len()),
+            "independent I/O should run mid-sweep, but saw {} of {} old sidecars",
+            entries.len(),
+            2 * SEGMENTS,
+        );
+        let _sidecars = match first_poll {
+            Poll::Pending => sweep.await.unwrap(),
+            Poll::Ready(outcome) => outcome.unwrap(),
+        };
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+    }
 
     struct FailedOffsetScan;
 
@@ -2058,7 +2357,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         );
-        let mut stranded_offsets = Box::new(std::array::from_fn(|_| HashSet::new()));
+        let mut stranded_offsets = std::array::from_fn(|_| HashSet::new());
         stranded_offsets[ConsumerKind::Consumer.index()].insert(OFFSET_ID);
         let messages_path = directory.path().join("00000000000000000000.log");
         let index_path = directory.path().join("00000000000000000000.index");
@@ -2066,7 +2365,10 @@ mod tests {
             directory: directory.path().to_string_lossy().into_owned(),
             offset_directories,
             emptied_marker: Some(emptied_marker.to_string_lossy().into_owned()),
-            stranded_offsets,
+            files: Box::new(ConvergenceFiles {
+                stranded_offsets,
+                sidecars: crate::state_transfer::InstallSidecarSweep::default(),
+            }),
             segment: SegmentIoJob {
                 messages_path: messages_path.to_string_lossy().into_owned(),
                 index_path: index_path.to_string_lossy().into_owned(),
@@ -2086,6 +2388,7 @@ mod tests {
             segment,
             stranded,
             released,
+            ..
         } = result
         else {
             panic!("convergence returned another result");

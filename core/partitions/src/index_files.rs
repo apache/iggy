@@ -81,6 +81,10 @@ impl IndexFiles for DiskIndexFiles {
         source: &'a str,
         target: &'a str,
     ) -> LocalBoxFuture<'a, io::Result<()>> {
+        #[cfg(test)]
+        if let Some(rename) = crate::io::test_file_op::held_rename(source, target) {
+            return rename.boxed_local();
+        }
         compio::fs::rename(source, target).boxed_local()
     }
 

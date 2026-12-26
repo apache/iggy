@@ -719,6 +719,43 @@ const KEEP_NOTHING: crate::LocalEnvelope = crate::LocalEnvelope {
     size: Some(0),
 };
 
+#[compio::test]
+async fn given_offset_zero_retained_remotely_when_its_local_copy_leaves_should_allow_consumer_stores()
+ {
+    let (_directory, mut partition, store, whole) = Box::pin(long_term_primary_of(&[false])).await;
+    let config = repair_config();
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    let segment = Box::pin(store_segment_up_to(&mut partition, &store, 0)).await;
+    let publish = partition.publish_segment_request(&segment, 1).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, publish, false)).await;
+    Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(partition.stats.current_offset(), 0);
+    assert_eq!(partition.log.segments()[0].start_offset, 1);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 1);
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        Box::pin(polls_of_whole_batches(&whole)).await
+    );
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        assert_eq!(partition.store_offset_range_error(kind, 0), None);
+    }
+
+    let trim = partition.trim_segments_request(0, 2).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+    Box::pin(partition.remove_trimmed_segments()).await;
+    assert_eq!(partition.long_term_segments(), [segment]);
+    assert_eq!(
+        partition.long_term_trim_point(),
+        None,
+        "the last remote segment stays"
+    );
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        assert_eq!(partition.store_offset_range_error(kind, 0), None);
+    }
+}
+
 /// Local retention removes only copies: a consumer that stopped below them
 /// reads them from the long-term log, so it holds none of them, and the
 /// partition keeps counting their messages and bytes until a trim of the
@@ -733,6 +770,14 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
     let (messages, bytes, segments) = counts(&partition);
     let first_bytes = partition.log.segments()[0].size.as_bytes_u64();
 
+    #[cfg(unix)]
+    let (log, index) = {
+        let (log, index) = partition.log.storages()[0].segment_and_index_paths();
+        let (log, index) = (PathBuf::from(log.unwrap()), PathBuf::from(index.unwrap()));
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        (log, index)
+    };
     Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
     Box::pin(settle_partition_io(&mut partition, &config)).await;
 
@@ -740,7 +785,13 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
         segment_shapes(partition.log.segments()),
         [MIXED_SEGMENTS[2]]
     );
-    assert_eq!(counts(&partition), (messages, bytes, segments - 2));
+    let remaining_segments = segments - if cfg!(unix) { 1 } else { 2 };
+    assert_eq!(counts(&partition), (messages, bytes, remaining_segments));
+    #[cfg(unix)]
+    {
+        assert!(!log.exists());
+        assert!(index.is_dir());
+    }
     assert_eq!(
         Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
         expected
@@ -752,8 +803,29 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
 
     assert_eq!(
         counts(&partition),
-        (messages - 2, bytes - first_bytes, segments - 2)
+        if cfg!(unix) {
+            (messages, bytes, remaining_segments)
+        } else {
+            (messages - 2, bytes - first_bytes, remaining_segments)
+        }
     );
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus.tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        assert!(!index.exists());
+        assert!(partition.retention_retry_deadline().is_none());
+        assert_eq!(
+            counts(&partition),
+            (messages - 2, bytes - first_bytes, segments - 2)
+        );
+    }
 }
 
 /// After a boot or an install the counts start from the segments on disk,

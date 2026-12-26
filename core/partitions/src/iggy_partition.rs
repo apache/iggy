@@ -486,8 +486,9 @@ where
     /// in-memory / simulated partitions, where the persist gate is a no-op
     /// and views stay process-lifetime only. Behind `Rc` because the boot
     /// path opens the store once and hands the same instance here:
-    /// re-opening would fork the ping-pong sequence counter.
-    superblock: Option<Rc<SB>>,
+    /// re-opening would fork the ping-pong sequence counter. The attachment
+    /// is boxed to keep the install callback off the idle partition.
+    superblock: Option<Box<PartitionSuperblock<SB>>>,
     /// Serializes this partition's superblock writes so at most one is in
     /// flight: `PingPongSuperblock::write` picks its slot before it awaits,
     /// so two overlapping writers would target the same slot and could tear
@@ -938,11 +939,53 @@ struct PendingPartitionMaintenance {
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
-    removing: Option<Segment>,
-    /// The trim point the removal appends before it unlinks.
-    removal_trim: Option<u64>,
+    removing: Option<PendingSegmentRemoval>,
+    /// Outstanding sidecar cleanup, in retry order.
+    removing_sidecars: VecDeque<PendingSidecarCleanup>,
+    /// Retired segments waiting for a slot in the sidecar retry queue.
+    deferred_sidecars: VecDeque<PendingSidecarCleanup>,
+    sidecars_next: bool,
+    sidecars_yielding: bool,
+    install_removals: VecDeque<Arc<str>>,
+    /// Protected local history discarded by an install that has not succeeded.
+    /// Keep it beyond the install transition, but off the idle partition.
+    discarded_install_op_floor: u64,
+    /// Durable offsets preceding an unpublished install, including failed convergence.
+    install_offset_origin: Option<usize>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
+}
+
+struct PendingSegmentRemoval {
+    segment: Segment,
+    paths: Arc<[Option<String>; 3]>,
+    /// The trim point until its durable completion is accepted.
+    trim: Option<u64>,
+    retry_at: u64,
+}
+
+struct PendingSidecarCleanup {
+    target: SidecarCleanupTarget,
+    paths: Arc<[Option<String>; 3]>,
+    retry_at: u64,
+}
+
+enum SidecarCleanupTarget {
+    Retired(Segment),
+    /// Offset naming files from a previous history. Their deletion has no
+    /// effect on the replacement partition's counts.
+    Replaced(u64),
+}
+
+struct InlineRetentionIo {
+    job: futures::future::LocalBoxFuture<'static, crate::io::RetentionIoResult>,
+    kind: InlineRetentionKind,
+}
+
+#[derive(Clone, Copy)]
+enum InlineRetentionKind {
+    Log { invalidates_transfer: bool },
+    Sidecars,
 }
 
 impl PendingPartitionMaintenance {
@@ -956,14 +999,30 @@ impl PendingPartitionMaintenance {
         checkpoint: None,
         retention: None,
         removing: None,
-        removal_trim: None,
+        removing_sidecars: VecDeque::new(),
+        deferred_sidecars: VecDeque::new(),
+        sidecars_next: false,
+        sidecars_yielding: false,
+        install_removals: VecDeque::new(),
+        discarded_install_op_floor: 0,
+        install_offset_origin: None,
         eviction: None,
         tiering: None,
     };
 
+    fn is_idle(&self) -> bool {
+        self.retention.is_none()
+            && self.removing.is_none()
+            && self.removing_sidecars.is_empty()
+            && self.deferred_sidecars.is_empty()
+            && self.install_removals.is_empty()
+            && self.discarded_install_op_floor == 0
+            && self.is_idle_except_retention()
+    }
+
     /// Destructured, so a new field fails to compile here instead of being
     /// freed while it still holds work.
-    const fn is_idle(&self) -> bool {
+    const fn is_idle_except_retention(&self) -> bool {
         let Self {
             flush_through,
             flush_after_checkpoint,
@@ -972,9 +1031,15 @@ impl PendingPartitionMaintenance {
             shutdown,
             shutdown_drain,
             checkpoint,
-            retention,
-            removing,
-            removal_trim,
+            retention: _,
+            removing: _,
+            removing_sidecars: _,
+            deferred_sidecars: _,
+            sidecars_next: _,
+            sidecars_yielding: _,
+            install_removals: _,
+            discarded_install_op_floor: _,
+            install_offset_origin,
             eviction,
             tiering,
         } = self;
@@ -985,9 +1050,7 @@ impl PendingPartitionMaintenance {
             && shutdown.is_none()
             && shutdown_drain.is_none()
             && checkpoint.is_none()
-            && retention.is_none()
-            && removing.is_none()
-            && removal_trim.is_none()
+            && install_offset_origin.is_none()
             && eviction.is_none()
             && tiering.is_none()
     }
@@ -997,14 +1060,29 @@ impl PendingPartitionMaintenance {
 /// an unboxed state sees [`PendingPartitionMaintenance::IDLE`], and the first
 /// write boxes it. [`Self::release_if_idle`] frees it again.
 #[derive(Default)]
-struct LazyMaintenance(Option<Box<PendingPartitionMaintenance>>);
+struct LazyMaintenance(Option<Box<ActivePartitionMaintenance>>);
+
+struct ActivePartitionMaintenance {
+    pending: PendingPartitionMaintenance,
+    // The local future is deliberately absent from the shared idle value.
+    inline_retention: Option<InlineRetentionIo>,
+}
 
 impl LazyMaintenance {
+    fn active(&mut self) -> &mut ActivePartitionMaintenance {
+        self.0.get_or_insert_with(|| {
+            Box::new(ActivePartitionMaintenance {
+                pending: PendingPartitionMaintenance::IDLE,
+                inline_retention: None,
+            })
+        })
+    }
+
     fn release_if_idle(&mut self) {
         if self
             .0
             .as_deref()
-            .is_some_and(PendingPartitionMaintenance::is_idle)
+            .is_some_and(|active| active.inline_retention.is_none() && active.pending.is_idle())
         {
             self.0 = None;
         }
@@ -1016,14 +1094,13 @@ impl Deref for LazyMaintenance {
 
     fn deref(&self) -> &PendingPartitionMaintenance {
         static IDLE: PendingPartitionMaintenance = PendingPartitionMaintenance::IDLE;
-        self.0.as_deref().unwrap_or(&IDLE)
+        self.0.as_deref().map_or(&IDLE, |active| &active.pending)
     }
 }
 
 impl DerefMut for LazyMaintenance {
     fn deref_mut(&mut self) -> &mut PendingPartitionMaintenance {
-        self.0
-            .get_or_insert_with(|| Box::new(PendingPartitionMaintenance::IDLE))
+        &mut self.active().pending
     }
 }
 
@@ -1129,6 +1206,13 @@ pub enum SuperblockIntent {
     Quarantine(u64),
     /// After a successful shutdown flush, retain only the consumed reservation.
     Collapse { frontier: u64, reserved: u64 },
+}
+
+struct PartitionSuperblock<SB> {
+    store: Rc<SB>,
+    // Type erasure at attachment lets the inline job outlive its caller.
+    start_install:
+        fn(Rc<SB>, Rc<LocalGate>, consensus::VsrState) -> crate::state_transfer::InlineInstallJob,
 }
 
 impl SuperblockIntent {
@@ -1683,6 +1767,12 @@ fn accumulate_committed_info(
 /// it -- only a backlog does, and that one drains over several passes.
 const SEGMENT_REMOVAL_BUDGET_PER_PASS: usize = 16;
 
+/// Active sidecar retries per partition.
+const RETENTION_SIDECAR_RETRIES_MAX: usize = 16;
+/// Keep a second bounded batch for overflow. At saturation leave the next log
+/// live: after deleting it we would have nowhere to record its cleanup debt.
+const RETENTION_SIDECAR_OVERFLOW_MAX: usize = RETENTION_SIDECAR_RETRIES_MAX;
+
 /// Consecutive denials that end one promotion drain. Denials free no slot, so
 /// without this bound a single commit turn could answer every queued request,
 /// each with an awaited reply send.
@@ -1756,6 +1846,8 @@ pub struct SegmentRemoval {
     pub segments: u64,
     /// Messages in the removed segments.
     pub messages: u64,
+    /// The pass retired a segment or retried a trim not yet accepted by the owner.
+    pub invalidates_transfer: bool,
     /// The pass stopped on its budget with segments left to remove.
     pub budget_spent: bool,
 }

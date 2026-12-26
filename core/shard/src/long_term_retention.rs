@@ -144,11 +144,13 @@ where
                 let local_removal = partition.remove_local_segments(now, local).await;
                 removal.segments += local_removal.segments;
                 removal.messages += local_removal.messages;
+                removal.invalidates_transfer |= local_removal.invalidates_transfer;
                 removal.budget_spent = local_removal.budget_spent;
             }
-            if removal.segments > 0 {
-                // The offers this shard serves name files that are gone.
+            if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
+            }
+            if removal.segments > 0 {
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),

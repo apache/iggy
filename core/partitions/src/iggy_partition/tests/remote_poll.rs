@@ -1330,6 +1330,64 @@ async fn given_an_index_fetch_in_flight_when_its_segment_retires_should_not_publ
 }
 
 #[compio::test]
+async fn given_an_index_rename_in_flight_when_retention_cleans_should_wait_before_reporting_success()
+ {
+    for (dispatched, trim_fails) in [(true, false), (false, false), (false, true)] {
+        let (directory, mut partition, poll, release_fetch) = Box::pin(fetching_partition()).await;
+        if !dispatched {
+            partition.io_notifier.borrow_mut().take();
+        }
+        let index = index_path(directory.path(), 0);
+        let staging = format!(
+            "{}.fetch{}",
+            index.display(),
+            crate::state_transfer::STAGING_SUFFIX
+        );
+        let (rename_started, release_rename, rename_finished) =
+            crate::io::test_file_op::hold(staging, 0);
+        release_fetch.send(()).unwrap();
+        rename_started.await.unwrap();
+        assert!(
+            !index.exists(),
+            "the final path does not exist before rename"
+        );
+        if trim_fails {
+            let chain = crate::segment_chain::chain_path(directory.path().to_str().unwrap());
+            std::fs::remove_file(&chain).unwrap();
+            std::fs::create_dir(chain).unwrap();
+        }
+
+        let first_end = partition.sealed_segment_record(0).unwrap().end_offset;
+        let initial_messages = partition.stats.messages_count_inconsistent();
+        let mut cleanup = Box::pin(async {
+            let removal = partition.remove_sealed_segments_up_to(first_end).await;
+            if dispatched {
+                Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+            } else if trim_fails {
+                assert_eq!((removal.segments, removal.messages), (0, 0));
+            } else {
+                assert_eq!((removal.segments, removal.messages), (1, first_end + 1));
+            }
+        });
+        let early = compio::time::timeout(Duration::from_millis(100), cleanup.as_mut()).await;
+        release_rename.send(()).unwrap();
+        rename_finished.await.unwrap();
+        assert!(
+            early.is_err(),
+            "retention reported completion before the rename settled"
+        );
+        cleanup.await;
+        assert!(!index.exists());
+        assert_eq!(partition.fatal().is_some(), trim_fails);
+        assert_eq!(
+            partition.stats.messages_count_inconsistent(),
+            initial_messages - if trim_fails { 0 } else { first_end + 1 }
+        );
+        assert_eq!(poll.await.read_error, Some(IggyError::TransientNotAccepted));
+    }
+}
+
+#[compio::test]
 async fn given_a_fetched_index_when_its_segment_retires_should_remove_it() {
     let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
     attach(&mut partition, store);
@@ -1340,12 +1398,39 @@ async fn given_a_fetched_index_when_its_segment_retires_should_remove_it() {
     partition.log.storages_mut()[0] = SegmentStorage::without_messages(None);
     let (last, _) = Box::pin(polled(&mut partition, PollingStrategy::offset(0))).await;
     assert_eq!(last, Some(RECEIVER_OPS - 1));
-    assert!(index_path(directory.path(), 0).exists());
+    let index = index_path(directory.path(), 0);
+    assert!(index.exists());
     let first_end = partition.sealed_segment_record(0).unwrap().end_offset;
+    let expected_messages = partition.stats.messages_count_inconsistent() - (first_end + 1);
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+    }
 
     Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
 
     assert_eq!(partition.log.segments()[0].start_offset, first_end + 1);
-    assert!(!index_path(directory.path(), 0).exists());
+    assert_eq!(
+        partition.stats.messages_count_inconsistent(),
+        expected_messages + if cfg!(unix) { first_end + 1 } else { 0 }
+    );
+    #[cfg(unix)]
+    {
+        assert!(index.is_dir());
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus.tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+        assert_eq!(
+            partition.stats.messages_count_inconsistent(),
+            expected_messages
+        );
+    }
+    assert!(!index.exists());
 }

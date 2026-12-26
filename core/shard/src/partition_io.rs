@@ -643,10 +643,15 @@ where
             .get_io_owner(&token.identity.namespace)
             .filter(|partition| partition.incarnation() == token.identity.incarnation)
         {
-            // A retiring partition can discard an I/O failure and return Ok.
+            // Count the first settled trim, not subsequent cleanup attempts.
+            // Tombstoned owners discard this completion instead of applying it.
             let removed = token.identity.continuation
                 == partitions::PartitionIoContinuation::Retention
-                && matches!(result, PartitionIoResult::SegmentRemoved(Ok(())));
+                && result.retention_trim_settled()
+                && !self
+                    .plane
+                    .partitions()
+                    .is_tombstoned(&token.identity.namespace);
             if let Err(error) = partition.accept_io(token.identity, result) {
                 tracing::error!(namespace_raw = token.identity.namespace.inner(), %error, "partition I/O acceptance failed");
             } else if removed {
@@ -654,6 +659,7 @@ where
             }
             self.stage_wanted_upload(token.identity.namespace, partition);
             self.stage_long_term_change(token.identity.namespace, partition);
+            // Cleanup retries touch only files that no current offer names.
             if matches!(
                 token.identity.continuation,
                 partitions::PartitionIoContinuation::Retention
