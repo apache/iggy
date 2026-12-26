@@ -51,6 +51,10 @@ type fakeLog struct {
 	// shutdownErr is the result of Shutdown, which waits for shutdownRelease when set.
 	shutdownErr     error
 	shutdownRelease chan struct{}
+	shutdownCtx     context.Context
+	holdCtxs        []context.Context
+	holdStarted     chan struct{}
+	dropNextTake    bool
 }
 
 func newFakeLog(partitions ...uint32) *fakeLog {
@@ -73,6 +77,16 @@ func (l *fakeLog) push(item any) {
 }
 
 func (l *fakeLog) hold(ctx context.Context) error {
+	l.mu.Lock()
+	l.holdCtxs = append(l.holdCtxs, ctx)
+	started := l.holdStarted
+	l.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
 	for {
 		l.mu.Lock()
 		if len(l.items) > 0 {
@@ -96,6 +110,11 @@ func (l *fakeLog) hold(ctx context.Context) error {
 func (l *fakeLog) takeHeld() (ReceivedMessage, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.dropNextTake {
+		l.dropNextTake = false
+		l.items, l.held = nil, false
+		return ReceivedMessage{}, false
+	}
 	if len(l.items) == 0 || !l.held {
 		return ReceivedMessage{}, false
 	}
@@ -134,7 +153,10 @@ func (l *fakeLog) Seek(_ context.Context, partitionID uint32, _ iggcon.PollingSt
 	return nil
 }
 
-func (l *fakeLog) Shutdown(context.Context) error {
+func (l *fakeLog) Shutdown(ctx context.Context) error {
+	l.mu.Lock()
+	l.shutdownCtx = ctx
+	l.mu.Unlock()
 	if l.shutdownRelease != nil {
 		<-l.shutdownRelease
 	}
@@ -640,6 +662,50 @@ func TestIggyGeoConsumer_ShutdownEndsNextAndReturnsTheErrorOfTheTopicInThisClust
 	}
 }
 
+func TestIggyGeoConsumer_ShutdownCancelsChildrenWithDeadlineAndWaitsForLeaves(t *testing.T) {
+	local, shadow := newFakeLog(), newFakeLog()
+	local.shutdownRelease, shadow.shutdownRelease = make(chan struct{}), make(chan struct{})
+	consumer := startGeo(t, newFakeCatalog(local, map[string]*fakeLog{"dc-b": shadow}), GeoSourcesBoth)
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() {
+			close(local.shutdownRelease)
+			close(shadow.shutdownRelease)
+		})
+	}
+	t.Cleanup(releaseAll)
+	awaitOrigins(t, consumer, "local", "dc-b")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- consumer.Shutdown(ctx) }()
+
+	require.Eventually(t, func() bool {
+		local.mu.Lock()
+		lctx := local.shutdownCtx
+		local.mu.Unlock()
+		shadow.mu.Lock()
+		sctx := shadow.shutdownCtx
+		shadow.mu.Unlock()
+		return lctx != nil && sctx != nil && lctx.Err() != nil && sctx.Err() != nil
+	}, 500*time.Millisecond, 5*time.Millisecond, "child shutdown contexts must cancel when Shutdown deadline ends")
+
+	select {
+	case err := <-done:
+		releaseAll()
+		t.Fatalf("Shutdown returned before children finished leaving: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	releaseAll()
+	require.NoError(t, <-done, "Shutdown must return the children's result after waiting for their leaves")
+	for _, log := range []*fakeLog{local, shadow} {
+		_, _, _, shutdowns := log.counts()
+		assert.Equal(t, 1, shutdowns)
+	}
+}
+
 func TestIggyGeoConsumer_MessagesGoesOnAfterAnErrorOfATopicAndEndsAtShutdown(t *testing.T) {
 	local := newFakeLog()
 	local.push(error(errTest))
@@ -657,6 +723,42 @@ func TestIggyGeoConsumer_MessagesGoesOnAfterAnErrorOfATopicAndEndsAtShutdown(t *
 	}
 
 	assert.Equal(t, []int{1, 1}, []int{failures, messages})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		local := newFakeLog()
+		local.holdStarted = make(chan struct{}, 1)
+		c := startGeo(t, newFakeCatalog(local, nil), GeoSourcesLocalOnly)
+		ctx, cancel := context.WithCancel(context.Background())
+		var got error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, err := range c.Messages(ctx) {
+				got = err
+			}
+		}()
+		select {
+		case <-local.holdStarted:
+		case <-time.After(testTimeout):
+			cancel()
+			t.Fatal("the local reader did not start")
+		}
+		cancel()
+		<-done
+		assert.ErrorIs(t, got, context.Canceled)
+	})
+
+	t.Run("shutdown with cancelled context", func(t *testing.T) {
+		c := startGeo(t, newFakeCatalog(newFakeLog(), nil), GeoSourcesLocalOnly)
+		ctx, cancel := context.WithCancel(context.Background())
+		require.NoError(t, c.Shutdown(context.Background()))
+		cancel()
+		var got error
+		for _, err := range c.Messages(ctx) {
+			got = err
+		}
+		assert.NoError(t, got, "Messages must not yield ErrClientShutdown when consumer already shut down")
+	})
 }
 
 func TestIggyGeoConsumer_ShutdownShutsDownADroppedTopicWhoseMessageWasTheLast(t *testing.T) {
@@ -718,6 +820,32 @@ func TestIggyGeoConsumer_ReadsOnDemandOnlyWhenAReadStoresOffsets(t *testing.T) {
 	message, err = nextGeo(t, consumer)
 	require.NoError(t, err)
 	assert.True(t, message.Origin.IsLocal())
+}
+
+func TestIggyGeoConsumer_CancelsEarlierDemandContextAfterSeekUnderOnRead(t *testing.T) {
+	local := newFakeLog(0)
+	local.holdStarted = make(chan struct{}, 4)
+	local.dropNextTake = true
+	consumer, err := startGeoConsumer(context.Background(), "billing", GeoOptions{DiscoveryInterval: testDiscovery},
+		newFakeCatalog(local, nil), true, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = consumer.Shutdown(context.Background()) })
+
+	nextDone := make(chan error, 1)
+	go func() { _, err := consumer.Next(context.Background()); nextDone <- err }()
+
+	// First demand finds item 0, Seek drops it before takeHeld, triggering a second demandLocked.
+	<-local.holdStarted
+	<-local.holdStarted
+	local.push(uint32(1))
+	require.NoError(t, <-nextDone)
+
+	local.mu.Lock()
+	ctxs := append([]context.Context(nil), local.holdCtxs...)
+	local.mu.Unlock()
+	require.Len(t, ctxs, 2)
+	assert.ErrorIs(t, ctxs[0].Err(), context.Canceled, "first demand context must be cancelled before overwriting log.pause")
+	assert.ErrorIs(t, ctxs[1].Err(), context.Canceled, "second demand context must be cancelled when Next returns")
 }
 
 func TestIggyGeoConsumer_ACancelledNextLeavesAHeldMessage(t *testing.T) {

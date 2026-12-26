@@ -42,7 +42,7 @@ func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, fra
 	return c.driveWithProtocol(ctx, code, query, frame, exact, replica, nil)
 }
 
-func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8, replyProtocol *uint32) ([]byte, error) {
+func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8, replyProtocol *uint32) (result []byte, resultErr error) {
 	ctx, cancel := c.operationContext(ctx)
 	defer cancel()
 	epoch := c.callEpoch(ctx)
@@ -60,6 +60,18 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 	// A poll or fetch that stores its offset blocks the progress of its
 	// partitions until the caller abandons it when its outcome is unknown.
 	committing := storesOnRead(code, frame[vsr.HeaderSize:])
+	var ticket *laneTicket
+	caller := ctx
+	if committing {
+		var stop context.CancelFunc
+		ctx, stop = c.closeBoundContext(ctx)
+		defer stop()
+		defer func() {
+			if resultErr != nil && c.closeCtx.Err() != nil && (ticket == nil || ticket.operation == nil) {
+				resultErr = ierror.ErrClientShutdown
+			}
+		}()
+	}
 	slotTaken := false
 	defer func() {
 		if slotTaken {
@@ -76,7 +88,6 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 	}
 	lifecycleDelay := replayInterval
 	lookupDelay := replayInterval
-	var ticket *laneTicket
 	defer func() {
 		if ticket != nil {
 			ticket.finish(false)
@@ -222,13 +233,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		operation.budget = budget
 		operation.replyProtocol = replyProtocol
 		operation.frame.uncancellable = committing
-		if committing && !c.startCommit() {
-			return nil, ierror.ErrClientShutdown
-		}
-		response, err := c.driveOperation(ctx, operation, ticket, false, mutation)
-		if committing {
-			c.commits.Done()
-		}
+		response, err := c.driveOperation(ctx, caller, operation, ticket, false, mutation)
 		var completed *completedResultError
 		if errors.As(err, &completed) {
 			return nil, completed.err
@@ -254,7 +259,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 }
 
 func (c *IggyTcpClient) driveRetained(ctx context.Context, ticket *laneTicket) ([]byte, error) {
-	response, err := c.driveOperation(ctx, ticket.operation, ticket, true, true)
+	response, err := c.driveOperation(ctx, ctx, ticket.operation, ticket, true, true)
 	var completed *completedResultError
 	if errors.As(err, &completed) {
 		err = completed.err
@@ -262,21 +267,40 @@ func (c *IggyTcpClient) driveRetained(ctx context.Context, ticket *laneTicket) (
 	return response, err
 }
 
-func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOperation, ticket *laneTicket, uncertain, mutation bool) (response []byte, err error) {
+type rosterRefreshRecord struct {
+	epoch uint64
+	at    time.Time
+}
+
+func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *pendingOperation, ticket *laneTicket, uncertain, mutation bool) (response []byte, err error) {
 	retain := false
 	rosterRefreshed := false
-	var refreshedEpoch map[uint8]uint64
+	var refreshedEpoch map[uint8]rosterRefreshRecord
+	var refusedLinks map[*tcpLink]struct{}
+	var refusedReplicas map[uint8]struct{}
+	metadataRefused := false
 	notPrimarySeen := false
+	missConfirmed := false
 	lookupDelay := replayInterval
 	progress := isProgressPoll(operation.code, operation.frame.data[vsr.HeaderSize:])
 	committing := storesOnRead(operation.code, operation.frame.data[vsr.HeaderSize:])
 	possiblySent := false
+	counted := false
+	defer func() {
+		if counted {
+			c.commits.Done()
+		}
+	}()
 	// What an operation that runs out of time ends with: the refusal of its
 	// last attempt.
 	var refusal error = ierror.ErrTransientNotAccepted
 	defer func() {
-		if committing && possiblySent && err != nil {
-			err = ticket.retainFetch(ticket.fetch.keys)
+		if committing && err != nil {
+			if possiblySent {
+				err = ticket.retainFetch(ticket.fetch.keys)
+			} else if !counted && c.closeCtx.Err() != nil {
+				err = ierror.ErrClientShutdown
+			}
 		}
 		if ticket == nil {
 			operation.frame.release()
@@ -288,7 +312,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		// The call keeps its lane to start a new operation. Unauthenticated
 		// ends only a call that cannot have changed server state, and it can
 		// restart under the session that replaces the lost one.
-		case !uncertain && (errors.Is(err, ierror.ErrLifecycleBusy) || errors.Is(err, ierror.ErrUnauthenticated)):
+		case (!uncertain || !mutation && !progress) && (errors.Is(err, ierror.ErrLifecycleBusy) || errors.Is(err, ierror.ErrUnauthenticated)):
 			ticket.releaseOperation()
 		case err == nil:
 			ticket.prove(nil)
@@ -323,6 +347,12 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		return ierror.ErrUnauthenticated
 	}
 	for {
+		if counted {
+			// A definitive refusal ended the previous attempt. Its retry has
+			// to enter the write queue again before Close can wait for it.
+			c.commits.Done()
+			counted = false
+		}
 		c.mtx.Lock()
 		current := c.sessionFence == operation.fence
 		c.mtx.Unlock()
@@ -352,13 +382,14 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			if err == nil {
 				link = c.links.replica(route.primary)
 				if link == nil {
-					epoch, refreshed := refreshedEpoch[route.primary]
-					if !refreshed || epoch != route.configurationEpoch {
-						if c.refreshRoster(ctx, c.links.any()) == nil {
+					rec, refreshed := refreshedEpoch[route.primary]
+					if !refreshed || rec.epoch != route.configurationEpoch || time.Since(rec.at) >= lifecycleRetryMaxInterval {
+						ready := func() bool { return c.links.replica(route.primary) != nil }
+						if c.refreshRosterWalk(ctx, nil, readyLink, ready, nil) == nil {
 							if refreshedEpoch == nil {
-								refreshedEpoch = make(map[uint8]uint64)
+								refreshedEpoch = make(map[uint8]rosterRefreshRecord)
 							}
-							refreshedEpoch[route.primary] = route.configurationEpoch
+							refreshedEpoch[route.primary] = rosterRefreshRecord{epoch: route.configurationEpoch, at: time.Now()}
 						}
 						link = c.links.replica(route.primary)
 					}
@@ -368,7 +399,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			link = c.links.replica(*operation.replica)
 			if link == nil {
 				if !rosterRefreshed {
-					rosterRefreshed = c.refreshRoster(ctx, nil) == nil
+					target := *operation.replica
+					rosterRefreshed = c.refreshRosterWalk(ctx, nil, readyLink, func() bool {
+						return c.links.replica(target) != nil
+					}, nil) == nil
 				}
 				if rosterRefreshed && !c.links.contains(*operation.replica) {
 					return nil, ierror.ErrInvalidIdentifier
@@ -378,7 +412,8 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		} else {
 			link = c.links.metadata()
 			if link == nil && operation.code != command.GetClusterMetadataCode {
-				_ = c.refreshRoster(ctx, c.links.any())
+				hasMeta := func() bool { return c.links.metadata() != nil }
+				_ = c.refreshRosterWalk(ctx, refusedLinks, readyLink, hasMeta, hasMeta)
 				link = c.links.metadata()
 			}
 			if link == nil && operation.code == command.GetClusterMetadataCode {
@@ -386,6 +421,13 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			}
 		}
 		if err != nil || link == nil {
+			select {
+			case <-c.closed:
+				if !uncertain && !possiblySent {
+					return nil, ierror.ErrClientShutdown
+				}
+			default:
+			}
 			if err != nil && !retryBeforeAdmission(err) {
 				if uncertain && mutation {
 					return nil, finishUncertain()
@@ -408,6 +450,13 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		c.mtx.Unlock()
 		if bound {
 			if err = c.bindLink(ctx, link); err != nil {
+				select {
+				case <-c.closed:
+					if !uncertain && !possiblySent {
+						return nil, ierror.ErrClientShutdown
+					}
+				default:
+				}
 				if isSessionError(err) {
 					c.recoverSession(operation.fence)
 					if uncertain && mutation {
@@ -442,10 +491,16 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			protocol = link.protocolAt(operation.fence)
 		}
 		refusal = ierror.ErrTransientNotAccepted
-		reply, sent := link.exchange(ctx, attempt)
+		reply, sent := link.exchangeWithClose(caller, c, attempt)
+		if committing && sent {
+			counted = true
+		}
 		possiblySent = possiblySent || sent
 		if attempt != operation.frame {
 			attempt.release()
+		}
+		if !sent && errors.Is(reply.err, ierror.ErrClientShutdown) && !uncertain && !possiblySent {
+			return nil, ierror.ErrClientShutdown
 		}
 		c.mtx.Lock()
 		current = c.sessionFence == operation.fence
@@ -563,6 +618,8 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 		}
 		err = outcome.Err
 		switch {
+		case operation.code == command.LogoutUserCode && errors.Is(err, ierror.ErrUnauthenticated):
+			return nil, err
 		case errors.Is(err, ierror.ErrTransientNotCommitted):
 			if progress {
 				return nil, err
@@ -572,7 +629,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			if operation.query != nil {
 				c.polls.invalidate(route, false)
 			} else if operation.code != command.GetClusterMetadataCode && operation.replica == nil {
-				_ = c.refreshRoster(ctx, link)
+				c.refreshAfterMetadataRefusal(ctx, link, &metadataRefused, &refusedLinks, &refusedReplicas)
 			}
 		case errors.Is(err, ierror.ErrDeferredPollCapacityExceeded),
 			errors.Is(err, ierror.ErrFreeSpaceReserveReached):
@@ -596,7 +653,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			if operation.query != nil {
 				c.polls.invalidate(route, true)
 			} else {
-				_ = c.refreshRoster(ctx, link)
+				c.refreshAfterMetadataRefusal(ctx, link, &metadataRefused, &refusedLinks, &refusedReplicas)
 			}
 			if firstRefusal {
 				err = nil
@@ -607,8 +664,25 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				return nil, finishUncertain()
 			}
 			return nil, err
-		case operation.query != nil && isNamespaceMiss(err) && !c.isMetadataPrimary(ctx, link):
+		case operation.query != nil && isNamespaceMiss(err):
+			if !c.isMetadataPrimaryDirect(ctx, link) {
+				c.polls.relookup(route)
+				break
+			}
+			if !missConfirmed {
+				missConfirmed = true
+				err = nil
+				continue
+			}
+			_, otherLeader := c.peerLeader(ctx, link)
 			c.polls.relookup(route)
+			if otherLeader {
+				break
+			}
+			if uncertain && mutation {
+				return nil, finishUncertain()
+			}
+			return nil, err
 		default:
 			if closeIfDetached(link, outcome, bound) {
 				if errors.Is(err, ierror.ErrUnauthenticated) {
@@ -634,6 +708,46 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 }
 
 const frameOffsetOperationValue = 176
+
+func (c *IggyTcpClient) refreshAfterMetadataRefusal(
+	ctx context.Context,
+	link *tcpLink,
+	metadataRefused *bool,
+	refusedLinks *map[*tcpLink]struct{},
+	refusedReplicas *map[uint8]struct{},
+) {
+	if *refusedLinks == nil {
+		*refusedLinks = make(map[*tcpLink]struct{})
+	}
+	(*refusedLinks)[link] = struct{}{}
+	if id, known := c.links.replicaID(link); known {
+		if *refusedReplicas == nil {
+			*refusedReplicas = make(map[uint8]struct{})
+		}
+		(*refusedReplicas)[id] = struct{}{}
+	}
+	if !*metadataRefused {
+		*metadataRefused = true
+		attempt, cancel := context.WithTimeout(ctx, partitionLookupTimeout)
+		err := c.refreshRoster(attempt, link)
+		timedOut := errors.Is(attempt.Err(), context.DeadlineExceeded)
+		cancel()
+		if err == nil || !timedOut || ctx.Err() != nil {
+			return
+		}
+	}
+	c.links.invalidateMetadataPrimary(link)
+	_ = c.refreshRosterWalk(ctx, *refusedLinks, nil, nil, func() bool {
+		id, ok := c.links.metadataPrimary()
+		if !ok {
+			return false
+		}
+		if _, refused := (*refusedReplicas)[id]; refused {
+			return false
+		}
+		return c.links.replica(id) != nil
+	})
+}
 
 func nextLookupBackoff(delay *time.Duration) time.Duration {
 	interval := reconnectDelay(*delay, 0)
@@ -761,9 +875,34 @@ func (c *IggyTcpClient) acceptOperationReply(epoch *signInEpoch, operation *pend
 	}
 	c.observeMetadata(header)
 	if publishCredentials {
-		c.refreshSignInLocked(epoch, operation.code, operation.frame.data[vsr.HeaderSize:])
+		payload := operation.frame.data[vsr.HeaderSize:]
+		c.refreshSignInLocked(epoch, operation.code, payload)
+		if invalidatesTopologyCache(operation.code, payload) {
+			switch operation.code {
+			case command.DeleteStreamCode:
+				c.topics.dropStream(string(payload))
+			case command.DeleteTopicCode:
+				stream, topic, _ := splitIdentifier(payload)
+				c.topics.drop(topicKey{stream: stream, topic: string(topic)})
+			default:
+				c.topics.invalidateAll()
+			}
+			c.polls.clearRoutes()
+		}
 	}
 	return true
+}
+
+func invalidatesTopologyCache(code command.Code, payload []byte) bool {
+	switch code {
+	case command.DeleteStreamCode, command.DeleteTopicCode,
+		command.CreatePartitionsCode, command.DeletePartitionsCode:
+		return true
+	case command.UpdateResourceCode:
+		return len(payload) > 0 && payload[0] != byte(iggcon.OptionsScopeUser)
+	default:
+		return false
+	}
 }
 
 func (c *IggyTcpClient) observeMetadataFor(fence uint64, header *[vsr.HeaderSize]byte) bool {
@@ -835,7 +974,7 @@ func (c *IggyTcpClient) sessionRecovers(ctx context.Context, err error) bool {
 	}
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	return c.recovery != nil && !c.loggedOut && (c.recovery.Err() == nil || c.session.Bound())
+	return c.recovery != nil && !c.loggedOut && c.logoutInFlight == 0 && (c.recovery.Err() == nil || c.session.Bound())
 }
 
 // waitForRecovery waits while an automatic recovery replaces a lost session,
@@ -850,7 +989,7 @@ func (c *IggyTcpClient) waitForRecovery(ctx context.Context) error {
 	for {
 		c.mtx.Lock()
 		recovery := c.recovery
-		unbound := !c.loggedOut && !c.session.Bound()
+		unbound := !c.loggedOut && c.logoutInFlight == 0 && !c.session.Bound()
 		_, signsIn := c.signInCredentialsLocked()
 		c.mtx.Unlock()
 		if err := epoch.err(); err != nil {

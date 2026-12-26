@@ -796,7 +796,7 @@ func (t *laneTicket) renew() bool {
 	r := t.owner
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if t.reservation != nil && t.reservation.slotReleased {
+	if t.finished || t.reservation != nil && t.reservation.slotReleased {
 		return false
 	}
 	t.fence = r.fence

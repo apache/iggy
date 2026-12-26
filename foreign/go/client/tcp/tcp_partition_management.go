@@ -47,12 +47,7 @@ func (c *IggyTcpClient) CreatePartitions(ctx context.Context, streamId iggcon.Id
 		TopicId:         topicId,
 		PartitionsCount: partitionsCount,
 	})
-	if err != nil {
-		return err
-	}
-	c.topics.invalidateAll()
-	c.polls.clearRoutes()
-	return nil
+	return err
 }
 
 func (c *IggyTcpClient) DeletePartitions(ctx context.Context, streamId iggcon.Identifier, topicId iggcon.Identifier, partitionsCount uint32) error {
@@ -61,15 +56,5 @@ func (c *IggyTcpClient) DeletePartitions(ctx context.Context, streamId iggcon.Id
 		TopicId:         topicId,
 		PartitionsCount: partitionsCount,
 	})
-	if err != nil {
-		return err
-	}
-	c.topics.invalidateAll()
-	c.polls.clearRoutes()
-	return nil
-}
-
-func (c *IggyTcpClient) dropTopicCache(streamId, topicId iggcon.Identifier) {
-	c.topics.drop(newTopicKey(streamId, topicId))
-	c.polls.clearRoutes()
+	return err
 }

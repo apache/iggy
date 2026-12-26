@@ -51,6 +51,8 @@ type IggyTcpClient struct {
 	recoveryCancel     context.CancelFunc
 	registerGate       chan struct{}
 	closed             chan struct{}
+	closeCtx           context.Context
+	closeCancel        context.CancelFunc
 	closeOnce          sync.Once
 	config             config
 	logger             *slog.Logger
@@ -61,6 +63,7 @@ type IggyTcpClient struct {
 	sessionUserID      uint32
 	loggedOut          bool
 	autoLoginBlocked   bool
+	logoutInFlight     int
 	rememberedLogin    AutoLogin
 	epoch              atomic.Pointer[signInEpoch]
 	metadataWatermark  atomic.Uint64
@@ -78,7 +81,9 @@ type IggyTcpClient struct {
 	commits sync.WaitGroup
 	// testHookPause, when set, turns the drawn length of each pause into the
 	// length the client waits, so a test sees a pause start and can hold it.
-	testHookPause func(drawn time.Duration) time.Duration
+	testHookPause          func(drawn time.Duration) time.Duration
+	testHookCountLookup    func()
+	testHookWaitForConnect func()
 }
 
 type config struct {
@@ -275,7 +280,8 @@ func NewIggyTcpClient(logger *slog.Logger, options ...Option) *IggyTcpClient {
 			opt(&opts)
 		}
 	}
-	client := &IggyTcpClient{config: opts.config, logger: logger, session: vsr.NewSession(), sessionFence: 1, registerGate: make(chan struct{}, 1), closed: make(chan struct{}), deferred: make(chan struct{}, maxDeferredRequests)}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	client := &IggyTcpClient{config: opts.config, logger: logger, session: vsr.NewSession(), sessionFence: 1, registerGate: make(chan struct{}, 1), closed: make(chan struct{}), closeCtx: closeCtx, closeCancel: closeCancel, deferred: make(chan struct{}, maxDeferredRequests)}
 	client.operations = newOperationRegistry(opts.config.maxPendingOperations, opts.config.maxPendingBytes)
 	client.links = newReplicaLinks(client)
 	client.epoch.Store(newSignInEpoch())
@@ -572,8 +578,12 @@ func appendCommandFrame(buf []byte, cmd command.Command) ([]byte, error) {
 func (c *IggyTcpClient) Connect(ctx context.Context) error {
 	err := c.connect(ctx)
 	var refusal *signInRefusal
+	var postBind *postBindFailure
 	if errors.As(err, &refusal) {
 		return refusal.err
+	}
+	if errors.As(err, &postBind) {
+		return postBind.err
 	}
 	return err
 }
@@ -593,44 +603,78 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 	defer cancel()
 	defer stop()
 	ctx = context.WithValue(ctx, operationScope{c}, epoch)
-	c.connectMu.Lock()
-	if attempt := c.connectionAttempt; attempt != nil {
-		c.connectMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-attempt.done:
-			return attempt.err
+	for {
+		if err := ctx.Err(); err != nil {
+			if ended := epoch.err(); ended != nil {
+				return ended
+			}
+			return err
 		}
-	}
-	attempt := &connectAttempt{done: make(chan struct{})}
-	c.connectionAttempt = attempt
-	c.connectMu.Unlock()
-	link, err := c.links.connect(ctx)
-	if err == nil {
-		c.links.mu.Lock()
-		lifetime := c.links.ctx
-		c.links.mu.Unlock()
-		if lifetime == nil {
-			err = ierror.ErrNotConnected
-		} else {
+		c.connectMu.Lock()
+		if attempt := c.connectionAttempt; attempt != nil {
+			c.connectMu.Unlock()
+			_, retry, err := c.waitForAttempt(ctx, attempt)
+			if retry {
+				continue
+			}
+			if ctx.Err() != nil && epoch.over() {
+				return epoch.err()
+			}
+			return err
+		}
+		attempt := &connectAttempt{done: make(chan struct{})}
+		c.connectionAttempt = attempt
+		c.connectMu.Unlock()
+		var link *tcpLink
+		var err error
+		var refusal *signInRefusal
+		var postBind *postBindFailure
+		for {
+			link, err = c.links.connect(ctx)
+			if err != nil {
+				break
+			}
+			c.links.mu.Lock()
+			lifetime := c.links.ctx
+			c.links.mu.Unlock()
+			if lifetime == nil {
+				if ctx.Err() != nil {
+					err = ctx.Err()
+					break
+				}
+				if epoch.over() {
+					err = ierror.ErrNotConnected
+					break
+				}
+				continue
+			}
 			sessionCtx, endSignIn := c.signInContext(ctx, epoch)
 			stop := context.AfterFunc(lifetime, endSignIn)
 			err = c.establishSession(sessionCtx, link)
 			stop()
 			endSignIn()
+			if err != nil && !errors.As(err, &refusal) && !errors.As(err, &postBind) && lifetime.Err() != nil && ctx.Err() == nil && !epoch.over() {
+				continue
+			}
+			break
 		}
+		if ended := epoch.err(); ended != nil && !errors.As(err, &refusal) {
+			err = ended
+		}
+		if err == nil {
+			c.links.clearSignInFailed()
+		} else if link != nil && !epoch.over() && (!errors.As(err, &refusal) || !credentialRefused(refusal.err)) {
+			c.links.markSignInFailed(link.endpoint)
+		}
+		c.connectMu.Lock()
+		attempt.link = link
+		attempt.err = err
+		attempt.callerCanceled = err != nil && !errors.As(err, &refusal) && ctx.Err() != nil
+		c.connectionAttempt = nil
+		close(attempt.done)
+		c.connectMu.Unlock()
+		return err
 	}
-	var refusal *signInRefusal
-	if ended := epoch.err(); ended != nil && !errors.As(err, &refusal) {
-		err = ended
-	}
-	c.connectMu.Lock()
-	attempt.link, attempt.err = link, err
-	c.connectionAttempt = nil
-	close(attempt.done)
-	c.connectMu.Unlock()
-	return err
 }
 
 func (c *IggyTcpClient) GetConnectionInfo() *iggcon.ConnectionInfo {
@@ -690,14 +734,11 @@ func (c *IggyTcpClient) AbandonOperation(ctx context.Context, operationID uint64
 }
 
 func (c *IggyTcpClient) Disconnect() error {
-	epoch := c.resetSession(false)
 	c.mtx.Lock()
-	if c.epoch.Load() != epoch {
-		c.mtx.Unlock()
-		return nil
-	}
-	// Registration publication is fenced by the reset. Forget credentials
-	// before waiting, so completion cannot erase a later explicit sign-in.
+	c.resetSessionLocked(false)
+	// Forget credentials and detach links in the same critical section as the
+	// reset, so a concurrent Connect or LoginUser cannot observe an unbound
+	// session with remembered credentials or stale replica slots.
 	c.rememberedLogin = AutoLogin{}
 	c.loggedOut = c.autoLoginBlocked
 	stopped := c.links.detach()
@@ -717,24 +758,65 @@ func (c *IggyTcpClient) Disconnect() error {
 // the reply of each one in flight before it closes the links.
 func (c *IggyTcpClient) Close() error {
 	c.mtx.Lock()
-	c.closeOnce.Do(func() { close(c.closed) })
+	c.closeOnce.Do(func() {
+		c.closeCancel()
+		close(c.closed)
+	})
 	c.mtx.Unlock()
 	c.commits.Wait()
 	return errors.Join(c.Disconnect(), c.operations.unresolvedFetch())
 }
 
-// startCommit counts a fetch with auto-commit before it may send. It fails
-// once Close started, so Close waits only for the fetches that it lets
-// through.
-func (c *IggyTcpClient) startCommit() bool {
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-	select {
-	case <-c.closed:
-		return false
-	default:
-		c.commits.Add(1)
-		return true
+// closeBoundContext derives a context from ctx that also cancels as soon as
+// Close starts, for work that runs before a committing request is sent.
+func (c *IggyTcpClient) closeBoundContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	derived, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.closeCtx, cancel)
+	return derived, func() { stop(); cancel() }
+}
+
+// Only a frame in the queue can store an offset. Close shares the lock with
+// the enqueue and its count, but never waits for space in the writer.
+func (c *IggyTcpClient) queueCommit(ctx context.Context, link *tcpLink, frame *operationFrame) error {
+	for {
+		c.mtx.Lock()
+		select {
+		case <-c.closed:
+			c.mtx.Unlock()
+			return ierror.ErrClientShutdown
+		default:
+		}
+		if ctx.Err() != nil || !linkReady(link) {
+			c.mtx.Unlock()
+			return ierror.ErrTransientNotAccepted
+		}
+		select {
+		case link.writes <- frame:
+			c.commits.Add(1)
+			c.mtx.Unlock()
+			return nil
+		default:
+		}
+		space := link.writeSpace.Load()
+		if space == nil {
+			changed := make(chan struct{})
+			space = &changed
+			link.writeSpace.Store(space)
+		}
+		c.mtx.Unlock()
+		// The writer can drain the queue before it sees the new waiter.
+		if len(link.writes) < cap(link.writes) {
+			continue
+		}
+		select {
+		case <-*space:
+		case <-c.closed:
+			return ierror.ErrClientShutdown
+		case <-link.closed:
+			return ierror.ErrTransientNotAccepted
+		case <-ctx.Done():
+			return ierror.ErrTransientNotAccepted
+		}
 	}
 }
 

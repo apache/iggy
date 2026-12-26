@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -199,11 +200,12 @@ type partition struct {
 	baseline *uint64
 	// probed marks a baseline at the message that a probe returned. Any other
 	// baseline is an offset that a start or a seek named.
-	probed         bool
-	readStarted    bool
-	firstDelivered *uint64
-	delivered      *iggcon.Checkpoint
-	committed      *uint64
+	probed          bool
+	readStarted     bool
+	firstDelivered  *uint64
+	delivered       *iggcon.Checkpoint
+	deliveredOwners []uint64
+	storedOffset    *uint64
 	// lostRead marks a committing read whose outcome is unknown, until a later
 	// committing read returns messages without a gap. Only then does a forward
 	// jump mean that the lost read stored.
@@ -216,6 +218,9 @@ type partition struct {
 	// aloneUntil is the end of a section that did not decode, which the
 	// partition reads one message at a time.
 	aloneUntil *uint64
+	// lastUntil is the end of the range resolved by a Last start or seek under
+	// OnRead, so a partial first fetch continues by offset until that end.
+	lastUntil *uint64
 	// checkStored marks a partition at the start whose first committing read
 	// looks up its stored offset first.
 	checkStored bool
@@ -226,13 +231,40 @@ type partition struct {
 	// the stored offset from before the write, or 0 without one.
 	restore    *uint64
 	counted    *iggcon.Checkpoint
-	stored     *iggcon.Checkpoint
 	sinceStore uint64
 }
 
+func (p *partition) recordDelivered(checkpoint iggcon.Checkpoint, first uint64) {
+	if p.firstDelivered == nil {
+		p.firstDelivered = &first
+	}
+	owner := checkpoint.Context().OwnerGeneration
+	if len(p.deliveredOwners) == 0 || p.deliveredOwners[len(p.deliveredOwners)-1] != owner {
+		if !slices.Contains(p.deliveredOwners, owner) {
+			p.deliveredOwners = append(p.deliveredOwners, owner)
+		}
+	}
+	if p.delivered == nil || checkpoint.Offset() >= p.delivered.Offset() {
+		cp := checkpoint
+		p.delivered = &cp
+	}
+}
+
 func (p *partition) deliveredHere(checkpoint iggcon.Checkpoint) bool {
-	return p.delivered != nil && p.firstDelivered != nil && sameIncarnationAndOwner(checkpoint.Context(), p.delivered.Context()) &&
-		checkpoint.Offset() >= *p.firstDelivered && checkpoint.Offset() <= p.delivered.Offset()
+	if p.delivered == nil || p.firstDelivered == nil {
+		return false
+	}
+	if checkpoint.Context().Incarnation != p.delivered.Context().Incarnation {
+		return false
+	}
+	if checkpoint.Offset() < *p.firstDelivered || checkpoint.Offset() > p.delivered.Offset() {
+		return false
+	}
+	owner := checkpoint.Context().OwnerGeneration
+	if n := len(p.deliveredOwners); n > 0 && p.deliveredOwners[n-1] == owner {
+		return true
+	}
+	return slices.Contains(p.deliveredOwners, owner)
 }
 
 // pin gives a position that follows the stored offset the offset after the
@@ -268,12 +300,14 @@ func (p *partition) takeContext(context iggcon.PartitionContext) {
 // owner 0 goes with the op that the client saw committed when that is higher,
 // and with the incarnation of source, which the server checks.
 func (r *PartitionReader) writeContext(p *partition, source iggcon.PartitionContext) iggcon.PartitionContext {
-	if !p.ownerLost(source) {
+	if !p.ownerLost(source) && (source.OwnerGeneration == 0 || source.OwnerGeneration >= p.seenOwner) {
 		return source
 	}
 	source.OwnerGeneration = p.context.OwnerGeneration
 	if source.OwnerGeneration == 0 {
 		source.MetadataOp = max(source.MetadataOp, r.transport.MetadataWatermark())
+	} else {
+		source.MetadataOp = max(source.MetadataOp, p.context.MetadataOp)
 	}
 	return source
 }
@@ -295,6 +329,52 @@ type uncounted struct {
 	generation uint64
 	checkpoint iggcon.Checkpoint
 	messages   uint64
+}
+
+type activeGroupKey struct {
+	client any
+	stream string
+	topic  string
+	group  string
+}
+
+var (
+	activeGroupsMu sync.Mutex
+	activeGroups   = make(map[activeGroupKey]struct{})
+)
+
+func makeActiveGroupKey(client iggcon.Client, stream, topic, group iggcon.Identifier) *activeGroupKey {
+	if client == nil || !reflect.ValueOf(client).Comparable() {
+		return nil
+	}
+	streamBytes, _ := stream.MarshalBinary()
+	topicBytes, _ := topic.MarshalBinary()
+	groupBytes, _ := group.MarshalBinary()
+	return &activeGroupKey{
+		client: client,
+		stream: string(streamBytes),
+		topic:  string(topicBytes),
+		group:  string(groupBytes),
+	}
+}
+
+func reserveGroupReader(key *activeGroupKey) bool {
+	activeGroupsMu.Lock()
+	defer activeGroupsMu.Unlock()
+	if _, exists := activeGroups[*key]; exists {
+		return false
+	}
+	activeGroups[*key] = struct{}{}
+	return true
+}
+
+func releaseGroupReader(key *activeGroupKey) {
+	if key == nil {
+		return
+	}
+	activeGroupsMu.Lock()
+	delete(activeGroups, *key)
+	activeGroupsMu.Unlock()
 }
 
 // PartitionReader reads the partitions of a topic in batches, with routing,
@@ -326,6 +406,7 @@ type PartitionReader struct {
 	config    config
 	slots     int
 	group     bool
+	groupKey  *activeGroupKey
 	onRead    bool
 	auto      *iggcon.AutoCommit
 
@@ -349,12 +430,13 @@ type PartitionReader struct {
 	// unchecked is set from a lost membership until a join passes the rejoin
 	// check. A join with a lost reply can have landed in another topic, so no
 	// read starts meanwhile.
-	unchecked bool
-	refreshAt time.Time
-	lastGen   uint64
-	uncounted *uncounted
-	retiring  []iggcon.Checkpoint
-	closed    bool
+	unchecked      bool
+	refreshAt      time.Time
+	lastGen        uint64
+	uncounted      *uncounted
+	retiring       map[uint32]*partition
+	closed         bool
+	unauthReported bool
 	// singleReads are the reads in flight of one partition alone: of a gap, of
 	// a section that did not decode, and the polls that find the offset of a
 	// timestamp or Last position.
@@ -373,11 +455,10 @@ type PartitionReader struct {
 	// committing counts the committing reads in flight of each partition, also
 	// of a generation that left the assignment, which a seek waits for.
 	committing map[uint32]int
-	// seekWriting marks each partition whose seek writes and moves under
-	// OnRead, so the writes and moves of two seeks of a partition never
-	// interleave. A later seek of the partition waits for it only as long as
-	// its context lasts. The seeks of other partitions do not wait.
-	seekWriting map[uint32]bool
+	// offsetWriting marks each partition with an offset store, delete or
+	// OnRead seek write in flight, so writes of one partition never overtake
+	// one another. Callers wait on changed so their wait stays cancellable.
+	offsetWriting map[uint32]bool
 
 	storeDue chan struct{}
 	wake     chan struct{}
@@ -396,6 +477,9 @@ type PartitionReader struct {
 // It abandons a join with an unknown outcome and returns its error, so that the
 // join does not block the metadata writes of the client. If that join landed,
 // the client stays a member of the group until its session ends.
+// A second reader on the same client with identical stream, topic and group
+// identifiers returns ierror.ErrInvalidCommand until the first reader closes.
+// A failed join releases the reservation.
 func NewPartitionReader(
 	ctx context.Context,
 	client iggcon.Client,
@@ -426,16 +510,28 @@ func NewPartitionReader(
 		partitions: make(map[uint32]*partition), changed: make(chan struct{}), regroup: true,
 		seekGenerations: make(map[uint32]uint64), seeking: make(map[uint32]int), committing: make(map[uint32]int),
 		storeDue: make(chan struct{}, 1), wake: make(chan struct{}, 1), run: run, stop: stop,
-		loopDone: make(chan struct{}), closeDone: make(chan struct{}), seekWriting: make(map[uint32]bool),
+		loopDone: make(chan struct{}), closeDone: make(chan struct{}), offsetWriting: make(map[uint32]bool),
 	}
 	if cfg.options.Commit.Kind == iggcon.CommitAuto {
 		auto := cfg.options.Commit.Auto
 		r.auto = &auto
 	}
 	if group {
+		key := makeActiveGroupKey(client, streamId, topicId, consumer.Id)
+		if key == nil {
+			stop()
+			return nil, fmt.Errorf("%w: a consumer group reader requires a comparable client", ierror.ErrInvalidCommand)
+		}
+		if !reserveGroupReader(key) {
+			stop()
+			return nil, fmt.Errorf("%w: this client already has an open reader for consumer group %s on stream %s topic %s",
+				ierror.ErrInvalidCommand, identifierText(consumer.Id), identifierText(streamId), identifierText(topicId))
+		}
+		r.groupKey = key
 		if err := r.join(ctx); err != nil {
 			// No reader remains to resolve a join with an unknown outcome later.
 			r.abandonUncertain(err)
+			releaseGroupReader(key)
 			stop()
 			return nil, err
 		}
@@ -563,11 +659,15 @@ func (r *PartitionReader) demandedLocked() bool {
 }
 
 // Mark counts a checkpoint that this reader delivered, under CommitAuto. With
-// CommitAfterMarked only marks count. It fails with ierror.ErrInvalidCommand
-// without CommitAuto, and for a checkpoint of another generation.
+// CommitAfterMarked only marks count. It fails with ierror.ErrClientShutdown
+// after Close, and with ierror.ErrInvalidCommand without CommitAuto or for a
+// checkpoint of another generation.
 func (r *PartitionReader) Mark(checkpoint iggcon.Checkpoint) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return ierror.ErrClientShutdown
+	}
 	if r.auto == nil {
 		return ierror.ErrInvalidCommand
 	}
@@ -581,29 +681,51 @@ func (r *PartitionReader) Mark(checkpoint iggcon.Checkpoint) error {
 
 // Commit stores the offset of a checkpoint that this reader delivered. A
 // checkpoint of an older generation, or at or below the last commit of its
-// generation, stores nothing. It fails with ierror.ErrInvalidCommand under
-// CommitOnRead and for a partition that the reader does not read. It abandons
-// a store with an unknown outcome and returns its error, so a retry can store.
+// generation, stores nothing. It fails with ierror.ErrClientShutdown after
+// Close (including when waiting for another write on the same partition), and
+// with ierror.ErrInvalidCommand under CommitOnRead or for a partition that the
+// reader does not read. If a store has an unknown outcome, Commit abandons it
+// and returns its error. A retry can then store the checkpoint.
 // After a store refused as not the owner, it reads the partition for the
 // installed owner and stores once more under that owner. It retries a
 // transient refusal of that read until ctx ends or Close starts. Then it
 // returns the refusal of the store and stores nothing more.
 func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoint) error {
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return ierror.ErrClientShutdown
+	}
 	if r.onRead {
 		r.mu.Unlock()
 		return ierror.ErrInvalidCommand
 	}
-	p := r.partitions[checkpoint.PartitionID()]
+	id := checkpoint.PartitionID()
+	p := r.partitions[id]
 	if p == nil {
 		r.mu.Unlock()
 		return ierror.ErrInvalidCommand
 	}
-	if !p.deliveredHere(checkpoint) || (p.committed != nil && checkpoint.Offset() <= *p.committed) {
+	generation := p.generation
+	for r.offsetWriting[id] && !r.closed {
+		changed := r.changed
+		r.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		r.mu.Lock()
+	}
+	if r.closed {
+		r.mu.Unlock()
+		return ierror.ErrClientShutdown
+	}
+	if r.partitions[id] != p || p.generation != generation || !p.deliveredHere(checkpoint) || p.stored(checkpoint.Offset()) {
 		r.mu.Unlock()
 		return nil
 	}
-	generation := p.generation
+	count := r.beginStoreLocked(p, checkpoint.Offset())
 	position := checkpointPosition(checkpoint)
 	position.Context = r.writeContext(p, position.Context)
 	r.mu.Unlock()
@@ -613,18 +735,40 @@ func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoi
 	defer cancel()
 	stop := context.AfterFunc(r.run, cancel)
 	defer stop()
-	if err := r.writePosition(ctx, retry, r.client.StoreConsumerPosition, p, position); err != nil {
-		// A retry of the commit, and every later write of the partition, can then go out.
+	err := r.writePosition(ctx, retry, r.client.StoreConsumerPosition, p, position)
+	if err != nil {
 		r.abandonUncertain(err)
-		return err
 	}
+	r.finishStore(p, id, generation, checkpoint.Offset(), count, err)
+	return err
+}
+
+func (p *partition) stored(offset uint64) bool {
+	return p.storedOffset != nil && offset <= *p.storedOffset
+}
+
+func (r *PartitionReader) beginStoreLocked(p *partition, offset uint64) uint64 {
+	r.offsetWriting[p.id] = true
+	if p.counted == nil || offset < p.counted.Offset() {
+		return 0
+	}
+	count := p.sinceStore
+	p.sinceStore = 0
+	return count
+}
+
+func (r *PartitionReader) finishStore(p *partition, id uint32, generation, offset, count uint64, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p.generation == generation && (p.committed == nil || checkpoint.Offset() > *p.committed) {
-		offset := checkpoint.Offset()
-		p.committed = &offset
+	if p.generation == generation {
+		if err != nil {
+			p.sinceStore += count
+		} else if !p.stored(offset) {
+			p.storedOffset = &offset
+		}
 	}
-	return nil
+	delete(r.offsetWriting, id)
+	r.broadcastLocked()
 }
 
 // Seek sets the next read position of a partition and starts a new generation
@@ -656,14 +800,14 @@ func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoi
 // the partition and Close wait for it. The logger reports a failure of that
 // write.
 func (r *PartitionReader) Seek(ctx context.Context, partitionID uint32, start iggcon.PollingStrategy) error {
-	return r.seek(ctx, partitionID, start, func(move func()) { move() })
+	return r.seek(ctx, partitionID, start, func(move func() bool) { move() })
 }
 
 // seek runs a seek. It holds back the reads of the partition from its start,
 // and under OnRead it writes the stored offset first. moved runs the move of
 // the seek, and a caller wraps it to drop what it holds of the partition. A
 // failed seek ends the hold and changes nothing.
-func (r *PartitionReader) seek(ctx context.Context, partitionID uint32, start iggcon.PollingStrategy, moved func(move func())) error {
+func (r *PartitionReader) seek(ctx context.Context, partitionID uint32, start iggcon.PollingStrategy, moved func(move func() bool)) error {
 	if err := start.RequirePartition(partitionID); err != nil {
 		return err
 	}
@@ -672,7 +816,8 @@ func (r *PartitionReader) seek(ctx context.Context, partitionID uint32, start ig
 		start = iggcon.OffsetPollingStrategy(0)
 	}
 	r.mu.Lock()
-	if r.partitions[partitionID] == nil || r.closed {
+	assigned := r.partitions[partitionID]
+	if assigned == nil || r.closed {
 		r.mu.Unlock()
 		return ierror.ErrInvalidCommand
 	}
@@ -681,13 +826,20 @@ func (r *PartitionReader) seek(ctx context.Context, partitionID uint32, start ig
 	r.inFlight.Add(1)
 	r.mu.Unlock()
 	if !r.onRead {
-		moved(func() { r.moveSeek(partitionID, start) })
+		var ok bool
+		moved(func() bool {
+			ok = r.moveSeek(partitionID, 0, false, start)
+			return ok
+		})
 		r.endSeek(partitionID)
+		if !ok {
+			return ierror.ErrInvalidCommand
+		}
 		return nil
 	}
 	written, left := make(chan error), make(chan struct{})
 	go func() {
-		err := r.writeSeek(ctx, partitionID, start, moved)
+		err := r.writeSeek(ctx, partitionID, assigned, start, moved)
 		select {
 		case written <- err:
 		case <-left:
@@ -721,14 +873,14 @@ func withoutZeroContext(start iggcon.PollingStrategy) iggcon.PollingStrategy {
 // write waits for the committing reads in flight and goes before the next
 // read. A sent write ignores the end of ctx, so the seek still moves after its
 // caller stopped waiting.
-func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, start iggcon.PollingStrategy, moved func(move func())) error {
+func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, assigned *partition, start iggcon.PollingStrategy, moved func(move func() bool)) error {
 	defer r.endSeek(partitionID)
 	start, err := r.seekStart(ctx, partitionID, start)
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
-	for r.committing[partitionID] > 0 || r.seekWriting[partitionID] {
+	for r.partitions[partitionID] == assigned && (r.committing[partitionID] > 0 || r.offsetWriting[partitionID]) {
 		changed := r.changed
 		r.mu.Unlock()
 		select {
@@ -738,18 +890,18 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, sta
 		}
 		r.mu.Lock()
 	}
-	r.seekWriting[partitionID] = true
-	defer func() {
-		r.mu.Lock()
-		delete(r.seekWriting, partitionID)
-		r.broadcastLocked()
-		r.mu.Unlock()
-	}()
-	p := r.partitions[partitionID]
-	if p == nil {
+	if r.partitions[partitionID] != assigned {
 		r.mu.Unlock()
 		return ierror.ErrInvalidCommand
 	}
+	r.offsetWriting[partitionID] = true
+	defer func() {
+		r.mu.Lock()
+		delete(r.offsetWriting, partitionID)
+		r.broadcastLocked()
+		r.mu.Unlock()
+	}()
+	p := assigned
 	source := p.context
 	if start.Context != nil {
 		source = *start.Context
@@ -760,7 +912,7 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, sta
 	// store or delete with an unknown outcome only the stored offset from before
 	// the write tells where the next read starts.
 	pins := start.Kind == iggcon.POLLING_OFFSET &&
-		(p.checkStored || p.baseline == nil && p.position.Kind == iggcon.POLLING_NEXT)
+		(p.checkStored || p.baseline == nil && p.received == nil && p.position.Kind == iggcon.POLLING_NEXT)
 	// No offset comes before 0 and a read never moves the stored offset back,
 	// so only a delete lets the reads replay the partition. The server refuses
 	// the delete of a missing offset, so the seek looks it up first.
@@ -776,6 +928,12 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, sta
 	if pins || deletes || start.Kind == iggcon.POLLING_OFFSET && !closePoint {
 		if before, err = r.client.GetConsumerOffset(ctx, r.consumer, r.stream, r.topic, &partitionID); err != nil {
 			return err
+		}
+		r.mu.Lock()
+		stayed := r.partitions[partitionID] == p
+		r.mu.Unlock()
+		if !stayed {
+			return ierror.ErrInvalidCommand
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -814,6 +972,21 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, sta
 			}
 			if pins {
 				p.pin(before)
+			} else if start.Kind == iggcon.POLLING_OFFSET && p.position.Kind == iggcon.POLLING_NEXT {
+				var expected *uint64
+				if p.received != nil {
+					next := *p.received + 1
+					expected = &next
+				} else if p.baseline != nil {
+					expected = p.baseline
+				}
+				if expected != nil && start.Value <= *expected {
+					p.position = iggcon.OffsetPollingStrategy(*expected)
+					if p.fromRead || p.gapFrom != nil {
+						p.fromRead = true
+						p.position = p.position.WithContext(p.context)
+					}
+				}
 			}
 			if p.baseline == nil && p.position.Kind == iggcon.POLLING_OFFSET {
 				first := p.position.Value
@@ -830,7 +1003,14 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, sta
 	if err != nil {
 		return err
 	}
-	moved(func() { r.moveSeek(partitionID, start) })
+	var ok bool
+	moved(func() bool {
+		ok = r.moveSeek(partitionID, generation, true, start)
+		return ok
+	})
+	if !ok {
+		return ierror.ErrInvalidCommand
+	}
 	return nil
 }
 
@@ -850,13 +1030,17 @@ func (r *PartitionReader) seekStart(ctx context.Context, partitionID uint32, sta
 	return iggcon.OffsetPollingStrategy(polled.Messages[0].Header.Offset).WithContext(polled.Context), nil
 }
 
-// moveSeek moves the partition of a seek to start, unless it left the assignment.
-func (r *PartitionReader) moveSeek(partitionID uint32, start iggcon.PollingStrategy) {
+// moveSeek moves the partition of a seek to start, unless it left the
+// assignment or, when checkGeneration is set, a newer generation replaced it.
+func (r *PartitionReader) moveSeek(partitionID uint32, generation uint64, checkGeneration bool, start iggcon.PollingStrategy) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p := r.partitions[partitionID]; p != nil {
-		r.moveLocked(p, start)
+	p := r.partitions[partitionID]
+	if p == nil || (checkGeneration && p.generation != generation) {
+		return false
 	}
+	r.moveLocked(p, start)
+	return true
 }
 
 func (r *PartitionReader) endSeek(partitionID uint32) {
@@ -867,10 +1051,13 @@ func (r *PartitionReader) endSeek(partitionID uint32) {
 	r.signal()
 }
 
-// Partitions are the partitions that the reader reads now.
+// Partitions are the partitions that the reader reads now, or nil after Close.
 func (r *PartitionReader) Partitions() []uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
 	ids := make([]uint32, 0, len(r.partitions))
 	for id := range r.partitions {
 		ids = append(ids, id)
@@ -948,6 +1135,7 @@ func (r *PartitionReader) Close(ctx context.Context) error {
 			}
 		}
 	}
+	releaseGroupReader(r.groupKey)
 	r.closeErr = failure
 	close(r.closeDone)
 	return failure
@@ -1370,6 +1558,7 @@ func (r *PartitionReader) foundLocked(target iggcon.FetchMessagesTarget, generat
 		r.refuseLocked(map[uint32]uint64{p.id: generation}, err)
 		return
 	}
+	r.unauthReported = false
 	if polled == nil || len(polled.Messages) == 0 {
 		if r.config.options.MaxWait == 0 {
 			p.retryAt = time.Now().Add(r.config.retryInterval)
@@ -1378,7 +1567,12 @@ func (r *PartitionReader) foundLocked(target iggcon.FetchMessagesTarget, generat
 	}
 	p.lastingRefusals = 0
 	p.takeContext(polled.Context)
-	p.position = iggcon.OffsetPollingStrategy(polled.Messages[0].Header.Offset).WithContext(p.context)
+	first := polled.Messages[0].Header.Offset
+	if r.onRead && target.Strategy.Kind == iggcon.POLLING_LAST {
+		until := min(first+uint64(r.config.options.Count), polled.CurrentOffset+1)
+		p.lastUntil = &until
+	}
+	p.position = iggcon.OffsetPollingStrategy(first).WithContext(p.context)
 	p.fromRead = true
 }
 
@@ -1452,8 +1646,10 @@ func (r *PartitionReader) prepareRead(targets []iggcon.FetchMessagesTarget, gene
 				// A failed lookup holds back its partition only, as a failed read of it does.
 				r.refuseLocked(map[uint32]uint64{p.id: p.generation}, result.lookupErr)
 			case result.lookedUp && !result.stored:
+				r.unauthReported = false
 				p.checkStored = false
 			case result.lookedUp:
+				r.unauthReported = false
 				p.checkStored = false
 				p.position = iggcon.NextPollingStrategy()
 				p.fromRead = false
@@ -1465,12 +1661,14 @@ func (r *PartitionReader) prepareRead(targets []iggcon.FetchMessagesTarget, gene
 					// A refusal of one probe affects only its partition, so the other partitions of the read go on.
 					r.refuseSectionLocked(p, result.refusal, time.Now())
 				case result.section != nil && result.section.MessageCount > 0:
+					r.unauthReported = false
 					first := firstOffset(*result.section)
 					p.baseline = &first
 					p.probed = true
 					p.takeContext(result.section.Context)
 					p.position = iggcon.NextPollingStrategy().WithContext(p.context)
 				default:
+					r.unauthReported = false
 					p.retryAt = time.Now().Add(r.config.retryInterval)
 				}
 			}
@@ -1534,6 +1732,7 @@ func (r *PartitionReader) acceptLocked(generations map[uint32]uint64, commit boo
 			r.refuseSectionLocked(p, section.Err, now)
 			continue
 		}
+		r.unauthReported = false
 		p.lastingRefusals = 0
 		p.takeContext(section.Context)
 		r.receiveLocked(p, section, commit, now)
@@ -1545,20 +1744,45 @@ func (r *PartitionReader) acceptLocked(generations map[uint32]uint64, commit boo
 	}
 }
 
+func (r *PartitionReader) resumeAfterSingle(p *partition, next uint64) {
+	if p.lastUntil != nil && next >= *p.lastUntil {
+		p.lastUntil = nil
+	}
+	if r.onRead && p.lastUntil == nil {
+		p.position = iggcon.NextPollingStrategy()
+		p.fromRead = false
+		return
+	}
+	p.position = iggcon.OffsetPollingStrategy(next).WithContext(p.context)
+	p.fromRead = true
+}
+
 func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessagesSection, commit bool, now time.Time) {
 	// An empty partition reports a current offset of 0.
 	p.backlogged = section.NextOffset <= section.CurrentOffset && (section.MessageCount > 0 || section.CurrentOffset > 0)
-	polled, err := binaryserialization.DeserializeSectionMessages(section)
-	if err != nil {
-		r.refuseUndecodedLocked(p, section, commit, err)
-		return
-	}
 	expected := p.baseline
 	if p.received != nil {
 		next := *p.received + 1
 		expected = &next
 	}
+	polled, err := binaryserialization.DeserializeSectionMessages(section)
+	if err != nil {
+		r.refuseUndecodedLocked(p, section, commit, expected, err)
+		return
+	}
 	if len(polled.Messages) == 0 {
+		if !commit && p.aloneUntil != nil && p.gapFrom == nil {
+			if section.NextOffset >= *p.aloneUntil {
+				p.aloneUntil = nil
+				r.resumeAfterSingle(p, section.NextOffset)
+				return
+			}
+			if p.position.Kind == iggcon.POLLING_OFFSET && section.NextOffset > p.position.Value {
+				p.position = iggcon.OffsetPollingStrategy(section.NextOffset).WithContext(p.context)
+				p.fromRead = true
+				return
+			}
+		}
 		if commit && p.lostRead && p.gapFrom == nil && expected != nil && section.NextOffset > *expected {
 			gap := *expected
 			p.gapFrom = &gap
@@ -1566,6 +1790,11 @@ func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessag
 			p.held = polled
 			last := section.NextOffset - 1
 			p.received = &last
+			if p.position.Kind == iggcon.POLLING_NEXT {
+				p.lostRead = false
+			}
+			p.position = iggcon.NextPollingStrategy()
+			p.fromRead = false
 			return
 		}
 		if !commit && p.gapFrom != nil {
@@ -1576,15 +1805,29 @@ func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessag
 			}
 			return
 		}
+		if p.lastUntil != nil && section.NextOffset >= *p.lastUntil {
+			p.lastUntil = nil
+			if r.onRead && p.aloneUntil == nil && p.gapFrom == nil {
+				p.position = iggcon.NextPollingStrategy()
+				p.fromRead = false
+			}
+		}
 		if r.config.options.MaxWait == 0 {
 			p.retryAt = now.Add(r.config.retryInterval)
 		}
 		return
 	}
-	r.serves++
-	p.servedAt = r.serves
 	first := polled.Messages[0].Header.Offset
 	last := polled.Messages[len(polled.Messages)-1].Header.Offset
+	if !commit && p.aloneUntil != nil && p.gapFrom == nil && r.onRead && first >= *p.aloneUntil {
+		// Retention removed the rest of the bad section. The next committing
+		// read must deliver this message exactly once.
+		p.aloneUntil = nil
+		r.resumeAfterSingle(p, first)
+		return
+	}
+	r.serves++
+	p.servedAt = r.serves
 	switch {
 	case commit && p.lostRead && p.gapFrom == nil && expected != nil && first > *expected:
 		// A read whose reply was lost stored up to here, so the messages in between are read again first.
@@ -1593,8 +1836,12 @@ func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessag
 		p.gapEnd = first
 		p.held = polled
 		p.received = &last
+		if p.position.Kind == iggcon.POLLING_NEXT {
+			p.lostRead = false
+		}
 	case p.gapFrom != nil && !commit:
 		r.acceptGapLocked(p, polled, first)
+		return
 	default:
 		// The position is still the one that the read sent. A read from Next
 		// starts after the stored offset, so it shows a jump that a lost read or
@@ -1609,16 +1856,16 @@ func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessag
 		}
 		r.queue = append(r.queue, entry{partition: int64(p.id), generation: p.generation, batch: polled})
 	}
-	if p.aloneUntil != nil && (p.gapFrom == nil && last+1 >= *p.aloneUntil || p.gapFrom != nil && *p.gapFrom >= *p.aloneUntil) {
+	if p.aloneUntil != nil && last+1 >= *p.aloneUntil {
 		p.aloneUntil = nil
 	}
-	switch continuation, _ := polled.Continuation(); {
-	case p.aloneUntil != nil && p.gapFrom == nil:
-		p.position = continuation
-	case r.onRead:
+	if p.lastUntil != nil && last+1 >= *p.lastUntil {
+		p.lastUntil = nil
+	}
+	if r.onRead && p.aloneUntil == nil && p.lastUntil == nil {
 		p.position = iggcon.NextPollingStrategy()
-	default:
-		p.position = continuation
+	} else {
+		p.position, _ = polled.Continuation()
 	}
 	p.fromRead = p.position.Context != nil
 }
@@ -1626,7 +1873,7 @@ func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessag
 // refuseUndecodedLocked reads a section that does not decode again one
 // message at a time, so each good message reaches the application. A message
 // that does not decode stops the partition with the continuation after it.
-func (r *PartitionReader) refuseUndecodedLocked(p *partition, section iggcon.FetchMessagesSection, commit bool, err error) {
+func (r *PartitionReader) refuseUndecodedLocked(p *partition, section iggcon.FetchMessagesSection, commit bool, expected *uint64, err error) {
 	start := firstOffset(section)
 	if commit && section.NextOffset > 0 {
 		// The server stored the offset of the section, so Close moves it back over what was not delivered.
@@ -1634,6 +1881,23 @@ func (r *PartitionReader) refuseUndecodedLocked(p *partition, section iggcon.Fet
 		if p.received == nil || last > *p.received {
 			p.received = &last
 		}
+	}
+	if commit && p.lostRead && p.gapFrom == nil && expected != nil && start > *expected {
+		gap := *expected
+		p.gapFrom = &gap
+		p.gapEnd = section.NextOffset
+		p.held = &iggcon.PolledMessage{}
+		until := section.NextOffset
+		p.aloneUntil = &until
+		if p.position.Kind == iggcon.POLLING_NEXT {
+			p.lostRead = false
+		}
+		p.position = iggcon.NextPollingStrategy()
+		p.fromRead = false
+		return
+	}
+	if commit && p.position.Kind == iggcon.POLLING_NEXT {
+		p.lostRead = false
 	}
 	if section.MessageCount > 1 {
 		until := section.NextOffset
@@ -1733,6 +1997,7 @@ func (r *PartitionReader) acceptGapLocked(p *partition, read *iggcon.PolledMessa
 		}
 		p.gapFrom = nil
 		p.held = nil
+		p.aloneUntil = nil
 	}
 }
 
@@ -1776,6 +2041,13 @@ func (r *PartitionReader) refuseLocked(generations map[uint32]uint64, err error)
 		}
 		return
 	}
+	if errors.Is(err, ierror.ErrUnauthenticated) {
+		for _, p := range refused {
+			p.retryAt = now.Add(r.config.retryInterval)
+		}
+		r.reportSignedOutLocked(err)
+		return
+	}
 	var coded interface{ Code() ierror.Code }
 	if errors.As(err, &coded) {
 		for _, p := range refused {
@@ -1798,18 +2070,30 @@ func (r *PartitionReader) queueReaderErrorLocked(err error) {
 	}
 }
 
+func (r *PartitionReader) reportSignedOutLocked(err error) {
+	if !r.unauthReported {
+		r.unauthReported = true
+		r.queue = append(r.queue, entry{partition: wholeReader, err: &ReadError{Err: err}})
+		r.broadcastLocked()
+	}
+}
+
 func (r *PartitionReader) handleRefusalLocked(p *partition, err error, now time.Time) {
 	switch {
 	case errors.Is(err, ierror.ErrNotPrimary):
 		r.regroup = true
 		p.misrouted = true
 		return
+	case errors.Is(err, ierror.ErrUnauthenticated):
+		p.retryAt = now.Add(r.config.retryInterval)
+		r.reportSignedOutLocked(err)
+		return
 	case errors.Is(err, ierror.ErrConsumerGroupPartitionNotOwned):
 		// A new session and a move of the partition away and back look the
 		// same here. Only a leave that a refresh shows drops what the close
 		// needs, so p keeps it and its position, at the cost of duplicates
 		// after a move.
-		p.loseOwner()
+		p.loseCurrentOwner()
 		r.refreshAt = now
 		p.lastingRefusals++
 		p.retryAt = now.Add(backoff(r.config.retryInterval, p.lastingRefusals))
@@ -1919,7 +2203,7 @@ func (r *PartitionReader) writePosition(ctx, retry context.Context,
 	id := p.id
 	stayed := r.partitions[id] == p
 	if stayed {
-		p.loseOwner()
+		p.loseOwner(position.Context.OwnerGeneration)
 		r.refreshAt = time.Now()
 	}
 	r.mu.Unlock()
@@ -1929,6 +2213,12 @@ func (r *PartitionReader) writePosition(ctx, retry context.Context,
 	r.signal()
 	installed, served := r.installedContext(retry, id)
 	if !served || retry.Err() != nil || position.Context.Incarnation != 0 && installed.Incarnation != position.Context.Incarnation {
+		return err
+	}
+	r.mu.Lock()
+	stayed = r.partitions[id] == p
+	r.mu.Unlock()
+	if !stayed {
 		return err
 	}
 	position.Context = installed
@@ -2013,11 +2303,7 @@ func (r *PartitionReader) keepsLocked(partitionID uint32, generation uint64) boo
 
 func (r *PartitionReader) deliveredLocked(p *partition, batch *iggcon.PolledMessage) {
 	last, _ := batch.Checkpoint()
-	if p.firstDelivered == nil {
-		first := batch.Messages[0].Header.Offset
-		p.firstDelivered = &first
-	}
-	p.delivered = &last
+	p.recordDelivered(last, batch.Messages[0].Header.Offset)
 	if r.auto == nil {
 		return
 	}
@@ -2035,16 +2321,15 @@ func (r *PartitionReader) deliveredLocked(p *partition, batch *iggcon.PolledMess
 func (r *PartitionReader) tryDeliverMessage(checkpoint iggcon.Checkpoint, generation uint64, endsBatch bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
 	partitionID := checkpoint.PartitionID()
 	if !r.keepsLocked(partitionID, generation) {
 		return false
 	}
 	if p := r.partitions[partitionID]; p != nil && p.generation == generation {
-		if p.firstDelivered == nil {
-			offset := checkpoint.Offset()
-			p.firstDelivered = &offset
-		}
-		p.delivered = &checkpoint
+		p.recordDelivered(checkpoint, checkpoint.Offset())
 		if r.auto != nil && r.auto.After == iggcon.CommitAfterDelivery {
 			r.countLocked(p, checkpoint, 1, endsBatch)
 		}
@@ -2121,42 +2406,60 @@ func (r *PartitionReader) flushInBackground() <-chan struct{} {
 // a newer one.
 func (r *PartitionReader) flush(ctx, retry context.Context) error {
 	type pendingStore struct {
-		p          *partition
-		checkpoint iggcon.Checkpoint
-		position   iggcon.ConsumerPosition
+		id         uint32
+		generation uint64
+		retired    bool
 	}
 	r.mu.Lock()
 	stores := make([]pendingStore, 0, len(r.retiring)+len(r.partitions))
-	for _, checkpoint := range r.retiring {
-		stores = append(stores, pendingStore{nil, checkpoint, checkpointPosition(checkpoint)})
+	for id, p := range r.retiring {
+		stores = append(stores, pendingStore{id: id, generation: p.generation, retired: true})
 	}
-	r.retiring = nil
-	for _, p := range r.partitions {
-		if p.counted != nil && (p.stored == nil || p.counted.Offset() > p.stored.Offset()) {
-			position := checkpointPosition(*p.counted)
-			position.Context = r.writeContext(p, position.Context)
-			stores = append(stores, pendingStore{p, *p.counted, position})
+	for id, p := range r.partitions {
+		if p.counted != nil && !p.stored(p.counted.Offset()) {
+			stores = append(stores, pendingStore{id: id, generation: p.generation})
 		}
 	}
 	r.mu.Unlock()
 	var failure error
 	for _, pending := range stores {
-		checkpoint := pending.checkpoint
-		if err := r.writePosition(ctx, retry, r.client.StoreConsumerPosition, pending.p, pending.position); err != nil {
-			// The next store of the partition, also of a later reader on the same client, can then go out.
+		id := pending.id
+		r.mu.Lock()
+		for r.offsetWriting[id] {
+			changed := r.changed
+			r.mu.Unlock()
+			<-changed
+			r.mu.Lock()
+		}
+		current := r.partitions[id]
+		p := current
+		if pending.retired {
+			p = r.retiring[id]
+		}
+		if p == nil || p.generation != pending.generation {
+			r.mu.Unlock()
+			continue
+		}
+		if pending.retired {
+			delete(r.retiring, id)
+		}
+		checkpoint := *p.counted
+		if p.stored(checkpoint.Offset()) {
+			r.mu.Unlock()
+			continue
+		}
+		position := checkpointPosition(checkpoint)
+		position.Context = r.writeContext(p, position.Context)
+		count := r.beginStoreLocked(p, checkpoint.Offset())
+		r.mu.Unlock()
+		err := r.writePosition(ctx, retry, r.client.StoreConsumerPosition, current, position)
+		if err != nil {
 			r.abandonUncertain(err)
 			if failure == nil {
 				failure = err
 			}
-			continue
 		}
-		r.mu.Lock()
-		if p := r.partitions[checkpoint.PartitionID()]; p != nil && p.deliveredHere(checkpoint) {
-			stored := checkpoint
-			p.stored = &stored
-			p.sinceStore = 0
-		}
-		r.mu.Unlock()
+		r.finishStore(p, id, pending.generation, checkpoint.Offset(), count, err)
 	}
 	return failure
 }
@@ -2237,7 +2540,11 @@ func (r *PartitionReader) regroupPartitions(ids []uint32) {
 		// The partitions read on with the last good groups.
 		r.regroup = true
 		r.regroupAt = time.Now().Add(r.config.retryInterval)
-		r.config.logger.Warn("Failed to group the partitions of a reader, it tries again", "error", err)
+		if errors.Is(err, ierror.ErrUnauthenticated) {
+			r.reportSignedOutLocked(err)
+		} else {
+			r.config.logger.Warn("Failed to group the partitions of a reader, it tries again", "error", err)
+		}
 	} else {
 		r.groups = groups
 	}
@@ -2261,11 +2568,13 @@ func (r *PartitionReader) refreshAssignment() {
 	}
 	checked := false
 	if lost {
+		r.mu.Lock()
 		if r.config.rejoinCheck != nil {
-			r.mu.Lock()
 			r.unchecked = true
-			r.mu.Unlock()
 		}
+		r.loseOwnersLocked()
+		r.joined = true
+		r.mu.Unlock()
 		if err = r.rejoin(); err == nil {
 			checked = true
 			assignment, err = r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
@@ -2283,13 +2592,13 @@ func (r *PartitionReader) refreshAssignment() {
 	if checked {
 		r.unchecked = false
 	}
-	if lost {
-		r.loseOwnersLocked()
-		r.joined = true
-	}
 	pause := r.config.retryInterval
 	if err != nil {
-		r.config.logger.Warn("Failed to read the group assignment of a reader, it tries again", "error", err)
+		if errors.Is(err, ierror.ErrUnauthenticated) {
+			r.reportSignedOutLocked(err)
+		} else {
+			r.config.logger.Warn("Failed to read the group assignment of a reader, it tries again", "error", err)
+		}
 		if errors.Is(err, ierror.ErrConsumerGroupNameNotFound) {
 			// A reader without partitions reads nothing, so no read reports
 			// the missing group, and Next would wait for it forever.
@@ -2382,18 +2691,28 @@ func (r *PartitionReader) loseOwnersLocked() {
 	// The owner of a counted position of a partition that left is gone too.
 	r.retiring = nil
 	for _, p := range r.partitions {
-		p.loseOwner()
+		p.loseCurrentOwner()
 	}
 }
 
-// loseOwner follows a lost owner of p. The server installs the owner of a
-// partition that the member gets again under a higher generation, so the
-// reads and writes of p name owner generation 0 until a read names the new
-// owner.
-func (p *partition) loseOwner() {
-	p.lostOwner = max(p.lostOwner, p.seenOwner)
+func (p *partition) loseCurrentOwner() {
+	owner := p.seenOwner
 	if fence := p.position.Context; fence != nil {
-		p.lostOwner = max(p.lostOwner, fence.OwnerGeneration)
+		owner = max(owner, fence.OwnerGeneration)
+	}
+	p.loseOwner(owner)
+}
+
+// loseOwner follows a lost owner generation of p. The server installs the
+// owner of a partition that the member gets again under a higher generation,
+// so reads and writes of p name owner generation 0 until a read names the new
+// owner. Passing owner 0 raises nothing so a refusal of an unowned write
+// cannot poison a newer owner already observed by a read.
+func (p *partition) loseOwner(owner uint64) {
+	if owner > 0 {
+		p.lostOwner = max(p.lostOwner, owner)
+	}
+	if fence := p.position.Context; fence != nil && p.ownerLost(*fence) {
 		unowned := *fence
 		unowned.OwnerGeneration = 0
 		p.position = p.position.WithContext(unowned)
@@ -2439,9 +2758,12 @@ func (r *PartitionReader) assignLocked(assigned []uint32) bool {
 			// empty read that ends the gap does.
 			r.acceptGapLocked(p, &iggcon.PolledMessage{}, p.gapEnd)
 		}
-		if p.counted != nil && (p.stored == nil || p.counted.Offset() > p.stored.Offset()) && !p.ownerLost(p.counted.Context()) {
+		if p.counted != nil && !p.stored(p.counted.Offset()) && !p.ownerLost(r.writeContext(p, p.counted.Context())) {
 			// The partition goes to another member, so its counted position is stored first.
-			r.retiring = append(r.retiring, *p.counted)
+			if r.retiring == nil {
+				r.retiring = make(map[uint32]*partition)
+			}
+			r.retiring[id] = p
 		}
 		changed = true
 	}
@@ -2449,7 +2771,7 @@ func (r *PartitionReader) assignLocked(assigned []uint32) bool {
 		if _, ok := r.partitions[id]; !ok {
 			// Another member can have moved the offset since the partition left,
 			// so a counted position of an earlier assignment is never stored.
-			r.retiring = slices.DeleteFunc(r.retiring, func(checkpoint iggcon.Checkpoint) bool { return checkpoint.PartitionID() == id })
+			delete(r.retiring, id)
 			r.addPartition(id)
 			changed = true
 		}
@@ -2516,12 +2838,6 @@ func dealTargets(targets []iggcon.FetchMessagesTarget, count int) [][]iggcon.Fet
 		reads[index%count] = append(reads[index%count], target)
 	}
 	return reads
-}
-
-// sameIncarnationAndOwner reports whether offsets of two contexts compare. The
-// metadata op is left out, because the server raises it per read.
-func sameIncarnationAndOwner(left, right iggcon.PartitionContext) bool {
-	return left.Incarnation == right.Incarnation && left.OwnerGeneration == right.OwnerGeneration
 }
 
 func checkpointPosition(checkpoint iggcon.Checkpoint) iggcon.ConsumerPosition {

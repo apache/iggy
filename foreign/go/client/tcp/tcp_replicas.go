@@ -40,10 +40,24 @@ const (
 )
 
 type connectAttempt struct {
-	done chan struct{}
-	link *tcpLink
-	err  error
+	done           chan struct{}
+	link           *tcpLink
+	err            error
+	callerCanceled bool
 }
+
+func (c *IggyTcpClient) waitForAttempt(ctx context.Context, attempt *connectAttempt) (link *tcpLink, retry bool, err error) {
+	if c.testHookWaitForConnect != nil {
+		c.testHookWaitForConnect()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case <-attempt.done:
+		return attempt.link, attempt.callerCanceled, attempt.err
+	}
+}
+
 type replicaSlot struct {
 	endpoint         string
 	link             *tcpLink
@@ -53,22 +67,24 @@ type replicaSlot struct {
 }
 
 type replicaLinks struct {
-	client          *IggyTcpClient
-	mu              sync.Mutex
-	bootstrap       *tcpLink
-	slots           map[uint8]*replicaSlot
-	primary         uint8
-	hasPrimary      bool
-	clustered       bool
-	hasRoster       atomic.Bool // changes under mu, read without it by routed calls
-	roster          []string
-	rosterOrder     []uint8
-	ctx             context.Context
-	cancel          context.CancelFunc
-	heartbeatCancel context.CancelFunc
-	connectAttempt  *connectAttempt
-	permits         chan struct{}
-	tasks           *sync.WaitGroup
+	client            *IggyTcpClient
+	mu                sync.Mutex
+	bootstrap         *tcpLink
+	slots             map[uint8]*replicaSlot
+	primary           uint8
+	hasPrimary        bool
+	clustered         bool
+	hasRoster         atomic.Bool // changes under mu, read without it by routed calls
+	roster            []string
+	rosterOrder       []uint8
+	rosterCursor      int
+	lastFailedAddress string
+	ctx               context.Context
+	cancel            context.CancelFunc
+	heartbeatCancel   context.CancelFunc
+	connectAttempt    *connectAttempt
+	permits           chan struct{}
+	tasks             *sync.WaitGroup
 	// readyLinks closes when a slot installs a ready link. It changes under mu
 	// and is read without it by calls that wait for a link.
 	readyLinks atomic.Pointer[chan struct{}]
@@ -106,104 +122,114 @@ func linkReady(link *tcpLink) bool {
 }
 
 func (r *replicaLinks) connect(ctx context.Context) (*tcpLink, error) {
-	r.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		r.mu.Unlock()
-		return nil, err
-	}
-	select {
-	case <-r.client.closed:
-		r.mu.Unlock()
-		return nil, ierror.ErrClientShutdown
-	default:
-	}
-	if link := r.anyLocked(); link != nil {
-		r.mu.Unlock()
-		return link, nil
-	}
-	if attempt := r.connectAttempt; attempt != nil {
-		r.mu.Unlock()
+	for {
+		r.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-attempt.done:
-			return attempt.link, attempt.err
+		case <-r.client.closed:
+			r.mu.Unlock()
+			return nil, ierror.ErrClientShutdown
+		default:
 		}
-	}
-	if r.ctx == nil {
-		r.ctx, r.cancel = context.WithCancel(context.Background())
-		r.tasks = &sync.WaitGroup{}
-	}
-	lifetime := r.ctx
-	candidates := append([]string{r.client.config.serverAddress}, r.roster...)
-	attempt := &connectAttempt{done: make(chan struct{})}
-	r.connectAttempt = attempt
-	r.mu.Unlock()
-	dialCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(lifetime, cancel)
-	defer cancel()
-	defer stop()
-	seen := make(map[string]bool)
-	addresses := make([]string, 0, len(candidates))
-	for _, address := range candidates {
-		if address != "" && !seen[address] {
-			seen[address] = true
-			addresses = append(addresses, address)
+		if link := r.anyLocked(); link != nil {
+			r.mu.Unlock()
+			return link, nil
 		}
-	}
-	var err error = ierror.ErrCannotEstablishConnection
-	var link *tcpLink
-	for pass := uint32(0); len(addresses) > 0; pass++ {
-		var configurationError error
-		for _, address := range addresses {
-			if dialCtx.Err() != nil {
-				err = dialCtx.Err()
+		if attempt := r.connectAttempt; attempt != nil {
+			r.mu.Unlock()
+			link, retry, err := r.client.waitForAttempt(ctx, attempt)
+			if retry {
+				continue
+			}
+			return link, err
+		}
+		if r.ctx == nil {
+			r.ctx, r.cancel = context.WithCancel(context.Background())
+			r.tasks = &sync.WaitGroup{}
+		}
+		lifetime := r.ctx
+		candidates := append([]string{r.client.config.serverAddress}, r.roster...)
+		failedAddress := r.lastFailedAddress
+		attempt := &connectAttempt{done: make(chan struct{})}
+		r.connectAttempt = attempt
+		r.mu.Unlock()
+		dialCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(lifetime, cancel)
+		seen := make(map[string]bool)
+		addresses := make([]string, 0, len(candidates))
+		for _, address := range candidates {
+			if address != "" && !seen[address] {
+				seen[address] = true
+				addresses = append(addresses, address)
+			}
+		}
+		if failedAddress != "" && len(addresses) > 1 {
+			if index := slices.Index(addresses, failedAddress); index >= 0 {
+				addresses = append(addresses[index+1:], addresses[:index+1]...)
+			}
+		}
+		var err error = ierror.ErrCannotEstablishConnection
+		var link *tcpLink
+		for pass := uint32(0); len(addresses) > 0; pass++ {
+			var configurationError error
+			for _, address := range addresses {
+				if dialCtx.Err() != nil {
+					err = dialCtx.Err()
+					break
+				}
+				connection, dialErr := r.dial(dialCtx, address)
+				if dialErr == nil {
+					link = newTCPLink(connection, address)
+					err = nil
+					break
+				}
+				err = dialErr
+				if isTLSConfigFault(err) {
+					configurationError = err
+				}
+			}
+			if link != nil || dialCtx.Err() != nil {
 				break
 			}
-			connection, dialErr := r.dial(dialCtx, address)
-			if dialErr == nil {
-				link = newTCPLink(connection, address)
-				err = nil
+			config := r.client.config.reconnection
+			if configurationError != nil {
+				err = configurationError
 				break
 			}
-			err = dialErr
-			if isTLSConfigFault(err) {
-				configurationError = err
+			if !config.enabled || config.maxRetries > 0 && pass >= config.maxRetries {
+				break
+			}
+			if waitErr := r.client.pause(dialCtx, reconnectDelay(config.interval, pass)); waitErr != nil {
+				err = waitErr
+				break
 			}
 		}
-		if link != nil || dialCtx.Err() != nil {
-			break
+		stop()
+		cancel()
+		r.mu.Lock()
+		lifetimeEnded := r.ctx != lifetime || lifetime.Err() != nil
+		if lifetimeEnded {
+			if link != nil {
+				link.close(ierror.ErrClientShutdown)
+			}
+			link = nil
+			err = ierror.ErrNotConnected
+		} else if link != nil {
+			r.bootstrap = link
 		}
-		config := r.client.config.reconnection
-		if configurationError != nil {
-			err = configurationError
-			break
+		attempt.link = link
+		attempt.err = err
+		attempt.callerCanceled = err != nil && (ctx.Err() != nil || lifetimeEnded)
+		if r.connectAttempt == attempt {
+			r.connectAttempt = nil
 		}
-		if !config.enabled || config.maxRetries > 0 && pass >= config.maxRetries {
-			break
-		}
-		if waitErr := r.client.pause(dialCtx, reconnectDelay(config.interval, pass)); waitErr != nil {
-			err = waitErr
-			break
-		}
+		close(attempt.done)
+		r.mu.Unlock()
+		return link, err
 	}
-	r.mu.Lock()
-	if r.ctx != lifetime || lifetime.Err() != nil {
-		if link != nil {
-			link.close(ierror.ErrClientShutdown)
-		}
-		link = nil
-		err = ierror.ErrNotConnected
-	} else if link != nil {
-		r.bootstrap = link
-	}
-	attempt.link, attempt.err = link, err
-	if r.connectAttempt == attempt {
-		r.connectAttempt = nil
-	}
-	close(attempt.done)
-	r.mu.Unlock()
-	return link, err
 }
 
 func (r *replicaLinks) dial(ctx context.Context, address string) (net.Conn, error) {
@@ -268,10 +294,21 @@ func (r *replicaLinks) install(metadata *iggcon.ClusterMetadata) error {
 	if single {
 		endpoints[order[0]] = r.client.config.serverAddress
 	}
+	hadRoster := r.hasRoster.Load()
+	prevPrimary := r.primary
 	r.primary, r.hasPrimary = primary, hasPrimary
 	r.hasRoster.Store(true)
 	r.roster = r.roster[:0]
 	r.rosterOrder = order
+	if hasPrimary && (!hadRoster || primary != prevPrimary) {
+		if idx := slices.Index(order, primary); idx >= 0 {
+			r.rosterCursor = idx
+		}
+	} else if len(order) == 0 {
+		r.rosterCursor = 0
+	} else {
+		r.rosterCursor %= len(order)
+	}
 	for id, slot := range r.slots {
 		if endpoints[id] != slot.endpoint {
 			slot.cancel()
@@ -410,18 +447,90 @@ func (r *replicaLinks) anyLocked() *tcpLink {
 			return slot.link
 		}
 	}
-	if linkReady(r.bootstrap) {
-		return r.bootstrap
+	if n := len(r.rosterOrder); n > 0 {
+		start := r.rosterCursor % n
+		for offset := range n {
+			idx := (start + offset) % n
+			id := r.rosterOrder[idx]
+			if slot := r.slots[id]; slot != nil && linkReady(slot.link) {
+				return slot.link
+			}
+		}
 	}
-	for id, slot := range r.slots {
-		if id != r.primary && linkReady(slot.link) {
+	for _, slot := range r.slots {
+		if linkReady(slot.link) {
 			return slot.link
 		}
 	}
-	if slot := r.slots[r.primary]; slot != nil && linkReady(slot.link) {
-		return slot.link
+	if linkReady(r.bootstrap) {
+		return r.bootstrap
 	}
 	return nil
+}
+
+func (r *replicaLinks) advanceRosterCursorLocked(link *tcpLink) {
+	n := len(r.rosterOrder)
+	if n == 0 || link == nil {
+		return
+	}
+	for idx, id := range r.rosterOrder {
+		if slot := r.slots[id]; slot != nil && slot.link == link {
+			r.rosterCursor = (idx + 1) % n
+			return
+		}
+	}
+}
+
+func (r *replicaLinks) advanceRosterCursor(link *tcpLink) {
+	r.mu.Lock()
+	r.advanceRosterCursorLocked(link)
+	r.mu.Unlock()
+}
+
+func (r *replicaLinks) rosterCandidates(deprioritized map[*tcpLink]struct{}) []*tcpLink {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := r.rosterOrder
+	preferred := make([]*tcpLink, 0, len(ids)+1)
+	deferred := make([]*tcpLink, 0, len(deprioritized))
+	appendLink := func(link *tcpLink) {
+		if !linkReady(link) || slices.Contains(preferred, link) || slices.Contains(deferred, link) {
+			return
+		}
+		if deprioritized != nil {
+			if _, skip := deprioritized[link]; skip {
+				deferred = append(deferred, link)
+				return
+			}
+		}
+		preferred = append(preferred, link)
+	}
+	if n := len(ids); n > 0 {
+		start := r.rosterCursor % n
+		for offset := range n {
+			id := ids[(start+offset)%n]
+			if slot := r.slots[id]; slot != nil {
+				appendLink(slot.link)
+			}
+		}
+	}
+	appendLink(r.bootstrap)
+	return append(preferred, deferred...)
+}
+
+func (r *replicaLinks) markSignInFailed(address string) {
+	if address == "" {
+		return
+	}
+	r.mu.Lock()
+	r.lastFailedAddress = address
+	r.mu.Unlock()
+}
+
+func (r *replicaLinks) clearSignInFailed() {
+	r.mu.Lock()
+	r.lastFailedAddress = ""
+	r.mu.Unlock()
 }
 
 func (r *replicaLinks) invalidateMetadataPrimary(link *tcpLink) {
@@ -429,6 +538,7 @@ func (r *replicaLinks) invalidateMetadataPrimary(link *tcpLink) {
 	defer r.mu.Unlock()
 	if slot := r.slots[r.primary]; slot != nil && slot.link == link {
 		r.hasPrimary = false
+		r.advanceRosterCursorLocked(link)
 	}
 }
 
@@ -661,6 +771,7 @@ func (r *replicaLinks) detach() func(bool) {
 	}
 	tasks := r.tasks
 	attempt := r.connectAttempt
+	r.connectAttempt = nil
 	r.ctx = nil
 	r.cancel = nil
 	r.heartbeatCancel = nil
@@ -679,6 +790,7 @@ func (r *replicaLinks) detach() func(bool) {
 	clear(r.slots)
 	r.hasPrimary = false
 	r.hasRoster.Store(false)
+	r.rosterCursor = 0
 	r.mu.Unlock()
 	return func(wait bool) {
 		for link := range links {
