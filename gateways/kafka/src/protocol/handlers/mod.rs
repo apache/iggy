@@ -54,6 +54,7 @@ pub(crate) mod topic_config;
 
 use std::fmt::Display;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -68,6 +69,7 @@ use crate::auth::{AuthenticatedPrincipal, TopicReads};
 use crate::bridge::BridgeError;
 use crate::coordinator::Coordination;
 use crate::error::{KafkaProtocolError, Result};
+use crate::observability::{unix_secs, warn_due};
 use crate::protocol::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS,
     API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_DESCRIBE_CLUSTER,
@@ -76,8 +78,9 @@ use crate::protocol::api::{
     API_KEY_INIT_PRODUCER_ID, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS,
     API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
     API_KEY_OFFSET_FETCH, API_KEY_PRODUCE, API_KEY_SYNC_GROUP, Brokers, ConnectionState,
-    ERROR_INVALID_REQUEST, ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome,
-    is_supported_version, supported_max_version,
+    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_INVALID_REQUEST,
+    ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome, is_supported_version,
+    supported_max_version,
 };
 use crate::protocol::bounds_guard::MAX_REQUEST_ELEMENTS;
 
@@ -90,6 +93,12 @@ pub(crate) const COPY_OFF_WORKER_BYTES: usize = 1024 * 1024;
 pub(crate) const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// Client-supplied `timeout_ms` ceiling. Above this the shared `IggyClient` stays busy too long.
 pub(crate) const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a refused group request warns at most. The others log at debug.
+const GROUP_REFUSAL_WARN_EVERY: Duration = Duration::from_mins(1);
+
+/// When a refused group request last warned, in seconds since the Unix epoch.
+static GROUP_REFUSAL_WARNED_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Clamps KIP-4 `timeout_ms` into `[MIN_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT]`.
 ///
@@ -151,12 +160,16 @@ pub async fn dispatch(
         API_KEY_FIND_COORDINATOR => {
             find_coordinator::handle(state, connection, api_version, body).await
         }
-        API_KEY_JOIN_GROUP => join_group::handle(state, connection, api_version, body).await,
-        API_KEY_HEARTBEAT => heartbeat::handle(state, connection, api_version, body).await,
-        API_KEY_LEAVE_GROUP => leave_group::handle(state, api_version, body).await,
-        API_KEY_SYNC_GROUP => sync_group::handle(state, api_version, body).await,
+        API_KEY_JOIN_GROUP => {
+            join_group::handle(state, connection, principal, api_version, body).await
+        }
+        API_KEY_HEARTBEAT => {
+            heartbeat::handle(state, connection, principal, api_version, body).await
+        }
+        API_KEY_LEAVE_GROUP => leave_group::handle(state, principal, api_version, body).await,
+        API_KEY_SYNC_GROUP => sync_group::handle(state, principal, api_version, body).await,
         API_KEY_DESCRIBE_GROUPS => {
-            describe_groups::handle(state, connection, api_version, body).await
+            describe_groups::handle(state, connection, principal, api_version, body).await
         }
         API_KEY_DESCRIBE_CLUSTER => {
             describe_cluster::handle(state, connection, api_version, body).await
@@ -165,7 +178,9 @@ pub async fn dispatch(
             describe_log_dirs::handle(state, principal, api_version, body).await
         }
 
-        API_KEY_LIST_GROUPS => list_groups::handle(state, connection, api_version, body).await,
+        API_KEY_LIST_GROUPS => {
+            list_groups::handle(state, connection, principal, api_version, body).await
+        }
         API_KEY_DELETE_GROUPS => {
             delete_groups::handle(state, connection, principal, api_version, body).await
         }
@@ -249,12 +264,12 @@ pub(crate) fn may_manage_topics(principal: Option<&AuthenticatedPrincipal>, api:
 pub(crate) use may_manage_topics as may_delete_groups;
 
 /// The topics a principal may commit offsets to. See [`commit_access`].
-#[derive(Debug, Clone)]
-pub(crate) enum CommitAccess {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CommitAccess<'a> {
     /// Every topic.
     Any,
     /// The topics that these stream and topic grants cover.
-    Scoped(Arc<TopicReads>),
+    Scoped(&'a TopicReads),
     /// No topic.
     Never,
 }
@@ -267,7 +282,7 @@ pub(crate) enum CommitAccess {
 /// `DescribeAcls` shows as that `READ`), on the topic's stream, or on the topic. Every commit asks
 /// for the same, so whether it may store does not depend on whether the group exists yet. A
 /// principal whose permissions were never read commits nowhere.
-fn commit_access(principal: Option<&AuthenticatedPrincipal>) -> CommitAccess {
+fn commit_access(principal: Option<&AuthenticatedPrincipal>) -> CommitAccess<'_> {
     let Some(principal) = principal.filter(|principal| !principal.is_anonymous()) else {
         return CommitAccess::Any;
     };
@@ -278,8 +293,70 @@ fn commit_access(principal: Option<&AuthenticatedPrincipal>) -> CommitAccess {
     } else if principal.topic_reads.is_empty() {
         CommitAccess::Never
     } else {
-        CommitAccess::Scoped(Arc::clone(&principal.topic_reads))
+        CommitAccess::Scoped(&principal.topic_reads)
     }
+}
+
+/// The Kafka code that refuses `principal` the use of consumer group `group` in an `api` request,
+/// `None` when it may use it.
+///
+/// Kafka asks for `READ` on the group. Iggy has no permission for a group, so a principal that may
+/// commit to some topic (see [`commit_access`]) may use every group, and any other principal none.
+///
+/// The change log shows the permissions that a login could not read within about a second. Until
+/// then the code is `COORDINATOR_LOAD_IN_PROGRESS`, which clients retry, because
+/// `GROUP_AUTHORIZATION_FAILED` ends a consumer.
+pub(crate) fn group_refusal(
+    state: &GatewayState,
+    principal: Option<&AuthenticatedPrincipal>,
+    api: &str,
+    group: &str,
+) -> Option<i16> {
+    let principal = principal?;
+    if !matches!(commit_access(Some(principal)), CommitAccess::Never) {
+        return None;
+    }
+    let follows = state
+        .bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.permission_board().follows());
+    if !principal.permissions_known && follows {
+        return Some(ERROR_COORDINATOR_LOAD_IN_PROGRESS);
+    }
+    let cause = if principal.permissions_known {
+        "the principal may read no topic in Iggy; grant it a read or manage permission on topics \
+         or streams, on a stream, or on a topic"
+    } else {
+        "the principal's permissions could not be read at login"
+    };
+    let principal = principal.username.as_str();
+    if warn_due(
+        &GROUP_REFUSAL_WARNED_AT,
+        GROUP_REFUSAL_WARN_EVERY,
+        unix_secs(),
+    ) {
+        tracing::warn!(principal, group, "{api} refused: {cause}");
+    } else {
+        tracing::debug!(principal, group, "{api} refused: {cause}");
+    }
+    Some(ERROR_GROUP_AUTHORIZATION_FAILED)
+}
+
+/// [`group_refusal`] for a request that only describes groups. A principal with Iggy's
+/// `read_servers`, the cluster `DESCRIBE` of `DescribeAcls`, may do that too, once its permissions
+/// were read.
+pub(crate) fn group_view_refusal(
+    state: &GatewayState,
+    principal: Option<&AuthenticatedPrincipal>,
+    api: &str,
+    group: &str,
+) -> Option<i16> {
+    if principal
+        .is_some_and(|principal| principal.permissions_known && principal.permissions.read_servers)
+    {
+        return None;
+    }
+    group_refusal(state, principal, api, group)
 }
 
 /// When an offset call on `connection` gives up. See `GroupCoordinator::offset_hold`.
@@ -467,7 +544,127 @@ pub(crate) fn unsupported_version_response(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use iggy::prelude::{Permissions, StreamPermissions, TopicPermissions};
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
+    use crate::bridge::IggyBridge;
+    use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
+    use crate::protocol::acl::PrincipalPermissions;
+
+    fn alice(permissions: PrincipalPermissions) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            username: "alice".to_owned(),
+            user: None,
+            permissions,
+            topic_reads: Arc::default(),
+            permissions_known: true,
+            cached_login: None,
+        }
+    }
+
+    /// The code that refuses `principal` the use of a group.
+    fn refusal(state: &GatewayState, principal: &AuthenticatedPrincipal) -> Option<i16> {
+        group_refusal(state, Some(principal), "JoinGroup", "orders-app")
+    }
+
+    /// The same principals may use a group and commit to some topic.
+    #[test]
+    fn given_a_principal_should_let_it_use_groups_only_with_a_read_permission_on_a_topic() {
+        let state = GatewayState::stub(1024);
+        let read_topics = PrincipalPermissions {
+            read_topics: true,
+            ..PrincipalPermissions::default()
+        };
+        let one_topic = AuthenticatedPrincipal {
+            topic_reads: Arc::new(TopicReads::of(&Permissions {
+                streams: Some(BTreeMap::from([(
+                    3,
+                    StreamPermissions {
+                        topics: Some(BTreeMap::from([(
+                            5,
+                            TopicPermissions {
+                                read_topic: true,
+                                ..TopicPermissions::default()
+                            },
+                        )])),
+                        ..StreamPermissions::default()
+                    },
+                )])),
+                ..Permissions::default()
+            })),
+            ..alice(PrincipalPermissions::default())
+        };
+        let all_but_read_topics = PrincipalPermissions {
+            read_servers: true,
+            poll_messages: true,
+            send_messages: true,
+            ..PrincipalPermissions::default()
+        };
+
+        assert_eq!(group_refusal(&state, None, "JoinGroup", "orders-app"), None);
+        assert_eq!(refusal(&state, &AuthenticatedPrincipal::anonymous()), None);
+        assert_eq!(refusal(&state, &alice(read_topics)), None);
+        assert_eq!(refusal(&state, &one_topic), None);
+        assert_eq!(
+            refusal(&state, &alice(all_but_read_topics)),
+            Some(ERROR_GROUP_AUTHORIZATION_FAILED)
+        );
+    }
+
+    /// `GROUP_AUTHORIZATION_FAILED` ends a consumer. The change log shows the permissions of a
+    /// login that could not read them, so while the bridge follows it, the client tries again.
+    #[test]
+    fn given_permissions_that_were_not_read_should_ask_for_a_retry_while_the_log_can_show_them() {
+        let bridge = Arc::new(IggyBridge::offline());
+        let state = GatewayState::new(
+            Some(Arc::clone(&bridge)),
+            1024,
+            0,
+            GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+        );
+        let unread = AuthenticatedPrincipal {
+            permissions_known: false,
+            ..alice(PrincipalPermissions::default())
+        };
+
+        let not_following = refusal(&state, &unread);
+        bridge
+            .permission_board()
+            .show_following_for(Duration::from_hours(1));
+        let following = refusal(&state, &unread);
+
+        assert_eq!(not_following, Some(ERROR_GROUP_AUTHORIZATION_FAILED));
+        assert_eq!(following, Some(ERROR_COORDINATOR_LOAD_IN_PROGRESS));
+        assert_eq!(
+            refusal(&state, &alice(PrincipalPermissions::default())),
+            Some(ERROR_GROUP_AUTHORIZATION_FAILED),
+            "permissions that were read"
+        );
+    }
+
+    /// Permissions count only once they were read, also the one that shows groups.
+    #[test]
+    fn given_permissions_that_were_not_read_should_not_show_groups_for_read_servers() {
+        let state = GatewayState::stub(1024);
+        let read = alice(PrincipalPermissions {
+            read_servers: true,
+            ..PrincipalPermissions::default()
+        });
+        let unread = AuthenticatedPrincipal {
+            permissions_known: false,
+            ..read.clone()
+        };
+
+        let [shown, refused] = [read, unread].map(|principal| {
+            group_view_refusal(&state, Some(&principal), "DescribeGroups", "orders-app")
+        });
+
+        assert_eq!(shown, None);
+        assert_eq!(refused, Some(ERROR_GROUP_AUTHORIZATION_FAILED));
+    }
 
     #[test]
     fn given_no_runtime_when_work_is_large_should_run_it_in_place() {

@@ -34,7 +34,8 @@
 //!
 //! A principal commits only to topics it may read in Iggy (`commit_access`), checked against the
 //! change log's ids before any store. Elsewhere the partition gets `GROUP_AUTHORIZATION_FAILED`
-//! (30), as Kafka answers a principal without `READ` on the group.
+//! (30), as Kafka answers a principal without `READ` on the group. A principal that may read no
+//! topic gets it before the group is asked, because a member's commit refreshes its session.
 //!
 //! When the gateway serves `__consumer_offsets`, each partition that commits, or deletes with a
 //! negative offset, is then queued there as Kafka's own offset record, with its metadata. So
@@ -72,7 +73,7 @@ use crate::protocol::api::{
 };
 use crate::protocol::bounds_guard::validate_offset_commit_shape;
 use crate::protocol::handlers::{
-    CommitAccess, commit_access, decode_guarded, encode_message, offset_deadline,
+    CommitAccess, commit_access, decode_guarded, encode_message, group_refusal, offset_deadline,
     offset_refusal_cause, respond_or_close,
 };
 
@@ -121,6 +122,10 @@ pub async fn handle(
         }
     };
 
+    if let Some(code) = group_refusal(state, principal, "OffsetCommit", &request.group_id.0) {
+        let topics = same_code(&request, code);
+        return respond_or_close(encode_response(api_version, topics), "OffsetCommit");
+    }
     let committer = CommitRequest::from(&request);
     let validated = state.groups.validate_commit(&committer).await;
     let topics = match (&state.bridge, validated) {
@@ -134,7 +139,7 @@ pub async fn handle(
             let keeps_metadata = coordination.is_some() || bridge.serves_consumer_offsets();
             let (mut topics, planned) = plan(&request, &targets, keeps_metadata);
             let access = commit_access(principal);
-            let planned = admit(bridge, &access, &request, planned, &mut topics, &calls).await;
+            let planned = admit(bridge, access, &request, planned, &mut topics, &calls).await;
             if let Some(principal) = principal {
                 log_refusal(principal, &request, &topics);
             }
@@ -220,7 +225,7 @@ fn offset_record(
 /// clients retry, where the topic's ids are not known.
 async fn admit<'a>(
     bridge: &IggyBridge,
-    access: &CommitAccess,
+    access: CommitAccess<'_>,
     request: &OffsetCommitRequest,
     planned: Vec<Planned<'a>>,
     topics: &mut [OffsetCommitResponseTopic],
@@ -302,12 +307,8 @@ fn log_refusal(
     let Some(refused) = refused else {
         return;
     };
-    let cause = if principal.permissions_known {
-        "the principal may not read the topic in Iggy; grant it a read or manage permission on \
-         topics or streams, on the topic's stream, or on the topic"
-    } else {
-        "the principal's permissions could not be read at login"
-    };
+    let cause = "the principal may not read the topic in Iggy; grant it a read or manage \
+                 permission on topics or streams, on the topic's stream, or on the topic";
     let (principal, group, kafka_topic) = (
         principal.username.as_str(),
         request.group_id.0.as_str(),
@@ -701,11 +702,12 @@ mod tests {
     };
     use kafka_protocol::messages::{GroupId, TopicName};
     use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
-    use tokio::time::Instant;
+    use tokio::time::{Instant, advance};
 
     use super::*;
     use crate::auth::{TopicReads, UserKey};
     use crate::bridge::{TopicShape, TopicShapes};
+    use crate::group::{CONSUMER_PROTOCOL_TYPE, JoinRequest};
     use crate::protocol::acl::PrincipalPermissions;
     use crate::protocol::api::ERROR_UNKNOWN_MEMBER_ID;
 
@@ -765,10 +767,26 @@ mod tests {
 
     async fn codes(version: i16, request: &OffsetCommitRequest) -> Vec<(String, i32, i16)> {
         let state = GatewayState::stub(8 * 1024 * 1024);
+        codes_for(&state, None, version, request).await
+    }
+
+    /// The code of each partition that `principal` commits with `request`.
+    async fn codes_for(
+        state: &GatewayState,
+        principal: Option<&AuthenticatedPrincipal>,
+        version: i16,
+        request: &OffsetCommitRequest,
+    ) -> Vec<(String, i32, i16)> {
         let connection = ConnectionState::default();
-        let mut response = handle(&state, &connection, None, version, body(version, request))
-            .await
-            .expect_response("OffsetCommit answers");
+        let mut response = handle(
+            state,
+            &connection,
+            principal,
+            version,
+            body(version, request),
+        )
+        .await
+        .expect_response("OffsetCommit answers");
         let response = OffsetCommitResponse::decode(&mut response, version).unwrap();
         response
             .topics
@@ -918,7 +936,7 @@ mod tests {
 
         let principal = on_stream_1();
         let access = commit_access(Some(&principal));
-        let admitted = admit(&bridge, &access, &request, planned, &mut topics, &calls).await;
+        let admitted = admit(&bridge, access, &request, planned, &mut topics, &calls).await;
 
         assert_eq!(
             admitted
@@ -938,6 +956,56 @@ mod tests {
                 ERROR_GROUP_AUTHORIZATION_FAILED,
                 ERROR_UNKNOWN_TOPIC_OR_PARTITION
             ]
+        );
+    }
+
+    /// A commit of a member refreshes its session. A principal that may read no topic refreshes
+    /// none, and gets the same code whether the member exists or not.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_principal_that_may_read_no_topic_when_committing_should_not_ask_the_group() {
+        const SESSION: Duration = Duration::from_secs(10);
+        let state = GatewayState::stub(8 * 1024 * 1024);
+        let joined = state
+            .groups
+            .join(&JoinRequest {
+                group_id: StrBytes::from_static_str("g"),
+                session_timeout: SESSION,
+                rebalance_timeout: SESSION,
+                member_id: StrBytes::new(),
+                group_instance_id: None,
+                client_id: StrBytes::new(),
+                client_host: StrBytes::new(),
+                protocol_type: StrBytes::from_static_str(CONSUMER_PROTOCOL_TYPE),
+                protocols: vec![(StrBytes::from_static_str("range"), Bytes::new())],
+                require_known_member_id: false,
+                supports_skip_assignment: false,
+            })
+            .await;
+        let commit = request(joined.generation_id, "").with_member_id(joined.member_id.clone());
+        let ann = principal(false, true);
+        let mut refused = Vec::new();
+
+        for _ in 0..3 {
+            advance(SESSION / 3).await;
+            refused.extend(codes_for(&state, Some(&ann), 9, &commit).await);
+        }
+        refused.extend(codes_for(&state, Some(&ann), 9, &request(3, "m-1")).await);
+        advance(SESSION / 3).await;
+        let after_the_session = codes_for(&state, None, 9, &commit).await;
+
+        assert_eq!(joined.error, ERROR_NONE);
+        assert_eq!(refused.len(), 8);
+        assert!(
+            refused
+                .iter()
+                .all(|(_, _, code)| *code == ERROR_GROUP_AUTHORIZATION_FAILED),
+            "{refused:?}"
+        );
+        assert!(
+            after_the_session
+                .iter()
+                .all(|(_, _, code)| *code == ERROR_UNKNOWN_MEMBER_ID),
+            "the member left when its own session ended, {after_the_session:?}"
         );
     }
 

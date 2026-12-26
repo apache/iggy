@@ -26,6 +26,7 @@ use kafka_protocol::messages::join_group_response::JoinGroupResponseMember;
 use kafka_protocol::messages::{JoinGroupRequest, JoinGroupResponse};
 use kafka_protocol::protocol::StrBytes;
 
+use crate::auth::AuthenticatedPrincipal;
 use crate::error::Result;
 use crate::group::{JoinRequest, JoinResult};
 use crate::protocol::api::{
@@ -34,7 +35,7 @@ use crate::protocol::api::{
 };
 use crate::protocol::bounds_guard::validate_join_group_shape;
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, respond_or_close, unsupported_version_response,
+    decode_guarded, encode_message, group_refusal, respond_or_close, unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -51,6 +52,7 @@ const FIRST_NULLABLE_PROTOCOL_NAME_VERSION: i16 = 7;
 pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
+    principal: Option<&AuthenticatedPrincipal>,
     api_version: i16,
     body: Bytes,
 ) -> HandleOutcome {
@@ -72,6 +74,9 @@ pub(crate) async fn handle(
             );
         }
     };
+    if let Some(code) = group_refusal(state, principal, "JoinGroup", &request.group_id.0) {
+        return respond_or_close(encode_error_response(api_version, code), "JoinGroup");
+    }
     if let Some(reason) = request.reason.as_ref() {
         tracing::debug!(%reason, "JoinGroup rejoin reason");
     }

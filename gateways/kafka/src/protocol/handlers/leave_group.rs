@@ -24,6 +24,7 @@ use bytes::Bytes;
 use kafka_protocol::messages::leave_group_response::MemberResponse;
 use kafka_protocol::messages::{LeaveGroupRequest, LeaveGroupResponse};
 
+use crate::auth::AuthenticatedPrincipal;
 use crate::error::Result;
 use crate::group::{LeaveRequest, LeaveResult};
 use crate::protocol::api::{
@@ -32,7 +33,7 @@ use crate::protocol::api::{
 };
 use crate::protocol::bounds_guard::validate_leave_group_shape;
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, respond_or_close, unsupported_version_response,
+    decode_guarded, encode_message, group_refusal, respond_or_close, unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -46,7 +47,12 @@ const FIRST_BATCHED_VERSION: i16 = 3;
 /// Two length prefixes and the error code around each echoed identity, as encoded at v3.
 const PER_MEMBER_OVERHEAD: usize = 6;
 
-pub(crate) async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> HandleOutcome {
+pub(crate) async fn handle(
+    state: &GatewayState,
+    principal: Option<&AuthenticatedPrincipal>,
+    api_version: i16,
+    body: Bytes,
+) -> HandleOutcome {
     if !is_supported_version(API_KEY_LEAVE_GROUP, api_version) {
         return unsupported_version_response(API_KEY_LEAVE_GROUP, api_version, |version| {
             encode_error_response(version, ERROR_UNSUPPORTED_VERSION)
@@ -65,6 +71,9 @@ pub(crate) async fn handle(state: &GatewayState, api_version: i16, body: Bytes) 
             );
         }
     };
+    if let Some(code) = group_refusal(state, principal, "LeaveGroup", &request.group_id.0) {
+        return respond_or_close(encode_error_response(api_version, code), "LeaveGroup");
+    }
     if tracing::enabled!(tracing::Level::DEBUG) {
         for reason in request
             .members

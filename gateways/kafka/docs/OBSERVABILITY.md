@@ -151,7 +151,7 @@ the peer, the listener, the cause and a detail, such as the error or the request
 | `client_closed` | debug | The client closed or reset the connection |
 | `idle_timeout` | debug | No request within `IGGY_KAFKA_IDLE_TIMEOUT_SECS`, or within `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS` before authentication |
 | `shutdown` | debug | The gateway shut down |
-| `user_revoked` | info | The Iggy user of the connection was deleted, deactivated or renamed |
+| `user_revoked` | info | The Iggy user of the connection was deleted, deactivated or renamed, or its password changed. If the gateway reads all users again and does not find this user, it also closes the connection |
 | `reauthentication_required` | info | The SASL credential cache admitted the connection, and then the gateway did not follow Iggy's metadata change log. For 2 s no read reached the end of the log, or the gateway found a gap in it or stopped reading it. A password change can go unseen meanwhile, so the client signs in again |
 | `read_timeout` | warn | A request did not arrive in full within `IGGY_KAFKA_READ_TIMEOUT_SECS` |
 | `write_timeout` | warn | The client did not take a response within `IGGY_KAFKA_WRITE_TIMEOUT_SECS` |

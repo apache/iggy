@@ -103,7 +103,9 @@ Produce and Fetch run as the bridge account. Keep the port private. With the def
 
 If any listener identifies users through SASL or client certificates, the gateway also checks for global `manage_topics` or `manage_streams` on CreateTopics, DeleteTopics, CreatePartitions, topic configuration changes, topic auto-creation, DeleteGroups and OffsetDelete. A connection without an identity on that gateway is `ANONYMOUS` and cannot perform those operations. Only a gateway where no listener identifies users skips these checks. Gateway 0.2.0 did not check CreateTopics.
 
-For OffsetCommit, an authenticated user needs read or manage permission on topics or streams globally, on the topic's stream or on the topic itself. `poll_messages` alone is insufficient. Anonymous connections can commit offsets and use DescribeLogDirs without these per-user checks.
+For OffsetCommit, an authenticated user needs read or manage permission on topics or streams globally, on the topic's stream or on the topic itself. JoinGroup, SyncGroup, Heartbeat and LeaveGroup need such a permission on at least one topic, because Iggy has no permission for a single consumer group. `poll_messages` alone is insufficient for all of them.
+
+DescribeGroups and ListGroups show groups only to a user with such a permission, or with global `read_servers` or `manage_servers`. Anonymous connections can use every consumer group, commit offsets and use DescribeLogDirs without these per-user checks.
 
 Configure `metadata.partitions_max` on Iggy to bound topic creation. Its default is zero, which means no cap. DescribeAcls presents Iggy permissions, but CreateAcls and DeleteAcls are not supported. The [authentication reference](https://github.com/apache/iggy/blob/master/gateways/kafka/docs/AUTHENTICATION.md) describes the exact limits.
 

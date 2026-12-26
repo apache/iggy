@@ -59,7 +59,9 @@ leaves it behind.
   topic. Iggy needs the same from a user that creates a consumer group. `DescribeAcls` shows the
   global one as `READ` on the group. Without any of them, the partition gets
   `GROUP_AUTHORIZATION_FAILED` (30) and nothing is stored, also for a group that exists. The
-  gateway warns of it at most once a minute. Stream and topic ids come from Iggy's change log, so a
+  gateway warns of it at most once a minute. If the principal has no such permission on any topic,
+  every partition gets 30 before the gateway looks at the group. So a refused commit does not extend
+  the session of a member. Stream and topic ids come from Iggy's change log, so a
   topic it does not show yet gets `UNKNOWN_TOPIC_OR_PARTITION` (3), which clients retry. On a
   listener that authenticates no one, any client commits.
 - The prefix keeps a Kafka group apart from a native Iggy group with the same name.
