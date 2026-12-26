@@ -950,6 +950,8 @@ struct PendingPartitionMaintenance {
     /// Protected local history discarded by an install that has not succeeded.
     /// Keep it beyond the install transition, but off the idle partition.
     discarded_install_op_floor: u64,
+    /// Durable offsets preceding an unpublished install, including failed convergence.
+    install_offset_origin: Option<usize>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
 }
@@ -1003,6 +1005,7 @@ impl PendingPartitionMaintenance {
         sidecars_yielding: false,
         install_removals: VecDeque::new(),
         discarded_install_op_floor: 0,
+        install_offset_origin: None,
         eviction: None,
         tiering: None,
     };
@@ -1036,6 +1039,7 @@ impl PendingPartitionMaintenance {
             sidecars_yielding: _,
             install_removals: _,
             discarded_install_op_floor: _,
+            install_offset_origin,
             eviction,
             tiering,
         } = self;
@@ -1046,6 +1050,7 @@ impl PendingPartitionMaintenance {
             && shutdown.is_none()
             && shutdown_drain.is_none()
             && checkpoint.is_none()
+            && install_offset_origin.is_none()
             && eviction.is_none()
             && tiering.is_none()
     }
