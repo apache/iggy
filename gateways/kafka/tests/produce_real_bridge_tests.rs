@@ -1354,11 +1354,22 @@ async fn given_idempotent_batches_out_of_line_when_handled_should_refuse_them_as
         vec![(0, ERROR_INVALID_PRODUCER_EPOCH, -1, Some(-1))],
         "a batch of an older epoch"
     );
-    assert_eq!(
-        send(vec![(0, producer_batch(unknown, 0, 3, &[b"late"]))]).await,
-        vec![(0, ERROR_UNKNOWN_PRODUCER_ID, -1, Some(0))],
-        "a producer the partition does not hold, with a log start so the client starts over"
-    );
+    for (log_start, case) in [
+        (
+            -1,
+            "its first batch can still be on its way, so the client sends this one again",
+        ),
+        (
+            0,
+            "the partition forgot it, and with a log start the client starts over",
+        ),
+    ] {
+        assert_eq!(
+            send(vec![(0, producer_batch(unknown, 0, 3, &[b"late"]))]).await,
+            vec![(0, ERROR_UNKNOWN_PRODUCER_ID, -1, Some(log_start))],
+            "a producer the partition does not hold: {case}"
+        );
+    }
     assert_eq!(
         stored(&server, 0, 10).await.len(),
         2,
@@ -1388,6 +1399,71 @@ async fn given_a_producer_that_moves_to_another_gateway_when_it_resends_should_s
         "the reply was lost, and the producer sends the batch again through another gateway"
     );
     assert_eq!(stored(&server, 0, 10).await.len(), 1);
+}
+
+/// The producer sends its second batch to another gateway while the first one is still on its way,
+/// so that batch reaches a partition that does not know the producer. A log start in the answer
+/// would make the Java producer send the first batch again in a new epoch, and the partition would
+/// store both copies.
+#[tokio::test]
+#[serial]
+async fn given_a_first_batch_on_its_way_when_the_next_takes_another_gateway_should_store_each_once()
+{
+    const VERSION: i16 = 5;
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let slow = gateway_on(relay.config(&server), 1).await;
+    let fast = gateway_on(server.test_config(), 1).await;
+    let id = issued_producer_id(&slow).await;
+    let (first, second) = (
+        producer_batch(id, 0, 0, &[b"first"]),
+        producer_batch(id, 0, 1, &[b"second"]),
+    );
+    let send = |gateway, batch: &Bytes, timeout_ms| {
+        let entries = [(0, batch.clone())];
+        let body = encode_timed_request(VERSION, -1, timeout_ms, TOPIC, &entries);
+        async move {
+            let answer = handle_request_bounded(gateway, API_KEY_PRODUCE, VERSION, body)
+                .await
+                .expect_response("acks=-1 is answered");
+            partition_entries(VERSION, answer)
+        }
+    };
+
+    relay.stall_sends(true);
+    assert_eq!(
+        send(&slow, &first, 500).await,
+        vec![(0, ERROR_REQUEST_TIMED_OUT, -1, Some(-1))]
+    );
+    assert_eq!(
+        send(&fast, &second, 5_000).await,
+        vec![(0, ERROR_UNKNOWN_PRODUCER_ID, -1, Some(-1))],
+        "without a log start, the producer keeps its epoch"
+    );
+
+    relay.stall_sends(false);
+    let late = async {
+        while stored(&server, 0, 10).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(STEP, late)
+        .await
+        .expect("the late copy of the first batch lands");
+    for (offset, batch) in [(0, &first), (1, &second)] {
+        assert_eq!(
+            send(&fast, batch, 5_000).await,
+            vec![(0, ERROR_NONE, offset, Some(-1))],
+            "the producer sends both again, in order"
+        );
+    }
+    let payloads: Vec<Bytes> = stored(&server, 0, 10)
+        .await
+        .into_iter()
+        .map(|message| message.payload)
+        .collect();
+    assert_eq!(payloads, [&b"first"[..], b"second"]);
 }
 
 #[tokio::test]

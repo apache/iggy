@@ -359,6 +359,8 @@ pub struct GatewayState {
     pub(crate) poll_records: Arc<Mutex<fetch::PollRecords>>,
     /// Topic probes that every Fetch shares.
     pub(crate) probe_board: ProbeBoard,
+    /// The batches that Iggy refused lately because it did not know their producer.
+    pub(crate) refused_batches: produce::RefusedBatches,
     /// Held by `CreatePartitions` from reading a topic's partition count until its write is
     /// settled, and by `CreateTopics` and `DeleteTopics` around their writes. Iggy adds a number
     /// of partitions, Kafka asks for a count to reach, and two requests that read the same count
@@ -447,6 +449,7 @@ impl GatewayState {
             unproven_empty: Mutex::default(),
             poll_records: Arc::default(),
             probe_board: ProbeBoard::default(),
+            refused_batches: produce::RefusedBatches::default(),
             partition_growth: Arc::default(),
             cluster_id: ClusterId::random(),
             node_id: i32::from(DEFAULT_NODE_ID),

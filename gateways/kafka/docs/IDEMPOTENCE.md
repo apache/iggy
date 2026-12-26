@@ -120,8 +120,22 @@ Produce:
 - answer 45 also for a resend older than the 5 batches that the partition keeps.
 - answer `INVALID_PRODUCER_EPOCH` (47) for a batch of an older epoch.
 - answer `UNKNOWN_PRODUCER_ID` (59) for a batch above sequence 0 from a producer that the partition
-  does not hold. That partition response carries `log_start_offset` 0. With a log start of `-1`,
-  the Java producer retries a 59 unchanged up to its delivery timeout.
+  does not hold. The first 59 for a batch carries `log_start_offset` `-1`, because the first batch
+  of the producer can still be on its way through another gateway. The Java producer then sends the
+  batch again unchanged, after its earlier batches. The second 59 for the batch within 2 minutes
+  carries 0, because the partition forgot the producer. The Java producer then moves to the next
+  epoch and sends its batches again from sequence 0. With 0 at once, it would send that first batch
+  again in the new epoch, and the partition would store both copies.
+- a gateway remembers the last 10,000 batches that got a 59, from all its producers. A batch that a
+  newer one pushed out gets a 59 with `-1` once more.
+- each gateway remembers only the batches that it refused itself. So a batch that the producer sends
+  again through another gateway gets a 59 with `-1` there too.
+- `log_start_offset` exists only from Produce v5. An older client and a request with `acks=0` get
+  none, so the gateway does not remember their batches.
+- the second 59 does not prove that the first batch of the producer ended, because a gateway can
+  spend up to 45 seconds on a send. A client that sends the refused batch again without waiting for
+  its first batch can get the 0 before that one lands. The partition can then still store both
+  copies. The Java producer waits for its earlier batches.
 - a duplicate that is still uncommitted gets Iggy's `TransientNotCommitted`, because the first
   copy can still commit. The SDK retries it up to the deadline. Past it, the client gets a
   retriable 7.
