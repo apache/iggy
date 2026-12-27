@@ -19,10 +19,12 @@ Foundation layer for [apache/iggy#3421](https://github.com/apache/iggy/issues/34
 > that reaches this port can also create topics just by naming them in a `Metadata` request. When
 > the connection has a principal (SASL, or a client certificate mapped to an Iggy user),
 > `CreateTopics`, `DeleteTopics`, `CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs` and `Metadata`
-> auto-creation additionally require it to hold a global `manage_topics` or `manage_streams`;
-> without it every resource of a `CreateTopics`, `DeleteTopics`, `CreatePartitions`, `AlterConfigs` or
-> `IncrementalAlterConfigs` request, and every missing topic a `Metadata` request would create,
-> fails `TOPIC_AUTHORIZATION_FAILED` (29) and nothing is written, created or deleted.
+> auto-creation additionally require it to hold a global `manage_topics` or `manage_streams`.
+> Without it, nothing is written, created or deleted. Every topic of these requests, and every
+> missing topic that a `Metadata` request would create, fails with `TOPIC_AUTHORIZATION_FAILED` (29).
+> A topic name that one of the five admin requests repeats gets `INVALID_REQUEST` (42) instead. On
+> the two alter requests, a resource of another type gets the code of that type: 30 for a group, 31
+> for a broker, a broker logger or client metrics, and 42 for any other type.
 > Produce and Fetch read and write
 > as the bridge's Iggy user. DeleteGroups and OffsetDelete also run as that user. When no listener
 > names a principal, any client can delete committed offsets. When one does (SASL, or client
