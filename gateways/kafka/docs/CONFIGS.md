@@ -15,10 +15,23 @@ With the bridge off, these APIs answer `NOT_CONTROLLER` (41) and do not read or 
 
 When SASL is on, `CreateTopics`, `AlterConfigs` and `IncrementalAlterConfigs` require the
 `manage_topics` (or `manage_streams`) Iggy permission on the authenticated principal. A principal
-without it gets `TOPIC_AUTHORIZATION_FAILED` (29) for every topic or resource in the request, and
-Iggy is never called. Only a topic that the request names more than once gets `INVALID_REQUEST` (42)
-instead, because Kafka tests repeated names first. With SASL off, the request has no principal, and
-nothing is gated here. `DescribeConfigs` tests no permission of its own.
+without it gets `TOPIC_AUTHORIZATION_FAILED` (29) for every topic in the request, and Iggy is never
+called. Only a topic that the request names more than once gets `INVALID_REQUEST` (42) instead,
+because Kafka tests repeated names first. With SASL off, the request has no principal, and nothing
+is gated here. `DescribeConfigs` tests no permission of its own.
+
+An alter request can also name another resource. A principal without the permission then gets the
+code that Kafka uses for the type of the resource:
+
+| Resource type | Code |
+| --- | --- |
+| Topic | `TOPIC_AUTHORIZATION_FAILED` (29) |
+| Group | `GROUP_AUTHORIZATION_FAILED` (30) |
+| Broker, broker logger or client metrics | `CLUSTER_AUTHORIZATION_FAILED` (31) |
+| Any other type | `INVALID_REQUEST` (42) |
+
+A principal with the permission gets `INVALID_REQUEST` (42) for each of them but a topic, because
+the gateway alters only topics.
 
 ## The keys
 
@@ -415,7 +428,7 @@ Kafka orders these tests differently, see "Limitations".
 
 | Condition | Code | Notes |
 | --------- | ---- | ----- |
-| Caller lacks `manage_topics` (SASL on, both alter APIs) | `TOPIC_AUTHORIZATION_FAILED` (29) | Tested before the topic lookup. Every resource in the request but a repeated topic |
+| Caller lacks `manage_topics` (SASL on, both alter APIs) | `TOPIC_AUTHORIZATION_FAILED` (29) for a topic. "Authorization" lists the codes for the other resource types | Tested before the topic lookup. Every resource in the request but a repeated topic |
 | Resource type other than topic on an alter, or other than topic and broker on a describe | `INVALID_REQUEST` (42) | `only topic resources are supported`, or `only topic and broker resources are supported`. Other resources in the batch still run |
 | Topic name fails the same rules as CreateTopics | `INVALID_TOPIC_EXCEPTION` (17) | The message is the reason, and does not repeat the topic name |
 | Topic does not exist | `UNKNOWN_TOPIC_OR_PARTITION` (3) | Tested before the configuration keys, so a missing topic is not `INVALID_CONFIG` |
