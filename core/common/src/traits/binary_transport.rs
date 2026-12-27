@@ -17,15 +17,15 @@
 
 use crate::{
     ClientState, Credentials, DiagnosticEvent, Identifier, IggyError, NonZeroIggyDuration,
-    PartitionContext, Partitioning,
+    PartitionContext, Partitioning, PartitioningKind,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::{
-    DELETE_CONSUMER_OFFSET_CODE, POLL_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
-    SYNC_CONSUMER_GROUP_CODE,
+    DELETE_CONSUMER_OFFSET_CODE, POLL_MESSAGES_CODE, SEND_MESSAGES_CODE,
+    STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::requests::messages::{FetchMessagesRequest, PollMessagesRequest};
 use iggy_binary_protocol::requests::system::{BindSessionRequest, SessionIdentity};
@@ -228,6 +228,21 @@ pub trait BinaryTransport {
         payload: Bytes,
         context: PartitionContext,
     ) -> Result<Bytes, IggyError>;
+
+    /// The payload always names a partition. Return a definitive history refusal to the caller that computed it so it can select again with the current partition count.
+    #[doc(hidden)]
+    async fn send_messages_with_response(
+        &self,
+        payload: Bytes,
+        _partitioning: PartitioningKind,
+    ) -> Result<Bytes, IggyError>
+    where
+        Self: Sync,
+    {
+        self.send_raw_with_context(SEND_MESSAGES_CODE, payload, PartitionContext::default())
+            .await
+    }
+
     /// Send a non-replicated command `code` with an encoded `payload` to the
     /// replica `replica_id` and return its raw reply body.
     ///

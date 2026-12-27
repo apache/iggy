@@ -1633,13 +1633,9 @@ namespace Iggy {
          * exception of the callback ends the run, and `consumeMessages()` throws it. Its message
          * then stays uncounted under `CommitAfter::Processing`, so the next run reads it again.
          *
-         * The consumer retries a failed read by itself and does not throw it. An error that ends
-         * the run throws Iggy\Exception\ReadException: `HistoryUnavailable` (87) and six refusals
-         * in a row that a retry does not change, such as Unauthorized (41) or a missing partition,
-         * each of which stops its partition until `seek()`, and under `CommitPolicy::onRead()` an
-         * unknown outcome, which stops its partition until its operation is abandoned and the
-         * partition is sought. A blocked lane, a shut down client and any error while the client
-         * cannot reconnect by itself also end the run.
+         * The consumer retries temporary read failures. An error that ends the run throws Iggy\Exception\ReadException. `HistoryUnavailable` (87) or six consecutive refusals such as Unauthorized (41) or a missing partition stop the partition until `seek()`. A blocked lane, a shut down client or a failure to reconnect without the caller also ends the run.
+         *
+         * Under `CommitPolicy::onRead()`, if `revoked` is true or `lost` gives a range, call `consumeMessages()` again without abandoning or seeking. For a blocked partition, call `abandonOperation()`, then `seek()` and consume again. If a late binary reply already released the block, abandonment throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
          *
          * With `idle_timeout_micros`, a run that gets no message for that long ends and returns
          * the count of the messages it consumed, so a single-threaded worker regains control on an
@@ -4724,6 +4720,13 @@ namespace Iggy\Exception {
      */
     class GeoReadException extends \Iggy\Exception\IggyException {
         /**
+         * As `first_missing` of a `ReadException`.
+         *
+         * @var int|null
+         */
+        public readonly ?int $first_missing;
+
+        /**
          * As `is_lasting_refusal` of a `ReadException`.
          *
          * @var bool
@@ -4752,6 +4755,13 @@ namespace Iggy\Exception {
          * @var int|null
          */
         public readonly ?int $partition_id;
+
+        /**
+         * As `revoked` of a `ReadException`.
+         *
+         * @var bool
+         */
+        public readonly bool $revoked;
 
         /**
          * As `skip` of a `ReadException`.
@@ -4802,6 +4812,13 @@ namespace Iggy\Exception {
      */
     class ReadException extends \Iggy\Exception\IggyException {
         /**
+         * The first potentially missing offset when a partition left or stopped before recovery, or null if unknown.
+         *
+         * @var int|null
+         */
+        public readonly ?int $first_missing;
+
+        /**
          * Whether the reader stopped the partition after six refusals in a row that a retry does
          * not change, such as Unauthorized (41), or after one `TieredReadFailed` (96). A seek of the
          * partition reads it again.
@@ -4828,6 +4845,13 @@ namespace Iggy\Exception {
          * @var int|null
          */
         public readonly ?int $partition_id;
+
+        /**
+         * True if the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking, even if the partition has returned.
+         *
+         * @var bool
+         */
+        public readonly bool $revoked;
 
         /**
          * For a message that does not decode: the continuation after it. The reader reads the

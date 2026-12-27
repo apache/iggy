@@ -115,6 +115,14 @@ macro_rules! impl_binary_client {
                 self.driver.send_to_replica(code, payload, replica_id).await
             }
 
+            async fn send_messages_with_response(
+                &self,
+                payload: bytes::Bytes,
+                partitioning: iggy_common::PartitioningKind,
+            ) -> Result<bytes::Bytes, iggy_common::IggyError> {
+                self.driver.send_messages(payload, partitioning, None).await
+            }
+
             async fn send_offset_write_with_response(
                 &self,
                 code: u32,

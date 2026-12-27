@@ -27,7 +27,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::{ProducerCore, write_retry_pause};
 use crate::client_wrappers::client_wrapper::TopicIdentity;
-use crate::clients::producer_sharding::Destination;
+use crate::clients::producer_sharding::{BatchOrder, Destination};
 use crate::driver::ROUTE_IDLE_MAX;
 
 /// How many names [`LiveTopics`] holds before it drops the ones without a batch.
@@ -40,6 +40,7 @@ pub(super) struct TopicOrders(Mutex<LiveTopics>);
 
 struct LiveOrder {
     order: Weak<Destination>,
+    batches: Weak<BatchOrder>,
     /// Shared group id when two or more spellings (name and number) share this order.
     /// `None` while only one spelling uses this order, keeping single-spelling claims O(1).
     shared_group: Option<u64>,
@@ -53,8 +54,6 @@ struct SharedOrder {
     verified_at: Option<Instant>,
     /// Route cache incarnation-change epoch at the time of verification.
     incarnation_epoch: u64,
-    /// Only one sender rechecks the aliases. Cancelling it lets the next sender take over.
-    verification: Option<watch::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -63,6 +62,8 @@ struct LiveTopics {
     /// compared only with the names of other kinds.
     by_kinds: HashMap<(IdKind, IdKind), HashMap<Destination, LiveOrder>>,
     shared: HashMap<u64, SharedOrder>,
+    /// The sender drops after publishing the order or when the lookup is cancelled.
+    verifying: HashMap<Destination, watch::Receiver<()>>,
     len: usize,
     prune_at: usize,
     next_generation: u64,
@@ -73,9 +74,9 @@ struct LiveTopics {
 type Identities = HashMap<Destination, Option<TopicIdentity>>;
 
 enum Claim {
-    Order(Arc<Destination>),
+    Order(Arc<BatchOrder>),
     /// The names whose topics must be known first.
-    Ask(Vec<Destination>, Option<watch::Sender<()>>),
+    Ask(Vec<Destination>, watch::Sender<()>),
     Wait(watch::Receiver<()>),
 }
 
@@ -89,7 +90,7 @@ impl ProducerCore {
         &self,
         stream: &Arc<Identifier>,
         topic: &Arc<Identifier>,
-    ) -> Result<Arc<Destination>, IggyError> {
+    ) -> Result<Arc<BatchOrder>, IggyError> {
         let name = self.requested_topic(stream, topic).await?;
         if let Some(order) = self.topic_orders.claim_unshared(&name) {
             return Ok(order);
@@ -216,20 +217,17 @@ impl TopicOrders {
         self.live().order(name)
     }
 
-    fn expired_order(
-        &self,
-        name: &Destination,
-        incarnation_epoch: u64,
-    ) -> Option<Arc<Destination>> {
-        let live = self.live();
+    fn expired_order(&self, name: &Destination, incarnation_epoch: u64) -> Option<Arc<BatchOrder>> {
+        let mut live = self.live();
         let group = live.entry(name)?.shared_group?;
         let shared = live.shared.get(&group)?;
         if shared.incarnation_epoch != incarnation_epoch || shared.verified_at.is_none() {
             return None;
         }
-        let order = shared.order.upgrade();
+        let order = shared.order.upgrade()?;
+        let batches = live.hold(name, order);
         drop(live);
-        order
+        Some(batches)
     }
 
     /// Drops the cached verification of any shared order referencing `(stream, topic)` so the
@@ -252,16 +250,18 @@ impl TopicOrders {
     }
 
     /// O(1) fast path for a live order that is not shared with another spelling.
-    fn claim_unshared(&self, name: &Destination) -> Option<Arc<Destination>> {
-        let live = self.live();
-        let order = live
-            .by_kinds
-            .get(&kinds(name))
-            .and_then(|orders| orders.get(name))
-            .filter(|entry| entry.shared_group.is_none())
-            .and_then(|entry| entry.order.upgrade());
+    fn claim_unshared(&self, name: &Destination) -> Option<Arc<BatchOrder>> {
+        let mut live = self.live();
+        let entry = live
+            .entry(name)
+            .filter(|entry| entry.shared_group.is_none())?;
+        if let Some(batches) = entry.batches.upgrade() {
+            return Some(batches);
+        }
+        let order = entry.order.upgrade()?;
+        let batches = live.hold(name, order);
         drop(live);
-        order
+        Some(batches)
     }
 
     /// The order of `name`, once `identities` tells every name apart that could mean its topic.
@@ -300,7 +300,7 @@ impl TopicOrders {
             if own.is_none() {
                 ask.push(name.clone());
             }
-            return Claim::Ask(ask, None);
+            return live.ask(ask);
         }
         let (order, shared_group) = if let Some((order, other, identity)) = same_topic {
             let group_id = live.share_order(&order, &other, name, identity, incarnation_epoch);
@@ -314,8 +314,9 @@ impl TopicOrders {
             (Arc::new(fresh), None)
         };
         live.insert(name.clone(), &order, shared_group);
+        let batches = live.hold(name, order);
         drop(live);
-        Claim::Order(order)
+        Claim::Order(batches)
     }
 
     fn live(&self) -> MutexGuard<'_, LiveTopics> {
@@ -329,6 +330,30 @@ enum ExistingCheck {
 }
 
 impl LiveTopics {
+    fn hold(&mut self, name: &Destination, order: Arc<Destination>) -> Arc<BatchOrder> {
+        let entry = self.entry_mut(name);
+        if let Some(batches) = entry.as_ref().and_then(|entry| entry.batches.upgrade()) {
+            return batches;
+        }
+        let batches = Arc::new(BatchOrder::new(order));
+        if let Some(entry) = entry {
+            entry.batches = Arc::downgrade(&batches);
+        }
+        batches
+    }
+
+    fn ask(&mut self, names: Vec<Destination>) -> Claim {
+        // Wait for an overlapping claim to publish its order. Its raw answers may predate this claim, so only a new lookup can settle names that remain undecided.
+        self.verifying.retain(|_, pending| !pending.is_closed());
+        if let Some(pending) = names.iter().find_map(|name| self.verifying.get(name)) {
+            return Claim::Wait(pending.clone());
+        }
+        let (verifier, pending) = watch::channel(());
+        self.verifying
+            .extend(names.iter().cloned().map(|name| (name, pending.clone())));
+        Claim::Ask(names, verifier)
+    }
+
     fn check_existing(
         &mut self,
         name: &Destination,
@@ -343,7 +368,7 @@ impl LiveTopics {
             return ExistingCheck::Proceed(None);
         };
         let Some(group_id) = shared_group else {
-            return ExistingCheck::Resolved(Claim::Order(order));
+            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
         };
         let alias = self
             .shared
@@ -363,7 +388,7 @@ impl LiveTopics {
                 entry.shared_group = None;
             }
             let _: Option<SharedOrder> = self.shared.remove(&group_id);
-            return ExistingCheck::Resolved(Claim::Order(order));
+            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
         };
         let cached_valid = self.shared.get(&group_id).is_some_and(|shared| {
             shared.incarnation_epoch == incarnation_epoch
@@ -372,23 +397,14 @@ impl LiveTopics {
                     .is_some_and(|verified_at| verified_at.elapsed() < ROUTE_IDLE_MAX)
         });
         if cached_valid {
-            return ExistingCheck::Resolved(Claim::Order(order));
+            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
         }
-        if (own.is_none() || !identities.contains_key(&alias))
-            && let Some(shared) = self.shared.get_mut(&group_id)
-        {
-            if let Some(pending) = &shared.verification
-                && !pending.is_closed()
-            {
-                return ExistingCheck::Resolved(Claim::Wait(pending.clone()));
-            }
-            let (verifier, pending) = watch::channel(());
-            shared.verification = Some(pending);
+        if own.is_none() || !identities.contains_key(&alias) {
             let names = [alias, name.clone()]
                 .into_iter()
                 .filter(|member| !identities.contains_key(member))
                 .collect();
-            return ExistingCheck::Resolved(Claim::Ask(names, Some(verifier)));
+            return ExistingCheck::Resolved(self.ask(names));
         }
         if let Some(Some(identity)) = own
             && identities.get(&alias) == Some(&Some(identity))
@@ -398,11 +414,16 @@ impl LiveTopics {
                 shared.verified_at = Some(Instant::now());
                 shared.incarnation_epoch = incarnation_epoch;
             }
-            return ExistingCheck::Resolved(Claim::Order(order));
+            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
         }
+        // A queued request still uses the original spelling, which can resolve to the new topic by the time the worker sends it.
+        let active = self.entry(name).and_then(|entry| entry.batches.upgrade());
         if let Some(shared) = self.shared.get_mut(&group_id) {
-            shared.members.retain(|member| member != name);
             shared.verified_at = None;
+            if let Some(batches) = active {
+                return ExistingCheck::Resolved(Claim::Wait(batches.drained()));
+            }
+            shared.members.retain(|member| member != name);
         }
         ExistingCheck::Proceed(Some(order))
     }
@@ -457,7 +478,6 @@ impl LiveTopics {
                     identity,
                     verified_at: Some(Instant::now()),
                     incarnation_epoch,
-                    verification: None,
                 },
             );
             if let Some(other_entry) = self.entry_mut(other) {
@@ -481,6 +501,7 @@ impl LiveTopics {
             name,
             LiveOrder {
                 order: Arc::downgrade(order),
+                batches: Weak::new(),
                 shared_group,
             },
         );
@@ -536,7 +557,7 @@ mod tests {
 
     fn order(claim: Claim) -> Arc<Destination> {
         match claim {
-            Claim::Order(order) => order,
+            Claim::Order(order) => Arc::clone(&order.key),
             Claim::Ask(names, _) => panic!("asks for {names:?}"),
             Claim::Wait(_) => panic!("waiting for verification"),
         }
@@ -607,6 +628,29 @@ mod tests {
         assert_eq!(
             asked(orders.claim(&by_name, &Identities::new(), 0)),
             [by_number, by_name]
+        );
+    }
+
+    #[test]
+    fn given_overlapping_claims_when_the_first_lookup_ends_should_check_unresolved_names_again() {
+        let orders = TopicOrders::default();
+        let number = name(&numeric(1), &numeric(1));
+        let first = name(&numeric(1), &named("first"));
+        let second = name(&numeric(1), &named("second"));
+        let _live = order(orders.claim(&number, &Identities::new(), 0));
+        let lookup = orders.claim(&first, &Identities::new(), 0);
+        let Claim::Wait(pending) = orders.claim(&second, &Identities::new(), 0) else {
+            panic!("only one lookup of the numeric name may run at a time");
+        };
+        let identity = Some(TopicIdentity::Incarnation(7));
+        let answers = Identities::from([(number.clone(), identity), (first.clone(), identity)]);
+        let _shared = order(orders.claim(&first, &answers, 0));
+        drop(lookup);
+
+        assert!(pending.is_closed());
+        assert_eq!(
+            asked(orders.claim(&second, &Identities::new(), 0)),
+            [number, second]
         );
     }
 

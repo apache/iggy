@@ -126,6 +126,7 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     ///   and a seek after it drops the batch that follows the range. A new call goes on with
     ///   that batch. If the reader also stopped the partition, that call then ends with the
     ///   error that stopped it.
+    /// * `IggyError::FetchProgressUncertain` without a range also ends the run. [`ReadError::first_missing`] gives the first potentially missing offset when known. If [`ReadError::revoked`] is true, the assignment ended. Call `consume_messages` again without abandoning or seeking, even if the partition has returned. For a blocked partition, seek after a definitive late binary reply or `abandon_operation` releases the block. If abandonment returns `OperationNotRetained`, the block is already gone and the seek is still needed.
     /// * `IggyError::InvalidNumberEncoding`, `IggyError::CannotReadMessagePayload` or
     ///   `IggyError::InvalidMessagesCount` without a skip: A reply of the partition does not
     ///   decode, and the reader cannot name the message to skip. With

@@ -2610,62 +2610,11 @@ mod tests {
         }
     }
 
+    // Only the loaded extension can construct IggyException. RawCommandTest checks both topic methods and the invalid geo mode there.
     #[test]
-    fn given_negative_duration_when_building_options_should_refuse_before_sending() {
-        let negative = long(-1);
-
-        let created = topic_create_options(
-            1,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("geo"),
-            None,
-            None,
-            None,
-            None,
-            Some(&negative),
-            None,
-            None,
-            None,
-            None,
-        );
-        let updated = topic_update_options(
-            None,
-            None,
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&negative),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        assert!(created.is_err());
-        assert!(updated.is_err());
+    fn given_a_negative_php_integer_when_reading_an_unsigned_duration_should_reject_it() {
+        assert_eq!(integer_or_decimal::<u64>(&long(-1)), None);
+        assert_eq!(integer_or_decimal::<u64>(&long(0)), Some(0));
     }
 
     #[test]
@@ -2694,7 +2643,7 @@ mod tests {
             .to_patch()
             .expect_err("a mode cannot be reset");
         assert_eq!(reset, IggyError::OptionNotResettable("geo_mode".to_owned()));
-        assert!(update(Vec::new(), Some("tiered")).is_err());
+        assert!(GeoMode::from_str("tiered").is_err());
     }
 
     fn vectors(section: &str) -> Vec<Value> {

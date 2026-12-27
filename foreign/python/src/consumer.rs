@@ -249,18 +249,41 @@ impl IggyConsumer {
         future_into_py(py, async move { Ok(this) })
     }
 
-    /// Shuts the consumer down as `shutdown()` does, also when the block raised.
+    /// Shuts the consumer down. If the block raised, log any shutdown failure and propagate the original exception. Otherwise propagate the shutdown failure.
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[builtins.bool]", imports=("collections.abc")))]
     fn __aexit__<'py>(
         &self,
         py: Python<'py>,
-        _exc_type: &Bound<'_, PyAny>,
+        exc_type: &Bound<'_, PyAny>,
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let shutting_down = self.shutting_down(py)?;
+        let body_failed = !exc_type.is_none();
+        let shutting_down = self.shutting_down(py);
         future_into_py(py, async move {
-            shutting_down.await?;
+            let result = match shutting_down {
+                Ok(shutdown) => shutdown.await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                if !body_failed {
+                    return Err(error);
+                }
+                // Even a failing log handler must leave the exception from the block intact.
+                drop(attach_unless_exiting(|python| {
+                    let logger = python
+                        .import("logging")?
+                        .call_method1("getLogger", ("apache_iggy",))?;
+                    let _: Bound<'_, PyAny> = logger.call_method1(
+                        "error",
+                        (
+                            "Consumer shutdown failed while handling an exception: %s",
+                            error.value(python),
+                        ),
+                    )?;
+                    Ok(())
+                }));
+            }
             Ok(false)
         })
     }
@@ -300,8 +323,8 @@ impl IggyConsumer {
     /// `seek()`: `HistoryUnavailable` (87), six refusals in a row that a retry does not change,
     /// such as `Unauthorized` (41) or a missing partition, or an unknown outcome under
     /// `CommitPolicy.OnRead()`. For a stopped partition, `ReadError.partition_id` names it.
-    /// To resume it, abandon the operation of an unknown outcome, seek the partition and consume
-    /// again.
+    /// If `ReadError.revoked` is true or `ReadError.lost` gives a range, call `consume_messages()` again without abandoning or seeking.
+    /// For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a late binary reply already released the block, abandonment raises `PendingOperationError` with kind `not_retained`. Still call `seek()`.
     /// Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
     /// the callback.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]

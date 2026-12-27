@@ -174,6 +174,9 @@ pub struct ReadError {
     /// error.
     #[pyo3(get)]
     first_missing: Option<u64>,
+    /// True if the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking, even if the partition has returned.
+    #[pyo3(get)]
+    revoked: bool,
     record: Option<Bytes>,
     /// Whether the reader stopped the partition after six refusals in a row that a retry does
     /// not change, such as `Unauthorized` (41), or after one `TieredReadFailed` (96). A `seek()`
@@ -298,6 +301,7 @@ fn read_error_value(py: Python<'_>, error: RustReadError) -> PyClassInitializer<
         skip: error.skip,
         offset: error.offset,
         first_missing: error.first_missing,
+        revoked: error.revoked,
         record: error.record,
         is_lasting_refusal,
         lost: error.lost.map(RangeInclusive::into_inner),

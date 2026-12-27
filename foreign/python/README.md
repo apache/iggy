@@ -789,6 +789,10 @@ batch. Earlier versions gave this error a `skip` after the range. Code that
 handles `FetchProgressUncertain` with an abandon and a `seek()` must now check
 `lost` first and do neither for this error.
 
+If `ReadError.revoked` is true, the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking. `first_missing` gives the first potentially missing offset when known. For a blocked partition, call `abandon_operation()` and then `seek()`. If a late binary reply released the block first, abandonment raises `PendingOperationError` with kind `not_retained`. Still call `seek()`.
+
+An `async with` block calls `shutdown()` on exit. If both the block and shutdown fail, the consumer logs the shutdown failure and propagates the exception from the block. A shutdown failure alone propagates to the caller.
+
 ## Interpreter Exit
 
 Before the interpreter exits, shut the SDK down: await `shutdown()` on each

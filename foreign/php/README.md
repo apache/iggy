@@ -607,6 +607,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   comes after that batch. Earlier versions gave this error a `skip` after the range.
   Code that handles `FetchProgressUncertain` with `abandonOperation()` and a `seek()`
   must now check `lost` first and do neither for this error.
+- If `revoked` is true, the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking. `first_missing` gives the first potentially missing offset when known. For a blocked partition, call `abandonOperation()` and then `seek()`. If a late binary reply released the block first, abandonment throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
 - Call `close()` on a reader and `shutdown()` on a consumer before the script ends.
   Under `CommitPolicy::auto()`, they store the latest counted position first. Under
   `CommitPolicy::onRead()`, they move the offset back to the last delivered

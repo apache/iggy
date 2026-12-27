@@ -17,12 +17,12 @@
 
 use std::hash::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use iggy_common::{BinaryOperationLineage, SendTransforms, binary_operation_lineage};
 use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error};
 
@@ -165,6 +165,28 @@ impl Destination {
     }
 }
 
+/// Batches of one spelling share this handle. Other spellings share only the ordering key, so a rename can wait for just the batches that used the old name.
+#[derive(Debug)]
+pub(crate) struct BatchOrder {
+    pub(crate) key: Arc<Destination>,
+    drained: OnceLock<watch::Sender<()>>,
+}
+
+impl BatchOrder {
+    pub(crate) const fn new(key: Arc<Destination>) -> Self {
+        Self {
+            key,
+            drained: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn drained(&self) -> watch::Receiver<()> {
+        self.drained
+            .get_or_init(|| watch::Sender::new(()))
+            .subscribe()
+    }
+}
+
 fn with_length(identifier: Arc<Identifier>) -> Arc<Identifier> {
     match u8::try_from(identifier.value.len()) {
         Ok(length) if length != identifier.length => Arc::new(Identifier {
@@ -184,9 +206,8 @@ fn with_length(identifier: Arc<Identifier>) -> Arc<Identifier> {
 pub struct ShardMessageWithPermit {
     /// Routed send and destination metadata.
     pub inner: ShardMessage,
-    /// The topic whose batches this one keeps its order with. Batches that name one topic by
-    /// number and by name share it.
-    topic_order: Arc<Destination>,
+    /// Keeps this spelling active until the worker finishes the batch.
+    topic_order: Arc<BatchOrder>,
     /// What an earlier write did to the messages, `None` before the first.
     transforms: Option<SendTransforms>,
     /// How many writes of the batch found their partition gone.
@@ -212,12 +233,12 @@ impl ShardMessageWithPermit {
             Arc::clone(&msg.stream),
             Arc::clone(&msg.topic),
         ));
-        Self::in_order_of(topic_order, msg, bytes_permit)
+        Self::in_order_of(Arc::new(BatchOrder::new(topic_order)), msg, bytes_permit)
     }
 
     /// [`Self::new`] for a batch that keeps its order with the batches of `topic_order`.
     pub(crate) fn in_order_of(
-        topic_order: Arc<Destination>,
+        topic_order: Arc<BatchOrder>,
         msg: ShardMessage,
         bytes_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
@@ -239,7 +260,7 @@ impl ShardMessageWithPermit {
     fn shares_request_with(&self, next: &Self) -> bool {
         self.lineage == next.lineage
             && self.transforms == next.transforms
-            && self.topic_order == next.topic_order
+            && self.topic_order.key == next.topic_order.key
             && Shard::same_destination(&self.inner, &next.inner)
     }
 
@@ -501,7 +522,7 @@ mod tests {
         let budget = Arc::new(Semaphore::new(10_000));
         let first = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
         let mut next = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
-        Arc::make_mut(&mut next.topic_order).generation = 1;
+        Arc::make_mut(&mut Arc::get_mut(&mut next.topic_order).unwrap().key).generation = 1;
         let batches = Shard::merge_batches(&mut vec![first, next]);
         assert_eq!(batches.len(), 2);
     }

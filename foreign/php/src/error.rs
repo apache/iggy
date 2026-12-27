@@ -128,6 +128,8 @@ impl PendingOperationException {
 #[derive(Default)]
 pub struct ReadException {
     partition_id: Option<u32>,
+    revoked: bool,
+    first_missing: Option<u64>,
     skip: Option<PollingStrategy>,
     lasting_refusal: bool,
     lost: Option<(u64, u64)>,
@@ -139,6 +141,18 @@ impl ReadException {
     #[php(getter, change_case = "snake_case")]
     pub const fn partition_id(&self) -> Option<u32> {
         self.partition_id
+    }
+
+    /// True if the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking, even if the partition has returned.
+    #[php(getter)]
+    pub const fn revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// The first potentially missing offset when a partition left or stopped before recovery, or null if unknown.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn first_missing(&self) -> Option<u64> {
+        self.first_missing
     }
 
     /// For a message that does not decode: the continuation after it. The reader reads the
@@ -173,6 +187,8 @@ impl From<&ReadError> for ReadException {
     fn from(error: &ReadError) -> Self {
         Self {
             partition_id: error.partition_id,
+            revoked: error.revoked,
+            first_missing: error.first_missing,
             skip: error.skip.map(PollingStrategy::from),
             lasting_refusal: error.is_lasting_refusal(),
             lost: error.lost.as_ref().map(|lost| (*lost.start(), *lost.end())),
@@ -216,6 +232,18 @@ impl GeoReadException {
     #[php(getter, change_case = "snake_case")]
     pub const fn partition_id(&self) -> Option<u32> {
         self.read.partition_id()
+    }
+
+    /// As `revoked` of a `ReadException`.
+    #[php(getter)]
+    pub const fn revoked(&self) -> bool {
+        self.read.revoked()
+    }
+
+    /// As `first_missing` of a `ReadException`.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn first_missing(&self) -> Option<u64> {
+        self.read.first_missing()
     }
 
     /// As `skip` of a `ReadException`.
@@ -646,6 +674,17 @@ mod tests {
             PhpExceptionKind::Base
         ));
         assert!(PendingOperationException::from_error(&error).is_none());
+    }
+
+    #[test]
+    fn given_a_revoked_read_when_mapping_the_error_should_expose_the_first_missing_offset() {
+        let mut read = ReadError::new(Some(7), IggyError::FetchProgressUncertain(42));
+        read.revoked = true;
+        read.first_missing = Some(0);
+        let exception = ReadException::from(&read);
+        assert!(exception.revoked());
+        assert_eq!(exception.first_missing(), Some(0));
+        assert_eq!(exception.lost(), None);
     }
 
     #[test]

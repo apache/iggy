@@ -160,7 +160,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             let seq = self.routed;
             self.routed += 1;
             self.queued += 1;
-            let topic = Arc::clone(&batch.topic_order);
+            let topic = Arc::clone(&batch.topic_order.key);
             let idle_refusals = &mut self.idle_refusals;
             self.topics
                 .entry(Arc::clone(&topic))

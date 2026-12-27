@@ -4660,10 +4660,10 @@ class IggyConsumer:
         """
     def __aenter__(self) -> collections.abc.Awaitable[IggyConsumer]: ...
     def __aexit__(
-        self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
+        self, exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]:
         r"""
-        Shuts the consumer down as `shutdown()` does, also when the block raised.
+        Shuts the consumer down. If the block raised, log any shutdown failure and propagate the original exception. Otherwise propagate the shutdown failure.
         """
     def iter_messages(self) -> collections.abc.AsyncIterator[ReceiveMessage]:
         r"""
@@ -4702,8 +4702,8 @@ class IggyConsumer:
         `seek()`: `HistoryUnavailable` (87), six refusals in a row that a retry does not change,
         such as `Unauthorized` (41) or a missing partition, or an unknown outcome under
         `CommitPolicy.OnRead()`. For a stopped partition, `ReadError.partition_id` names it.
-        To resume it, abandon the operation of an unknown outcome, seek the partition and consume
-        again.
+        If `ReadError.revoked` is true or `ReadError.lost` gives a range, call `consume_messages()` again without abandoning or seeking.
+        For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a late binary reply already released the block, abandonment raises `PendingOperationError` with kind `not_retained`. Still call `seek()`.
         Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
         the callback.
         """
@@ -7020,6 +7020,11 @@ class ReadError(IggyError):
         For an unresolved `OnRead` read whose partition left or stopped before a later read could
         bound the gap: the first offset that may be missing. `None` when unknown or for any other
         error.
+        """
+    @property
+    def revoked(self) -> builtins.bool:
+        r"""
+        True if the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking, even if the partition has returned.
         """
     @property
     def is_lasting_refusal(self) -> builtins.bool:

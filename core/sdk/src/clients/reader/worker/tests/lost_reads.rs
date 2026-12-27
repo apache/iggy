@@ -55,6 +55,7 @@ async fn given_an_unseen_reassignment_when_a_store_detects_progress_should_resum
     progress.observe_initial_stored(0, None);
     let old = worker.generation(0);
     let checkpoint = Checkpoint::stamped(0, 4, EARLIER_OWNER, Some(progress.stamp(old)));
+    progress.remember_undecoded(Checkpoint::new(0, 5, EARLIER_OWNER));
     cluster.install_owner(NEW_OWNER);
     cluster.script(
         &endpoint(PRIMARY),
@@ -71,6 +72,7 @@ async fn given_an_unseen_reassignment_when_a_store_detects_progress_should_resum
         Err(IggyError::ConsumerGroupPartitionNotOwned(..))
     ));
     assert_ne!(progress.generation(0), Some(old));
+    assert!(progress.undecoded(0).is_none());
     worker.apply_seeks();
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
     assert_eq!(Some(worker.generation(0)), progress.generation(0));
@@ -117,6 +119,61 @@ async fn given_a_trimmed_next_read_when_the_owner_changes_should_allow_an_earlie
             allowed,
             "stored {stored}"
         );
+    }
+}
+
+#[tokio::test]
+async fn given_a_committed_batch_held_for_catch_up_when_the_session_changes_should_rewind_on_close()
+{
+    for fetch in [true, false] {
+        let (client, cluster) = connect_to_one_replica().await;
+        let (mut worker, mut receiver) =
+            worker_of(builder_on(client, group()).options(PollOptions {
+                count: 2,
+                commit: CommitPolicy::OnRead,
+                ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+            }));
+        read_under_the_earlier_owner(&mut worker);
+        let _: Vec<PolledMessages> = next_batches(&mut receiver);
+        lose_the_next_read(&mut worker);
+        let read = worker.position(0);
+        let completed = if fetch {
+            let mut section = served(0, &[7, 8], 9);
+            section.0.context = EARLIER_OWNER;
+            reply(
+                &worker,
+                2,
+                vec![(0, read, worker.generation(0))],
+                Ok(sections(&[section])),
+            )
+        } else {
+            let batch =
+                PolledMessages::new(EARLIER_OWNER, 0, 8, 2, vec![message_at(7), message_at(8)]);
+            polled(&worker, FetchKind::Alone, read, 0, Ok(batch))
+        };
+        worker.complete(completed);
+        assert_eq!(worker.catching_up(0), Some(8));
+        assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(0, &[], NEW_OWNER)],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            [lookup_answer(0, Some(8))],
+        );
+
+        worker
+            .shared
+            .progress
+            .rewind(Vec::new(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(stored_offsets(&cluster), [4], "fetch={fetch}");
+        assert_eq!(stored_owners(&cluster), [NEW_OWNER.owner_generation]);
     }
 }
 

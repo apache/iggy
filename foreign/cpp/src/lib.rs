@@ -528,6 +528,11 @@ mod ffi {
         /// The first and last offset of those messages.
         lost_first: u64,
         lost_last: u64,
+        /// True for an unresolved read from an assignment that ended.
+        revoked: bool,
+        /// The first potentially missing offset, when known.
+        has_first_missing: bool,
+        first_missing: u64,
         /// True when the reader stopped the partition after refusals in a row
         /// that a retry does not change. Only a `seek` reads it again.
         lasting_refusal: bool,
@@ -2300,8 +2305,7 @@ mod ffi {
             continuation: &Continuation,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        /// Stops the consumer and stores as its commit policy says, as a
-        /// reader does. A second call does nothing.
+        /// Stops the consumer. With Auto, returns an error if storing the final counted offsets fails or times out. A second call does nothing.
         fn close(self: &Consumer, error_info: &mut ErrorInfo) -> Result<()>;
 
         /// Builds and initializes a member of the consumer group `name` that

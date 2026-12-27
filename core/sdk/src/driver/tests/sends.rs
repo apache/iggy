@@ -142,6 +142,69 @@ async fn given_balanced_send_when_partition_disappears_should_refresh_count_and_
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_balanced_send_when_history_changes_twice_should_reselect_only_once() {
+    let fixture = Fixture::new().await;
+    fixture.cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        [Answer::Body(topic_body(1)), Answer::Body(topic_body(2))],
+    );
+    fixture.script_sends(repeat_n(Answer::Refuse(IggyError::HistoryUnavailable), 2));
+    let client = TcpClient::from_links(fixture.driver.links);
+    let mut messages = [IggyMessage::from_str("payload").unwrap()];
+    let result = client
+        .send_messages(
+            &fixture.stream_id,
+            &fixture.topic_id,
+            &Partitioning::balanced(),
+            &mut messages,
+        )
+        .await;
+
+    assert_eq!(result.unwrap_err(), IggyError::HistoryUnavailable);
+    let sends = fixture.cluster.received(SEND_MESSAGES_CODE);
+    assert_eq!(sends.iter().map(sent_partition).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(fixture.cluster.count(GET_TOPIC_CODE), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_keyed_send_when_history_changes_should_keep_the_original_operation() {
+    let fixture = Fixture::new().await;
+    fixture
+        .cluster
+        .script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(4))]);
+    fixture.script_sends([
+        Answer::Refuse(IggyError::TransientNotCommitted),
+        Answer::Refuse(IggyError::HistoryUnavailable),
+    ]);
+    let client = TcpClient::from_links(fixture.driver.links);
+    let mut messages = [IggyMessage::from_str("payload").unwrap()];
+    let result = client
+        .send_messages(
+            &fixture.stream_id,
+            &fixture.topic_id,
+            &Partitioning::messages_key_str("abc").unwrap(),
+            &mut messages,
+        )
+        .await;
+
+    let sends = fixture.cluster.received(SEND_MESSAGES_CODE);
+    assert_eq!(sends.len(), 2);
+    let operation = sends[0].header.request;
+    assert_eq!(
+        result.unwrap_err(),
+        IggyError::OperationUncertain(operation)
+    );
+    assert!(client.retains_operation(operation));
+    assert_eq!(sends[0].body, sends[1].body);
+    assert_eq!(
+        bytemuck::bytes_of(&sends[0].header),
+        bytemuck::bytes_of(&sends[1].header)
+    );
+    assert_eq!(fixture.cluster.count(GET_TOPIC_CODE), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_explicit_or_uncertain_send_when_partition_is_missing_should_never_choose_another() {
     for uncertain in [false, true] {
         let f = Fixture::new().await;

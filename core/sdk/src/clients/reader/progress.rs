@@ -436,6 +436,7 @@ impl Progress {
             .insert(partition, OwnershipRecord::confirmed(stored));
         let _: bool = generations.unverified_owners.remove(&partition);
         drop(generations);
+        self.forget_undecoded(partition);
         if let Some(mut owners) = self.owners.get_mut(&partition) {
             owners.verified = None;
         }

@@ -106,7 +106,7 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
 
     /// [`target_partition`](Self::target_partition) for a batch whose partition was picked with a
     /// partition count that is out of date, after
-    /// [`send_to_partition`](Self::send_to_partition) found a partition of the topic missing. A
+    /// [`send_to_partition`](Self::send_to_partition) found a missing partition or a new history. A
     /// backend that caches the count must read it again. The default asks
     /// [`target_partition`](Self::target_partition).
     ///
@@ -449,12 +449,19 @@ impl ProducerCore {
             chunk.selected.is_some() || partitioning.kind == PartitioningKind::PartitionId;
         loop {
             match self
-                .send_idempotent_to(idempotence, stream, topic, partition_id, chunk, messages)
+                .send_idempotent_to(
+                    idempotence,
+                    stream,
+                    topic,
+                    (partitioning, partition_id),
+                    chunk,
+                    messages,
+                )
                 .await
             {
-                // As for a plain send, only a missing partition permits one
-                // fresh selection.
-                Err(IggyError::PartitionNotFound(..)) if !refreshed && !self.retries_ended() => {
+                Err(IggyError::PartitionNotFound(..) | IggyError::HistoryUnavailable)
+                    if !refreshed && !chunk.uncertain && !self.retries_ended() =>
+                {
                     refreshed = true;
                     partition_id = self
                         .select_partition(stream, topic, partitioning, true)
@@ -476,12 +483,11 @@ impl ProducerCore {
         idempotence: &Idempotence,
         stream: &Identifier,
         topic: &Identifier,
-        partition_id: u32,
+        (original, partition_id): (&Partitioning, u32),
         chunk_attempts: &mut ChunkAttempts,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         let count = u32::try_from(messages.len()).map_err(|_| IggyError::InvalidMessagesCount)?;
-        let explicit = Partitioning::partition_id(partition_id);
         let topic_producer = idempotence.topic_producer(stream, topic);
         let lock = topic_producer.sequence(partition_id);
         // The chunk before this one can come from another worker, and at the shutdown each
@@ -500,10 +506,11 @@ impl ProducerCore {
         let mut resends = 0;
         let mut retry = 0;
         let mut warned = false;
+        let mut partitioning = BinarySendPartitioning::new(original)
+            .with_selected(partition_id)
+            .with_transforms(chunk_attempts.transforms);
         loop {
-            let mut partitioning = BinarySendPartitioning::new(&explicit)
-                .with_producer(chunk.producer())
-                .with_transforms(chunk_attempts.transforms);
+            partitioning = partitioning.with_producer(chunk.producer());
             let sent = self
                 .try_send_messages(stream, topic, &mut partitioning, messages)
                 .await;
@@ -988,9 +995,10 @@ impl ProducerCore {
                     Ok(response)
                 }
                 // The worker orders the batch in the partition that replaces this one.
-                Err(error @ IggyError::PartitionNotFound(..))
+                Err(error @ (IggyError::PartitionNotFound(..) | IggyError::HistoryUnavailable))
                     if selected.is_some()
                         && part.kind != PartitioningKind::PartitionId
+                        && !attempts.uncertain
                         && !self.retries_ended() =>
                 {
                     self.topic_orders.invalidate(stream, topic);
@@ -2333,66 +2341,6 @@ mod tests {
         );
         assert_eq!(failure.messages.len(), 1);
         assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_missing_chosen_partition_when_sending_should_refresh_and_reselect_once() {
-        for succeeds in [true, false] {
-            let (cluster, producer) = connected_producer().await;
-            cluster
-                .route
-                .lock()
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .partitions_count = 2;
-            cluster.script(
-                &endpoint(0),
-                GET_TOPIC_CODE,
-                [Answer::Body(topic_body(1)), Answer::Body(topic_body(2))],
-            );
-            let missing = IggyError::PartitionNotFound(
-                0,
-                Identifier::numeric(1).unwrap(),
-                Identifier::numeric(1).unwrap(),
-            );
-            cluster.script(
-                &endpoint(0),
-                SEND_MESSAGES_CODE,
-                [
-                    Answer::Refuse(missing.clone()),
-                    if succeeds {
-                        confirmation_on(1, 0)
-                    } else {
-                        Answer::Refuse(missing)
-                    },
-                ],
-            );
-
-            let result = producer
-                .send_with_partitioning(
-                    vec![message(b"new")],
-                    Some(Arc::new(Partitioning::balanced())),
-                )
-                .await;
-
-            assert_eq!(result.is_ok(), succeeds, "{result:?}");
-            if let Err(IggyError::ProducerSendFailed { cause, .. }) = result {
-                assert!(matches!(*cause, IggyError::PartitionNotFound(..)));
-            }
-            assert_eq!(cluster.count(GET_TOPIC_CODE), 2);
-            let sends = cluster.received(SEND_MESSAGES_CODE);
-            assert_eq!(sends.len(), 2);
-            assert_eq!(
-                sent_partition(&sends[0].body),
-                WirePartitioning::PartitionId(0)
-            );
-            assert_eq!(
-                sent_partition(&sends[1].body),
-                WirePartitioning::PartitionId(1)
-            );
-            assert_ne!(sends[0].header.request, sends[1].header.request);
-        }
     }
 
     fn sent_partition(body: &[u8]) -> WirePartitioning {

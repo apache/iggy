@@ -87,6 +87,12 @@ pub struct SessionEpoch {
     pub(crate) lineage: u64,
 }
 
+/// Whether logout ended an owed sign-in or needs a request in the captured session.
+pub enum SignOut {
+    SignedOutLocally,
+    Started(SessionEpoch),
+}
+
 /// An active in-flight `LogoutUser` sequence scoped to a caller lineage.
 #[derive(Debug, Clone, Copy)]
 struct ActiveSignOut {
@@ -349,14 +355,30 @@ impl SessionOwner {
         ))
     }
 
-    pub(crate) fn begin_sign_out(&self, lineage: u64) {
-        let Ok(_session) = self.session() else {
-            return;
-        };
-        if self.epoch().lineage != lineage {
-            return;
+    /// Decide whether to sign out locally under the same lock that prevents a reset from scheduling another sign-in.
+    pub(crate) fn begin_sign_out(
+        &self,
+        lineage: u64,
+        on_signed_out: impl FnOnce(),
+    ) -> Result<SignOut, IggyError> {
+        let mut session = self.session()?;
+        let epoch = self.epoch();
+        if epoch.lineage != lineage {
+            return Err(IggyError::Unauthenticated);
         }
         let mut sign_in = self.sign_in();
+        if !epoch.bound && epoch.sign_in_owed {
+            sign_in.remembered = None;
+            sign_in.signing_out = None;
+            sign_in.signed_out = !sign_in.blocked;
+            let blocked = sign_in.blocked;
+            drop(sign_in);
+            self.replace(&mut session, false, !blocked);
+            if !blocked {
+                on_signed_out();
+            }
+            return Ok(SignOut::SignedOutLocally);
+        }
         sign_in.signing_out = match sign_in.signing_out {
             Some(ActiveSignOut {
                 lineage: active,
@@ -370,31 +392,8 @@ impl SessionOwner {
                 in_flight: 1,
             }),
         };
-    }
-
-    /// Ends an owed automatic sign-in locally when a logout starts while no
-    /// session is bound on the server. Returns `true` when the logout was
-    /// satisfied locally without sending a request.
-    pub(crate) fn end_unbound_sign_out(&self, lineage: u64, on_signed_out: impl FnOnce()) -> bool {
-        let Ok(mut session) = self.session() else {
-            return false;
-        };
-        let epoch = self.epoch();
-        if epoch.lineage != lineage || epoch.bound || !epoch.sign_in_owed {
-            return false;
-        }
-        let blocked = {
-            let mut sign_in = self.sign_in();
-            sign_in.remembered = None;
-            sign_in.signing_out = None;
-            sign_in.signed_out = !sign_in.blocked;
-            sign_in.blocked
-        };
-        self.replace(&mut session, false, !blocked);
-        if !blocked {
-            on_signed_out();
-        }
-        true
+        drop(sign_in);
+        Ok(SignOut::Started(epoch))
     }
 
     /// Completes or cancels an in-flight logout attempt. When `uncertain` is
@@ -1326,7 +1325,10 @@ mod tests {
     fn given_finish_sign_out_on_stale_lineage_when_checked_should_not_wedge_sign_in_target() {
         let owner = owner_with_auto_login("alice", "pass");
         let lineage = owner.epoch().lineage;
-        owner.begin_sign_out(lineage);
+        assert!(matches!(
+            owner.begin_sign_out(lineage, || {}),
+            Ok(SignOut::Started(_))
+        ));
         assert!(owner.sign_in_target().is_none());
 
         // Move lineage while logout is finishing (e.g. concurrent reset).
@@ -1342,14 +1344,16 @@ mod tests {
         let owner = owner_with_auto_login("alice", "pass");
         owner.bind(BOUND_SESSION).unwrap();
         owner.remember(user_password("alice", "pass"), SESSION_USER_ID);
-        let fence = owner.fence();
-        let _: Option<u64> = owner.reset_if_fence(fence, true).unwrap();
+        let started = owner.epoch();
+        let _: Option<u64> = owner.reset_if_fence(started.fence, true).unwrap();
         assert!(owner.epoch().sign_in_owed);
         assert!(!owner.epoch().bound);
 
-        let lineage = owner.epoch().lineage;
         let mut published = false;
-        assert!(owner.end_unbound_sign_out(lineage, || published = true));
+        assert!(matches!(
+            owner.begin_sign_out(started.lineage, || published = true),
+            Ok(SignOut::SignedOutLocally)
+        ));
         assert!(published);
         assert!(!owner.epoch().sign_in_owed);
         assert!(owner.sign_in_target().is_none());

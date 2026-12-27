@@ -249,3 +249,129 @@ async fn given_an_idempotent_producer_at_epoch_max_when_its_id_is_cleared_before
     assert_eq!(sent[1].epoch(), 0);
     assert_eq!(sent[1].base_sequence(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_missing_chosen_partition_when_sending_should_refresh_and_reselect_once() {
+    for succeeds in [true, false] {
+        let (cluster, producer) = connected_producer().await;
+        cluster
+            .route
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .partitions_count = 2;
+        cluster.script(
+            &endpoint(0),
+            GET_TOPIC_CODE,
+            [Answer::Body(topic_body(1)), Answer::Body(topic_body(2))],
+        );
+        let missing = IggyError::PartitionNotFound(
+            0,
+            Identifier::numeric(1).unwrap(),
+            Identifier::numeric(1).unwrap(),
+        );
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                Answer::Refuse(missing.clone()),
+                if succeeds {
+                    confirmation_on(1, 0)
+                } else {
+                    Answer::Refuse(missing)
+                },
+            ],
+        );
+
+        let result = producer
+            .send_with_partitioning(
+                vec![message(b"new")],
+                Some(Arc::new(Partitioning::balanced())),
+            )
+            .await;
+
+        assert_eq!(result.is_ok(), succeeds, "{result:?}");
+        if let Err(IggyError::ProducerSendFailed { cause, .. }) = result {
+            assert!(matches!(*cause, IggyError::PartitionNotFound(..)));
+        }
+        assert_eq!(cluster.count(GET_TOPIC_CODE), 2);
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        assert_eq!(sends.len(), 2);
+        assert_eq!(
+            sent_partition(&sends[0].body),
+            WirePartitioning::PartitionId(0)
+        );
+        assert_eq!(
+            sent_partition(&sends[1].body),
+            WirePartitioning::PartitionId(1)
+        );
+        assert_ne!(sends[0].header.request, sends[1].header.request);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_explicit_idempotent_send_when_history_changes_should_retry_the_same_partition() {
+    let (cluster, plain) = connected_producer().await;
+    let sender = idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(3));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [
+            Answer::Refuse(IggyError::HistoryUnavailable),
+            confirmation_on(3, 0),
+        ],
+    );
+
+    sender.send(vec![message(b"one")]).await.unwrap();
+
+    let sends = cluster.received(SEND_MESSAGES_CODE);
+    assert_eq!(sends.len(), 2);
+    assert_eq!(
+        sent_partition(&sends[0].body),
+        WirePartitioning::PartitionId(3)
+    );
+    assert!(sent_producer(&sends[0].body).is_some());
+    assert_eq!(sends[0].body, sends[1].body);
+    assert_ne!(sends[0].header.request, sends[1].header.request);
+    assert_eq!(cluster.count(GET_TOPIC_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_idempotent_keyed_send_when_history_changes_should_not_repartition() {
+    let (cluster, plain) = connected_producer().await;
+    let sender = idempotent_producer(
+        plain.core.client.clone(),
+        Partitioning::messages_key_str("abc").unwrap(),
+    );
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        [Answer::Body(topic_body(4)), Answer::Body(topic_body(8))],
+    );
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [
+            Answer::Silence,
+            Answer::Refuse(IggyError::HistoryUnavailable),
+        ],
+    );
+
+    let Err(IggyError::ProducerSendFailed {
+        cause, uncertain, ..
+    }) = sender.send(vec![message(b"one")]).await
+    else {
+        panic!("a new history cannot prove the previous send");
+    };
+    assert_eq!(*cause, IggyError::TransientNotCommitted);
+    assert_eq!(uncertain, 1);
+    assert_eq!(cluster.count(GET_TOPIC_CODE), 1);
+    let sends = cluster.received(SEND_MESSAGES_CODE);
+    assert_eq!(sends.len(), 2);
+    assert_eq!(
+        sent_partition(&sends[0].body),
+        WirePartitioning::PartitionId(3)
+    );
+    assert_eq!(sends[0].body, sends[1].body);
+}

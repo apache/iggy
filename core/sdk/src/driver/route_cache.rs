@@ -148,6 +148,23 @@ impl RouteCache {
         topic_id: &Identifier,
         details: &iggy_common::TopicDetails,
     ) {
+        // A retry can select a different partition whose cached route also belongs to the deleted topic.
+        if let Some(routes) = self
+            .streams
+            .get_mut(stream_id)
+            .and_then(|topics| topics.get_mut(topic_id))
+        {
+            for partition in &details.partitions {
+                if let Some(entry) = routes.get_mut(&partition.id)
+                    && partition.context.incarnation != 0
+                    && entry.cached.route.incarnation != partition.context.incarnation
+                    && entry.cached.route.metadata_op <= partition.context.metadata_op
+                {
+                    entry.stale = true;
+                    entry.ask_first = None;
+                }
+            }
+        }
         for partition in &details.partitions {
             let context = partition.context;
             let Some(aliases) = self.incarnation_spellings.get(&context.incarnation) else {

@@ -142,6 +142,8 @@ the sign-in of a `connect()` call is refused, that call returns the refusal.
 Recovery uses the caller's last explicit sign-in, or configured automatic
 credentials only if the caller never signed in. Logout disables automatic sign-in.
 
+If `logout_user()` returns `TransientNotCommitted` after losing the reply, the server may already have ended the session. TCP, WebSocket and QUIC sign out locally and require an explicit login. HTTP keeps the access token, which the server may already have revoked.
+
 HTTP 503 `relay_refused` uses the configured HTTP retry policy, regardless of
 its body code. Rust's HTTP retry schedule does not use the server's `Retry-After`
 header. This retry support does not provide retained-operation recovery.

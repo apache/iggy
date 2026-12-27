@@ -87,6 +87,8 @@ Of course, you can provide the message headers, custom binary serialization etc.
 
 Besides `send()`, the producer also offers `send_one(message)`, `send_with_partitioning(messages, partitioning)` to override the partitioning per call, and `send_to(stream, topic, messages, partitioning)` to target a different stream and topic.
 
+On TCP, WebSocket and QUIC, a definitive `HistoryUnavailable` (87) or `PartitionNotFound` (3007) refusal makes the producer refresh the partition count and choose again for a keyed or balanced batch. An explicit partition ID stays fixed. A batch that may already have committed never moves to another partition.
+
 ### Background producer configuration
 
 The `background` mode buffers messages and sends them from shard workers, trading latency for throughput and backpressure control. `BackgroundConfig::builder()` exposes:
@@ -105,7 +107,9 @@ The `background` mode buffers messages and sends them from shard workers, tradin
 
 A worker writes one request at a time per partition, in order, and different partitions concurrently. A partition that answers late, for example because its primary runs on an overloaded node, holds up only the sends that go to it, and a `balanced` send goes to the next partition that has no send in flight or waiting. A keyed send that saw another partition count of its topic than the keyed sends before it waits for them, so the sends of one key keep their order when partitions are added or removed. When the partition of a `balanced` or keyed send is removed, the send moves to another partition, ahead of the later sends that wait there.
 
-Concurrent `send_to` calls share one lookup per spelling when a topic name and numeric ID need to be verified again. If neither lookup answers before the deadline, the producer keeps the existing order unless a route change or a missing topic invalidated it.
+With the default `OrderedSharding`, background sends to the same partition keep their order whether `send_to` uses the topic name or its numeric ID. Concurrent calls share the lookups that check whether the two still refer to the same topic. If neither lookup answers before the deadline, the producer keeps the existing order unless a route change or a missing topic invalidated it.
+
+If a name and ID now refer to different topics, a new send waits for earlier batches using that name or ID to finish before it joins a separate queue. If the wait reaches the operation deadline, `send_to` returns `TransientNotAccepted` without queuing the batch.
 
 Sends that wait for a partition are merged into one request of up to `batch_size` bytes. A worker writes a send alone, with no other write to its topic in flight, when it cannot tell the partition before the write: over HTTP with `balanced` or keyed partitioning, and with a custom partitioner combined with an encryptor.
 

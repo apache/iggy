@@ -7862,6 +7862,12 @@ class ReadException : public IggyException {
      */
     [[nodiscard]] bool IsLastingRefusal() const noexcept { return lasting_refusal_; }
 
+    /** @return True if the assignment ended. Resume reading without abandoning or seeking. */
+    [[nodiscard]] bool Revoked() const noexcept { return revoked_; }
+
+    /** @return The first potentially missing offset, or `std::nullopt` if unknown. */
+    [[nodiscard]] std::optional<std::uint64_t> FirstMissing() const noexcept { return first_missing_; }
+
     /**
      * @return For messages that a lost read committed and that the reader
      *         could not read again, their first and last offset, with the
@@ -7886,6 +7892,8 @@ class ReadException : public IggyException {
     // Shared, so that copying the exception cannot throw.
     std::shared_ptr<const ::iggy::Continuation> skip_;
     bool lasting_refusal_;
+    bool revoked_;
+    std::optional<std::uint64_t> first_missing_;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> lost_;
 };
 
@@ -8217,6 +8225,7 @@ class IggyConsumer final {
      *        counted positions, with CommitPolicy::OnRead it moves the offsets
      *        back to the last handed over messages, and a group consumer then
      *        leaves its group. A second call does nothing.
+     * @throws IggyException if storing the final counted offsets under CommitPolicy::Auto fails or times out.
      */
     void Close();
 

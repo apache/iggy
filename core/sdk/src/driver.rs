@@ -25,7 +25,7 @@ use crate::links::{
     committing_cancelled, lost_link, pause_before_retry, read_reply,
 };
 use crate::session_owner::{
-    FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner,
+    FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner, SignOut,
 };
 use crate::vsr::{decode_reply_for, reply_commit, reply_view};
 use bytes::Bytes;
@@ -513,6 +513,34 @@ impl OperationDriver {
         DeferredLease::acquire(&self.deferred_requests, operation_deadline()).await
     }
 
+    pub(crate) async fn send_messages(
+        &self,
+        payload: Bytes,
+        partitioning: PartitioningKind,
+        context: Option<PartitionContext>,
+    ) -> Result<Bytes, IggyError> {
+        let (metadata_length, body) = payload
+            .split_first_chunk()
+            .ok_or(IggyError::InvalidCommand)?;
+        let request = body
+            .get(..u32::from_le_bytes(*metadata_length) as usize)
+            .and_then(|metadata| SendMessagesHeader::decode_from(metadata).ok())
+            .ok_or(IggyError::InvalidCommand)?;
+        let WirePartitioning::PartitionId(partition_id) = request.partitioning else {
+            return Err(IggyError::FeatureUnavailable);
+        };
+        let target = RequestTarget::Partition(PartitionTarget {
+            stream_id: &Identifier::try_from(&request.stream_id)?,
+            topic_id: &Identifier::try_from(&request.topic_id)?,
+            partition_id,
+            context,
+        });
+        let mut call = Call::new(SEND_MESSAGES_CODE, payload, target, operation_deadline());
+        // Only the caller knows the key or balancing cursor and can order the batch in another partition.
+        call.retry_history = partitioning == PartitioningKind::PartitionId;
+        self.drive(call).await
+    }
+
     pub(crate) async fn send_raw(
         &self,
         code: u32,
@@ -521,17 +549,9 @@ impl OperationDriver {
     ) -> Result<Bytes, IggyError> {
         let (stream, topic, partition_id) = match code {
             SEND_MESSAGES_CODE => {
-                let (metadata_length, body) = payload
-                    .split_first_chunk()
-                    .ok_or(IggyError::InvalidCommand)?;
-                let request = body
-                    .get(..u32::from_le_bytes(*metadata_length) as usize)
-                    .and_then(|metadata| SendMessagesHeader::decode_from(metadata).ok())
-                    .ok_or(IggyError::InvalidCommand)?;
-                let WirePartitioning::PartitionId(partition_id) = request.partitioning else {
-                    return Err(IggyError::FeatureUnavailable);
-                };
-                (request.stream_id, request.topic_id, partition_id)
+                return self
+                    .send_messages(payload, PartitioningKind::PartitionId, context)
+                    .await;
             }
             POLL_MESSAGES_CODE => {
                 let request = PollMessagesRequest::decode_from(&payload)
@@ -727,26 +747,23 @@ impl OperationDriver {
         attempts: Attempts,
     ) -> Result<CallReply, CallFailure> {
         let lineage = self.session.operation_lineage().lineage();
-        let started = SessionEpoch {
-            lineage,
-            ..self.session.epoch()
-        };
         if call.code != iggy_binary_protocol::codes::LOGOUT_USER_CODE {
+            let started = SessionEpoch {
+                lineage,
+                ..self.session.epoch()
+            };
             return self.drive_attempts(&mut call, attempts, started).await;
         }
-        if !started.bound
-            && started.sign_in_owed
-            && self
-                .session
-                .end_unbound_sign_out(lineage, || self.links.signed_out())
-        {
+        let SignOut::Started(started) = self
+            .session
+            .begin_sign_out(lineage, || self.links.signed_out())?
+        else {
             return Ok(CallReply {
                 body: Bytes::new(),
                 uncertain_fetch: None,
                 commit: 0,
             });
-        }
-        self.session.begin_sign_out(lineage);
+        };
         let mut guard = SignOutGuard {
             driver: self,
             lineage,
@@ -2092,8 +2109,8 @@ struct Call {
     retries: u32,
     /// The last attempt got `NotPrimary`. Another one in a row pauses first.
     not_primary: bool,
-    /// A send that got `HistoryUnavailable` started over once.
-    restarted: bool,
+    /// An explicit send may retry its partition once under a new history.
+    retry_history: bool,
     /// The request of a fetch. Its targets name the progress lanes and the
     /// routes of the call, and a refusal of the fetch concerns all of them.
     fetch: Option<FetchMessagesRequest>,
@@ -2390,7 +2407,7 @@ impl Call {
             refusal: IggyError::TransientNotAccepted,
             retries: 0,
             not_primary: false,
-            restarted: false,
+            retry_history: code == SEND_MESSAGES_CODE,
             fetch: None,
             reply_commit: 0,
             reply_view: None,
@@ -2518,13 +2535,12 @@ impl Call {
     /// next route. Only a send without a captured context starts over, and
     /// only once.
     fn restarts_on_new_history(&self) -> bool {
-        self.code == SEND_MESSAGES_CODE
+        self.retry_history
             && self
                 .partition
                 .as_ref()
                 .is_some_and(|partition| partition.context.is_none())
             && !self.uncertain
-            && !self.restarted
     }
 
     /// Starts the call over as a new operation, in the lane of the next
@@ -2534,7 +2550,7 @@ impl Call {
             ticket.complete();
         }
         self.frame = None;
-        self.restarted = true;
+        self.retry_history = false;
     }
 
     /// Between attempts, the ticket counts the frame as sent only while an

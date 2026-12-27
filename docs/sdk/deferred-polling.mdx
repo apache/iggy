@@ -45,7 +45,7 @@ Cancellation removes a parked request when the server receives it. A committing 
 
 In the Rust SDK and its bindings, an unknown outcome blocks progress calls on the affected partitions, including committing polls and offset writes. Offset inspection still works. On TCP, WebSocket and QUIC, a definitive late reply releases the block even after a timeout. The poll cannot be replayed. If the outcome stays unknown, `abandon_operation` releases the block without undoing a store. If the reply arrived first, abandonment returns `OperationNotRetained`.
 
-The Rust reader and its bindings report `FetchProgressUncertain` if a group member loses a partition before recovering an unresolved `OnRead` poll. This report needs no abandon or seek. Rust sets `ReadError::revoked` and includes the first potentially missing offset in `ReadError::first_missing` when known.
+The Rust reader and its bindings report `FetchProgressUncertain` if a group member loses a partition before recovering an unresolved `OnRead` poll. Check `revoked` in Rust, Python and PHP or `Revoked()` in C++. If true, resume reading without abandoning or seeking, even if the partition has returned. The first potentially missing offset is available as `first_missing` or `FirstMissing()` when known.
 
 When ownership changes between assignment checks, the reader compares the stored offset with the range its lost polls could have committed. If the offset falls within that range, the reader catches up before delivering the new batch. If it is higher, the reader reports the skipped range in `ReadError::lost` before delivering the batch. This avoids replaying another member's work.
 

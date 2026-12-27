@@ -256,6 +256,10 @@ impl Worker {
                     );
                 } else {
                     let until = section.next_offset.saturating_sub(1);
+                    // This batch committed before catch-up deferred its delivery and bypassed advance().
+                    if section.messages_count > 0 {
+                        self.shared.progress.record_committed_read(partition, until);
+                    }
                     self.start_catch_up(partition, sent.value, until, section.context);
                     if section.messages_count > 0 {
                         match section.decode_records() {
@@ -385,6 +389,7 @@ impl Worker {
             );
             return Ok((polled, capacity));
         }
+        self.shared.progress.record_committed_read(partition, last);
         self.start_catch_up(partition, strategy.value, last, polled.context());
         polled.set_stamp(self.shared.progress.stamp(generation));
         let _: Option<RetainedBatch> = self.retained_batches.insert(
