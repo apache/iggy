@@ -207,7 +207,8 @@ impl IggyBridge {
     ///
     /// The poll starts past every offset, so it returns no record. Its reply names the last
     /// committed offset. That is 0 for one record and for none. If the `probed` end does not prove
-    /// a record, [`Self::written_end`] then tells them apart.
+    /// a record, [`Self::written_end`] then tells them apart. If that end is 0, only this read goes
+    /// out, because its answer names the end too.
     ///
     /// # Errors
     ///
@@ -220,6 +221,12 @@ impl IggyBridge {
         probed: PartitionEnd,
         deadline: Instant,
     ) -> Result<PartitionEnd, BridgeError> {
+        if probed.offset == 0 {
+            let written = self
+                .written_end(client, kafka_topic, partition, deadline)
+                .await?;
+            return Ok(written.unwrap_or(probed));
+        }
         let past_all = PollingStrategy::offset(u64::MAX);
         let options = one_message();
         let polled = self

@@ -315,10 +315,12 @@ was deleted and created again after the probe. A partition whose node does not a
 in a lookup by time.
 
 Iggy reports a message count of 0 and a last committed offset of 0 for a partition that never held a
-record. It reports the same for one whose only record expired. For such a partition, LATEST and a
-Fetch at offset 1 read offset 0 once, without a wait (`IggyBridge::written_end`). The answer shows
-whether the partition committed a record there, kept or not. If it did, the end is 1. If every
-replica stops shortly after the only record expired, Iggy can forget that it was there.
+record. It reports the same for one whose only record expired. If the probe shows these counters,
+LATEST reads offset 0 instead of that poll, once and without a wait (`IggyBridge::written_end`). A
+Fetch at offset 1 that finds them does the same read. The answer shows whether the partition
+committed a record there, kept or not, and names the last committed offset. So the end is 0 for a
+partition that never held a record, and 1 after the only record expired. If every replica stops
+shortly after the only record expired, Iggy can forget that it was there.
 
 EARLIEST has no server-side field today (`Partition` carries no log start offset), so it answers
 `0`.

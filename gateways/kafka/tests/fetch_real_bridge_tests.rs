@@ -994,7 +994,13 @@ async fn given_partitions_whose_only_record_expired_when_fetching_past_it_should
         assert_eq!(records(partition), []);
     }
     assert_refused(never_written, ERROR_NOT_LEADER_OR_FOLLOWER);
+    let polls = relay.polls();
     assert_eq!(latest(&state, WRITTEN + 1).await, ends);
+    assert_eq!(
+        relay.polls(),
+        polls,
+        "the read of the first offset suffices"
+    );
 
     // No answer in time shows nothing about the offset, so it is no error either.
     relay.stall_reads(Some(FETCH_MESSAGES_CODE));
