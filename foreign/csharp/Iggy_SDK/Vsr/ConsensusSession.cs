@@ -207,6 +207,37 @@ internal sealed class ConsensusSession
         }
     }
 
+    internal ulong BeginDisconnect()
+    {
+        lock (_gate)
+        {
+            _generation++;
+            _continuedSince = _generation;
+            return _generation;
+        }
+    }
+
+    internal bool MatchesSession(UInt128 clientId, ulong session)
+    {
+        lock (_gate)
+        {
+            return _clientId == clientId && _session == session;
+        }
+    }
+
+    internal BindCredentials? BindSnapshot()
+    {
+        lock (_gate)
+        {
+            if (_session is not { } session)
+            {
+                return null;
+            }
+
+            return new BindCredentials(_clientId, session, (byte[])_bindSecret.Clone());
+        }
+    }
+
     internal ConsensusSession() : this(GenerateClientId())
     {
     }
@@ -406,3 +437,6 @@ internal sealed class ConsensusSession
 /// <summary>The session identity one request header is encoded from, resolved as a single atomic snapshot.</summary>
 internal readonly record struct SessionFrame(UInt128 ClientId, ulong RequestId, ulong SessionId,
     UInt128 RequestChecksum = default);
+
+/// <summary>The bound session identity and secret read atomically for BindSession.</summary>
+internal readonly record struct BindCredentials(UInt128 ClientId, ulong Session, byte[] BindSecret);

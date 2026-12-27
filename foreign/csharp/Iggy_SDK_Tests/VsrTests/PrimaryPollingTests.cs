@@ -859,8 +859,12 @@ public sealed class PrimaryPollingTests
                 ? Reply(request.Operation, [], VsrError.TRANSIENT_NOT_ACCEPTED) : null;
     }
 
-    [Fact]
-    public async Task given_a_balanced_send_when_relogin_completes_while_its_messages_encode_should_not_send_it()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task given_a_send_when_relogin_completes_while_its_messages_encode_should_not_send_it(
+        bool explicitPartition, bool batch)
     {
         using var cluster = new PollCluster(primaryCount: 1);
         var sends = new ConcurrentQueue<MockRequest>();
@@ -873,9 +877,12 @@ public sealed class PrimaryPollingTests
         using var client = await cluster.ConnectAsync(encryptor: encryptor);
         try
         {
-            // The partition resolves first, so the send then holds a pool thread while its messages encode.
-            var pending = Task.Run(() => client.SendMessagesAsync(Stream, Topic, Partitioning.None(),
-                new Message(Guid.NewGuid(), "payload"u8.ToArray()), TestContext.Current.CancellationToken));
+            var destination = explicitPartition ? Partitioning.PartitionId(0) : Partitioning.None();
+            var message = new Message(Guid.NewGuid(), "payload"u8.ToArray());
+            var token = TestContext.Current.CancellationToken;
+            var pending = Task.Run(() => batch
+                ? client.SendMessagesAsync(Stream, Topic, destination, [message], token)
+                : client.SendMessagesAsync(Stream, Topic, destination, message, token), token);
             await encryptor.Entered.Task.WaitAsync(TestContext.Current.CancellationToken);
             await client.LogoutUserAsync(TestContext.Current.CancellationToken);
             await client.LoginUserAsync("other", "secret", TestContext.Current.CancellationToken);
@@ -1491,6 +1498,311 @@ public sealed class PrimaryPollingTests
         Assert.False(cancellation.IsCancellationRequested);
         Assert.Single(cluster.RouteRequests);
         Assert.DoesNotContain(cluster.PrimaryRequests, request => request.Operation == (byte)VsrOperation.SendMessages);
+    }
+
+    [Fact]
+    public async Task given_a_lagging_node_with_older_metadata_op_when_fetching_second_partition_route_should_keep_newer_partition_count()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var cluster = new PollCluster();
+        var lagging = 0;
+        cluster.OnCoordinator = request =>
+        {
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                var op = Volatile.Read(ref lagging) == 1 ? 5ul : 20ul;
+                var count = Volatile.Read(ref lagging) == 1 ? 2u : 4u;
+                return RouteReply(request, new PartitionContext(17, 0, op), 1, count);
+            }
+            return null;
+        };
+        cluster.OnPrimaryControl = request =>
+        {
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                var op = Volatile.Read(ref lagging) == 1 ? 5ul : 20ul;
+                var count = Volatile.Read(ref lagging) == 1 ? 2u : 4u;
+                return RouteReply(request, new PartitionContext(17, 0, op), 1, count);
+            }
+            return null;
+        };
+        var sentPartitions = new ConcurrentQueue<uint>();
+        cluster.OnPrimarySend = request =>
+        {
+            var body = request.Body;
+            var offset = 4 + 2 + body[5];
+            offset += 2 + body[offset + 1];
+            sentPartitions.Enqueue(BinaryPrimitives.ReadUInt32LittleEndian(body.AsSpan(offset + 2, 4)));
+            return Reply(request.Operation, new byte[4]);
+        };
+
+        using var client = await cluster.ConnectAsync();
+        // Pick a key where xxHash32 % 4 != xxHash32 % 2 (i.e. hash % 4 is 2 or 3).
+        var key = Partitioning.EntityIdString("key-3");
+        for (var i = 0; i < 100; i++)
+        {
+            var candidate = Partitioning.EntityIdString($"key-{i}");
+            if (System.IO.Hashing.XxHash32.HashToUInt32(candidate.Value) % 4u >= 2u)
+            {
+                key = candidate;
+                break;
+            }
+        }
+        var expected = System.IO.Hashing.XxHash32.HashToUInt32(key.Value) % 4u;
+        Assert.True(expected >= 2u);
+
+        // First send caches count = 4 at MetadataOp = 20.
+        await client.SendMessagesAsync(Stream, Topic, key, new Message(Guid.NewGuid(), "a"u8.ToArray()), token);
+
+        // A lagging node answers for partition 1 with older MetadataOp = 5 and stale count = 2.
+        Volatile.Write(ref lagging, 1);
+        await client.SendMessagesAsync(Stream, Topic, Partitioning.PartitionId(1),
+            new Message(Guid.NewGuid(), "b"u8.ToArray()), token);
+
+        // Next keyed send must still use count = 4 (expected >= 2), not stale count = 2.
+        await client.SendMessagesAsync(Stream, Topic, key, new Message(Guid.NewGuid(), "c"u8.ToArray()), token);
+        Assert.Equal([expected, 1u, expected], sentPartitions.ToArray());
+    }
+
+    [Fact]
+    public async Task given_a_partitioned_old_leader_claiming_self_when_sending_to_new_topic_should_query_second_node_and_succeed()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var oldLeader = new MockNode();
+        using var newLeader = new MockNode();
+        using var follower = new MockNode();
+        var split = 0;
+        var sendsOnNewLeader = 0;
+
+        byte[] Roster(byte leaderId, ulong commit)
+        {
+            var body = new List<byte>();
+            WriteString(body, "split");
+            body.AddRange(BitConverter.GetBytes(3u));
+            WriteNode(body, oldLeader.Port, leaderId == 0, 0);
+            WriteNode(body, newLeader.Port, leaderId == 1, 1);
+            WriteNode(body, follower.Port, leaderId == 2, 2);
+            var reply = Reply(OPERATION_NON_REPLICATED, body.ToArray());
+            BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), commit);
+            return reply;
+        }
+
+        oldLeader.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster(0, 5);
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE && Volatile.Read(ref split) == 1)
+            {
+                return Reply(request.Operation, [], VsrError.TOPIC_ID_NOT_FOUND);
+            }
+            return Answer(request);
+        });
+        newLeader.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster(Volatile.Read(ref split) == 1 ? (byte)1 : (byte)0, Volatile.Read(ref split) == 1 ? 20ul : 5ul);
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                return RouteReply(request, new PartitionContext(17, 0, 20), 1, 1);
+            }
+            if (request.Operation == (byte)VsrOperation.SendMessages)
+            {
+                Interlocked.Increment(ref sendsOnNewLeader);
+                return Reply(request.Operation, new byte[4]);
+            }
+            return Answer(request);
+        });
+        follower.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster(Volatile.Read(ref split) == 1 ? (byte)1 : (byte)0, Volatile.Read(ref split) == 1 ? 20ul : 5ul);
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                return RouteReply(request, new PartitionContext(17, 0, 20), 1, 1);
+            }
+            return Answer(request);
+        });
+
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{oldLeader.Port}",
+            Protocol = Protocol.Tcp,
+            HeartbeatInterval = TimeSpan.FromHours(1)
+        }, NullLoggerFactory.Instance);
+        await client.ConnectAsync(token);
+        await client.LoginUserAsync("user", "secret", token);
+        for (byte r = 1; r <= 2; r++)
+        {
+            var conn = await (Task<VsrConnection?>)typeof(TcpMessageStream)
+                .GetMethod("FindReadyReplicaAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(client, [r, token])!;
+            Assert.NotNull(conn);
+        }
+
+        Volatile.Write(ref split, 1);
+        await client.SendMessagesAsync(Stream, Topic, Partitioning.PartitionId(0),
+            new Message(Guid.NewGuid(), "payload"u8.ToArray()), token);
+
+        Assert.Equal(1, Volatile.Read(ref sendsOnNewLeader));
+    }
+
+    [Fact]
+    public async Task given_a_lagging_node_answering_not_found_for_non_routed_reads_should_retry_on_metadata_primary()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var oldLeader = new MockNode();
+        using var newLeader = new MockNode();
+        var moved = 0;
+
+        byte[] Roster(byte leaderId, ulong commit)
+        {
+            var body = new List<byte>();
+            WriteString(body, "nonrouted");
+            body.AddRange(BitConverter.GetBytes(2u));
+            WriteNode(body, oldLeader.Port, leaderId == 0, 0);
+            WriteNode(body, newLeader.Port, leaderId == 1, 1);
+            var reply = Reply(OPERATION_NON_REPLICATED, body.ToArray());
+            BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), commit);
+            return reply;
+        }
+
+        // Minimal empty page response: hasNext (1 byte = 0) + count (4 bytes = 0).
+        byte[] EmptyPage() => [0, 0, 0, 0, 0];
+
+        oldLeader.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster(Volatile.Read(ref moved) == 1 ? (byte)1 : (byte)0, Volatile.Read(ref moved) == 1 ? 10ul : 5ul);
+            }
+            if (Volatile.Read(ref moved) == 1 && request.Code is CommandCodes.GET_CONSUMER_GROUP_CODE
+                or CommandCodes.GET_CONSUMER_GROUPS_CODE or CommandCodes.GET_PARTITIONS_CODE)
+            {
+                return Reply(request.Operation, [], VsrError.TOPIC_ID_NOT_FOUND);
+            }
+            return Answer(request);
+        });
+        newLeader.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster(Volatile.Read(ref moved) == 1 ? (byte)1 : (byte)0, Volatile.Read(ref moved) == 1 ? 10ul : 5ul);
+            }
+            if (request.Code is CommandCodes.GET_CONSUMER_GROUPS_CODE or CommandCodes.GET_PARTITIONS_CODE)
+            {
+                return Reply(request.Operation, EmptyPage());
+            }
+            if (request.Code == CommandCodes.GET_CONSUMER_GROUP_CODE)
+            {
+                return Reply(request.Operation, []);
+            }
+            return Answer(request);
+        });
+
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{oldLeader.Port}",
+            Protocol = Protocol.Tcp,
+            HeartbeatInterval = TimeSpan.FromHours(1)
+        }, NullLoggerFactory.Instance);
+        await client.ConnectAsync(token);
+        await client.LoginUserAsync("user", "secret", token);
+        var conn = await (Task<VsrConnection?>)typeof(TcpMessageStream)
+            .GetMethod("FindReadyReplicaAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(client, [(byte)1, token])!;
+        Assert.NotNull(conn);
+
+        Volatile.Write(ref moved, 1);
+
+        var before = oldLeader.Requests(GET_CLUSTER_METADATA_CODE);
+        Assert.Null(await client.GetConsumerGroupByIdAsync(Stream, Topic, Group, token));
+        Assert.Equal(before + 1, oldLeader.Requests(GET_CLUSTER_METADATA_CODE));
+        // Reset believed leader back to oldLeader to test each of the three reads independently.
+        typeof(TcpMessageStream).GetField("_metadataReplica", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(client, (byte?)0);
+        Assert.Empty(await client.GetConsumerGroupsAsync(Stream, Topic, token));
+        typeof(TcpMessageStream).GetField("_metadataReplica", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(client, (byte?)0);
+        var page = await client.GetPartitionsPageAsync(Stream, Topic, new PageQuery { Limit = 10 }, token);
+        Assert.Empty(page.Items);
+    }
+
+    [Fact]
+    public async Task given_a_deleted_topic_when_old_leader_stays_connected_and_new_leader_answers_not_found_should_fail_promptly_with_2010()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var oldLeader = new MockNode();
+        using var newLeader = new MockNode();
+        var deleted = 0;
+
+        byte[] Roster(byte leaderId, ulong commit)
+        {
+            var body = new List<byte>();
+            WriteString(body, "deleted");
+            body.AddRange(BitConverter.GetBytes(2u));
+            WriteNode(body, oldLeader.Port, leaderId == 0, 0);
+            WriteNode(body, newLeader.Port, leaderId == 1, 1);
+            var reply = Reply(OPERATION_NON_REPLICATED, body.ToArray());
+            BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), commit);
+            return reply;
+        }
+
+        oldLeader.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster(0, 5);
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                return RouteReply(request, new PartitionContext(17, 0, 5), 1, 1);
+            }
+            return Answer(request);
+        });
+        newLeader.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster(Volatile.Read(ref deleted) == 1 ? (byte)1 : (byte)0, Volatile.Read(ref deleted) == 1 ? 20ul : 5ul);
+            }
+            if (Volatile.Read(ref deleted) == 1 && (request.Operation == (byte)VsrOperation.SendMessages
+                || request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE))
+            {
+                return Reply(request.Operation, [], VsrError.TOPIC_ID_NOT_FOUND);
+            }
+            if (request.Operation == (byte)VsrOperation.SendMessages)
+            {
+                return Reply(request.Operation, new byte[4]);
+            }
+            return Answer(request);
+        });
+
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{oldLeader.Port}",
+            Protocol = Protocol.Tcp,
+            HeartbeatInterval = TimeSpan.FromHours(1)
+        }, NullLoggerFactory.Instance);
+        await client.ConnectAsync(token);
+        await client.LoginUserAsync("user", "secret", token);
+        await client.SendMessagesAsync(Stream, Topic, Partitioning.PartitionId(0),
+            new Message(Guid.NewGuid(), "before"u8.ToArray()), token);
+
+        Volatile.Write(ref deleted, 1);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(5));
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() =>
+            client.SendMessagesAsync(Stream, Topic, Partitioning.PartitionId(0),
+                new Message(Guid.NewGuid(), "after"u8.ToArray()), limit.Token));
+
+        Assert.Equal(VsrError.TOPIC_ID_NOT_FOUND, error.StatusCode);
+        Assert.False(limit.IsCancellationRequested);
     }
 
     [Fact]

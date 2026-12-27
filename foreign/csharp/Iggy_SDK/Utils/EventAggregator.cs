@@ -15,14 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 
 namespace Apache.Iggy.Utils;
 
-
 internal class EventAggregator<T>
 {
-    private readonly List<Func<T, Task>> _subscribers = new();
+    private static readonly UnboundedChannelOptions ChannelOptions = new()
+    {
+        SingleReader = true,
+        SingleWriter = false,
+        AllowSynchronousContinuations = false
+    };
+
+    private readonly List<Subscription> _subscribers = new();
     private readonly object _lock = new();
     private readonly ILogger<EventAggregator<T>> _logger;
 
@@ -45,69 +52,106 @@ internal class EventAggregator<T>
 
     public void Subscribe(Func<T, Task> handler)
     {
+        var subscription = new Subscription(handler, Channel.CreateUnbounded<T>(ChannelOptions));
         lock (_lock)
         {
-            _subscribers.Add(handler);
+            _subscribers.Add(subscription);
         }
+
+        _ = Task.Run(() => PumpAsync(subscription));
     }
 
     public void Unsubscribe(Func<T, Task> handler)
     {
+        Subscription? removed = null;
         lock (_lock)
         {
-            _subscribers.Remove(handler);
+            var index = _subscribers.FindIndex(s => s.Handler == handler);
+            if (index >= 0)
+            {
+                removed = _subscribers[index];
+                _subscribers.RemoveAt(index);
+            }
         }
+
+        removed?.Channel.Writer.TryComplete();
     }
 
     public void Publish(T message)
     {
-        _ = PublishInternal(message);
+        if (message is null)
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            for (var i = 0; i < _subscribers.Count; i++)
+            {
+                _subscribers[i].Channel.Writer.TryWrite(message);
+            }
+        }
     }
 
     public void Clear()
     {
+        List<Subscription> removed;
         lock (_lock)
         {
-            _subscribers.Clear();
-        }
-    }
-
-    private async Task PublishInternal(T message)
-    {
-        try
-        {
-            if (message is null)
+            if (_subscribers.Count == 0)
             {
                 return;
             }
 
-            List<Func<T, Task>> handlers;
-            lock (_lock)
-            {
-                if (_subscribers.Count == 0)
-                {
-                    return;
-                }
+            removed = [.. _subscribers];
+            _subscribers.Clear();
+        }
 
-                handlers = _subscribers.ToList();
-            }
+        for (var i = 0; i < removed.Count; i++)
+        {
+            removed[i].Channel.Writer.TryComplete();
+        }
+    }
 
-            var tasks = handlers.Select(async handler =>
+    private async Task PumpAsync(Subscription subscription)
+    {
+        try
+        {
+            await foreach (var message in subscription.Channel.Reader.ReadAllAsync())
             {
                 try
                 {
-                    await handler(message);
+                    await subscription.Handler(message);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Failed to process event of type {Type}", typeof(T).Name);
+                    try
+                    {
+                        _logger.LogError(ex, "Failed to process event of type {Type}", typeof(T).Name);
+                    }
+                    catch
+                    {
+                        // Ignore logger failures during teardown.
+                    }
                 }
-            });
-            await Task.WhenAll(tasks);
+            }
         }
-        catch (Exception e)
+        catch (Exception ex)
         {
-            _logger.LogError(e, "Failed to publish event of type {Type}", typeof(T).Name);
+            try
+            {
+                _logger.LogError(ex, "Failed to publish event of type {Type}", typeof(T).Name);
+            }
+            catch
+            {
+                // Ignore logger failures during teardown.
+            }
         }
+    }
+
+    private sealed class Subscription(Func<T, Task> handler, Channel<T> channel)
+    {
+        public Func<T, Task> Handler { get; } = handler;
+        public Channel<T> Channel { get; } = channel;
     }
 }

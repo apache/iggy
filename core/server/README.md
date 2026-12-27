@@ -319,7 +319,7 @@ its outcome is unknown, and the write can still commit. The body `id` 57
 (`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names
 the cause. Read the state before writing again, because a resend is a new
 request that can apply twice. The Rust, C# and Java SDKs never resend such a
-write, and the Rust SDK reports it as 57.
+write. The Rust SDK reports it as 57. For message sends, offset stores and offset deletes, the C# SDK throws `VsrRequestOutcomeUnknownException`. A C# metadata write can return `IggyInvalidStatusCodeException` with status 57.
 
 Metadata forwards and partition relays share a limit of
 128 concurrent forwards per node. New forwards at capacity return 503 `forward_busy` with

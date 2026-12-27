@@ -36,7 +36,9 @@ internal sealed class ConsumerGroupClientState
 #endif
     private readonly Dictionary<GroupKey, GroupIdentifiers> _joinedGroups = [];
     private readonly Dictionary<TopicKey, CachedPartitionCount> _partitionCounts = [];
+    private readonly Dictionary<TopicKey, (ulong MetadataOp, uint Count)> _partitionCountFloors = [];
     private readonly Dictionary<TopicKey, Dictionary<uint, PartitionContext>> _sendContexts = [];
+    private readonly Dictionary<GroupKey, GroupSync> _syncs = [];
 
     /// <summary>Nothing tells this client when another one resizes a topic, so the count expires on its own.</summary>
     private const long PartitionCountTtlMs = 30_000;
@@ -78,24 +80,83 @@ internal sealed class ConsumerGroupClientState
     {
         lock (_gate)
         {
-            var changed = !_assignments.TryGetValue(key, out var assignment)
-                          || assignment.Generation != generation || !assignment.Partitions.SequenceEqual(partitions);
-            if (assignment is null)
-            {
-                assignment = new GroupAssignment();
-                _assignments[key] = assignment;
-            }
-
-            if (assignment.Generation != generation)
-            {
-                assignment.Cursor = 0;
-            }
-
-            assignment.Generation = generation;
-            assignment.Partitions = partitions;
-            assignment.RefreshAt = Environment.TickCount64 + AssignmentRefreshMs;
-            return changed;
+            return SetAssignmentLocked(key, generation, partitions);
         }
+    }
+
+    internal sealed class GroupSync
+    {
+        internal ulong Generation;
+        internal ulong Commit;
+    }
+
+    internal GroupSync GroupSyncEpoch(GroupKey key)
+    {
+        lock (_gate)
+        {
+            if (!_syncs.TryGetValue(key, out var sync))
+            {
+                _syncs[key] = sync = new GroupSync();
+            }
+
+            return sync;
+        }
+    }
+
+    internal void InvalidateAssignments(Identifier stream, Identifier? topic = null)
+    {
+        lock (_gate)
+        {
+            foreach (var key in _syncs.Keys.Where(key => key.BelongsTo(stream, topic)).ToArray())
+            {
+                InvalidateAssignment(key);
+            }
+        }
+    }
+
+    internal bool TryApplySyncAssignment(GroupKey key, Identifier streamId, Identifier topicId, Identifier groupId,
+        GroupSync sync, ulong commit, SyncConsumerGroupAssignment? assignment)
+    {
+        lock (_gate)
+        {
+            if (!_syncs.TryGetValue(key, out var current) || !ReferenceEquals(sync, current)
+                || commit < sync.Commit || assignment is { } candidate && candidate.Generation < sync.Generation)
+            {
+                return false;
+            }
+
+            if (assignment is not { } member)
+            {
+                DeregisterGroup(key);
+                return false;
+            }
+
+            sync.Commit = commit;
+            sync.Generation = member.Generation;
+            _joinedGroups[key] = new GroupIdentifiers(streamId, topicId, groupId);
+            return SetAssignmentLocked(key, member.Generation, member.Partitions);
+        }
+    }
+
+    private bool SetAssignmentLocked(GroupKey key, ulong generation, IReadOnlyList<uint> partitions)
+    {
+        var changed = !_assignments.TryGetValue(key, out var assignment)
+                      || assignment.Generation != generation || !assignment.Partitions.SequenceEqual(partitions);
+        if (assignment is null)
+        {
+            assignment = new GroupAssignment();
+            _assignments[key] = assignment;
+        }
+
+        if (assignment.Generation != generation)
+        {
+            assignment.Cursor = 0;
+        }
+
+        assignment.Generation = generation;
+        assignment.Partitions = partitions;
+        assignment.RefreshAt = Environment.TickCount64 + AssignmentRefreshMs;
+        return changed;
     }
 
     internal void InvalidateAssignment(GroupKey key)
@@ -103,6 +164,7 @@ internal sealed class ConsumerGroupClientState
         lock (_gate)
         {
             _assignments.Remove(key);
+            _syncs.Remove(key);
         }
     }
 
@@ -190,12 +252,32 @@ internal sealed class ConsumerGroupClientState
         }
     }
 
-    internal void SetPartitionCount(TopicKey key, uint partitionCount)
+    internal uint SetPartitionCount(TopicKey key, uint partitionCount, ulong? metadataOp = null)
     {
         lock (_gate)
         {
+            if (metadataOp is { } op)
+            {
+                if (_partitionCountFloors.TryGetValue(key, out var floor) && op < floor.MetadataOp)
+                {
+                    return _partitionCounts.TryGetValue(key, out var current) ? current.Count : floor.Count;
+                }
+
+                _partitionCountFloors[key] = (op, partitionCount);
+            }
+
             _partitionCounts[key] = new CachedPartitionCount(partitionCount,
                 Environment.TickCount64 + PartitionCountTtlMs);
+            return partitionCount;
+        }
+    }
+
+    internal void ClearMetadataAges()
+    {
+        lock (_gate)
+        {
+            _partitionCounts.Clear();
+            _partitionCountFloors.Clear();
         }
     }
 
@@ -267,6 +349,7 @@ internal sealed class ConsumerGroupClientState
         {
             _joinedGroups.Remove(key);
             _assignments.Remove(key);
+            _syncs.Remove(key);
         }
     }
 
@@ -304,6 +387,7 @@ internal sealed class ConsumerGroupClientState
         {
             _assignments.Clear();
             _joinedGroups.Clear();
+            _syncs.Clear();
         }
     }
 
@@ -329,6 +413,9 @@ internal readonly struct TopicKey(Identifier streamId, Identifier topicId) : IEq
 {
     private Identifier StreamId { get; } = streamId;
     private Identifier TopicId { get; } = topicId;
+
+    internal bool BelongsTo(Identifier stream, Identifier? topic) =>
+        IdentifierKey.Equal(StreamId, stream) && (topic is null || IdentifierKey.Equal(TopicId, topic.Value));
 
     public bool Equals(TopicKey other)
     {
@@ -356,6 +443,8 @@ internal readonly struct GroupKey(Identifier streamId, Identifier topicId, Ident
 {
     private TopicKey Topic { get; } = new(streamId, topicId);
     private Identifier GroupId { get; } = groupId;
+
+    internal bool BelongsTo(Identifier stream, Identifier? topic) => Topic.BelongsTo(stream, topic);
 
     public bool Equals(GroupKey other)
     {

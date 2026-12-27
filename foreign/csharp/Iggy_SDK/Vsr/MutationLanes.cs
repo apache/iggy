@@ -511,7 +511,7 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
     ///     waiters keep their lanes and slots: their calls go on under the session the client signs in again, or
     ///     end uncertain.
     /// </summary>
-    internal void DropRetained() => CompleteWhere(operation => operation.Retained);
+    internal void DropRetained() => CompleteWhere(operation => operation.Retained || operation.Replaying);
 
     private void CompleteWhere(Func<ClientOperation, bool> selected)
     {

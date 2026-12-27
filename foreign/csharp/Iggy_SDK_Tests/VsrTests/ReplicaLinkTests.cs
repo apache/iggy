@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Reflection;
 using Apache.Iggy.Configuration;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Enums;
+using Apache.Iggy.Exceptions;
 using Apache.Iggy.IggyClient.Implementations;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Utils;
@@ -340,6 +343,590 @@ public sealed class ReplicaLinkTests
         Assert.Equal(configured, client.GetCurrentAddress());
         Assert.Equal(1, node.Connections);
         Assert.Equal(0, moved.Connections);
+    }
+
+    [Fact]
+    public async Task given_a_connection_event_handler_taking_an_application_lock_when_disposed_under_that_lock_should_not_deadlock()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var cluster = new LinkCluster();
+        using var client = new TcpMessageStream(Configuration(cluster.Coordinator.Port, heartbeat: TimeSpan.FromHours(1)),
+            NullLoggerFactory.Instance);
+        await client.ConnectAsync(token);
+
+        var appLock = new object();
+        var handlerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposeHoldingLock = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handlerCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        client.SubscribeConnectionEvents(change =>
+        {
+            if (change.CurrentState == ConnectionState.Authenticated)
+            {
+                handlerEntered.TrySetResult();
+                disposeHoldingLock.Task.Wait(TimeSpan.FromSeconds(5));
+                lock (appLock)
+                {
+                    handlerCompleted.TrySetResult();
+                }
+            }
+            return Task.CompletedTask;
+        });
+
+        var loginTask = client.LoginUserAsync("iggy", "iggy", token);
+        await handlerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        var disposeTask = Task.Run(() =>
+        {
+            lock (appLock)
+            {
+                disposeHoldingLock.TrySetResult();
+                client.Dispose();
+            }
+        }, token);
+
+        await Task.WhenAll(loginTask, disposeTask, handlerCompleted.Task).WaitAsync(TimeSpan.FromSeconds(5), token);
+    }
+
+    [Fact]
+    public async Task given_a_blocked_connection_logger_when_connecting_should_finish_before_the_logger_returns()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var cluster = new LinkCluster();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var loggerFactory = new CallbackLoggerFactory(message =>
+        {
+            if (message.Contains("Connecting -> Connected", StringComparison.Ordinal))
+            {
+                entered.TrySetResult();
+                release.Task.Wait(TimeSpan.FromSeconds(10), token);
+            }
+        });
+        using var client = new TcpMessageStream(Configuration(cluster.Coordinator.Port), loggerFactory);
+        var connect = Task.Run(() => client.ConnectAsync(token), token);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await connect.WaitAsync(TimeSpan.FromSeconds(2), token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await connect.WaitAsync(TimeSpan.FromSeconds(5), token);
+        }
+    }
+
+    [Fact]
+    public async Task given_two_overlapping_connection_state_changes_when_first_logs_slowly_should_report_current_state_last()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var coordinator = new MockNode();
+        using var primary = new MockNode();
+        var pauseDisconnectedLog = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDisconnectedLog = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var interceptDisconnected = 0;
+
+        var holdConnectRoster = 0;
+        var parkedConnectRoster = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdPrimaryBind = 0;
+        var primaryBindReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePrimaryBind = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dropOnce = 0;
+
+        byte[] Roster()
+        {
+            var body = new List<byte>();
+            WriteString(body, "links");
+            body.AddRange(BitConverter.GetBytes(2u));
+            WriteNode(body, coordinator.Port, true, 0);
+            WriteNode(body, primary.Port, false, 1);
+            return Reply(OPERATION_NON_REPLICATED, body.ToArray());
+        }
+
+        coordinator.Serve(request =>
+        {
+            if (Volatile.Read(ref dropOnce) == 1)
+            {
+                throw new IOException("outage");
+            }
+            if (request.Code == GET_CLUSTER_METADATA_CODE
+                && Interlocked.Exchange(ref holdConnectRoster, 0) == 1)
+            {
+                parkedConnectRoster.TrySetResult(request);
+                return null;
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE ? Roster() : Answer(request);
+        });
+        primary.Serve(request =>
+        {
+            if (Volatile.Read(ref dropOnce) == 1)
+            {
+                throw new IOException("outage");
+            }
+            if (request.Code == BIND_SESSION_CODE && Interlocked.Exchange(ref holdPrimaryBind, 0) == 1)
+            {
+                primaryBindReached.TrySetResult();
+                releasePrimaryBind.Task.Wait(TimeSpan.FromSeconds(5));
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE ? Roster() : Answer(request);
+        });
+
+        using var loggerFactory = new CallbackLoggerFactory(message =>
+        {
+            if (message.Contains("Authenticated -> Disconnected", StringComparison.Ordinal)
+                && Interlocked.Exchange(ref interceptDisconnected, 0) == 1)
+            {
+                pauseDisconnectedLog.TrySetResult();
+                releaseDisconnectedLog.Task.Wait(TimeSpan.FromSeconds(5));
+            }
+        });
+
+        using var client = await SignedInAsync(
+            Configuration(coordinator.Port, reconnect: false, heartbeat: TimeSpan.FromHours(1)),
+            loggerFactory);
+        var states = RecordStates(client);
+        Assert.True(await EventuallyAsync(() => primary.Requests(BIND_SESSION_CODE) == 1));
+
+        // Drop both links so ReadyReplicaLinks is empty while the session stays bound.
+        Volatile.Write(ref dropOnce, 1);
+        await Assert.ThrowsAnyAsync<Exception>(() => client.SendBinaryRequestToReplicaAsync(CommandCodes.GET_STATS_CODE, [], 0, token));
+        await Assert.ThrowsAnyAsync<Exception>(() => client.SendBinaryRequestToReplicaAsync(CommandCodes.GET_STATS_CODE, [], 1, token));
+        Assert.True(await EventuallyAsync(() => states.Contains(ConnectionState.Disconnected)));
+        Volatile.Write(ref dropOnce, 0);
+
+        // Start ConnectAsync: it resumes the session on coordinator and parks on its roster read.
+        Volatile.Write(ref holdConnectRoster, 1);
+        Volatile.Write(ref holdPrimaryBind, 1);
+        var reconnectTask = client.ConnectAsync(token);
+        var parkedRequest = await parkedConnectRoster.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        // A concurrent GetClusterMetadataAsync installs replica links and starts binding primary.
+        await client.GetClusterMetadataAsync(token);
+        await primaryBindReached.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        // Fail ConnectAsync's roster read so it enters SetConnectionState(Disconnected) and pauses in the logger.
+        Volatile.Write(ref interceptDisconnected, 1);
+        await coordinator.AnswerParkedAsync(parkedRequest,
+            Reply(parkedRequest.Operation, [], VsrError.INVALID_COMMAND));
+        await pauseDisconnectedLog.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        // While Disconnected is paused in its logger, let primary finish binding and transition to Authenticated.
+        releasePrimaryBind.TrySetResult();
+        Assert.True(await EventuallyAsync(() => client.State == ConnectionState.Authenticated));
+        releaseDisconnectedLog.TrySetResult();
+
+        await Assert.ThrowsAnyAsync<Exception>(() => reconnectTask.WaitAsync(TimeSpan.FromSeconds(5), token));
+        await client.SendBinaryRequestToReplicaAsync(CommandCodes.GET_STATS_CODE, [], 1, token);
+        Assert.Equal(ConnectionState.Authenticated, client.State);
+        Assert.True(await EventuallyAsync(() => states.LastOrDefault() == ConnectionState.Authenticated),
+            $"Expected last reported state to be Authenticated while client is healthy, saw [{string.Join(", ", states)}].");
+    }
+
+    [Fact]
+    public async Task given_a_roster_reply_handled_after_disconnect_should_not_open_new_replica_connections()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var cluster = new LinkCluster();
+        using var client = await SignedInAsync(
+            Configuration(cluster.Coordinator.Port, heartbeat: TimeSpan.FromHours(1)));
+        Assert.True(await EventuallyAsync(() => cluster.Primary.Requests(BIND_SESSION_CODE) == 1));
+
+        var continuations = new NativeRecoveryTests.HeldContinuations();
+        var metadataTask = continuations.Run(() => client.GetClusterMetadataAsync(token));
+        await continuations.Posted.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        await client.DisconnectAsync();
+        var coordinatorConnections = cluster.Coordinator.Connections;
+        var primaryConnections = cluster.Primary.Connections;
+
+        await continuations.FinishAsync(metadataTask, token);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
+
+        Assert.Equal(coordinatorConnections, cluster.Coordinator.Connections);
+        Assert.Equal(primaryConnections, cluster.Primary.Connections);
+    }
+
+    [Fact]
+    public async Task given_a_newer_four_node_roster_when_an_older_three_node_roster_arrives_should_keep_fourth_node_open()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node0 = new MockNode();
+        using var node1 = new MockNode();
+        using var node2 = new MockNode();
+        using var node3 = new MockNode();
+
+        byte[] BuildRoster(ulong commit, MockNode[] nodes)
+        {
+            var body = new List<byte>();
+            WriteString(body, "four");
+            body.AddRange(BitConverter.GetBytes((uint)nodes.Length));
+            for (byte i = 0; i < nodes.Length; i++)
+            {
+                WriteNode(body, nodes[i].Port, i == 0, i);
+            }
+            var reply = Reply(OPERATION_NON_REPLICATED, body.ToArray());
+            BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), commit);
+            return reply;
+        }
+
+        var serveStale = 0;
+        byte[] ServeNode(MockRequest request)
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Volatile.Read(ref serveStale) == 1
+                    ? BuildRoster(5, [node0, node1, node2])
+                    : BuildRoster(10, [node0, node1, node2, node3]);
+            }
+            return Answer(request);
+        }
+
+        node0.Serve(ServeNode);
+        node1.Serve(ServeNode);
+        node2.Serve(ServeNode);
+        node3.Serve(ServeNode);
+
+        using var client = await SignedInAsync(Configuration(node0.Port, heartbeat: TimeSpan.FromHours(1)));
+        Assert.True(await EventuallyAsync(() => node3.Requests(BIND_SESSION_CODE) == 1 && node3.ActiveConnections == 1));
+
+        Volatile.Write(ref serveStale, 1);
+        await client.GetClusterMetadataAsync(token);
+
+        Assert.Equal(1, node3.ActiveConnections);
+        await client.SendBinaryRequestToReplicaAsync(CommandCodes.GET_STATS_CODE, [], 3, token);
+    }
+
+    [Fact]
+    public async Task given_recovery_between_bursts_when_connect_succeeds_should_release_waiting_calls()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        node.Serve(request => request.Code == GET_CLUSTER_METADATA_CODE ? StandaloneRoster(node.Port) : Answer(request));
+        var retry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var loggerFactory = new CallbackLoggerFactory(message =>
+        {
+            if (message.Contains("recovery will retry", StringComparison.Ordinal))
+            {
+                retry.TrySetResult();
+            }
+        });
+        using var client = await SignedInAsync(Configuration(node.Port, heartbeat: TimeSpan.FromMinutes(1)),
+            loggerFactory);
+        var generation = ((ISessionGenerationProvider)client).SessionGeneration;
+        node.Kill();
+        var recover = typeof(TcpMessageStream).GetMethod("ScheduleSessionRecovery",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        recover.Invoke(client, [generation]);
+        await retry.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        var pending = client.GetClusterMetadataAsync(deadline.Token);
+        using var replacement = new MockNode(node.Port);
+        replacement.Serve(request => request.Code == GET_CLUSTER_METADATA_CODE
+            ? StandaloneRoster(replacement.Port) : Answer(request));
+        await client.ConnectAsync(deadline.Token);
+        Assert.NotNull(await pending);
+    }
+
+    [Fact]
+    public async Task given_a_reconnect_when_the_roster_is_older_should_restore_links_from_the_last_accepted_roster()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var attempts = 0;
+        var drop = false;
+        node.Serve(request =>
+        {
+            if (Volatile.Read(ref drop))
+            {
+                throw new IOException("outage");
+            }
+            if (request.Code != GET_CLUSTER_METADATA_CODE)
+            {
+                return Answer(request);
+            }
+            var reply = StandaloneRoster(node.Port);
+            BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET),
+                Interlocked.Increment(ref attempts) == 1 ? 20ul : 10ul);
+            return reply;
+        });
+        using var client = await SignedInAsync(
+            Configuration(node.Port, reconnect: false, heartbeat: TimeSpan.FromHours(1)));
+        Volatile.Write(ref drop, true);
+        await Assert.ThrowsAnyAsync<Exception>(() => client.PingAsync(token));
+        Assert.True(await EventuallyAsync(() => client.State == ConnectionState.Disconnected));
+        Volatile.Write(ref drop, false);
+        await client.ConnectAsync(token);
+        await client.SendBinaryRequestToReplicaAsync(CommandCodes.GET_STATS_CODE, [], 0, token)
+            .WaitAsync(TimeSpan.FromSeconds(3), token);
+        Assert.Equal(1, node.Requests(CommandCodes.GET_STATS_CODE));
+    }
+
+    [Fact]
+    public async Task given_unlimited_retries_when_all_replica_links_drop_should_report_disconnected()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var down = false;
+        node.Serve(request => Volatile.Read(ref down) ? throw new IOException("outage")
+            : request.Code == GET_CLUSTER_METADATA_CODE ? StandaloneRoster(node.Port) : Answer(request));
+
+        var config = new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{node.Port}",
+            Protocol = Protocol.Tcp,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(20),
+            ReconnectionSettings = new ReconnectionSettings
+            {
+                Enabled = true,
+                MaxRetries = 0,
+                InitialDelay = TimeSpan.FromMilliseconds(20),
+                MaxDelay = TimeSpan.FromMilliseconds(20),
+                WaitAfterReconnect = TimeSpan.Zero
+            }
+        };
+        using var client = await SignedInAsync(config);
+        var states = RecordStates(client);
+
+        Volatile.Write(ref down, true);
+        Assert.True(await EventuallyAsync(() => client.State == ConnectionState.Disconnected
+            && states.Contains(ConnectionState.Disconnected)),
+            $"Expected Disconnected when all links drop with MaxRetries = 0, state={client.State}.");
+    }
+
+    [Fact]
+    public async Task given_a_reconnecting_client_with_held_bind_when_an_old_link_finishes_should_not_report_authenticated_early()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var dropOnce = 0;
+        var holdBind = 0;
+        var bindParked = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        node.Serve(request =>
+        {
+            if (Volatile.Read(ref dropOnce) == 1)
+            {
+                throw new IOException("drop");
+            }
+            if (request.Code == BIND_SESSION_CODE && Interlocked.Exchange(ref holdBind, 0) == 1)
+            {
+                bindParked.TrySetResult(request);
+                return null;
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE ? StandaloneRoster(node.Port) : Answer(request);
+        });
+
+        using var client = await SignedInAsync(
+            Configuration(node.Port, reconnect: false, heartbeat: TimeSpan.FromHours(1)));
+        var states = RecordStates(client);
+
+        Volatile.Write(ref dropOnce, 1);
+        await Assert.ThrowsAnyAsync<Exception>(() => client.PingAsync(token));
+        Assert.True(await EventuallyAsync(() => client.State == ConnectionState.Disconnected));
+        Volatile.Write(ref dropOnce, 0);
+
+        // Clear recorded states before reconnecting.
+        while (states.TryDequeue(out _)) { }
+
+        Volatile.Write(ref holdBind, 1);
+        var connectTask = client.ConnectAsync(token);
+        var parkedBind = await bindParked.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        // Simulate a stopping replica link calling NotifyReplicaChange while ResumeSessionAsync is awaiting BIND_SESSION.
+        var notify = typeof(TcpMessageStream).GetMethod("NotifyReplicaChange",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var gate = typeof(TcpMessageStream).GetField("_pollRoutingGate",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        lock (gate)
+        {
+            notify.Invoke(client, null);
+        }
+
+        Assert.NotEqual(ConnectionState.Authenticated, client.State);
+        Assert.DoesNotContain(ConnectionState.Authenticated, states);
+
+        await node.AnswerParkedAsync(parkedBind, Answer(parkedBind));
+        await connectTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+        Assert.Equal(ConnectionState.Authenticated, client.State);
+    }
+
+    [Fact]
+    public async Task given_a_silent_node_when_heartbeat_times_out_should_close_link_and_route_writes_to_healthy_node()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var healthy = new MockNode();
+        using var silent = new MockNode();
+        var blackhole = 0;
+        var primaryReplica = (byte)1;
+        var healthyWrites = 0;
+
+        byte[] Roster()
+        {
+            var body = new List<byte>();
+            WriteString(body, "silent");
+            body.AddRange(BitConverter.GetBytes(2u));
+            WriteNode(body, healthy.Port, true, 0);
+            WriteNode(body, silent.Port, false, 1);
+            return Reply(OPERATION_NON_REPLICATED, body.ToArray());
+        }
+
+        healthy.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster();
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                var primary = Volatile.Read(ref primaryReplica);
+                return RouteReply(request, new PartitionContext(17, 0, 2), primary, view: primary == 0 ? 1u : 0u);
+            }
+            if (request.Operation == (byte)VsrOperation.StoreConsumerOffset)
+            {
+                Interlocked.Increment(ref healthyWrites);
+            }
+            return Answer(request);
+        });
+        silent.Serve(request =>
+        {
+            if (Volatile.Read(ref blackhole) == 1)
+            {
+                return null;
+            }
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Roster();
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                return RouteReply(request, new PartitionContext(17, 0, 1), 1);
+            }
+            return Answer(request);
+        });
+
+        using var client = await SignedInAsync(
+            Configuration(healthy.Port, reconnect: true, heartbeat: TimeSpan.FromMilliseconds(100)));
+        Assert.True(await EventuallyAsync(() => silent.Requests(BIND_SESSION_CODE) == 1 && silent.ActiveConnections == 1));
+        await client.StoreOffsetAsync(Consumer.New(3), Stream, Topic, 1, 0, token);
+
+        Volatile.Write(ref primaryReplica, 0);
+        Volatile.Write(ref blackhole, 1);
+
+        Assert.True(await EventuallyAsync(() => silent.Connections >= 2),
+            "Silent replica link must be closed after its heartbeat times out.");
+
+        await client.StoreOffsetAsync(Consumer.New(3), Stream, Topic, 2, 0, token);
+        Assert.Equal(1, Volatile.Read(ref healthyWrites));
+    }
+
+    [Fact]
+    public async Task given_two_concurrent_rosters_when_remembered_should_keep_endpoints_and_links_matching()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node0 = new MockNode();
+        using var node1 = new MockNode();
+        using var node2 = new MockNode();
+        using var node3 = new MockNode();
+
+        ClusterMetadata BuildMetadata(MockNode[] nodes) => new()
+        {
+            Name = "concurrent",
+            Nodes = nodes.Select((n, idx) => new ClusterNode
+            {
+                Name = $"node-{idx}",
+                Ip = "127.0.0.1",
+                ReplicaId = (byte)idx,
+                Endpoints = new TransportEndpoints { Tcp = n.Port, Quic = 0, Http = 0, WebSocket = 0 },
+                Role = idx == 0 ? ClusterNodeRole.Leader : ClusterNodeRole.Follower,
+                Status = ClusterNodeStatus.Healthy
+            }).ToArray()
+        };
+
+        byte[] Roster4()
+        {
+            var body = new List<byte>();
+            WriteString(body, "concurrent");
+            body.AddRange(BitConverter.GetBytes(4u));
+            WriteNode(body, node0.Port, true, 0);
+            WriteNode(body, node1.Port, false, 1);
+            WriteNode(body, node2.Port, false, 2);
+            WriteNode(body, node3.Port, false, 3);
+            return Reply(OPERATION_NON_REPLICATED, body.ToArray());
+        }
+
+        byte[] Serve(MockRequest r) => r.Code == GET_CLUSTER_METADATA_CODE ? Roster4() : Answer(r);
+        node0.Serve(Serve);
+        node1.Serve(Serve);
+        node2.Serve(Serve);
+        node3.Serve(Serve);
+
+        using var client = await SignedInAsync(Configuration(node0.Port, heartbeat: TimeSpan.FromHours(1)));
+        Assert.True(await EventuallyAsync(() => node3.Requests(BIND_SESSION_CODE) == 1));
+
+        var endpointsField = typeof(TcpMessageStream).GetField("_replicaEndpoints",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var linksField = typeof(TcpMessageStream).GetField("_replicaLinks",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var gate = typeof(TcpMessageStream).GetField("_pollRoutingGate",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        var remember = typeof(TcpMessageStream).GetMethod("RememberRoster",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        var four = BuildMetadata([node0, node1, node2, node3]);
+        var three = BuildMetadata([node0, node1, node2]);
+        var generation = ((ISessionGenerationProvider)client).SessionGeneration;
+
+        // Stress concurrent roster installations and verify endpoints and links never diverge.
+        var invoke = (ClusterMetadata meta) =>
+        {
+            var parameters = remember.GetParameters();
+            if (parameters.Length == 1)
+            {
+                remember.Invoke(client, [meta]);
+            }
+            else
+            {
+                remember.Invoke(client, [meta, 0UL, generation]);
+            }
+        };
+
+        var tasks = new List<Task>();
+        for (var i = 0; i < 4; i++)
+        {
+            var useThree = (i & 1) == 0;
+            tasks.Add(Task.Run(() =>
+            {
+                for (var iter = 0; iter < 50; iter++)
+                {
+                    invoke(useThree ? three : four);
+                }
+            }, token));
+        }
+
+        await Task.WhenAll(tasks);
+
+        lock (gate)
+        {
+            var endpointKeys = ((Dictionary<byte, string>)endpointsField.GetValue(client)!).Keys.Order().ToArray();
+            var linkKeys = ((System.Collections.IDictionary)linksField.GetValue(client)!).Keys.Cast<byte>().Order().ToArray();
+            Assert.Equal(endpointKeys, linkKeys);
+        }
+    }
+
+    private sealed class CallbackLoggerFactory(Action<string> onLog) : ILoggerFactory
+    {
+        public void AddProvider(ILoggerProvider provider) { }
+        public ILogger CreateLogger(string categoryName) => new CallbackLogger(onLog);
+        public void Dispose() { }
+
+        private sealed class CallbackLogger(Action<string> onLog) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter) => onLog(formatter(state, exception));
+        }
     }
 
     private static Task<TcpMessageStream> SignedInAsync(ushort port, bool reconnect = true)

@@ -78,6 +78,8 @@ internal sealed class VsrConnection : IDisposable
     private long _replySilenceDeadline;
     private bool _waitingForActiveDeadlines;
     private Exception? _failure;
+    private long _replyBytesRead;
+    private bool _sessionBound;
 
     private volatile uint _declaredProtocol = LoginRegister.PROTOCOL_VERSION_MIN;
     internal uint Protocol { get; set; } = LoginRegister.PROTOCOL_VERSION_MIN;
@@ -85,6 +87,26 @@ internal sealed class VsrConnection : IDisposable
     internal Task Closed => _closed.Task;
     internal bool IsReady => Failure is null && !_closed.Task.IsCompleted;
     internal Exception? Failure => Volatile.Read(ref _failure);
+    internal long ReplyBytesRead => Volatile.Read(ref _replyBytesRead);
+
+    internal bool HasNonPingPending
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pending.Values.Any(request => request.Code != CommandCodes.PING_CODE);
+            }
+        }
+    }
+
+    internal bool SessionBound
+    {
+        get => Volatile.Read(ref _sessionBound);
+        set => Volatile.Write(ref _sessionBound, value);
+    }
+
+    internal void FailAndNotify(Exception error) => Fail(error, notify: true);
 
     internal VsrConnection(Stream stream, ConsensusSession session, long maxResponseFrameSize, int requestTimeoutMs,
         Action<VsrConnection> onDropped, ILogger logger, Action<ulong>? observeMetadataCommit = null)
@@ -398,9 +420,11 @@ internal sealed class VsrConnection : IDisposable
             while (true)
             {
                 await ReadFirstReplyByteAsync(header);
+                Interlocked.Add(ref _replyBytesRead, 1);
                 using var frameCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                 frameCancellation.CancelAfter(_requestTimeoutMs);
                 await _stream.ReadExactlyAsync(header.AsMemory(1), frameCancellation.Token);
+                Interlocked.Add(ref _replyBytesRead, header.Length - 1);
                 if (VsrHeader.PeekCommand(header) == Command.Eviction)
                 {
                     var eviction = VsrHeader.ReadEviction(header);
@@ -422,6 +446,10 @@ internal sealed class VsrConnection : IDisposable
                 try
                 {
                     await _stream.ReadExactlyAsync(buffer.AsMemory(0, bodySize), frameCancellation.Token);
+                    if (bodySize > 0)
+                    {
+                        Interlocked.Add(ref _replyBytesRead, bodySize);
+                    }
                     PendingRequest? request;
                     lock (_gate)
                     {
@@ -464,11 +492,16 @@ internal sealed class VsrConnection : IDisposable
                         if (request.Code == CommandCodes.SYNC_CONSUMER_GROUP_CODE)
                         {
                             var commit = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET));
-                            response = new SyncConsumerGroupReply(response, () => _observeMetadataCommit?.Invoke(commit));
+                            response = new SyncConsumerGroupReply(response, commit, () => _observeMetadataCommit?.Invoke(commit));
                         }
                         if (request.Code == CommandCodes.GET_CLUSTER_OPERATION_CODE)
                         {
                             response = new ClusterOperationReply(response, Protocol);
+                        }
+                        if (request.Code == CommandCodes.GET_CLUSTER_METADATA_CODE)
+                        {
+                            var commit = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET));
+                            response = new ClusterMetadataReply(response, commit);
                         }
                         result = VsrAttempt.Ok(response, committed);
                     }
@@ -533,9 +566,17 @@ internal sealed class VsrConnection : IDisposable
         var read = _stream.ReadExactlyAsync(header.AsMemory(0, 1), _lifetime.Token).AsTask();
         while (true)
         {
+            long waitMs;
+            lock (_gate)
+            {
+                var now = Environment.TickCount64;
+                waitMs = _replySilenceDeadline > 0
+                    ? Math.Clamp(_replySilenceDeadline - now, 1, _requestTimeoutMs)
+                    : _requestTimeoutMs;
+            }
             try
             {
-                await read.WaitAsync(TimeSpan.FromMilliseconds(_requestTimeoutMs), _lifetime.Token);
+                await read.WaitAsync(TimeSpan.FromMilliseconds(waitMs), _lifetime.Token);
                 return;
             }
             catch (TimeoutException)
@@ -613,6 +654,15 @@ internal sealed class ClusterOperationReply(IMemoryOwner<byte> reply, uint proto
     public Memory<byte> Memory => reply.Memory;
 
     internal uint Protocol => protocol;
+
+    public void Dispose() => reply.Dispose();
+}
+
+internal sealed class ClusterMetadataReply(IMemoryOwner<byte> reply, ulong commit) : IMemoryOwner<byte>
+{
+    public Memory<byte> Memory => reply.Memory;
+
+    internal ulong Commit => commit;
 
     public void Dispose() => reply.Dispose();
 }

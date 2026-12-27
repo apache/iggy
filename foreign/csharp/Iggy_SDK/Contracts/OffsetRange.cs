@@ -17,5 +17,8 @@
 
 namespace Apache.Iggy.Contracts;
 
-/// <summary>The offsets of a partition from the first to the last offset, both included.</summary>
-public readonly record struct OffsetRange(ulong First, ulong Last);
+/// <summary>
+///     The offsets of a partition from the first to the last offset, both included. <see cref="Last" /> is null when
+///     the end of the lost range is not known.
+/// </summary>
+public readonly record struct OffsetRange(ulong First, ulong? Last);

@@ -252,7 +252,8 @@ public class IggyPublisherBuilder
 
     /// <summary>
     ///     Registers an event handler for failed message batch sends.
-    ///     Invoked when a batch of messages fails to send after all retry attempts are exhausted.
+    ///     The publisher reports an unknown outcome or a final refusal without a retry. Other failures reach
+    ///     the handler after the last attempt. A fresh send after an unknown outcome can duplicate the batch.
     /// </summary>
     /// <param name="handler">The event handler to invoke when message batches fail to send.</param>
     /// <returns>The builder instance for method chaining.</returns>
@@ -499,6 +500,17 @@ public class IggyPublisherBuilder
             {
                 throw new InvalidOperationException("InitialRetryDelay must be less than or equal to MaxRetryDelay.");
             }
+
+            ValidateRetryBackoffMultiplier(Config);
+        }
+    }
+
+    internal static void ValidateRetryBackoffMultiplier(IggyPublisherConfig config)
+    {
+        if (config.EnableRetry && config.RetryBackoffMultiplier < 0)
+        {
+            throw new InvalidOperationException(
+                "RetryBackoffMultiplier must be greater than or equal to 0 when EnableRetry is true.");
         }
     }
 }

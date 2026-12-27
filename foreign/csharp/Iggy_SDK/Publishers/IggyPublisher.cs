@@ -31,6 +31,7 @@ namespace Apache.Iggy.Publishers;
 /// </summary>
 public partial class IggyPublisher : IAsyncDisposable
 {
+    private readonly SemaphoreSlim _initGate = new(1, 1);
     private readonly ILogger<IggyPublisher> _logger;
     private int _disposeState;
 
@@ -67,6 +68,9 @@ public partial class IggyPublisher : IAsyncDisposable
     /// <param name="logger">Logger instance for diagnostic output.</param>
     public IggyPublisher(IIggyClient client, IggyPublisherConfig config, ILogger<IggyPublisher> logger)
     {
+        ArgumentNullException.ThrowIfNull(config);
+        IggyPublisherBuilder.ValidateRetryBackoffMultiplier(config);
+
         Client = client;
         Config = config;
         _logger = logger;
@@ -151,7 +155,8 @@ public partial class IggyPublisher : IAsyncDisposable
 
     /// <summary>
     ///     Subscribe to message batch failed events, raised when a batch fails to send over the transport or to
-    ///     encrypt (after retries, if enabled) with a snapshot of the failed messages for inspection or re-send.
+    ///     encrypt, with a snapshot of the messages. An unknown outcome or a final refusal ends the batch immediately.
+    ///     A new send after an unknown outcome can duplicate a committed write.
     ///     Serializer drops are reported via <see cref="SubscribeOnBackgroundError" /> instead.
     /// </summary>
     /// <param name="handler">The handler to invoke on message batch failures</param>
@@ -178,32 +183,49 @@ public partial class IggyPublisher : IAsyncDisposable
     /// <exception cref="TopicNotFoundException">Thrown when the topic doesn't exist and auto-creation is disabled.</exception>
     public async Task InitAsync(CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeState) != 0, this);
         if (IsInitialized)
         {
             LogPublisherAlreadyInitialized();
             return;
         }
 
-        await Client.ConnectAsync(ct);
-
-        LogInitializingPublisher(Config.StreamId, Config.TopicId);
-        if (!string.IsNullOrEmpty(Config.Login) && !Config.CreateIggyClient)
+        await _initGate.WaitAsync(ct);
+        try
         {
-            await Client.LoginUserAsync(Config.Login, Config.Password, ct);
-            LogUserLoggedIn(Config.Login);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeState) != 0, this);
+            if (IsInitialized)
+            {
+                LogPublisherAlreadyInitialized();
+                return;
+            }
+
+            await Client.ConnectAsync(ct);
+
+            LogInitializingPublisher(Config.StreamId, Config.TopicId);
+            if (!string.IsNullOrEmpty(Config.Login) && !Config.CreateIggyClient)
+            {
+                await Client.LoginUserAsync(Config.Login, Config.Password, ct);
+                LogUserLoggedIn(Config.Login);
+            }
+
+            await CreateStreamIfNeededAsync(ct);
+            await CreateTopicIfNeededAsync(ct);
+
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeState) != 0, this);
+            if (Config.EnableBackgroundSending)
+            {
+                BackgroundProcessor?.Start();
+                LogBackgroundSendingStarted();
+            }
+
+            IsInitialized = true;
+            LogPublisherInitialized();
         }
-
-        await CreateStreamIfNeededAsync(ct);
-        await CreateTopicIfNeededAsync(ct);
-
-        if (Config.EnableBackgroundSending)
+        finally
         {
-            BackgroundProcessor?.Start();
-            LogBackgroundSendingStarted();
+            _initGate.Release();
         }
-
-        IsInitialized = true;
-        LogPublisherInitialized();
     }
 
     /// <summary>

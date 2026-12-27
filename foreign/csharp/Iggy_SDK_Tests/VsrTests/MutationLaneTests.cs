@@ -235,6 +235,26 @@ public sealed class MutationLaneTests
         lanes.Complete(await third.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
     }
 
+    [Fact]
+    public async Task given_an_abandoned_replaying_operation_when_drop_retained_runs_should_cancel_its_lifetime()
+    {
+        var lanes = new MutationLanes(Session(), Configuration(1));
+        var lane = new MutationLane(17, 3);
+        var operation = await EnterAsync(lanes, lane);
+        var id = operation.Identity.RequestId;
+        lanes.Retain(operation);
+        var replay = Assert.IsType<ClientOperation>(lanes.AcquireRetained(id));
+        Assert.True(lanes.BeginReplay(replay));
+        lanes.Abandon(id);
+
+        lanes.DropRetained();
+
+        Assert.True(replay.Lifetime.IsCancellationRequested);
+        Assert.False(lanes.Owns(replay));
+        lanes.EndReplay(replay);
+        replay.Frame.Release();
+    }
+
     /// <summary>A send, retained or not, leaves the progress lane of its partition free.</summary>
     [Theory]
     [InlineData(false)]

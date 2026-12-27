@@ -23,88 +23,79 @@ namespace Apache.Iggy.Tests.UtilityTests;
 public class EventAggregatorTests
 {
     [Fact]
-    public void Subscribe_ShouldExecuteCallback()
+    public async Task Subscribe_ShouldExecuteCallback()
     {
-        var executed = false;
-        var executedEventValue = string.Empty;
+        var executed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var eventAggregator = new EventAggregator<string>(NullLoggerFactory.Instance);
         eventAggregator.Subscribe(e =>
         {
-            executed = true;
-            executedEventValue = e;
+            executed.TrySetResult(e);
             return Task.CompletedTask;
         });
 
         eventAggregator.Publish("test");
 
-        Assert.True(executed);
+        var executedEventValue = await executed.Task.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
         Assert.Equal("test", executedEventValue);
     }
 
     [Fact]
-    public void Subscribe_MultipleCallback_ShouldExecuteAll()
+    public async Task Subscribe_MultipleCallback_ShouldExecuteAll()
     {
-        var executed_1 = false;
-        var executedEventValue_1 = string.Empty;
-        var executed_2 = false;
-        var executedEventValue_2 = string.Empty;
+        var executed1 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executed2 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var eventAggregator = new EventAggregator<string>(NullLoggerFactory.Instance);
         eventAggregator.Subscribe(e =>
         {
-            executed_1 = true;
-            executedEventValue_1 = e;
+            executed1.TrySetResult(e);
             return Task.CompletedTask;
         });
 
         eventAggregator.Subscribe(e =>
         {
-            executed_2 = true;
-            executedEventValue_2 = e;
+            executed2.TrySetResult(e);
             return Task.CompletedTask;
         });
 
         eventAggregator.Publish("test");
 
-        Assert.True(executed_1);
-        Assert.Equal("test", executedEventValue_1);
-        Assert.True(executed_2);
-        Assert.Equal("test", executedEventValue_2);
+        var values = await Task.WhenAll(executed1.Task, executed2.Task)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal("test", values[0]);
+        Assert.Equal("test", values[1]);
     }
 
     [Fact]
-    public void Unsubscribe_ShouldNotExecuteCallback()
+    public async Task Unsubscribe_ShouldNotExecuteCallback()
     {
-        var executed_1 = false;
-        var executedEventValue_1 = string.Empty;
-        var executed_2 = false;
-        var executedEventValue_2 = string.Empty;
+        var executed1 = false;
+        var executed2 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var eventAggregator = new EventAggregator<string>(NullLoggerFactory.Instance);
-        Func<string, Task> handler_1 = e =>
+        Func<string, Task> handler1 = e =>
         {
-            executed_1 = true;
-            executedEventValue_1 = e;
+            executed1 = true;
             return Task.CompletedTask;
         };
 
-        eventAggregator.Subscribe(handler_1);
+        eventAggregator.Subscribe(handler1);
         eventAggregator.Subscribe(e =>
         {
-            executed_2 = true;
-            executedEventValue_2 = e;
+            executed2.TrySetResult(e);
             return Task.CompletedTask;
         });
 
-        eventAggregator.Unsubscribe(handler_1);
+        eventAggregator.Unsubscribe(handler1);
 
         eventAggregator.Publish("test");
 
-        Assert.False(executed_1);
-        Assert.Equal(string.Empty, executedEventValue_1);
-        Assert.True(executed_2);
-        Assert.Equal("test", executedEventValue_2);
+        var executedEventValue2 = await executed2.Task.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+        Assert.False(executed1);
+        Assert.Equal("test", executedEventValue2);
     }
 
     [Fact]
@@ -126,16 +117,14 @@ public class EventAggregatorTests
     }
 
     [Fact]
-    public void Callback_WithException_ShouldNotThrow()
+    public async Task Callback_WithException_ShouldNotThrow()
     {
-        var executed = false;
-        var executedEventValue = string.Empty;
+        var executed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var eventAggregator = new EventAggregator<string>(NullLoggerFactory.Instance);
         eventAggregator.Subscribe(e =>
         {
-            executed = true;
-            executedEventValue = e;
+            executed.TrySetResult(e);
             return Task.CompletedTask;
         });
 
@@ -143,7 +132,8 @@ public class EventAggregatorTests
 
         eventAggregator.Publish("test");
 
-        Assert.True(executed);
+        var executedEventValue = await executed.Task.WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
         Assert.Equal("test", executedEventValue);
     }
 
@@ -171,5 +161,50 @@ public class EventAggregatorTests
         await Task.Delay(400, TestContext.Current.CancellationToken);
         Assert.True(executed);
         Assert.Equal("test", executedEventValue);
+    }
+
+    [Fact]
+    public async Task given_an_async_handler_when_two_events_publish_in_sequence_should_finish_first_before_starting_second()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var trace = new List<string>();
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var eventAggregator = new EventAggregator<string>(NullLoggerFactory.Instance);
+        eventAggregator.Subscribe(async e =>
+        {
+            lock (trace)
+            {
+                trace.Add($"start:{e}");
+            }
+
+            if (e == "first")
+            {
+                firstStarted.TrySetResult();
+                await releaseFirst.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+
+            lock (trace)
+            {
+                trace.Add($"end:{e}");
+            }
+
+            if (e == "second")
+            {
+                secondFinished.TrySetResult();
+            }
+        });
+
+        eventAggregator.Publish("first");
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        eventAggregator.Publish("second");
+
+        Assert.False(secondFinished.Task.IsCompleted);
+        releaseFirst.TrySetResult();
+
+        await secondFinished.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        Assert.Equal(["start:first", "end:first", "start:second", "end:second"], trace);
     }
 }

@@ -16,6 +16,7 @@
 // under the License.
 
 using Apache.Iggy.Encryption;
+using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
 
 namespace Apache.Iggy.IggyClient;
@@ -28,6 +29,11 @@ namespace Apache.Iggy.IggyClient;
 public interface IIggyClient : IIggyPublisher, IIggyStream, IIggyTopic, IIggyConsumer, IIggyOffset, IIggyConsumerGroup,
     IIggySystem, IIggyPartition, IIggySegment, IIggyUsers, IIggyPersonalAccessToken, IDisposable
 {
+    /// <summary>
+    ///     Gets the current connection state of the client.
+    /// </summary>
+    ConnectionState State { get; }
+
     /// <summary>
     ///     The message encryptor configured on this client, or null when encryption is disabled. When set, the client
     ///     encrypts on send and decrypts on poll for the whole connection. Defaults to null so existing
