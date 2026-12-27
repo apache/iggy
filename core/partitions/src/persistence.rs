@@ -1434,15 +1434,19 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                     epoch: previous,
                     through_op,
                     ..
-                }
-                | Mutation::Reset {
-                    epoch: previous,
-                    op: through_op,
-                    ..
                 } if *through_op < from_op => {
                     *previous = epoch;
                     self.checkpoint_requested
                         .set(self.checkpoint_requested.get().max(*through_op));
+                    true
+                }
+                Mutation::Reset {
+                    epoch: previous,
+                    op,
+                    ..
+                } if *op < from_op => {
+                    *previous = epoch;
+                    self.checkpoint_requested.set(*op);
                     true
                 }
                 // The appends kept below this cut extend the log that an earlier

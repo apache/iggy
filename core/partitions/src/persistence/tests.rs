@@ -225,6 +225,34 @@ async fn given_a_queued_reset_when_a_later_op_is_truncated_should_keep_the_reset
 }
 
 #[compio::test]
+async fn given_a_queued_reset_to_an_earlier_op_when_truncating_should_allow_new_checkpoints() {
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare(3, second.header().checksum);
+    persistence.reset(3, Some(third.header().checksum));
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 3);
+
+    persistence.reset(1, Some(first.header().checksum));
+    persistence.append(second.into_frozen(), true).unwrap();
+    persistence.append(third.into_frozen(), true).unwrap();
+    persistence.truncate_from(3);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 1);
+    assert!(!persistence.checkpoint_pending());
+
+    persistence.checkpoint(2);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 2);
+}
+
+#[compio::test]
 async fn checkpoint_tracks_only_dirty_files_and_preserves_committed_barriers_on_truncation() {
     let directory = tempdir().unwrap();
     let wal_directory = directory.path().join("prepares-7");
