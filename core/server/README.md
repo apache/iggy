@@ -697,8 +697,9 @@ what is left on disk:
   follows each segment to the next one. Every segment it takes must start where
   the one before it ended, or past a gap that a local `.anchor` names, end at or
   below the tiered floor and below the first local `.log` and the segment the
-  WAL checkpoint names, hold bytes, have an index, and agree with the manifest
-  when the manifest lists it. The manifest is only a check: it can trail the
+  WAL checkpoint names, hold bytes, and agree with the manifest when it lists
+  the segment. A verified log can supply its missing index when read. If an
+  index exists, it must contain at least one whole entry and no partial entry. The manifest is only a check: it can trail the
   store by a minute, so a segment it does not list yet is taken from the
   store. The trim point of the rebuilt chain is the truncation that metadata
   committed, so the rebuild drives no truncation and no delete. When
@@ -1035,8 +1036,8 @@ RSA key stops the boot. The token reaches every shard and is refreshed as the
 on the bucket.
 
 At boot the server reads the store identity object `<prefix>/meta/identity`
-once. Only a missing bucket, rejected credentials or a store that ignores
-conditional puts stop the boot. If the store does not answer within
+once. Startup stops if the bucket is missing, credentials are rejected, or
+the store ignores a condition on a PUT or DELETE. If the store does not answer within
 `request_timeout`, or 5 seconds at most, the server starts with the
 `object_store_unreachable` gauge at 1. The store identity check judges any
 other answer.
@@ -1060,13 +1061,18 @@ identity object. It deletes what an earlier check left there, creates the
 object create-only, which the store must take, creates it again, which the
 store must refuse, puts with `If-Match` on an etag that differs from the
 object's in its last character, which the store must refuse, and with
-`If-Match` on the object's own etag, which the store must take. Then it
-deletes the object. A store that does otherwise fails the check: the node runs
-no uploads or object deletes, and logs the settings to fix. A refusal that
+`If-Match` on the object's own etag, which the store must take. The probe
+then tries a conditional DELETE with a stale ETag (generation on GCS).
+A precondition failure or an explicit unsupported result from the backend
+passes the check. S3 and GCS treat HTTP 501 as temporary unavailability:
+the node starts and retries the check before its first upload. A store that
+deletes the object despite the stale condition fails the check. The probe
+cleans up its key. If a store violates a condition, the node runs no uploads
+or object deletes and logs the settings to fix. A refusal that
 meets another write of the probe key, such as a late put of a check that timed
 out, does not fail it, and the check runs again. The rule is the same for
 tiered and geo topics, because both publish their manifests the same way. At
-boot the probe sends the same puts when the identity object is already there,
+boot the probe runs the same checks when the identity object is already there,
 and a store that does otherwise stops the boot. The `fs` backend keeps one
 lock file next to each probe key, so a root holds at most one per node.
 

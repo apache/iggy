@@ -312,6 +312,8 @@ The direct restart from 0.10.1-edge.11 does not require the intermediate revisio
 
 Revision 26 adds a distinct replicated result for a client deletion of a sealed first segment ending at offset zero. Revision 26 reads revision 23 journals. A revision 23 replica would replay a new first-offset deletion as an empty request. All replicas must use the same target build.
 
+For tiered storage, the startup probe now sends a conditional DELETE against its disposable key using a stale ETag (or generation on GCS). A precondition failure passes the probe. A backend that explicitly reports an unsupported conditional delete also passes. S3 and GCS treat HTTP 501 as temporary unavailability, so the node starts and retries the check before its first upload. Deleting the object despite the stale condition fails the probe and prevents startup against a claimed root.
+
 Use the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-23) from revision 23. Back up each stopped replica before starting revision 26. For rollback, restore the backups together before starting revision 23. The catalog retains the qualified paths to revision 23. An upgrade to revision 26 requires manual restart and storage preflight.
 
 ## Coordinated restart for replica wire revisions 19 through 23

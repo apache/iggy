@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The check that a store decides the conditional puts which writers that
-//! can race rely on.
+//! Check the store conditions that protect concurrent uploads and deletes.
 //!
 //! Every object that two writers can race to create is created with
 //! [`PutMode::IfAbsent`], and the primary of a partition replaces its
@@ -42,8 +41,8 @@ const PROBE_BODY: &[u8] = b"iggy conditional write probe\n";
 /// deletes any object left by a previous attempt.
 ///
 /// # Errors
-/// [`ObjectStoreError::Unsupported`] when the store took or refused a put
-/// against its condition. [`ObjectStoreError::Contended`] when a refused put
+/// [`ObjectStoreError::Unsupported`] when the store violates a put condition
+/// or deletes the probe despite a stale etag. [`ObjectStoreError::Contended`] when a refused put
 /// met an object that another write left under the key, such as a put of
 /// an earlier check that timed out and landed late. Any other error of a
 /// put, a head or a delete.
