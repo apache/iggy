@@ -375,6 +375,8 @@ pub struct CapturedPartitionIo<SB> {
 #[derive(Default)]
 pub struct PartitionIoQuiescence {
     active: Cell<Option<PartitionIoIdentity>>,
+    // Teardown can finish a submitted inline syscall even after its owner is unmounted.
+    inline_install: futures::lock::Mutex<Option<crate::state_transfer::InlineInstallJob>>,
     local_work: Cell<usize>,
     retiring: Cell<bool>,
     deleting: Cell<bool>,
@@ -405,12 +407,34 @@ impl PartitionIoQuiescence {
     }
 
     /// No job, no local work, and no retirement or interruption under way.
-    pub(crate) const fn is_idle(&self) -> bool {
+    pub(crate) fn is_idle(&self) -> bool {
         !self.has_work() && !self.retiring.get() && !self.interrupted.get()
     }
 
-    pub(crate) const fn has_work(&self) -> bool {
-        self.active.get().is_some() || self.local_work.get() != 0
+    pub(crate) fn has_work(&self) -> bool {
+        self.active.get().is_some() || self.local_work.get() != 0 || self.inline_install_pending()
+    }
+
+    pub(crate) fn inline_install_pending(&self) -> bool {
+        self.inline_install
+            .try_lock()
+            .is_none_or(|job| job.is_some())
+    }
+
+    pub(crate) fn start_inline_install(&self, job: crate::state_transfer::InlineInstallJob) {
+        let Some(mut slot) = self.inline_install.try_lock() else {
+            unreachable!("the previous install job must settle before capture");
+        };
+        assert!(slot.is_none(), "an inline install job is still in flight");
+        *slot = Some(job);
+    }
+
+    pub(crate) async fn settle_inline_install(&self) -> Option<PartitionIoResult> {
+        let mut slot = self.inline_install.lock().await;
+        let result = slot.as_mut()?.await;
+        *slot = None;
+        drop(slot);
+        Some(result)
     }
 
     pub(crate) fn set(&self, active: Option<PartitionIoIdentity>) {
@@ -462,6 +486,9 @@ impl PartitionIoQuiescence {
     }
 
     async fn drain(&self) -> std::io::Result<()> {
+        // Retirement closes admission. Only the retiring owner or its drain can
+        // finish this job, and neither drops a pending syscall on cancellation.
+        drop(self.settle_inline_install().await);
         futures::future::poll_fn(|context| {
             if self.interrupted.get() {
                 return Poll::Ready(Err(std::io::Error::other(
@@ -1183,8 +1210,8 @@ pub fn file_phase_charge<'path, SB: SuperblockStore>(
 
 async fn remove_if_present(path: &str) -> std::io::Result<()> {
     #[cfg(test)]
-    if let Some(unlink) = test_file_op::take(path) {
-        return match unlink.run(std::fs::remove_file::<String>).await {
+    if let Some(unlink) = test_file_op::held_unlink(path) {
+        return match unlink.await {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             outcome => outcome,
         };
@@ -1268,6 +1295,10 @@ pub mod test_file_op {
         let operation = take(source)?;
         let target = target.to_owned();
         Some(operation.run(move |staged_path| std::fs::rename(staged_path, target)))
+    }
+
+    pub fn held_unlink(path: &str) -> Option<impl Future<Output = io::Result<()>> + use<>> {
+        Some(take(path)?.run(std::fs::remove_file::<String>))
     }
 
     impl HeldFileOp {
@@ -1398,6 +1429,17 @@ async fn remove_offset_files<S: DurableStorage>(
                 continue;
             }
         };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if let Some(id) = crate::offset_storage::offset_replacement_id(name) {
+            // CommitOffsets still needs this offer's staged siblings. Other
+            // replacements may survive a cancelled install and are never live.
+            if retained.binary_search(&id).is_err() {
+                crate::offset_recovery::remove_stale_replacement(storage, &path, name).await;
+            }
+            continue;
+        }
         let Some(path) = path.to_str() else {
             continue;
         };

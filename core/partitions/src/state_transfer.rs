@@ -2153,8 +2153,6 @@ pub(crate) struct PendingInstall {
     planned_offsets: Vec<PlannedOffsetWrite>,
     next_offset: u64,
     phase: InstallPhase,
-    /// An isolated install keeps each submitted job until it accepts the result.
-    inline_job: Option<InlineInstallJob>,
     /// The previous history may have log files outside the live segment list.
     sweep_untracked_logs: bool,
     drain: Option<crate::PersistenceDrain>,

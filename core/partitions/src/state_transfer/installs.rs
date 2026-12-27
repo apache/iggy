@@ -105,7 +105,7 @@ where
         chain_bytes: Option<&[u8]>,
         peer: u8,
     ) -> Result<(), PartitionInstallError> {
-        if self.is_shutting_down() {
+        if self.is_shutting_down() || self.io_active.is_retiring() {
             return Err(PartitionInstallError::ShuttingDown);
         }
         if matches!(
@@ -119,7 +119,7 @@ where
                 source: std::io::Error::other("a state transfer install is already active"),
             });
         }
-        if self.inline_retention_io_pending() {
+        if self.inline_install_io_pending() || self.inline_retention_io_pending() {
             return Err(PartitionInstallError::SwapIo {
                 path: self.partition_dir.clone().unwrap_or_default(),
                 source: std::io::Error::other("an isolated file job is still in flight"),
@@ -252,12 +252,7 @@ where
         }
         match self.capture_isolated_install_frontier(frontier) {
             Ok(Some(job)) => {
-                let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
-                    self.transition.as_mut()
-                else {
-                    unreachable!("a frontier write requires an install");
-                };
-                install.inline_job = Some(job);
+                self.io_active.start_inline_install(job);
                 self.settle_inline_install_io().await;
                 crate::PartitionIoStep::Progress
             }
@@ -1620,6 +1615,11 @@ where
         // queued requests were admitted under the history retired above.
         self.consensus().clear_pipeline();
         self.clear_install_offsets(0);
+        // Convergence discarded the unpublished table. Keep evidence of lost
+        // offsets, but an originally empty table must not mask later commits.
+        if self.install_local_offset_count() == 0 {
+            self.clear_install_offset_count();
+        }
         self.segment_checksum_cache.borrow_mut().clear();
         self.drop_segment_chain();
         let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
@@ -1763,7 +1763,6 @@ where
             planned_offsets,
             next_offset,
             phase: InstallPhase::StageOffsets(0),
-            inline_job: None,
             sweep_untracked_logs: self.persistence.is_some() || self.materialization_missing,
             drain: None,
             synced_files: BTreeSet::new(),
@@ -2102,6 +2101,15 @@ where
         // Failed cleanup also needs acceptance: the remaining paths transfer
         // to install at the frontier, and a failed trim fences until repair.
         let _settled_retention = self.settle_inline_retention_io().await;
+        if self.io_active.is_retiring() || self.is_shutting_down() {
+            return Err(PartitionInstallError::ShuttingDown);
+        }
+        if self.io_active.get().is_some() {
+            return Err(PartitionInstallError::SwapIo {
+                path: self.partition_dir.clone().unwrap_or_default(),
+                source: std::io::Error::other("a dispatched file job is still in flight"),
+            });
+        }
         let peer = self.consensus().primary_index(self.consensus().view());
         let mut pending = self.prepare_state_transfer_install(
             commit_op,
@@ -2132,20 +2140,24 @@ where
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
         ));
+        self.run_inline_install(config).await
+    }
+
+    async fn run_inline_install(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<PartitionInstallOutcome, PartitionInstallError> {
         loop {
+            if self.io_active.is_retiring() {
+                return Err(PartitionInstallError::ShuttingDown);
+            }
             match self.drive_install_io().await {
                 crate::PartitionIoStep::Progress => {}
                 crate::PartitionIoStep::Ready(_) => {
                     match self.capture_install_io::<journal::superblock::PingPongSuperblock>(config)
                     {
                         Ok(job) => {
-                            let Some(crate::iggy_partition::PendingPartitionTransition::Install(
-                                install,
-                            )) = self.transition.as_mut()
-                            else {
-                                unreachable!("capturing a file job requires an install");
-                            };
-                            install.inline_job = Some(Box::pin(job.execute()));
+                            self.io_active.start_inline_install(Box::pin(job.execute()));
                             self.settle_inline_install_io().await;
                         }
                         Err(error) => self.fail_install_capture(error),
@@ -2194,24 +2206,19 @@ where
     }
 
     pub(crate) fn inline_install_io_pending(&self) -> bool {
-        matches!(
-            &self.transition,
-            Some(crate::iggy_partition::PendingPartitionTransition::Install(install))
-                if install.inline_job.is_some()
-        )
+        self.io_active.inline_install_pending()
     }
 
     pub(crate) async fn settle_inline_install_io(&mut self) {
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
-            self.transition.as_mut()
-        else {
-            return;
-        };
-        if let Some(job) = install.inline_job.as_mut() {
-            // Dropping the caller does not drop the submitted future. On
-            // blocking backends, its syscall can still run after cancellation.
-            let result = job.await;
-            install.inline_job = None;
+        if let Some(result) = self.io_active.settle_inline_install().await
+            && !self.io_active.is_retiring()
+            && matches!(
+                self.transition,
+                Some(crate::iggy_partition::PendingPartitionTransition::Install(
+                    _
+                ))
+            )
+        {
             if let crate::PartitionIoResult::Superblock(result) = result {
                 // Install writes are admitted only outside retry backoff.
                 let verdict = if self.accept_superblock(result, false) {

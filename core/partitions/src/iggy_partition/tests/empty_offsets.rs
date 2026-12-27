@@ -17,6 +17,8 @@
 
 use super::*;
 
+mod cancelled_install;
+
 #[compio::test]
 async fn given_empty_transfer_frontier_when_incoming_offsets_are_clamped_out_should_remove_old_files()
  {
@@ -358,6 +360,55 @@ async fn given_failed_install_convergence_when_retried_should_require_delete_pro
         .await
         .unwrap();
     assert_eq!(receiver.consensus().commit_min(), COMMIT_OP);
+}
+
+#[compio::test]
+async fn given_a_new_offset_after_install_convergence_when_offered_empty_state_should_keep_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = repair_config();
+    let (mut receiver, _) = recording_partition();
+    receiver.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    set_offset_dirs_under(&mut receiver, directory.path());
+    let mut offer = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: receiver.dedup().capacity(),
+        external_groups: vec![(41, 10)],
+        ..Default::default()
+    };
+    receiver
+        .queue_state_transfer_install(1, Vec::new(), &offer.encode(), 0)
+        .unwrap();
+    Box::pin(pause_install_after(&mut receiver, &config, |job| {
+        matches!(job, crate::io::TransferFileJob::StageOffsets(_))
+    }))
+    .await;
+    // Lose the staged file before rename so the install must converge.
+    std::fs::remove_file(directory.path().join("offsets/external_groups/41.tmp")).unwrap();
+    assert!(Box::pin(finish_install_io(&mut receiver)).await.is_err());
+    assert!(!receiver.requires_state_transfer());
+
+    Box::pin(receiver.on_request(
+        store_offset_request(42, 1, ConsumerKind::ExternalGroup, 77, 800, AckLevel::NoAck),
+        None,
+    ))
+    .await;
+    let path = directory.path().join("offsets/external_groups/77");
+    assert_eq!(receiver.external_group_offset(77), Some(800));
+    let stored = std::fs::read(&path).unwrap();
+    offer.external_groups.clear();
+    let commit_op = receiver.consensus().commit_min() + 1;
+    let result =
+        Box::pin(receiver.install_state_transfer(&config, commit_op, Vec::new(), &offer.encode()))
+            .await;
+    assert!(matches!(
+        result,
+        Err(
+            crate::state_transfer::PartitionInstallError::OfferErasesDurableOffsets {
+                local_offsets: 1
+            }
+        )
+    ));
+    assert_eq!(receiver.external_group_offset(77), Some(800));
+    assert_eq!(std::fs::read(path).unwrap(), stored);
 }
 
 #[compio::test]
