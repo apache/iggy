@@ -91,7 +91,7 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest pause before a slot or a sweep tries again.
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
-/// How long a sweep waits for the sign-in on one endpoint while another endpoint follows it in
+/// The longest a sweep waits for the sign-in on one endpoint while another endpoint follows it in
 /// the pass. A starved node accepts the connection but can leave a sign-in unanswered until its
 /// deadline, while a healthy node answers in milliseconds.
 const ENDPOINT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -854,9 +854,14 @@ impl LinksShared {
             let mut config_fault = None;
             let mut sign_in_failure = None;
             for (index, endpoint) in candidates.iter().enumerate() {
-                let followed = index + 1 < unpassed;
+                let followers = unpassed.saturating_sub(index + 1);
                 match self
-                    .try_endpoint(endpoint, automatic_sign_in, followed, &mut sign_in_deadline)
+                    .try_endpoint(
+                        endpoint,
+                        automatic_sign_in,
+                        followers,
+                        &mut sign_in_deadline,
+                    )
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -937,18 +942,20 @@ impl LinksShared {
         (candidates, unpassed)
     }
 
-    /// Dials `endpoint` and signs in there. When another endpoint `followed` it in the pass, a
-    /// sign-in without an answer after [`ENDPOINT_SIGN_IN_TIMEOUT`], or with only a transient
-    /// refusal, gives that endpoint its turn. The first endpoint that accepts the connection
+    /// Dials `endpoint` and signs in there. The first endpoint that accepts the connection
     /// starts `sign_in_deadline`, which bounds every later dial, sign-in and roster read of the
-    /// sweep.
+    /// sweep. While `followers` endpoints that no sign-in passed come after this one in the
+    /// pass, the sign-in gets an even share of the time left, at most
+    /// [`ENDPOINT_SIGN_IN_TIMEOUT`], and a sign-in without an answer by then, or with only a
+    /// transient refusal, gives the next endpoint its turn.
     async fn try_endpoint(
         self: &Arc<Self>,
         endpoint: &str,
         automatic_sign_in: bool,
-        followed: bool,
+        followers: usize,
         sign_in_deadline: &mut Option<Instant>,
     ) -> Result<(), Attempt> {
+        let followed = followers > 0;
         sweeping(self.table().state).map_err(Attempt::Failed)?;
         if passed(*sign_in_deadline) {
             return Err(Attempt::SignInLost(IggyError::TransientNotAccepted));
@@ -985,7 +992,12 @@ impl LinksShared {
         // login, still applies.
         let sweep_deadline = *sign_in_deadline.get_or_insert_with(binary_operation_deadline);
         let deadline = if followed {
-            sweep_deadline.min(Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT)
+            // Endpoints that accept and never answer then cannot use up the
+            // time of a healthy endpoint later in the pass.
+            let now = Instant::now();
+            let share = sweep_deadline.saturating_duration_since(now)
+                / u32::try_from(followers + 1).unwrap_or(u32::MAX);
+            now + share.min(ENDPOINT_SIGN_IN_TIMEOUT)
         } else {
             sweep_deadline
         };
