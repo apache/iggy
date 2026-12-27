@@ -66,7 +66,7 @@ use iggy_gateway_kafka::protocol::api::{
 };
 
 use codec::Decoder;
-use iggy_server::TestServer;
+use iggy_server::{TestServer, without_manage_servers};
 use poll_relay::PollRelay;
 use wire::{
     JoinGroupParams, build_delete_groups_request, build_describe_groups_request,
@@ -139,12 +139,17 @@ async fn state_with_groups(
 /// the shortest session, and so is the deadline of a deletion. A test outwaits it while the relay
 /// holds a call.
 async fn state_through(server: &TestServer, relay: &PollRelay) -> GatewayState {
+    impatient_state(relay.config(server)).await
+}
+
+/// See [`state_through`].
+async fn impatient_state(config: IggyBridgeConfig) -> GatewayState {
     let groups = GroupCoordinatorConfig {
         min_session_timeout: Duration::from_secs(1),
         deletion_hold: Duration::from_millis(500),
         ..groups_config()
     };
-    state_with_groups(relay.config(server), groups).await
+    state_with_groups(config, groups).await
 }
 
 /// Past the 30 s after which the SDK gives up on a call. A write that Iggy has not answered by
@@ -1082,6 +1087,77 @@ async fn delete_groups_on_a_topic_created_again(
     );
     assert_eq!(group_id(OTHER).await, listed, "it stays");
     assert_eq!(committed(&elsewhere, OTHER, "orders").await, 42);
+}
+
+/// A commit names its topic by the Kafka name, which another topic has once the first one was
+/// deleted and created again. An offset that was on its way then counts for no topic, whether the
+/// commit had yet to store it or to create the Iggy group. The next commit goes to the new topic.
+#[tokio::test]
+#[serial]
+async fn given_a_topic_created_again_while_a_commit_waits_should_not_store_its_offset_there() {
+    for reads_change_log in [true, false] {
+        for held in [
+            Operation::StoreConsumerOffset,
+            Operation::CreateConsumerGroup,
+        ] {
+            commit_to_a_topic_created_again(reads_change_log, held).await;
+        }
+    }
+}
+
+/// Commits an offset of [`GROUP`] while a relay keeps its `held` request. The topic is created
+/// again meanwhile. The user of the bridge may read Iggy's change log only with `reads_change_log`.
+async fn commit_to_a_topic_created_again(reads_change_log: bool, held: Operation) {
+    let case = format!("{held:?}, the change log is read: {reads_change_log}");
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    seed_topic(&server, "orders").await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let mut config = relay.config(&server);
+    if !reads_change_log {
+        let user = without_manage_servers(&server).await;
+        (config.username, config.password) = (user.username, user.password);
+    }
+    let state = impatient_state(config).await;
+    let bridge = state.bridge.as_ref().expect("a bridge");
+    let soon = tokio::time::Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        bridge.follows_change_log(soon).await,
+        Some(reads_change_log),
+        "{case}"
+    );
+    let commit_until_done = async |group: &'static str, offset: i64| {
+        let commit = || commit_partition(&state, group, "orders", 0, offset);
+        assert_eq!(retried(commit, |code| *code).await, ERROR_NONE, "{case}");
+    };
+    commit_until_done("billing-app", 1).await;
+
+    relay.stall_writes(Some(held));
+    assert_eq!(
+        commit_partition(&state, GROUP, "orders", 0, 5).await,
+        ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+        "{case}"
+    );
+    assert!(relay.kept() > 0, "the relay keeps the commit: {case}");
+    let raw = iggy_server::raw_client(&server).await;
+    let iggy_id = |name: &str| Identifier::named(name).expect("valid Iggy name");
+    raw.delete_topic(&iggy_id("kafka"), &iggy_id("orders"))
+        .await
+        .expect("delete the topic");
+    seed_topic(&server, "orders").await;
+    relay.stall_writes(None);
+    // The commits of a partition go one after another, so the kept one ends before this one.
+    commit_until_done("audit-app", 2).await;
+
+    for older in [GROUP, "billing-app"] {
+        assert_eq!(
+            committed(&state, older, "orders").await,
+            -1,
+            "{older}: {case}"
+        );
+    }
+    commit_until_done(GROUP, 7).await;
+    assert_eq!(committed(&state, GROUP, "orders").await, 7, "{case}");
 }
 
 /// Kafka refuses to delete a group while it has members. After they leave, the group goes with
