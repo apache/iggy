@@ -186,6 +186,20 @@ impl Spanning {
 }
 
 impl MuxLink {
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        let removed = {
+            let mut pending = self.shared.lock_pending();
+            if !matches!(
+                pending.waiters.get(&request),
+                Some((Awaiting::Cancelled(_), _))
+            ) {
+                return;
+            }
+            pending.waiters.remove(&request)
+        };
+        drop(removed);
+    }
+
     pub(crate) fn evicted(&self) -> bool {
         self.shared.evicted.load(Ordering::Acquire)
     }
@@ -323,9 +337,10 @@ impl MuxLink {
             .await
             .map_err(|_| IggyError::NotConnected)?
             .map_err(|_| IggyError::NotConnected)?;
-        let mut entry = self
-            .shared
-            .wait_for(request, waiter, frame.response_body_limit())?;
+        let late = late.filter(|_| cancellation.is_some());
+        let mut entry =
+            self.shared
+                .wait_for(request, waiter, frame.response_body_limit(), late.is_some())?;
         entry.reply = Some(reply);
         if !self.enqueue_frame(frame, deadline).await {
             return Err(IggyError::NotConnected);
@@ -335,7 +350,7 @@ impl MuxLink {
         write_permit.forget();
         *sent = true;
         entry.close_if_abandoned = unbound;
-        entry.late = late.filter(|_| cancellation.is_some());
+        entry.late = late;
         entry.cancellation = cancellation;
         let committing = entry.late.is_some();
         let Some(pending_reply) = entry.reply.as_mut() else {
@@ -522,10 +537,14 @@ impl MuxShared {
         request: u64,
         waiter: Waiter,
         limit: Option<usize>,
+        committing: bool,
     ) -> Result<PendingEntry<'_>, IggyError> {
         let mut pending = self.lock_pending();
         if !pending.open {
             return Err(IggyError::NotConnected);
+        }
+        if committing && pending.waiters.len() >= MAX_PENDING_PER_LINK {
+            return Err(IggyError::TransientNotAccepted);
         }
         match pending.waiters.entry(request) {
             // Two requests with one id could not tell their replies apart.
@@ -1611,11 +1630,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_full_late_reply_map_when_another_poll_leaves_should_bound_retained_callbacks()
+    {
+        let (link, _peer) = tcp_link();
+        for request in 1..=MAX_PENDING_PER_LINK as u64 + 1 {
+            let (waiter, _reply) = oneshot::channel();
+            let Ok(mut entry) = link.shared.wait_for(request, waiter, None, true) else {
+                break;
+            };
+            entry.late = Some(Box::new(|_| {}));
+        }
+        assert_eq!(
+            link.shared.lock_pending().waiters.len(),
+            MAX_PENDING_PER_LINK
+        );
+    }
+
+    #[tokio::test]
     async fn given_a_reply_being_dispatched_when_its_caller_leaves_should_still_settle_it() {
         let (link, _peer) = tcp_link();
         let (waiter, reply) = oneshot::channel();
         let (settled, late_reply) = oneshot::channel();
-        let mut entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let mut entry = link.shared.wait_for(1, waiter, None, false).unwrap();
         entry.reply = Some(reply);
         entry.late = Some(Box::new(move |result| {
             let _ = settled.send(result);
@@ -1639,7 +1675,7 @@ mod tests {
         let shared = Arc::clone(&link.shared);
         let (waiter, reply) = oneshot::channel();
         let (settled, late_reply) = oneshot::channel();
-        let mut entry = shared.wait_for(1, waiter, None).unwrap();
+        let mut entry = shared.wait_for(1, waiter, None, false).unwrap();
         entry.reply = Some(reply);
         entry.late = Some(Box::new(move |result| {
             let _ = settled.send(result);
@@ -1669,8 +1705,8 @@ mod tests {
         let message = Bytes::from(message);
         let (first_waiter, first) = oneshot::channel();
         let (second_waiter, second) = oneshot::channel();
-        let _first_entry = link.shared.wait_for(1, first_waiter, None).unwrap();
-        let _second_entry = link.shared.wait_for(2, second_waiter, None).unwrap();
+        let _first_entry = link.shared.wait_for(1, first_waiter, None, false).unwrap();
+        let _second_entry = link.shared.wait_for(2, second_waiter, None, false).unwrap();
         let mut spanning = Spanning::default();
 
         link.shared
@@ -1694,7 +1730,7 @@ mod tests {
         let (link, _peer) = tcp_link();
         let unwanted = reply(1, &reply_body(1));
         let (waiter, next) = oneshot::channel();
-        let _entry = link.shared.wait_for(2, waiter, None).unwrap();
+        let _entry = link.shared.wait_for(2, waiter, None, false).unwrap();
         let header_cut = HEADER_SIZE + 1;
         let tail_cut = unwanted.len() - 1;
         let mut spanning = Spanning::default();
@@ -1732,8 +1768,8 @@ mod tests {
         let late = reply(1, &reply_body(1));
         let (late_waiter, _late) = oneshot::channel();
         let (next_waiter, next) = oneshot::channel();
-        let late_entry = link.shared.wait_for(1, late_waiter, None).unwrap();
-        let _next_entry = link.shared.wait_for(2, next_waiter, None).unwrap();
+        let late_entry = link.shared.wait_for(1, late_waiter, None, false).unwrap();
+        let _next_entry = link.shared.wait_for(2, next_waiter, None, false).unwrap();
         let header_cut = HEADER_SIZE + 1;
         let tail_cut = late.len() - 1;
         let mut spanning = Spanning::default();
@@ -1780,7 +1816,7 @@ mod tests {
 
         // Now a repeated request with id 1 registers while the reader is skipping the body.
         let (waiter, delivered) = oneshot::channel();
-        let _entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let _entry = link.shared.wait_for(1, waiter, None, false).unwrap();
 
         // Finish the skipped body, then send the real reply for the repeated request 1.
         peer.write(stale[HEADER_SIZE..].to_vec()).await;
@@ -1799,7 +1835,7 @@ mod tests {
         let (link, _peer) = tcp_link();
         let late = reply(1, &reply_body(1));
         let (waiter, _reply) = oneshot::channel();
-        let entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let entry = link.shared.wait_for(1, waiter, None, false).unwrap();
         let mut spanning = Spanning::default();
         let tail = late.len() - 1;
         link.shared
@@ -1825,7 +1861,7 @@ mod tests {
         let (link, _peer) = tcp_link();
         let spanned = reply(1, &reply_body(1));
         let (waiter, delivered) = oneshot::channel();
-        let _entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let _entry = link.shared.wait_for(1, waiter, None, false).unwrap();
         let header_cut = HEADER_SIZE / 2;
         let body_cut = HEADER_SIZE + 1;
         let mut spanning = Spanning::default();
@@ -1860,8 +1896,11 @@ mod tests {
         let (link, _peer) = tcp_link();
         let (limited, _limited_reply) = oneshot::channel();
         let (ordinary, _ordinary_reply) = oneshot::channel();
-        let _limited_entry = link.shared.wait_for(1, limited, Some(BODY_LIMIT)).unwrap();
-        let _ordinary_entry = link.shared.wait_for(2, ordinary, None).unwrap();
+        let _limited_entry = link
+            .shared
+            .wait_for(1, limited, Some(BODY_LIMIT), false)
+            .unwrap();
+        let _ordinary_entry = link.shared.wait_for(2, ordinary, None, false).unwrap();
         let body = vec![0; BODY_LIMIT + 1];
         let mut frames = reply(3, &body);
         frames.extend_from_slice(&reply(2, &body));

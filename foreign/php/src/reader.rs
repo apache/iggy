@@ -75,8 +75,10 @@ impl PartitionReader {
     ///
     /// A failed read throws Iggy\Exception\ReadException. The reader stays usable and retries
     /// by itself. `HistoryUnavailable` (87) stops its partition until `seek()`. Under
-    /// `CommitPolicy::onRead()`, an unknown outcome stops its partition until the operation is
-    /// abandoned on the client and the partition is sought.
+    /// `CommitPolicy::onRead()`, if `lost` gives a range or `revoked` is true, call `next()`
+    /// again without abandoning or seeking. For a blocked partition, call `abandonOperation()`
+    /// and then `seek()`. Still seek if a late reply released the block and abandonment
+    /// reports `not_retained`.
     pub fn next(&mut self, timeout_micros: Option<&Zval>) -> PhpResult<Option<PolledMessages>> {
         let timeout = optional_unsigned::<u64>(timeout_micros, "timeout_micros")?;
         let reader = self.open_mut()?;

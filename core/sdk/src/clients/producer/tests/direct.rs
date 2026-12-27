@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::clients::ORDERING;
+use crate::http::scripted_server::{Reply, ScriptedServer};
 
 #[tokio::test(start_paused = true)]
 async fn given_an_encrypting_inner_client_when_a_multi_chunk_direct_send_fails_should_return_all_failed_messages_encrypted_once()
@@ -374,4 +375,29 @@ async fn given_an_uncertain_idempotent_keyed_send_when_history_changes_should_no
         WirePartitioning::PartitionId(3)
     );
     assert_eq!(sends[0].body, sends[1].body);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_direct_http_send_when_created_has_unreadable_confirmations_should_keep_the_commit()
+{
+    for reply in [
+        Reply::text(201, "invalid json"),
+        Reply::text(201, "{}").stalled_body(),
+    ] {
+        let server = ScriptedServer::start(vec![reply]).await;
+        let producer = producer_on(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let result = tokio::time::timeout(
+            OPERATION_TIMEOUT * 2,
+            producer.send_with_partitioning(
+                vec![message(b"committed")],
+                Some(Arc::new(Partitioning::balanced())),
+            ),
+        )
+        .await
+        .expect("a committed chunk must not wait indefinitely for confirmations");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].line.starts_with("POST "));
+        assert_eq!(result.unwrap().confirmations, []);
+    }
 }

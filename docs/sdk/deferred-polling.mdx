@@ -39,11 +39,13 @@ A one-shot poll rejects an automatic policy because it has no continuing process
 
 The Rust automatic policy defaults to every 10,000 messages or five seconds, whichever happens first, after processing. It also stores progress on close, shutdown and partition revocation. Processing counts when the application requests the next item, a handler succeeds, or the reader closes. Marked progress supports applications that finish work concurrently. Do not close a reader as if processing succeeded after a failed handler.
 
+With automatic commits, Python and PHP `shutdown()` and C++ `Close()` raise an exception if the final offset store fails or exceeds the drain timeout. The consumer still leaves the group. A zero drain timeout skips the final flush.
+
 ## Cancellation and uncertain results
 
 Cancellation removes a parked request when the server receives it. A committing poll can still have stored an offset.
 
-In the Rust SDK and its bindings, an unknown outcome blocks progress calls on the affected partitions, including committing polls and offset writes. Offset inspection still works. On TCP, WebSocket and QUIC, a definitive late reply releases the block even after a timeout. The poll cannot be replayed. If the outcome stays unknown, `abandon_operation` releases the block without undoing a store. If the reply arrived first, abandonment returns `OperationNotRetained`.
+In the Rust SDK and its bindings, an unknown outcome blocks progress calls on the affected partitions, including `Next` polls, polls that commit offsets and offset writes. Offset inspection and explicit offset reads without auto-commit still work. On TCP, WebSocket and QUIC, a definitive late reply releases the block even after a timeout. The poll cannot be replayed. If the outcome stays unknown, `abandon_operation` releases the block without undoing a store. If the reply arrived first, abandonment returns `OperationNotRetained`.
 
 The Rust reader and its bindings report `FetchProgressUncertain` if a group member loses a partition before recovering an unresolved `OnRead` poll. Check `revoked` in Rust, Python and PHP or `Revoked()` in C++. If true, resume reading without abandoning or seeking, even if the partition has returned. The first potentially missing offset is available as `first_missing` or `FirstMissing()` when known.
 

@@ -682,9 +682,12 @@ impl ProducerCore {
             timeout_at(deadline, self.prune_uncertain_operations(&client))
                 .await
                 .map_err(|_| IggyError::TransientNotAccepted)?;
-            let mut result = client
-                .send_messages_with_partitioning(stream, topic, partitioning, messages)
-                .await;
+            let send = client.send_messages_with_partitioning(stream, topic, partitioning, messages);
+            let mut result = if self.direct_config.is_some() && client.is_http().await {
+                Box::pin(track_http_write(send, sleep_until(deadline))).await
+            } else {
+                send.await
+            };
             let blocker = match &result {
                 Err(IggyError::LaneBlocked(op)) if self.uncertain_operations().contains(op) => {
                     Some(*op)
@@ -1866,7 +1869,10 @@ impl IggyProducer {
     /// and topic. Everything else stays in force: encryption, partitioning, retries, and for a
     /// `background` producer the routing to a worker [`Shard`].
     ///
-    /// A background producer preserves order across names and numeric IDs for the same topic. Concurrent sends share one check when a known pairing expires. If the check times out without an answer, the producer keeps the live order unless a lookup invalidated it.
+    /// With `OrderedSharding`, background sends to the same partition stay in order whether the
+    /// caller uses the topic name or its numeric ID. `BalancedSharding` can reorder them.
+    /// Concurrent sends share one check when a known pairing expires. If the check times out,
+    /// the producer keeps the live order unless a lookup invalidated it.
     ///
     /// # Errors
     ///

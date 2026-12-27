@@ -376,8 +376,9 @@ impl PartitionReader {
         self.shared.progress.mark(checkpoint)
     }
 
-    /// Stores the offset of a checkpoint that this reader delivered. The commits of one
-    /// partition go out in order when the caller awaits each one.
+    /// Stores a checkpoint from this reader. Commits are serialized per partition. After an
+    /// owner change, the reader checks the stored offset against its known and possible progress
+    /// before retrying under the installed owner. Conflicting progress ends the assignment.
     ///
     /// A checkpoint of an older generation of its partition, or at or below the last commit of
     /// its generation, stores nothing.
@@ -462,7 +463,7 @@ impl PartitionReader {
             return Ok(());
         }
         let writes = matches!(start.kind, PollingKind::Offset | PollingKind::Timestamp);
-        let mut hold = if writes {
+        let hold = if writes {
             progress.hold(partition).await?
         } else {
             progress.take_turn(partition).await?
@@ -494,29 +495,10 @@ impl PartitionReader {
                 })
                 .map(|delivered| delivered.context())
         });
-        let assignment = hold.assignment();
-        let Some(before) = start.value.checked_sub(1) else {
-            let stored = progress.stored_offset(partition).await?;
-            hold.keep_before(stored);
-            return hold
-                .finish(async move {
-                    progress.delete_stored(partition, stored, context).await?;
-                    let _: Option<u64> = progress.seek_in(partition, start, assignment);
-                    Ok(())
-                })
-                .await;
-        };
-        hold.look_up_before().await?;
-        let stored = Checkpoint::new(partition, before, context.unwrap_or_default());
-        hold.finish(async move {
-            match context {
-                Some(_) => progress.store(stored).await?,
-                None => progress.store_offset(partition, before).await?,
-            }
-            progress.resume_after_in(stored, start, assignment);
-            Ok(())
-        })
-        .await
+        match start.value.checked_sub(1) {
+            Some(before) => hold.store(before, context, Some(start)).await,
+            None => hold.delete(context, start).await,
+        }
     }
 
     /// Drops the queued batches and errors that a seek replaced, so their slots return at once
@@ -867,7 +849,10 @@ impl Committer {
         self.stop.notify_one();
         // Binary stores finish at `deadline` via `STORE_DEADLINE` and run `abandon_unknown`.
         // The fallback timeout bounds HTTP stores, which retain no operations on the client.
-        match timeout_at(deadline + Duration::from_secs(1), &mut self.task).await {
+        let Some(grace) = deadline.checked_add(Duration::from_secs(1)) else {
+            return self.stop().await;
+        };
+        match timeout_at(grace, &mut self.task).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Ok(()),
             Err(_) => Err(IggyError::TransientNotCommitted),

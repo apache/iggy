@@ -1035,10 +1035,7 @@ async fn given_a_partition_that_a_rebalance_by_another_member_gave_when_seeking_
         assert_eq!(sought, Ok(()), "{start:?}");
         assert_eq!(
             histories(&cluster, STORE_CONSUMER_OFFSET_CODE),
-            [
-                (CONTEXT.incarnation, 0),
-                (CONTEXT.incarnation, INSTALLED_OWNER.owner_generation)
-            ],
+            [history(INSTALLED_OWNER)],
             "{start:?}"
         );
     }
@@ -1061,6 +1058,11 @@ async fn given_a_message_delivered_before_a_leave_when_seeking_after_the_return_
     fed.assign(&[PARTITION]);
     cluster.script(
         &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
         GET_CONSUMER_OFFSET_CODE,
         [lookup_answer(PARTITION, None)],
     );
@@ -1076,7 +1078,7 @@ async fn given_a_message_delivered_before_a_leave_when_seeking_after_the_return_
         .collect();
     assert_eq!(
         owners,
-        [0],
+        [CURRENT_OWNER.owner_generation],
         "another member can own the partition since the leave"
     );
 }
@@ -1150,6 +1152,11 @@ async fn given_a_skip_without_a_history_when_seeking_to_it_should_write_in_the_h
         fed.assign(&[PARTITION]);
         cluster.script(
             &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
             GET_CONSUMER_OFFSET_CODE,
             [lookup_answer(PARTITION, stored)],
         );
@@ -1165,7 +1172,7 @@ async fn given_a_skip_without_a_history_when_seeking_to_it_should_write_in_the_h
         assert_eq!(sought, Ok(()), "offset {offset}");
         assert_eq!(
             histories(&cluster, write),
-            [(CONTEXT.incarnation, 0)],
+            [history(CURRENT_OWNER)],
             "offset {offset}"
         );
     }
@@ -1308,6 +1315,11 @@ async fn given_a_seek_store_on_the_wire_when_its_partition_leaves_before_the_ref
     let shared = Arc::clone(&fed.reader.shared);
     cluster.script(
         &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
         GET_CONSUMER_OFFSET_CODE,
         [lookup_answer(PARTITION, None)],
     );
@@ -1339,7 +1351,7 @@ async fn given_a_seek_store_on_the_wire_when_its_partition_leaves_before_the_ref
         matches!(sought, Err(IggyError::ConsumerGroupPartitionNotOwned(..))),
         "{sought:?}"
     );
-    assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 0);
+    assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
 }
 
 /// A partition that left during the read for the owner of its refused store starts a new
@@ -1420,10 +1432,7 @@ async fn given_a_refused_seek_store_when_its_read_for_the_owner_is_refused_for_n
         assert!(started.elapsed() > OPERATION_TIMEOUT, "{refusal}");
         assert_eq!(
             histories(&cluster, STORE_CONSUMER_OFFSET_CODE),
-            [
-                (CONTEXT.incarnation, 0),
-                (CONTEXT.incarnation, CURRENT_OWNER.owner_generation)
-            ],
+            [history(CURRENT_OWNER)],
             "{refusal}"
         );
     }
@@ -1464,16 +1473,13 @@ async fn given_a_caller_deadline_when_the_read_for_the_owner_of_a_refused_seek_s
     )
     .await;
 
-    assert!(
-        matches!(sought, Err(IggyError::ConsumerGroupPartitionNotOwned(..))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotAccepted));
     assert!(
         (CALLER_BUDGET..OPERATION_TIMEOUT).contains(&started.elapsed()),
         "the seek took {:?}",
         started.elapsed()
     );
-    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
 }
 
 /// A seek that finishes in the background writes outside the close, so the close start ends
@@ -1518,7 +1524,7 @@ async fn given_a_dropped_seek_whose_read_for_the_owner_is_refused_for_now_when_c
         "the close waited {:?} for the read",
         started.elapsed()
     );
-    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
 }
 
 /// The read for the owner takes only the context of its reply, so a message there that does
@@ -1554,10 +1560,10 @@ async fn given_a_refused_seek_store_when_its_read_for_the_owner_holds_a_message_
     assert_eq!(sought, Ok(()));
     assert_eq!(
         histories(&cluster, STORE_CONSUMER_OFFSET_CODE),
-        [(CONTEXT.incarnation, 0), history(CURRENT_OWNER)]
+        [history(CURRENT_OWNER)]
     );
     assert_eq!(
-        cluster.received(STORE_CONSUMER_OFFSET_CODE)[1]
+        cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
             .header
             .minimum_metadata_op,
         CURRENT_OWNER.metadata_op

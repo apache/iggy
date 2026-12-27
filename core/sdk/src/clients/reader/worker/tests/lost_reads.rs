@@ -411,6 +411,11 @@ async fn given_a_lost_read_of_an_earlier_session_when_closing_before_a_new_read_
     assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
     cluster.script(
         &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(4))],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
         POLL_MESSAGES_DEFERRED_CODE,
         [polled_answer_in(0, &[], NEW_OWNER)],
     );
@@ -492,6 +497,11 @@ async fn given_a_queued_batch_of_an_earlier_session_when_closing_should_rewind_b
     assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
     cluster.script(
         &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(4))],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
         POLL_MESSAGES_DEFERRED_CODE,
         [polled_answer_in(0, &[], NEW_OWNER)],
     );
@@ -529,6 +539,11 @@ async fn given_a_lost_read_when_the_next_read_is_not_owned_should_keep_its_rewin
             }
         ),
         "the server can have installed the owner again"
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(4))],
     );
     cluster.script(
         &endpoint(PRIMARY),
@@ -618,6 +633,11 @@ async fn rewind_refused_once_as_not_owned(
     let (mut worker, _receiver) = worker_of(committing(builder_on(client, group())));
     read_under_the_earlier_owner(&mut worker);
     lose_the_next_read(&mut worker);
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(4))],
+    );
     cluster.script(
         &endpoint(PRIMARY),
         STORE_CONSUMER_OFFSET_CODE,
@@ -891,4 +911,70 @@ async fn given_a_lost_read_when_next_read_has_a_new_owner_and_skips_past_lost_ra
     assert_eq!(err.partition_id, Some(0));
     assert_eq!(err.lost, Some(5..=7));
     assert_eq!(offsets(&next_batches(&mut receiver)[0]), [8, 9]);
+}
+
+#[tokio::test]
+async fn given_an_empty_next_when_the_owner_changes_should_compare_progress_to_the_resolved_start()
+{
+    let (mut worker, _receiver) = worker_of(builder_for(group()).start(PollingStrategy::next()));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    let generation = worker.generation(0);
+    let mut section = served(0, &[], 20);
+    section.0.context = EARLIER_OWNER;
+    worker.schedule();
+    answer(&mut worker, 0, &[section]).await;
+    let progress = &worker.shared.progress;
+    progress.lose_owners();
+    let token = progress.owner_verify_token(0).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(0, generation, token, Some(21)),
+        OwnerVerifyResult::Ended(_)
+    ));
+}
+
+#[tokio::test]
+async fn given_an_empty_next_past_a_lost_read_when_closing_should_preserve_another_members_progress()
+ {
+    for fetch in [true, false] {
+        let (client, cluster) = connect_to_one_replica().await;
+        let (mut worker, mut receiver) =
+            worker_of(builder_on(client, group()).options(PollOptions {
+                count: 2,
+                commit: CommitPolicy::OnRead,
+                ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+            }));
+        read_under_the_earlier_owner(&mut worker);
+        drop(next_batches(&mut receiver));
+        lose_the_next_read(&mut worker);
+        worker.refuse(&[0], IggyError::ConsumerGroupPartitionNotOwned(1, 0));
+        let read = worker.position(0);
+        let completed = if fetch {
+            let mut section = served(0, &[], 8);
+            section.0.context = NEW_OWNER;
+            reply(
+                &worker,
+                2,
+                vec![(0, read, worker.generation(0))],
+                Ok(sections(&[section])),
+            )
+        } else {
+            polled(
+                &worker,
+                FetchKind::Alone,
+                read,
+                0,
+                Ok(PolledMessages::new(NEW_OWNER, 0, 7, 0, vec![])),
+            )
+        };
+        worker.complete(completed);
+        worker.flush_errors();
+        assert_eq!(next_error(&mut receiver).lost, Some(5..=7));
+        worker
+            .shared
+            .progress
+            .rewind(Vec::new(), None)
+            .await
+            .unwrap();
+        assert!(stored_offsets(&cluster).is_empty(), "fetch={fetch}");
+    }
 }

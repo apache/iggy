@@ -221,6 +221,11 @@ async fn given_a_seek_store_held_across_revocation_when_partition_returns_should
         GET_CONSUMER_OFFSET_CODE,
         [lookup_answer(PARTITION, None)],
     );
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
     cluster.hold(STORE_CONSUMER_OFFSET_CODE);
     let revoke = async {
         eventually("the seek store is on the wire", || {
@@ -428,4 +433,225 @@ async fn given_probe_lookup_failure_with_unchanged_assignment_when_committing_sh
     let checkpoint = fed.checkpoint(PARTITION, LOWER_OFFSET, REPLACED_OWNER);
     let err = progress.commit(checkpoint).await.unwrap_err();
     assert_eq!(err, IggyError::Unauthorized);
+}
+
+#[tokio::test]
+async fn given_a_confirmed_group_store_when_another_member_deletes_it_should_reject_the_old_checkpoint()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress
+        .commit(fed.checkpoint(PARTITION, LOWER_OFFSET, REPLACED_OWNER))
+        .await
+        .unwrap();
+    let pending = fed.checkpoint(PARTITION, STORED_OFFSET, REPLACED_OWNER);
+    progress.lose_owners();
+    cluster.install_owner(CURRENT_OWNER);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(PARTITION, None)],
+    );
+    assert!(matches!(
+        progress.commit(pending).await,
+        Err(IggyError::ConsumerGroupPartitionNotOwned(..))
+    ));
+    assert_eq!(stored_offsets(&cluster), [LOWER_OFFSET]);
+}
+
+#[tokio::test]
+async fn given_a_delayed_checkpoint_when_a_higher_commit_has_a_new_owner_should_keep_the_higher_offset()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    let old = fed.checkpoint(PARTITION, LOWER_OFFSET, REPLACED_OWNER);
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress.lose_owners();
+    cluster.install_owner(CURRENT_OWNER);
+    progress.see_owner(PARTITION, CURRENT_OWNER);
+    progress
+        .commit(fed.checkpoint(PARTITION, STORED_OFFSET, CURRENT_OWNER))
+        .await
+        .unwrap();
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(PARTITION, Some(STORED_OFFSET))],
+    );
+    progress.commit(old).await.unwrap();
+    assert_eq!(stored_offsets(&cluster), [STORED_OFFSET]);
+    assert_eq!(
+        progress.last_committed(PARTITION).unwrap().offset(),
+        STORED_OFFSET
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_on_read_seek_when_the_assignment_changes_during_lookup_should_not_write_to_the_new_owner()
+ {
+    for target in [0, SEEK_OFFSET] {
+        let (client, cluster) = connect_to_one_replica().await;
+        let mut fed = FedReader::new(committing(builder_on(client, group())));
+        fed.assign(&[PARTITION]);
+        let shared = Arc::clone(&fed.reader.shared);
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            [lookup_answer(PARTITION, Some(STORED_OFFSET))],
+        );
+        cluster.hold(GET_CONSUMER_OFFSET_CODE);
+        let reassign = async {
+            eventually("offset lookup sent", || {
+                cluster.count(GET_CONSUMER_OFFSET_CODE) == 1
+            })
+            .await;
+            shared.progress.assign(&[], &[]);
+            shared.progress.assign(&[PARTITION], &[]);
+            cluster.release(GET_CONSUMER_OFFSET_CODE);
+        };
+        let (result, ()) = tokio::join!(
+            fed.reader.seek(PARTITION, PollingStrategy::offset(target)),
+            reassign
+        );
+        assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+        assert_eq!(cluster.count(DELETE_CONSUMER_OFFSET_CODE), 0);
+        assert!(matches!(
+            result,
+            Err(IggyError::ConsumerGroupPartitionNotOwned(..))
+        ));
+        assert_eq!(fed.progress().take_seeks(), []);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_unresolved_delete_when_the_owner_changes_should_allow_the_missing_offset_until_the_next_store()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    let generation = progress.generation(PARTITION).unwrap();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress.record_committed_read(PARTITION, STORED_OFFSET);
+    cluster.script(
+        &endpoint(PRIMARY),
+        DELETE_CONSUMER_OFFSET_CODE,
+        [Answer::Silence],
+    );
+    assert!(matches!(
+        progress.delete_offset(Some(PARTITION)).await,
+        Err(IggyError::OperationUncertain(_))
+    ));
+    progress.lose_owners();
+    let token = progress.owner_verify_token(PARTITION).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(PARTITION, generation, token, None),
+        OwnerVerifyResult::Verified
+    ));
+    progress.record_committed_read(PARTITION, LOWER_OFFSET);
+    progress.lose_owners();
+    let token = progress.owner_verify_token(PARTITION).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(PARTITION, generation, token, None),
+        OwnerVerifyResult::Ended(_)
+    ));
+}
+
+#[tokio::test]
+async fn given_an_on_read_seek_when_the_captured_owner_is_refused_should_not_retry_as_its_successor()
+ {
+    for target in [0, SEEK_OFFSET] {
+        let (client, cluster) = connect_to_one_replica().await;
+        let mut fed = FedReader::new(committing(builder_on(client, group())));
+        fed.assign(&[PARTITION]);
+        fed.progress()
+            .deliver(&fed.checkpoint(PARTITION, STORED_OFFSET, REPLACED_OWNER));
+        cluster.install_owner(CURRENT_OWNER);
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            repeat_n(lookup_answer(PARTITION, Some(STORED_OFFSET)), 2),
+        );
+        let result = fed
+            .reader
+            .seek(PARTITION, PollingStrategy::offset(target))
+            .await;
+        assert!(matches!(
+            result,
+            Err(IggyError::ConsumerGroupPartitionNotOwned(..))
+        ));
+        let code = if target == 0 {
+            DELETE_CONSUMER_OFFSET_CODE
+        } else {
+            STORE_CONSUMER_OFFSET_CODE
+        };
+        assert_eq!(histories(&cluster, code), [history(REPLACED_OWNER)]);
+        assert_eq!(fed.progress().take_seeks(), []);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_lost_seek_reply_when_the_assignment_has_returned_should_not_credit_the_old_write()
+{
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(committing(builder_on(client, group())));
+    fed.assign(&[PARTITION]);
+    let progress = Arc::clone(&fed.reader.shared.progress);
+    progress.deliver(&fed.checkpoint(PARTITION, LOWER_OFFSET, REPLACED_OWNER));
+    cluster.script(
+        &endpoint(PRIMARY),
+        STORE_CONSUMER_OFFSET_CODE,
+        [Answer::Silence],
+    );
+    let reassign = async {
+        eventually("seek store sent", || {
+            cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+        })
+        .await;
+        progress.assign(&[], &[]);
+        progress.assign(&[PARTITION], &[]);
+        progress.see_owner(PARTITION, CURRENT_OWNER);
+        progress.record_committed_read(PARTITION, STORED_OFFSET);
+    };
+    let (result, ()) = tokio::join!(
+        fed.reader
+            .seek(PARTITION, PollingStrategy::offset(SEEK_OFFSET)),
+        reassign
+    );
+    assert!(
+        matches!(result, Err(IggyError::OperationUncertain(_))),
+        "{result:?}"
+    );
+    let generation = progress.generation(PARTITION).unwrap();
+    progress.lose_owners();
+    let token = progress.owner_verify_token(PARTITION).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(PARTITION, generation, token, Some(SEEK_OFFSET - 1)),
+        OwnerVerifyResult::Ended(_)
+    ));
 }

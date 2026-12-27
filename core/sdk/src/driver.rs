@@ -947,9 +947,9 @@ impl OperationDriver {
         // An unbound link closes once a request leaves it unanswered.
         let watched = partition.zip(watched).filter(|_| request.session != 0);
         // A committing request whose caller leaves gets one reply to its cancel, which settles it.
-        let late = ticket
-            .settlement()
-            .filter(|_| committing)
+        let late = committing
+            .then(|| ticket.settlement(Arc::downgrade(&hop.link)))
+            .flatten()
             .map(|settlement| late_settlement(settlement, &request, fetch, Arc::clone(&hop.link)));
         let answered = self
             .reply_or_move(

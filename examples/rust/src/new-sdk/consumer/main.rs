@@ -36,7 +36,7 @@ use tracing_subscriber::{EnvFilter, Registry};
 #[tokio::main]
 #[expect(
     clippy::significant_drop_tightening,
-    reason = "`consume_messages` polls with `consumer` up to the last line of `main`"
+    reason = "the consumer must stay alive through shutdown"
 )]
 async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("new-sdk-consumer");
@@ -73,9 +73,14 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     .build();
 
     consumer.init().await?;
-    consume_messages(&args, &client, &mut consumer).await?;
-
-    Ok(())
+    let result = consume_messages(&args, &client, &mut consumer).await;
+    if let Err(error) = consumer.shutdown().await {
+        if result.is_ok() {
+            return Err(error.into());
+        }
+        warn!(%error, "Consumer shutdown also failed");
+    }
+    result
 }
 
 async fn consume_messages(

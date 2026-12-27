@@ -4259,10 +4259,11 @@ class IggyClient:
         `options` defaults to `PollOptions()`: at most 1000 messages and 1 MiB, answered at
         once, and no offset stored. With `CommitPolicy.OnRead()`, the server stores the
         offset of the last message as part of the reply. If that reply is lost, the poll raises
-        `PendingOperationError` of kind `fetch_progress_uncertain`, and every later poll of the
-        partition raises it of kind `lane_blocked` until a definitive late binary reply settles
-        it or `abandon_operation()` releases it. A
-        cancelled `OnRead` poll that already sent its request blocks the partition the same way,
+        `PendingOperationError` of kind `fetch_progress_uncertain`. The block affects `Next` polls,
+        polls that commit offsets and offset writes on this partition. Reads from an explicit
+        offset without auto-commit still work. A definitive late binary reply or
+        `abandon_operation()` releases the block. Cancelling an `OnRead` poll after sending
+        its request blocks the same operations,
         so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
         with `InvalidConfiguration` (2): a one-shot poll has nothing to count.
 
@@ -6370,8 +6371,10 @@ class PartitionReader:
       the server stored before the application took them, up to the effective budget, which
       holds at least 32 batches.
     - The reader stays usable after a `ReadError` and retries by itself. `HistoryUnavailable`
-      (87) stops its partition until `seek()`. With `OnRead`, an unknown outcome stops its
-      partition until `IggyClient.abandon_operation()` and `seek()`.
+      (87) stops its partition until `seek()`. With `OnRead`, if `ReadError.lost` gives a range
+      or `ReadError.revoked` is true, call `next()` again without abandoning or seeking.
+      For a blocked partition, call `IggyClient.abandon_operation()` and then `seek()`.
+      Still seek if a late reply released the block and abandonment reports `not_retained`.
     - The calls on one reader run one at a time, so each call waits for the pending ones, and
       `close()` waits for all of them. `next()` is cancel safe. Cancel a pending `next()` or
       `commit()` before `close()`.

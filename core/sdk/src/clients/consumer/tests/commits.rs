@@ -1435,3 +1435,51 @@ async fn given_zero_offset_drain_timeout_when_shutting_down_with_pending_auto_co
     consumer.shutdown().await.unwrap();
     assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_an_unbounded_drain_when_shutting_down_should_flush_counted_offsets() {
+    let (mut consumer, cluster) = reading_consumer(auto(CommitAfter::Processing), &[&BATCH]).await;
+    consumer.offset_drain_timeout = IggyDuration::new(Duration::MAX);
+    next_message(&mut consumer).await;
+    consumer.shutdown().await.unwrap();
+    assert_eq!(stored_offsets(&cluster), [(POLLED_PARTITION, BATCH[0])]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_on_read_store_when_the_assignment_returns_before_its_reply_should_ignore_the_old_position()
+ {
+    let (client, cluster) = connect_to_three_replicas().await;
+    let consumer = builder_on(client, group())
+        .poll_options(auto_options(CommitPolicy::OnRead))
+        .build();
+    let state = consumer.state();
+    let progress = &state.progress;
+    progress.assign(&[POLLED_PARTITION], &[]);
+    let checkpoint = captured_checkpoint(&consumer, POLLED_PARTITION, DELIVERED);
+    progress.deliver(&Checkpoint::stamped(
+        POLLED_PARTITION,
+        DELIVERED,
+        PartitionContext {
+            owner_generation: 1,
+            ..CAPTURED
+        },
+        checkpoint.stamp(),
+    ));
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let reassign = async {
+        eventually("store sent", || {
+            cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+        })
+        .await;
+        progress.assign(&[], &[]);
+        progress.assign(&[POLLED_PARTITION], &[]);
+        cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    };
+    let (result, ()) = tokio::join!(
+        state.store_offset(STORED_OFFSET, Some(POLLED_PARTITION)),
+        reassign
+    );
+    result.unwrap();
+    assert_eq!(progress.take_seeks(), []);
+    assert!(progress.last_committed(POLLED_PARTITION).is_none());
+}

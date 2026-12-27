@@ -48,8 +48,10 @@ use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
 ///   the server stored before the application took them, up to the effective budget, which
 ///   holds at least 32 batches.
 /// - The reader stays usable after a `ReadError` and retries by itself. `HistoryUnavailable`
-///   (87) stops its partition until `seek()`. With `OnRead`, an unknown outcome stops its
-///   partition until `IggyClient.abandon_operation()` and `seek()`.
+///   (87) stops its partition until `seek()`. With `OnRead`, if `ReadError.lost` gives a range
+///   or `ReadError.revoked` is true, call `next()` again without abandoning or seeking.
+///   For a blocked partition, call `IggyClient.abandon_operation()` and then `seek()`.
+///   Still seek if a late reply released the block and abandonment reports `not_retained`.
 /// - The calls on one reader run one at a time, so each call waits for the pending ones, and
 ///   `close()` waits for all of them. `next()` is cancel safe. Cancel a pending `next()` or
 ///   `commit()` before `close()`.

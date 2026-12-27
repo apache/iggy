@@ -1026,7 +1026,7 @@ impl Worker {
                 return;
             }
             let partition = self.partitions[(start + index) % self.partitions.len()];
-            if !self.is_idle(partition) || self.needs_owner_verification(partition) {
+            if !self.is_idle(partition) {
                 continue;
             }
             let Some(capacity) = self.reserve_recovery(partition) else {
@@ -1845,13 +1845,14 @@ impl Worker {
         } else {
             let _: bool = self.backlogged.remove(&partition);
         }
+        if !self.config.on_read() {
+            self.observe_start(partition, sent.kind, section_start(section));
+        }
         if section.messages_count > 0 {
             if self.config.on_read() {
                 self.shared
                     .progress
                     .record_committed_read(partition, section.next_offset.saturating_sub(1));
-            } else {
-                self.observe_start(partition, sent.kind, section_start(section));
             }
             let _: Option<u64> = self.served.insert(partition, self.replies);
             let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
@@ -2320,15 +2321,11 @@ impl Worker {
                 polled.current_offset.saturating_add(1),
                 context,
             ) {
-                if self.skipped_by_other_owner(
+                if let Some(operation) = self.take_skipped_read(
                     partition,
                     polled.current_offset.saturating_add(1),
                     context,
                 ) {
-                    let operation = self
-                        .lost_operations
-                        .remove(&partition)
-                        .map_or(0, |lost| lost.operation);
                     self.report(lost_range(
                         partition,
                         operation,

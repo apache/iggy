@@ -142,7 +142,7 @@ the sign-in of a `connect()` call is refused, that call returns the refusal.
 Recovery uses the caller's last explicit sign-in, or configured automatic
 credentials only if the caller never signed in. Logout disables automatic sign-in.
 
-If `logout_user()` returns `TransientNotCommitted` after losing the reply, the server may already have ended the session. TCP, WebSocket and QUIC sign out locally and require an explicit login. HTTP keeps the access token, which the server may already have revoked.
+If `logout_user()` returns `TransientNotCommitted` after losing the reply, the server may already have ended the session. TCP, WebSocket and QUIC sign out locally and require an explicit login. Cancelling a binary logout after sending the request also signs the client out locally and requires an explicit login. HTTP keeps the access token, which the server may already have revoked.
 
 HTTP 503 `relay_refused` uses the configured HTTP retry policy, regardless of
 its body code. Rust's HTTP retry schedule does not use the server's `Retry-After`
@@ -158,15 +158,9 @@ secrets or `cluster.auth` on every node. Without that key material, these calls
 answer 503 with code 58. See
 [HTTP routing and backpressure](../server/README.md#http-routing-and-backpressure).
 
-A committed password change or rename of the signed-in user updates the
-credentials that the client signs in with again. This holds for a typed call, a
-raw request and a change that `resolve_operation` proves. A committed rejection,
-such as a wrong current password, leaves them unchanged. If an automatic
-sign-in resolves on the server to a different user id than the remembered or
-previously verified user (for example after a cluster wipe where users are
-recreated with new ids), the client logs out that session, closes the link,
-logs both user ids as a warning, and blocks automatic sign-in with
-`Unauthenticated` until an explicit login runs.
+A committed password change or rename of the signed-in user updates the credentials for automatic sign-in. This applies to typed calls, raw requests and changes confirmed by `resolve_operation`. A rejection leaves the credentials unchanged.
+
+If automatic sign-in returns a different user ID from the one previously verified, the client logs both IDs as a warning and tries to log out the unexpected session before the deadline. It closes the link even if it cannot send the logout. Automatic sign-in fails with `Unauthenticated` until you log in explicitly.
 
 The client defaults to 256 active or retained mutations and 64 MiB of frozen
 request frames. Configure positive limits through `PendingOperationsConfig`

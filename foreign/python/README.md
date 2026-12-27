@@ -677,14 +677,9 @@ async def main():
 asyncio.run(main())
 ```
 
-A continuation keeps the partition history of its batch. If the partition was
-deleted and created again, the next poll raises `HistoryUnavailable` (87)
-instead of reading the new partition. With
-`PollOptions(commit=CommitPolicy.OnRead())`, the server stores the offset of the
-last message as part of the reply, so `PollingStrategy.Next()` reads on after a
-restart. A lost reply then blocks the partition with a `PendingOperationError`
-until a definitive late binary reply settles it or `abandon_operation()` releases it, as described above. `poll_messages()` refuses
-`CommitPolicy.Auto`, which only a reader or a consumer can count.
+A continuation keeps the partition history of its batch. If the partition was deleted and created again, the next poll raises `HistoryUnavailable` (87). With `PollOptions(commit=CommitPolicy.OnRead())`, the server stores the offset of the last message as part of the reply, so `PollingStrategy.Next()` reads on after a restart.
+
+A lost reply blocks `Next` polls, polls that commit offsets and offset writes until a definitive late binary reply or `abandon_operation()` releases the block. Reads from an explicit offset without auto-commit still work. Only a reader or consumer can count messages for `CommitPolicy.Auto`, so `poll_messages()` refuses it.
 
 `reader()` returns a `PartitionReader`, which reads the partitions of a topic
 with prefetch and keeps the position of each one. A `Consumer.Single` reads the

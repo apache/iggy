@@ -35,7 +35,7 @@
 use super::SessionOwner;
 use super::pending::Reservation;
 use crate::driver::PartitionKey;
-use crate::links::Frame;
+use crate::links::{Frame, Link};
 use crate::vsr::encode_request_header;
 use bytes::Bytes;
 use iggy_binary_protocol::HEADER_SIZE;
@@ -149,6 +149,7 @@ struct FetchBlock {
     /// Set once the one reply of a cancelled request proved the outcome: the partitions whose
     /// outcome it left unknown.
     settled: OnceLock<Vec<u32>>,
+    link: OnceLock<Weak<Link>>,
 }
 
 /// Lifts the progress blocks of a committing fetch or poll whose caller left, once the reply
@@ -235,6 +236,7 @@ pub struct LaneTicket {
     operation: Option<RetainedOperation>,
     reservation: Option<Arc<Reservation>>,
     fetch_reservation: Option<Arc<Reservation>>,
+    fetch_link: Weak<Link>,
     fetch_block: Option<Arc<FetchBlock>>,
     /// None retains all targets. A valid partial reply narrows that set.
     uncertain_targets: Option<Vec<u32>>,
@@ -465,19 +467,23 @@ impl SessionOwner {
     )]
     pub(crate) fn abandon(&self, op: u64) -> Result<(), IggyError> {
         let mut lanes = self.lanes();
-        let mut abandoned_fetch = false;
+        let mut abandoned_fetch = None;
         lanes.retain(|_, lane| {
             if lane
                 .fetch_block
                 .as_ref()
                 .is_some_and(|block| block.operation_id == op)
             {
-                lane.fetch_block = None;
-                abandoned_fetch = true;
+                abandoned_fetch = lane.fetch_block.take();
             }
             lane.tickets > 0 || lane.retained.is_some() || lane.fetch_block.is_some()
         });
-        if abandoned_fetch {
+        if let Some(block) = abandoned_fetch {
+            drop(lanes);
+            let link = block.link.get().and_then(Weak::upgrade);
+            if let Some(Link::Mux(mux)) = link.as_deref() {
+                mux.forget_cancelled(op);
+            }
             return Ok(());
         }
         let Some((&key, lane)) = lanes.iter_mut().find(|(_, lane)| lane.holds(op)) else {
@@ -536,6 +542,7 @@ impl LaneTicket {
             reservation: None,
             fetch_reservation: None,
             fetch_block: None,
+            fetch_link: Weak::new(),
             uncertain_targets: None,
             fence: 0,
             resumed,
@@ -601,7 +608,8 @@ impl LaneTicket {
     }
 
     /// The settlement of the frozen committing request, for the reply of its cancel.
-    pub(crate) fn settlement(&self) -> Option<FetchSettlement> {
+    pub(crate) fn settlement(&mut self, link: Weak<Link>) -> Option<FetchSettlement> {
+        self.fetch_link = link;
         self.fetch_block.as_ref().map(|block| FetchSettlement {
             owner: Arc::clone(&self.owner),
             block: Arc::downgrade(block),
@@ -672,6 +680,7 @@ impl LaneTicket {
                 operation_id: frame.header.request,
                 _reservation: Arc::clone(fetch_reservation),
                 settled: OnceLock::new(),
+                link: OnceLock::new(),
             }));
         }
         self.operation = reservation.map(|reservation| RetainedOperation {
@@ -744,6 +753,9 @@ impl Drop for LaneTicket {
             && let Some(block) = &self.fetch_block
         {
             let mut lanes = self.owner.lanes();
+            let _: &Weak<Link> = block
+                .link
+                .get_or_init(|| std::mem::take(&mut self.fetch_link));
             let settled = block.settled.get();
             for progress in &self.progress {
                 if let Some(key @ LaneKey::Progress { partition_id, .. }) = progress.key
@@ -907,7 +919,7 @@ mod tests {
             )
             .unwrap();
         *first.sent_flag() = true;
-        let late = first.settlement().unwrap();
+        let late = first.settlement(Weak::new()).unwrap();
         drop(first);
         owner.abandon(frame.header.request).unwrap();
         let mut second = owner
@@ -1478,7 +1490,7 @@ mod tests {
                 )
                 .unwrap();
             *fetch.sent_flag() = true;
-            let settlement = fetch.settlement().unwrap();
+            let settlement = fetch.settlement(Weak::new()).unwrap();
             if settle_before_drop {
                 settlement.settle(vec![OTHER_PARTITION_ID]);
                 drop(fetch);

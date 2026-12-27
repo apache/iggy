@@ -242,11 +242,7 @@ impl Worker {
             let current = committing && sent == self.position(partition);
             let start = section_start(&section);
             if current && self.skipped_by_lost_read(partition, &sent, start, section.context) {
-                if self.skipped_by_other_owner(partition, start, section.context) {
-                    let operation = self
-                        .lost_operations
-                        .remove(&partition)
-                        .map_or(0, |entry| entry.operation);
+                if let Some(operation) = self.take_skipped_read(partition, start, section.context) {
                     self.deliver(
                         Err(Refusal {
                             error: lost_range(partition, operation, sent.value..=start - 1),
@@ -375,11 +371,7 @@ impl Worker {
         mut polled: PolledMessages,
         capacity: Arc<FetchCapacity>,
     ) -> Result<(PolledMessages, Arc<FetchCapacity>), Vec<u32>> {
-        if self.skipped_by_other_owner(partition, first, polled.context()) {
-            let operation = self
-                .lost_operations
-                .remove(&partition)
-                .map_or(0, |entry| entry.operation);
+        if let Some(operation) = self.take_skipped_read(partition, first, polled.context()) {
             self.deliver(
                 Err(Refusal {
                     error: lost_range(partition, operation, strategy.value..=first - 1),
@@ -450,6 +442,23 @@ impl Worker {
                     .last_offset
                     .is_none_or(|last| start.saturating_sub(1) > last)
         })
+    }
+
+    /// A different owner advanced beyond the lost read. Discard its rewind point before
+    /// the new owner can inherit it, even when the reply contains no messages.
+    pub(super) fn take_skipped_read(
+        &mut self,
+        partition: u32,
+        start: u64,
+        context: PartitionContext,
+    ) -> Option<u64> {
+        if !self.skipped_by_other_owner(partition, start, context) {
+            return None;
+        }
+        self.shared.progress.forget_undecoded(partition);
+        self.lost_operations
+            .remove(&partition)
+            .map(|lost| lost.operation)
     }
 
     pub(super) fn report_lost_after_leave(

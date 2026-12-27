@@ -49,7 +49,6 @@ struct LiveOrder {
 struct SharedOrder {
     order: Weak<Destination>,
     members: Vec<Destination>,
-    identity: TopicIdentity,
     /// When the shared aliases were last verified against the server; `None` once invalidated.
     verified_at: Option<Instant>,
     /// Route cache incarnation-change epoch at the time of verification.
@@ -274,7 +273,7 @@ impl TopicOrders {
         };
         let mut ask = Vec::new();
         let mut undecided = false;
-        let mut same_topic: Option<(Arc<Destination>, Destination, TopicIdentity)> = None;
+        let mut same_topic: Option<(Arc<Destination>, Destination)> = None;
         for (other, entry) in live.other_kinds(name) {
             if !may_mean_one_topic(name, other) {
                 continue;
@@ -284,7 +283,7 @@ impl TopicOrders {
             };
             match (own, identities.get(other).copied()) {
                 (Some(Some(own_id)), Some(Some(identity))) if own_id == identity => {
-                    same_topic = Some((order, other.clone(), identity));
+                    same_topic = Some((order, other.clone()));
                     break;
                 }
                 (Some(_), Some(_)) | (Some(None), None) | (None, Some(None)) => {}
@@ -302,8 +301,8 @@ impl TopicOrders {
             }
             return live.ask(ask);
         }
-        let (order, shared_group) = if let Some((order, other, identity)) = same_topic {
-            let group_id = live.share_order(&order, &other, name, identity, incarnation_epoch);
+        let (order, shared_group) = if let Some((order, other)) = same_topic {
+            let group_id = live.share_order(&order, &other, name, incarnation_epoch);
             (order, Some(group_id))
         } else {
             let mut fresh = name.clone();
@@ -410,7 +409,6 @@ impl LiveTopics {
             && identities.get(&alias) == Some(&Some(identity))
         {
             if let Some(shared) = self.shared.get_mut(&group_id) {
-                shared.identity = identity;
                 shared.verified_at = Some(Instant::now());
                 shared.incarnation_epoch = incarnation_epoch;
             }
@@ -453,7 +451,6 @@ impl LiveTopics {
         order: &Arc<Destination>,
         other: &Destination,
         name: &Destination,
-        identity: TopicIdentity,
         incarnation_epoch: u64,
     ) -> u64 {
         let existing_group = self.entry(other).and_then(|entry| entry.shared_group);
@@ -463,7 +460,6 @@ impl LiveTopics {
             if !shared.members.iter().any(|member| member == name) {
                 shared.members.push(name.clone());
             }
-            shared.identity = identity;
             shared.verified_at = Some(Instant::now());
             shared.incarnation_epoch = incarnation_epoch;
             group_id
@@ -475,7 +471,6 @@ impl LiveTopics {
                 SharedOrder {
                     order: Arc::downgrade(order),
                     members: vec![other.clone(), name.clone()],
-                    identity,
                     verified_at: Some(Instant::now()),
                     incarnation_epoch,
                 },
@@ -505,7 +500,13 @@ impl LiveTopics {
                 shared_group,
             },
         );
-        if replaced.is_none() {
+        if let Some(previous) = replaced {
+            if let Some(group) = previous.shared_group
+                && previous.order.strong_count() == 0
+            {
+                let _: Option<SharedOrder> = self.shared.remove(&group);
+            }
+        } else {
             self.len += 1;
         }
     }
@@ -605,6 +606,21 @@ mod tests {
         let names = asked(orders.claim(&by_number, &Identities::new(), 0));
 
         assert_eq!(names, [by_name, by_number]);
+    }
+
+    #[test]
+    fn given_drained_aliases_when_reusing_the_pair_should_release_the_previous_order() {
+        let orders = TopicOrders::default();
+        let by_name = name(&named("stream"), &named("topic"));
+        let by_number = name(&named("stream"), &numeric(1));
+        let same = Some(TopicIdentity::Incarnation(7));
+        let identities = Identities::from([(by_name.clone(), same), (by_number.clone(), same)]);
+        for _ in 0..3 {
+            let first = order(orders.claim(&by_number, &Identities::new(), 0));
+            let second = order(orders.claim(&by_name, &identities, 0));
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(orders.live().shared.len(), 1);
+        }
     }
 
     #[test]

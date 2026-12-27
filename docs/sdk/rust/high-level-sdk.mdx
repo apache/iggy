@@ -50,7 +50,9 @@ iggy://iggy:iggy@10.0.0.1:8090,10.0.0.2:8090,10.0.0.3:8090
 
 The client tries the nodes in that order, then the nodes of the last cluster roster it read. A node that refuses the connection, or does not accept it within 2 s, gives the next node its turn. A node that accepts the connection gets at most 5 s for the sign-in while another node follows, so a node that is too busy to answer costs the client a few seconds, not its session. The last node to try gets the whole operation deadline. An explicit `login_user` or `login_with_personal_access_token` moves on the same way. After the first sign-in the client reads the roster of the cluster and connects to every node, so the list only needs nodes that can sign the client in. With a single address and no roster yet, there is no other node to try.
 
-If a binary connection succeeds but automatic sign-in fails temporarily, call `connect()` again to retry sign-in. Calling it on a live connection after logout keeps the client signed out. If automatic sign-in resolves on the server to a different user id than the previously verified user (for example after a cluster wipe where users are recreated with new ids), the client logs out that session, refuses automatic sign-in with `Unauthenticated`, and requires an explicit login.
+If a binary connection succeeds but automatic sign-in fails temporarily, call `connect()` again to retry sign-in. If the server returns a different user ID from the one previously verified, the client tries to log out that session before the deadline and closes the link even if it cannot send the logout. Automatic sign-in then fails with `Unauthenticated` until you log in explicitly.
+
+On TCP, WebSocket and QUIC, losing the logout reply or cancelling logout after sending the request signs the client out locally. Calling `connect()` on the live connection keeps it signed out. Log in explicitly to start another session.
 
 Unless you need client-side encryption, a custom `Partitioner`, or other settings outside the connection-string options, you should be good to go with the connection string. On the other hand, you can always make use of `IggyClientBuilder::from_connection_string()` to extend the options on top of the provided connection string.
 
@@ -188,7 +190,7 @@ Always await `consumer.shutdown()` before dropping it. With `Auto`, shutdown ret
 
 Check `ReadError::lost` and `ReadError::revoked` before recovering a `FetchProgressUncertain` error. A lost range or a report from a revoked assignment needs neither `abandon_operation` nor `seek`. For a blocked partition that still belongs to the reader, release the block before seeking. A definitive late binary reply can release it first, in which case `abandon_operation` returns `OperationNotRetained`. Abandonment does not undo a store.
 
-The [source consumer example](https://github.com/apache/iggy/blob/server-0.10.0/examples/rust/src/new-sdk/consumer/main.rs) shows explicit recovery choices.
+The [source consumer example](https://github.com/apache/iggy/blob/master/examples/rust/src/new-sdk/consumer/main.rs) shows explicit recovery choices.
 
 ### Geo topics and their shadow topics
 

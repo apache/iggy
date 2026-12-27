@@ -569,7 +569,7 @@ impl IggyService {
     }
 
     #[tool(
-        description = "Abandon a write or a committing poll with an unknown outcome, using operation_id from an uncertain or blocked tool error. A committing poll (auto_commit=true or strategy=next) with an unknown outcome blocks later polls and offset writes on its partition. A definitive late binary reply releases the block, in which case abandonment returns operation_not_retained. Abandoning frees local recovery state without stopping the request or learning its outcome. Requires the read, create, update or delete permission. The admin permission alone is not enough.",
+        description = "Abandon a write or a committing poll with an unknown outcome, using operation_id from an uncertain or blocked tool error. A committing poll (auto_commit=true or strategy=next) with an unknown outcome blocks next polls, polls with auto_commit=true and offset writes on its partition. Explicit offset reads with auto_commit=false still work. A definitive late binary reply releases the block, in which case abandonment returns operation_not_retained. Abandoning frees local recovery state without stopping the request or learning its outcome. Requires the read, create, update or delete permission. The admin permission alone is not enough.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

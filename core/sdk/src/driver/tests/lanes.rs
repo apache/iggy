@@ -679,3 +679,32 @@ async fn given_replicas_that_refuse_every_lookup_when_the_deadline_passes_should
         assert!(f.sends().is_empty(), "{refusal}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_abandoned_polls_when_no_reply_arrives_should_release_the_link_callbacks() {
+    let fixture = Fixture::new().await;
+    let link = fixture.driver.links.link(Target::Replica(PRIMARY)).unwrap();
+    let references = Arc::strong_count(&link);
+    for count in 1..=3 {
+        fixture.cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [Answer::Silence],
+        );
+        let mut poll = Box::pin(fixture.call_to(POLL_MESSAGES_DEFERRED_CODE));
+        tokio::select! {
+            result = &mut poll => panic!("unexpected reply {result:?}"),
+            () = eventually("poll sent", || fixture.cluster.count(POLL_MESSAGES_DEFERRED_CODE) == count) => {}
+        }
+        drop(poll);
+        let operation = fixture
+            .cluster
+            .received(POLL_MESSAGES_DEFERRED_CODE)
+            .last()
+            .unwrap()
+            .header
+            .request;
+        fixture.driver.abandon(operation).unwrap();
+    }
+    assert_eq!(Arc::strong_count(&link), references);
+}

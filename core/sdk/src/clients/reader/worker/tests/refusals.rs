@@ -461,10 +461,10 @@ async fn given_a_store_before_any_delivery_when_the_read_after_it_is_refused_as_
     let client = worker.config.client.clone();
     let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, [3])));
-    worker
-        .shared
-        .progress
-        .read_after(Checkpoint::new(3, STORED, PartitionContext::default()));
+    worker.shared.progress.read_after(
+        Checkpoint::new(3, STORED, PartitionContext::default()),
+        None,
+    );
     worker.apply_seeks();
     let read = worker.position(3);
 
