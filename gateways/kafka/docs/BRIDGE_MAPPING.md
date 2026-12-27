@@ -314,9 +314,14 @@ committed offset. The answer is the higher one of the two ends, or the polled on
 was deleted and created again after the probe. A partition whose node does not answer gets 6 or 7, as
 in a lookup by time.
 
+Iggy reports a message count of 0 and a last committed offset of 0 for a partition that never held a
+record. It reports the same for one whose only record expired. For such a partition, LATEST and a
+Fetch at offset 1 read offset 0 once, without a wait (`IggyBridge::written_end`). Iggy answers that
+read only if the partition committed a record there, kept or not, and the end is then 1. If every
+replica stops shortly after the only record expired, Iggy can forget that it was there.
+
 EARLIEST has no server-side field today (`Partition` carries no log start offset), so it answers
-`0`. The `(messages_count, current_offset) == (0, 0)` ambiguity documented on `high_watermark` in
-`src/bridge/iggy_bridge/offsets.rs` applies to LATEST.
+`0`.
 
 ListOffsets by timestamp ([#4516](https://github.com/apache/iggy/issues/4516)) polls one record
 by time and answers its offset and its timestamp as Fetch reports it: the producer timestamp when

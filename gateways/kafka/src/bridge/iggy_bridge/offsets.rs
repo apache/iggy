@@ -72,7 +72,7 @@ impl From<&IggyMessage> for LocatedRecord {
 /// Where a partition ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PartitionEnd {
-    /// The offset after the last record, or 0 when the partition holds none.
+    /// The offset after the last record, kept or not. 0 when the partition never held one.
     pub offset: u64,
     /// The history of the partition that ends there. See [`PartitionProbe::incarnation`].
     pub incarnation: u64,
@@ -205,7 +205,7 @@ impl IggyBridge {
     ///
     /// The poll starts past every offset, so it returns no record. Its reply names the last
     /// committed offset. That is 0 for one record and for none. If the `probed` end does not prove
-    /// a record, a poll at 0 then tells them apart.
+    /// a record, [`Self::written_end`] then tells them apart.
     ///
     /// # Errors
     ///
@@ -218,25 +218,51 @@ impl IggyBridge {
         probed: PartitionEnd,
         deadline: Instant,
     ) -> Result<PartitionEnd, BridgeError> {
-        let poll = |offset| {
-            let strategy = PollingStrategy::offset(offset);
-            let options = one_message();
-            self.poll_in(client, kafka_topic, partition, strategy, options, deadline)
-        };
-        let mut polled = poll(u64::MAX).await?;
-        if polled.current_offset == 0 && !probed.proves_a_record(polled.context().incarnation) {
-            polled = poll(0).await?;
-            if polled.current_offset == 0 && polled.messages.is_empty() {
-                return Ok(PartitionEnd {
-                    offset: 0,
-                    incarnation: polled.context().incarnation,
-                });
-            }
+        let past_all = PollingStrategy::offset(u64::MAX);
+        let options = one_message();
+        let polled = self
+            .poll_in(client, kafka_topic, partition, past_all, options, deadline)
+            .await?;
+        let incarnation = polled.context().incarnation;
+        if polled.current_offset > 0 || probed.proves_a_record(incarnation) {
+            return Ok(PartitionEnd {
+                offset: polled.current_offset.saturating_add(1),
+                incarnation,
+            });
         }
-        Ok(PartitionEnd {
-            offset: polled.current_offset.saturating_add(1),
-            incarnation: polled.context().incarnation,
-        })
+        let written = self
+            .written_end(client, kafka_topic, partition, deadline)
+            .await?;
+        Ok(written.unwrap_or(PartitionEnd {
+            offset: 0,
+            incarnation,
+        }))
+    }
+
+    /// The end of `partition` if it ever held a record, with `client`, a Fetch read slot's. `None`
+    /// if it never did.
+    ///
+    /// The counters of a partition whose only record expired read as those of one that never held a
+    /// record: no message, and 0 as the last committed offset. A read of the first offset tells
+    /// them apart. See [`Self::read_committed`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::locate_record`].
+    pub(crate) async fn written_end(
+        &self,
+        client: &FetchClient,
+        kafka_topic: &str,
+        partition: u32,
+        deadline: Instant,
+    ) -> Result<Option<PartitionEnd>, BridgeError> {
+        let first = self
+            .read_committed(client, kafka_topic, partition, 0, deadline)
+            .await?;
+        Ok(first.map(|section| PartitionEnd {
+            offset: section.current_offset.saturating_add(1),
+            incarnation: section.context.incarnation,
+        }))
     }
 
     /// [`Self::high_watermarks`] for one partition.
@@ -290,11 +316,11 @@ fn kafka_millis_to_micros(millis: i64) -> u64 {
 
 /// One past the last committed offset of `partition`, or 0 when it is empty.
 ///
-/// Fetch and `ListOffsets` both use this, so a consumer that seeks to LATEST fetches in range.
+/// Fetch and `ListOffsets` both start from this.
 ///
 /// - Empty needs both counters: retention lowers `messages_count`, never `current_offset`.
-/// - Known gap: `(0, 0)` also comes back when the only message, at 0, expired, or when the server
-///   has no stats for the partition yet.
+/// - `(0, 0)` also comes back when the only message, at 0, expired, or when the server has no stats
+///   for the partition yet. So a 0 proves nothing. See [`IggyBridge::written_end`].
 /// - Not the offset of the next write: the server can reserve offsets past it.
 pub(super) const fn high_watermark(partition: &Partition) -> u64 {
     if partition.messages_count == 0 && partition.current_offset == 0 {

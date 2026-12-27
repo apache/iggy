@@ -39,8 +39,9 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures::future::join_all;
 use iggy::prelude::{
-    HeaderKey, HeaderValue, Identifier, IggyMessage, MessageClient, Partitioning,
-    PersonalAccessTokenClient, PersonalAccessTokenExpiry, TopicClient,
+    HeaderKey, HeaderValue, Identifier, IggyDuration, IggyExpiry, IggyMessage, MessageClient,
+    Partitioning, PersonalAccessTokenClient, PersonalAccessTokenExpiry, StreamClient,
+    StreamCreateOptions, TopicClient, TopicCreateOptions,
 };
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
@@ -125,6 +126,10 @@ async fn gateway_on(config: IggyBridgeConfig, partitions: u32) -> GatewayState {
         .ensure_stream_and_topic(TOPIC, partitions)
         .await
         .expect("the topic must exist before fetching from it");
+    gateway_with(bridge)
+}
+
+fn gateway_with(bridge: IggyBridge) -> GatewayState {
     GatewayState::new(
         Some(Arc::new(bridge)),
         MAX_FRAME_SIZE,
@@ -921,6 +926,62 @@ async fn latest(state: &GatewayState, partitions: i32) -> Vec<(i16, i64)> {
         .iter()
         .map(|partition| (partition.error_code, partition.offset))
         .collect()
+}
+
+/// Iggy counts a partition whose only record expired as one that never held a record. The consumer
+/// that read the record is at the end of the first, and past the end of the second.
+#[tokio::test]
+#[serial]
+async fn given_a_partition_whose_only_record_expired_when_fetching_past_it_should_answer_no_error()
+{
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let cleaner = [("IGGY_DATA_MAINTENANCE_MESSAGES_INTERVAL", "100ms")];
+    let server = TestServer::spawn_with_env(data_dir.path(), &cleaner).await;
+    let client = raw_client(&server).await;
+    client
+        .create_stream(STREAM, &StreamCreateOptions::default())
+        .await
+        .expect("create the stream");
+    // Only a record in a segment file expires, so each write goes there at once.
+    let options = TopicCreateOptions {
+        partitions_count: Some(2),
+        message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::ONE_SECOND)),
+        messages_required_to_save: Some(1),
+        ..TopicCreateOptions::default()
+    };
+    let stream = Identifier::named(STREAM).expect("valid stream name");
+    client
+        .create_topic(&stream, TOPIC, &options)
+        .await
+        .expect("create the topic");
+    let bridge = IggyBridge::connect(server.test_config())
+        .await
+        .expect("bridge should connect to a ready server");
+    let state = gateway_with(bridge);
+    store(&server, 0, &[keyed(b"only")]).await;
+    assert_eq!(latest(&state, 2).await, [(ERROR_NONE, 1), (ERROR_NONE, 0)]);
+
+    let from_start = request(TOPIC, &[(0, 0)]).with_max_wait_ms(0);
+    let deadline = Instant::now() + 3 * PROMPT;
+    while !records(only(&fetch(&state, &from_start).await)).is_empty() {
+        assert!(Instant::now() < deadline, "the record never expired");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let after_it = request(TOPIC, &[(0, 1)]).with_max_wait_ms(300);
+    let response = fetch(&state, &after_it).await;
+    let partition = only(&response);
+    assert_eq!(partition.error_code, ERROR_NONE, "caught up, not refused");
+    assert_eq!(partition.high_watermark, 1);
+    assert_eq!(records(partition), []);
+    let never_written = request(TOPIC, &[(1, 1)]).with_max_wait_ms(300);
+    let response = fetch(&state, &never_written).await;
+    assert_refused(only(&response), ERROR_NOT_LEADER_OR_FOLLOWER);
+    assert_eq!(latest(&state, 2).await, [(ERROR_NONE, 1), (ERROR_NONE, 0)]);
+
+    store(&server, 0, &[keyed(b"next")]).await;
+    let response = fetch(&state, &request(TOPIC, &[(0, 1)])).await;
+    assert_eq!(offsets(only(&response)), [1], "the consumer goes on");
 }
 
 #[tokio::test]

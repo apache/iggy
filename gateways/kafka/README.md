@@ -811,6 +811,7 @@ records, in request order. One uncompressed batch per partition.
 | Partition, offset | As sent. Both systems count from 0. |
 | Iggy replica | A poll reads the node that takes the writes of the partition. A probe reads the node that leads the metadata. In a cluster, that node learns the end of a partition that it does not store from reports, about one a second. So a probe can show an older end than a poll. |
 | Offset below the oldest kept one | Reads from the oldest kept one. If none is kept, no records until the next write, because a cluster replica that lost records after a crash reads the same. Kafka answers `1` here, so `auto.offset.reset=none` gets no error. |
+| Partition whose only record expired | Its end is 1, so a consumer at offset 1 gets no error. Iggy reports it as an empty partition, so the gateway reads offset 0 to tell the two apart. |
 | Recreated topic | Iggy starts each partition at offset 0 again, and Fetch cannot see it. Seek consumers to 0 after you recreate a topic. Otherwise writes past a consumer's old offset make it skip the records below. |
 | `high_watermark` | One past the last committed offset. |
 | `last_stable_offset` | Same as `high_watermark`. No transactions. |
