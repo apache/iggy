@@ -110,12 +110,13 @@ Burrow and kminion's `offsetsTopic` mode read lag from that topic. With
   value, as Kafka does for a deleted offset. kminion drops that offset. Burrow skips the record and
   keeps the last offset.
 - A group that DeleteGroups deletes, or whose offsets expire in the coordinator log, appends what
-  Kafka appends. Each topic on which Iggy deleted the group's offsets appends a record with no
-  value for each of its partitions, as that deletion lands. So a retry that finds the group on
-  fewer topics leaves none out. Once the group is gone from Iggy and from the coordinator log, and
-  DeleteGroups answers 0 for it, a `GroupMetadataKey` v2 with no value follows. kminion drops the
-  offsets on the first records, and Burrow drops the group only on the last one. An expiry that
-  deletes only single partitions appends only their records, because the group can hold more.
+  Kafka appends. Each topic on which Iggy deleted the group's offsets appends a record with no value
+  for each of its partitions, as that deletion lands, also when its request gave up before. So a
+  retry that finds the group on fewer topics leaves none out. Once the group is gone from Iggy and
+  from the coordinator log, and DeleteGroups answers 0 for it, a `GroupMetadataKey` v2 with no value
+  follows. kminion drops the offsets on the first records, and Burrow drops the group only on the
+  last one. An expiry that deletes only single partitions appends only their records, because the
+  group can hold more.
 - With the coordinator log, a topic that Iggy deletes appends a record with no value for each
   offset of it that the log held, as Kafka does, so kminion drops their lag. Without the
   coordinator log, the gateway does not know which groups committed to the topic, and appends
