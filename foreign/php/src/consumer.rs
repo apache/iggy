@@ -282,9 +282,7 @@ impl IggyConsumer {
     /// returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
     /// consumer without `shutdown()` sends only the queued stores and does not leave the group.
     ///
-    /// The first failed store of the `OnRead` rewind is thrown. Otherwise a partition with an
-    /// unknown outcome throws `PartitionLaneBlocked` (14009): abandon its operation before a new
-    /// consumer reads the partition.
+    /// `shutdown()` throws if an automatic offset store fails or times out during the drain. With `onRead()`, it throws the first rewind failure. If a partition remains blocked, it throws `PartitionLaneBlocked` (14009). Release the block before a new consumer reads the partition.
     pub fn shutdown(&self) -> PhpResult {
         let mut consumer = lock_consumer(&self.inner, "shutdown()")?;
         runtime()

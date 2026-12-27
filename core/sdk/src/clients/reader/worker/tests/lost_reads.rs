@@ -75,6 +75,15 @@ async fn given_an_unseen_reassignment_when_a_store_detects_progress_should_resum
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
     assert_eq!(Some(worker.generation(0)), progress.generation(0));
     assert_eq!(worker.position(0), PollingStrategy::next());
+
+    let generation = worker.generation(0);
+    progress.see_owner(0, NEW_OWNER);
+    progress.lose_owners();
+    let token = progress.owner_verify_token(0).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(0, generation, token, Some(151)),
+        OwnerVerifyResult::Ended(_)
+    ));
 }
 
 /// The owner of the reads before a session change.
@@ -88,6 +97,93 @@ const NEW_OWNER: PartitionContext = PartitionContext {
     owner_generation: 9,
     ..CONTEXT
 };
+
+#[tokio::test]
+async fn given_a_trimmed_next_read_when_the_owner_changes_should_allow_an_earlier_stored_offset() {
+    let (mut worker, _receiver) = worker_of(builder_for(group()).start(PollingStrategy::next()));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    let generation = worker.generation(0);
+    let mut section = served(0, &[20, 21], 22);
+    section.0.context = EARLIER_OWNER;
+    worker.schedule();
+    answer(&mut worker, 0, &[section]).await;
+    let progress = &worker.shared.progress;
+    for (stored, allowed) in [(12, true), (19, true), (20, false)] {
+        progress.lose_owners();
+        let token = progress.owner_verify_token(0).unwrap();
+        let result = progress.verify_owner_offset(0, generation, token, Some(stored));
+        assert_eq!(
+            matches!(result, OwnerVerifyResult::Verified),
+            allowed,
+            "stored {stored}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_two_lost_reads_when_the_owner_changes_should_rewind_both_batches_on_close() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let (mut worker, _receiver) = worker_of(builder_on(client, group()).options(PollOptions {
+        count: 2,
+        commit: CommitPolicy::OnRead,
+        ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+    }));
+    read_under_the_earlier_owner(&mut worker);
+    lose_the_next_read(&mut worker);
+    lose_the_next_read(&mut worker);
+    assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], NEW_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(8))],
+    );
+
+    worker
+        .shared
+        .progress
+        .rewind(Vec::new(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(stored_offsets(&cluster), [4]);
+    assert_eq!(stored_owners(&cluster), [NEW_OWNER.owner_generation]);
+}
+
+#[tokio::test]
+async fn given_repeated_lost_reads_when_next_skips_should_count_each_poll_once() {
+    let (mut worker, mut receiver) = worker_of(builder_for(group()).options(PollOptions {
+        count: 2,
+        commit: CommitPolicy::OnRead,
+        ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+    }));
+    read_under_the_earlier_owner(&mut worker);
+    let _: Vec<PolledMessages> = next_batches(&mut receiver);
+    for operation in [OPERATION, OPERATION + 1] {
+        worker.complete(polled(
+            &worker,
+            FetchKind::Alone,
+            worker.position(0),
+            0,
+            Err(IggyError::FetchProgressUncertain(operation)),
+        ));
+    }
+    assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
+    assert!(worker.skipped_by_other_owner(0, 10, NEW_OWNER));
+    worker.complete(polled(
+        &worker,
+        FetchKind::Alone,
+        worker.position(0),
+        0,
+        Ok(batch_in(0, [9, 10], 10, NEW_OWNER)),
+    ));
+    assert_eq!(worker.catching_up(0), Some(10));
+    assert!(receiver.is_empty());
+}
 
 #[tokio::test]
 async fn given_a_lost_on_read_tail_when_the_next_poll_is_empty_should_recover_the_skipped_messages()

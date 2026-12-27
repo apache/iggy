@@ -213,6 +213,7 @@ async fn given_a_message_that_does_not_decrypt_when_polled_should_deliver_the_me
             skip: Some(skip),
             offset: None,
             first_missing: None,
+            revoked: false,
             record: None,
             lost: None,
         }
@@ -750,6 +751,7 @@ async fn fetched_batch_that_does_not_decrypt_keeps_its_position() {
             skip: Some(at(0, 4)),
             offset: Some(3),
             first_missing: None,
+            revoked: false,
             record: Some(Bytes::from(vec![0; BATCH_MESSAGE_HEADER_SIZE])),
             lost: None,
         },
@@ -924,6 +926,7 @@ async fn section_that_does_not_decode_is_read_again_from_its_start() {
                 skip: Some(at(0, 4)),
                 offset: None,
                 first_missing: None,
+                revoked: false,
                 record: None,
                 lost: None,
             }
@@ -1112,6 +1115,7 @@ async fn given_a_committed_section_that_does_not_decode_when_read_alone_should_d
             skip: Some(at(0, BAD + 1)),
             offset: None,
             first_missing: None,
+            revoked: false,
             record: None,
             lost: None,
         }

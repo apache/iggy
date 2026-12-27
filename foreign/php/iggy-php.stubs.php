@@ -76,7 +76,7 @@ namespace Iggy {
         public function __construct(?string $conn = null, mixed $pending_operations = null) {}
 
         /**
-         * Releases a retained operation without claiming whether it committed.
+         * Releases a retained operation without claiming whether it committed. If a definitive late binary reply already released a fetch block, this throws `OperationNotRetained` (14008).
          *
          * @param string $operation_id
          * @return void
@@ -411,11 +411,9 @@ namespace Iggy {
         public function describeOptions(\Iggy\OptionsScope $scope): array {}
 
         /**
-         * Closes the current connection. Repeated calls are safe. Call `connect()` to use the client
-         * again, and `loginUser()` after it, because the sign-in is dropped. Until then requests
-         * fail, and nothing connects the client in the background. A poll with
-         * `CommitPolicy::onRead()` that waits throws `FetchProgressUncertain` (14010), and its partition
-         * stays blocked across the reconnect until `abandonOperation()`.
+         * Closes the connection and drops the sign-in. Repeated calls are safe. Requests fail until you call `connect()` and `loginUser()` again. The client does not reconnect in the background.
+         *
+         * A pending `CommitPolicy::onRead()` poll can throw `FetchProgressUncertain` (14010). Its partition stays blocked across reconnects until a definitive late binary reply or `abandonOperation()` releases it.
          *
          * @return void
          */
@@ -811,9 +809,7 @@ namespace Iggy {
          * `consumer` polls as a standalone consumer, or as a member of the consumer group of that
          * id when `group` is true, which reads only the partitions assigned to it.
          *
-         * Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010),
-         * because the server can still store the offset. The partition stays blocked, and the
-         * next poll of it throws `PartitionLaneBlocked` (14009), until `abandonOperation()`.
+         * Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010) because the server may have stored the offset. Progress calls on that partition throw `PartitionLaneBlocked` (14009) until a definitive late binary reply or `abandonOperation()` releases the block. If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -894,10 +890,10 @@ namespace Iggy {
         public function replaceClusterNode(string $request_id, mixed $expected_revision, mixed $node_id, mixed $spare_node_id): \Iggy\ClusterMutation {}
 
         /**
-         * Replays an exact retained operation. A committed rejection raises its original error
-         * and releases its lane; uncertainty keeps it retained. HTTP is unsupported.
-         * A fetch progress block raises code 14010 without replay. Only explicit
-         * abandonOperation releases it, accepting the unknown server outcome.
+         * Replays a retained operation. A committed rejection raises its original error and releases its lane. An uncertain operation stays retained. HTTP does not support replay.
+         *
+         * A blocked fetch raises code 14010 without replay. A definitive late binary reply releases the block. Otherwise `abandonOperation()` releases it without stopping the server request. If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
+         *
          * Operation IDs use decimal strings to preserve the full unsigned 64-bit range.
          *
          * @param string $operation_id
@@ -1765,9 +1761,7 @@ namespace Iggy {
          * returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
          * consumer without `shutdown()` sends only the queued stores and does not leave the group.
          *
-         * The first failed store of the `OnRead` rewind is thrown. Otherwise a partition with an
-         * unknown outcome throws `PartitionLaneBlocked` (14009): abandon its operation before a new
-         * consumer reads the partition.
+         * `shutdown()` throws if an automatic offset store fails or times out during the drain. With `onRead()`, it throws the first rewind failure. If a partition remains blocked, it throws `PartitionLaneBlocked` (14009). Release the block before a new consumer reads the partition.
          *
          * @return void
          */

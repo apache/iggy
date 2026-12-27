@@ -43,6 +43,8 @@ use reqwest_tracing::{SpanBackendWithUrl, TracingMiddleware};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+#[cfg(all(test, target_os = "macos"))]
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -63,8 +65,7 @@ tokio::task_local! {
 }
 
 /// Runs an HTTP message write under `deadline`, tracking whether the request body has left the
-/// client so expiry before the send yields `TransientNotAccepted`, expiry after the send yields
-/// `TransientNotCommitted`, and expiry after a 2xx response succeeds without confirmations.
+/// client. A 2xx response confirms the write even if reading or decoding the confirmations fails.
 pub(crate) async fn track_http_write(
     send: impl Future<Output = Result<SendMessagesResponse, IggyError>>,
     deadline: impl Future<Output = ()>,
@@ -72,7 +73,12 @@ pub(crate) async fn track_http_write(
     let state = Arc::<Mutex<WriteState>>::default();
     tokio::select! {
         biased;
-        result = HTTP_WRITE.scope(Arc::clone(&state), send) => result,
+        result = HTTP_WRITE.scope(Arc::clone(&state), send) => match result {
+            Err(_) if matches!(*state.lock().unwrap_or_else(PoisonError::into_inner), WriteState::Committed) => {
+                Ok(crate::clients::producer::no_confirmations())
+            }
+            result => result,
+        },
         () = deadline => {
             let previous = std::mem::replace(&mut *state.lock().unwrap_or_else(PoisonError::into_inner), WriteState::Cancelled);
             match previous {
@@ -615,6 +621,12 @@ impl HttpClient {
             next_operation_id: AtomicU64::new(FIRST_OPERATION_ID),
             events: diagnostic_event_channel(),
         })
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_unix_socket(mut self, socket: PathBuf) -> Result<Self, reqwest::Error> {
+        self.client = reqwest::Client::builder().unix_socket(socket).build()?;
+        Ok(self)
     }
 
     /// Create a new `HttpClient` from a connection string.

@@ -402,37 +402,11 @@ impl Worker {
             "A read of partitions: {partitions:?} lost its reply. Operation: {operation} needs recovery."
         );
         for &partition in partitions {
-            let recorded = self.recorded(partition);
-            let owner_generation = recorded
-                .context()
-                .map_or(0, |context| context.owner_generation);
-            let owner_generation = if owner_generation == 0 {
-                self.shared.progress.last_seen_owner(partition)
-            } else {
-                owner_generation
-            };
-            let first_offset = known_offset(&recorded);
-            let last_offset = first_offset.map(|first| {
-                first.saturating_add(u64::from(self.config.options.count).saturating_sub(1))
-            });
-            let _: &mut LostRead = self
-                .lost_operations
-                .entry(partition)
-                .and_modify(|entry| {
-                    entry.operation = operation;
-                    entry.unreported = true;
-                    entry.last_offset = match (entry.last_offset, last_offset) {
-                        (Some(existing), Some(new_last)) => Some(existing.max(new_last)),
-                        (existing, new_last) => existing.or(new_last),
-                    };
-                })
-                .or_insert(LostRead {
-                    operation,
-                    first_offset,
-                    last_offset,
-                    owner_generation,
-                    unreported: true,
-                });
+            // The completion already counted this read in `lose`. A refusal only updates the operation to abandon.
+            let lost = self.lost_read(partition, &self.recorded(partition), Some(operation));
+            let entry = self.lost_operations.entry(partition).or_insert(lost);
+            entry.operation = operation;
+            entry.unreported = true;
         }
         self.abandoning.push((operation, partitions.to_vec()));
         self.retry(partitions);
@@ -493,37 +467,30 @@ impl Worker {
         self.report_for_generation(reported, Some(generation));
     }
 
-    /// Marks a committing read of `partition` from `sent` that failed with `error` as lost,
-    /// unless an earlier lost read is still held. The read can have stored its offset in any
-    /// fetch state, so the close rewinds before `sent` until a delivery replaces that point.
+    /// Each lost `Next` read may have advanced the server by another batch even though the local position did not move. An explicit offset always reads the same range.
     pub(super) fn lose(&mut self, partition: u32, sent: &PollingStrategy, error: &IggyError) {
         let operation = if let IggyError::FetchProgressUncertain(operation) = error {
-            *operation
+            Some(*operation)
         } else {
-            0
+            None
         };
-        let owner_generation = sent.context().map_or(0, |context| context.owner_generation);
-        let owner_generation = if owner_generation == 0 {
-            self.shared.progress.last_seen_owner(partition)
-        } else {
-            owner_generation
-        };
-        let first_offset = known_offset(sent);
-        let last_offset = first_offset.map(|first| {
-            first.saturating_add(u64::from(self.config.options.count).saturating_sub(1))
-        });
-        let unreported = matches!(error, IggyError::FetchProgressUncertain(_));
-        let _: &mut LostRead = self.lost_operations.entry(partition).or_insert(LostRead {
-            operation,
-            first_offset,
-            last_offset,
-            owner_generation,
-            unreported,
-        });
-        if let Some(first) = first_offset {
+        let lost = self.lost_read(partition, sent, operation);
+        let count = u64::from(self.config.options.count);
+        let entry = self
+            .lost_operations
+            .entry(partition)
+            .and_modify(|previous| {
+                if sent.kind == PollingKind::Next
+                    && let Some(last) = &mut previous.last_offset
+                {
+                    *last = last.saturating_add(count);
+                }
+            })
+            .or_insert(lost);
+        if let (Some(first), Some(last)) = (entry.first_offset, entry.last_offset) {
             self.shared
                 .progress
-                .record_uncertain_read(partition, first, self.config.options.count);
+                .record_uncertain_read(partition, first..=last);
         }
         // A read from an explicit offset learns the history only from its reply.
         let context = sent
@@ -533,6 +500,30 @@ impl Worker {
             self.shared
                 .progress
                 .remember_undecoded(Checkpoint::new(partition, sent.value, context));
+        }
+    }
+
+    fn lost_read(
+        &self,
+        partition: u32,
+        sent: &PollingStrategy,
+        operation: Option<u64>,
+    ) -> LostRead {
+        let owner_generation = sent
+            .context()
+            .map(|context| context.owner_generation)
+            .filter(|owner| *owner != 0)
+            .unwrap_or_else(|| self.shared.progress.last_seen_owner(partition));
+        let first_offset = known_offset(sent);
+        let last_offset = first_offset.map(|first| {
+            first.saturating_add(u64::from(self.config.options.count).saturating_sub(1))
+        });
+        LostRead {
+            operation: operation.unwrap_or_default(),
+            first_offset,
+            last_offset,
+            owner_generation,
+            unreported: operation.is_some(),
         }
     }
 

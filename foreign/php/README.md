@@ -504,7 +504,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `resolveOperation()` of a proved operation returns the same outcome without a request.
 - Unknown committing fetch progress raises code 14010 with kind `fetch_progress_uncertain`. Its local recovery ID and affected progress blocks survive reconnect and session replacement.
 
-  `resolveOperation()` returns that error without I/O. `abandonOperation()` explicitly releases all its local blocks while accepting the unknown outcome. Abandonment does not stop the old request.
+  `resolveOperation()` returns that error without I/O. A definitive late binary reply releases the block. Otherwise `abandonOperation()` releases all affected partitions without stopping the server request. If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
 
   GetOffset and stateless reads remain available for inspection. Raw partial replies keep wire statuses. A later affected progress call raises code 14009 with the partition and recovery ID. Fetch retention uses a separate bounded pool with the configured operation/byte limits and stores target metadata only.
 - Receipt access follows the server's [session and revocation policy](https://github.com/apache/iggy/blob/master/core/server/README.md#sessions-and-retry-receipts).
@@ -545,7 +545,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   shutdown. A message counts as its `CommitAfter` says: after processing (the default),
   at delivery, or when `mark($checkpoint)` marks it. `AutoCommit::default()` stores every
   10,000 messages or 5 seconds after processing. `pollMessages()` refuses `auto()`.
-- With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, also to a `disconnect()` while the poll waits, then throws `FetchProgressUncertain` (14010), and the partition stays blocked until `abandonOperation()`. `disconnect()` closes the connection until the next `connect()`, after which `loginUser()` signs in again.
+- With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, including a disconnect while the poll waits, throws `FetchProgressUncertain` (14010). Progress on that partition stays blocked until a definitive late binary reply or `abandonOperation()` releases it. After `disconnect()`, call `connect()` and `loginUser()` to sign in again.
 - `createConsumerGroup()`, `getConsumerGroup()` and `deleteConsumerGroup()` manage the
   consumer groups of a topic. `getConsumerGroup()` lists the members with their partitions.
 - `consumerGroup()` builds a member of a consumer group, and creates a missing group

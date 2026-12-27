@@ -528,7 +528,7 @@ returns the same outcome without a request.
 
 A committing fetch with an unknown outcome raises code 14010 and kind `"fetch_progress_uncertain"`. Its local ID and affected progress blocks survive reconnect and session replacement.
 
-`resolve_operation` returns the same error without sending anything. On binary transports, a definitive late reply can settle and release the block on its own. Otherwise explicit `abandon_operation` releases all its local blocks and accepts the unknown outcome. It does not stop the old server request.
+`resolve_operation` returns the same error without sending anything. A definitive late binary reply releases the block. Otherwise `abandon_operation` releases all affected partitions without stopping the server request. If the reply arrived first, abandonment raises `PendingOperationError` with kind `not_retained` (14008).
 
 GetOffset and stateless reads remain available for inspection. Raw partial replies preserve their wire section statuses. A later progress call on an affected target raises code 14009 with its partition and recovery ID. Consumers report the block and stop affected targets. Abandon explicitly before starting a replacement consumer.
 

@@ -3510,16 +3510,15 @@ class IggyClient:
         Replays the exact retained operation until its final result or the deadline.
         A committed rejection raises its original error and frees the lane.
         Uncertainty keeps the operation retained. HTTP does not support this operation.
-        A fetch progress block raises code 14010 without replaying. Only explicit
-        `abandon_operation` releases it, accepting the unknown server outcome.
-        `timeout` must be a positive timedelta; omission or None uses 30 seconds.
+        A blocked fetch raises code 14010 without replay. A definitive late binary reply releases the block. Otherwise `abandon_operation` releases it without stopping the server request. If the reply arrived first, abandonment raises `PendingOperationError` with kind `not_retained` (14008).
+        `timeout` must be a positive timedelta. Omission or None uses 30 seconds.
         """
     def abandon_operation(
         self, operation_id: builtins.int
     ) -> collections.abc.Awaitable[None]:
         r"""
         Releases a retained operation without claiming whether it committed.
-        For a fetch, this releases every affected partition without stopping the old request.
+        For a fetch, this releases every affected partition without stopping the old request. If a definitive late binary reply already released the block, this raises `PendingOperationError` with kind `not_retained` (14008).
         """
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""

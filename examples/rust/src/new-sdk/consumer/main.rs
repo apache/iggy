@@ -129,8 +129,8 @@ async fn resume_partition(
     let Some(partition_id) = error.partition_id else {
         return Ok(());
     };
-    // A report of lost messages stops nothing, and a seek would drop the batch that follows it.
-    if error.lost.is_some() {
+    // A seek could discard a retained batch or move the position of a new assignment.
+    if error.lost.is_some() || error.revoked {
         return Ok(());
     }
     if error.is_lasting_refusal() {

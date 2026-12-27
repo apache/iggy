@@ -2216,6 +2216,51 @@ async fn given_a_recreated_topic_with_a_cached_route_when_sending_by_name_and_th
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_an_expired_shared_order_when_both_names_send_should_verify_only_once() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let stream = &producer.core.stream_id;
+    let number = &producer.core.topic_id;
+    let name = Arc::new(Identifier::named("topic").unwrap());
+    let live = producer.core.topic_order(stream, number).await.unwrap();
+    let shared = producer.core.topic_order(stream, &name).await.unwrap();
+    assert!(Arc::ptr_eq(&live, &shared));
+    tokio::time::advance(crate::driver::ROUTE_IDLE_MAX).await;
+    let before = cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE);
+
+    let orders = tokio::join!(
+        producer.core.topic_order(stream, &name),
+        producer.core.topic_order(stream, number),
+        producer.core.topic_order(stream, &name),
+    );
+
+    for order in <[_; 3]>::from(orders) {
+        assert!(Arc::ptr_eq(&live, &order.unwrap()));
+    }
+    assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) - before, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_expired_shared_order_when_verification_times_out_should_keep_the_live_order() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let stream = &producer.core.stream_id;
+    let number = &producer.core.topic_id;
+    let name = Arc::new(Identifier::named("topic").unwrap());
+    let live = producer.core.topic_order(stream, number).await.unwrap();
+    let shared = producer.core.topic_order(stream, &name).await.unwrap();
+    assert!(Arc::ptr_eq(&live, &shared));
+    tokio::time::advance(crate::driver::ROUTE_IDLE_MAX).await;
+    *cluster.route.lock().unwrap() = None;
+    let started = Instant::now();
+
+    let order = producer.core.topic_order(stream, &name).await.unwrap();
+
+    assert_eq!(started.elapsed(), OPERATION_TIMEOUT);
+    assert!(Arc::ptr_eq(&live, &order));
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_give_the_name_its_own_order()
  {
     // Test HTTP (where topic 0 is initially T, then X takes 0 and T becomes 1) in both directions.
@@ -2359,6 +2404,15 @@ async fn given_max_in_flight_and_silent_partitions_when_shutting_down_should_end
     );
 }
 
+#[tokio::test]
+async fn given_a_committed_http_write_when_confirmations_are_invalid_should_keep_success() {
+    let server = ScriptedServer::start(vec![Reply::text(201, "invalid json")]).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let sent = write_unrouted(&producer).await.unwrap();
+    assert_eq!(sent.confirmations.len(), 0);
+    assert_eq!(server.requests().len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_committed_http_write_when_confirmations_stall_should_keep_success() {
     let server = ScriptedServer::start(vec![Reply::text(201, "{}").stalled_body()]).await;
@@ -2369,7 +2423,7 @@ async fn given_a_committed_http_write_when_confirmations_stall_should_keep_succe
     assert_eq!(server.requests().len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn given_a_stalled_tls_handshake_when_retries_end_should_report_an_unsent_write() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = HttpClient::create(Arc::new(HttpClientConfig {
@@ -2389,6 +2443,7 @@ async fn given_a_stalled_tls_handshake_when_retries_end_should_report_an_unsent_
         handshake = socket.read_u8() => {handshake.unwrap();},
         sent = &mut write => panic!("write finished before handshake: {sent:?}"),
     }
+    tokio::time::pause();
     assert_eq!(cause_of(write.await), IggyError::TransientNotAccepted);
 }
 

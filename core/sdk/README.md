@@ -521,24 +521,15 @@ or WebSocket sends a cancel (on QUIC on a stream of its own) and keeps the strea
 reply, and the server answers it once: `TransientNotAccepted` (58) when nothing was stored, or the
 normal reply when the store won. That answer proves the outcome and lifts the block.
 
-`client.abandon_operation(op)` frees the partition and accepts the unknown outcome. It does not stop
-the old server request or prove what it stored. `resolve_operation(op)` cannot prove the outcome of
-a read, and it returns `FetchProgressUncertain` without I/O. `PartitionLaneBlocked` can also name an
-offset store or delete with an unknown outcome, and `resolve_operation` can prove that one (see
-[mutation recovery](#mutation-recovery)).
+`client.abandon_operation(op)` frees the partition without stopping the request or proving what it stored. If a definitive late binary reply already released the block, the call returns `OperationNotRetained(op)`. While a read is retained, `resolve_operation(op)` returns `FetchProgressUncertain` without I/O. `PartitionLaneBlocked` can also name an offset store or delete with an unknown outcome. `resolve_operation` can prove that outcome (see [mutation recovery](#mutation-recovery)).
 
 `PartitionReader` and `IggyConsumer` abandon a lost read and use the next read to check its outcome. They read skipped messages again by offset without committing and hand them over first, unless a different owner now holds the partition and stored progress moved past the lost read's range. A later `Next` read at the expected offset ends recovery because its store fences out the lost read. Without a lost read, the reader accepts a jump in the stored offset.
 
 With `OnRead`, `IggyConsumer::store_offset` holds the partition like a seek and moves the reader to the message after the stored offset. Once `shutdown()` starts, new stores fail with `InvalidConfiguration`. Shutdown waits for a store that already started.
 
-Progress past the lost read's range under a new owner, retention, repeated refusals or loss of
-partition history can prevent recovery. The reader reports the skipped range in `ReadError::lost`
-with `FetchProgressUncertain`, followed by any batch it holds after the range. A seek before the
-application takes that batch drops it. If the reader stopped the partition, the error that stopped
-it comes after that batch. Earlier versions gave this error a `skip` after the range. Code that
-handles `FetchProgressUncertain` with an abandon and a `seek` must now check `lost` first and do
-neither for this error. If a partition leaves or stops before a later read bounds the gap,
-`ReadError::first_missing` gives the first potentially missing offset when available.
+If another owner advances beyond the range of the lost reads, or if retention or a refusal prevents recovery, the reader reports the missing range in `ReadError::lost` with `FetchProgressUncertain`. Any retained batch follows the report. A seek before delivery drops that batch. If the partition stopped, the error that stopped it follows the batch. Earlier versions gave the range report a `skip` continuation.
+
+If a partition leaves or stops before the reader can determine the range, `ReadError::first_missing` gives the first potentially missing offset when known. A report from an assignment that ended has `ReadError::revoked` set even if the partition has since returned. Check `lost` and `revoked` first. Neither report needs an abandon or a seek.
 
 `close()` and `shutdown()` cancel each `OnRead` read in flight on TCP, QUIC and
 WebSocket and take its one reply, which tells what the server stored, so a read that waits on the

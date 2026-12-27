@@ -279,6 +279,7 @@ async fn given_a_message_that_does_not_decode_when_consuming_callbacks_should_en
             skip: Some(skip),
             offset: None,
             first_missing: None,
+            revoked: false,
             record: Some(Bytes::from_static(b"\0")),
             lost: None,
         }))
@@ -338,6 +339,7 @@ async fn given_a_committing_next_continuation_that_does_not_decode_when_consumin
             )),
             offset: None,
             first_missing: None,
+            revoked: false,
             record: None,
             lost: None,
         }))

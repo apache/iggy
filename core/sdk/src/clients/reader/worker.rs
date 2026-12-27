@@ -1813,6 +1813,7 @@ impl Worker {
                 .map(|next| continuation_at(partition, next, context)),
             offset: record.as_ref().and_then(|record| record.offset),
             first_missing: None,
+            revoked: false,
             record: record.map(|record| record.bytes),
             lost: None,
         });
@@ -1849,10 +1850,8 @@ impl Worker {
                 self.shared
                     .progress
                     .record_committed_read(partition, section.next_offset.saturating_sub(1));
-            } else if sent.kind == PollingKind::Next && self.seeded_ownership.insert(partition) {
-                self.shared
-                    .progress
-                    .observe_initial_stored(partition, section_start(section).checked_sub(1));
+            } else {
+                self.observe_start(partition, sent.kind, section_start(section));
             }
             let _: Option<u64> = self.served.insert(partition, self.replies);
             let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
@@ -1956,13 +1955,7 @@ impl Worker {
                     && completed.strategy == self.position(partition)
                     && let Some(first) = polled.messages.first()
                 {
-                    if completed.strategy.kind == PollingKind::Next
-                        && self.seeded_ownership.insert(partition)
-                    {
-                        self.shared
-                            .progress
-                            .observe_initial_stored(partition, first.header.offset.checked_sub(1));
-                    }
+                    self.observe_start(partition, completed.strategy.kind, first.header.offset);
                     let position = if completed.strategy.kind == PollingKind::Next {
                         self.continue_at(partition, first.header.offset, polled.context())
                     } else {
@@ -2064,17 +2057,19 @@ impl Worker {
                 self.refuse(&[partition], IggyError::InvalidOffset(last));
                 return;
             };
-            // A new read of such a start resolves against a later end, and would skip the
-            // messages in between if the epoch drops this batch.
-            if !matches!(
-                completed.strategy.kind,
-                PollingKind::Offset | PollingKind::Next
-            ) && let Some(first) = polled.messages.first()
-            {
-                let _: Option<PollingStrategy> = self.seek_starts.insert(
-                    partition,
-                    continuation_at(partition, first.header.offset, context),
-                );
+            if let Some(first) = polled.messages.first() {
+                self.observe_start(partition, completed.strategy.kind, first.header.offset);
+                // A new read of such a start resolves against a later end, and would skip the
+                // messages in between if the epoch drops this batch.
+                if !matches!(
+                    completed.strategy.kind,
+                    PollingKind::Offset | PollingKind::Next
+                ) {
+                    let _: Option<PollingStrategy> = self.seek_starts.insert(
+                        partition,
+                        continuation_at(partition, first.header.offset, context),
+                    );
+                }
             }
             self.set_position(partition, continuation_at(partition, next, context));
             polled.set_stamp(self.shared.progress.stamp(completed.generation));
@@ -2234,10 +2229,17 @@ impl Worker {
             if kind == PollingKind::Next {
                 let _: Option<LostRead> = self.lost_operations.remove(&partition);
             }
-        } else if kind == PollingKind::Next && self.seeded_ownership.insert(partition) {
-            self.shared
-                .progress
-                .observe_initial_stored(partition, first.checked_sub(1));
+        } else {
+            self.observe_start(partition, kind, first);
+        }
+    }
+
+    fn observe_start(&mut self, partition: u32, kind: PollingKind, first: u64) {
+        if kind == PollingKind::Next
+            && self.config.is_group()
+            && self.seeded_ownership.insert(partition)
+        {
+            self.shared.progress.observe_next_start(partition, first);
         }
     }
 
@@ -2436,8 +2438,7 @@ impl Worker {
             .remember_undecoded(Checkpoint::new(partition, from, context));
     }
 
-    /// A committing read whose outcome is unknown blocks its partitions on the client until its
-    /// operation is abandoned, also after a seek or a new fetch state dropped its reply.
+    /// A seek can discard a reply while the operation still blocks progress. Queue it for abandonment in case no definitive reply arrives.
     fn abandon_stale(&mut self, partitions: &[u32], error: &IggyError) {
         if let IggyError::FetchProgressUncertain(operation) = error
             && self.config.on_read()
@@ -2657,8 +2658,7 @@ impl Worker {
         true
     }
 
-    /// The driver blocks the partition until `abandon_operation`. With `OnRead`, the partition
-    /// also stops until a seek.
+    /// A definitive late binary reply or `abandon_operation` releases the driver block. With `OnRead`, the reader still needs a seek to resume.
     fn block(&mut self, partition: u32, operation: u64) {
         self.shared.progress.block(partition, operation);
         let _: Option<Instant> = self.retry_at.remove(&partition);

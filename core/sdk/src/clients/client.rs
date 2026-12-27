@@ -227,18 +227,19 @@ const SESSION_CONTROL_CODES: [u32; 5] = [
 /// [`builder()`]: IggyClient::builder
 /// [`from_connection_string()`]: IggyClient::from_connection_string
 /// [`consumer_group()`]: IggyClient::consumer_group
-/// [`Client`]: crate::prelude::Client
-/// [`SystemClient`]: crate::prelude::SystemClient
-/// [`UserClient`]: crate::prelude::UserClient
-/// [`PersonalAccessTokenClient`]: crate::prelude::PersonalAccessTokenClient
-/// [`StreamClient`]: crate::prelude::StreamClient
-/// [`TopicClient`]: crate::prelude::TopicClient
-/// [`PartitionClient`]: crate::prelude::PartitionClient
-/// [`SegmentClient`]: crate::prelude::SegmentClient
-/// [`MessageClient`]: crate::prelude::MessageClient
-/// [`ConsumerOffsetClient`]: crate::prelude::ConsumerOffsetClient
-/// [`ConsumerGroupClient`]: crate::prelude::ConsumerGroupClient
-/// [`ClusterClient`]: crate::prelude::ClusterClient
+/// [`ClientWrapper`]: enum@crate::prelude::ClientWrapper
+/// [`Client`]: trait@crate::prelude::Client
+/// [`SystemClient`]: trait@crate::prelude::SystemClient
+/// [`UserClient`]: trait@crate::prelude::UserClient
+/// [`PersonalAccessTokenClient`]: trait@crate::prelude::PersonalAccessTokenClient
+/// [`StreamClient`]: trait@crate::prelude::StreamClient
+/// [`TopicClient`]: trait@crate::prelude::TopicClient
+/// [`PartitionClient`]: trait@crate::prelude::PartitionClient
+/// [`SegmentClient`]: trait@crate::prelude::SegmentClient
+/// [`MessageClient`]: trait@crate::prelude::MessageClient
+/// [`ConsumerOffsetClient`]: trait@crate::prelude::ConsumerOffsetClient
+/// [`ConsumerGroupClient`]: trait@crate::prelude::ConsumerGroupClient
+/// [`ClusterClient`]: trait@crate::prelude::ClusterClient
 /// [`CommitPolicy::OnRead`]: crate::prelude::CommitPolicy::OnRead
 /// [`PendingOperationsConfig`]: crate::prelude::PendingOperationsConfig
 /// [`abandon_operation`]: crate::prelude::Client::abandon_operation
@@ -498,7 +499,7 @@ impl IggyClient {
     /// [`Partitioner`]: crate::prelude::Partitioner
     /// [`EncryptorKind`]: crate::prelude::EncryptorKind
     /// [`TcpClient`]: crate::prelude::TcpClient
-    /// [`ClientWrapper`]: crate::prelude::ClientWrapper
+    /// [`ClientWrapper`]: enum@crate::prelude::ClientWrapper
     pub fn new(client: ClientWrapper) -> Self {
         let client = IggyRwLock::new(client);
         Self {
@@ -599,7 +600,7 @@ impl IggyClient {
     /// [`PartitioningKind::PartitionId`]: iggy_common::PartitioningKind::PartitionId
     /// [`EncryptorKind`]: crate::prelude::EncryptorKind
     /// [`TcpClient`]: crate::prelude::TcpClient
-    /// [`ClientWrapper`]: crate::prelude::ClientWrapper
+    /// [`ClientWrapper`]: enum@crate::prelude::ClientWrapper
     pub fn create(
         client: ClientWrapper,
         partitioner: Option<Arc<dyn Partitioner>>,
@@ -623,7 +624,7 @@ impl IggyClient {
 
     /// Returns a handle to the underlying transport client.
     ///
-    /// The returned [`ClientWrapper`] is behind an [`IggyRwLock`].
+    /// The returned [`enum@ClientWrapper`] is behind an [`IggyRwLock`].
     /// Thus, the returned type shares ownership with this `IggyClient`, meaning
     /// changes made through either are visible to both.
     ///

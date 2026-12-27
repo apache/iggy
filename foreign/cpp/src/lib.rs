@@ -1819,10 +1819,7 @@ mod ffi {
         /// ConsumerGroupPartitionNotOwned (5009) for a consumer group. The
         /// failed route is dropped and the next call routes again.
         ///
-        /// With `CommitPolicy::OnRead`, a lost reply fails with
-        /// FetchProgressUncertain (14010) and blocks the partition on this
-        /// client: later polls of it fail with PartitionLaneBlocked (14009)
-        /// until `abandon_operation` of the operation that the error names.
+        /// With `CommitPolicy::OnRead`, a lost reply returns `FetchProgressUncertain` (14010). Progress calls on that partition return `PartitionLaneBlocked` (14009) until a definitive late binary reply or `abandon_operation` releases the block. If the reply arrived first, `abandon_operation` returns `OperationNotRetained` (14008).
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,

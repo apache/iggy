@@ -154,6 +154,8 @@ pub struct ReadError {
     /// bound the gap: the first offset that may be missing. `None` when unknown or for any other
     /// error.
     pub first_missing: Option<u64>,
+    /// True when this `FetchProgressUncertain` report belongs to an assignment that ended. Do not abandon the operation or seek, even if the partition has since returned.
+    pub revoked: bool,
     /// For a message that does not decode: the record as the reply carried it, its frame
     /// header, payload and user headers before any decryption. For malformed framing, the rest
     /// of the records from where decoding stopped. For an HTTP reply that is not JSON, the
@@ -713,9 +715,18 @@ impl PartitionReader {
     fn hand_over(&self, entry: Entry) -> Option<Result<(PolledMessages, Hold), ReadError>> {
         let batch = match entry.result {
             Ok(batch) => batch,
-            Err(Refusal { error, generation }) => {
+            Err(Refusal {
+                mut error,
+                generation,
+            }) => {
                 let current = match (error.partition_id, generation) {
                     (Some(partition), Some(generation)) => {
+                        if self.config.on_read()
+                            && matches!(error.error, IggyError::FetchProgressUncertain(_))
+                        {
+                            error.revoked =
+                                self.shared.progress.generation(partition) != Some(generation);
+                        }
                         self.shared
                             .progress
                             .keeps(partition, generation, self.config.on_read())
@@ -882,6 +893,7 @@ impl ReadError {
             skip: None,
             offset: None,
             first_missing: None,
+            revoked: false,
             record: None,
             lost: None,
         }

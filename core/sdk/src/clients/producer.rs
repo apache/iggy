@@ -1858,16 +1858,11 @@ impl IggyProducer {
     /// and topic. Everything else stays in force: encryption, partitioning, retries, and for a
     /// `background` producer the routing to a worker [`Shard`].
     ///
-    /// A `background` producer keeps the order of the sends of one topic also when some of them
-    /// name the stream or the topic by number and others by name. A send that names it in another
-    /// way than the sends still waiting asks the server whether they mean the same topic. When it
-    /// gets no answer, it waits until those sends are written.
+    /// A background producer preserves order across names and numeric IDs for the same topic. Concurrent sends share one check when a known pairing expires. If the check times out without an answer, the producer keeps the live order unless a lookup invalidated it.
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::send`]. A target that does not exist fails the write like any other
-    /// refusal of the server. A `background` producer returns the error of the question above when
-    /// it has no answer within one operation deadline, and the messages are then not queued.
+    /// The errors of [`Self::send`]. A missing target fails the write. If a new spelling could refer to a topic with pending batches and the server cannot confirm it before the deadline, the producer returns the lookup error without queuing the messages.
     ///
     /// [`Shard`]: crate::clients::producer_sharding::Shard
     pub async fn send_to(

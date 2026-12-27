@@ -1961,6 +1961,7 @@ async fn given_a_message_that_does_not_decode_when_reading_should_return_its_pre
             skip: Some(skip),
             offset: None,
             first_missing: None,
+            revoked: false,
             record: None,
             lost: None,
         },

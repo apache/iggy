@@ -202,11 +202,9 @@ impl IggyClient {
         runtime().block_on(async move { inner.connect().await.map_err(to_php_exception) })
     }
 
-    /// Closes the current connection. Repeated calls are safe. Call `connect()` to use the client
-    /// again, and `loginUser()` after it, because the sign-in is dropped. Until then requests
-    /// fail, and nothing connects the client in the background. A poll with
-    /// `CommitPolicy::onRead()` that waits throws `FetchProgressUncertain` (14010), and its partition
-    /// stays blocked across the reconnect until `abandonOperation()`.
+    /// Closes the connection and drops the sign-in. Repeated calls are safe. Requests fail until you call `connect()` and `loginUser()` again. The client does not reconnect in the background.
+    ///
+    /// A pending `CommitPolicy::onRead()` poll can throw `FetchProgressUncertain` (14010). Its partition stays blocked across reconnects until a definitive late binary reply or `abandonOperation()` releases it.
     pub fn disconnect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })
@@ -505,10 +503,10 @@ impl IggyClient {
         cluster_mutation(self.inner.activate_release(&request))
     }
 
-    /// Replays an exact retained operation. A committed rejection raises its original error
-    /// and releases its lane; uncertainty keeps it retained. HTTP is unsupported.
-    /// A fetch progress block raises code 14010 without replay. Only explicit
-    /// abandonOperation releases it, accepting the unknown server outcome.
+    /// Replays a retained operation. A committed rejection raises its original error and releases its lane. An uncertain operation stays retained. HTTP does not support replay.
+    ///
+    /// A blocked fetch raises code 14010 without replay. A definitive late binary reply releases the block. Otherwise `abandonOperation()` releases it without stopping the server request. If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
+    ///
     /// Operation IDs use decimal strings to preserve the full unsigned 64-bit range.
     pub fn resolve_operation(
         &self,
@@ -533,7 +531,7 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    /// Releases a retained operation without claiming whether it committed.
+    /// Releases a retained operation without claiming whether it committed. If a definitive late binary reply already released a fetch block, this throws `OperationNotRetained` (14008).
     pub fn abandon_operation(&self, operation_id: &str) -> PhpResult {
         let operation_id = operation_id_from_decimal(operation_id)?;
         runtime()
@@ -1323,9 +1321,7 @@ impl IggyClient {
     /// `consumer` polls as a standalone consumer, or as a member of the consumer group of that
     /// id when `group` is true, which reads only the partitions assigned to it.
     ///
-    /// Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010),
-    /// because the server can still store the offset. The partition stays blocked, and the
-    /// next poll of it throws `PartitionLaneBlocked` (14009), until `abandonOperation()`.
+    /// Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010) because the server may have stored the offset. Progress calls on that partition throw `PartitionLaneBlocked` (14009) until a definitive late binary reply or `abandonOperation()` releases the block. If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
     #[expect(
         clippy::too_many_arguments,
         reason = "the PHP method exposes these arguments separately"

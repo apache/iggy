@@ -153,19 +153,9 @@ abandoning it can duplicate an earlier effect. Both tools take
 `update` or `delete` MCP permissions; `admin` alone is not enough. A process
 restart loses this local recovery state.
 
-A poll with auto-commit (`auto_commit = true` or `strategy = "next"`) stores the
-consumer offset, so a lost reply leaves it uncertain too. Its error carries
-`operation_id`, and later polls and offset writes of that partition fail
-until `abandon_operation` releases it. `resolve_operation` cannot prove such a
-poll and keeps it uncertain. After the abandon, the stored offset stays unknown,
-so call `store_consumer_offset` with the offset of the last message you
-processed before polling again. Otherwise a `next` poll can skip the messages
-of the lost reply. If you processed none, store the `stored_offset` that
-`get_consumer_offset` returned before this poll, or call
-`delete_consumer_offset` to replay the partition from its first message. The
-abandon does not stop the old poll on the server, so it can still store its
-offset after yours. Call `get_consumer_offset` before the next poll, and store
-your offset again if it changed.
+A poll with `auto_commit = true` or `strategy = "next"` can store the consumer offset even if its reply is lost. The error carries an `operation_id`. Later polls and offset writes on that partition are blocked. `resolve_operation` cannot replay a poll. A definitive late binary reply releases the block. If the partition is still blocked, call `abandon_operation` with that ID. If the reply arrived first, the call returns `operation_not_retained`.
+
+Before polling again, call `store_consumer_offset` with the last offset you processed. If you processed none, restore the `stored_offset` that `get_consumer_offset` returned before the poll, or call `delete_consumer_offset` to replay the partition from its first message. Abandonment does not stop the old poll, which can still store its offset after yours. Check `get_consumer_offset` before the next poll and restore your offset again if it changed.
 
 If the reply of such a poll arrives but does not decode, the error is also
 `uncertain`, but it has no `operation_id`. Before polling again, call

@@ -101,7 +101,7 @@ result. `operation_not_retained` does not prove noncommit, so submitting the old
 payload again can duplicate work. A `lane_blocked` ID belongs to an earlier call;
 resolve it before submitting the new request again. Polls are never replayed.
 
-A poll with `CommitPolicy::OnRead` whose reply is lost, also to a `Disconnect()` while it waits, fails with `fetch_progress_uncertain` and blocks its partition on the client: later committing polls and offset stores or deletes of that partition fail with `partition_lane_blocked` until `AbandonOperation` releases the operation that the error names. The block survives a reconnect and a new session.
+If a `CommitPolicy::OnRead` poll loses its reply, including during `Disconnect()`, it fails with `fetch_progress_uncertain`. Later committing polls and offset stores or deletes on that partition fail with `partition_lane_blocked` even across reconnects and session changes. A definitive late binary reply or `AbandonOperation()` releases the block. If the reply arrived first, `AbandonOperation()` throws `operation_not_retained`.
 
 `Disconnect()` and session reset discard retained mutations without settling
 their outcomes. Reconnecting cannot recover those discarded operations.

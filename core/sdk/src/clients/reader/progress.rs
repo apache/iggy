@@ -17,6 +17,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -136,19 +137,36 @@ struct Owners {
 /// assignment. Used to tell a harmless owner change from another member making progress.
 #[derive(Clone, Default)]
 struct OwnershipRecord {
-    confirmed: Option<u64>,
+    stored: Option<StoredOffset>,
     uncertain_stores: BTreeSet<u64>,
-    uncertain_read: Option<(u64, u64)>,
+    uncertain_read: Option<RangeInclusive<u64>>,
+}
+
+#[derive(Clone, Copy)]
+enum StoredOffset {
+    Exact(u64),
+    // A trim can raise a Next read to the first retained offset without moving the stored offset.
+    Before(u64),
 }
 
 impl OwnershipRecord {
+    fn confirmed(stored: Option<u64>) -> Self {
+        Self {
+            stored: stored.map(StoredOffset::Exact),
+            ..Self::default()
+        }
+    }
+
     fn allows(&self, server_stored: Option<u64>) -> bool {
         server_stored.is_none_or(|offset| {
-            self.confirmed == Some(offset)
-                || self.uncertain_stores.contains(&offset)
+            self.stored.is_some_and(|stored| match stored {
+                StoredOffset::Exact(known) => offset == known,
+                StoredOffset::Before(first) => offset < first,
+            }) || self.uncertain_stores.contains(&offset)
                 || self
                     .uncertain_read
-                    .is_some_and(|(first, last)| (first..=last).contains(&offset))
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&offset))
         })
     }
 }
@@ -393,6 +411,7 @@ impl Progress {
         &self,
         partition: u32,
         expected_assignment: Option<u64>,
+        stored: Option<u64>,
         resume: Option<PollingStrategy>,
     ) -> Option<u64> {
         let mut generations = self.generations_mut();
@@ -412,7 +431,9 @@ impl Progress {
         }
         let _: Option<Option<u64>> = generations.restores.remove(&partition);
         let _: bool = generations.lost_histories.remove(&partition);
-        let _: Option<OwnershipRecord> = generations.ownership.remove(&partition);
+        let _: Option<OwnershipRecord> = generations
+            .ownership
+            .insert(partition, OwnershipRecord::confirmed(stored));
         let _: bool = generations.unverified_owners.remove(&partition);
         drop(generations);
         if let Some(mut owners) = self.owners.get_mut(&partition) {
@@ -423,26 +444,36 @@ impl Progress {
     }
 
     pub(crate) fn observe_initial_stored(&self, partition: u32, stored: Option<u64>) {
+        self.observe_initial(partition, OwnershipRecord::confirmed(stored));
+    }
+
+    pub(crate) fn observe_next_start(&self, partition: u32, first: u64) {
+        self.observe_initial(
+            partition,
+            OwnershipRecord {
+                stored: Some(StoredOffset::Before(first)),
+                ..OwnershipRecord::default()
+            },
+        );
+    }
+
+    fn observe_initial(&self, partition: u32, record: OwnershipRecord) {
         if self.consumer.kind == ConsumerKind::ConsumerGroup {
             let _: &mut OwnershipRecord = self
                 .generations()
                 .ownership
                 .entry(partition)
-                .or_insert_with(|| OwnershipRecord {
-                    confirmed: stored,
-                    ..OwnershipRecord::default()
-                });
+                .or_insert(record);
         }
     }
 
-    pub(crate) fn record_uncertain_read(&self, partition: u32, first: u64, count: u32) {
+    pub(crate) fn record_uncertain_read(&self, partition: u32, range: RangeInclusive<u64>) {
         if self.consumer.kind == ConsumerKind::ConsumerGroup {
-            let last = first.saturating_add(u64::from(count).saturating_sub(1));
             self.generations()
                 .ownership
                 .entry(partition)
                 .or_default()
-                .uncertain_read = Some((first, last));
+                .uncertain_read = Some(range);
         }
     }
 
@@ -518,8 +549,7 @@ impl Progress {
             }
             generations.joined.get(&partition).copied()
         };
-        if let Some(new_generation) = self.end_assignment(partition, assignment, None) {
-            self.observe_initial_stored(partition, stored);
+        if let Some(new_generation) = self.end_assignment(partition, assignment, stored, None) {
             return OwnerVerifyResult::Ended(new_generation);
         }
         OwnerVerifyResult::Verified
@@ -547,12 +577,10 @@ impl Progress {
 
     fn record_stored_value(&self, partition: u32, offset: Option<u64>) {
         if self.consumer.kind == ConsumerKind::ConsumerGroup {
-            let mut generations = self.generations();
-            let record = generations.ownership.entry(partition).or_default();
-            record.confirmed = offset;
-            record.uncertain_read = None;
-            record.uncertain_stores.clear();
-            drop(generations);
+            let _: Option<OwnershipRecord> = self
+                .generations()
+                .ownership
+                .insert(partition, OwnershipRecord::confirmed(offset));
         }
     }
 
@@ -1958,7 +1986,7 @@ impl Progress {
         }
         if !self.stored_matches_ours(partition, assignment, stored) {
             let _: Option<u64> =
-                self.end_assignment(partition, assignment, Some(PollingStrategy::next()));
+                self.end_assignment(partition, assignment, stored, Some(PollingStrategy::next()));
             return OwnerResolution::AssignmentEnded;
         }
         self.see_verified_owner(partition, installed);

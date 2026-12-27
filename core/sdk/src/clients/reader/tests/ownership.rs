@@ -29,7 +29,7 @@ async fn given_a_lost_read_when_a_later_commit_rules_it_out_should_not_accept_it
     let generation = progress.generation(PARTITION).unwrap();
     progress.see_owner(PARTITION, REPLACED_OWNER);
     progress.record_committed_read(PARTITION, 4);
-    progress.record_uncertain_read(PARTITION, 5, 3);
+    progress.record_uncertain_read(PARTITION, 5..=7);
     progress.record_committed_read(PARTITION, 5);
     progress.lose_owners();
     let token = progress.owner_verify_token(PARTITION).unwrap();
@@ -37,6 +37,42 @@ async fn given_a_lost_read_when_a_later_commit_rules_it_out_should_not_accept_it
         progress.verify_owner_offset(PARTITION, generation, token, Some(7)),
         OwnerVerifyResult::Ended(_)
     ));
+}
+
+#[tokio::test]
+async fn given_a_next_read_after_a_trim_when_a_store_succeeds_should_require_the_exact_offset() {
+    let fed = FedReader::new(builder_for(group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    let generation = progress.generation(PARTITION).unwrap();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress.observe_next_start(PARTITION, 20);
+    progress.record_committed_read(PARTITION, 21);
+    progress.lose_owners();
+    let token = progress.owner_verify_token(PARTITION).unwrap();
+    assert!(matches!(
+        progress.verify_owner_offset(PARTITION, generation, token, Some(12)),
+        OwnerVerifyResult::Ended(_)
+    ));
+}
+
+#[tokio::test]
+async fn given_an_unresolved_read_when_the_partition_leaves_should_identify_the_revoked_assignment()
+{
+    let mut fed = FedReader::new(committing(builder_for(group())));
+    fed.assign(&[PARTITION]);
+    let refusal = fed.refusal(PARTITION, IggyError::FetchProgressUncertain(42));
+    fed.send(Err(refusal));
+    fed.assign(&[]);
+    fed.assign(&[PARTITION]);
+    let report = fed.reader.next().await.unwrap_err();
+    assert!(report.revoked);
+    assert_eq!(report.first_missing, None);
+
+    fed.send(Err(
+        fed.refusal(PARTITION, IggyError::FetchProgressUncertain(43))
+    ));
+    assert!(!fed.reader.next().await.unwrap_err().revoked);
 }
 
 #[tokio::test(start_paused = true)]

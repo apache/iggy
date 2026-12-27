@@ -856,17 +856,17 @@ impl LinksShared {
             // The last sweep lost its caller halfway.
             self.disconnect();
         }
-        let has_credentials = automatic_sign_in && self.session.sign_in_target().is_some();
         let ((candidates, unpassed), stopped) = {
             let epoch = self.session.epoch();
+            // Recovery publishes the link while holding the sign-in lock. Read the target before taking the table lock.
+            let needs_sign_in = (automatic_sign_in || epoch.sign_in_owed)
+                && self.session.sign_in_target().is_some();
             let mut table = self.table();
             match table.state {
                 ClientState::Shutdown => return Err(IggyError::ClientShutdown),
                 ClientState::Connected
                 | ClientState::Authenticating
                 | ClientState::Authenticated => {
-                    let needs_sign_in = has_credentials
-                        || (epoch.sign_in_owed && self.session.sign_in_target().is_some());
                     if epoch.bound
                         || (!needs_sign_in
                             && table

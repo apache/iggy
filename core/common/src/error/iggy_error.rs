@@ -1204,10 +1204,8 @@ pub enum IggyError {
     /// Field order: `(partition_id, operation_id)`.
     #[error("Lane of partition {0} blocked by operation {1} with an unknown outcome")]
     PartitionLaneBlocked(u32, u64) = 14009,
-    /// A committing read, a fetch or a poll with `CommitPolicy::OnRead`,
-    /// has no replayable receipt. Its local recovery ID survives session
-    /// replacement. Only explicit abandonment frees progress.
-    #[error("Read {0} has unknown progress, explicit abandonment is required")]
+    /// A committing read has no replayable receipt. While its outcome is unknown, the client blocks progress on the affected partitions even across sessions. A definitive late binary reply or `abandon_operation` releases the block.
+    #[error("Read {0} may have advanced the stored offset")]
     FetchProgressUncertain(u64) = 14010,
 
     /// A cluster change named a membership revision that is no longer the

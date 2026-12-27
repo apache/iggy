@@ -17,15 +17,18 @@
 
 //! One order for the background writes of a topic, however its callers name it.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use iggy_common::locking::IggyRwLockFn;
+use iggy_common::{IdKind, Identifier, IggyError, binary_operation_deadline, with_binary_deadline};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout_at};
+
 use super::{ProducerCore, write_retry_pause};
 use crate::client_wrappers::client_wrapper::TopicIdentity;
 use crate::clients::producer_sharding::Destination;
 use crate::driver::ROUTE_IDLE_MAX;
-use iggy_common::locking::IggyRwLockFn;
-use iggy_common::{IdKind, Identifier, IggyError, binary_operation_deadline, with_binary_deadline};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use tokio::time::{Instant, sleep, timeout_at};
 
 /// How many names [`LiveTopics`] holds before it drops the ones without a batch.
 const PRUNE_FROM: usize = 64;
@@ -50,6 +53,8 @@ struct SharedOrder {
     verified_at: Option<Instant>,
     /// Route cache incarnation-change epoch at the time of verification.
     incarnation_epoch: u64,
+    /// Only one sender rechecks the aliases. Cancelling it lets the next sender take over.
+    verification: Option<watch::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -70,7 +75,8 @@ type Identities = HashMap<Destination, Option<TopicIdentity>>;
 enum Claim {
     Order(Arc<Destination>),
     /// The names whose topics must be known first.
-    Ask(Vec<Destination>),
+    Ask(Vec<Destination>, Option<watch::Sender<()>>),
+    Wait(watch::Receiver<()>),
 }
 
 impl ProducerCore {
@@ -78,8 +84,7 @@ impl ProducerCore {
     /// of the batches that still wait under another name of it, else itself. The server is asked
     /// only while batches wait under a name that can mean the same topic.
     ///
-    /// Without an answer, the batch waits until those batches are written, for at most one
-    /// operation deadline.
+    /// An expired verification can use the live order at the deadline unless a lookup invalidated it. A new spelling needs an answer or must wait for the other batches to finish.
     pub(super) async fn topic_order(
         &self,
         stream: &Arc<Identifier>,
@@ -90,18 +95,34 @@ impl ProducerCore {
             return Ok(order);
         }
         let incarnation_epoch = self.route_incarnation_changes().await?;
-        let mut ask = match self
+        let mut claim = self
             .topic_orders
-            .claim(&name, &Identities::new(), incarnation_epoch)
-        {
-            Claim::Order(order) => return Ok(order),
-            Claim::Ask(names) => names,
-        };
+            .claim(&name, &Identities::new(), incarnation_epoch);
+        if let Claim::Order(order) = claim {
+            return Ok(order);
+        }
         let deadline = binary_operation_deadline();
         with_binary_deadline(deadline, async {
             let mut identities = Identities::new();
             let mut retry = 0_u32;
             loop {
+                let (ask, verification) = match claim {
+                    Claim::Order(order) => return Ok(order),
+                    Claim::Ask(names, verification) => (names, verification),
+                    Claim::Wait(mut pending) => {
+                        let timed_out = timeout_at(deadline, pending.changed()).await.is_err();
+                        let epoch = self.route_incarnation_changes().await?;
+                        if timed_out {
+                            return self
+                                .topic_orders
+                                .expired_order(&name, epoch)
+                                .ok_or(IggyError::TransientNotAccepted);
+                        }
+                        // Another sender may have verified or split the order while we waited.
+                        claim = self.topic_orders.claim(&name, &identities, epoch);
+                        continue;
+                    }
+                };
                 // A lookup over HTTP can outlast the deadline.
                 let failure = timeout_at(deadline, self.identify(ask, &mut identities))
                     .await
@@ -114,14 +135,22 @@ impl ProducerCore {
                         .await
                         .is_err(),
                 };
-                let current_epoch = self.route_incarnation_changes().await.unwrap_or(0);
-                ask = match self.topic_orders.claim(&name, &identities, current_epoch) {
-                    Claim::Order(order) => return Ok(order),
-                    Claim::Ask(names) => names,
-                };
+                let current_epoch = self.route_incarnation_changes().await?;
+                claim = self.topic_orders.claim(&name, &identities, current_epoch);
+                // Publish the order before waking the other senders. Cancellation also closes the channel.
+                drop(verification);
+                if let Claim::Order(order) = claim {
+                    return Ok(order);
+                }
                 if let Some(error) = failure
                     && gives_up
                 {
+                    if error != IggyError::Unauthenticated
+                        && identities.is_empty()
+                        && let Some(order) = self.topic_orders.expired_order(&name, current_epoch)
+                    {
+                        return Ok(order);
+                    }
                     return Err(error);
                 }
                 retry = retry.saturating_add(1);
@@ -185,6 +214,22 @@ impl TopicOrders {
     /// The order of the batches that wait under `name`, `None` when none does.
     pub(super) fn live_order(&self, name: &Destination) -> Option<Arc<Destination>> {
         self.live().order(name)
+    }
+
+    fn expired_order(
+        &self,
+        name: &Destination,
+        incarnation_epoch: u64,
+    ) -> Option<Arc<Destination>> {
+        let live = self.live();
+        let group = live.entry(name)?.shared_group?;
+        let shared = live.shared.get(&group)?;
+        if shared.incarnation_epoch != incarnation_epoch || shared.verified_at.is_none() {
+            return None;
+        }
+        let order = shared.order.upgrade();
+        drop(live);
+        order
     }
 
     /// Drops the cached verification of any shared order referencing `(stream, topic)` so the
@@ -255,7 +300,7 @@ impl TopicOrders {
             if own.is_none() {
                 ask.push(name.clone());
             }
-            return Claim::Ask(ask);
+            return Claim::Ask(ask, None);
         }
         let (order, shared_group) = if let Some((order, other, identity)) = same_topic {
             let group_id = live.share_order(&order, &other, name, identity, incarnation_epoch);
@@ -329,8 +374,21 @@ impl LiveTopics {
         if cached_valid {
             return ExistingCheck::Resolved(Claim::Order(order));
         }
-        if identities.is_empty() {
-            return ExistingCheck::Resolved(Claim::Ask(vec![alias, name.clone()]));
+        if (own.is_none() || !identities.contains_key(&alias))
+            && let Some(shared) = self.shared.get_mut(&group_id)
+        {
+            if let Some(pending) = &shared.verification
+                && !pending.is_closed()
+            {
+                return ExistingCheck::Resolved(Claim::Wait(pending.clone()));
+            }
+            let (verifier, pending) = watch::channel(());
+            shared.verification = Some(pending);
+            let names = [alias, name.clone()]
+                .into_iter()
+                .filter(|member| !identities.contains_key(member))
+                .collect();
+            return ExistingCheck::Resolved(Claim::Ask(names, Some(verifier)));
         }
         if let Some(Some(identity)) = own
             && identities.get(&alias) == Some(&Some(identity))
@@ -399,6 +457,7 @@ impl LiveTopics {
                     identity,
                     verified_at: Some(Instant::now()),
                     incarnation_epoch,
+                    verification: None,
                 },
             );
             if let Some(other_entry) = self.entry_mut(other) {
@@ -478,14 +537,16 @@ mod tests {
     fn order(claim: Claim) -> Arc<Destination> {
         match claim {
             Claim::Order(order) => order,
-            Claim::Ask(names) => panic!("asks for {names:?}"),
+            Claim::Ask(names, _) => panic!("asks for {names:?}"),
+            Claim::Wait(_) => panic!("waiting for verification"),
         }
     }
 
     fn asked(claim: Claim) -> Vec<Destination> {
         match claim {
             Claim::Order(order) => panic!("took {order:?}"),
-            Claim::Ask(names) => names,
+            Claim::Ask(names, _) => names,
+            Claim::Wait(_) => panic!("waiting for verification"),
         }
     }
 
@@ -546,6 +607,33 @@ mod tests {
         assert_eq!(
             asked(orders.claim(&by_name, &Identities::new(), 0)),
             [by_number, by_name]
+        );
+    }
+
+    #[test]
+    fn given_a_cancelled_verification_when_an_alias_retries_should_allow_another_lookup() {
+        let orders = TopicOrders::default();
+        let by_name = name(&named("stream"), &named("topic"));
+        let by_number = name(&named("stream"), &numeric(1));
+        let live = order(orders.claim(&by_name, &Identities::new(), 0));
+        let identity = Some(TopicIdentity::Incarnation(7));
+        let identities =
+            Identities::from([(by_name.clone(), identity), (by_number.clone(), identity)]);
+        let shared = order(orders.claim(&by_number, &identities, 0));
+        assert!(Arc::ptr_eq(&live, &shared));
+
+        orders.invalidate(&by_name.stream, &by_name.topic);
+        let verifier = orders.claim(&by_name, &Identities::new(), 0);
+        let Claim::Wait(pending) = orders.claim(&by_number, &Identities::new(), 0) else {
+            panic!("the other spelling should wait for verification");
+        };
+        assert!(!pending.is_closed());
+        drop(verifier);
+        assert!(pending.is_closed());
+        assert!(orders.expired_order(&by_number, 0).is_none());
+        assert_eq!(
+            asked(orders.claim(&by_number, &Identities::new(), 0)),
+            [by_name, by_number]
         );
     }
 

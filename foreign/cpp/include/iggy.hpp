@@ -8624,9 +8624,9 @@ class IggyBlockingClient final {
      * is applied when reconnecting.
      * For binary transports, disconnect also drops all retained mutations
      * without settling their outcomes. They cannot be resolved after reconnecting.
-     * A poll with CommitPolicy::OnRead that waits fails with
-     * fetch_progress_uncertain, and its partition stays blocked across the
-     * reconnect until AbandonOperation().
+     * A pending CommitPolicy::OnRead poll can fail with fetch_progress_uncertain even across a reconnect.
+     *
+     * A definitive late binary reply or AbandonOperation() releases the block.
      *
      * @note The disconnect holds until the next Connect(): requests fail and
      *       nothing reconnects the client in the background, even with
@@ -9487,10 +9487,11 @@ class IggyBlockingClient final {
      * (5009) for a consumer group. The failed route is dropped and the next
      * call routes again.
      *
-     * With CommitPolicy::OnRead, a lost reply fails with
-     * FetchProgressUncertain (14010) and blocks the partition on this client:
-     * later polls of it fail with PartitionLaneBlocked (14009) until
-     * AbandonOperation() of the operation that the error names.
+     * With CommitPolicy::OnRead, a lost reply raises FetchProgressUncertain (14010).
+     *
+     * Progress calls fail with PartitionLaneBlocked (14009) until a definitive late binary reply or AbandonOperation().
+     *
+     * If the reply arrived first, AbandonOperation() raises OperationNotRetained (14008).
      *
      * @param consumer Consumer identity of the read.
      * @param stream Parent stream, addressed by numeric ID or name.
@@ -9804,6 +9805,8 @@ class IggyBlockingClient final {
 
     /**
      * @brief Releases a retained operation and its local lane.
+     *
+     * A definitive late binary reply can release a poll first. In that case this throws operation_not_retained.
      *
      * Abandonment does not undo or determine the server result. HTTP retains
      * only the poll operations of fetch_progress_uncertain, so it reports
