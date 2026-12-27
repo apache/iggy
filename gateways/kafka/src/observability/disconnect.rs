@@ -81,8 +81,8 @@ pub enum CloseCause {
     /// Iggy rejected the credentials, or the token was malformed.
     AuthenticationFailed,
     /// The credentials, or the user a client certificate names, could not be checked: the peer
-    /// was throttled after a rejected login, no check slot came free, the check timed out or Iggy
-    /// was unreachable. The log line says which.
+    /// was throttled after a rejected login, no check slot came free, the check timed out, no
+    /// second node confirmed a rejection or Iggy was unreachable. The log line says which.
     AuthenticationDropped,
     /// The TLS handshake failed or did not finish in time.
     TlsHandshakeFailed,
