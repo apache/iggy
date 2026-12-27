@@ -694,7 +694,7 @@ class PollRouterRegressionTest {
         body.writeBytes(bytes);
     }
 
-    private static ByteBuf routeBody(long incarnation, long watermark, int view, int primaryReplica) {
+    static ByteBuf routeBody(long incarnation, long watermark, int view, int primaryReplica) {
         return Unpooled.buffer()
                 .writeLongLE(incarnation)
                 .writeLongLE(watermark)
@@ -766,7 +766,7 @@ class PollRouterRegressionTest {
         }
     }
 
-    private static final class ManualTimers extends DefaultEventLoop {
+    static final class ManualTimers extends DefaultEventLoop {
         private final List<Runnable> scheduled = new CopyOnWriteArrayList<>();
         private final List<Runnable> probes = new CopyOnWriteArrayList<>();
 
@@ -784,7 +784,7 @@ class PollRouterRegressionTest {
         }
     }
 
-    private static class OfflineCoordinator extends AsyncTcpConnection {
+    static class OfflineCoordinator extends AsyncTcpConnection {
         private final EventLoop timers;
         private final Runnable onWatermark;
 
@@ -840,7 +840,7 @@ class PollRouterRegressionTest {
         }
     }
 
-    private static class CountingDataLink extends AsyncTcpConnection {
+    static class CountingDataLink extends AsyncTcpConnection {
         private final AtomicInteger closes;
 
         CountingDataLink(IoEventLoopGroup group, AtomicInteger closes) {

@@ -91,6 +91,7 @@ final class FakeTransport implements ReaderTransport {
     // Every store that the reader sends, before its reply.
     final List<Store> sent = new CopyOnWriteArrayList<>();
     final BlockingQueue<RuntimeException> storeFailures = new LinkedBlockingQueue<>();
+    volatile RuntimeException storeRefusal;
     // The reply to each store, which the test holds back. A store takes effect with its reply.
     volatile CompletableFuture<Void> storeReply = CompletableFuture.completedFuture(null);
     // The reply to each lookup of the groups, which the test holds back.
@@ -267,6 +268,11 @@ final class FakeTransport implements ReaderTransport {
 
     @Override
     public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
+        RuntimeException refusal = storeRefusal;
+        if (refusal != null) {
+            storeRefusal = null;
+            throw refusal;
+        }
         sent.add(new Store(partition, offset.longValue()));
         written.add(context);
         return storeReply.thenCompose(ignored -> {

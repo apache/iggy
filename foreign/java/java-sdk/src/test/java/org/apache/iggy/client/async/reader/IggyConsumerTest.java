@@ -35,6 +35,8 @@ import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigInteger;
 import java.time.Duration;
@@ -45,6 +47,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
@@ -453,6 +456,182 @@ class IggyConsumerTest {
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.stores).containsExactly(new Store(1, 0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void shouldLeaveTheBatchForTheNextCallerAfterObtrusion(boolean exceptional) throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, auto(CommitAfter.DELIVERY));
+        try {
+            CompletableFuture<ReceivedMessage> pending = consumer.next();
+            FakeTransport.Read read = transport.nextRead();
+            if (exceptional) {
+                TimeoutException timeout = new TimeoutException();
+                pending.obtrudeException(timeout);
+                assertThatThrownBy(pending::join).hasCause(timeout);
+            } else {
+                pending.obtrudeValue(null);
+                assertThat(pending).isCompletedWithValue(null);
+            }
+            read.answer(section(1, 4, 5));
+            assertThat(offset(consumer.next())).isEqualTo(4);
+            assertThat(offset(consumer.next())).isEqualTo(5);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+        assertThat(transport.stores).containsExactly(new Store(1, 4), new Store(1, 5));
+    }
+
+    @Test
+    void shouldKeepAnOnReadBatchAfterCancellingTheArrivalWait() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
+        try {
+            CompletableFuture<Void> abandoned = consumer.awaitHeld();
+            FakeTransport.Read read = transport.nextRead();
+            assertThat(abandoned.cancel(false)).isTrue();
+            CompletableFuture<Void> arrival = consumer.awaitHeld();
+            read.answer(section(1, 7, 8));
+            arrival.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(arrival.cancel(false)).isFalse();
+            assertThat(consumer.awaitHeld()).isCompleted();
+            assertThat(consumer.poll().orElseThrow().checkpoint().offset()).isEqualTo(BigInteger.valueOf(7));
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+        assertThat(transport.stores).containsExactly(new Store(1, 7));
+    }
+
+    @Test
+    void shouldFailPendingAndLaterArrivalWaitsOnShutdown() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT);
+        CompletableFuture<Void> arrival = consumer.awaitHeld();
+        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(arrival).failsWithin(TIMEOUT).withThrowableThat().withCauseInstanceOf(IggyClientException.class);
+        assertThat(consumer.awaitHeld())
+                .failsWithin(TIMEOUT)
+                .withThrowableThat()
+                .withCauseInstanceOf(IggyClientException.class);
+        assertThat(consumer.poll()).isEmpty();
+    }
+
+    @Test
+    void shouldReportAReadFailureToTheArrivalWaiter() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT);
+        try {
+            CompletableFuture<Void> arrival = consumer.awaitHeld();
+            transport.nextRead().answer(FakeTransport.refused(1, IggyErrorCode.INVALID_SIZE_BYTES.getCode()));
+            assertThat(arrival).failsWithin(TIMEOUT).withThrowableThat().withCauseInstanceOf(ReadException.class);
+            assertThat(consumer.poll()).isEmpty();
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldNotCountAHeldMessageWhenItsHandlerThrowsBeforeReturningAFuture() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, auto(CommitAfter.PROCESSING));
+        try {
+            CompletableFuture<Void> arrival = consumer.awaitHeld();
+            transport.nextRead().answer(section(1, 5, 6));
+            arrival.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            IllegalStateException failure = new IllegalStateException("handler failed");
+            CompletableFuture<Void> running = consumer.consume(message -> {
+                throw failure;
+            });
+            assertThatThrownBy(() -> running.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCause(failure);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+        assertThat(transport.sent).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void shouldPreserveTheReadErrorWhenCancellationWinsAfterTheReaderClaimsTheBatch(boolean awaitArrival)
+            throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT);
+        try {
+            CompletableFuture<Thread> first = consumer.next().thenApply(ignored -> Thread.currentThread());
+            transport.nextRead().answer(section(1, 0));
+            Thread reader = first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            var pending = consumer.next();
+            FakeTransport.Read read = transport.nextRead();
+
+            // The reader has completed its own future but cannot hand the error to the consumer yet.
+            synchronized (consumer) {
+                read.answer(FakeTransport.refused(1, IggyErrorCode.INVALID_SIZE_BYTES.getCode()));
+                await(() -> reader.getState() == Thread.State.BLOCKED);
+                assertThat(reader.getState()).isEqualTo(Thread.State.BLOCKED);
+                assertThat(pending.cancel(false)).isTrue();
+            }
+            // The seek runs on the same loop after the error handover and resumes the stopped partition.
+            consumer.seek(1L, PollingStrategy.offset(BigInteger.ONE)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            CompletableFuture<?> retry = awaitArrival ? consumer.awaitHeld() : consumer.next();
+            assertThatThrownBy(() -> retry.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(ReadException.class)
+                    .hasRootCauseInstanceOf(IggyServerException.class);
+            transport.nextRead().answer(section(1, 1));
+            assertThat(offset(consumer.next())).isEqualTo(1);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepTheOtherWaiterWhenOneOfTwoArrivalObserversCancels() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
+        try {
+            CompletableFuture<Void> arrival = consumer.awaitHeld();
+            CompletableFuture<ReceivedMessage> next = consumer.next();
+            FakeTransport.Read read = transport.nextRead();
+            assertThat(arrival.cancel(false)).isTrue();
+            read.answer(section(1, 0));
+            assertThat(offset(next)).isZero();
+
+            CompletableFuture<ReceivedMessage> abandoned = consumer.next();
+            CompletableFuture<Void> ready = consumer.awaitHeld();
+            assertThat(abandoned.complete(null)).isTrue();
+            transport.nextRead().answer(section(1, 1));
+            ready.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(offset(consumer.next())).isEqualTo(1);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldIgnoreLateCompletionAndSkipAsyncSuppliersForADeliveredMessage() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT);
+        try {
+            CompletableFuture<ReceivedMessage> next = consumer.next();
+            transport.nextRead().answer(section(1, 5, 6));
+            assertThat(offset(next)).isEqualTo(5);
+            assertThat(next.complete(null)).isFalse();
+            assertThat(next.completeExceptionally(new TimeoutException())).isFalse();
+            assertThat(next.cancel(false)).isFalse();
+            AtomicBoolean supplied = new AtomicBoolean();
+            next.completeAsync(
+                    () -> {
+                        supplied.set(true);
+                        return null;
+                    },
+                    Runnable::run);
+            assertThat(supplied).isFalse();
+            assertThat(offset(next)).isEqualTo(5);
+            assertThat(offset(consumer.next())).isEqualTo(6);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
     }
 
     /** Leaves a batch queued in the reader: its read answers a {@code next()} that the caller cancelled. */

@@ -965,10 +965,16 @@ class AsyncIggyTcpClientTransientFailoverTest {
                     firstPoll.get(5, TimeUnit.SECONDS);
                     if (cancel) {
                         assertThat(result.cancel(false)).isTrue();
-                        // No reply proves the outcome of the cancelled poll, so it blocks its partition.
                         var blocked = poll(client, Optional.empty(), true);
                         assertServerError(blocked, IggyErrorCode.PARTITION_LANE_BLOCKED.getCode());
-                        client.abandonOperation(operationOf(blocked)).get(5, TimeUnit.SECONDS);
+                        long operation = operationOf(blocked);
+                        // A new poll would spend its deadline waiting for the unanswered poll to release its lane.
+                        var messages = (MessagesTcpClient) client.messages();
+                        messages.cancelledReadsSettled().get(5, TimeUnit.SECONDS);
+                        var stillBlocked = poll(client, Optional.empty(), true);
+                        assertServerError(stillBlocked, IggyErrorCode.PARTITION_LANE_BLOCKED.getCode());
+                        assertThat(operationOf(stillBlocked)).isEqualTo(operation);
+                        client.abandonOperation(operation).get(5, TimeUnit.SECONDS);
                         poll(client, Optional.empty(), true).get(5, TimeUnit.SECONDS);
                     } else {
                         result.get(5, TimeUnit.SECONDS);

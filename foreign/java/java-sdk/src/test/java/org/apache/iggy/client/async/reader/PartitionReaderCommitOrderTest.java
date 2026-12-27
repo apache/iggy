@@ -28,8 +28,10 @@ import org.apache.iggy.message.CommitEvery;
 import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
+import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -43,6 +45,76 @@ import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone
 import static org.assertj.core.api.Assertions.assertThat;
 
 class PartitionReaderCommitOrderTest {
+
+    @Test
+    void shouldSkipACancelledCommitAndStartTheNextQueuedWrite() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        try (PartitionReader reader = standalone(transport, MANUAL, 1L)) {
+            transport.nextRead().answer(section(1, 0, 1, 2));
+            PolledMessages batch = reader.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            transport.storeReply = new CompletableFuture<>();
+            CompletableFuture<Void> first = reader.commit(batch.checkpointAt(0).orElseThrow());
+            CompletableFuture<Void> cancelled =
+                    reader.commit(batch.checkpointAt(1).orElseThrow());
+            CompletableFuture<Void> last = reader.commit(batch.checkpointAt(2).orElseThrow());
+            reader.waitingCalls().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.sent).containsExactly(new Store(1, 0));
+            assertThat(cancelled.cancel(false)).isTrue();
+            transport.storeReply.complete(null);
+            CompletableFuture.allOf(first, last).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.sent).containsExactly(new Store(1, 0), new Store(1, 2));
+            assertThat(transport.stores).containsExactlyElementsOf(transport.sent);
+        }
+    }
+
+    @Test
+    void shouldDiscardQueuedWritesAndIgnoreALateStoreAfterSeek() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        try (PartitionReader reader = standalone(transport, MANUAL, 1L)) {
+            transport.nextRead().answer(section(1, 8, 9));
+            PolledMessages batch = reader.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            FakeTransport.Read stale = transport.nextRead();
+            transport.storeReply = new CompletableFuture<>();
+            CompletableFuture<Void> first = reader.commit(batch.checkpointAt(0).orElseThrow());
+            CompletableFuture<Void> queued = reader.commit(batch.checkpointAt(1).orElseThrow());
+            reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            // The new delivery covers the queued offset too. Only the generation distinguishes the two.
+            stale.answer(section(1, 10));
+            transport.nextRead().answer(section(1, 0, 9));
+            Checkpoint restarted = reader.next()
+                    .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                    .checkpointAt(0)
+                    .orElseThrow();
+            transport.storeReply.complete(null);
+            CompletableFuture.allOf(first, queued).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.sent).containsExactly(new Store(1, 8));
+
+            reader.commit(restarted).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.stores).containsExactly(new Store(1, 8), new Store(1, 0));
+        }
+    }
+
+    @Test
+    void shouldRecheckAnAutoStoreQueuedBehindAHigherManualCommit() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        try (PartitionReader reader = standalone(transport, IggyConsumerTest.auto(CommitAfter.MARKED), 1L)) {
+            transport.nextRead().answer(section(1, 1, 2, 3));
+            PolledMessages batch = reader.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            transport.storeReply = new CompletableFuture<>();
+            CompletableFuture<Void> higher = reader.commit(batch.checkpoint().orElseThrow());
+            try {
+                reader.mark(batch.checkpointAt(1).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                reader.mark(batch.checkpointAt(0).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(transport.sent).containsExactly(new Store(1, 3));
+            } finally {
+                transport.storeReply.complete(null);
+            }
+            higher.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+        assertThat(transport.sent).containsExactly(new Store(1, 3));
+    }
 
     @Test
     void shouldEndAQueuedCommitBeforeCloseReturns() throws Exception {

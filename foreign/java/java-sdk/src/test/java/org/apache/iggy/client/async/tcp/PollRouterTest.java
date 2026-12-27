@@ -1696,7 +1696,7 @@ class PollRouterTest {
         }
     }
 
-    private static ByteBuf pollPayload() {
+    static ByteBuf pollPayload() {
         // The router keys routes by the bytes before the poll parameters and reads nothing else.
         return Unpooled.buffer()
                 .writeByte(1)
