@@ -281,25 +281,37 @@ pub fn restamp_prepare_view(
 
 /// Recompute a prepare's integrity fields and report the first that disagrees.
 ///
-/// Everywhere else `checksum` is an opaque token: the pipeline, the merge, and the
-/// repair ingest compare it for equality without asking whether it describes the
-/// bytes it arrived with, so a corrupted frame is admitted whenever its flipped
-/// value satisfies those comparisons, then journaled and re-served to peers.
-///
-/// `frame` is the whole message. The covered bytes come from
-/// [`prepare_body_checksum`], not the caller, so no ingress point can verify a
-/// different span than the producer sealed. [`CHECKSUM_UNSEALED`] marks a header
-/// no producer sealed. A zero `checksum_body` is a `SendMessages` prepare that an
-/// older build journaled, whose `batch_checksum` stands in for it.
+/// A message prepare also needs a full batch decode before admission.
 ///
 /// # Errors
 /// Returns a static description of which field failed.
 pub fn verify_prepare_integrity(header: &PrepareHeader, frame: &[u8]) -> Result<(), &'static str> {
+    verify_prepare_header(header)?;
+    verify_prepare_body(header, frame)
+}
+
+/// Check the identity before using any header field for sequencing.
+///
+/// # Errors
+/// Returns an error if a sealed header disagrees with its identity.
+pub fn verify_prepare_header(header: &PrepareHeader) -> Result<(), &'static str> {
     if header.checksum != CHECKSUM_UNSEALED && header.identity_checksum() != header.checksum {
         return Err("prepare header does not match its own checksum");
     }
+    Ok(())
+}
+
+/// Check the body seal after the header passes the admission gates.
+///
+/// Older message prepares have no body seal. All received batches still
+/// require verification of the message checksums and the stamped fields.
+///
+/// # Errors
+/// Returns an error if the body disagrees with its seal.
+pub fn verify_prepare_body(header: &PrepareHeader, frame: &[u8]) -> Result<(), &'static str> {
     if header.checksum_body != 0
-        && prepare_body_checksum(header.operation, frame, header.size) != header.checksum_body
+        && prepare_body_checksum(header.operation, header.client, frame, header.size)
+            != header.checksum_body
     {
         return Err("prepare body does not match its checksum");
     }

@@ -298,9 +298,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// with the original zero-watermark rules.
 ///
 /// Revision 27 includes the batch in the identity of a `SendMessages` prepare.
-/// The seal covers linked imports in full. For local sends it excludes fields
-/// the primary stamps after projection. Earlier replicas write a zero body
-/// seal for message batches and cannot replay the new sealed entries.
+/// The seal binds the header and the stored message checksums of a whole
+/// batch. It retains source stamps on imports and excludes fields the primary
+/// stamps on local sends. Earlier replicas write a zero body seal for message
+/// batches and cannot replay the new sealed entries.
 pub const REPLICA_WIRE_REVISION: u32 = 27;
 
 /// The highest mutually supported client version with epoch routing when available.

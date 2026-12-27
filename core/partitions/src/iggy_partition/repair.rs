@@ -20,6 +20,7 @@ use super::{
     nth_oldest_sealed_end, prepare_body_length,
 };
 use crate::PartitionsConfig;
+use crate::persistence::PartitionPersistence;
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
 use consensus::{
     Consensus, DvcHeaderKind, RepairEvidence, dvc_header_kind, repair_session_live,
@@ -34,7 +35,7 @@ use message_bus::MessageBus;
 use server_common::Message;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::{
-    BatchHeader, decode_prepare_batch, decode_prepare_slice_trusted,
+    BatchHeader, decode_prepare_batch, decode_prepare_batch_trusted, decode_prepare_slice_trusted,
 };
 use server_common::sharding::IggyNamespace;
 use std::collections::{HashMap, HashSet};
@@ -1188,13 +1189,30 @@ where
         &mut self,
         message: Message<PrepareHeader>,
     ) -> Result<(), IggyError> {
+        self.append_stored_send_messages(message, None).await
+    }
+
+    pub(super) async fn append_stored_send_messages(
+        &mut self,
+        message: Message<PrepareHeader>,
+        recovered: Option<&PartitionPersistence>,
+    ) -> Result<(), IggyError> {
         let write_lock = self.write_lock.clone();
         let _guard = write_lock.lock().await;
-        if !self.prepare_history_available(message.header()) {
+        let header = message.header();
+        if !self.prepare_history_available(header) {
             return Err(IggyError::HistoryUnavailable);
         }
-        let batch = self.decode_received_batch(&message)?.header;
-        let _: Frozen<4096> = self.append_canonical_send_messages(message, batch).await?;
+        let batch = if let Some(wal) = recovered
+            && wal.segment_reference(header.op).is_some()
+        {
+            self.check_received_batch(header.op, decode_prepare_batch_trusted(message.as_slice())?)?
+        } else {
+            self.decode_received_batch(&message)?
+        };
+        let _: Frozen<4096> = self
+            .append_canonical_send_messages(message, batch.header)
+            .await?;
         Ok(())
     }
 

@@ -376,6 +376,10 @@ async fn given_a_changed_batch_when_replicating_should_only_journal_the_intact_p
     assert_ne!(prepare.header().checksum_body, 0);
     let mut payload = prepare.deep_copy();
     *payload.as_mut_slice().last_mut().unwrap() ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(payload.header(), payload.as_slice()),
+        Ok(())
+    );
     let mut stamp = prepare.deep_copy();
     stamp.as_mut_slice()[size_of::<PrepareHeader>() + BATCH_CHECKSUM_OFFSET] ^= 1;
     assert_eq!(
@@ -386,20 +390,70 @@ async fn given_a_changed_batch_when_replicating_should_only_journal_the_intact_p
     assert_eq!(legacy.header().checksum_body, 0);
     *legacy.as_mut_slice().last_mut().unwrap() ^= 1;
 
-    let (mut backup, _) = recording_partition_at(1, 3);
-    let sent = backup.consensus().message_bus().sent_to_replicas.clone();
-    for (damage, bad) in [
-        ("payload", payload),
-        ("batch checksum", stamp),
-        ("legacy payload", legacy),
-    ] {
-        backup.on_replicate(bad).await;
-        assert!(!backup.log.journal().inner.holds_op(1), "{damage}");
-        assert!(sent.borrow().is_empty(), "{damage}");
-    }
+    for replica in [0, 1] {
+        let (mut receiver, _) = recording_partition_at(replica, 3);
+        if receiver.consensus.is_primary() {
+            receiver
+                .consensus
+                .pipeline_message(PlaneKind::Partitions, &prepare);
+        }
+        let sent = receiver.consensus().message_bus().sent_to_replicas.clone();
+        for (damage, bad) in [
+            ("payload", &payload),
+            ("batch checksum", &stamp),
+            ("legacy payload", &legacy),
+        ] {
+            receiver.on_replicate(bad.clone()).await;
+            assert!(
+                !receiver.log.journal().inner.holds_op(1),
+                "{replica}: {damage}"
+            );
+            assert!(sent.borrow().is_empty(), "{replica}: {damage}");
+            assert!(receiver.fatal.is_none(), "{replica}: {damage}");
+        }
 
-    backup.on_replicate(prepare.clone()).await;
-    assert_eq!(retained_prepare(&backup, 1).as_slice(), prepare.as_slice());
+        receiver.on_replicate(prepare.clone()).await;
+        assert_eq!(
+            retained_prepare(&receiver, 1).as_slice(),
+            prepare.as_slice()
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_gap_when_replicating_should_check_the_header_before_the_gap_and_the_body_after() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    for client in [1, 2] {
+        let request = send_request_for_client(primary.namespace(), client);
+        primary.on_request(request, None).await;
+    }
+    let second = retained_prepare(&primary, 2);
+    let bad_header = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.commit = 1;
+        });
+    let bad_body = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.checksum_body ^= 1;
+            header.checksum = header.identity_checksum();
+        });
+
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.on_replicate(bad_header).await;
+    assert_eq!(backup.consensus.commit_max(), 0);
+    assert_eq!(backup.prepare_gap_drops(), 0);
+    backup.on_replicate(bad_body.clone()).await;
+    assert_eq!(backup.prepare_gap_drops(), 1);
+
+    backup.on_replicate(retained_prepare(&primary, 1)).await;
+    backup.on_replicate(bad_body).await;
+    assert!(!backup.log.journal().inner.holds_op(2));
+    backup.on_replicate(second.clone()).await;
+    assert_eq!(retained_prepare(&backup, 2).as_slice(), second.as_slice());
 }
 
 #[compio::test]

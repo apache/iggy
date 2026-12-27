@@ -140,7 +140,9 @@ Partition incarnation fields fence an old partition history. Consumer ownership 
 
 Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. The prepare identity covers the body seal. Before replica wire revision 27, message batches had a zero body seal.
 
-For a linked import, the seal covers the full batch, including the source timestamp. For a local send, it excludes the base offset, base timestamp, linked flags, gap start and batch checksum that the primary can change after projection. The whole batch checksum covers the stamped fields. A placed batch stores zero in that field and uses a separate placement checksum over the stamped header and placement data. The body seal excludes that placement checksum too.
+For a whole batch, the seal covers the batch header and each stored message checksum in order. The sender checks each message at admission. Receivers and journal recovery check each message against its stored checksum.
+
+A linked import keeps its source offsets and timestamp in the seal. A local send sets the base offset, base timestamp, linked flags, gap start and batch checksum to zero for the seal. The batch checksum covers the stamped fields. A placed batch stores zero in that field and uses a separate placement checksum over the stamped header and placement data. The seal covers the placement data but excludes the placement checksum.
 
 The prepare identity covers the whole header except `checksum`, `view` and `configuration_epoch`, so a prepare keeps its identity when a later view or configuration re-sends it. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
 

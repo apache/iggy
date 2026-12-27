@@ -397,7 +397,7 @@ where
         !placed || self.keeps_long_term_log()
     }
 
-    /// Repairs and legacy prepares need the full per-message checksum pass.
+    /// Peer sends and inline WAL records need the full per-message checksum pass.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,

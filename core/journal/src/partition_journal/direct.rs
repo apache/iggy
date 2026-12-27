@@ -179,7 +179,7 @@ pub(super) async fn checksum(bytes: &[u8], direct: bool) -> u64 {
 }
 
 pub(super) async fn body_checksum(header: &PrepareHeader, frame: &[u8], direct: bool) -> u128 {
-    let checksum = BodyChecksum::for_prepare(header.operation, frame, header.size);
+    let checksum = BodyChecksum::for_prepare(header.operation, header.client, frame, header.size);
     u128::from(checksum_in_turns(checksum, direct).await)
 }
 

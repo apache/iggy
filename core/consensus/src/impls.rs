@@ -2410,15 +2410,11 @@ where
         // `VsrConsensus::next_monotonic_timestamp`.
         let timestamp = consensus.next_monotonic_timestamp();
 
-        // Seal the body into the identity: `checksum_body` covers the request bytes
-        // past the 256-byte header, and `seal_prepare_checksum` below covers
-        // `checksum_body`. Computed once by the primary and replicated verbatim, so
-        // every backup stores the same value and the scan verifies it after a crash.
-        // `restamp_prepare_view` patches only `view`, so this survives view-change
-        // retransmits. Only local sends omit fields the primary stamps later.
-        // Linked imports already carry the source offsets and timestamps.
+        // Admission already checked each message. Bind its checksum into the
+        // identity before the primary stamps the local offsets and time.
         let checksum_body = prepare_body_checksum(
             message.header().operation,
+            message.header().client,
             message.as_slice(),
             message.header().size,
         );

@@ -1008,7 +1008,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             || header.size as usize != prepare.len()
             || (header.checksum_body != 0
                 && header.checksum_body
-                    != prepare_body_checksum(header.operation, prepare.as_slice(), header.size))
+                    != prepare_body_checksum(
+                        header.operation,
+                        header.client,
+                        prepare.as_slice(),
+                        header.size,
+                    ))
         {
             return Err(invalid("invalid checkpoint prepare identity or checksum"));
         }
@@ -1771,9 +1776,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("referenced segment prepare checksum mismatch"));
         }
         if reference.is_some() && header.operation == Operation::SendMessages {
-            // `checksum_body` leaves out the batch fields stamped after
-            // projection and is zero in an older entry, so the canonical batch,
-            // or the placed batch that stands in for it, covers them.
+            // The prepare binds the stored message checksums. Verify their
+            // payloads and the stamped fields before replay can trust them.
             if segments::is_placed(message.as_slice()) {
                 let _: BatchHeader = segments::decode_batch(message.as_slice())?;
             } else {

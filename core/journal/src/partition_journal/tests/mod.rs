@@ -595,7 +595,7 @@ fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader>
 fn seal_prepare(frame: &mut [u8]) {
     let header_bytes = ..size_of::<PrepareHeader>();
     let header = *bytemuck::checked::from_bytes::<PrepareHeader>(&frame[header_bytes]);
-    let checksum_body = prepare_body_checksum(header.operation, frame, header.size);
+    let checksum_body = prepare_body_checksum(header.operation, header.client, frame, header.size);
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(&mut frame[header_bytes]);
     header.checksum_body = checksum_body;
     header.checksum = header.identity_checksum();

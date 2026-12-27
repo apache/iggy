@@ -300,7 +300,8 @@ where
     /// sync barriers; checkpoints also sync before reclaiming history.
     ///
     /// A supplied WAL has already had its receipt checkpoint restored before
-    /// segment recovery; opening it again must not repeat that disk scan.
+    /// segment recovery. Pass its recovered prepares unchanged so replay can
+    /// reuse the WAL's verification of segment bodies.
     ///
     /// # Errors
     /// Returns an error if durable history cannot be opened, migrated, or replayed.
@@ -463,7 +464,10 @@ where
                 continue;
             }
             if header.operation == Operation::SendMessages {
-                self.append_repaired_send_messages(message).await?;
+                // The WAL verifies segment bodies on read or migration.
+                // Sends left inline still need full validation here.
+                self.append_stored_send_messages(message, Some(&persistence))
+                    .await?;
             } else {
                 let _: Frozen<4096> = self.apply_replicated_operation(message).await?;
             }

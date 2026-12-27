@@ -1962,6 +1962,7 @@ where
                     && header.checksum_body
                         != prepare_body_checksum(
                             header.operation,
+                            header.client,
                             &offsets_wire.checkpoint_prepare,
                             header.size,
                         ))

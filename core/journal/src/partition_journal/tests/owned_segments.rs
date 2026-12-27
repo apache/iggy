@@ -1633,6 +1633,23 @@ async fn given_a_frontier_without_segment_references_when_reopening_a_referenced
     );
 }
 
+#[compio::test]
+async fn given_a_damaged_inline_payload_when_migrating_should_refuse_the_segment_reference() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = open_test_wal(&directory).await.unwrap();
+    let mut prepare = segment_prepare(1, 0, 0, ONE_MESSAGE_OVERHEAD + 1);
+    *prepare.as_mut_slice().last_mut().unwrap() ^= 1;
+    journal.append(prepare.into_frozen()).await.unwrap();
+
+    let error = journal
+        .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(journal.entries[&1].reference.is_none());
+}
+
 /// A referenced prepare is read back from its segment, so its header and
 /// body checksums are checked there. Zero means unsealed and skips a check:
 /// an older build sealed a message prepare with a zero body checksum, which

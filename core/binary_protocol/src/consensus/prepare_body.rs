@@ -24,40 +24,36 @@
 //! partition WAL scan verifies it too and the two must agree byte for byte.
 
 use std::hash::Hasher;
-use std::mem::offset_of;
 
 use twox_hash::XxHash3_64;
 use twox_hash::xxhash3_64::{DEFAULT_SECRET_LENGTH, RawHasher, SecretBuffer};
 
 use super::header::frame_body;
-use super::{AUTO_COMMIT_CLIENT_ID, Operation, PrepareHeader, RoutedRequestHeader};
+use super::{AUTO_COMMIT_CLIENT_ID, Operation};
 use crate::batch::{
     BATCH_BASE_OFFSET_OFFSET, BATCH_BASE_TIMESTAMP_OFFSET, BATCH_CHECKSUM_OFFSET,
-    BATCH_GAP_START_OFFSET, BATCH_HEADER_SIZE, BATCH_PRODUCER_OFFSET,
+    BATCH_GAP_START_OFFSET, BATCH_HEADER_SIZE, BATCH_PRODUCER_OFFSET, BatchMessageHeader,
 };
 use crate::linked::{BATCH_LINKED, LINKED_FLAGS};
 use crate::placement::{self, PLACED_BATCH_SIZE};
 
-// Projection reads a routed request. Verification reads the resulting prepare.
-const CLIENT_OFFSET: usize = offset_of!(PrepareHeader, client);
-const _: () = assert!(CLIENT_OFFSET == offset_of!(RoutedRequestHeader, client));
-
-/// XXH3 of the prepare body bounded by `size`.
+/// XXH3 of a prepare body bounded by `size`. Pass the operation and client
+/// from the routed request during projection or from the prepare on receipt.
 ///
-/// Only local `SendMessages` batches need normalization. The primary stamps
-/// their base offset, base timestamp, batch checksum and possibly a linked
-/// mark and gap start after projection. Those fields hash as zero, and a
-/// placed batch excludes its trailing placement checksum. Linked imports
-/// carry their final source offsets and timestamps at projection and hash
-/// in full, as do the bodies of all other operations.
+/// A whole batch contributes its header and each stored message checksum
+/// in order. Receivers must verify each message against its own checksum.
+/// Local sends omit the fields the primary stamps after projection. Imports
+/// retain their source stamps. Placed batches bind the placement descriptor
+/// except for its trailing checksum. Other operations cover the full body.
 #[must_use]
-pub fn prepare_body_checksum(operation: Operation, frame: &[u8], size: u32) -> u128 {
-    u128::from(BodyChecksum::for_prepare(operation, frame, size).finish())
+pub fn prepare_body_checksum(operation: Operation, client: u128, frame: &[u8], size: u32) -> u128 {
+    u128::from(BodyChecksum::for_prepare(operation, client, frame, size).finish())
 }
 
 /// An allocation-free checksum for callers that yield between chunks.
 pub struct BodyChecksum<'a> {
     remaining: &'a [u8],
+    message_checksums: bool,
     hasher: Option<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>>,
 }
 
@@ -67,71 +63,93 @@ impl<'a> BodyChecksum<'a> {
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self {
             remaining: bytes,
+            message_checksums: false,
             hasher: None,
         }
     }
 
     /// Apply the coverage rules of [`prepare_body_checksum`] once, before the first chunk.
     #[must_use]
-    pub fn for_prepare(operation: Operation, frame: &'a [u8], size: u32) -> Self {
+    pub fn for_prepare(operation: Operation, client: u128, frame: &'a [u8], size: u32) -> Self {
         let body = frame_body(frame, size);
+        if operation != Operation::SendMessages {
+            return Self::new(body);
+        }
         let Some((header, rest)) = body.split_first_chunk::<BATCH_HEADER_SIZE>() else {
             return Self::new(body);
         };
         // A local send resuming after an import gap also gets a linked mark,
         // but only the server's own linked requests arrive already stamped.
-        if operation != Operation::SendMessages
-            || (header[BATCH_PRODUCER_OFFSET] & BATCH_LINKED != 0
-                && frame[CLIENT_OFFSET..CLIENT_OFFSET + size_of::<u128>()]
-                    == AUTO_COMMIT_CLIENT_ID.to_le_bytes())
-        {
-            return Self::new(body);
-        }
         let mut head = *header;
-        for start in [
-            BATCH_BASE_OFFSET_OFFSET,
-            BATCH_BASE_TIMESTAMP_OFFSET,
-            BATCH_CHECKSUM_OFFSET,
-            BATCH_GAP_START_OFFSET,
-        ] {
-            head[start..start + size_of::<u64>()].fill(0);
+        if client != AUTO_COMMIT_CLIENT_ID || header[BATCH_PRODUCER_OFFSET] & BATCH_LINKED == 0 {
+            for start in [
+                BATCH_BASE_OFFSET_OFFSET,
+                BATCH_BASE_TIMESTAMP_OFFSET,
+                BATCH_CHECKSUM_OFFSET,
+                BATCH_GAP_START_OFFSET,
+            ] {
+                head[start..start + size_of::<u64>()].fill(0);
+            }
+            head[BATCH_PRODUCER_OFFSET] &= !LINKED_FLAGS;
         }
-        head[BATCH_PRODUCER_OFFSET] &= !LINKED_FLAGS;
-        let mut checksum = if placement::is_placed(body) && body.len() == PLACED_BATCH_SIZE {
-            Self::new(&rest[..placement::CHECKSUM_OFFSET])
+        let mut checksum = Self::new(rest);
+        if placement::is_placed(body) && body.len() == PLACED_BATCH_SIZE {
+            checksum.remaining = &rest[..placement::CHECKSUM_OFFSET];
         } else {
-            Self::new(rest)
-        };
-        checksum.write(&head);
+            checksum.message_checksums = true;
+        }
+        checksum.hasher().write(&head);
         checksum
     }
 
-    /// Hash one full chunk if more bytes would remain. A zero limit or the
-    /// final chunk returns `false` and leaves the rest to [`Self::finish`].
+    /// Process one chunk, skipping payloads up to the next frame boundary.
+    /// Return whether another chunk remains. Finish with [`Self::finish`].
     pub fn take_chunk(&mut self, limit: usize) -> bool {
         if limit == 0 || self.remaining.len() <= limit {
             return false;
         }
-        let (chunk, rest) = self.remaining.split_at(limit);
-        self.write(chunk);
-        self.remaining = rest;
-        true
+        self.consume(limit);
+        !self.remaining.is_empty()
     }
 
     /// Include all remaining bytes, using the one-shot path for contiguous input.
     #[must_use]
-    pub fn finish(self) -> u64 {
-        let Some(mut hasher) = self.hasher else {
+    pub fn finish(mut self) -> u64 {
+        if self.hasher.is_none() {
             return XxHash3_64::oneshot(self.remaining);
-        };
-        hasher.write(self.remaining);
-        hasher.finish()
+        }
+        self.consume(self.remaining.len());
+        self.hasher().finish()
     }
 
-    fn write(&mut self, bytes: &[u8]) {
+    fn consume(&mut self, limit: usize) {
+        let left = self.remaining.len() - limit;
+        if self.message_checksums {
+            while self.remaining.len() > left {
+                let Ok(message) = BatchMessageHeader::decode(self.remaining) else {
+                    break;
+                };
+                let Some(rest) = self.remaining.get(message.total_size()..) else {
+                    break;
+                };
+                self.hasher().write(&message.checksum.to_le_bytes());
+                self.remaining = rest;
+            }
+            if self.remaining.len() <= left {
+                return;
+            }
+            // A malformed suffix has no frame boundaries. Cover it as bytes
+            // on every chunk split and let the batch decoder reject it.
+            self.message_checksums = false;
+        }
+        let (chunk, rest) = self.remaining.split_at(self.remaining.len() - left);
+        self.hasher().write(chunk);
+        self.remaining = rest;
+    }
+
+    fn hasher(&mut self) -> &mut RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]> {
         self.hasher
             .get_or_insert_with(|| RawHasher::new(SecretBuffer::default()))
-            .write(bytes);
     }
 }
 
@@ -139,11 +157,12 @@ impl<'a> BodyChecksum<'a> {
 mod tests {
     use super::*;
     use crate::batch::{BatchHeader, calculate_batch_checksum};
-    use crate::consensus::{Command, HEADER_SIZE};
+    use crate::consensus::{Command, HEADER_SIZE, PrepareHeader, RoutedRequestHeader};
     use crate::linked::{LinkedStart, mark_linked};
     use crate::placement::{BATCH_PLACED, PLACEMENT_SIZE};
 
     const BLOB: usize = 96;
+    const LOCAL_CLIENT: u128 = 1;
     /// Header bytes a primary may write after projection, counted from the
     /// batch header.
     const STAMPED: [std::ops::Range<usize>; 4] = [8..16, 16..24, 40..48, 72..80];
@@ -159,7 +178,7 @@ mod tests {
 
     fn checksum(body: &[u8]) -> u128 {
         let (frame, size) = frame(body);
-        prepare_body_checksum(Operation::SendMessages, &frame, size)
+        prepare_body_checksum(Operation::SendMessages, LOCAL_CLIENT, &frame, size)
     }
 
     fn patterned(len: usize) -> Vec<u8> {
@@ -178,7 +197,7 @@ mod tests {
         let (frame, size) = frame(&body);
         for operation in [Operation::StoreConsumerOffset, Operation::CreateStream] {
             assert_eq!(
-                prepare_body_checksum(operation, &frame, size),
+                prepare_body_checksum(operation, LOCAL_CLIENT, &frame, size),
                 u128::from(XxHash3_64::oneshot(&body)),
                 "{operation:?}"
             );
@@ -186,8 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_whole_batch_when_one_byte_changes_should_change_the_checksum_unless_the_primary_stamps_it()
-     {
+    fn given_a_malformed_tail_when_checksumming_should_cover_the_undecodable_bytes() {
         let mut body = patterned(BATCH_HEADER_SIZE + BLOB);
         body[BATCH_PRODUCER_OFFSET] = 0;
         let sealed = checksum(&body);
@@ -244,7 +262,7 @@ mod tests {
                     ..Default::default()
                 };
                 frame[..HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&request));
-                let seal = prepare_body_checksum(request.operation, &frame, size);
+                let seal = prepare_body_checksum(request.operation, request.client, &frame, size);
                 assert_eq!(seal, u128::from(XxHash3_64::oneshot(&batch)), "{start:?}");
 
                 let prepare = PrepareHeader {
@@ -256,7 +274,10 @@ mod tests {
                     ..Default::default()
                 };
                 frame[..HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&prepare));
-                assert_eq!(prepare_body_checksum(prepare.operation, &frame, size), seal);
+                assert_eq!(
+                    prepare_body_checksum(prepare.operation, prepare.client, &frame, size),
+                    seal
+                );
                 prepare.identity_checksum()
             };
             assert_ne!(
@@ -281,7 +302,7 @@ mod tests {
             (Operation::SendMessages, normalized, BLOB),
         ] {
             for chunk_size in 1..=batch.len() + 1 {
-                let mut checksum = BodyChecksum::for_prepare(operation, &frame, size);
+                let mut checksum = BodyChecksum::for_prepare(operation, LOCAL_CLIENT, &frame, size);
                 let mut chunks = 1;
                 while checksum.take_chunk(chunk_size) {
                     chunks += 1;
