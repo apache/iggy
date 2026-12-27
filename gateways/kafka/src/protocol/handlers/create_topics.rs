@@ -572,7 +572,6 @@ fn bridge_error_result(
         other @ (BridgeError::InvalidConfig(_)
         | BridgeError::Iggy(_)
         | BridgeError::Timeout
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }

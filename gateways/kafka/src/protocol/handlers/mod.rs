@@ -311,7 +311,6 @@ const fn offset_refusal_cause(error: &BridgeError) -> &'static str {
         BridgeError::InvalidConfig(_)
         | BridgeError::Iggy(_)
         | BridgeError::Timeout
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }
