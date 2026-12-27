@@ -827,7 +827,10 @@ func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {
 	if hasPermissions == 1 {
 		permissionLength := binary.LittleEndian.Uint32(payload[position+1 : position+5])
 		permissionsPayload := payload[position+5 : position+5+int(permissionLength)]
-		permissions := deserializePermissions(permissionsPayload)
+		permissions, err := deserializePermissions(permissionsPayload)
+		if err != nil {
+			return nil, fmt.Errorf("user permissions: %w", err)
+		}
 		return &iggcon.UserInfoDetails{
 			UserInfo:    userInfo,
 			Permissions: permissions,
@@ -839,9 +842,17 @@ func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {
 	}, err
 }
 
-func deserializePermissions(bytes []byte) *iggcon.Permissions {
+func deserializePermissions(bytes []byte) (*iggcon.Permissions, error) {
+	const deserializePermissionsFixedSize = 11
+	const streamPermissionsFixedSize = 11
+	const topicPermissionsFixedSize = 9
+
 	streamMap := make(map[int]*iggcon.StreamPermissions)
 	index := 0
+
+	if len(bytes) < deserializePermissionsFixedSize {
+		return nil, fmt.Errorf("%w: permissions: expected at least %d bytes, got %d", ierror.ErrInvalidFormat, deserializePermissionsFixedSize, len(bytes))
+	}
 
 	globalPermissions := iggcon.GlobalPermissions{
 		ManageServers: bytes[index] == 1,
@@ -861,6 +872,10 @@ func deserializePermissions(bytes []byte) *iggcon.Permissions {
 	if bytes[index] == 1 {
 		for {
 			index += 1
+			if len(bytes) < index+streamPermissionsFixedSize {
+				return nil, fmt.Errorf("%w: stream: expected %d bytes, got %d", ierror.ErrInvalidFormat, streamPermissionsFixedSize, len(bytes)-index)
+			}
+
 			streamId := int(binary.LittleEndian.Uint32(bytes[index : index+4]))
 			index += 4
 
@@ -877,6 +892,10 @@ func deserializePermissions(bytes []byte) *iggcon.Permissions {
 			if bytes[index] == 1 {
 				for {
 					index += 1
+					if len(bytes) < index+topicPermissionsFixedSize {
+						return nil, fmt.Errorf("%w: topic: expected %d bytes, got %d", ierror.ErrInvalidFormat, topicPermissionsFixedSize, len(bytes)-index)
+					}
+
 					topicId := int(binary.LittleEndian.Uint32(bytes[index : index+4]))
 					index += 4
 
@@ -912,16 +931,24 @@ func deserializePermissions(bytes []byte) *iggcon.Permissions {
 
 			index += 1
 
+			if len(bytes) <= index {
+				return nil, fmt.Errorf("%w: stream: expected bit for extra streams", ierror.ErrInvalidFormat)
+			}
+
 			if bytes[index] == 0 {
 				break
 			}
 		}
 	}
 
+	if len(bytes) > index+1 {
+		return nil, fmt.Errorf("%w: found %d trailing bytes", ierror.ErrInvalidFormat, len(bytes)-(index+1))
+	}
+
 	return &iggcon.Permissions{
 		Global:  globalPermissions,
 		Streams: streamMap,
-	}
+	}, nil
 }
 
 func deserializeToUser(payload []byte, position int) (*iggcon.UserInfo, int, error) {

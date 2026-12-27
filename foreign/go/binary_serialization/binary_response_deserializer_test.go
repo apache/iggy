@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -520,25 +521,25 @@ func TestDeserializeOffset(t *testing.T) {
 		wantErr error
 	}
 
-	validOffsetPayload := func() []byte {
+	validPayload := func() []byte {
 		buf := binary.LittleEndian.AppendUint32(nil, 1)
 		buf = binary.LittleEndian.AppendUint64(buf, 200)
 		buf = binary.LittleEndian.AppendUint64(buf, 10)
 		return buf
-	}
+	}()
 
 	validOffset := &iggcon.ConsumerOffsetInfo{PartitionId: 1, CurrentOffset: 200, StoredOffset: 10}
 
 	tests := []testCase{
 		{
 			name:    "trailing bytes",
-			payload: binary.LittleEndian.AppendUint16(validOffsetPayload(), 123),
+			payload: binary.LittleEndian.AppendUint16(slices.Clone(validPayload), 123),
 			want:    nil,
 			wantErr: ierror.ErrInvalidFormat,
 		},
 		{
 			name:    "valid offset",
-			payload: validOffsetPayload(),
+			payload: slices.Clone(validPayload),
 			want:    validOffset,
 			wantErr: nil,
 		},
@@ -556,12 +557,10 @@ func TestDeserializeOffset(t *testing.T) {
 		},
 	}
 
-	valid := validOffsetPayload()
-
-	for cut := 1; cut < len(valid); cut++ {
+	for cut := 1; cut < len(validPayload); cut++ {
 		tests = append(tests, testCase{
 			name:    fmt.Sprintf("truncated to %d bytes", cut),
-			payload: valid[:cut:cut],
+			payload: validPayload[:cut:cut],
 			want:    nil,
 			wantErr: ierror.ErrInvalidFormat,
 		})
@@ -579,6 +578,249 @@ func TestDeserializeOffset(t *testing.T) {
 		})
 	}
 }
+
+func TestDeserializePermissions(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.Permissions
+		wantErr error
+	}
+
+	globalPermissions := iggcon.GlobalPermissions{
+		ManageServers: true,
+		ReadServers:   true,
+		ManageUsers:   true,
+		ReadUsers:     true,
+		ManageStreams: true,
+		ReadStreams:   true,
+		ManageTopics:  true,
+		ReadTopics:    true,
+		PollMessages:  false,
+		SendMessages:  true,
+	}
+
+	streamPermissions := func(topicsMap map[int]*iggcon.TopicPermissions) *iggcon.StreamPermissions {
+		return &iggcon.StreamPermissions{
+			ManageStream: true,
+			ReadStream:   true,
+			ManageTopics: true,
+			PollMessages: true,
+			SendMessages: false,
+			ReadTopics:   true,
+			Topics:       topicsMap,
+		}
+	}
+
+	topicPermissions := iggcon.TopicPermissions{
+		ManageTopic:  true,
+		ReadTopic:    true,
+		PollMessages: false,
+		SendMessages: true,
+	}
+
+	globalPermissionsPayload := []byte{1, 1, 1, 1, 1, 1, 1, 1, 0, 1}
+	streamPermissionsPayload := []byte{1, 1, 1, 1, 1, 0}
+	topicPermissionsPayload := []byte{1, 1, 0, 1}
+
+	stream := func(id uint32, topicIDs ...uint32) []byte {
+		buf := binary.LittleEndian.AppendUint32(nil, id)
+		buf = append(buf, streamPermissionsPayload...)
+		if len(topicIDs) != 0 {
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
+		}
+		for i, tId := range topicIDs {
+			buf = binary.LittleEndian.AppendUint32(buf, tId)
+			buf = append(buf, topicPermissionsPayload...)
+			if i < len(topicIDs)-1 {
+				buf = append(buf, 1)
+			} else {
+				buf = append(buf, 0)
+			}
+		}
+		return buf
+	}
+
+	tests := []testCase{
+		{
+			name:    "global permissions",
+			payload: append(globalPermissionsPayload, 0),
+			want: &iggcon.Permissions{
+				Global:  globalPermissions,
+				Streams: map[int]*iggcon.StreamPermissions{},
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "global permissions with trailing bytes",
+			payload: append(globalPermissionsPayload, []byte{0, 1, 1}...),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "one stream",
+			payload: func() []byte {
+				buf := append(globalPermissionsPayload, 1)
+				buf = append(buf, stream(1)...)
+				buf = append(buf, 0)
+				return buf
+			}(),
+			want: &iggcon.Permissions{
+				Global: globalPermissions,
+				Streams: map[int]*iggcon.StreamPermissions{
+					1: streamPermissions(
+						map[int]*iggcon.TopicPermissions{},
+					),
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "several streams",
+			payload: func() []byte {
+				buf := append(globalPermissionsPayload, 1)
+				buf = append(buf, stream(1)...)
+				buf = append(buf, 1)
+				buf = append(buf, stream(2)...)
+				buf = append(buf, 1)
+				buf = append(buf, stream(3)...)
+				buf = append(buf, 0)
+				return buf
+			}(),
+			want: &iggcon.Permissions{
+				Global: globalPermissions,
+				Streams: map[int]*iggcon.StreamPermissions{
+					1: streamPermissions(
+						map[int]*iggcon.TopicPermissions{},
+					),
+					2: streamPermissions(
+						map[int]*iggcon.TopicPermissions{},
+					),
+					3: streamPermissions(
+						map[int]*iggcon.TopicPermissions{},
+					),
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "stream and one topic",
+			payload: func() []byte {
+				buf := append(globalPermissionsPayload, 1)
+				buf = append(buf, stream(1, 1)...)
+				buf = append(buf, 0)
+				return buf
+			}(),
+			want: &iggcon.Permissions{
+				Global: globalPermissions,
+				Streams: map[int]*iggcon.StreamPermissions{
+					1: streamPermissions(
+						map[int]*iggcon.TopicPermissions{
+							1: &topicPermissions,
+						},
+					),
+				},
+			},
+		},
+		{
+			name: "stream and several topics",
+			payload: func() []byte {
+				buf := append(globalPermissionsPayload, 1)
+				buf = append(buf, stream(1, 1, 2, 3)...)
+				buf = append(buf, 0)
+				return buf
+			}(),
+			want: &iggcon.Permissions{
+				Global: globalPermissions,
+				Streams: map[int]*iggcon.StreamPermissions{
+					1: streamPermissions(
+						map[int]*iggcon.TopicPermissions{
+							1: &topicPermissions,
+							2: &topicPermissions,
+							3: &topicPermissions,
+						},
+					),
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "streams with and without topics",
+			payload: func() []byte {
+				buf := append(globalPermissionsPayload, 1)
+				buf = append(buf, stream(1, 1, 2, 3)...)
+				buf = append(buf, 1)
+				buf = append(buf, stream(2)...)
+				buf = append(buf, 0)
+				return buf
+			}(),
+			want: &iggcon.Permissions{
+				Global: globalPermissions,
+				Streams: map[int]*iggcon.StreamPermissions{
+					1: streamPermissions(
+						map[int]*iggcon.TopicPermissions{
+							1: &topicPermissions,
+							2: &topicPermissions,
+							3: &topicPermissions,
+						},
+					),
+					2: streamPermissions(
+						map[int]*iggcon.TopicPermissions{},
+					),
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "streams and topic with trailing bytes",
+			payload: func() []byte {
+				buf := append(globalPermissionsPayload, 1)
+				buf = append(buf, stream(1, 1, 2, 3)...)
+				buf = append(buf, 1)
+				buf = append(buf, stream(2)...)
+				buf = append(buf, 0)
+				// trailing
+				buf = append(buf, []byte{0, 1}...)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+	}
+
+	valid := func() []byte {
+		buf := append(globalPermissionsPayload, 1)
+		buf = append(buf, stream(1, 1, 2, 3)...)
+		buf = append(buf, 1)
+		buf = append(buf, stream(2)...)
+		buf = append(buf, 0)
+		return buf
+	}()
+
+	for cut := 1; cut < len(valid); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: valid[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := deserializePermissions(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("deserializePermissions(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("deserializePermissions(%x) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDeserializeConsumerGroup_Deserialization(t *testing.T) {
 	type testCase struct {
 		name    string
@@ -822,7 +1064,6 @@ func TestDeserializeConsumerGroup_Deserialization(t *testing.T) {
 		})
 	}
 }
-
 
 func TestDeserializeToConsumerGroupMember_Deserialization(t *testing.T) {
 	type testCase struct {
