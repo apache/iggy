@@ -86,8 +86,8 @@ That is a larger security surface than the one it removes.
 A Kafka principal is the SASL `authcid`. The gateway verifies the presented credentials by logging into
 Iggy with them. The gateway reaches Iggy over the binary TCP transport only, so there is no way to check a
 password without a full session. One verification costs one Argon2 verify on an Iggy shard thread, one
-replicated `Register` and one replicated `Logout`. A login that Iggy refuses costs a second Argon2 verify,
-on another node of the cluster, see [Error mapping](#error-mapping).
+replicated `Register` and one replicated `Logout`. In a cluster, a login that Iggy refuses costs one or two
+more Argon2 verifies, each on another node, see [Error mapping](#error-mapping).
 
 With a verification on every connection, the login rate follows the connection rate. A Kafka client opens
 several connections to each broker, and it opens new ones after a timeout. In one deployment, about 100
@@ -271,22 +271,32 @@ so the gateway must not reintroduce one by distinguishing unknown user from wron
 or by returning early.
 
 In a cluster, one refusal is not enough for a 58. A node that is behind the others does not know a new user
-or a new password yet, and it refuses that login like a wrong password. So the credential check asks a second
-node, which has 2 s to answer. The second node is the metadata primary, which knows every user. If the
-primary itself refused, the second node is another one: the bridge reads the roster once a minute, so the
-primary of the last roster can be a node that lost this role and is now behind.
+or a new password yet, and it refuses that login like a wrong password. So the credential check asks the
+other nodes of the roster in turn, until a second node refuses the login too. The first of them is the
+metadata primary, because it knows every user. If the primary itself refused, a second node still has to
+confirm it: the bridge reads the roster once a minute, so the primary of the last roster can be a node that
+lost this role and is now behind.
 
-| The second node | Answer to the client |
+| The other nodes | Answer to the client |
 | --------------- | -------------------- |
-| accepts the login | the login succeeds |
-| refuses the login too | 58 |
-| does not answer | the connection closes without a body |
-| cannot tell | 58 if the metadata primary refused the login, or else the connection closes without a body |
+| one accepts the login | the login succeeds |
+| one refuses the login too | 58 |
+| none of them accepts or refuses it | the connection closes without a body |
 
-A node cannot tell when Iggy uses an external authentication service, because only the metadata primary asks
-that service about a user that Iggy does not know. In a cluster of one node, the first refusal decides. The
-limit for failed logins of an address comes before both checks. A refusal that no second node confirms counts
-against this limit too. If it did not, a client could guess passwords without a delay while a node is down.
+Each of these nodes gets the login once, and together they have 2 s to answer. A node that does not answer in
+its share of that time decides nothing. A node that cannot tell decides nothing either. That is the case for
+a node that cannot register a session at the moment, and for most nodes when Iggy uses an external
+authentication service: only the metadata primary asks that service about a user that Iggy does not know. So
+with such a service, a wrong password of that user gets no 58, and the client tries again.
+
+A load balancer, or another name of a node, can be the configured Iggy address. If the roster does not list
+that address, any node of the roster can be behind it. Then its refusal does not count, and two nodes of the
+roster have to refuse the login. If the gateway can dial fewer than two nodes of the roster, no login gets a
+58. In a cluster of one node, the first refusal decides.
+
+The limit for failed logins of an address comes before all these checks. A refusal that no second node
+confirms counts against this limit too. If it did not, a client could guess passwords without a delay while a
+node is down.
 
 ### Planned: authorization errors
 

@@ -1346,10 +1346,20 @@ async fn check_alice(
     nodes: &[(&str, ClusterNodeRole)],
     password: &str,
 ) -> Result<AuthenticatedPrincipal, AuthError> {
+    check_alice_at(nodes[0].0, nodes, password).await
+}
+
+/// What the credential check of a gateway with `configured` as its Iggy address says about a login
+/// of `alice` with `password`. It knows `nodes` from the last roster.
+async fn check_alice_at(
+    configured: &str,
+    nodes: &[(&str, ClusterNodeRole)],
+    password: &str,
+) -> Result<AuthenticatedPrincipal, AuthError> {
     let known = KnownNodes::default();
     known.learn(&roster_of(nodes));
     let slots = Semaphore::new(1);
-    IggyAuthenticator::new(nodes[0].0.to_string())
+    IggyAuthenticator::new(configured.to_string())
         .with_nodes(known)
         .authenticate(
             &PlainCredentials {
@@ -1433,14 +1443,55 @@ async fn given_no_second_node_in_reach_when_a_node_refuses_a_login_should_not_re
     }
 }
 
-/// With an external authentication service, only the metadata primary checks a user that Iggy does
-/// not know. Every other node asks the client to try again, so the refusal of the primary counts.
+/// A load balancer as the configured address can lead to a node of the roster, here the first one.
+/// That node refuses at both addresses, and it is still one node.
 #[tokio::test]
 #[serial]
-async fn given_a_second_node_that_cannot_tell_when_the_primary_refuses_a_login_should_reject_it() {
+async fn given_another_address_of_a_node_when_it_refuses_a_login_should_not_count_the_node_twice() {
+    let first_dir = tempfile::tempdir().expect("tempdir");
+    let first = TestServer::spawn(first_dir.path()).await;
+    let second_dir = tempfile::tempdir().expect("tempdir");
+    let second = TestServer::spawn(second_dir.path()).await;
+    let first_at = first.test_config().address;
+    let second_at = second.test_config().address;
+    let (_, port) = first_at.rsplit_once(':').expect("host:port");
+    let alias = format!("localhost:{port}");
+    let stopped = PortGuard::acquire();
+    let stopped_at = format!("127.0.0.1:{}", stopped.port);
+
+    for (other_at, confirmed) in [(&stopped_at, false), (&second_at, true)] {
+        let nodes = [
+            (first_at.as_str(), ClusterNodeRole::Leader),
+            (other_at.as_str(), ClusterNodeRole::Follower),
+        ];
+        let checked = check_alice_at(&alias, &nodes, "alice-password").await;
+        if confirmed {
+            assert!(
+                matches!(checked, Err(AuthError::Rejected)),
+                "two nodes refused: {checked:?}"
+            );
+        } else {
+            assert!(
+                matches!(checked, Err(AuthError::Unconfirmed)),
+                "one node refused at two addresses: {checked:?}"
+            );
+        }
+    }
+}
+
+/// With an external authentication service, only the metadata primary checks a user that Iggy does
+/// not know. Every other node asks the client to try again. So does a node with a full prepare
+/// queue, and a primary that lost its role can be behind. The client must try again then, unless
+/// another node confirms the refusal.
+#[tokio::test]
+#[serial]
+async fn given_a_node_that_cannot_tell_when_another_refuses_a_login_should_ask_the_third_one() {
     let refusing_dir = tempfile::tempdir().expect("tempdir");
     let refusing = TestServer::spawn(refusing_dir.path()).await;
     let refusing_at = refusing.test_config().address;
+    let third_dir = tempfile::tempdir().expect("tempdir");
+    let third = TestServer::spawn(third_dir.path()).await;
+    let third_at = third.test_config().address;
     // A node whose service is down asks the client to try again too.
     let service = PortGuard::acquire();
     let service_url = format!("http://127.0.0.1:{}/verify", service.port);
@@ -1459,18 +1510,17 @@ async fn given_a_second_node_that_cannot_tell_when_the_primary_refuses_a_login_s
         let nodes = [
             (refusing_at.as_str(), refusing_role),
             (unsure_at.as_str(), unsure_role),
+            (third_at.as_str(), ClusterNodeRole::Follower),
         ];
+        let checked = check_alice(&nodes[..2], "alice-password").await;
+        assert!(
+            matches!(checked, Err(AuthError::Unconfirmed)),
+            "{refusing_role:?} refused, and the only other node cannot tell: {checked:?}"
+        );
         let checked = check_alice(&nodes, "alice-password").await;
-        if refusing_role == ClusterNodeRole::Leader {
-            assert!(
-                matches!(checked, Err(AuthError::Rejected)),
-                "the primary refused: {checked:?}"
-            );
-        } else {
-            assert!(
-                matches!(checked, Err(AuthError::Unconfirmed)),
-                "a backup refused, and the primary cannot tell: {checked:?}"
-            );
-        }
+        assert!(
+            matches!(checked, Err(AuthError::Rejected)),
+            "{refusing_role:?} refused, and the third node confirms it: {checked:?}"
+        );
     }
 }
