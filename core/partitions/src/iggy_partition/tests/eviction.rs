@@ -140,6 +140,38 @@ pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<IggyMessa
 
 #[cfg(unix)]
 #[compio::test]
+async fn given_a_trimmed_log_still_on_disk_when_evicting_the_next_segment_should_wait_for_unlink() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    confirm(&mut partition, &SEALED);
+    let first = config.get_messages_path(1, 1, 0, SEALED[0]);
+    let next = config.get_messages_path(1, 1, 0, SEALED[1]);
+    let backup = Path::new(&first).with_extension("saved");
+    std::fs::rename(&first, &backup).unwrap();
+    std::fs::create_dir(&first).unwrap();
+    Box::pin(partition.remove_sealed_segments_up_to(1)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.pending_retention_start(), Some(SEALED[0]));
+    std::fs::remove_dir(&first).unwrap();
+    std::fs::rename(&backup, &first).unwrap();
+
+    Box::pin(evict(&mut partition, 3, KEEP_NOTHING)).await;
+    assert!(Path::new(&next).is_file());
+    let _recovered = Box::pin(reboot(&config)).await;
+    let clock = partition.consensus.tick_clock();
+    let deadline = partition.retention_retry_deadline().unwrap();
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert!(!Path::new(&first).exists());
+    assert!(!Path::new(&next).exists());
+    let recovered = Box::pin(reboot(&config)).await;
+    assert_eq!(locations(&recovered)[0], SegmentLocation::Remote);
+}
+
+#[cfg(unix)]
+#[compio::test]
 async fn given_a_full_queue_of_slow_sidecar_retries_when_eviction_is_ready_should_yield() {
     Box::pin(slow_sidecar_retries_yield_to(Eviction)).await;
 }

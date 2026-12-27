@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, confirm, evict};
+use super::eviction::{KEEP_NOTHING, confirm, evict, reboot, tiered_partition_on_disk};
 use super::remote_poll::layout;
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::segment_upload::Recording;
@@ -332,6 +332,112 @@ async fn given_a_removed_segment_when_passes_run_should_delete_its_objects_only_
     assert_eq!(
         delete_objects(store(&deleter), &keys_of(SEALED[0].0)).await,
         Vec::<String>::new()
+    );
+    assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_blocked_log_after_the_view_sweep_when_retention_retries_should_retire_its_objects_once()
+ {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    upload_sealed(&mut partition, store(&deleter)).await;
+    truncate(&mut partition, SEALED[0].1).await;
+    assert_eq!(
+        pass(&mut partition, &deleter, IggyTimestamp::now(), SEALED[0].1).await,
+        Some(sweep_of(&partition, SEALED[0].1))
+    );
+    assert_eq!(
+        pass(
+            &mut partition,
+            &deleter,
+            past_the_grace_period(),
+            SEALED[0].1
+        )
+        .await,
+        Some(delete_of(&[SEALED[0].0]))
+    );
+
+    let (start, end) = SEALED[1];
+    let log = directory.path().join(format!("{start:020}.log"));
+    let saved = log.with_extension("saved");
+    std::fs::rename(&log, &saved).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let before = partition.stats.messages_count_inconsistent();
+    let before_trim = IggyTimestamp::now();
+    truncate(&mut partition, end).await;
+    assert_eq!(partition.pending_retention_start(), Some(start));
+    let due = past_the_grace_period();
+    assert_eq!(
+        pass(
+            &mut partition,
+            &deleter,
+            after(before_trim, grace() - 1),
+            end
+        )
+        .await,
+        None
+    );
+    assert_eq!(store(&deleter).inner.keys(), keys_of(start));
+
+    // Advance the local retry independently of the object deletion clock.
+    let advance_to_retry = |partition: &IggyPartition<IggyMessageBus>| {
+        let clock = partition.consensus.tick_clock();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+    };
+    advance_to_retry(&partition);
+    truncate(&mut partition, end).await;
+    assert_eq!(
+        pass(&mut partition, &deleter, due, end).await,
+        Some(delete_of(&[start]))
+    );
+    assert!(store(&deleter).inner.is_empty());
+    assert_eq!(partition.pending_retention_start(), Some(start));
+    assert_eq!(partition.stats.messages_count_inconsistent(), before);
+
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&saved, &log).unwrap();
+    advance_to_retry(&partition);
+    truncate(&mut partition, end).await;
+    assert!(!log.exists());
+    assert_eq!(partition.pending_retention_start(), None);
+    assert_eq!(
+        partition.stats.messages_count_inconsistent(),
+        before - (end - start + 1)
+    );
+    assert_eq!(queued(&partition), [0_u64; 0]);
+}
+
+#[compio::test]
+async fn given_a_recovered_trim_with_its_log_when_retiring_after_the_sweep_should_queue_its_objects()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let deleter = deleter();
+    upload_sealed(&mut partition, store(&deleter)).await;
+    let (start, end) = SEALED[0];
+    // Crash after the trim reached disk but before the log was unlinked.
+    let job = partition.capture_segment_removal().unwrap();
+    job.trim.unwrap().execute().await.unwrap();
+    drop(partition);
+
+    let mut partition = Box::pin(reboot(&config)).await;
+    assert_eq!(partition.chain_trim_point(), Some(end));
+    assert_eq!(partition.log.segments()[0].start_offset, start);
+    assert_eq!(
+        pass(&mut partition, &deleter, IggyTimestamp::now(), end).await,
+        Some(sweep_of(&partition, end))
+    );
+    assert_eq!(queued(&partition), [0_u64; 0]);
+    truncate(&mut partition, end).await;
+    assert_eq!(
+        pass(&mut partition, &deleter, past_the_grace_period(), end).await,
+        Some(delete_of(&[start]))
     );
     assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
 }

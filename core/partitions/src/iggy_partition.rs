@@ -961,6 +961,7 @@ struct PendingSegmentRemoval {
     paths: Arc<[Option<String>; 3]>,
     /// The trim point until its durable completion is accepted.
     trim: Option<u64>,
+    /// Zero until the first accepted cleanup leaves the local log pending.
     retry_at: u64,
 }
 

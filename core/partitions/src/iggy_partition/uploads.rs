@@ -982,6 +982,11 @@ where
     }
 
     pub(super) fn eviction_is_ready(&mut self, through: u64) -> bool {
+        // Until retention durably unlinks the old front, evicting its successor
+        // can leave a local log before the remote prefix on restart.
+        if self.maintenance.removing.is_some() {
+            return false;
+        }
         let segments = self.log.segments();
         let slot = self.first_local_slot();
         let next = segments

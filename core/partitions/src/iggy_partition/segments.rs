@@ -1204,13 +1204,26 @@ where
             return Err(IggyError::CannotWriteToFile);
         }
         let recorded_trim = self.chain_trim_point();
-        if let Some(removal) = self.maintenance.removing.as_mut()
-            && let (Some(trim_point), Some(chain)) =
-                (removal.trim.take(), self.segment_chain.as_mut())
+        let mut removal = self
+            .maintenance
+            .removing
+            .take()
+            .ok_or(IggyError::CannotDeleteFile)?;
+        if let (Some(trim_point), Some(chain)) = (removal.trim.take(), self.segment_chain.as_mut())
             && recorded_trim.is_none_or(|recorded| recorded < trim_point)
         {
             let _: Vec<u64> =
                 chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
+        }
+        // Recovery may already have the trim. Start the grace period on
+        // the first accepted cleanup even when no chain append was needed.
+        let segment = &removal.segment;
+        if removal.retry_at == 0 && !self.holds_a_local_copy(segment) {
+            self.retire_segment_objects(
+                segment.start_offset,
+                segment.end_offset,
+                IggyTimestamp::now(),
+            );
         }
         let next_retry = || {
             self.consensus
@@ -1219,43 +1232,24 @@ where
                 .saturating_add(RETENTION_RETRY_TICKS)
         };
         if matches!(result, RetentionIoResult::LogPending) {
-            let deadline = next_retry();
-            self.maintenance
-                .removing
-                .as_mut()
-                .ok_or(IggyError::CannotDeleteFile)?
-                .retry_at = deadline;
+            removal.retry_at = next_retry();
+            self.maintenance.removing = Some(removal);
             return Ok(None);
         }
-        let deadline = matches!(result, RetentionIoResult::SidecarsPending).then(next_retry);
-        let removal = self
-            .maintenance
-            .removing
-            .take()
-            .ok_or(IggyError::CannotDeleteFile)?;
-        let segment = removal.segment;
-        // Remote object retirement follows the durable trim, independently
-        // of when the local files finish cleanup.
-        if !self.holds_a_local_copy(&segment) {
-            self.retire_segment_objects(
-                segment.start_offset,
-                segment.end_offset,
-                IggyTimestamp::now(),
-            );
-        }
-        if let Some(retry_at) = deadline {
+        if matches!(result, RetentionIoResult::SidecarsPending) {
+            let retry_at = next_retry();
             let mut paths = removal.paths;
             if paths[0].is_some() {
                 Arc::make_mut(&mut paths)[0] = None;
             }
             self.queue_sidecar_cleanup(PendingSidecarCleanup {
-                target: SidecarCleanupTarget::Retired(segment),
+                target: SidecarCleanupTarget::Retired(removal.segment),
                 paths,
                 retry_at,
             });
             return Ok(None);
         }
-        Ok(Some(self.settle_retention_cleanup(&segment)))
+        Ok(Some(self.settle_retention_cleanup(segment)))
     }
 
     fn queue_sidecar_cleanup(&mut self, cleanup: PendingSidecarCleanup) {
