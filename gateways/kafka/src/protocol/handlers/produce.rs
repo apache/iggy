@@ -17,7 +17,8 @@
 
 //! Produce (API key 0).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -27,6 +28,7 @@ use kafka_protocol::messages::produce_response::{PartitionProduceResponse, Topic
 use kafka_protocol::messages::{ProduceRequest, ProduceResponse};
 use kafka_protocol::protocol::StrBytes;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit};
+use tokio::time::Instant;
 
 use crate::auth::AuthenticatedPrincipal;
 use crate::bridge::{
@@ -46,7 +48,6 @@ use crate::protocol::handlers::{
     CODEC_OFF_WORKER_BYTES, decode_guarded, encode_message, is_transactional, off_worker,
     respond_or_close, unsupported_version_response,
 };
-use crate::protocol::probe_board::ProbeBoard;
 use crate::records::{
     Allowance, DecompressionBudget, RecordCodecError, TimestampWindow, Zstd, batch_producer,
     decode_batch, is_compressed, producer_id, record_slots, to_iggy,
@@ -82,6 +83,13 @@ const FRAME_BYTES_PER_RECORD: usize = 64;
 /// 64 MiB at the default 8 MiB frame, so a 1 MB request can compress 64x before the rest of it
 /// answers 6.
 const REQUEST_ALLOWANCES: usize = 8;
+
+/// How long the gateway remembers a batch of a producer that Iggy did not know. The Java producer
+/// gives a batch up after 2 minutes, by default.
+const REFUSAL_KEPT: Duration = Duration::from_mins(2);
+
+/// Such batches that the gateway remembers at most.
+const REFUSALS_KEPT: usize = 10_000;
 
 const RESPONSE_BASE_BYTES: usize = 512;
 
@@ -190,9 +198,9 @@ pub async fn handle(
         records: state.max_frame_size / FRAME_BYTES_PER_RECORD,
     };
     let budget = DecompressionBudget::new(per_partition, per_partition.times(REQUEST_ALLOWANCES));
-    let (board, held) = (&state.probe_board, (turn, admission));
+    let held = (turn, admission);
     let responses =
-        write_request(bridge, held, board, &request, budget, api_version, deadline).await;
+        write_request(state, bridge, held, &request, budget, api_version, deadline).await;
 
     // Kafka closes an `acks=0` connection on any error, so the client refreshes metadata.
     if request.acks == ACKS_NONE {
@@ -317,7 +325,7 @@ fn producer_of(
 /// When a request stops writing.
 #[derive(Clone, Copy)]
 struct Deadline {
-    at: tokio::time::Instant,
+    at: Instant,
     /// This gateway's ceiling set it, not the client's `timeout_ms`.
     ceiling: bool,
 }
@@ -326,20 +334,23 @@ impl Deadline {
     fn new(timeout_ms: i32) -> Self {
         let wait = request_timeout(timeout_ms);
         Self {
-            at: tokio::time::Instant::now() + wait,
+            at: Instant::now() + wait,
             ceiling: wait == REQUEST_DEADLINE,
         }
     }
 
     fn passed(self) -> bool {
-        tokio::time::Instant::now() >= self.at
+        Instant::now() >= self.at
     }
 }
 
-/// Why a partition was not written. `message` reaches the client from Produce v8.
+/// Why a partition was not written. `message` reaches the client from Produce v8, and
+/// `log_start_offset` from v5.
 struct Refusal {
     code: i16,
     message: Option<String>,
+    /// `UNKNOWN_OFFSET` unless the partition forgot the producer. See [`RefusedBatches`].
+    log_start_offset: i64,
 }
 
 impl From<i16> for Refusal {
@@ -347,6 +358,7 @@ impl From<i16> for Refusal {
         Self {
             code,
             message: None,
+            log_start_offset: UNKNOWN_OFFSET,
         }
     }
 }
@@ -354,9 +366,70 @@ impl From<i16> for Refusal {
 impl From<RecordCodecError> for Refusal {
     fn from(error: RecordCodecError) -> Self {
         Self {
-            code: record_error_code(&error),
             message: Some(error.to_string()),
+            ..record_error_code(&error).into()
         }
+    }
+}
+
+/// The batches that Iggy refused because their partition does not hold the producer, and when.
+///
+/// Such a producer is not always one that the partition forgot. Its first batch can still be on its
+/// way through another gateway. The Java producer sends a refused batch again while the answer
+/// names no log start, but only after its earlier batches. With a log start, it moves to a new
+/// epoch at once and sends its first batch again as a new one, so the partition would store both
+/// copies.
+///
+/// So the first refusal of a batch names no log start. The second one does, because the earlier
+/// batches ended by then, and the partition still does not hold the producer.
+#[derive(Default)]
+pub(crate) struct RefusedBatches(Mutex<HashMap<RefusedBatch, Instant>>);
+
+#[derive(PartialEq, Eq, Hash)]
+struct RefusedBatch {
+    kafka_topic: String,
+    partition: u32,
+    producer: BatchProducer,
+}
+
+impl RefusedBatches {
+    /// The answer for a batch of `producer` that Iggy refused with `code`.
+    fn refusal(
+        &self,
+        code: i16,
+        kafka_topic: &str,
+        partition: u32,
+        producer: Option<BatchProducer>,
+    ) -> Refusal {
+        let mut refusal = Refusal::from(code);
+        if let (ERROR_UNKNOWN_PRODUCER_ID, Some(producer)) = (code, producer) {
+            refusal.log_start_offset = self.log_start_offset(RefusedBatch {
+                kafka_topic: kafka_topic.to_string(),
+                partition,
+                producer,
+            });
+        }
+        refusal
+    }
+
+    /// The log start offset to answer now that Iggy refused `batch`. Without room for one more
+    /// batch, it answers as for a second refusal: a producer that Iggy forgot must not wait until
+    /// it gives the batch up.
+    fn log_start_offset(&self, batch: RefusedBatch) -> i64 {
+        let now = Instant::now();
+        let lately = |refused: &Instant| now.duration_since(*refused) < REFUSAL_KEPT;
+        let mut batches = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if batches.get(&batch).is_some_and(lately) {
+            return 0;
+        }
+        if batches.len() >= REFUSALS_KEPT {
+            batches.retain(|_, refused| lately(refused));
+        }
+        if batches.len() >= REFUSALS_KEPT {
+            return 0;
+        }
+        let _: Option<Instant> = batches.insert(batch, now);
+        UNKNOWN_OFFSET
     }
 }
 
@@ -369,9 +442,9 @@ impl From<RecordCodecError> for Refusal {
 /// Sequential, and `held` carries the producer's turn, so its sends reach Iggy in order. A send
 /// that outlives the deadline keeps `held`, and the partitions after it answer 7.
 async fn write_request(
+    state: &GatewayState,
     bridge: &IggyBridge,
     held: Held,
-    board: &ProbeBoard,
     request: &ProduceRequest,
     budget: DecompressionBudget,
     api_version: i16,
@@ -408,9 +481,13 @@ async fn write_request(
                             if !writes_producers {
                                 batch.producer = None;
                             }
+                            let (partition_id, producer) = (batch.partition, batch.producer);
                             let (sent, kept) =
                                 send_by(bridge, kept, target, name, batch, deadline).await;
-                            (sent.map_err(Refusal::from), kept)
+                            let refused = &state.refused_batches;
+                            let refusal =
+                                |code| refused.refusal(code, name, partition_id, producer);
+                            (sent.map_err(refusal), kept)
                         }
                         Err(refusal) => (Err(refusal), Some(kept)),
                     }
@@ -425,7 +502,7 @@ async fn write_request(
             responses.push(partition_outcome(api_version, partition.index, outcome));
         }
         if wrote {
-            board.wrote(name);
+            state.probe_board.wrote(name);
         }
         topics.push(
             TopicProduceResponse::default()
@@ -468,22 +545,20 @@ fn partition_outcome(
                 i64::try_from(offset).unwrap_or(UNKNOWN_OFFSET)
             }),
         ),
-        Err(Refusal { code, message }) => {
+        Err(Refusal {
+            code,
+            message,
+            log_start_offset,
+        }) => {
             let code =
                 if code == ERROR_KAFKA_STORAGE_ERROR && version < KAFKA_STORAGE_ERROR_MIN_VERSION {
                     ERROR_NOT_LEADER_OR_FOLLOWER
                 } else {
                     code
                 };
-            let response = partition_response(index, code)
-                .with_error_message(message.map(StrBytes::from_string));
-            // The Java producer retries a 59 unchanged while the log start is unknown, until the
-            // delivery timeout. With a known start, it moves to a new epoch and sends again.
-            if code == ERROR_UNKNOWN_PRODUCER_ID {
-                response.with_log_start_offset(0)
-            } else {
-                response
-            }
+            partition_response(index, code)
+                .with_error_message(message.map(StrBytes::from_string))
+                .with_log_start_offset(log_start_offset)
         }
     }
 }
@@ -918,16 +993,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn given_an_unknown_producer_when_answered_should_name_a_log_start() {
-        let unknown =
-            partition_outcome(RANGE.max_version, 0, Err(ERROR_UNKNOWN_PRODUCER_ID.into()));
-        assert_eq!(unknown.error_code, ERROR_UNKNOWN_PRODUCER_ID);
-        assert_eq!(unknown.log_start_offset, 0);
+    /// Batch `base_sequence` of Iggy producer 7 at `epoch`, for `partition` of the topic.
+    fn refused(partition: u32, epoch: u16, base_sequence: u32) -> RefusedBatch {
+        RefusedBatch {
+            kafka_topic: TOPIC.to_string(),
+            partition,
+            producer: BatchProducer::new(7, epoch, base_sequence).unwrap(),
+        }
+    }
 
-        let timed_out =
-            partition_outcome(RANGE.max_version, 0, Err(ERROR_REQUEST_TIMED_OUT.into()));
-        assert_eq!(timed_out.log_start_offset, UNKNOWN_OFFSET);
+    #[tokio::test(start_paused = true)]
+    async fn given_a_batch_of_an_unknown_producer_when_refused_again_should_name_a_log_start() {
+        let batches = RefusedBatches::default();
+        for first in [
+            refused(0, 1, 5),
+            refused(1, 1, 5),
+            refused(0, 2, 5),
+            refused(0, 1, 6),
+        ] {
+            assert_eq!(
+                batches.log_start_offset(first),
+                UNKNOWN_OFFSET,
+                "its earlier batches can still be on their way"
+            );
+        }
+        assert_eq!(batches.log_start_offset(refused(0, 1, 5)), 0);
+        let other_topic = RefusedBatch {
+            kafka_topic: "payments".to_string(),
+            ..refused(0, 1, 5)
+        };
+        assert_eq!(batches.log_start_offset(other_topic), UNKNOWN_OFFSET);
+
+        tokio::time::advance(REFUSAL_KEPT).await;
+        assert_eq!(
+            batches.log_start_offset(refused(0, 1, 5)),
+            UNKNOWN_OFFSET,
+            "the producer gave the refused batch up long ago"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_too_many_refused_batches_when_one_more_comes_should_name_a_log_start() {
+        let batches = RefusedBatches::default();
+        for sequence in 0..u32::try_from(REFUSALS_KEPT).unwrap() {
+            assert_eq!(
+                batches.log_start_offset(refused(0, 1, sequence)),
+                UNKNOWN_OFFSET
+            );
+        }
+        assert_eq!(batches.log_start_offset(refused(1, 1, 0)), 0);
+
+        tokio::time::advance(REFUSAL_KEPT).await;
+        assert_eq!(
+            batches.log_start_offset(refused(1, 1, 0)),
+            UNKNOWN_OFFSET,
+            "the old ones made room"
+        );
     }
 
     fn planned(entry: &PartitionProduceData) -> std::result::Result<(u32, Vec<IggyMessage>), i16> {

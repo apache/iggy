@@ -757,7 +757,7 @@ One partition, one Iggy send. Each partition answers for itself.
 | ----- | ------- |
 | Partition | Index as sent. Both count from 0. |
 | Base offset | From the send confirmation. `-1` if none. |
-| `log_start_offset` | `-1`, but `0` with 59. While it is `-1`, a Java producer retries a 59 unchanged. |
+| `log_start_offset` | `-1`, but `0` with the second 59 for a batch within 2 minutes. While it is `-1`, a Java producer retries a 59 unchanged. See [IDEMPOTENCE.md](docs/IDEMPOTENCE.md#behavior). |
 | `acks` | `0`, `1`, `-1` write the same. Other values: 21, before any per-partition check. |
 | `acks=0` | Writes, answers nothing. Any failed partition closes the connection. |
 | Topics | Creates none. Missing: 3. Bad name: 17. |
