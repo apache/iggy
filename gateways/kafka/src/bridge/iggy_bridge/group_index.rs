@@ -586,18 +586,25 @@ impl Drop for Storing {
 }
 
 impl DeletedGroups {
-    /// Counts the deletions of one request for `group` as running, until what this returns drops.
-    pub(super) fn begin(&self, group: &str) -> Deleting {
+    /// Counts the deletions of one request for each of `groups` as running, until what this returns
+    /// for the group, in the same order, drops.
+    pub(super) fn begin(&self, groups: &[&str]) -> Vec<Deleting> {
         let now = Instant::now();
         let mut deleted = lock(&self.0);
+        // Once for the request, because it looks at every group here.
         deleted.retain(|_, deletions| deletions.running > 0 || deletions.fresh(now));
-        deleted.entry(group.to_owned()).or_default().running += 1;
-        drop(deleted);
-        Deleting {
-            deleted: self.clone(),
-            group: group.to_owned(),
-            found: AtomicBool::new(false),
+        for group in groups {
+            deleted.entry((*group).to_owned()).or_default().running += 1;
         }
+        drop(deleted);
+        groups
+            .iter()
+            .map(|group| Deleting {
+                deleted: self.clone(),
+                group: (*group).to_owned(),
+                found: AtomicBool::new(false),
+            })
+            .collect()
     }
 
     /// What the earlier requests did with the offsets of `group`. Forgets a deletion that ended,
@@ -1109,10 +1116,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn given_a_deletion_that_ended_should_answer_once_while_it_is_fresh() {
         let deleted = DeletedGroups::default();
-        for group in ["orders-app", "payments-app"] {
-            deleted.begin(group).found();
+        for deletion in deleted.begin(&["orders-app", "payments-app"]) {
+            deletion.found();
         }
-        drop(deleted.begin("audit-app"));
+        drop(deleted.begin(&["audit-app"]));
 
         assert_eq!(deleted.take("orders-app"), EarlierDeletion::Ended);
         assert_eq!(deleted.take("orders-app"), EarlierDeletion::None, "once");
@@ -1129,17 +1136,41 @@ mod tests {
         );
     }
 
+    /// The deletions of a request that deletes only `group`.
+    fn begin(deleted: &DeletedGroups, group: &str) -> Deleting {
+        deleted.begin(&[group]).remove(0)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_request_for_many_groups_when_it_begins_should_forget_the_old_deletions() {
+        let deleted = DeletedGroups::default();
+        begin(&deleted, "old-app").found();
+        let long_running = begin(&deleted, "audit-app");
+        tokio::time::advance(DELETED_MAX_AGE).await;
+
+        let deleting = deleted.begin(&["orders-app", "payments-app"]);
+        let mut known: Vec<String> = lock(&deleted.0).keys().cloned().collect();
+        known.sort();
+        assert_eq!(known, ["audit-app", "orders-app", "payments-app"]);
+        deleting[1].found();
+        drop(deleting);
+        assert_eq!(deleted.take("orders-app"), EarlierDeletion::None);
+        assert_eq!(deleted.take("payments-app"), EarlierDeletion::Ended);
+        assert_eq!(deleted.take("audit-app"), EarlierDeletion::Runs);
+        drop(long_running);
+    }
+
     /// A retry must not answer for a deletion that still has records to append.
     #[tokio::test(start_paused = true)]
     async fn given_a_deletion_that_ended_on_one_topic_should_run_until_it_ended_on_each() {
         let deleted = DeletedGroups::default();
-        let on_one_topic = Arc::new(deleted.begin("orders-app"));
+        let on_one_topic = Arc::new(begin(&deleted, "orders-app"));
         let on_another = Arc::clone(&on_one_topic);
         on_one_topic.found();
         drop(on_one_topic);
         assert_eq!(deleted.take("orders-app"), EarlierDeletion::Runs);
 
-        let of_the_retry = deleted.begin("orders-app");
+        let of_the_retry = begin(&deleted, "orders-app");
         drop(on_another);
         assert_eq!(deleted.take("orders-app"), EarlierDeletion::Runs);
         drop(of_the_retry);

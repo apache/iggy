@@ -398,9 +398,10 @@ impl IggyBridge {
         let deletions = self.deletions(groups, listing);
         let deleted_groups = self.group_index.deleted();
         // One for all topics of a group. Each deletion keeps it, also past this call.
-        let deleting: Vec<Arc<Deleting>> = groups
-            .iter()
-            .map(|group| Arc::new(deleted_groups.begin(group)))
+        let deleting: Vec<Arc<Deleting>> = deleted_groups
+            .begin(groups)
+            .into_iter()
+            .map(Arc::new)
             .collect();
         let deletion_results = join_all(deletions.iter().map(|deletion| {
             let deleting = Arc::clone(&deleting[deletion.at]);
@@ -694,7 +695,7 @@ impl IggyBridge {
                 let gone = group_gone(&client, &topic, &names.group, sent).await;
                 if matches!(gone, Ok(true)) {
                     if let Some(offset_deletions) = offset_deletions {
-                        let partitions = match shown.or(listed_partitions) {
+                        let partitions = match most_partitions(shown, listed_partitions) {
                             Some(partitions) => Some(partitions),
                             None => partitions_of(&client, &topic, &names.group).await,
                         };
@@ -1132,6 +1133,14 @@ async fn group_gone(
     group_deleted(client, topic, &id, name, reply).await?;
     until_unlisted(client, topic, &id, name).await?;
     Ok(true)
+}
+
+/// The partitions of a topic, from the read before a delete and from the listing, each with the
+/// count if it found the group. Either can come from a replica that has yet to learn that the topic
+/// grew, so the larger one counts. The count of an older topic of the same name can only add
+/// deletions of offsets that went with that topic.
+fn most_partitions(shown: Option<u32>, listed: Option<u32>) -> Option<u32> {
+    shown.max(listed)
 }
 
 /// The partitions of `topic`, whose Iggy group `name` is gone but no read showed before: another
@@ -1854,6 +1863,16 @@ mod tests {
                 (2, target("orders"), Some(5)),
             ]
         );
+    }
+
+    #[test]
+    fn given_a_topic_that_grew_when_one_replica_lags_should_count_the_new_partitions() {
+        let (before, after) = (Some(1), Some(2));
+        assert_eq!(most_partitions(before, after), after, "the last read lags");
+        assert_eq!(most_partitions(after, before), after, "the listing lags");
+        assert_eq!(most_partitions(None, after), after);
+        assert_eq!(most_partitions(after, None), after);
+        assert_eq!(most_partitions(None, None), None);
     }
 
     /// Only a commit that can have stored an offset counts for `DeleteGroups`, so commits that
