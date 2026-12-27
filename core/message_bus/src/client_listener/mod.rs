@@ -63,13 +63,14 @@
 //!   socket can complete the framing handshake and submit a `LOGIN`
 //!   attempt. Operators that need link-level authentication must
 //!   front the listener with mTLS or a network policy boundary.
-//! - **TCP-TLS / WSS** — server-side TLS only. The listener accepts
+//! - **TCP-TLS / WSS** — server-side TLS by default. The listener accepts
 //!   `TlsServerCredentials` (cert chain plus key) and builds a
-//!   `rustls::ServerConfig` internally with `with_no_client_auth`;
-//!   client-cert mTLS is not exposed through the current `bind` API.
-//!   Operators needing mTLS must front the listener with a TLS
-//!   terminator that enforces it, or extend the bus to accept a
-//!   pre-built `Arc<rustls::ServerConfig>`.
+//!   `rustls::ServerConfig` internally. [`tcp_tls::bind`] and WSS use
+//!   `with_no_client_auth`. [`tcp_tls::bind_with_client_auth`], which the
+//!   server calls when `[tcp.tls.client_auth]` is on, takes a verifier from
+//!   [`crate::transports::tls::client_cert_verifier`] and has the TCP-TLS
+//!   listener check client certificates during the handshake. WSS has no
+//!   such entry point, so it still needs a TLS terminator in front for mTLS.
 //! - **QUIC** — TLS 1.3 handshake gated by a `rustls::ServerConfig`
 //!   built the same way as TCP-TLS / WSS (no client auth). No ALPN is
 //!   advertised; protocol-version validation lives in the
