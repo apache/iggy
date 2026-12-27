@@ -17,7 +17,9 @@
 
 //! Offset and high-watermark lookups.
 
-use iggy::prelude::{IggyMessage, IggyTimestamp, Partition, PollOptions, PollingStrategy};
+use iggy::prelude::{
+    IggyError, IggyMessage, IggyTimestamp, Partition, PollOptions, PollingStrategy,
+};
 use tokio::time::Instant;
 
 use super::IggyBridge;
@@ -230,17 +232,22 @@ impl IggyBridge {
                 incarnation,
             });
         }
-        let written = self
+        match self
             .written_end(client, kafka_topic, partition, deadline)
-            .await?;
-        Ok(written.unwrap_or(PartitionEnd {
-            offset: 0,
-            incarnation,
-        }))
+            .await
+        {
+            Ok(written) => Ok(written.unwrap_or(PartitionEnd {
+                offset: 0,
+                incarnation,
+            })),
+            // The node answered the poll, so it is too slow for both, but it does not stall.
+            Err(BridgeError::Timeout) => Err(BridgeError::Iggy(IggyError::TransientNotAccepted)),
+            Err(error) => Err(error),
+        }
     }
 
-    /// The end of `partition` if it ever held a record, with `client`, a Fetch read slot's. `None`
-    /// if it never did.
+    /// The end of `partition`, which reads as empty, if it ever held a record, with `client`, a
+    /// Fetch read slot's. `None` if Iggy shows none.
     ///
     /// The counters of a partition whose only record expired read as those of one that never held a
     /// record: no message, and 0 as the last committed offset. A read of the first offset tells
@@ -248,7 +255,7 @@ impl IggyBridge {
     ///
     /// # Errors
     ///
-    /// See [`Self::locate_record`].
+    /// See [`Self::read_committed`].
     pub(crate) async fn written_end(
         &self,
         client: &FetchClient,
