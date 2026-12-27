@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math"
+	"slices"
 	"testing"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -259,10 +260,10 @@ func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *
 }
 
 func TestDeserializeFetchMessagesResponse_KeepsAnAppendWithinItsSlice(t *testing.T) {
-	userHeaders := []byte{1, 2, 3, 4}
 	payload := pollReply(1,
-		batchFrame{payload: []byte("first"), userHeaders: userHeaders},
+		batchFrame{payload: []byte("first"), userHeaders: []byte{1, 2, 3, 4}},
 		batchFrame{payload: []byte("second")})
+	reply := slices.Clone(payload)
 
 	polled, err := DeserializeFetchMessagesResponse(payload)
 
@@ -270,8 +271,7 @@ func TestDeserializeFetchMessagesResponse_KeepsAnAppendWithinItsSlice(t *testing
 	require.Len(t, polled.Messages, 2)
 	_ = append(polled.Messages[0].Payload, 0xFF)
 	_ = append(polled.Messages[0].UserHeaders, 0xFF)
-	assert.Equal(t, userHeaders, polled.Messages[0].UserHeaders)
-	assert.Equal(t, []byte("second"), polled.Messages[1].Payload)
+	assert.Equal(t, reply, payload, "an append to a message must not write into the reply")
 }
 
 func TestDeserializeFetchMessagesResponse_RejectsEveryTruncation(t *testing.T) {
