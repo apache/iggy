@@ -41,8 +41,9 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_alter_configs_shape;
 use crate::protocol::handlers::topic_config::keys::ConfigContext;
 use crate::protocol::handlers::topic_config::{
-    ONLY_TOPIC_RESOURCES, RESOURCE_TYPE_TOPIC, alter_denial, bridge_failure, name_reason,
-    null_values, plan_replace, topic_cap_and_duplicates, topic_cap_message, write_alter,
+    ONLY_TOPIC_RESOURCES, RESOURCE_TYPE_TOPIC, alter_denial, bridge_failure, is_duplicate,
+    name_reason, null_values, plan_replace, topic_cap_and_duplicates, topic_cap_message,
+    write_alter,
 };
 use crate::protocol::handlers::{
     decode_guarded, encode_message, is_supported_version, log_undecoded_admin_request,
@@ -92,14 +93,17 @@ pub async fn handle(
     // Checked before the bridge-availability stub, not inside `alter_all`: a cap or an
     // authorization decision does not depend on the controller being reachable, and a check
     // that only runs once the bridge is up is never exercised by a serverless/stub test.
-    if let Some(responses) = authorize(principal, &req.resources) {
+    //
+    // Kafka's `ControllerApis.handleLegacyAlterConfigs` order: a repeated topic is answered before
+    // the authorization looks at the rest.
+    let cap = state.max_topics_per_admin_request;
+    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
+    if let Some(responses) = authorize(principal, &req.resources, &duplicate_names) {
         return respond_or_close(
             encode_message(&response(responses), api_version, 256),
             "AlterConfigs",
         );
     }
-    let cap = state.max_topics_per_admin_request;
-    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
     if exceeds_cap {
         let message = StrBytes::from(topic_cap_message("AlterConfigs", cap));
         tracing::warn!(
@@ -145,16 +149,20 @@ pub async fn handle(
 }
 
 /// Denies every resource when [`alter_denial`] says `principal` may not alter topic
-/// configuration.
+/// configuration. A topic in `duplicate_names` gets `INVALID_REQUEST`, as for a principal that may.
 fn authorize(
     principal: Option<&AuthenticatedPrincipal>,
     resources: &[AlterConfigsResource],
+    duplicate_names: &HashSet<&str>,
 ) -> Option<Vec<AlterConfigsResourceResponse>> {
     let message = alter_denial(principal, "AlterConfigs")?;
     Some(
         resources
             .iter()
             .map(|resource| {
+                if is_duplicate(resource, duplicate_names) {
+                    return resource_error(resource, ERROR_INVALID_REQUEST, None);
+                }
                 resource_error(
                     resource,
                     ERROR_TOPIC_AUTHORIZATION_FAILED,
@@ -203,9 +211,7 @@ async fn alter_all(
     let mut responses = Vec::with_capacity(req.resources.len());
     let mut deadline_exceeded = false;
     for resource in &req.resources {
-        if resource.resource_type == RESOURCE_TYPE_TOPIC
-            && duplicate_names.contains(resource.resource_name.as_str())
-        {
+        if is_duplicate(resource, duplicate_names) {
             responses.push(resource_error(resource, ERROR_INVALID_REQUEST, None));
             continue;
         }
@@ -366,13 +372,13 @@ mod tests {
 
     #[test]
     fn no_principal_is_not_gated() {
-        assert!(authorize(None, &[resource("orders")]).is_none());
+        assert!(authorize(None, &[resource("orders")], &HashSet::new()).is_none());
     }
 
     #[test]
     fn a_principal_with_manage_topics_is_allowed() {
         let principal = principal(true, true);
-        assert!(authorize(Some(&principal), &[resource("orders")]).is_none());
+        assert!(authorize(Some(&principal), &[resource("orders")], &HashSet::new()).is_none());
     }
 
     #[test]
@@ -381,6 +387,7 @@ mod tests {
         let responses = authorize(
             Some(&principal),
             &[resource("orders"), resource("payments")],
+            &HashSet::new(),
         )
         .expect("denied");
         assert_eq!(responses.len(), 2);
@@ -392,9 +399,27 @@ mod tests {
     }
 
     #[test]
+    fn given_a_denied_principal_when_a_topic_repeats_should_answer_42_for_it() {
+        let principal = principal(false, true);
+        let resources = [resource("orders"), resource("payments"), resource("orders")];
+        let (_, duplicate_names) = topic_cap_and_duplicates(&resources, 100);
+
+        let responses = authorize(Some(&principal), &resources, &duplicate_names).expect("denied");
+        assert_eq!(
+            responses.iter().map(|r| r.error_code).collect::<Vec<_>>(),
+            [
+                ERROR_INVALID_REQUEST,
+                ERROR_TOPIC_AUTHORIZATION_FAILED,
+                ERROR_INVALID_REQUEST
+            ]
+        );
+    }
+
+    #[test]
     fn unread_permissions_fail_closed() {
         let principal = principal(true, false);
-        let responses = authorize(Some(&principal), &[resource("orders")]).expect("denied");
+        let responses =
+            authorize(Some(&principal), &[resource("orders")], &HashSet::new()).expect("denied");
         assert_eq!(responses[0].error_code, ERROR_TOPIC_AUTHORIZATION_FAILED);
     }
 }

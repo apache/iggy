@@ -283,7 +283,7 @@ below it are still open for the issues that build on top of it.
   - Every occurrence of a duplicate topic name within one request is rejected with
     `INVALID_REQUEST` (42) and nothing is created for it, matching real Kafka
     (`ControllerApis.createTopics`) rather than creating the first occurrence and reporting the
-    rest as already existing.
+    rest as already existing. As in Kafka, this comes before the authorization.
   - A manual partition `assignments` list combined with an explicit `num_partitions`/
     `replication_factor` is rejected with `INVALID_REQUEST` (42) even when the count agrees with
     `assignments.len()` - real Kafka's own `ReplicationControlManager` treats the two as mutually
@@ -315,8 +315,8 @@ below it are still open for the issues that build on top of it.
     aggregate bridge work, not just decoded and discarded - a deadline that fires answers every
     topic `REQUEST_TIMED_OUT` rather than continuing to hold the shared lockstep `IggyClient`.
   - With SASL on, the authenticated principal must hold `manage_topics` - without it every topic
-    in the request fails `TOPIC_AUTHORIZATION_FAILED` (29) and nothing is created. With SASL off
-    there is no principal to check, and the request is not gated here.
+    in the request that no other entry repeats fails `TOPIC_AUTHORIZATION_FAILED` (29) and nothing
+    is created. With SASL off there is no principal to check, and the request is not gated here.
 - [x] Real DeleteTopics ([#3546](https://github.com/apache/iggy/issues/3546)): with
       `IGGY_KAFKA_BRIDGE_ENABLED=true`, deletes the Iggy topic through
       `IggyBridge::delete_kafka_topic`. `src/protocol/handlers/delete_topics.rs`,
@@ -336,7 +336,7 @@ below it are still open for the issues that build on top of it.
     makes for a repeated topic name: real Kafka's `ControllerApis.deleteTopics` answers
     `INVALID_REQUEST` "Duplicate topic name" for every occurrence and deletes nothing, rather
     than a first-occurrence-wins split that would let an `AdminClient` caller observe a delete it
-    never got a clean per-name answer for.
+    never got a clean per-name answer for. As in Kafka, this comes before the authorization.
   - Same bridge-fan-out bounds as CreateTopics: a request naming more than 100 topic names
     (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`) is rejected outright (`POLICY_VIOLATION`, no
     bridge call for any of them), and the wire
@@ -345,8 +345,9 @@ below it are still open for the issues that build on top of it.
     `timeout_at` wrapping it - `timeout_at` polls its inner future before it checks the delay, so
     a deadline that already passed would otherwise still start a real delete.
   - With SASL on, the authenticated principal must hold `manage_topics` - without it every name
-    in the request fails `TOPIC_AUTHORIZATION_FAILED` (29) and `delete_kafka_topic` is never
-    called. With SASL off there is no principal to check, and the request is not gated here.
+    that appears once in the request fails `TOPIC_AUTHORIZATION_FAILED` (29) and
+    `delete_kafka_topic` is never called. With SASL off there is no principal to check, and the
+    request is not gated here.
   - v6 (the `topics: Vec<DeleteTopicState>`, topic-id-based shape) is not advertised - this bridge
     has no concept of a Kafka topic id, only the Kafka-side name `TopicMapping` resolves.
 - [x] Real CreatePartitions ([#4520](https://github.com/apache/iggy/issues/4520)): with

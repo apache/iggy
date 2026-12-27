@@ -301,6 +301,13 @@ pub fn topic_cap_and_duplicates<R: TopicResource>(
     (names.distinct > cap, names.duplicates)
 }
 
+/// Whether `resource` names a topic in `duplicate_names`, which the request repeats.
+#[must_use]
+pub fn is_duplicate<R: TopicResource>(resource: &R, duplicate_names: &HashSet<&str>) -> bool {
+    resource.kafka_resource_type() == RESOURCE_TYPE_TOPIC
+        && duplicate_names.contains(resource.kafka_resource_name())
+}
+
 /// The resources of one `DescribeConfigs` request, counted in one pass: its distinct topics, the
 /// topic names it repeats, and its BROKER resources.
 #[derive(Debug)]

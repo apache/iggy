@@ -16,8 +16,9 @@ With the bridge off, these APIs answer `NOT_CONTROLLER` (41) and do not read or 
 When SASL is on, `CreateTopics`, `AlterConfigs` and `IncrementalAlterConfigs` require the
 `manage_topics` (or `manage_streams`) Iggy permission on the authenticated principal. A principal
 without it gets `TOPIC_AUTHORIZATION_FAILED` (29) for every topic or resource in the request, and
-Iggy is never called. With SASL off, the request has no principal, and nothing is gated here.
-`DescribeConfigs` tests no permission of its own.
+Iggy is never called. Only a topic that the request names more than once gets `INVALID_REQUEST` (42)
+instead, because Kafka tests repeated names first. With SASL off, the request has no principal, and
+nothing is gated here. `DescribeConfigs` tests no permission of its own.
 
 ## The keys
 
@@ -414,14 +415,14 @@ Kafka orders these tests differently, see "Limitations".
 
 | Condition | Code | Notes |
 | --------- | ---- | ----- |
-| Caller lacks `manage_topics` (SASL on, both alter APIs) | `TOPIC_AUTHORIZATION_FAILED` (29) | Tested before the topic lookup. Every resource in the request |
+| Caller lacks `manage_topics` (SASL on, both alter APIs) | `TOPIC_AUTHORIZATION_FAILED` (29) | Tested before the topic lookup. Every resource in the request but a repeated topic |
 | Resource type other than topic on an alter, or other than topic and broker on a describe | `INVALID_REQUEST` (42) | `only topic resources are supported`, or `only topic and broker resources are supported`. Other resources in the batch still run |
 | Topic name fails the same rules as CreateTopics | `INVALID_TOPIC_EXCEPTION` (17) | The message is the reason, and does not repeat the topic name |
 | Topic does not exist | `UNKNOWN_TOPIC_OR_PARTITION` (3) | Tested before the configuration keys, so a missing topic is not `INVALID_CONFIG` |
 | Null value on `AlterConfigs` | `INVALID_REQUEST` (42) | Kafka's text. Tested before the topic lookup |
 | Duplicate configuration name, null value, or unknown operation on `IncrementalAlterConfigs` | `INVALID_REQUEST` (42) | Texts under "What `IncrementalAlterConfigs` does". Tested before the topic lookup, so a missing topic gets this code too |
 | More than 100 distinct topic names, or for `DescribeConfigs` more than 100 distinct topic names and broker resources together. `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` sets the number | `POLICY_VIOLATION` (44) | Every resource in the request, tested before the bridge-availability test. A broker resource counts each time it appears |
-| A topic name repeated across resources | `INVALID_REQUEST` (42) | Every occurrence of the duplicate, not only the second one. CreateTopics answers a repeated topic name the same way. `IncrementalAlterConfigs` adds Kafka's message, `Each resource must appear at most once.` |
+| A topic name repeated across resources | `INVALID_REQUEST` (42) | Every occurrence of the duplicate, not only the second one. Tested before the authorization. CreateTopics answers a repeated topic name the same way. `IncrementalAlterConfigs` adds Kafka's message, `Each resource must appear at most once.` |
 | A `DescribeConfigs` response larger than `IGGY_KAFKA_MAX_FRAME_SIZE` | `POLICY_VIOLATION` (44) | The resources whose results do not fit. The results are kept in request order while they fit, and every later resource gets this code. The gateway warns |
 | More than 4096 array elements in one request: resources, configuration entries and keys together | `INVALID_REQUEST` (42) | One error for the whole request, before it is read. With one entry per topic, an alter request reaches 2048 topics. No variable raises the number. The gateway warns |
 
