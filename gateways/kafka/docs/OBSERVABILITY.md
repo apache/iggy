@@ -105,8 +105,8 @@ wait see the records of other writers at a probe round, which probes the topics 
 another. For a Fetch of at most 100 topics, that is within about 200 ms plus the time of two
 rounds: the rest of the round that missed the write, and the next one. Each further 100 topics add
 about 100 ms and the time of one more round. In a cluster, a probe can miss a new record for about a
-second, and the Fetch then returns it at the end of its wait. See the Fetch limits in the
-[README](../README.md).
+second. The Fetch then returns it at the end of its wait, if its byte and time limits leave room for
+the partition. See the Fetch limits in the [README](../README.md).
 
 A send is in doubt in two cases. Its answer did not come back by the deadline, or the connection
 broke during the send. The client gets `REQUEST_TIMED_OUT` (7) and retries. The
