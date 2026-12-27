@@ -157,6 +157,7 @@ struct ExistingLog {
     log_key: String,
     take_first_piece: bool,
     refusals: Cell<usize>,
+    unreadable_index: Option<String>,
 }
 
 impl ObjectStore for ExistingLog {
@@ -190,6 +191,9 @@ impl ObjectStore for ExistingLog {
     }
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+        if self.unreadable_index.as_deref() == Some(key) {
+            return Err(ObjectStoreError::Auth("index HEAD returned 403".to_owned()));
+        }
         self.inner.head(key).await
     }
 
@@ -222,6 +226,7 @@ async fn given_an_early_log_precondition_failure_when_repairing_a_hint_should_ch
                 log_key: key(0, SegmentObject::Log),
                 take_first_piece,
                 refusals: Cell::new(0),
+                unreadable_index: None,
             })
             .with_pace(pace.clone());
             let store = uploader.executor().store();
@@ -264,4 +269,39 @@ async fn given_an_early_log_precondition_failure_when_repairing_a_hint_should_ch
             );
         }
     }
+}
+
+#[compio::test]
+async fn given_a_forbidden_index_head_when_uploading_should_create_only_if_absent() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let next = partition.next_segment_upload().unwrap();
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let store = ExistingLog {
+        inner: MemoryStore::new(),
+        log_key: key(next.record.start_offset, SegmentObject::Log),
+        take_first_piece: false,
+        refusals: Cell::new(0),
+        unreadable_index: Some(index_key.clone()),
+    };
+    upload(&store.inner, &next).await.unwrap();
+    let deleted = store
+        .inner
+        .delete(std::slice::from_ref(&index_key))
+        .await
+        .unwrap();
+    assert!(deleted.failed.is_empty());
+
+    upload_segment(&store, &layout(), &next).await.unwrap();
+    assert_eq!(
+        object(&store.inner, &index_key).await,
+        std::fs::read(&next.index_path).unwrap()
+    );
+
+    let before = store.inner.head(&index_key).await.unwrap();
+    let error = upload_segment(&store, &layout(), &next).await.unwrap_err();
+    assert!(
+        matches!(error, UploadError::Store(ObjectStoreError::Contended { key }) if key == index_key)
+    );
+    assert_eq!(store.inner.head(&index_key).await.unwrap(), before);
 }

@@ -398,7 +398,11 @@ async fn store_with_index<S: ObjectStore>(
             None
         }
         Ok(held) => Some(PutMode::IfMatch(held.etag)),
-        Err(ObjectStoreError::NotFound { .. }) => Some(PutMode::IfAbsent),
+        // S3 can hide a missing key behind 403 without ListBucket permission.
+        // Conditional creation still protects an existing, unreadable index.
+        Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::Auth(_)) => {
+            Some(PutMode::IfAbsent)
+        }
         Err(error) => return Err(UploadError::Store(error)),
     };
     if let Some(mode) = mode {
