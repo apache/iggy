@@ -152,7 +152,4 @@ type FetchMessagesSection struct {
 	// an empty section.
 	NextOffset uint64
 	Records    []byte
-	// Compression is the message compression of the client that fetched the
-	// section, which the decode of Records undoes.
-	Compression IggyMessageCompression
 }
