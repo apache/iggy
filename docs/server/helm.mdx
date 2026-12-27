@@ -53,6 +53,7 @@ In another terminal, run `curl http://localhost:3000/ping`. The default credenti
 | `server.advertisedAddress` | Address clients use to reconnect to a standalone server. Defaults to the in-cluster Service name. For a LoadBalancer, set this to a host your external clients can reach. |
 | `server.ports` | HTTP 3000, TCP 8090, QUIC 8080/UDP and WebSocket 8092. |
 | `ui.enabled` | Run the Web UI as a separate Deployment and Service on port 3050. Enabled by default. |
+| `ui.env` | Extra environment variables of the Web UI, as a list of `name` and `value`. On master, set `PUBLIC_IGGY_METRICS_PATH` and `PUBLIC_IGGY_METRICS_ENABLED` here when `[http.metrics]` of the server differs from its defaults. See [Metrics page](/docs/web_ui/start#metrics-page). |
 | `server.serviceMonitor.enabled` | Enable [Prometheus scraping](/docs/server/monitoring). Set `server.serviceMonitor.authorization.credentials.name` to the bearer token Secret and `server.serviceMonitor.authorization.credentials.key` to its token key. |
 
 Run `helm show values ./helm/charts/iggy` to list the available values. To supply your own values, add `-f my-values.yaml` to the install command.
