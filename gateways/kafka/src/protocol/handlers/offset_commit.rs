@@ -26,11 +26,12 @@
 //! holds nothing of. Only the log tells a gateway that it lost the group, so one that did changes
 //! nothing in Iggy.
 //!
-//! Each store in Iggy names the incarnation of the partition, so Iggy refuses an offset that came
-//! for an older topic of that name. The gateway reads a topic from Iggy at its first commit and
+//! Each store in Iggy names the incarnation of the partition that the gateway read, so Iggy refuses
+//! it once the topic was created again. The gateway reads a topic from Iggy at its first commit and
 //! after such a refusal, and checks later commits against what it read, as Kafka checks a commit
-//! against its metadata. Each logged offset names the incarnation of its topic, so a late deletion
-//! of an older topic leaves it.
+//! against its metadata. The request names no topic id, so an offset of the older topic goes to the
+//! new one when the gateway reads only that. Each logged offset names the incarnation of its topic,
+//! so a late deletion of an older topic leaves it.
 //!
 //! A principal commits only to topics it may read in Iggy (`commit_access`), checked against the
 //! change log's ids before any store. Elsewhere the partition gets `GROUP_AUTHORIZATION_FAILED`

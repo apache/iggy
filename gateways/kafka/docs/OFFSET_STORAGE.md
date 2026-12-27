@@ -42,15 +42,17 @@ leaves it behind.
   and the next commit creates it again. In a cluster, the node that holds the partition can learn of
   the new group a moment later. So the second store names the metadata that the node must have, and
   Iggy takes the store only then.
-- A commit counts only for the topic that it came for. At the first commit for a topic, the gateway
-  reads the topic from Iggy, with the incarnation of each partition: a number that Iggy never gives
-  to a partition again. Each store names it, and Iggy refuses the store for any other. So if the
-  topic is deleted and created again while a commit is on its way, the commit answers 14, and its
-  offset does not land on the new topic. After a 14, the client sends the offset again, and that
-  retry counts for the new topic: the gateway reads that one and stores the offset there.
-  OffsetCommit v2 to v9 names a topic without its id, so the gateway cannot tell that the offset is
-  from the older topic. The Iggy group that such a commit creates can stay on the new topic without
-  an offset.
+- A store counts only for the topic that the gateway read. At the first commit for a topic, the
+  gateway reads the topic from Iggy, with the incarnation of each partition: a number that Iggy
+  never gives to a partition again. The store names it, and Iggy refuses the store for any other. So
+  if the topic is deleted and created again between that read and the store, the commit answers 14,
+  and its offset does not land on the new topic. The Iggy group that such a commit creates can stay
+  there without an offset.
+- This does not protect a commit for which the gateway reads the topic only after it was created
+  again. The gateway then stores the offset on the new topic and answers 0. That can happen at its
+  first commit for the topic, and at each commit that makes it read the topic again. So the retry
+  after a 14 counts for the new topic too. OffsetCommit v2 to v9 names a topic without its id, so
+  the gateway cannot tell that the offset is from the older topic.
 - The gateway checks later commits against what it read, as Kafka checks a commit against its
   metadata. It reads the topic again when Iggy's change log shows another one or more partitions,
   when a commit names a partition that it does not know, and after Iggy refused a store.
