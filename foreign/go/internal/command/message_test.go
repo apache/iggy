@@ -21,18 +21,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"math"
-	"math/rand/v2"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/google/uuid"
-	"github.com/klauspost/compress/s2"
 )
 
 func TestSerialize_TcpFetchMessagesRequest(t *testing.T) {
@@ -175,7 +171,6 @@ func TestSerialize_SendMessagesMatchesTheGoldenVector(t *testing.T) {
 				UserHeaders: []byte("user-header-bytes"),
 			},
 		},
-		Compression: iggcon.MESSAGE_COMPRESSION_NONE,
 	}
 
 	serialized, err := request.MarshalBinary()
@@ -217,7 +212,6 @@ func TestSerialize_SendMessagesChecksumsTheFramesBehindUserHeaders(t *testing.T)
 			TopicId:      topicId,
 			Partitioning: iggcon.None(),
 			Messages:     messages,
-			Compression:  iggcon.MESSAGE_COMPRESSION_NONE,
 		}
 
 		serialized, err := request.MarshalBinary()
@@ -260,7 +254,6 @@ func TestSerialize_SendMessagesRequest(t *testing.T) {
 		Messages: []iggcon.IggyMessage{
 			message1,
 		},
-		Compression: iggcon.MESSAGE_COMPRESSION_NONE,
 	}
 
 	// Serialize the request
@@ -346,7 +339,6 @@ func TestSerialize_SendMessagesMintsAZeroMessageId(t *testing.T) {
 		TopicId:      topicId,
 		Partitioning: iggcon.PartitionId(0),
 		Messages:     []iggcon.IggyMessage{message},
-		Compression:  iggcon.MESSAGE_COMPRESSION_NONE,
 	}
 
 	serialized, err := request.MarshalBinary()
@@ -388,7 +380,6 @@ func TestSerialize_SendMessagesRejectsATimestampDeltaPastU32(t *testing.T) {
 				Payload: []byte("late"),
 			},
 		},
-		Compression: iggcon.MESSAGE_COMPRESSION_NONE,
 	}
 
 	if _, err := request.MarshalBinary(); err == nil {
@@ -410,7 +401,6 @@ func sharedPayloadBatch() SendMessages {
 		TopicId:      topicId,
 		Partitioning: iggcon.PartitionId(0),
 		Messages:     messages,
-		Compression:  iggcon.MESSAGE_COMPRESSION_NONE,
 	}
 }
 
@@ -446,94 +436,6 @@ func TestSerialize_SendMessagesRejectsABatchLongerThanASlice(t *testing.T) {
 	}
 }
 
-func TestSerialize_SendMessagesCompressesThePayloadCoherently(t *testing.T) {
-	// A compressible payload.
-	payload := bytes.Repeat([]byte("abcdefgh"), 32)
-	message, err := iggcon.NewIggyMessage(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	streamId, _ := iggcon.NewIdentifier(uint32(1))
-	topicId, _ := iggcon.NewIdentifier(uint32(1))
-	request := SendMessages{
-		StreamId:     streamId,
-		TopicId:      topicId,
-		Partitioning: iggcon.PartitionId(0),
-		Messages:     []iggcon.IggyMessage{message},
-		Compression:  iggcon.MESSAGE_COMPRESSION_S2,
-	}
-
-	serialized, err := request.MarshalBinary()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	compressed := request.Messages[0]
-	if got := int(compressed.Header.PayloadLength); got != len(compressed.Payload) {
-		t.Fatalf("header claims %d payload bytes, the slice holds %d: the wire would mis-frame",
-			got, len(compressed.Payload))
-	}
-	if len(compressed.Payload) >= len(payload) {
-		t.Fatalf("the payload did not compress: %d >= %d", len(compressed.Payload), len(payload))
-	}
-
-	// The frame must be sized by the compressed length: header, then exactly
-	// PayloadLength payload bytes, and nothing after.
-	frameStart := len(serialized) - int(compressed.Header.PayloadLength) - batch.MessageHeaderSize
-	frame, err := batch.DecodeMessageHeader(serialized[frameStart:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if frame.PayloadLength != compressed.Header.PayloadLength {
-		t.Fatalf("wire frame claims %d, in-memory header %d",
-			frame.PayloadLength, compressed.Header.PayloadLength)
-	}
-
-	decoded, err := s2.Decode(nil, serialized[frameStart+batch.MessageHeaderSize:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(decoded, payload) {
-		t.Fatal("the compressed payload does not round-trip")
-	}
-}
-
-// The poll decoder decompresses every payload that is not empty, so the
-// encoder must compress each of them, however short.
-func TestSerialize_SendMessagesCompressesEveryNonemptyPayload(t *testing.T) {
-	streamId, _ := iggcon.NewIdentifier(uint32(1))
-	topicId, _ := iggcon.NewIdentifier(uint32(1))
-	for _, compression := range []iggcon.IggyMessageCompression{
-		iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST,
-	} {
-		for length := range 34 {
-			payload := bytes.Repeat([]byte{0xa5}, length)
-			request := SendMessages{
-				StreamId:     streamId,
-				TopicId:      topicId,
-				Partitioning: iggcon.PartitionId(0),
-				Messages:     []iggcon.IggyMessage{{Payload: payload}},
-				Compression:  compression,
-			}
-			if _, err := request.MarshalBinary(); err != nil {
-				t.Fatal(err)
-			}
-			sent := request.Messages[0].Payload
-			if length == 0 {
-				if len(sent) != 0 {
-					t.Fatalf("%s: an empty payload was sent as %d bytes", compression, len(sent))
-				}
-				continue
-			}
-			decoded, err := s2.Decode(nil, sent)
-			if err != nil || !bytes.Equal(decoded, payload) {
-				t.Fatalf("%s: a payload of %d bytes decodes to %x, %v", compression, length, decoded, err)
-			}
-		}
-	}
-}
-
-// TestSerialize_SendMessagesAllocatesNothingIntoAReusedBuffer pins the encoder's promise: a buffer that has held a request has room for the next one and for the scratch its batch checksum is hashed in
 func TestSerialize_SendMessagesAllocatesNothingIntoAReusedBuffer(t *testing.T) {
 	numericId, _ := iggcon.NewIdentifier(uint32(1))
 	namedId, _ := iggcon.NewIdentifier("test_stream_id")
@@ -660,60 +562,25 @@ func generateTestMessage(t *testing.T, payload string) iggcon.IggyMessage {
 }
 
 // A caller can send the same batch again after a failed send. Both requests
-// must carry the payload compressed once, under the same message id.
-func TestSerialize_SendMessagesCompressesACopyOfTheBatch(t *testing.T) {
+// must carry the message under the same id.
+func TestSerialize_SendMessagesKeepsTheMintedIdForASecondSend(t *testing.T) {
 	streamId, _ := iggcon.NewIdentifier(uint32(1))
 	topicId, _ := iggcon.NewIdentifier(uint32(1))
-	for _, payload := range [][]byte{bytes.Repeat([]byte{0xa5}, 28), bytes.Repeat([]byte("abcdefgh"), 32)} {
-		messages := []iggcon.IggyMessage{{Payload: bytes.Clone(payload)}}
-		var ids []iggcon.MessageID
-		for range 2 {
-			request := SendMessages{
-				StreamId:     streamId,
-				TopicId:      topicId,
-				Partitioning: iggcon.PartitionId(0),
-				Messages:     messages,
-				Compression:  iggcon.MESSAGE_COMPRESSION_S2,
-			}
-			if _, err := request.MarshalBinary(); err != nil {
-				t.Fatal(err)
-			}
-			decoded, err := s2.Decode(nil, request.Messages[0].Payload)
-			if err != nil || !bytes.Equal(decoded, payload) {
-				t.Fatalf("the payload decodes to %x, %v; want %x", decoded, err, payload)
-			}
-			if !bytes.Equal(messages[0].Payload, payload) {
-				t.Fatalf("the caller's payload became %x, want %x", messages[0].Payload, payload)
-			}
-			ids = append(ids, request.Messages[0].Header.Id)
-		}
-		if ids[0] != ids[1] || ids[0] == (iggcon.MessageID{}) {
-			t.Fatalf("the two sends carry the ids %x and %x", ids[0], ids[1])
-		}
-	}
-}
-
-// S2 makes a payload of random bytes longer, so one at the limit ends up above it.
-func TestSerialize_SendMessagesRefusesAPayloadThatCompressionMakesTooBig(t *testing.T) {
-	payload := make([]byte, iggcon.MaxPayloadSize)
-	_, _ = rand.NewChaCha8([32]byte{1}).Read(payload)
-	for _, test := range []struct {
-		name        string
-		compression iggcon.IggyMessageCompression
-		want        error
-	}{
-		{"without compression", iggcon.MESSAGE_COMPRESSION_NONE, nil},
-		{"with compression", iggcon.MESSAGE_COMPRESSION_S2, ierror.ErrTooBigMessagePayload},
-	} {
+	messages := []iggcon.IggyMessage{{Payload: []byte("payload")}}
+	var ids []iggcon.MessageID
+	for range 2 {
 		request := SendMessages{
+			StreamId:     streamId,
+			TopicId:      topicId,
 			Partitioning: iggcon.PartitionId(0),
-			Messages:     []iggcon.IggyMessage{{Payload: payload}},
-			Compression:  test.compression,
+			Messages:     messages,
 		}
-		request.StreamId, _ = iggcon.NewIdentifier(uint32(1))
-		request.TopicId, _ = iggcon.NewIdentifier(uint32(1))
-		if _, err := request.MarshalBinary(); !errors.Is(err, test.want) {
-			t.Fatalf("%s: %v, want %v", test.name, err, test.want)
+		if _, err := request.MarshalBinary(); err != nil {
+			t.Fatal(err)
 		}
+		ids = append(ids, request.Messages[0].Header.Id)
+	}
+	if ids[0] != ids[1] || ids[0] == (iggcon.MessageID{}) {
+		t.Fatalf("the two sends carry the ids %x and %x", ids[0], ids[1])
 	}
 }
