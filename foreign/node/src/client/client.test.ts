@@ -62,6 +62,8 @@ const startServer = async (reply = true) => {
   };
 };
 
+const LIFECYCLE = ['connecting', 'connected', 'connectionError'];
+
 const clientConfig = (server: Server): ClientConfig => ({
   transport: 'TCP',
   options: { host: '127.0.0.1', port: (server.address() as AddressInfo).port },
@@ -326,13 +328,106 @@ describe('Client lifecycle events', () => {
     try {
       const request = assert.rejects(client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0)), /client destroyed/);
       await client.destroy();
-      release();
       await request;
+      release();
       await late.ended;
       await client.destroy();
       assert.equal(accepted, 0);
     } finally {
       late.destroy();
+      await server.close();
+    }
+  });
+
+  it('fails a call made after destruction without invoking the provider', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const other = new CommandResponseStream(config);
+    let calls = 0;
+    try {
+      await other.connect();
+      await client.destroy();
+      client.clientProvider = async () => { calls += 1; return other; };
+      await assert.rejects(client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0)), /client destroyed/);
+      assert.equal(calls, 0);
+      assert.equal((other.getReadStream() as Socket).destroyed, false);
+    } finally {
+      other.destroy();
+      await server.close();
+    }
+  });
+
+  it('forwards the events of a wrapper around the original stream once', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const wrapper = new Proxy(await client.clientProvider(), {});
+    const events = record(client);
+    try {
+      client.clientProvider = async () => wrapper;
+      await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
+      await client.destroy();
+      assert.deepEqual(events, ['connecting', 'connected', 'end']);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('keeps a saved provider usable after it is replaced and restored', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const replacement = new CommandResponseStream(config);
+    try {
+      const saved = client.clientProvider;
+      client.clientProvider = async () => replacement;
+      client.clientProvider = saved;
+      await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
+      await client.destroy();
+    } finally {
+      replacement.destroy();
+      await server.close();
+    }
+  });
+
+  it('detaches the forwarders of a replacement that closed and ignores it when it is returned again', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const replacement = new CommandResponseStream(config);
+    const listeners = () => LIFECYCLE.map((event) => replacement.listenerCount(event));
+    const untracked = listeners();
+    try {
+      client.clientProvider = async () => replacement;
+      await client.connect();
+      assert.notDeepEqual(listeners(), untracked);
+      replacement.destroy();
+      await replacement.ended;
+      await nextTick();
+      assert.deepEqual(listeners(), untracked);
+      await client.clientProvider();
+      assert.deepEqual(listeners(), untracked);
+    } finally {
+      await client.destroy();
+      await server.close();
+    }
+  });
+
+  it('does not report the cancellation of a connect() that disconnect() follows in the same turn', async () => {
+    const server = await startServer();
+    let accepted = 0;
+    server.server.on('connection', () => { accepted += 1; });
+    const client = new Client(clientConfig(server.server));
+    const events = record(client);
+    try {
+      const connecting = client.connect();
+      client.disconnect();
+      await connecting.catch(() => undefined);
+      await nextTick();
+      assert.deepEqual(events, []);
+      assert.equal(accepted, 0);
+    } finally {
+      await client.destroy();
       await server.close();
     }
   });
@@ -712,9 +807,10 @@ describe('Client lifecycle events', () => {
       client.off('connected', removed);
       client.once('connected', removed);
       client.removeListener('connected', removed);
-      const counts = Object.fromEntries(
-        ['connecting', 'connected', 'connectionError', 'end'].map((name) => [name, client['events'].listenerCount(name)])
-      );
+      const emitters = [client['events'], client['providerState'].lifecycle, client['ends']];
+      const count = (name: string) => emitters.map((emitter) => emitter.listenerCount(name));
+      const names = ['connecting', 'connected', 'connectionError', 'end'];
+      const counts = Object.fromEntries(names.map((name) => [name, count(name)]));
       for (let replacement = 0; replacement < 3; replacement += 1) {
         const socket = client['events'].getReadStream() as Socket;
         const closed = once(socket, 'close');
@@ -723,8 +819,7 @@ describe('Client lifecycle events', () => {
         await client.system.ping();
       }
       assert.deepEqual(calls, { kept: 4, once: 1, removed: 1 });
-      for (const [name, count] of Object.entries(counts))
-        assert.equal(client['events'].listenerCount(name), count);
+      for (const name of names) assert.deepEqual(count(name), counts[name]);
     } finally {
       await client.destroy();
       await server.close();
@@ -752,7 +847,7 @@ describe('Client lifecycle events', () => {
       client.off('error', listener);
       client['events'].emit('connectionError', new Error('fifth'));
       assert.equal(calls, 3, 'off removes only the latest duplicate registration');
-      assert.equal(client['events'].listenerCount('connectionError'), 0);
+      assert.equal(client['providerState'].lifecycle.listenerCount('connectionError'), 0);
     } finally {
       await client.destroy();
     }
@@ -828,8 +923,8 @@ describe('Client lifecycle events', () => {
       const connected = once(client as unknown as EventEmitter, 'connected');
       await client.system.ping();
       await connected;
-      assert.equal(client['events'].listenerCount('connected'), 0);
-      assert.equal(client['events'].listenerCount('connectionError'), 0);
+      assert.equal(client['providerState'].lifecycle.listenerCount('connected'), 0);
+      assert.equal(client['providerState'].lifecycle.listenerCount('connectionError'), 0);
     } finally {
       await client.destroy();
       await server.close();

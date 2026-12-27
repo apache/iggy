@@ -1393,6 +1393,8 @@ export class CommandResponseStream extends EventEmitter {
         // A synchronous custom lookup runs inside the first dial. Waiting a tick lets
         // `bootstrapPromise` exist by then, so a call made from the lookup shares this dial.
         await Promise.resolve();
+        // A disconnect in the same turn must not leave a new link to report its cancellation.
+        ownerSignal.throwIfAborted();
         const endpoints = [...new Map([this.configuredEndpoint, ...this.knownEndpoints].map((endpoint) => [endpointKey(endpoint), endpoint])).values()];
         const reconnect = this.options.reconnect ?? { enabled: true, interval: 5_000, maxRetries: 12 };
         let dialed = false;
