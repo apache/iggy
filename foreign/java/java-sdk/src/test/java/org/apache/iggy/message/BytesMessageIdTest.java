@@ -46,6 +46,24 @@ class BytesMessageIdTest {
     }
 
     @Test
+    void toBytesReturnsLittleEndianBytesWithoutChangingId() {
+        var bytes = new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127};
+        var messageId = new BytesMessageId(bytes);
+
+        var result = messageId.toBytes();
+
+        try {
+            var expected = new byte[16];
+            expected[0] = 127;
+            assertThat(result.array()).containsExactly(expected);
+            assertThat(messageId.toBigInteger()).isEqualTo(BigInteger.valueOf(127));
+            assertThat(bytes[15]).isEqualTo((byte) 127);
+        } finally {
+            result.release();
+        }
+    }
+
+    @Test
     void toBytesReturnsTheIdLittleEndian() {
         var messageId = new BytesMessageId(new byte[] {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127});
 
