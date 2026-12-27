@@ -907,6 +907,12 @@ pub struct RetiredSegment {
 /// The segments whose objects wait for their delete, by first offset.
 #[derive(Debug, Default)]
 pub struct RetiredSegments {
+    // Most partitions have no retired objects. Allocate the queue on first use.
+    queue: Option<Box<RetiredQueue>>,
+}
+
+#[derive(Debug, Default)]
+struct RetiredQueue {
     by_start: BTreeMap<u64, RetiredSegment>,
     /// Unlinks whose durability the store has not confirmed, by segment start.
     retry_etags: BTreeMap<u64, (SegmentObject, String)>,
@@ -921,20 +927,28 @@ impl RetiredSegments {
     /// first one.
     pub fn retire(&mut self, start_offset: u64, end_offset: u64, retired_at: IggyTimestamp) {
         let retired_at = retired_at.as_micros();
-        let retired = self.by_start.entry(start_offset).or_insert(RetiredSegment {
-            end_offset,
-            retired_at,
-        });
+        let queue = self.queue.get_or_insert_with(Box::default);
+        let retired = queue
+            .by_start
+            .entry(start_offset)
+            .or_insert(RetiredSegment {
+                end_offset,
+                retired_at,
+            });
         retired.end_offset = retired.end_offset.max(end_offset);
         retired.retired_at = retired.retired_at.max(retired_at);
     }
 
     /// Record the range seen in the store without restarting an existing grace period.
     pub fn observe_range(&mut self, start_offset: u64, end_offset: u64, retired_at: IggyTimestamp) {
-        let retired = self.by_start.entry(start_offset).or_insert(RetiredSegment {
-            end_offset,
-            retired_at: retired_at.as_micros(),
-        });
+        let queue = self.queue.get_or_insert_with(Box::default);
+        let retired = queue
+            .by_start
+            .entry(start_offset)
+            .or_insert(RetiredSegment {
+                end_offset,
+                retired_at: retired_at.as_micros(),
+            });
         retired.end_offset = retired.end_offset.max(end_offset);
     }
 
@@ -947,10 +961,14 @@ impl RetiredSegments {
         bound: u64,
         is_segment_start: impl Fn(u64) -> bool,
     ) -> Vec<(u64, RetiredSegment)> {
+        let Some(queue) = &self.queue else {
+            return Vec::new();
+        };
         let grace = u64::try_from(RETIRED_OBJECT_GRACE.as_micros()).unwrap_or(u64::MAX);
-        self.by_start
-            .range(self.next_start..)
-            .chain(self.by_start.range(..self.next_start))
+        queue
+            .by_start
+            .range(queue.next_start..)
+            .chain(queue.by_start.range(..queue.next_start))
             .filter(|(start_offset, retired)| {
                 now.as_micros() >= retired.retired_at.saturating_add(grace)
                     && retired.end_offset <= bound
@@ -963,7 +981,7 @@ impl RetiredSegments {
 
     /// The last unconfirmed conditional delete for this start.
     pub fn retry_etag(&self, start: u64) -> Option<&(SegmentObject, String)> {
-        self.retry_etags.get(&start)
+        self.queue.as_ref()?.retry_etags.get(&start)
     }
 
     /// Forget the segments of `sent` that a delete removed. A segment in
@@ -974,36 +992,45 @@ impl RetiredSegments {
         sent: &[(u64, RetiredSegment)],
         mut failed: BTreeMap<u64, Option<(SegmentObject, String)>>,
     ) {
+        let Some(queue) = &mut self.queue else {
+            return;
+        };
         if let Some((last, _)) = sent.last() {
-            self.next_start = last.wrapping_add(1);
+            queue.next_start = last.wrapping_add(1);
         }
         for (start_offset, retired) in sent {
             match failed.remove(start_offset) {
                 Some(Some(retry)) => {
-                    drop(self.retry_etags.insert(*start_offset, retry));
+                    drop(queue.retry_etags.insert(*start_offset, retry));
                 }
                 Some(None) => {}
                 None => {
-                    drop(self.retry_etags.remove(start_offset));
-                    if self.by_start.get(start_offset) == Some(retired) {
-                        let _: Option<RetiredSegment> = self.by_start.remove(start_offset);
+                    drop(queue.retry_etags.remove(start_offset));
+                    if queue.by_start.get(start_offset) == Some(retired) {
+                        let _: Option<RetiredSegment> = queue.by_start.remove(start_offset);
                     }
                 }
             }
         }
+        if queue.by_start.is_empty() {
+            self.queue = None;
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.by_start.len()
+        self.queue.as_ref().map_or(0, |queue| queue.by_start.len())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.by_start.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.queue.is_none()
     }
 
     #[cfg(test)]
     pub fn start_offsets(&self) -> Vec<u64> {
-        self.by_start.keys().copied().collect()
+        self.queue
+            .iter()
+            .flat_map(|queue| queue.by_start.keys().copied())
+            .collect()
     }
 }
 
