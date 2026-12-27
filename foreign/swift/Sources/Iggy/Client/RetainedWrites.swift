@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import Atomics
 import NIOConcurrencyHelpers
 
 /// The lanes of the replicated writes, as the operation lanes of the Rust
@@ -53,6 +54,9 @@ final class RetainedWrites: Sendable {
         let lane: Lane
         /// What the write holds of the capacity until it leaves the client.
         let reservation: Reservation
+        /// Partition route for a cluster send, so resolution replays it to the
+        /// current partition primary instead of the coordinator.
+        var route: PollRouter.RouteKey? = nil
     }
 
     /// The place of one write among the pending writes: one operation and
@@ -81,6 +85,7 @@ final class RetainedWrites: Sendable {
     private let state = NIOLockedValueBox(State())
     private let maxBytes: Int
     private let operations: AsyncSemaphore
+    var hasWaitingOperations: Bool { operations.hasWaiters }
     private let bytes: AsyncSemaphore
 
     init(limits: PendingOperationsOptions = PendingOperationsOptions()) {
@@ -363,14 +368,14 @@ final class RetainedWrites: Sendable {
 /// The body of a replicated write and its size. Encoding a batch copies and
 /// hashes every message, so a send encodes it only once its lane admits it.
 enum WriteBody: Sendable {
-    case encoded([UInt8])
-    case deferred(size: Int, encode: @Sendable () throws -> [UInt8])
+    case encoded([UInt8], producerClosed: ManagedAtomic<Bool>? = nil)
+    case deferred(size: Int, producerClosed: ManagedAtomic<Bool>? = nil, encode: @Sendable () throws -> [UInt8])
 
     /// A body that `encode` makes when a lane first admits it. A send that
     /// starts over in another lane sends the same bytes.
-    static func encodedOnce(size: Int, _ encode: @escaping @Sendable () throws -> [UInt8]) -> WriteBody {
+    static func encodedOnce(size: Int, producerClosed: ManagedAtomic<Bool>? = nil, _ encode: @escaping @Sendable () throws -> [UInt8]) -> WriteBody {
         let encoded = NIOLockedValueBox<[UInt8]?>(nil)
-        return .deferred(size: size) {
+        return .deferred(size: size, producerClosed: producerClosed) {
             if let bytes = encoded.withLockedValue({ $0 }) {
                 return bytes
             }
@@ -382,15 +387,21 @@ enum WriteBody: Sendable {
 
     var size: Int {
         switch self {
-        case .encoded(let bytes): bytes.count
-        case .deferred(let size, _): size
+        case .encoded(let bytes, _): bytes.count
+        case .deferred(let size, _, _): size
+        }
+    }
+
+    var producerClosed: ManagedAtomic<Bool>? {
+        switch self {
+        case .encoded(_, let closed), .deferred(_, let closed, _): closed
         }
     }
 
     func bytes() throws -> [UInt8] {
         switch self {
-        case .encoded(let bytes): bytes
-        case .deferred(_, let encode): try encode()
+        case .encoded(let bytes, _): bytes
+        case .deferred(_, _, let encode): try encode()
         }
     }
 }

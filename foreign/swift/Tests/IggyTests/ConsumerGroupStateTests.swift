@@ -22,6 +22,19 @@ import Testing
 /// A port of the tests of `ConsumerGroupClientState` in `core/common`.
 @Suite("Consumer group state")
 struct ConsumerGroupStateTests {
+    @Test func aStaleTopicDropsItsAliasesAndKeepsUnrelatedCounts() {
+        let state = ConsumerGroupState()
+        let alias = ConsumerGroupState.TopicKey(stream: "stream", topic: "orders")
+        let unrelated = ConsumerGroupState.TopicKey(stream: 5, topic: 2)
+        state.setTopicPartitions(topic, partitions: Self.partitions(2))
+        state.setTopicPartitions(alias, partitions: Self.partitions(2))
+        state.setTopicPartitions(unrelated, partitions: Self.partitions(3))
+        state.invalidateTopic(topic)
+        #expect(state.partitionCount(topic) == nil)
+        #expect(state.partitionCount(alias) == nil)
+        #expect(state.partitionCount(unrelated) == 3)
+    }
+
     private let group = ConsumerGroupState.GroupKey(stream: 1, topic: 2, group: 3)
     private let topic = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
 
@@ -93,6 +106,23 @@ struct ConsumerGroupStateTests {
         #expect(state.isRegistered(group))
         state.deregisterGroup(group)
         #expect(!state.isRegistered(group))
+    }
+
+    @Test func aSharedRefreshKeepsItsResultWhenDiscoveryIsInvalidated() async throws {
+        let state = ConsumerGroupState()
+        let key = topic
+        let now = ContinuousClock.now
+        state.setTopicPartitions(key, partitions: Self.partitions(2), now: now)
+        #expect(state.partitionCount(key, now: now + .seconds(29)) == 2)
+        #expect(state.partitionCount(key, now: now + .seconds(30)) == nil)
+        let count = try await state.withTopicRefresh(key, lineage: 1) {
+            let partitions = Self.partitions(4)
+            state.setTopicPartitions(key, partitions: partitions)
+            state.invalidateTopicDiscovery()
+            return UInt32(partitions.count)
+        }
+        #expect(count == 4)
+        #expect(state.partitionCount(key) == nil)
     }
 
     @Test func aSessionResetDropsMembershipAndKeepsTopicState() {

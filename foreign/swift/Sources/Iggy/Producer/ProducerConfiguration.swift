@@ -228,6 +228,7 @@ public struct ProducerConfiguration: Sendable {
     /// hold, durations its `IggyDuration` cannot hold, which would also trap
     /// in `Task.sleep`, and a topic it would create with no partitions.
     func validate() throws {
+        try partitioning?.validate()
         if let sendRetryInterval {
             try Self.validate(sendRetryInterval, named: "sendRetryInterval")
         }
@@ -275,6 +276,7 @@ extension BackgroundSendOptions {
 /// The first request of `failed` may have committed, and the server does not
 /// deduplicate a resend. It provably never committed only when `cause` is
 /// ``IggyErrorCode/transientNotAccepted``, ``IggyErrorCode/freeSpaceReserveReached``,
+/// ``IggyErrorCode/laneBlocked``,
 /// ``IggyErrorCode/notConnected``,
 /// ``IggyErrorCode/cannotEstablishConnection``,
 /// ``IggyErrorCode/cannotSendMessagesDueToClientDisconnection``, or

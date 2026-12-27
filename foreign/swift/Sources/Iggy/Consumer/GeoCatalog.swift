@@ -79,6 +79,13 @@ protocol GeoCatalog: Sendable {
     /// session the consumer joins again only while `findTopic` still returns
     /// `found`.
     func openShadow(_ shadow: ShadowStream, topic: String, found: ShadowTopic) async throws -> any GeoLogConsumer
+    /// Interrupts any retry wait inside ``findLocal()`` when the geo consumer
+    /// shuts down before initialization finishes.
+    func cancelInitWait() async
+}
+
+extension GeoCatalog {
+    func cancelInitWait() async {}
 }
 
 struct ClientGeoCatalog: GeoCatalog {
@@ -90,6 +97,10 @@ struct ClientGeoCatalog: GeoCatalog {
         let (stream, topic) = try await local.waitForStreamAndTopic()
         return LocalGeoTopic(
             names: GeoTopicNames(stream: stream.name, topic: topic.name), shadowOrigin: stream.shadowOrigin, isGeo: topic.topicType == .geo)
+    }
+
+    func cancelInitWait() async {
+        await local.cancelInitWait()
     }
 
     /// `findLocal` found the stream and the topic just before.

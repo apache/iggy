@@ -1,0 +1,606 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+import Foundation
+import Logging
+import Testing
+
+@testable import Iggy
+
+@Suite("Partition reader ownership, commits and seeks", .serialized, .timeLimit(.minutes(1)))
+struct PartitionReaderOwnershipTests {
+    @Test func aFailedOffsetLookupKeepsStaleMessagesQueued() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        let refuse = Locked(false)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.getConsumerOffset.rawValue, refuse.exchange(false) {
+                return .status(IggyErrorCode.deferredPollCapacityExceeded.rawValue)
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual)
+        #expect(try await batches(reader, 1) == [[0, 1]])
+        #expect(await eventually { await requests(server, .fetchMessages).count > 1 })
+        topic.store(7, for: 1)
+        try await changeSession(of: client, topic, owner: 3)
+        refuse.withLock { $0 = true }
+        #expect(try await batches(reader, 1) == [[8, 9]])
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    @Test func cancellationDuringTheOffsetCheckEndsTheRewindRetry() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 7], losesReply: 1)
+        topic.store(4, for: 1)
+        let refused = Locked(false)
+        let lookup = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.storeConsumerOffset.rawValue, !refused.exchange(true) {
+                return .status(IggyErrorCode.consumerGroupPartitionNotOwned.rawValue)
+            }
+            if request.code == CommandCode.getConsumerOffset.rawValue, refused.withLock({ $0 }) {
+                _ = try? await lookup.acquire(1, deadline: .now + .seconds(3))
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .onRead)
+        let pending = Task { try? await reader.next() }
+        #expect(await eventually { topic.stored[1] == 6 })
+        pending.cancel()
+        _ = await pending.value
+        let closing = Task { try await reader.close() }
+        #expect(await eventually { lookup.hasWaiters })
+        closing.cancel()
+        lookup.release(1)
+        await expectCode(.consumerGroupPartitionNotOwned) { try await closing.value }
+        #expect(await requests(server, .storeConsumerOffset).count == 1)
+        await client.shutdown()
+        await server.stop()
+    }
+
+    @Test func aNewSessionPreservesAnExplicitStartWithAnExistingOffset() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        topic.store(7, for: 1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual, start: .first)
+        #expect(try await batches(reader, 1) == [[0, 1]])
+        try await changeSession(of: client, topic, owner: 2)
+        #expect(try await batches(reader, 1) == [[2, 3]])
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    @Test func aGroupReadReportsShutdownWhileOwnershipNeedsVerification() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual)
+        #expect(try await batches(reader, 1) == [[0, 1]])
+        await client.shutdown()
+        #expect(await readError(reader)?.error.code == .clientShutdown)
+        try? await reader.close()
+        await server.stop()
+    }
+
+    @Test func aNewSessionRechecksBufferedGroupMessages() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let consumer = try client.consumerGroup(
+            name: "group", streamID: 1, topicID: 2,
+            configuration: ConsumerConfiguration(
+                pollOptions: PollOptions(count: 2, maxWait: .milliseconds(200), commit: .manual), pollingRetryInterval: readerRetryInterval))
+        try await consumer.initialize()
+        #expect(try await read(consumer, 1) == [0])
+        topic.store(7, for: 1)
+        try await changeSession(of: client, topic, owner: 3)
+        #expect(try await read(consumer, 1) == [8])
+        await consumer.shutdown()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// When a partition moves to another member, advances its stored offset,
+    /// and returns between two assignment checks, committing an earlier
+    /// checkpoint must not rewind the server offset below the other member's
+    /// progress.
+    @Test func anUnseenPartitionBounceDoesNotUndoAnotherMembersCommit() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12], assignment: [1])
+        topic.installOwner(1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual)
+        let first = try #require(try await reader.next())
+        let staleCheckpoint = try #require(first.checkpoint)
+        #expect(staleCheckpoint.offset == 1)
+
+        // Partition bounces A -> B (commits 7) -> A (owner 3) between syncs.
+        topic.installOwner(2)
+        topic.store(7, for: 1)
+        topic.installOwner(3)
+
+        _ = try? await reader.commit(staleCheckpoint)
+        #expect(topic.stored[1] == 7, "the stale commit rewound another member's offset")
+        try await reader.close()
+        #expect(topic.stored[1] == 7)
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// After a session change in which another member advanced the stored
+    /// offset, neither a manual commit of an old checkpoint nor an automatic
+    /// flush on close may move the stored offset back.
+    @Test(arguments: [false, true])
+    func aNewSessionDoesNotUndoAnotherMembersProgress(flushes: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12], assignment: [1])
+        topic.installOwner(1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let reader = try await member(
+            client, commit: flushes ? .auto(AutoCommit(interval: unendingCommitInterval, after: .delivery)) : .manual)
+        let first = try #require(try await reader.next())
+        let staleCheckpoint = try #require(first.checkpoint)
+        #expect(staleCheckpoint.offset == 1)
+
+        // Session ends, another member commits 7, then this client rejoins under owner 3.
+        topic.store(7, for: 1)
+        try await changeSession(of: client, topic, owner: 3)
+
+        if flushes {
+            // Reading again after the session change must resume after 7, not continue at 2 and flush 3.
+            let nextBatch = try #require(try await reader.next())
+            #expect(nextBatch.messages.map(\.offset) == [8, 9], "reader continued from stale offset instead of resuming after 7")
+            try await reader.close()
+            #expect(topic.stored[1] == 9)
+        } else {
+            _ = try? await reader.commit(staleCheckpoint)
+            try await reader.close()
+            #expect(topic.stored[1] == 7, "the stale commit rewound another member's offset after a session change")
+        }
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Under onRead, closing after an unseen partition bounce where another
+    /// member advanced the offset must not rewind the offset to the earlier
+    /// member's delivered position.
+    @Test func anOnReadCloseAfterAnUnseenBounceDoesNotUndoAnotherMembersProgress() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12], assignment: [1])
+        topic.installOwner(1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let consumer = try client.consumerGroup(
+            name: "group", streamID: 1, topicID: 2,
+            configuration: ConsumerConfiguration(
+                pollOptions: PollOptions(count: 4, maxWait: .milliseconds(200), commit: .onRead), pollingRetryInterval: readerRetryInterval))
+        try await consumer.initialize()
+        // Deliver offset 0 while offsets 1..3 stay buffered undelivered (server stored 3).
+        #expect(try await read(consumer, 1) == [0])
+        #expect(topic.stored[1] == 3)
+
+        // Bounce to another member that commits 7 and back to this member under owner 3.
+        topic.installOwner(2)
+        topic.store(7, for: 1)
+        topic.installOwner(3)
+
+        await consumer.shutdown()
+        #expect(topic.stored[1] == 7, "onRead shutdown rewound another member's offset")
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Committing an older checkpoint from an earlier owner generation after a
+    /// newer checkpoint has already been committed under a higher owner
+    /// generation must not move the stored offset backward.
+    @Test func anOldCheckpointDoesNotOverwriteANewerCommitUnderANewerOwner() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12], assignment: [1])
+        topic.installOwner(1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual)
+        let batch1 = try #require(try await reader.next())
+        let staleCheckpoint = try #require(batch1.checkpoint)
+        #expect(staleCheckpoint.offset == 1)
+
+        // Session changes with no external progress. Reader continues and commits offset 9 under owner 2.
+        try await changeSession(of: client, topic, owner: 2)
+        var latest = staleCheckpoint
+        while latest.offset < 9 {
+            let nextBatch = try #require(try await reader.next())
+            latest = try #require(nextBatch.checkpoint)
+        }
+        try await reader.commit(latest)
+        #expect(topic.stored[1] == 9)
+
+        try await reader.commit(staleCheckpoint)
+        #expect(topic.stored[1] == 9, "committing an earlier-owner checkpoint rewound this reader's own newer commit")
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    @Test func aLostSeekDoesNotExplainAnotherMembersHigherOffset() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        await serve(server, topic: topic, script: firstWriteWithUnknownOutcome(topic))
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let reader = try await member(client, commit: .onRead)
+        #expect(try await batches(reader, 2) == [[0, 1], [2, 3]])
+        await expectCode(.transientNotCommitted) {
+            try await reader.seek(partitionID: 1, to: .offset(2))
+        }
+        topic.store(7, for: 1)
+        topic.installOwner(3)
+        try await reader.close()
+        #expect(topic.stored[1] == 7)
+    }
+
+    @Test func aSeekDuringOwnerLookupInvalidatesTheWaitingCommit() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        let hold = Locked(false)
+        let started = AsyncSemaphore(permits: 0)
+        let resume = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.getConsumerOffset.rawValue, hold.exchange(false) {
+                started.release(1)
+                _ = try? await resume.acquire(1)
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let reader = try await member(client, commit: .manual)
+        let old = try #require(try await reader.next()?.checkpoint)
+        try await changeSession(of: client, topic, owner: 2)
+        hold.withLock { $0 = true }
+        let commit = Task { try await reader.commit(old) }
+        try #require(await started.acquire(1, deadline: .now + .seconds(3)))
+        try await reader.seek(partitionID: 1, to: .offset(6))
+        resume.release(1)
+        try await commit.value
+        #expect(await requests(server, .storeConsumerOffset).isEmpty)
+        #expect(topic.stored[1] == nil)
+        try await reader.close()
+    }
+
+    /// A seek before any batch has been delivered must carry the owner
+    /// generation learned by `findStart` instead of owner generation 0.
+    @Test func aSeekBeforeTheFirstDeliveredBatchNamesTheOwnerFromFindStart() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 10], assignment: [1])
+        topic.installOwner(1)
+        topic.store(9, for: 1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .onRead)
+
+        // Start a read so findStart learns the baseline (and owner 1), with no messages past 9.
+        let pending = Task { try? await reader.next() }
+        #expect(await eventually { await requests(server, .fetchMessages).count >= 1 })
+        pending.cancel()
+        _ = await pending.value
+
+        try await reader.seek(partitionID: 1, to: .offset(3))
+        let stores = await requests(server, .storeConsumerOffset)
+        #expect(stores.count == 1)
+        #expect(stores.first?.context.ownerGeneration == 1, "seek before first delivered batch sent ownerGeneration 0 instead of 1")
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// An automatic commit flush that waits while storing an earlier partition
+    /// must re-check whether a later partition's counted checkpoint is still
+    /// of the current generation after acquiring its write lock, so a seek and
+    /// newer commit in the meantime are not overwritten.
+    @Test func aWaitingAutoFlushDoesNotOverwriteANewerSeekCommit() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 15, 2: 15])
+        let holdP1 = Locked(true)
+        let p1Attempted = Locked(false)
+        await serve(server, topic: topic) { request in
+            guard request.code == CommandCode.storeConsumerOffset.rawValue, storedPartition(request) == 1, holdP1.withLock({ $0 }) else {
+                return nil
+            }
+            p1Attempted.withLock { $0 = true }
+            return .status(IggyErrorCode.transientNotAccepted.rawValue)
+        }
+        let client = try await signedInClient(server)
+        let reader = try await standalone(
+            client, partitions: [1, 2], start: .first, count: 2,
+            commit: .auto(AutoCommit(interval: .milliseconds(60), after: .delivery)))
+        var seen: Set<UInt32> = []
+        while seen.count < 2, let batch = try await reader.next() {
+            seen.insert(batch.partitionID)
+        }
+        #expect(await eventually { p1Attempted.withLock { $0 } })
+
+        // Seek partition 2 forward and store offset 10 directly on the server while flushCounted is stuck on partition 1.
+        try await reader.seek(partitionID: 2, to: .offset(10))
+        topic.store(10, for: 2)
+        holdP1.withLock { $0 = false }
+
+        #expect(await eventually { topic.stored[1] == 1 })
+        try await reader.close()
+        #expect(topic.stored[2] == 10, "stale queued auto-commit overwrote partition 2 after seek")
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Overlapping interval and message-count auto-commits must not subtract
+    /// `sinceStore` twice and delay the next message-count flush.
+    @Test func overlappingAutoCommitsDoNotDoubleSubtractTheMessageCounter() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12])
+        let firstStoreInFlight = Locked(false)
+        let releaseFirstStore = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            guard request.code == CommandCode.storeConsumerOffset.rawValue, storedOffset(request) == 3, !firstStoreInFlight.exchange(true) else {
+                return nil
+            }
+            _ = try? await releaseFirstStore.acquire(1)
+            return await topic.reply(to: request)
+        }
+        let client = try await signedInClient(server)
+        let reader = try await standalone(
+            client, start: .first, count: 2,
+            commit: .auto(AutoCommit(interval: unendingCommitInterval, every: .messages(4), after: .delivery)))
+
+        // Read 4 messages -> triggers message-count flush for offset 3, held on server.
+        #expect(try await batches(reader, 2) == [[0, 1], [2, 3]])
+        #expect(await eventually { firstStoreInFlight.withLock { $0 } })
+        let interval = Task { await reader.flushOnTick() }
+        #expect(await eventually { await reader.storesWaiting[1] == 2 })
+        #expect(try await batches(reader, 1) == [[4, 5]])
+        releaseFirstStore.release(1)
+        #expect(await interval.value)
+        #expect(await eventually { await reader.storesWaiting[1] == nil })
+        #expect(topic.stored[1] == 3)
+        #expect(try await batches(reader, 1) == [[6, 7]])
+        #expect(await eventually { topic.stored[1] == 7 })
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A seek whose partition leaves and returns while the seek awaits its
+    /// write must fail with `invalidCommand` and not overwrite the newer
+    /// owner's stored offset or move the reader back.
+    @Test func aSeekWhosePartitionLeavesAndReturnsDuringWriteFailsAndDoesNotMove() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 20, 2: 20], assignment: [1, 2])
+        topic.installOwner(1)
+        let holdStore = Locked(true)
+        let storeAttempted = Locked(false)
+        await serve(server, topic: topic) { request in
+            guard request.code == CommandCode.storeConsumerOffset.rawValue, storedPartition(request) == 1 else {
+                return nil
+            }
+            storeAttempted.withLock { $0 = true }
+            if holdStore.withLock({ $0 }) {
+                return .status(IggyErrorCode.transientNotAccepted.rawValue)
+            }
+            return .ok([])
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .onRead)
+        _ = try await batches(reader, 1)
+
+        let seeking = Task { try await reader.seek(partitionID: 1, to: .offset(5)) }
+        #expect(await eventually { storeAttempted.withLock { $0 } })
+
+        // Partition 1 leaves, another member commits 10, then partition 1 returns.
+        topic.assign([2])
+        client.core.groupState.invalidateAssignment(memberGroupKey)
+        let syncing = Task {
+            while !Task.isCancelled {
+                _ = try? await reader.next()
+            }
+        }
+        #expect(await eventually { await reader.partitions == [2] })
+        topic.store(10, for: 1)
+        topic.assign([1, 2])
+        client.core.groupState.invalidateAssignment(memberGroupKey)
+        #expect(await eventually { await reader.partitions == [1, 2] })
+        syncing.cancel()
+        _ = await syncing.value
+
+        holdStore.withLock { $0 = false }
+        let error = await #expect(throws: IggyError.self) { try await seeking.value }
+        #expect(error?.code == .invalidCommand)
+        try await reader.close()
+        #expect(topic.stored[1] == 10, "a late seek reply moved the reader and rewound another member's offset on close")
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Under onRead, seeking to `.next` while a committing read is in flight
+    /// must wait for that read and preserve its undelivered messages instead of
+    /// dropping them.
+    @Test(arguments: [false, true])
+    func anOnReadSeekToNextWaitsForRunningReadAndPreservesUndeliveredMessages(losesReply: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 10])
+        let secondFetchHeld = Locked(false)
+        let releaseSecondFetch = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            guard let fetch = try? request.fetch, fetch.autoCommit, topic.stored[1] == 1, !secondFetchHeld.exchange(true) else {
+                return nil
+            }
+            _ = try? await releaseSecondFetch.acquire(1)
+            let reply = await topic.reply(to: request)
+            return losesReply ? .close : reply
+        }
+        let client = try await signedInClient(server)
+        let reader = try await standalone(client, start: .first, count: 2, commit: .onRead)
+        #expect(try await batches(reader, 1) == [[0, 1]])
+
+        let pending = Task { try? await reader.next() }
+        #expect(await eventually { secondFetchHeld.withLock { $0 } })
+        pending.cancel()
+        _ = await pending.value
+
+        let seeking = Task { try await reader.seek(partitionID: 1, to: .next) }
+        #expect(await eventually { await reader.storesWaiting[1] != nil })
+        releaseSecondFetch.release(1)
+        try await seeking.value
+
+        let nextBatch = try #require(try await reader.next())
+        #expect(nextBatch.messages.map(\.offset) == [2, 3], "seek to .next lost messages of the running committing read")
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Under onRead, seeking to `.last` while a committing read is in flight
+    /// must wait for that read so `close()` keeps the new position instead of
+    /// rewinding to the old read's start.
+    @Test func anOnReadSeekToLastWaitsForRunningReadAndCloseKeepsTheNewPosition() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 8])
+        let secondFetchHeld = Locked(false)
+        let releaseSecondFetch = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            guard let fetch = try? request.fetch, fetch.autoCommit, topic.stored[1] == 1, !secondFetchHeld.exchange(true) else {
+                return nil
+            }
+            _ = try? await releaseSecondFetch.acquire(1)
+            return await topic.reply(to: request)
+        }
+        let client = try await signedInClient(server)
+        let reader = try await standalone(client, start: .first, count: 2, commit: .onRead)
+        #expect(try await batches(reader, 1) == [[0, 1]])
+
+        let pending = Task { try? await reader.next() }
+        #expect(await eventually { secondFetchHeld.withLock { $0 } })
+        pending.cancel()
+        _ = await pending.value
+
+        let seeking = Task { try await reader.seek(partitionID: 1, to: .last) }
+        #expect(await eventually { await reader.storesWaiting[1] != nil })
+        releaseSecondFetch.release(1)
+        try await seeking.value
+
+        // Close without reading further: if the running read [2, 3] arrived AFTER seek(to: .last) moved,
+        // it recorded stored[1] = 2...3 in the new generation and close() rewinds stored[1] back to 1!
+        // With the fix, seek waits for [2, 3] before moving, so move() clears stored[1] and close() leaves 3 intact.
+        try await reader.close()
+        #expect(topic.stored[1] == 3, "close rewound past the .last seek because the earlier read landed after move()")
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Cancelling an onRead seek after its store has gone out still finishes
+    /// the seek in the reader, so the consumer's replay filter must not drop
+    /// the messages from the new position.
+    @Test func aCancelledOnReadSeekStillDeliversMessagesFromTheNewPosition() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 10])
+        let storeInFlight = Locked(false)
+        let releaseStore = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            guard request.code == CommandCode.storeConsumerOffset.rawValue, !storeInFlight.exchange(true) else {
+                return nil
+            }
+            _ = try? await releaseStore.acquire(1)
+            return await topic.reply(to: request)
+        }
+        let client = try await signedInClient(server)
+        let consumer = try client.consumer(
+            name: "reader", streamID: 1, topicID: 2, partitions: [1],
+            configuration: ConsumerConfiguration(
+                pollingStrategy: .first, pollOptions: PollOptions(count: 4, maxWait: .milliseconds(200), commit: .onRead)))
+        try await consumer.initialize()
+        #expect(try await read(consumer, 4) == [0, 1, 2, 3])
+
+        let seeking = Task { try await consumer.seek(partitionID: 1, to: .offset(1)) }
+        #expect(await eventually { storeInFlight.withLock { $0 } })
+        seeking.cancel()
+        _ = await seeking.result
+        releaseStore.release(1)
+        #expect(await eventually { topic.stored[1] == 0 })
+        // Give the background seek task a moment to complete move().
+        let reader = try #require(await consumer.reader)
+        #expect(await eventually { await reader.storesWaiting[1] == nil })
+
+        let replayed = try await read(consumer, 3)
+        #expect(replayed == [1, 2, 3], "cancelled onRead seek caused skipReplayed to drop messages from the new position")
+        await consumer.shutdown()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Seeking while another task is waiting in `next()` must neither skip
+    /// replayed messages from before the seek nor wipe the newly buffered
+    /// post-seek batch.
+    @Test(arguments: [UInt64(0), 5])
+    func aSeekDuringAWaitingNextDeliversAllMessagesFromTheNewPosition(target: UInt64) async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 3])
+        let holdingFetch = Locked(false)
+        let resumeFetch = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            if let fetch = try? request.fetch, fetch.targets.first?.value == 3, !holdingFetch.exchange(true) {
+                _ = try? await resumeFetch.acquire(1)
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let consumer = try client.consumer(
+            name: "reader", streamID: 1, topicID: 2, partitions: [1],
+            configuration: ConsumerConfiguration(
+                pollingStrategy: .first, pollOptions: PollOptions(count: 3, maxWait: .seconds(5))))
+        try await consumer.initialize()
+        #expect(try await read(consumer, 3) == [0, 1, 2])
+        let waiting = Task { try await consumer.next() }
+        #expect(await eventually { holdingFetch.withLock { $0 } })
+        topic.append(5, to: 1)
+
+        try await consumer.seek(partitionID: 1, to: .offset(target))
+        resumeFetch.release(1)
+        let firstAfterSeek = try #require(try await waiting.value)
+        let rest = try await read(consumer, 2)
+        #expect([firstAfterSeek.message.offset] + rest == [target, target + 1, target + 2])
+        await consumer.shutdown()
+        await client.shutdown()
+        await server.stop()
+    }
+}

@@ -330,4 +330,57 @@ enum Batch {
         }
         return messages
     }
+
+    /// Decodes valid messages from the front of `bytes` up to the first
+    /// malformed batch or message frame, for salvaging already-committed
+    /// prefix messages of a partition that left its group assignment.
+    static func decodePrefixMessages(_ bytes: ArraySlice<UInt8>) -> [IggyMessage] {
+        var messages: [IggyMessage] = []
+        var position = bytes.startIndex
+        while position < bytes.endIndex {
+            guard let header = try? Header.decode(bytes[position...]) else {
+                break
+            }
+            let available = bytes.endIndex - position
+            let batchEnd = header.batchLength <= UInt64(available) ? position + Int(header.batchLength) : bytes.endIndex
+            var cursor = position + headerSize
+            var counted: UInt32 = 0
+            var complete = header.batchLength <= UInt64(available)
+            while cursor < batchEnd, counted < header.messageCount {
+                guard let frame = try? MessageHeader.decode(bytes[cursor..<batchEnd]) else {
+                    complete = false
+                    break
+                }
+                let payloadStart = cursor + messageHeaderSize
+                guard frame.payloadLength <= UInt32(clamping: batchEnd - payloadStart) else {
+                    complete = false
+                    break
+                }
+                let payloadEnd = payloadStart + Int(frame.payloadLength)
+                guard frame.userHeadersLength <= UInt32(clamping: batchEnd - payloadEnd) else {
+                    complete = false
+                    break
+                }
+                let headersEnd = payloadEnd + Int(frame.userHeadersLength)
+                let payload = Array(bytes[payloadStart..<payloadEnd])
+                let userHeaders = frame.userHeadersLength > 0 ? Array(bytes[payloadEnd..<headersEnd]) : nil
+                messages.append(
+                    IggyMessage(
+                        id: frame.id,
+                        offset: header.baseOffset &+ UInt64(frame.offsetDelta),
+                        timestamp: IggyTimestamp(microseconds: header.baseTimestamp),
+                        originTimestamp: IggyTimestamp(microseconds: header.originTimestamp &+ UInt64(frame.timestampDelta)),
+                        checksum: frame.checksum,
+                        payload: payload,
+                        rawUserHeaders: userHeaders))
+                counted += 1
+                cursor = headersEnd
+            }
+            guard complete, counted == header.messageCount, cursor == batchEnd else {
+                break
+            }
+            position = batchEnd
+        }
+        return messages
+    }
 }

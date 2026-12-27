@@ -135,7 +135,13 @@ final class ProducerDispatcher: Sendable {
         guard state.withLockedValue({ $0.drain == nil }) else {
             throw IggyError(.producerClosed)
         }
+        try partitioning?.validate()
         let batch = QueuedBatch(streamID: streamID, topicID: topicID, messages: messages, partitioning: partitioning, lineage: lineage)
+        guard batch.latestTimestamp < batch.earliestTimestamp || batch.latestTimestamp - batch.earliestTimestamp <= Batch.maxTimestampDelta else {
+            throw IggyError(
+                .invalidMessageTimestampDelta,
+                context: "delta \(batch.latestTimestamp - batch.earliestTimestamp) microseconds exceeds the per-batch limit")
+        }
         // A merged request is at most this large, so no single batch may be.
         guard batch.sizeBytes <= QueuedBatch.maxRequestBytes else {
             throw IggyError(.backgroundSendBufferOverflow, context: "a batch of \(batch.sizeBytes) bytes exceeds a request")

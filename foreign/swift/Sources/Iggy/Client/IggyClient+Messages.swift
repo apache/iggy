@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import Atomics
+
 // MARK: - Messages
 
 extension IggyClient {
@@ -47,7 +49,8 @@ extension IggyClient {
     /// pinned to `captured`, so a retry after the caller signed in or out is
     /// never written under the new session.
     func sendMessages(
-        streamID: Identifier, topicID: Identifier, partitioning: Partitioning = .balanced, messages: inout [IggyMessage], lineage captured: UInt64?
+        streamID: Identifier, topicID: Identifier, partitioning: Partitioning = .balanced, messages: inout [IggyMessage], lineage captured: UInt64?,
+        producerClosed: ManagedAtomic<Bool>? = nil
     ) async throws -> SendMessagesResponse {
         let lineage = try await requireAuthenticated(under: captured)
         // Checked before a balanced or keyed send reads the topic.
@@ -57,7 +60,7 @@ extension IggyClient {
         // The key is hashed to a partition before the batch is encoded, so its
         // length is checked first.
         try partitioning.validate()
-        let partitionID = try await resolvePartition(partitioning, streamID: streamID, topicID: topicID, lineage: lineage)
+        let initial = try await resolvePartition(partitioning, streamID: streamID, topicID: topicID, lineage: lineage)
         for index in messages.indices where messages[index].id.isZero {
             messages[index].id = .random()
         }
@@ -65,12 +68,16 @@ extension IggyClient {
             Batch.OutgoingMessage(
                 id: message.id, originTimestamp: message.originTimestamp.microseconds, payload: message.payload, userHeaders: message.rawUserHeaders)
         }
-        let partition = Partitioning.partition(partitionID)
-        let size = try Batch.sendSize(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
-        let batch = WriteBody.encodedOnce(size: size) {
-            try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
+        let size = try Batch.sendSize(streamID: streamID, topicID: topicID, partitioning: .partition(initial.partitionID), messages: outgoing)
+        let makeBody: @Sendable (UInt32) -> WriteBody = { partitionID in
+            let partition = Partitioning.partition(partitionID)
+            return WriteBody.encodedOnce(size: size, producerClosed: producerClosed) {
+                try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
+            }
         }
-        let body = try await sendWithPartitionContext(streamID: streamID, topicID: topicID, partitionID: partitionID, batch: batch, lineage: lineage)
+        let body = try await sendWithPartitionContext(
+            streamID: streamID, topicID: topicID, partitioning: partitioning, initialPartition: initial.partitionID,
+            initialCount: initial.partitionsCount, makeBatch: makeBody, lineage: lineage)
         // The batch committed once the reply arrived. An unreadable
         // confirmation must not make a retrying caller write it twice.
         return (try? Responses.sendConfirmations(body[...])) ?? SendMessagesResponse()
@@ -279,6 +286,10 @@ extension IggyClient {
                     let body = try await router.send(
                         .fetchMessages, body: .deferred(deferred), key: routing, context: .empty, lineage: lineage, coordinator: core,
                         deadline: deferred.deadline)
+                    if let attempt, let ended = await core.lineageRefusal(lineage) {
+                        // The caller signed in or out meanwhile, so it never gets the batch the server stored.
+                        throw router.retainFetch(attempt, keys: progressKeys, cause: "\(ended)")
+                    }
                     var sections = try Responses.fetchSections(body[...])
                     let requested = Set(targets.map(\.partitionID))
                     let returned = Set(sections.map(\.partitionID))
@@ -300,6 +311,8 @@ extension IggyClient {
                         }
                     }
                     return (body, sections)
+                } catch let uncertain as IggyError where uncertain.code == .fetchProgressUncertain && uncertain.operationID == attempt?.operationID {
+                    throw uncertain
                 } catch {
                     if let attempt, attempt.mayHaveCommitted, !Self.provesNothingStored(error) {
                         throw router.retainFetch(attempt, keys: progressKeys, cause: "\(error)")
@@ -386,42 +399,66 @@ extension IggyClient {
     // MARK: Partition contexts
 
     /// Sends under the partition's cached context, or one read from its
-    /// route. A history refusal means the context is stale: the topic's
-    /// contexts are dropped and one fresh route is tried. A refusal, such as
-    /// a namespace miss the metadata primary did not confirm, sends again on
-    /// a fresh route until `requestTimeout` from the call passes. The batch
-    /// is encoded once the lane of the partition admits the send.
+    /// route. A history refusal or (for balanced/keyed sends) a missing
+    /// partition or mismatched route partition count drops the topic's cached
+    /// discovery, re-resolves the partition when non-explicit, and retries
+    /// once. A transient refusal sends again on a fresh route until
+    /// `requestTimeout` passes. The batch is encoded once the lane of the
+    /// partition admits the send.
     private func sendWithPartitionContext(
-        streamID: Identifier, topicID: Identifier, partitionID: UInt32, batch: WriteBody, lineage: UInt64
+        streamID: Identifier, topicID: Identifier, partitioning: Partitioning, initialPartition: UInt32, initialCount: UInt32?,
+        makeBatch: @Sendable (UInt32) -> WriteBody, lineage: UInt64
     ) async throws -> [UInt8] {
         let deadline = ContinuousClock.now + core.configuration.requestTimeout
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
-        let route = PollRouter.RouteKey(stream: streamID, topic: topicID, partitionID: partitionID)
         let state = core.groupState
+        var partitionID = initialPartition
+        var resolvedCount = initialCount
+        var batch = makeBatch(partitionID)
         var context = state.partitionContext(key, partitionID: partitionID)
         var refreshAvailable = true
         var backoff = PollRouter.Backoff()
         while true {
+            let route = PollRouter.RouteKey(stream: streamID, topic: topicID, partitionID: partitionID)
+            let refusal: IggyError
             do {
                 let captured: PartitionContext
                 if let context {
                     captured = context
                 } else {
-                    captured = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
+                    let info = try await core.pollRouter.sendContext(
+                        route, expectedPartitionsCount: resolvedCount, lineage: lineage, coordinator: core, deadline: deadline)
+                    if let resolvedCount, info.partitionsCount > 0, info.partitionsCount != resolvedCount {
+                        throw PollRouter.PartitionCountChangedError()
+                    }
+                    captured = info.context
                     state.setPartitionContext(key, partitionID: partitionID, captured)
                 }
                 return try await core.pollRouter.sendMessages(
-                    batch, partitionID: partitionID, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
-            } catch let error as IggyError where error.code == .historyUnavailable {
-                state.invalidateTopic(key)
-                guard refreshAvailable else {
-                    throw error
-                }
-                refreshAvailable = false
-                context = nil
+                    batch, key: route, context: captured, expectedPartitionsCount: resolvedCount,
+                    lineage: lineage, coordinator: core, deadline: deadline)
+            } catch is PollRouter.PartitionCountChangedError {
+                refusal = IggyError(.transientNotAccepted, context: "the partition count changed during routing")
+            } catch let error as IggyError where error.code == .historyUnavailable || (resolvedCount != nil && error.code == .partitionNotFound) {
+                refusal = error
             } catch let error as IggyError where error.code == .transientNotAccepted {
                 context = nil
                 try await backoff.pause(after: error, before: deadline)
+                continue
+            }
+            state.invalidateTopic(key)
+            core.pollRouter.dropRoutes([route])
+            guard refreshAvailable else { throw refusal }
+            refreshAvailable = false
+            context = nil
+            if resolvedCount != nil {
+                let resolved = try await resolvePartition(partitioning, streamID: streamID, topicID: topicID, lineage: lineage)
+                if resolved.partitionID != partitionID {
+                    partitionID = resolved.partitionID
+                    batch = makeBatch(partitionID)
+                }
+                resolvedCount = resolved.partitionsCount
+                context = state.partitionContext(key, partitionID: partitionID)
             }
         }
     }
@@ -497,26 +534,38 @@ extension IggyClient {
 
     // MARK: Client-side partitioning
 
-    private func resolvePartition(_ partitioning: Partitioning, streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws -> UInt32 {
+    private func resolvePartition(
+        _ partitioning: Partitioning, streamID: Identifier, topicID: Identifier, lineage: UInt64
+    ) async throws -> (partitionID: UInt32, partitionsCount: UInt32?) {
         switch partitioning {
         case .partition(let partitionID):
-            return partitionID
+            return (partitionID, nil)
         case .balanced:
             let count = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
-            return core.groupState.nextBalancedPartition(.init(stream: streamID, topic: topicID), partitionCount: count)
+            return (core.groupState.nextBalancedPartition(.init(stream: streamID, topic: topicID), partitionCount: count), count)
         case .messagesKey(let key):
-            return XXH32.hash(key) % (try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage))
+            let count = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
+            return (XXH32.hash(key) % count, count)
         }
     }
 
-    /// The topic's partition count, cached by the topic read so a send does
-    /// not pay a metadata round trip per batch.
+    /// The topic's partition count, cached by the topic read for up to
+    /// ``ConsumerGroupState/partitionCountTTL`` so a send does not pay a
+    /// metadata round trip per batch. Concurrent sends on an expired or
+    /// missing entry share one topic refresh.
     private func partitionCount(streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws -> UInt32 {
-        var count = core.groupState.partitionCount(.init(stream: streamID, topic: topicID))
-        if count == nil {
-            count = try await getTopic(streamID: streamID, topicID: topicID, lineage: lineage)?.partitionsCount
+        let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
+        let state = core.groupState
+        let count: UInt32
+        if let cached = state.partitionCount(key) {
+            count = cached
+        } else {
+            count = try await state.withTopicRefresh(key, lineage: lineage) { [self] in
+                if let cached = state.partitionCount(key) { return cached }
+                return try await getTopic(streamID: streamID, topicID: topicID, lineage: lineage)?.partitionsCount ?? 0
+            }
         }
-        guard let count, count > 0 else {
+        guard count > 0 else {
             throw IggyError(.topicIdNotFound, context: "topic \(topicID) in stream \(streamID)")
         }
         return count
@@ -718,7 +767,8 @@ extension IggyClient {
         case .sendMessages:
             let target = try RawRequest.sendTarget(payload)
             return try await sendWithPartitionContext(
-                streamID: target.stream, topicID: target.topic, partitionID: target.partitionID, batch: .encoded(payload), lineage: lineage)
+                streamID: target.stream, topicID: target.topic, partitioning: .partition(target.partitionID), initialPartition: target.partitionID,
+                initialCount: nil, makeBatch: { _ in .encoded(payload) }, lineage: lineage)
         case .pollMessages:
             try RawRequest.validatePoll(payload)
             return try await routedPartitionRequest(.pollMessages, payload: payload, context: nil, lineage: lineage)

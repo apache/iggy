@@ -87,10 +87,6 @@ private struct SlowConnector: IggyConnector {
     }
 }
 
-private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
-    await server.requests.filter { $0.code == code.rawValue }
-}
-
 /// An address where nothing listens, so a dial is refused at once. Port 1
 /// is privileged and below the ephemeral range, so no fake server can take
 /// it, unlike the port of a stopped server, which another one can bind.
@@ -110,10 +106,11 @@ private func polledPartition(_ request: FakeVSRServer.Request) -> UInt32 {
 
 private let otherContext = PartitionContext(incarnation: 8, ownerGeneration: 4, metadataOp: 30)
 
-/// Each partition write with whether it runs in a cluster. A send goes over
-/// the coordinator, and so does an offset store on a single node, but in a
-/// cluster the store goes over a data connection to the partition primary.
-private let partitionWritePaths: [(CommandCode, Bool)] = [(.sendMessages, false), (.storeConsumerOffset, false), (.storeConsumerOffset, true)]
+/// Each partition write runs on a single node and on a cluster where the
+/// coordinator and the partition primary differ.
+private let partitionWritePaths: [(CommandCode, Bool)] = [
+    (.sendMessages, false), (.sendMessages, true), (.storeConsumerOffset, false), (.storeConsumerOffset, true),
+]
 
 private func contains(_ payload: [UInt8], _ id: MessageID) -> Bool {
     var writer = ByteWriter()
@@ -124,6 +121,67 @@ private func contains(_ payload: [UInt8], _ id: MessageID) -> Bool {
 
 @Suite("Messaging", .serialized)
 struct MessagingTests {
+    @Test func aClusteredResolutionUsesTheCallersTimeout() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await Self.coordinator(routingTo: primary)
+        let client = try await connectedClient(coordinator, heartbeat: .zero, requestTimeout: .milliseconds(150))
+        defer {
+            Task {
+                await client.shutdown()
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let acceptAfter = Locked<ContinuousClock.Instant?>(nil)
+        await primary.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue, acceptAfter.withLock({ $0.map { $0 > .now } ?? true }) {
+                return .status(IggyErrorCode.transientNotCommitted.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let error = try await reportedError {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["one"])
+        }
+        acceptAfter.withLock { $0 = .now + .milliseconds(300) }
+        try await client.resolveOperation(try #require(error.operationID), timeout: .seconds(2))
+        #expect(Set(await requests(primary, .sendMessages).map(\.requestID)).count == 1)
+    }
+
+    @Test func aBalancedSendRefreshesCachedRoutesAfterExpansion() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await Self.coordinator(routingTo: primary)
+        let roster = FakeVSRServer.rosterBody([coordinator.address, primary.address])
+        let count = Locked<UInt32>(2)
+        await coordinator.respond { request in
+            let current = count.withLock { $0 }
+            let contexts = (0..<current).map { PartitionContext(incarnation: UInt64($0 + 1), ownerGeneration: 0, metadataOp: 5) }
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getTopic: return .ok(FakeVSRServer.topicBody(contexts: contexts))
+            case .getPartitionRoute:
+                let partition = Self.routedPartition(request)
+                return .ok(FakeVSRServer.partitionRouteBody(contexts[Int(partition)], partitionsCount: current, primaryReplica: 1))
+            default: return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        let client = try await connectedClient(coordinator)
+        defer {
+            Task {
+                await client.shutdown()
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        for partition: UInt32 in [0, 1] {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(partition), messages: ["one"])
+        }
+        count.withLock { $0 = 3 }
+        _ = try await client.getTopic(streamID: 1, topicID: 2)
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .balanced, messages: ["two"])
+        #expect(await requests(primary, .sendMessages).count == 3)
+        #expect(await requests(coordinator, .getTopic).count == 1)
+    }
+
     // MARK: Sends
 
     @Test func capableServersBindBeforeTheFirstEpochLookup() async throws {
@@ -2459,7 +2517,7 @@ struct MessagingTests {
 
     /// Sends `write` to a target that answers it "not committed" for the
     /// first `uncommitted` attempts, or for every one when nil, and OK after:
-    /// the partition primary for a store in a cluster, else the coordinator.
+    /// the partition primary for both cluster writes, else the coordinator.
     /// Returns the attempts the target got and the code the call failed with.
     private static func uncommittedWrite(
         _ write: CommandCode, clustered: Bool, uncommitted: Int?
@@ -2472,7 +2530,7 @@ struct MessagingTests {
                 await primary.stop()
             }
         }
-        let target = clustered && write == .storeConsumerOffset ? primary : coordinator
+        let target = clustered ? primary : coordinator
         let answered = Locked(0)
         let reply: @Sendable (FakeVSRServer.Request, FakeVSRServer) -> FakeVSRServer.Reply = { request, server in
             if server === target, request.code == write.rawValue {
@@ -2509,9 +2567,10 @@ struct MessagingTests {
         return (await requests(target, write), failure)
     }
 
-    /// A send goes over the coordinator, which a view change the client has
-    /// not seen can leave on a backup. Its miss of the route lookup or of the
-    /// send is final only once a roster read confirms it as the metadata
+    /// A cluster send goes to the partition primary, and its route lookup goes
+    /// to the metadata primary. A view change the client has not seen can leave
+    /// replica 0 as a former metadata primary whose miss of the lookup or of
+    /// the send is final only once a roster read confirms it as the metadata
     /// primary, so here the send goes again on a route from the new one.
     @Test(arguments: [CommandCode.getPartitionRoute, .sendMessages])
     func aSendMissedByAFormerMetadataPrimaryIsSentAgain(_ missing: CommandCode) async throws {
@@ -2572,7 +2631,7 @@ struct MessagingTests {
             case .getClusterMetadata:
                 return .ok(FakeVSRServer.rosterBody([coordinator.address, backup.address]))
             case .getPartitionRoute:
-                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1))
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 0))
             default:
                 return FakeVSRServer.defaultReply(request, address: coordinator.address)
             }
@@ -2587,7 +2646,7 @@ struct MessagingTests {
         await client.shutdown()
     }
 
-    /// A coordinator that stays behind the metadata primary misses every
+    /// A partition primary that is behind the metadata primary misses every
     /// send. Each miss is refused and the send goes again on a fresh route
     /// until the request timeout ends it as not accepted.
     @Test func sendMissesFromABackupCoordinatorUntilTheDeadlineEndAsNotAccepted() async throws {
@@ -2627,5 +2686,445 @@ struct MessagingTests {
         #expect(await requests(coordinator, .sendMessages).count > 1)
         #expect(await !requests(leader, .getPartitionRoute).isEmpty)
         await client.shutdown()
+    }
+
+    /// In a cluster, sends to partitions on different primaries go over each
+    /// primary's data connection without closing or reconnecting any link.
+    @Test func sendsToPartitionsOnDifferentPrimariesRouteWithoutReconnecting() async throws {
+        let node0 = try await FakeVSRServer.started()
+        let node1 = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await node0.stop()
+                await node1.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([node0.address, node1.address], leaderIndex: 0)
+        let routeFor: @Sendable (FakeVSRServer.Request) -> FakeVSRServer.Reply = { request in
+            let partition = Self.routedPartition(request)
+            let primary: UInt8 = partition < 4 ? 0 : 1
+            let ctx = PartitionContext(incarnation: UInt64(partition + 1), ownerGeneration: 0, metadataOp: 5)
+            return .ok(FakeVSRServer.partitionRouteBody(ctx, partitionsCount: 8, primaryReplica: primary))
+        }
+        await node0.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute: return routeFor(request)
+            case .sendMessages:
+                return sentPartition(request) < 4
+                    ? .ok([])
+                    : .status(IggyErrorCode.notPrimary.rawValue)
+            default: return FakeVSRServer.defaultReply(request, address: node0.address)
+            }
+        }
+        await node1.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute: return routeFor(request)
+            case .sendMessages:
+                return sentPartition(request) >= 4
+                    ? .ok([])
+                    : .status(IggyErrorCode.notPrimary.rawValue)
+            default: return FakeVSRServer.defaultReply(request, address: node1.address)
+            }
+        }
+        let client = try await connectedClient(node0, requestTimeout: .seconds(2))
+        defer { Task { await client.shutdown() } }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for round in 0..<4 {
+                for partition in UInt32(0)..<8 {
+                    group.addTask {
+                        try await client.sendBatch(
+                            streamID: 1, topicID: 2, partitioning: .partition(partition),
+                            messages: [IggyMessage(stringLiteral: "r\(round)-p\(partition)")])
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        let sends0 = await requests(node0, .sendMessages)
+        let sends1 = await requests(node1, .sendMessages)
+        #expect(sends0.count == 16)
+        #expect(sends1.count == 16)
+        #expect(sends0.allSatisfy { sentPartition($0) < 4 })
+        #expect(sends1.allSatisfy { sentPartition($0) >= 4 })
+        #expect(await node0.connectionCount <= 2)
+        #expect(await node1.connectionCount == 1)
+        #expect(await node0.openConnectionCount == (await node0.connectionCount))
+        #expect(await node1.openConnectionCount == 1)
+    }
+
+    /// A clustered send whose outcome is unknown replays under its own request
+    /// id to the current partition primary when resolved, even if the primary
+    /// moved in the meantime.
+    @Test func aClusteredSendWithUnknownOutcomeResolvesOnCurrentPartitionPrimary() async throws {
+        let coordinator = try await FakeVSRServer.started()
+        let first = try await FakeVSRServer.started()
+        let second = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await coordinator.stop()
+                await first.stop()
+                await second.stop()
+            }
+        }
+        let moved = Locked(false)
+        let roster = FakeVSRServer.rosterBody([coordinator.address, first.address, second.address], leaderIndex: 0)
+        await coordinator.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute:
+                let hasMoved = moved.withLock { $0 }
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: hasMoved ? 2 : 1, view: hasMoved ? 2 : 1))
+            default: return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        await first.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue {
+                return moved.withLock { $0 } ? .status(IggyErrorCode.notPrimary.rawValue) : .status(IggyErrorCode.transientNotCommitted.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: first.address)
+        }
+        await second.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue {
+                return .ok([])
+            }
+            return FakeVSRServer.defaultReply(request, address: second.address)
+        }
+        let client = try await connectedClient(coordinator, requestTimeout: .milliseconds(400))
+        defer { Task { await client.shutdown() } }
+
+        let uncertain = try await reportedError {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["a"])
+        }
+        #expect(uncertain.code == .operationUncertain)
+        let operationID = try #require(uncertain.operationID)
+
+        moved.withLock { $0 = true }
+        try await client.resolveOperation(operationID, timeout: .seconds(3))
+
+        let firstSends = await requests(first, .sendMessages)
+        let secondSends = await requests(second, .sendMessages)
+        #expect(!firstSends.isEmpty)
+        #expect(secondSends.count == 1)
+        #expect(Set((firstSends + secondSends).map(\.requestID)).count == 1)
+        #expect(await requests(coordinator, .sendMessages).isEmpty)
+    }
+
+    /// When a topic is recreated with fewer partitions between two keyed sends,
+    /// the second send re-hashes the key for the new count after
+    /// `historyUnavailable` instead of reusing the old partition id.
+    @Test func aKeyedSendRechoosesPartitionAfterTopicRecreatedWithFewerPartitions() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let key = "key-10"
+        let oldPartition = XXH32.hash(Array(key.utf8)) % 4
+        let newPartition = XXH32.hash(Array(key.utf8)) % 3
+        #expect(oldPartition != newPartition)
+
+        let recreated = Locked(false)
+        let oldContexts = (0..<4).map { PartitionContext(incarnation: UInt64($0 + 1), ownerGeneration: 0, metadataOp: 5) }
+        let newContexts = (0..<3).map { PartitionContext(incarnation: UInt64($0 + 101), ownerGeneration: 0, metadataOp: 20) }
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getTopic:
+                let isNew = recreated.withLock { $0 }
+                return .ok(FakeVSRServer.topicBody(contexts: isNew ? newContexts : oldContexts))
+            case .getPartitionRoute:
+                let isNew = recreated.withLock { $0 }
+                let part = Self.routedPartition(request)
+                let ctxs = isNew ? newContexts : oldContexts
+                guard Int(part) < ctxs.count else {
+                    return .status(IggyErrorCode.partitionNotFound.rawValue)
+                }
+                return .ok(FakeVSRServer.partitionRouteBody(ctxs[Int(part)], partitionsCount: UInt32(ctxs.count)))
+            case .sendMessages:
+                let isNew = recreated.withLock { $0 }
+                if isNew, request.context.incarnation < 100 {
+                    return .status(IggyErrorCode.historyUnavailable.rawValue)
+                }
+                return .ok([])
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = try await connectedClient(server)
+        defer { Task { await client.shutdown() } }
+
+        try await client.sendBatch(streamID: "s", topicID: "t", partitioning: .messagesKey(key), messages: ["first"])
+        // Also warm the numeric alias so we verify cross-alias invalidation.
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey(key), messages: ["alias"])
+        recreated.withLock { $0 = true }
+
+        try await client.sendBatch(streamID: "s", topicID: "t", partitioning: .messagesKey(key), messages: ["second"])
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey(key), messages: ["third"])
+
+        let sends = await requests(server, .sendMessages)
+        let committedSends = sends.filter { $0.context.incarnation >= 100 }
+        #expect(committedSends.count == 2)
+        #expect(committedSends.map(Self.decodedSentPartition) == [newPartition, newPartition])
+    }
+
+    /// When another client shrinks or expands a topic's partition count, or the
+    /// same client renames and recreates it, subsequent keyed sends learn the
+    /// new partition count and route to the updated partition.
+    @Test func aKeyedSendRefreshesPartitionCountAfterTopicPartitionChanges() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        // Find a key whose hash % 4 >= 2 so shrinking 4 -> 2 triggers partitionNotFound.
+        let shrinkKey = try #require((0..<100).map { "shrink-\($0)" }.first { XXH32.hash(Array($0.utf8)) % 4 >= 2 })
+        let shrinkTarget = XXH32.hash(Array(shrinkKey.utf8)) % 2
+
+        let currentCount = Locked<UInt32>(4)
+        await server.respond { request in
+            let count = currentCount.withLock { $0 }
+            let ctxs = (0..<Int(count)).map { PartitionContext(incarnation: UInt64($0 + 1), ownerGeneration: 0, metadataOp: 5) }
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getTopic, .createTopic:
+                return .ok(FakeVSRServer.topicBody(contexts: ctxs))
+            case .getPartitionRoute:
+                let part = Self.routedPartition(request)
+                guard part < count else {
+                    return .status(IggyErrorCode.partitionNotFound.rawValue)
+                }
+                return .ok(FakeVSRServer.partitionRouteBody(ctxs[Int(part)], partitionsCount: count))
+            case .sendMessages:
+                let part = Self.decodedSentPartition(request)
+                guard part < count else {
+                    return .status(IggyErrorCode.partitionNotFound.rawValue)
+                }
+                return .ok([])
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = try await connectedClient(server)
+        defer { Task { await client.shutdown() } }
+
+        try await client.sendBatch(streamID: "s", topicID: "t", partitioning: .messagesKey(shrinkKey), messages: ["a"])
+        currentCount.withLock { $0 = 2 }
+        try await client.sendBatch(streamID: "s", topicID: "t", partitioning: .messagesKey(shrinkKey), messages: ["b"])
+        let afterShrink = await requests(server, .sendMessages).last.map(Self.decodedSentPartition)
+        #expect(afterShrink == shrinkTarget)
+
+        // Same client renames topic via updateTopic and creates a new one under the old name with 4 partitions.
+        try await client.updateTopic(streamID: "s", topicID: "t", options: TopicUpdateOptions(name: "t-old"))
+        currentCount.withLock { $0 = 4 }
+        _ = try await client.createTopic(streamID: "s", name: "t", options: TopicCreateOptions(partitionsCount: 4))
+        try await client.sendBatch(streamID: "s", topicID: "t", partitioning: .messagesKey(shrinkKey), messages: ["c"])
+        let afterRecreate = await requests(server, .sendMessages).last.map(Self.decodedSentPartition)
+        #expect(afterRecreate == XXH32.hash(Array(shrinkKey.utf8)) % 4)
+    }
+
+    /// In a cluster, when another client expands a topic's partitions and a
+    /// route lookup reports the higher `partitionsCount`, the next keyed send
+    /// refreshes discovery and routes to the expanded partition range.
+    @Test func aClusteredKeyedSendLearnsExpandedPartitionCountFromRouteReply() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let expandKey = try #require((0..<100).map { "expand-\($0)" }.first { XXH32.hash(Array($0.utf8)) % 2 != XXH32.hash(Array($0.utf8)) % 4 })
+        let expectedNew = XXH32.hash(Array(expandKey.utf8)) % 4
+        let count = Locked<UInt32>(2)
+        let roster = FakeVSRServer.rosterBody([coordinator.address, primary.address], leaderIndex: 0)
+        await coordinator.respond { request in
+            let current = count.withLock { $0 }
+            let ctxs = (0..<Int(current)).map { PartitionContext(incarnation: UInt64($0 + 1), ownerGeneration: 0, metadataOp: 5) }
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getTopic: return .ok(FakeVSRServer.topicBody(contexts: ctxs))
+            case .getPartitionRoute:
+                let part = Self.routedPartition(request)
+                return .ok(FakeVSRServer.partitionRouteBody(ctxs[Int(min(part, current - 1))], partitionsCount: current, primaryReplica: 1))
+            default: return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        await primary.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .sendMessages: return .ok([])
+            default: return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        let client = try await connectedClient(coordinator)
+        defer { Task { await client.shutdown() } }
+
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey(expandKey), messages: ["a"])
+        count.withLock { $0 = 4 }
+        // The first refusal invalidates the route, but the cached count is still two.
+        let failedOnce = Locked(false)
+        await primary.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .sendMessages where !failedOnce.exchange(true):
+                return .status(IggyErrorCode.transientNotAccepted.rawValue)
+            case .sendMessages: return .ok([])
+            default: return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey(expandKey), messages: ["b"])
+        let sent = await requests(primary, .sendMessages).last.map(Self.decodedSentPartition)
+        #expect(sent == expectedNew)
+    }
+
+    /// A clustered send refused with `freeSpaceReserveReached` (4109) restamps
+    /// its frame and retries on the same partition primary without failover.
+    @Test func aClusteredSendRetriesFreeSpaceReserveReachedWithRestamp() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await Self.coordinator(routingTo: primary)
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let refusedOnce = Locked(false)
+        await primary.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue, !refusedOnce.exchange(true) {
+                return .status(IggyErrorCode.freeSpaceReserveReached.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await connectedClient(coordinator, requestTimeout: .seconds(2))
+        defer { Task { await client.shutdown() } }
+
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["a"])
+        let sends = await requests(primary, .sendMessages)
+        #expect(sends.count == 2)
+        #expect(sends[0].requestID != sends[1].requestID)
+        #expect(await requests(coordinator, .sendMessages).isEmpty)
+    }
+
+    @Test func aCachedEmptyTopicRefusesKeyedSends() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            if request.code == CommandCode.getTopic.rawValue { return .ok(FakeVSRServer.topicBody(contexts: [])) }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await connectedClient(server)
+        defer { Task { await client.shutdown() } }
+        for _ in 0..<2 {
+            await expectCode(.topicIdNotFound) {
+                try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey("key"), messages: ["one"])
+            }
+        }
+        #expect(await requests(server, .sendMessages).isEmpty)
+    }
+
+    @Test func aSecondRouteCountMismatchStopsBeforeTheWrite() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await Self.coordinator(routingTo: primary)
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([coordinator.address, primary.address])
+        await coordinator.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getTopic: return .ok(FakeVSRServer.topicBody(contexts: [FakeVSRServer.routeContext]))
+            case .getPartitionRoute:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, partitionsCount: 4, primaryReplica: 1))
+            default: return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        let client = try await connectedClient(coordinator)
+        defer { Task { await client.shutdown() } }
+        await expectCode(.transientNotAccepted) {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey("abc"), messages: ["one"])
+        }
+        #expect(await requests(coordinator, .getTopic).count == 2)
+        #expect(await requests(primary, .sendMessages).isEmpty)
+    }
+
+    @Test func aPermanentRefusalAfterAnUncertainSendStopsItsRetries() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await Self.coordinator(routingTo: primary)
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let first = Locked(true)
+        await primary.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue {
+                let code: IggyErrorCode = first.exchange(false) ? .transientNotCommitted : .historyUnavailable
+                return .status(code.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await connectedClient(coordinator, requestTimeout: .milliseconds(500))
+        defer { Task { await client.shutdown() } }
+        await expectCode(.operationUncertain) {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["one"])
+        }
+        #expect(await requests(primary, .sendMessages).count == 2)
+    }
+
+    @Test func aFailedHeartbeatCannotResolveAnUncertainSend() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await Self.coordinator(routingTo: primary)
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let refuse = Locked(true)
+        await primary.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue, refuse.withLock({ $0 }) {
+                return .status(IggyErrorCode.transientNotCommitted.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await connectedClient(coordinator, heartbeat: .milliseconds(50), requestTimeout: .milliseconds(350))
+        defer { Task { await client.shutdown() } }
+        let error = try await reportedError {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["one"])
+        }
+        let id = try #require(error.operationID)
+        await coordinator.respond { request in
+            if request.code == CommandCode.getPartitionRoute.rawValue {
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1))
+            }
+            if request.code == CommandCode.getClusterMetadata.rawValue {
+                return .ok(FakeVSRServer.rosterBody([coordinator.address, primary.address]))
+            }
+            if request.code == CommandCode.ping.rawValue, refuse.withLock({ $0 }) {
+                return .status(IggyErrorCode.invalidCommand.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: coordinator.address)
+        }
+        await expectCode(.operationUncertain) {
+            try await client.resolveOperation(id, timeout: .seconds(1))
+        }
+        refuse.withLock { $0 = false }
+        try await client.resolveOperation(id, timeout: .seconds(1))
+        let requests = await requests(primary, .sendMessages)
+        #expect(Set(requests.map(\.requestID)).count == 1)
+    }
+
+    private static func decodedSentPartition(_ request: FakeVSRServer.Request) -> UInt32 {
+        (try? RawRequest.sendTarget(request.payload).partitionID) ?? 0
+    }
+
+    /// Reads the partition id from a `GetPartitionRoute` payload:
+    /// `[stream:Identifier][topic:Identifier][partition_id:u32]`.
+    private static func routedPartition(_ request: FakeVSRServer.Request) -> UInt32 {
+        var reader = ByteReader(request.payload[...])
+        _ = try? Identifier.decode(from: &reader)
+        _ = try? Identifier.decode(from: &reader)
+        return (try? reader.readUInt32()) ?? 0
     }
 }

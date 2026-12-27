@@ -521,6 +521,7 @@ enum Responses {
         /// The context a request routed by the reply carries.
         let context: PartitionContext
         let view: UInt32
+        let partitionsCount: UInt32
         /// The configured replica id of the partition primary, as
         /// `GetClusterMetadata` reports it, never a roster position.
         let primaryReplica: UInt8
@@ -541,8 +542,9 @@ enum Responses {
             let epoch = byEpoch ? try reader.readUInt64() : 0
             let context = PartitionContext(incarnation: incarnation, ownerGeneration: 0, metadataOp: try reader.readUInt64())
             let view = try reader.readUInt32()
-            try reader.skip(MemoryLayout<UInt32>.size)
-            return PartitionRoute(context: context, view: view, primaryReplica: try reader.readUInt8(), configurationEpoch: epoch)
+            let partitionsCount = try reader.readUInt32()
+            return PartitionRoute(
+                context: context, view: view, partitionsCount: partitionsCount, primaryReplica: try reader.readUInt8(), configurationEpoch: epoch)
         }
     }
 

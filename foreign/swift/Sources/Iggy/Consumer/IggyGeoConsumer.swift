@@ -118,7 +118,7 @@ public actor IggyGeoConsumer: AsyncSequence {
     private let reading = AsyncMutex()
     private var initialization: Task<Void, any Error>?
     private var isInitialized = false
-    private var isShutDown = false
+    private(set) var isShutDown = false
     private var shutdownTask: Task<Void, Never>?
     private var discovery: Task<Void, Never>?
     /// The joins and the shutdowns of topics, which the shutdown waits for.
@@ -215,27 +215,44 @@ public actor IggyGeoConsumer: AsyncSequence {
     }
 
     private func start() async throws {
-        if sources == .shadowsOnly {
-            names = try await catalog.findNames()
-        } else {
-            let local = try await catalog.findLocal()
-            guard local.shadowOrigin == nil else {
-                throw IggyError(.invalidConfiguration, context: "stream \(local.names.stream) is a shadow stream")
+        do {
+            if sources == .shadowsOnly {
+                names = try await catalog.findNames()
+                guard !isShutDown else {
+                    return
+                }
+            } else {
+                let local = try await catalog.findLocal()
+                guard !isShutDown else {
+                    return
+                }
+                guard local.shadowOrigin == nil else {
+                    throw IggyError(.invalidConfiguration, context: "stream \(local.names.stream) is a shadow stream")
+                }
+                guard local.isGeo else {
+                    throw IggyError(.invalidConfiguration, context: "topic \(local.names.topic) is not a geo topic")
+                }
+                let consumer = try await catalog.openLocal()
+                guard !isShutDown else {
+                    await consumer.shutdown()
+                    return
+                }
+                names = local.names
+                addLog(Log(origin: .local, stream: names.stream, topic: names.topic, shadow: nil, consumer: consumer))
             }
-            guard local.isGeo else {
-                throw IggyError(.invalidConfiguration, context: "topic \(local.names.topic) is not a geo topic")
+            if sources != .localOnly, !isShutDown {
+                await search()
+                if !isShutDown {
+                    discovery = Task { await self.discover() }
+                }
             }
-            let consumer = try await catalog.openLocal()
-            names = local.names
-            addLog(Log(origin: .local, stream: names.stream, topic: names.topic, shadow: nil, consumer: consumer))
+            guard !isShutDown else {
+                return
+            }
+            isInitialized = true
+        } catch is ConsumerInitCancelledError {
+            return
         }
-        if sources != .localOnly {
-            await search()
-            if !isShutDown {
-                discovery = Task { await self.discover() }
-            }
-        }
-        isInitialized = true
     }
 
     /// Shuts down the consumer of each topic, as ``IggyConsumer/shutdown()``
@@ -254,16 +271,21 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     private func drain() async {
         signalChange()
+        await catalog.cancelInitWait()
         if let initialization {
             _ = try? await initialization.value
         }
         discovery?.cancel()
+        let locked = (try? await reading.lock()) != nil
         var open = logs
         if let lastHanded, lastHanded.isDropped {
             open.append(lastHanded)
         }
         logs = []
         lastHanded = nil
+        if locked {
+            reading.unlock()
+        }
         for log in open {
             log.demand?.cancel()
             log.resume?.yield()

@@ -35,10 +35,6 @@ private func signedInClient(
     return client
 }
 
-private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
-    await server.requests.filter { $0.code == code.rawValue }
-}
-
 /// The partition a poll names: `[kind:1][consumer:6][stream:6][topic:6][flag:1][partition:4]`
 /// with numeric ids.
 private func polledPartition(_ request: FakeVSRServer.Request) -> UInt32 {

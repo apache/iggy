@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import Atomics
+
 // MARK: - Streams
 
 extension IggyClient {
@@ -53,10 +55,15 @@ extension IggyClient {
     }
 
     /// ``createStream(name:options:)`` for a call pinned to `captured`.
-    func createStream(name: String, options: StreamCreateOptions = StreamCreateOptions(), lineage captured: UInt64?) async throws -> StreamDetails {
+    func createStream(
+        name: String, options: StreamCreateOptions = StreamCreateOptions(), lineage captured: UInt64?, producerClosed: ManagedAtomic<Bool>? = nil
+    ) async throws -> StreamDetails {
         let payload = try Requests.createStream(name: name, options: try options.encode())
         let lineage = try await requireAuthenticated(under: captured)
-        return try Responses.streamDetails(try await send(.createStream, payload, lineage: lineage)[...])
+        let body = try await core.exchangeWrite(
+            code: CommandCode.createStream.rawValue, body: .encoded(payload, producerClosed: producerClosed), context: .empty,
+            deadline: .now + core.configuration.requestTimeout, lineage: lineage, lane: .metadata)
+        return try Responses.streamDetails(body[...])
     }
 
     /// Updates a stream: renames it today. Unmentioned keys keep their values.
@@ -130,13 +137,17 @@ extension IggyClient {
 
     /// ``createTopic(streamID:name:options:)`` for a call pinned to `captured`.
     func createTopic(
-        streamID: Identifier, name: String, options: TopicCreateOptions = TopicCreateOptions(), lineage captured: UInt64?
+        streamID: Identifier, name: String, options: TopicCreateOptions = TopicCreateOptions(), lineage captured: UInt64?,
+        producerClosed: ManagedAtomic<Bool>? = nil
     ) async throws -> TopicDetails {
         let lineage = try await requireAuthenticated(under: captured)
         let payload = try Requests.createTopic(
             streamID: streamID, partitionsCount: options.partitionsCount ?? TopicCreateOptions.defaultPartitionsCount,
             name: name, options: try options.encode())
-        return try Responses.topicDetails(try await send(.createTopic, payload, lineage: lineage)[...])
+        let body = try await core.exchangeWrite(
+            code: CommandCode.createTopic.rawValue, body: .encoded(payload, producerClosed: producerClosed), context: .empty,
+            deadline: .now + core.configuration.requestTimeout, lineage: lineage, lane: .metadata)
+        return try Responses.topicDetails(body[...])
     }
 
     /// Renames a topic, sets its updatable options, or resets them to their

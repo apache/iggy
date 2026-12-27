@@ -98,7 +98,7 @@ struct ConcurrencyTests {
     }
 
     @Test func callersShareOneFlight() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let runs = Locked(0)
         let release = Locked(false)
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -122,9 +122,9 @@ struct ConcurrencyTests {
     }
 
     @Test func flightSurvivesWhileACallerRemains() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let release = Locked(false)
-        let work: SingleFlight.Work = {
+        let work: SingleFlight<Void>.Work = {
             while !release.withLock({ $0 }) {
                 try await Task.sleep(for: .milliseconds(2))
             }
@@ -141,7 +141,7 @@ struct ConcurrencyTests {
     }
 
     @Test func flightIsCancelledWhenItsLastCallerLeaves() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let sawCancellation = Locked(false)
         let caller = Task {
             try await gate.run {
@@ -163,7 +163,7 @@ struct ConcurrencyTests {
     /// A caller that arrives while an abandoned flight unwinds must not share
     /// its cancellation: it gets a flight of its own once that one has ended.
     @Test func callerArrivingDuringUnwindingStartsANewFlight() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let unwound = Locked(false)
         let runs = Locked(0)
         let first = Task {

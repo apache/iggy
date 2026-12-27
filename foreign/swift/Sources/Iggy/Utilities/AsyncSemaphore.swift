@@ -40,6 +40,10 @@ final class AsyncSemaphore: Sendable {
         state = NIOLockedValueBox(State(available: permits))
     }
 
+    var hasWaiters: Bool {
+        state.withLockedValue { !$0.waiters.isEmpty }
+    }
+
     var availablePermits: Int {
         state.withLockedValue { $0.available }
     }
