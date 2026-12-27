@@ -41,7 +41,8 @@ use crate::partition_storage::{read_revision_record, write_revision_record};
 #[cfg(test)]
 use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
-use crate::segment_anchor::ANCHOR_SUFFIX;
+use crate::remote_segments::{RemoteSegments, ReplacementVersion};
+use crate::segment_anchor::{ANCHOR_SUFFIX, SegmentAnchor};
 use crate::segment_chain::{
     CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentHasher, SegmentHashes, SegmentRecord,
 };
@@ -90,7 +91,9 @@ use std::os::unix::fs::MetadataExt;
 
 mod retry_checkpoints;
 
-pub use retry_checkpoints::inspect_retry_checkpoint;
+pub use retry_checkpoints::{
+    ReceiptFrontier, inspect_retry_checkpoint, inspect_retry_checkpoint_frontier,
+};
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;
@@ -113,6 +116,8 @@ pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
 /// Transfer of an empty tail with a reserved append position.
 pub const CONSUMER_OFFSETS_RESERVATION_VERSION: u8 = 13;
+/// A reservation whose gap follows a specific sealed segment.
+pub const CONSUMER_OFFSETS_ANCHORED_VERSION: u8 = 14;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -668,6 +673,25 @@ impl StagedSegmentMeta {
     }
 }
 
+/// The reserved empty tail and the sealed predecessor whose end is the committed frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendReservation {
+    /// The next offset the primary will mint.
+    pub offset: u64,
+    /// The start offset of the preceding segment, if any history is retained.
+    pub sealed_start: Option<u64>,
+}
+
+impl AppendReservation {
+    fn anchor(self, next_offset: u64) -> Option<SegmentAnchor> {
+        Some(SegmentAnchor {
+            planted_start: self.offset,
+            sealed_start: self.sealed_start?,
+            sealed_end: next_offset.checked_sub(1)?,
+        })
+    }
+}
+
 /// The consumer-offset artifact: the offsets of every kind at the offer's
 /// `commit_op`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -685,7 +709,7 @@ pub(crate) struct ConsumerOffsetsWire {
     /// every future batch stamp from the rest of the group.
     pub next_offset: u64,
     /// A durable append position above the committed frontier of an empty tail.
-    pub reserved_append_offset: Option<u64>,
+    pub reserved_append_offset: Option<AppendReservation>,
     /// The op of the committed delete that left every offset kind empty, `0`
     /// when the origin knows of none. It lets a receiver that applied less
     /// than that op accept an empty table that a delete emptied. A donor whose
@@ -833,7 +857,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
             Self::UnsupportedVersion { version } => write!(
                 f,
                 "consumer-offsets artifact version {version} is not understood \
-                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_VERSION})"
+                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_ANCHORED_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -1316,31 +1340,41 @@ pub(crate) struct PlannedSegment {
 
 /// What the store answered, for one offer build, about the stored segments
 /// whose `.log` is still on this disk. Filled by a detached task.
-#[derive(Default)]
 pub(crate) struct StoredFrontCheck {
-    held: Rc<RefCell<Option<Vec<SegmentRecord>>>>,
+    source: Option<(Rc<RemoteSegments>, ObjectPrefix)>,
+    front: Rc<RefCell<Option<StoredFront>>>,
     scope: iggy_object_store::TierScope,
 }
 
+#[derive(Default)]
+struct StoredFront {
+    records: Vec<SegmentRecord>,
+    /// Taken when the pinned offer is ready for the final metadata pass.
+    versions: Option<Vec<ReplacementVersion>>,
+    rechecked: Option<Result<Instant, u64>>,
+}
+
 impl StoredFrontCheck {
-    /// An answered check that holds no segment, for a build with nothing to
-    /// ask or no store to ask.
-    fn answered_empty() -> Self {
+    fn new(source: Option<(Rc<RemoteSegments>, ObjectPrefix)>) -> Self {
+        let front = source.is_none().then(StoredFront::default);
         Self {
-            held: Rc::new(RefCell::new(Some(Vec::new()))),
+            source,
+            front: Rc::new(RefCell::new(front)),
             scope: iggy_object_store::TierScope::new(),
         }
     }
 
     fn answered(&self) -> bool {
-        self.held.borrow().is_some()
+        self.front.borrow().is_some()
     }
 
     fn holds(&self, record: &SegmentRecord) -> bool {
-        self.held
-            .borrow()
-            .as_ref()
-            .is_some_and(|held| held.contains(record))
+        self.front.borrow().as_ref().is_some_and(|front| {
+            front
+                .records
+                .binary_search_by_key(&record.start_offset, |entry| entry.start_offset)
+                .is_ok_and(|slot| front.records[slot] == *record)
+        })
     }
 }
 
@@ -1399,6 +1433,11 @@ pub enum PartitionTransferUnavailable {
     /// a group of two that holds nothing serves instead, because this refusal
     /// would never end there.
     NothingCommitted,
+    /// The source cannot establish the gap before its append position.
+    UnprovenAppendReservation {
+        /// The empty tail the source would have to transfer.
+        offset: u64,
+    },
     /// More retained segments than the manifest can carry entries for.
     ManifestTooLarge {
         /// How many entries the offer needs.
@@ -1461,6 +1500,7 @@ impl PartitionTransferUnavailable {
             | Self::StoreCheckPending
             | Self::OfferBuildInProgress { .. } => true,
             Self::NoPartitionDir
+            | Self::UnprovenAppendReservation { .. }
             | Self::MissingPrepareChecksum { .. }
             | Self::ConsumerOffsetsTooLarge { .. }
             | Self::ConsumerOffsetStateInconsistent { .. }
@@ -1489,6 +1529,9 @@ impl fmt::Display for PartitionTransferUnavailable {
             Self::RepairTailExpired => write!(f, "the snapshot's retained repair tail expired"),
             Self::MissingPrepareChecksum { op } => {
                 write!(f, "partition has no checksum for committed op {op}")
+            }
+            Self::UnprovenAppendReservation { offset } => {
+                write!(f, "cannot prove the reserved append position at {offset}")
             }
             Self::NoPartitionDir => write!(f, "partition has no on-disk directory"),
             Self::RepairInProgress => write!(f, "partition is itself mid-repair"),
@@ -2259,7 +2302,7 @@ impl PendingInstall {
     fn append_start(&self) -> u64 {
         self.offsets_wire
             .reserved_append_offset
-            .unwrap_or(self.next_offset)
+            .map_or(self.next_offset, |reservation| reservation.offset)
     }
 }
 

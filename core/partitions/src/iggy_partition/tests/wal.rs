@@ -270,27 +270,7 @@ async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should
         .await
         .unwrap();
     receiver.consensus().sequencer().set_sequence(2);
-    let missing = crate::state_transfer::StagedSegmentMeta {
-        start_offset: 0,
-        end_offset: 0,
-        index_size: 0,
-        size: 8,
-        start_timestamp: 0,
-        end_timestamp: 0,
-        max_timestamp: 0,
-        log_staging: directory.path().join("00000000000000000000.log.staging"),
-        index_staging: directory.path().join("00000000000000000000.index.staging"),
-        checksum: 0,
-        hashes: None,
-        linked: false,
-        gap_start: None,
-        holds_placed: false,
-    };
-    let offsets = crate::state_transfer::ConsumerOffsetsWire {
-        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
-        next_offset: 1,
-        ..Default::default()
-    };
+    let (missing, offsets) = missing_install_segment(directory.path());
     let error = receiver
         .install_state_transfer(&repair_config(), 2, vec![missing], &offsets.encode())
         .await
@@ -313,6 +293,212 @@ async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should
             .iter()
             .any(|action| matches!(action, VsrAction::SendRequestStartView { .. }))
     }));
+}
+
+fn missing_install_segment(
+    directory: &std::path::Path,
+) -> (
+    crate::state_transfer::StagedSegmentMeta,
+    crate::state_transfer::ConsumerOffsetsWire,
+) {
+    let missing = crate::state_transfer::StagedSegmentMeta {
+        start_offset: 0,
+        end_offset: 0,
+        index_size: 0,
+        size: 8,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        log_staging: directory.join("00000000000000000000.log.staging"),
+        index_staging: directory.join("00000000000000000000.index.staging"),
+        checksum: 0,
+        hashes: None,
+        linked: false,
+        gap_start: None,
+        holds_placed: false,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+        next_offset: 1,
+        ..Default::default()
+    };
+    (missing, offsets)
+}
+
+#[compio::test]
+async fn given_a_commit_during_failed_install_cleanup_when_converging_should_keep_the_prepare() {
+    for cleanup_fails in [false, true] {
+        let (directory, mut receiver) = transfer_receiver();
+        let config = repair_config();
+        let held = checksummed_segment_prepare(2, 0, 1, b"still held");
+        let expected = held.as_slice().to_vec();
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(held.into_frozen())
+            .await
+            .unwrap();
+        receiver.consensus().sequencer().set_sequence(2);
+        let (missing, offsets) = missing_install_segment(directory.path());
+        receiver
+            .queue_state_transfer_install(2, vec![missing], &offsets.encode(), 0)
+            .unwrap();
+        let mut converged = false;
+        for _ in 0..64 {
+            let step = Box::pin(receiver.resume_io(&config)).await;
+            if matches!(step, crate::PartitionIoStep::Progress) {
+                continue;
+            }
+            let crate::PartitionIoStep::Ready(plan) = step else {
+                panic!("install stopped before convergence");
+            };
+            let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+            let mut result = Box::pin(captured.job.execute()).await;
+            if let crate::PartitionIoResult::Transfer(crate::io::TransferFileResult::Converged {
+                segment,
+                ..
+            }) = &mut result
+            {
+                assert!(segment.is_ok());
+                receiver.consensus().advance_commit_max(2);
+                if cleanup_fails {
+                    *segment = Err(iggy_common::IggyError::CannotSyncFile);
+                }
+                converged = true;
+            }
+            receiver.accept_io(captured.identity, result).unwrap();
+            if let Some(gate) = captured.gate {
+                gate.release();
+            }
+            if converged {
+                break;
+            }
+        }
+        assert!(converged);
+        let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+        let error = outcome.unwrap_err();
+        if cleanup_fails {
+            assert!(
+                matches!(
+                    error,
+                    crate::state_transfer::PartitionInstallError::ConvergeFailed { .. }
+                ),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    crate::state_transfer::PartitionInstallError::SwapIo { .. }
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            receiver
+                .log
+                .journal()
+                .inner
+                .repair_entry(2)
+                .unwrap()
+                .as_slice(),
+            expected
+        );
+        assert!(receiver.consensus().is_storage_recovering());
+    }
+}
+
+#[compio::test]
+async fn given_a_commit_after_live_unlink_when_retiring_the_journal_should_keep_its_prepare() {
+    for with_segment in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, mut receiver) = Box::pin(super::linked_gap_files::linked_primary_on_disk(
+            directory.path(),
+        ))
+        .await;
+        receiver.io_notifier.borrow_mut().take();
+        let held = checksummed_segment_prepare(2, 0, 1, b"held");
+        let expected = held.as_slice().to_vec();
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(held.into_frozen())
+            .await
+            .unwrap();
+        let mut staged = Vec::new();
+        if with_segment {
+            let (mut body, first_len) = held_and_pulled_batches(b"snapshot");
+            body.truncate(first_len);
+            let artifact = consensus::StateArtifact::for_bytes(
+                consensus::state_manifest::artifact_kind::SEGMENT_LOG,
+                0,
+                &body,
+            );
+            let spill = receiver.begin_transfer_segment_spill(&artifact, body, None);
+            let _ended = receiver.staging_work_ended.take().unwrap().await;
+            staged.push(
+                receiver.accept_transfer_segment_spill(
+                    spill.result.borrow_mut().take().unwrap().unwrap(),
+                ),
+            );
+        }
+        let offsets = crate::state_transfer::ConsumerOffsetsWire {
+            dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+            next_offset: 1,
+            ..Default::default()
+        };
+        receiver
+            .queue_state_transfer_install(1, staged, &offsets.encode(), 0)
+            .unwrap();
+        let mut removed = false;
+        for _ in 0..64 {
+            let step = Box::pin(receiver.resume_io(&config)).await;
+            if matches!(step, crate::PartitionIoStep::Progress) {
+                continue;
+            }
+            let crate::PartitionIoStep::Ready(plan) = step else {
+                panic!("install stopped before unlink");
+            };
+            let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+            let result = Box::pin(captured.job.execute()).await;
+            removed = matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(())));
+            receiver.accept_io(captured.identity, result).unwrap();
+            if let Some(gate) = captured.gate {
+                gate.release();
+            }
+            if removed {
+                break;
+            }
+        }
+        assert!(removed);
+        receiver.consensus().advance_commit_max(2);
+        let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(
+                    crate::state_transfer::PartitionInstallError::OfferErasesHeldOps {
+                        commit_op: 1,
+                        held_max: 2
+                    }
+                )
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            receiver
+                .log
+                .journal()
+                .inner
+                .repair_entry(2)
+                .unwrap()
+                .as_slice(),
+            expected
+        );
+        assert!(receiver.fatal().is_some());
+    }
 }
 
 /// An install below the head keeps the head, and an offer at or below the

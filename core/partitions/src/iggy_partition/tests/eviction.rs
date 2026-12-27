@@ -184,13 +184,14 @@ impl crate::RemoteObjects for SlowVerifiedStore {
         panic!("only verification should access the store")
     }
 
-    fn eviction_heads<'a>(
+    fn indexed_segment_heads<'a>(
         &'a self,
         log_key: &'a str,
         index_key: &'a str,
-        _size: u64,
+        _record: &crate::segment_chain::SegmentRecord,
+        _progress: iggy_object_store::VerificationProgress,
         _scope: iggy_object_store::TierScopeToken,
-    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
         async move {
             compio::time::sleep(Duration::from_millis(1)).await;
             self.clock
@@ -198,6 +199,7 @@ impl crate::RemoteObjects for SlowVerifiedStore {
                 .set(self.clock.elapsed.get() + Duration::from_secs(6));
             futures::future::try_join(self.objects.head(log_key), self.objects.head(index_key))
                 .await
+                .map(Some)
         }
         .boxed_local()
     }

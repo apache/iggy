@@ -130,7 +130,12 @@ impl TierServiceConfig {
             TierJobClass::Upload => self.upload,
             TierJobClass::FreshUpload => self.fresh_upload,
             TierJobClass::SpeculativeFetch => self.speculative_fetch,
-            TierJobClass::Delete => self.delete,
+            // Bound scans like deletes, with separate slots for each.
+            TierJobClass::Delete | TierJobClass::SegmentVerification => self.delete,
+            TierJobClass::SegmentVersion => ClassLimits {
+                jobs: 4,
+                bytes: None,
+            },
             TierJobClass::Housekeeping => self.housekeeping,
             TierJobClass::PeerCopy => self.peer_copy,
             TierJobClass::PeerCopyControl
@@ -380,7 +385,7 @@ struct Inner<S, B> {
     bus: B,
     store: Rc<TierStore<S, B>>,
     /// Indexed by [`slot`].
-    classes: RefCell<[ClassState; 11]>,
+    classes: RefCell<[ClassState; TierJobClass::ALL.len()]>,
 }
 
 impl<S, B> Inner<S, B> {
@@ -475,13 +480,15 @@ impl<S, B> Drop for HeldSlot<S, B> {
 
 /// Whether the queue of `class` may start a job while the other classes wait
 /// as they do.
-fn may_start(classes: &[ClassState; 11], class: TierJobClass) -> bool {
+fn may_start(classes: &[ClassState; TierJobClass::ALL.len()], class: TierJobClass) -> bool {
     let waits = |other| classes[slot(other)].waits();
     match class {
         TierJobClass::DemandFetch
         | TierJobClass::Upload
         | TierJobClass::FreshUpload
         | TierJobClass::Delete
+        | TierJobClass::SegmentVerification
+        | TierJobClass::SegmentVersion
         | TierJobClass::PeerCopy
         | TierJobClass::PeerCopyControl
         | TierJobClass::PeerCopyVersion
@@ -510,5 +517,7 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::PeerCopyVersion => 8,
         TierJobClass::PeerCopyListing => 9,
         TierJobClass::PeerCopyMarker => 10,
+        TierJobClass::SegmentVerification => 11,
+        TierJobClass::SegmentVersion => 12,
     }
 }

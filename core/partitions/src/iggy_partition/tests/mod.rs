@@ -1323,7 +1323,7 @@ async fn serve_offer(
         "{first:?}"
     );
     settle_partition_io(partition, &config).await;
-    partition.state_transfer_offer(&config).await.unwrap()
+    after_store_check(partition, &config).await.unwrap()
 }
 
 /// The first offer round of `partition` that does not wait for the store.
@@ -1910,8 +1910,8 @@ fn file_len(path: &std::path::Path) -> u64 {
 }
 
 /// Runs the tick's superblock step between install steps, as the shard does.
-async fn finish_install_io<SB: SuperblockStore>(
-    partition: &mut IggyPartition<IggyMessageBus, SB>,
+async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
 ) -> Result<
     crate::state_transfer::PartitionInstallOutcome,
     crate::state_transfer::PartitionInstallError,

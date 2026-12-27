@@ -414,8 +414,30 @@ async fn given_a_plan_of_a_partition_that_left_the_shard_when_it_reads_should_ke
 async fn given_evicted_segments_without_a_local_index_when_polling_should_fetch_the_index_object() {
     let (directory, mut partition, store, local) = Box::pin(uploaded_partition()).await;
     attach(&mut partition, store.clone());
+    // Either batch is a usable sparse anchor. A query below the first
+    // indexed offset starts at byte zero.
+    let mut uploaded = Vec::new();
+    for start in SEALED {
+        let key = object_key(start, SegmentObject::Log);
+        let size = partition.sealed_segment_record(start).unwrap().size;
+        let log = ObjectStore::get_range(&*store, &key, 0..size)
+            .await
+            .unwrap();
+        let second_at = BatchHeader::decode(&log.bytes).unwrap().total_size();
+        let second = BatchHeader::decode(&log.bytes[second_at..]).unwrap();
+        let sparse: Vec<u8> = [second.base_offset, second.base_timestamp, second_at as u64]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        put(
+            &store,
+            &object_key(start, SegmentObject::Index),
+            sparse.clone(),
+        )
+        .await;
+        uploaded.push(sparse);
+    }
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
-    let uploaded = SEALED.map(|start| std::fs::read(index_path(directory.path(), start)).unwrap());
     for start_offset in SEALED {
         std::fs::remove_file(index_path(directory.path(), start_offset)).unwrap();
     }
@@ -522,10 +544,11 @@ async fn given_a_segment_evicted_after_planning_when_a_warm_walk_reaches_it_shou
     forget_descriptors(&warm);
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
 
+    let before = outage.gets.get();
     // The owner admitted the poll without a place among the cold ones, so it
     // may not wait on the store.
     let result = warm.execute().await;
-    assert_eq!(outage.gets.get(), 0, "a warm poll reached the store");
+    assert_eq!(outage.gets.get(), before, "a warm poll reached the store");
     assert_eq!(result.message_count, 0);
     assert_eq!(result.read_error, Some(IggyError::TransientNotAccepted));
 
@@ -789,6 +812,7 @@ async fn partition_on_outage() -> (
     confirm(&mut partition, &SEALED);
     attach(&mut partition, outage.clone());
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
+    outage.gets.set(0);
     (directory, partition, outage, local)
 }
 
@@ -1191,6 +1215,8 @@ async fn fetching_partition() -> (
     oneshot::Sender<()>,
 ) {
     let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+    attach(&mut partition, store.clone());
+    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     let (release, gate) = oneshot::channel();
     let gated = Rc::new(Gated {
         store,
@@ -1198,7 +1224,6 @@ async fn fetching_partition() -> (
         waiting: Cell::new(false),
     });
     attach(&mut partition, gated.clone());
-    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     std::fs::remove_file(index_path(directory.path(), 0)).unwrap();
     let mut poll: InFlight = Box::pin(plan(&mut partition, PollingStrategy::offset(0)).execute());
     while !gated.waiting.get() {

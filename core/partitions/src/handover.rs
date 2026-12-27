@@ -94,21 +94,10 @@ impl fmt::Debug for HandoverStoreProbe {
 }
 
 impl HandoverStoreProbe {
-    /// Only providers that scan bodies require an extra probe just before the
-    /// cut. A newly uncheckable history must not bypass that gate either.
+    /// A cut relying on evicted history needs fresh versions of every log/index pair.
     #[must_use]
     pub fn requires_fresh_check(&self) -> bool {
-        match &self.records {
-            Ok(records) if records.is_empty() => false,
-            Ok(_) => {
-                self.prefix.is_none()
-                    || self
-                        .remote
-                        .as_ref()
-                        .is_none_or(|remote| remote.verifies_segment_bodies())
-            }
-            Err(_) => true,
-        }
+        !self.records.as_ref().is_ok_and(Vec::is_empty)
     }
 
     fn version_budget(records: usize) -> Duration {
@@ -947,16 +936,14 @@ where
         async move { probe.check(&mut HandoverVersions::default()).await }
     }
 
-    /// A filesystem cut must wait for the readiness scan of its evicted prefix.
+    /// A cut must wait for the readiness scan of its evicted prefix.
     #[must_use]
     pub fn handover_scans_evicted_files(&self) -> bool {
         self.log
             .segments()
             .first()
             .is_some_and(|segment| segment.location == SegmentLocation::Remote)
-            && self
-                .remote_segments()
-                .is_some_and(|remote| remote.verifies_segment_bodies())
+            && self.remote_segments().is_some()
     }
 
     /// Capture the evicted history for a background store probe.

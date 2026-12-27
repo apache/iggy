@@ -20,10 +20,11 @@
 //! consumer group owners, the producers and the machines' snapshot.
 
 use super::{
-    CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_MAGIC,
-    CONSUMER_OFFSETS_RESERVATION_VERSION, CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN,
-    ConsumerOffsetsWire, ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, OWNERSHIP_ENTRY_LEN,
-    PARTITION_RECEIPT_BYTES_MAX, PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN,
+    AppendReservation, CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ANCHORED_VERSION,
+    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_MAGIC, CONSUMER_OFFSETS_RESERVATION_VERSION,
+    CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire,
+    ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX,
+    PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN,
 };
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::producer_state::{
@@ -43,7 +44,7 @@ use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::ConsumerKind;
 
 impl ConsumerOffsetsWire {
-    /// Encode: `magic | version u8 | next_offset u64 | [reserved_append_offset u64] |
+    /// Encode: `magic | version u8 | next_offset u64 | [reserved_append_offset u64 [sealed_start u64]] |
     /// emptied_at u64 |
     /// required_metadata_frontier u64 | dedup_capacity u32 |
     /// consumer_count u32 | group_count u32 | external_group_count u32 |
@@ -69,14 +70,17 @@ impl ConsumerOffsetsWire {
         self.encode_with_reservation(None)
     }
 
-    fn encode_with_reservation(&self, append_offset: Option<u64>) -> Vec<u8> {
-        let reserved = self.encoded_size(append_offset.is_some());
+    fn encode_with_reservation(&self, reservation: Option<AppendReservation>) -> Vec<u8> {
+        let reserved = self.encoded_size(reservation);
         let mut out = Vec::with_capacity(reserved);
         out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
-        out.push(self.release_version(append_offset.is_some()));
+        out.push(self.release_version(reservation));
         out.extend_from_slice(&self.next_offset.to_le_bytes());
-        if let Some(offset) = append_offset {
-            out.extend_from_slice(&offset.to_le_bytes());
+        if let Some(reservation) = reservation {
+            out.extend_from_slice(&reservation.offset.to_le_bytes());
+            if let Some(start) = reservation.sealed_start {
+                out.extend_from_slice(&start.to_le_bytes());
+            }
         }
         out.extend_from_slice(&self.emptied_at.to_le_bytes());
         out.extend_from_slice(&self.required_metadata_frontier.to_le_bytes());
@@ -156,10 +160,15 @@ impl ConsumerOffsetsWire {
         }
     }
 
-    fn release_version(&self, has_reservation: bool) -> u8 {
-        if has_reservation {
-            CONSUMER_OFFSETS_RESERVATION_VERSION
-        } else if crate::release_activation::release_part(self.machines.as_ref()).is_some() {
+    fn release_version(&self, reservation: Option<AppendReservation>) -> u8 {
+        if let Some(reservation) = reservation {
+            return if reservation.sealed_start.is_some() {
+                CONSUMER_OFFSETS_ANCHORED_VERSION
+            } else {
+                CONSUMER_OFFSETS_RESERVATION_VERSION
+            };
+        }
+        if crate::release_activation::release_part(self.machines.as_ref()).is_some() {
             CONSUMER_OFFSETS_ACTIVATED_VERSION
         } else if self.machines.as_ref().is_some_and(|snapshot| {
             snapshot
@@ -287,8 +296,7 @@ impl ConsumerOffsetsWire {
         if magic != CONSUMER_OFFSETS_MAGIC {
             return Err(ConsumerOffsetsWireError::BadMagic);
         }
-        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_RESERVATION_VERSION).contains(&version)
-        {
+        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ANCHORED_VERSION).contains(&version) {
             return Err(ConsumerOffsetsWireError::UnsupportedVersion { version });
         }
         let next_offset = cursor.u64()?;
@@ -341,7 +349,7 @@ impl ConsumerOffsetsWire {
             Self::decode_machine_section(&mut cursor)?
         };
         let release_floor = crate::release_activation::release_part(machines.as_ref());
-        if (version != CONSUMER_OFFSETS_RESERVATION_VERSION
+        if (version < CONSUMER_OFFSETS_RESERVATION_VERSION
             && matches!(version, 10 | CONSUMER_OFFSETS_ACTIVATED_VERSION)
                 != release_floor.is_some())
             || release_floor.is_some_and(|floor| {
@@ -386,15 +394,21 @@ impl ConsumerOffsetsWire {
         cursor: &mut LeCursor<'_>,
         version: u8,
         next_offset: u64,
-    ) -> Result<Option<u64>, ConsumerOffsetsWireError> {
-        if version != CONSUMER_OFFSETS_RESERVATION_VERSION {
+    ) -> Result<Option<AppendReservation>, ConsumerOffsetsWireError> {
+        if version < CONSUMER_OFFSETS_RESERVATION_VERSION {
             return Ok(None);
         }
         let offset = cursor.u64()?;
-        if offset <= next_offset {
+        let sealed_start = (version == CONSUMER_OFFSETS_ANCHORED_VERSION)
+            .then(|| cursor.u64())
+            .transpose()?;
+        if offset <= next_offset || sealed_start.is_some_and(|start| start >= next_offset) {
             return Err(ConsumerOffsetsWireError::InvalidAppendReservation);
         }
-        Ok(Some(offset))
+        Ok(Some(AppendReservation {
+            offset,
+            sealed_start,
+        }))
     }
 
     /// `[length u32 | snapshot bytes]`, absent without machines.
@@ -501,11 +515,16 @@ impl ConsumerOffsetsWire {
         [&self.consumers, &self.groups, &self.external_groups]
     }
 
-    fn encoded_size(&self, has_reservation: bool) -> usize {
+    fn encoded_size(&self, reservation: Option<AppendReservation>) -> usize {
         CONSUMER_OFFSETS_MAGIC.len()
             + size_of::<u8>()
             + 3 * size_of::<u64>()
-            + usize::from(has_reservation) * size_of::<u64>()
+            + usize::from(reservation.is_some()) * size_of::<u64>()
+            + usize::from(
+                reservation
+                    .and_then(|reserved| reserved.sealed_start)
+                    .is_some(),
+            ) * size_of::<u64>()
             + (ConsumerKind::COUNT + 2) * size_of::<u32>()
             + self
                 .offset_sections()

@@ -296,7 +296,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 24 adds partition transfer offsets artifact version 13. An offer
 /// can carry a reserved append position separately from its committed frontier.
 /// Learner-only `PrepareProgress` kinds prove that position before a singleton cut.
-pub const REPLICA_WIRE_REVISION: u32 = 24;
+///
+/// Revision 25 binds a reserved append position to its preceding sealed segment
+/// in partition offsets artifact version 14 and in the learner's cut proof.
+pub const REPLICA_WIRE_REVISION: u32 = 25;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

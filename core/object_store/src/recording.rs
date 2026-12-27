@@ -27,7 +27,7 @@ use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode,
-    PutOptions, PutOutcome,
+    PutOptions, PutOutcome, VerificationProgress,
 };
 
 /// One call that reached a [`RecordingStore`].
@@ -196,6 +196,7 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         index: &str,
         size: u64,
         check: &dyn crate::store::IndexedLogCheck,
+        progress: &VerificationProgress,
     ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
         self.calls.push(StoreCall::Head {
             key: log.to_owned(),
@@ -204,7 +205,7 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
             key: index.to_owned(),
         });
         self.inner
-            .head_verified_indexed(log, index, size, check)
+            .head_verified_indexed(log, index, size, check, progress)
             .await
     }
 

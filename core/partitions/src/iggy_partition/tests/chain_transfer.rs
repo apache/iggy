@@ -481,8 +481,7 @@ enum FinalHeadFault {
 struct PacedInstallStore {
     store: Rc<MemoryStore>,
     clock: Rc<InstallClock>,
-    /// Represents all the range reads of a large sparse index using a small
-    /// real segment, without sleeping or allocating its full log.
+    /// Elapsed time for each completed range of a real replacement.
     range_elapsed: Duration,
     deep_reads_finished: Cell<bool>,
     final_fault: Option<(SegmentObject, FinalHeadFault)>,
@@ -495,8 +494,8 @@ impl RemoteObjects for PacedInstallStore {
         range: std::ops::Range<u64>,
     ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
         async move {
+            self.clock.0.set(self.clock.0.get() + self.range_elapsed);
             if key == object_key(2, SegmentObject::Log) {
-                self.clock.0.set(self.clock.0.get() + self.range_elapsed);
                 self.deep_reads_finished.set(true);
             }
             ObjectStore::get_range(&*self.store, key, range).await
@@ -733,14 +732,15 @@ async fn given_slow_valid_replacement_reads_when_installing_should_start_the_pro
     let root = tempfile::tempdir().unwrap();
     let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
     Box::pin(commit_records(&mut receiver, 1, &segment_records(3))).await;
-    let elapsed = Duration::from_millis(1024 * 40);
-    let clock = attach_paced_store(&mut receiver, Rc::clone(&store), elapsed, None);
+    let per_range = Duration::from_secs(3);
+    let clock = attach_paced_store(&mut receiver, Rc::clone(&store), per_range, None);
 
     Box::pin(install_with_chain(&mut receiver, &offer, chain))
         .await
         .unwrap();
     Box::pin(finish_install_io(&mut receiver)).await.unwrap();
-    assert_eq!(clock.0.get(), elapsed);
+    // Two complete log/index pairs advance the clock across several GET deadlines.
+    assert_eq!(clock.0.get(), 4 * per_range);
     assert_eq!(receiver.offset_frontier(), ORIGIN_OPS);
     assert!(!Path::new(&config.get_messages_path(1, 1, 0, 0)).exists());
 }
@@ -801,6 +801,12 @@ impl RemoteObjects for GatedInstallStore {
         range: std::ops::Range<u64>,
     ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
         async move {
+            let gate = (key == object_key(2, SegmentObject::Index))
+                .then(|| self.later_gate.borrow_mut().take())
+                .flatten();
+            if let Some(gate) = gate {
+                gate.await.unwrap();
+            }
             let result = ObjectStore::get_range(&*self.store, key, range).await;
             if key == object_key(0, SegmentObject::Log)
                 && let Some(sampled) = self.earlier_sampled.borrow_mut().take()
@@ -816,16 +822,7 @@ impl RemoteObjects for GatedInstallStore {
         &'a self,
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
-        async move {
-            let gate = (key == object_key(2, SegmentObject::Index))
-                .then(|| self.later_gate.borrow_mut().take())
-                .flatten();
-            if let Some(gate) = gate {
-                gate.await.unwrap();
-            }
-            ObjectStore::head(&*self.store, key).await
-        }
-        .boxed_local()
+        ObjectStore::head(&*self.store, key).boxed_local()
     }
 }
 
@@ -839,18 +836,14 @@ async fn given_a_version_lost_while_deep_checks_run_when_installing_should_keep_
     Box::pin(commit_records(&mut receiver, 1, &segment_records(3))).await;
     let (sampled, first_sample) = oneshot::channel();
     let (release, gate) = oneshot::channel();
-    let clock = Rc::new(InstallClock::default());
-    receiver.set_remote_segments(Rc::new(
-        crate::RemoteSegments::new(
-            Rc::new(GatedInstallStore {
-                store: Rc::clone(&store),
-                earlier_sampled: RefCell::new(Some(sampled)),
-                later_gate: RefCell::new(Some(gate)),
-            }),
-            layout(),
-        )
-        .with_runtime(Rc::clone(&clock) as Rc<dyn ReadRuntime>),
-    ));
+    attach(
+        &mut receiver,
+        Rc::new(GatedInstallStore {
+            store: Rc::clone(&store),
+            earlier_sampled: RefCell::new(Some(sampled)),
+            later_gate: RefCell::new(Some(gate)),
+        }),
+    );
     Box::pin(install_with_chain(&mut receiver, &offer, chain))
         .await
         .unwrap();
@@ -861,7 +854,6 @@ async fn given_a_version_lost_while_deep_checks_run_when_installing_should_keep_
         first_sample.await.unwrap();
         server_common::yield_to_reactor().await;
         lose(&store, 0, SegmentObject::Log).await;
-        clock.0.set(Duration::from_secs(120));
         release.send(()).unwrap();
     };
     let (outcome, ()) = compio::time::timeout(
@@ -1567,7 +1559,7 @@ async fn drive_through_final_frontier(
 
 async fn copy_store_to_filesystem(store: &MemoryStore, root: &Path) -> iggy_object_store::FsStore {
     let target = iggy_object_store::FsStore::new(root);
-    for start in [0, 2] {
+    for start in ORIGIN_SEALED {
         for object in [SegmentObject::Log, SegmentObject::Index] {
             let key = object_key(start, object);
             let meta = ObjectStore::head(store, &key).await.unwrap();
@@ -1787,6 +1779,63 @@ async fn given_a_stored_segment_that_differs_in_the_store_when_offering_should_s
     assert_eq!(offered(&offer), [4, 6]);
 }
 
+#[compio::test]
+async fn given_an_unusable_index_when_rebuilding_an_offer_should_send_and_keep_the_local_log() {
+    for filesystem in [false, true] {
+        let (directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+        if filesystem {
+            let root = tempfile::tempdir().unwrap();
+            let fs = Rc::new(copy_store_to_filesystem(&store, root.path()).await);
+            attach(&mut origin, fs.clone());
+            Box::pin(check_offer_index(&mut origin, directory.path(), &*fs)).await;
+        } else {
+            Box::pin(check_offer_index(&mut origin, directory.path(), &*store)).await;
+        }
+    }
+}
+
+async fn check_offer_index(
+    origin: &mut IggyPartition<IggyMessageBus>,
+    directory: &Path,
+    store: &impl ObjectStore,
+) {
+    let healthy = Box::pin(serve_offer(origin)).await;
+    assert_eq!(offered(&healthy), [6]);
+
+    let record = origin.sealed_segment_record(4).unwrap();
+    let key = object_key(4, SegmentObject::Index);
+    let index = ObjectStore::get_range(store, &key, 0..record.size)
+        .await
+        .unwrap()
+        .bytes;
+    let mut bad = index.to_vec();
+    bad[8] ^= 1;
+    store
+        .put(&key, PutBody::from_bytes(bad), &PutOptions::default())
+        .await
+        .unwrap();
+    let local = directory.join(format!("{:020}.log", record.start_offset));
+    let original = std::fs::read(&local).unwrap();
+    for _ in 0..2 {
+        let offer = Box::pin(serve_offer(origin)).await;
+        assert_eq!(offered(&offer), [4, 6]);
+        assert!(
+            offered_chain(&offer)
+                .records
+                .contains(&ChainRecord::Sealed(record))
+        );
+        Box::pin(evict(origin, record.end_offset, KEEP_NOTHING)).await;
+        assert_eq!(std::fs::read(&local).unwrap(), original);
+    }
+
+    store
+        .put(&key, PutBody::from_bytes(index), &PutOptions::default())
+        .await
+        .unwrap();
+    let repaired = Box::pin(serve_offer(origin)).await;
+    assert_eq!(offered(&repaired), [6]);
+}
+
 /// The receiver takes the stored front as the front of its log, so the
 /// first segment the store lacks ends it, and every segment after it sends
 /// its bytes, stored or not.
@@ -1813,6 +1862,58 @@ async fn given_a_stored_segment_missing_from_the_store_when_offering_should_send
             advanced(sealed[2]),
         ]
     );
+}
+
+/// Both HEADs succeed, but the caller's deadline has elapsed when they return.
+struct LateHeads {
+    store: Rc<MemoryStore>,
+    clock: Rc<InstallClock>,
+}
+
+impl RemoteObjects for LateHeads {
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        async move {
+            self.clock
+                .0
+                .set(self.clock.0.get() + Duration::from_secs(6));
+            ObjectStore::head(&*self.store, key).await
+        }
+        .boxed_local()
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        _range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        panic!("an expired HEAD cannot start a body check")
+    }
+}
+
+#[compio::test]
+async fn given_late_heads_when_offering_or_evicting_should_supply_the_local_log() {
+    let (directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let clock = Rc::new(InstallClock::default());
+    origin.set_remote_segments(Rc::new(
+        crate::RemoteSegments::new(
+            Rc::new(LateHeads {
+                store,
+                clock: clock.clone(),
+            }),
+            layout(),
+        )
+        .with_runtime(clock),
+    ));
+    let local = directory.path().join(format!("{:020}.log", 4));
+    let original = std::fs::read(&local).unwrap();
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offered(&offer), [4, 6]);
+    let floor = origin.sealed_segment_record(4).unwrap().end_offset;
+    Box::pin(evict(&mut origin, floor, KEEP_NOTHING)).await;
+    assert_eq!(std::fs::read(local).unwrap(), original);
 }
 
 /// A store that answers no request.
@@ -1864,7 +1965,8 @@ async fn given_no_store_to_ask_when_offering_should_send_the_bytes_on_the_sender
 #[compio::test]
 async fn given_an_evicted_prefix_when_checking_a_move_should_hold_until_every_object_is_readable() {
     let (_directory, mut copy, store) = Box::pin(tiered_origin_with_store()).await;
-    assert!(!copy.handover_scans_evicted_files());
+    assert!(copy.handover_scans_evicted_files());
+    assert!(copy.handover_store_probe().requires_fresh_check());
     let fs_root = tempfile::tempdir().unwrap();
     attach(
         &mut copy,
@@ -1921,6 +2023,27 @@ async fn given_an_object_lost_after_an_offer_when_offering_again_should_send_its
     let offer = Box::pin(serve_offer(&mut origin)).await;
 
     assert_eq!(offered(&offer).first(), Some(&4));
+}
+
+#[compio::test]
+async fn given_an_index_lost_while_pinning_an_offer_should_repin_with_local_bytes() {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let config = repair_config();
+    assert!(matches!(
+        Box::pin(after_store_check(&mut origin, &config)).await,
+        Err(PartitionTransferUnavailable::FlushPending)
+    ));
+    lose(&store, 4, SegmentObject::Index).await;
+    Box::pin(settle_partition_io(&mut origin, &config)).await;
+    assert!(matches!(
+        Box::pin(after_store_check(&mut origin, &config)).await,
+        Err(PartitionTransferUnavailable::FlushPending)
+    ));
+    Box::pin(settle_partition_io(&mut origin, &config)).await;
+    let offer = Box::pin(after_store_check(&mut origin, &config))
+        .await
+        .unwrap();
+    assert_eq!(offered(&offer), [4, 6]);
 }
 
 /// The shard drops a build nobody pulls any more, and the store's answer

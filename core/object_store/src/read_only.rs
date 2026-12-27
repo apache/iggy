@@ -32,7 +32,7 @@ use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
-    PutBody, PutOptions, PutOutcome,
+    PutBody, PutOptions, PutOutcome, VerificationProgress,
 };
 
 /// An [`ObjectStore`] that passes reads to its provider and refuses every
@@ -95,9 +95,10 @@ impl ObjectStore for ReadOnlyStore {
         index: &str,
         size: u64,
         check: &dyn IndexedLogCheck,
+        progress: &VerificationProgress,
     ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
         self.reader
-            .head_verified_indexed(log, index, size, check)
+            .head_verified_indexed(log, index, size, check, progress)
             .await
     }
 
@@ -170,6 +171,7 @@ trait ObjectReader {
         index: &'a str,
         size: u64,
         check: &'a dyn IndexedLogCheck,
+        progress: &'a VerificationProgress,
     ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>>;
 
     fn verification_read_budget(&self, size: u64) -> Duration;
@@ -213,9 +215,10 @@ impl<S: ObjectStore> ObjectReader for Reads<S> {
         index: &'a str,
         size: u64,
         check: &'a dyn IndexedLogCheck,
+        progress: &'a VerificationProgress,
     ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
         self.0
-            .head_verified_indexed(log, index, size, check)
+            .head_verified_indexed(log, index, size, check, progress)
             .boxed_local()
     }
 

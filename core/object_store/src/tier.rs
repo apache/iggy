@@ -79,11 +79,15 @@ pub enum TierJobClass {
     /// reading its copy when its marker could not be read for a while, so no
     /// other request of another partition may hold that read back.
     PeerCopyMarker,
+    /// Filesystem log and index scans for snapshot, eviction and handover checks.
+    SegmentVerification,
+    /// Metadata-only HEAD pairs that fence a previously verified segment.
+    SegmentVersion,
 }
 
 impl TierJobClass {
     /// Every class, in the order of their declaration.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::DemandFetch,
         Self::Upload,
         Self::FreshUpload,
@@ -95,6 +99,8 @@ impl TierJobClass {
         Self::PeerCopyVersion,
         Self::PeerCopyListing,
         Self::PeerCopyMarker,
+        Self::SegmentVerification,
+        Self::SegmentVersion,
     ];
 }
 

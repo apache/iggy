@@ -1834,22 +1834,27 @@ pub struct PrepareProgressHeader {
     /// Partition incarnation of the group, echoed by the reply.
     pub partition_incarnation: u64,
     /// Replication kinds: the op through which the primary sent prepares before this probe, echoed
-    /// by the reply. Recovery kinds: the high 64 bits of the challenge.
+    /// by the reply. Recovery kinds: the high 64 bits of the challenge. Learner append kinds:
+    /// the source's reserved append offset, echoed by the learner.
     pub observed_op: u64,
     /// Set by a reply: the end of the prefix that meets the prepare acknowledgment rules, at most
-    /// `held_op`. Zero in the recovery kinds.
+    /// `held_op`. A learner append frame carries the preceding segment start plus one,
+    /// or zero for an empty history. Zero in the recovery kinds.
     pub received_op: u64,
     /// Set by a reply: the end of the prefix that the backup holds with proof in the current view.
-    /// The primary finds replication gaps from it. Zero in the recovery kinds.
+    /// The primary finds replication gaps from it. A learner append frame carries the
+    /// committed offset frontier. Zero in the recovery kinds.
     pub held_op: u64,
     /// Probe: the primary's applied frontier (`commit_min`), for retention fallback. The reply
     /// echoes it. Zero in the recovery kinds.
     pub commit_op: u64,
-    /// [`Self::PROBE`], [`Self::REPLY`], [`Self::RECOVERY_PROBE`] or [`Self::RECOVERY_REPLY`].
+    /// [`Self::PROBE`], [`Self::REPLY`], [`Self::RECOVERY_PROBE`], [`Self::RECOVERY_REPLY`],
+    /// [`Self::LEARNER_APPEND_PROBE`] or [`Self::LEARNER_APPEND_REPLY`].
     /// `validate` refuses any other value.
     pub kind: u8,
     /// 0 or 1. A reply sets 1 when it certifies `received_op`, and a recovery reply when the
-    /// sender's storage is trusted. A recovery probe sends 0.
+    /// sender's storage is trusted. Recovery and learner append probes send 0. A learner append
+    /// reply sends 1 after the learner proves the challenged position on disk.
     pub ready: u8,
     /// Recovery replies only, see [`Self::NO_HISTORY_RECORD`],
     /// [`Self::HISTORY_MISSING`] and [`Self::COPY_GONE`].
@@ -1931,9 +1936,8 @@ impl ConsensusHeader for PrepareProgressHeader {
             || (learner_append
                 && (self.group == crate::namespace::METADATA_GROUP
                     || self.nonce == 0
-                    || self.observed_op == 0
-                    || self.received_op != 0
-                    || self.held_op != 0
+                    || self.observed_op <= self.held_op
+                    || self.received_op > self.held_op
                     || (self.kind == Self::LEARNER_APPEND_REPLY) != (self.replica == u8::MAX)
                     || self.ready != u8::from(self.kind == Self::LEARNER_APPEND_REPLY)))
             || self.recovery_flags
@@ -1964,7 +1968,8 @@ impl PrepareProgressHeader {
     /// Challenge from a singleton source primary to its partition learner.
     /// `commit_op` is the exact durable applied op to prove, and `observed_op`
     /// is the source's reserved append position, not an op. `nonce` binds the
-    /// reply to this cut attempt. Both prefix fields stay zero.
+    /// reply to this cut attempt. `held_op` is the committed next offset.
+    /// `received_op` is the sealed predecessor's start plus one or zero for none.
     pub const LEARNER_APPEND_PROBE: u8 = 4;
     /// A learner (`replica = 255`) proved the challenged op and append position
     /// on its own disk. Echoes the probe's witness and nonce with `ready = 1`.

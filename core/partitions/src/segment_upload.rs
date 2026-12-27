@@ -39,15 +39,16 @@ use iggy_object_store::{
     ErrorClass, KeyLayout, ObjectMeta, ObjectPrefix, ObjectStore, ObjectStoreError, PutBody,
     PutMode, PutOptions, PutParts, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor,
     TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken, UserMetadata,
+    VerificationProgress, verify_indexed_ranges,
 };
 use server_common::disk_io::{DataFile, DiskIo};
 use server_common::send_messages::decode_batch_slice;
 
 use crate::iggy_index::IGGY_INDEX_SIZE;
-use crate::remote_segments::IndexCheck;
+use crate::remote_segments::{IndexCheck, SegmentIndexCheck};
 use crate::segment_chain::{SegmentHasher, SegmentRecord};
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
-use crate::segment_verify::{index_divergence, log_divergence};
+use crate::segment_verify::log_divergence;
 use crate::state_transfer::{ChunkHasher, hash_segment_range};
 
 /// Bytes of a file that one piece of a put body holds.
@@ -110,7 +111,7 @@ pub enum UploadError {
     },
     /// A request to the object store failed.
     #[error(transparent)]
-    Store(ObjectStoreError),
+    Store(#[from] ObjectStoreError),
 }
 
 impl UploadError {
@@ -241,9 +242,9 @@ async fn upload_segment_at<S: ObjectStore>(
 /// `.index` under `index_key`.
 ///
 /// An object that is there already counts as stored when it is the same one:
-/// a `.log` of the recorded size and checksum, and an `.index` that holds
-/// whole entries. A retried upload and one that a new primary repeats both
-/// meet their own objects this way.
+/// the `.log` must match the record, and an existing sparse `.index` must
+/// point to matching batch headers in that log. Another primary may have
+/// indexed a different subset of its batches.
 ///
 /// # Errors
 /// [`UploadError::MediaFault`] when the local files are not what the chain
@@ -349,7 +350,7 @@ pub async fn store_segment<S: ObjectStore>(
     match log_stored {
         Ok(()) => {}
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            let held = store.head(&log_key).await.map_err(UploadError::Store)?;
+            let held = store.head(&log_key).await?;
             if log_divergence(&held, record).is_some() {
                 return Err(UploadError::Diverged { key: log_key });
             }
@@ -369,19 +370,73 @@ pub async fn store_segment<S: ObjectStore>(
     let stored = put_if_absent(store, index_key, index, &index_options).await;
     match stored {
         Ok(()) => Ok(()),
-        // Sparse indexes differ between replicas, so an index another primary
-        // stored only has to be one.
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            let held = store.head(index_key).await.map_err(UploadError::Store)?;
-            if index_divergence(&held).is_some() {
-                return Err(UploadError::Diverged {
-                    key: index_key.to_owned(),
-                });
-            }
-            Ok(())
+            verify_existing_index(store, record, &log_key, index_key).await
         }
         Err(error) => Err(UploadError::Store(error)),
     }
+}
+
+async fn verify_existing_index<S: ObjectStore>(
+    store: &S,
+    record: &SegmentRecord,
+    log_key: &str,
+    index_key: &str,
+) -> Result<(), UploadError> {
+    let check = SegmentIndexCheck::from(record);
+    let heads = || futures::future::try_join(store.head(log_key), store.head(index_key));
+    let scans_locally = !store.verification_read_budget(1).is_zero();
+    let (log, index) = if scans_locally {
+        store
+            .head_verified_indexed(
+                log_key,
+                index_key,
+                record.size,
+                &check,
+                &VerificationProgress::default(),
+            )
+            .await?
+            .ok_or_else(|| {
+                ObjectStoreError::Unsupported("filesystem log and index verification".to_owned())
+            })?
+    } else {
+        heads().await?
+    };
+    if log_divergence(&log, record).is_some() {
+        return Err(UploadError::Diverged {
+            key: log_key.to_owned(),
+        });
+    }
+    if !is_whole_index(&index) {
+        return Err(UploadError::Diverged {
+            key: index_key.to_owned(),
+        });
+    }
+    // The filesystem scan checks both names again with the original files open.
+    if scans_locally {
+        return Ok(());
+    }
+    verify_indexed_ranges(
+        (log_key, &log),
+        (index_key, &index),
+        &check,
+        record.crc32c,
+        async |key, range| store.get_range(key, range).await,
+    )
+    .await?;
+    let (current_log, current_index) = heads().await?;
+    for (key, initial, current) in [
+        (log_key, log, current_log),
+        (index_key, index, current_index),
+    ] {
+        if initial != current {
+            return Err(ObjectStoreError::Contended {
+                key: key.to_owned(),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Whether `held`, the object under a segment's `.log` key, is the one
@@ -399,8 +454,7 @@ pub fn is_recorded_log(held: &ObjectMeta, record: &SegmentRecord) -> bool {
 }
 
 /// Whether `held`, the object under a segment's `.index` key, holds whole
-/// index entries, at least one. Sparse indexes differ between replicas, so
-/// no record says more of it.
+/// index entries, at least one.
 pub const fn is_whole_index(held: &ObjectMeta) -> bool {
     held.size != 0 && held.size.is_multiple_of(IGGY_INDEX_SIZE as u64)
 }

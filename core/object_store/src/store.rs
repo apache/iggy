@@ -15,16 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::ops::Range;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
+use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use futures::future::{self, Either};
 use futures::stream::{self, LocalBoxStream, Stream, StreamExt};
 
 use crate::copy::{ComposeSource, CopiedObject, CopySource};
@@ -179,8 +182,8 @@ pub trait ObjectStore {
     }
 
     /// Validate a fixed-width sparse index during the log's checksum pass
-    /// where verification reads the body locally. `None` means the caller
-    /// must use its ordinary HEAD and range-read verification.
+    /// where verification reads the body locally. Report completed log chunks
+    /// through [`VerificationProgress`]. `None` means the pair was not verified.
     ///
     /// # Errors
     /// As for [`Self::head_verified`], or for a malformed or replaced pair.
@@ -190,6 +193,7 @@ pub trait ObjectStore {
         _index: &str,
         _size: u64,
         _check: &dyn IndexedLogCheck,
+        _progress: &VerificationProgress,
     ) -> impl Future<Output = Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
         std::future::ready(Ok(None))
     }
@@ -831,6 +835,35 @@ impl PutOutcome {
     }
 }
 
+/// The furthest log byte verified by an indexed scan, shared with its deadlines.
+#[derive(Debug, Clone, Default)]
+pub struct VerificationProgress(Rc<Cell<u64>>);
+
+impl VerificationProgress {
+    /// A retry must pass the previous attempt before it can extend the deadline.
+    pub fn read_through(&self, end: u64) {
+        self.0.set(self.0.get().max(end));
+    }
+
+    /// Let a scan continue across budget windows while it advances. A queued
+    /// or stalled job gets no extension for a window without progress.
+    pub async fn while_progressing<T, Timer: Future<Output = ()>>(
+        &self,
+        work: impl Future<Output = T>,
+        mut window: impl FnMut() -> Timer,
+    ) -> Option<T> {
+        let mut work = pin!(work);
+        loop {
+            let before = self.0.get();
+            match future::select(work.as_mut(), pin!(window())).await {
+                Either::Left((result, _)) => return Some(result),
+                Either::Right(_) if self.0.get() == before => return None,
+                Either::Right(_) => {}
+            }
+        }
+    }
+}
+
 /// Format-specific checks for a sparse index over a checksummed log.
 pub trait IndexedLogCheck {
     /// Encoded length of one index entry.
@@ -842,8 +875,9 @@ pub trait IndexedLogCheck {
     /// Validate entry ordering and return the position of its log header.
     fn position(&self, previous: Option<&[u8]>, entry: &[u8]) -> Option<u64>;
 
-    /// Whether the header at that position matches the index entry.
-    fn matches(&self, entry: &[u8], header: &[u8]) -> bool;
+    /// Decode the length of the batch at a known boundary. If an index
+    /// entry points here, check that it names this batch.
+    fn batch_len(&self, header: &[u8], entry: Option<&[u8]>) -> Option<u64>;
 
     /// Upper bound on index bytes: at most one entry per header-sized
     /// portion of the body. Use this also to budget the combined read.

@@ -33,6 +33,41 @@ use std::path::{Path, PathBuf};
 
 const RETRY_CHECKPOINT_TEMP_SUFFIX: &str = ".checkpoint.tmp";
 
+/// The committed message frontier recorded in a receipt at a specific WAL op.
+/// Legacy local receipts omitted both fields, including after committing messages.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReceiptFrontier {
+    next_offset: u64,
+    prepare_checksum: Option<u128>,
+}
+
+impl ReceiptFrontier {
+    const fn from_wire(wire: &ConsumerOffsetsWire) -> Self {
+        Self {
+            next_offset: wire.next_offset,
+            prepare_checksum: wire.prepare_checksum,
+        }
+    }
+
+    /// A bound receipt proves an intentional zero. Older transfers could also
+    /// record a nonzero frontier before local writers populated this field.
+    ///
+    /// # Errors
+    /// The receipt and WAL name different prepares at the checkpoint.
+    pub fn confirmed(self, wal_checksum: Option<u128>) -> std::io::Result<Option<u64>> {
+        if let Some(checksum) = self.prepare_checksum {
+            if Some(checksum) != wal_checksum {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "receipt checkpoint prepare checksum differs from the WAL",
+                ));
+            }
+            return Ok(Some(self.next_offset));
+        }
+        Ok((self.next_offset > 0).then_some(self.next_offset))
+    }
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -72,6 +107,8 @@ where
             ));
         }
         let wire = ConsumerOffsetsWire {
+            next_offset: self.offset_frontier(),
+            prepare_checksum: self.committed_prepare_checksum(through_op),
             dedup_capacity: self.dedup().capacity(),
             required_metadata_frontier: self.required_metadata_frontier,
             dedup: self.dedup().watermarks_sorted(),
@@ -98,6 +135,20 @@ where
     /// # Errors
     /// Returns an error for missing, corrupt, or incompatible retry protection.
     pub async fn restore_retry_checkpoint(&mut self, through_op: u64) -> std::io::Result<()> {
+        self.restore_retry_checkpoint_frontier(through_op)
+            .await
+            .map(|_| ())
+    }
+
+    /// Restore the checkpoint and return its recorded committed message frontier.
+    /// Older local checkpoints left this field at zero.
+    ///
+    /// # Errors
+    /// As [`Self::restore_retry_checkpoint`].
+    pub async fn restore_retry_checkpoint_frontier(
+        &mut self,
+        through_op: u64,
+    ) -> std::io::Result<ReceiptFrontier> {
         // Only an install at op 0 writes a checkpoint there, as a recovery
         // from the object store does: no op carries what it installed.
         let installed_at_zero = through_op == 0
@@ -113,7 +164,7 @@ where
             {
                 tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim orphan receipt checkpoints during recovery");
             }
-            return Ok(());
+            return Ok(ReceiptFrontier::default());
         }
         let path = self.retry_checkpoint_path(through_op)?;
         let file = compio::fs::File::open(&path).await?;
@@ -147,6 +198,7 @@ where
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         self.follow_committed_peer_manifest();
         *self.dedup_mut() = table;
+        let frontier = ReceiptFrontier::from_wire(&wire);
         self.restore_producers(wire.producers);
         self.history_transition = wire.history_transition;
         self.owner_retirement = wire.owner_retirement;
@@ -165,7 +217,7 @@ where
         if let Err(error) = self.reclaim_retry_checkpoints(through_op).await {
             tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints during recovery");
         }
-        Ok(())
+        Ok(frontier)
     }
 
     // Call only after publication or validated recovery, under the partition owner.
@@ -191,6 +243,33 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
     expected: Option<PartitionReleaseFloor>,
     machines: &mut StateMachines,
 ) -> std::io::Result<bool> {
+    Ok(inspect_retry_checkpoint_frontier(
+        storage,
+        wal_directory,
+        group,
+        created_revision,
+        through_op,
+        expected,
+        machines,
+    )
+    .await?
+    .is_some())
+}
+
+/// Inspect the receipt checkpoint and return the committed message frontier it records.
+/// An older local checkpoint can record zero even after messages were committed.
+///
+/// # Errors
+/// As [`inspect_retry_checkpoint`].
+pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
+    storage: &S,
+    wal_directory: &Path,
+    group: u64,
+    created_revision: u64,
+    through_op: u64,
+    expected: Option<PartitionReleaseFloor>,
+    machines: &mut StateMachines,
+) -> std::io::Result<Option<ReceiptFrontier>> {
     let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let path = wal_directory.join(format!(
         "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
@@ -199,7 +278,7 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
         && !matches!(expected, Some(PartitionReleaseFloor::Crossed(_)))
         && !storage.exists(&path).await?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let file = storage.open(&path, OpenMode::Read).await?;
     let length = file.length().await?;
@@ -238,7 +317,7 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
             .restore(snapshot)
             .map_err(|error| invalid(error.to_string()))?;
     }
-    Ok(true)
+    Ok(Some(ReceiptFrontier::from_wire(&wire)))
 }
 
 fn decode_retry_checkpoint(
@@ -349,6 +428,25 @@ mod tests {
         DurableReleaseActivationBarrier, InitializedReleaseFloor, ReleaseActivationBarrier,
     };
     use journal::read_only_storage::ReadOnlyStorage;
+
+    #[test]
+    fn only_a_receipt_bound_to_the_same_prepare_can_prove_a_zero_frontier() {
+        let mut wire = ConsumerOffsetsWire::default();
+        assert_eq!(
+            ReceiptFrontier::from_wire(&wire)
+                .confirmed(Some(7))
+                .unwrap(),
+            None
+        );
+        wire.prepare_checksum = Some(7);
+        let frontier = ReceiptFrontier::from_wire(&wire);
+        assert_eq!(frontier.confirmed(Some(7)).unwrap(), Some(0));
+        assert_eq!(
+            frontier.confirmed(Some(8)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(frontier.confirmed(None).is_err());
+    }
 
     #[compio::test]
     async fn given_an_activated_partition_when_a_checkpoint_predates_the_floor_should_refuse_it() {

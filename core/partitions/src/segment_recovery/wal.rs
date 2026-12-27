@@ -426,10 +426,7 @@ pub(super) fn plan_active_tail<S: DurableStorage>(
                 return Ok(None);
             }
             let retained_commit = if tail.start_offset == cursor.start_offset {
-                if tail != cursor
-                    || wal.head() != wal.checkpoint_op()
-                    || live.range(cursor.next_offset..).next().is_some()
-                {
+                if tail != cursor || live.range(cursor.next_offset..).next().is_some() {
                     return Err(refuse("the WAL or chain still holds a successor history"));
                 }
                 None

@@ -1715,9 +1715,9 @@ handshake_grace = "10 s"
 # The tuning values below are provisional.
 # The base timeout for one attempt at a store call other than a put, from
 # 1 s to 1 h. On the fs backend, a verified head adds one second per 64 MiB
-# it may scan, rounded up. A combined log and index check also budgets the
-# index read. A caller's overall deadline can include time waiting for a
-# tier service slot.
+# it may scan, rounded up. A combined log and index check budgets both
+# reads and renews its window when it has verified new log bytes. Time
+# queued for a scan counts toward the caller's first window.
 #request_timeout = "30 s"
 # If the store takes no piece of the body of a put that streams from a file,
 # a sealed segment, for this long, or gives no answer for this long after the

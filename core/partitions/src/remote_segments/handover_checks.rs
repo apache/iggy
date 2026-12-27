@@ -19,20 +19,17 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use futures::future;
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_object_store::ObjectPrefix;
 
-use super::{
-    HandoverVersions, RemoteSegments, ReplacementVersion, STORED_SEGMENT_CHECKS,
-    SegmentVerification,
-};
+use super::{HandoverVersions, RemoteSegments, STORED_SEGMENT_CHECKS, SegmentVerification};
 use crate::handover::HandoverCutError;
 use crate::poll_plan::DiskFault;
 use crate::segment_chain::SegmentRecord;
 
 impl RemoteSegments {
-    pub(crate) fn verifies_segment_bodies(&self) -> bool {
+    pub(super) fn scans_log_locally(&self) -> bool {
         !self.objects.verification_read_budget(1).is_zero()
     }
 
@@ -43,18 +40,6 @@ impl RemoteSegments {
         versions: &mut HandoverVersions,
         for_cut: bool,
     ) -> Option<u64> {
-        if !self.verifies_segment_bodies() {
-            return self
-                .check_segments(
-                    prefix,
-                    segments.iter().copied(),
-                    SegmentVerification::Handover,
-                )
-                .filter_map(|(record, held)| future::ready((!held).then_some(record.start_offset)))
-                .next()
-                .await;
-        }
-
         let source = (Rc::downgrade(&self.objects), self.layout.clone(), prefix);
         if !versions
             .source
@@ -69,6 +54,9 @@ impl RemoteSegments {
         let mut verified = 0;
         for record in segments {
             if let Some((checked, version)) = versions.segments.get(&record.start_offset)
+                && (!self.scans_log_locally()
+                    || (version.log.filesystem_revision.is_some()
+                        && version.index.filesystem_revision.is_some()))
                 && checked == record
             {
                 // Cut must check these same versions in its final pass.
@@ -86,17 +74,20 @@ impl RemoteSegments {
                 }
             }
             let _invalidated = versions.segments.remove(&record.start_offset);
-            let Some((log, index)) = self
-                .checked_segment_objects(prefix, record, SegmentVerification::Handover)
+            let Some(version) = self
+                .checked_segment_objects(prefix, record, SegmentVerification::Transfer)
                 .await
             else {
                 // Keep successful checks even when a later segment is unreadable.
                 return Some(record.start_offset);
             };
-            // A provider without file identities cannot cheaply prove the
-            // body still matches its last scan (for example, on non-Unix).
-            if log.filesystem_revision.is_some() && index.filesystem_revision.is_some() {
-                let version = ReplacementVersion::new(record.start_offset, &log, &index);
+            // On a filesystem without file identities, remember the HEADs only for this
+            // cut's final pass. The next probe must inspect the bytes again.
+            if for_cut
+                || !self.scans_log_locally()
+                || (version.log.filesystem_revision.is_some()
+                    && version.index.filesystem_revision.is_some())
+            {
                 let _old = versions
                     .segments
                     .insert(record.start_offset, (*record, version));
@@ -123,62 +114,57 @@ impl RemoteSegments {
         budget: Duration,
     ) -> Result<(), HandoverCutError> {
         let started = self.runtime().now();
+        let mut changed = Vec::new();
         let check = async {
+            let checked = &versions.segments;
             stream::iter(records)
-                .filter_map(|record| future::ready(versions.segments.get(&record.start_offset)))
-                .map(|(record, version)| async move {
+                .map(|record| async move {
+                    let Some((previous, version)) = checked.get(&record.start_offset) else {
+                        return Err(HandoverCutError::Retry);
+                    };
+                    if previous != record {
+                        return Ok(Some(record.start_offset));
+                    }
                     match self.check_segment_version(prefix, version, true).await {
-                        Ok(true) => Ok(()),
-                        Ok(false) => Err((HandoverCutError::Retry, Some(record.start_offset))),
-                        Err(DiskFault::Retryable) => Err((HandoverCutError::Retry, None)),
-                        Err(_) => Err((
-                            HandoverCutError::Blocked(PartitionStoreBlocker::UnreadableSegment {
+                        Ok(true) => Ok(None),
+                        Ok(false) => Ok(Some(record.start_offset)),
+                        Err(DiskFault::Retryable) => Err(HandoverCutError::Retry),
+                        Err(_) => Err(HandoverCutError::Blocked(
+                            PartitionStoreBlocker::UnreadableSegment {
                                 start_offset: record.start_offset,
-                            }),
-                            None,
+                            },
                         )),
                     }
                 })
                 .buffered(STORED_SEGMENT_CHECKS)
-                .try_for_each(|()| future::ready(Ok(())))
+                .try_for_each(|offset| {
+                    changed.extend(offset);
+                    future::ready(Ok(()))
+                })
                 .await
         };
-        match self.runtime().timeout(budget, check).await {
-            Some(Err((error, changed))) => {
-                if let Some(offset) = changed {
-                    let _old = versions.segments.remove(&offset);
-                }
-                Err(error)
-            }
-            Some(Ok(())) if self.runtime().now().saturating_duration_since(started) < budget => {
-                Ok(())
-            }
-            _ => Err(HandoverCutError::Retry),
+        let result = self.runtime().timeout(budget, check).await;
+        let stable = changed.is_empty();
+        // Invalidate all observed replacements in this pass, even if a later
+        // HEAD timed out. The next attempt only rescans the changed pairs.
+        for offset in changed {
+            let _old = versions.segments.remove(&offset);
+        }
+        result.ok_or(HandoverCutError::Retry)??;
+        if stable && self.runtime().now().saturating_duration_since(started) < budget {
+            Ok(())
+        } else {
+            Err(HandoverCutError::Retry)
         }
     }
 
-    pub(super) fn check_segments(
-        &self,
-        prefix: ObjectPrefix,
-        segments: impl IntoIterator<Item = SegmentRecord>,
-        verification: SegmentVerification,
-    ) -> impl Stream<Item = (SegmentRecord, bool)> {
+    pub(super) fn concurrent_segment_checks(&self) -> usize {
         // A filesystem check can occupy a verification slot for a full log
         // scan. Start the next one's deadline only after that check finishes.
-        // Metadata-only providers can still check several segments at once.
-        let checks = if self.verifies_segment_bodies() {
+        if self.scans_log_locally() {
             1
         } else {
             STORED_SEGMENT_CHECKS
-        };
-        stream::iter(segments)
-            .map(move |record| async move {
-                let held = self
-                    .checked_segment_objects(prefix, &record, verification)
-                    .await
-                    .is_some();
-                (record, held)
-            })
-            .buffered(checks)
+        }
     }
 }

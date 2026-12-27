@@ -719,6 +719,10 @@ enum Mutation<S: DurableStorage> {
         epoch: u64,
         next_offset: u64,
     },
+    MarkReservedCheckpoint {
+        epoch: u64,
+        next_offset: u64,
+    },
     PrepareSeal {
         epoch: u64,
         protection: SealProtection,
@@ -1107,6 +1111,14 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.journal.borrow().as_ref()?.data.segment_tail()
     }
 
+    pub(crate) fn recovered_reanchor_path(&self, next_offset: u64) -> Option<PathBuf> {
+        self.journal
+            .borrow()
+            .as_ref()?
+            .data
+            .reanchor_segment_path(next_offset)
+    }
+
     pub(crate) const fn segment_checkpoint_is_full(&self) -> bool {
         self.segment_checkpoint.get().full
     }
@@ -1169,6 +1181,15 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.queue
             .borrow_mut()
             .push_back(Mutation::ReanchorSegments {
+                epoch: self.epoch.get(),
+                next_offset,
+            });
+    }
+
+    pub(crate) fn mark_reserved_checkpoint(&self, next_offset: u64) {
+        self.queue
+            .borrow_mut()
+            .push_back(Mutation::MarkReservedCheckpoint {
                 epoch: self.epoch.get(),
                 next_offset,
             });
@@ -1627,6 +1648,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 Mutation::Barrier { .. } => true,
                 Mutation::EnableSegments { .. }
                 | Mutation::ReanchorSegments { .. }
+                | Mutation::MarkReservedCheckpoint { .. }
                 | Mutation::PrepareSeal { .. }
                 | Mutation::CertifyView { .. }
                 | Mutation::Sync { .. }
@@ -2011,6 +2033,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 | Mutation::Sync { epoch }
                 | Mutation::EnableSegments { epoch, .. }
                 | Mutation::ReanchorSegments { epoch, .. }
+                | Mutation::MarkReservedCheckpoint { epoch, .. }
                 | Mutation::PrepareSeal { epoch, .. }
                 | Mutation::Truncate { epoch, .. }
                 | Mutation::Barrier { epoch, .. }
@@ -2147,6 +2170,9 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             }
             Mutation::ReanchorSegments { next_offset, .. } => {
                 logs.data.reanchor_segment_storage(next_offset).await
+            }
+            Mutation::MarkReservedCheckpoint { next_offset, .. } => {
+                logs.data.mark_reserved_checkpoint(next_offset).await
             }
             Mutation::PrepareSeal {
                 protection,

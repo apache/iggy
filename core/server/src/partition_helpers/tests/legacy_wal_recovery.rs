@@ -23,7 +23,7 @@ use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::{AckLevel, WireConsumer, WireIdentifier};
 use journal::PartitionPrepareJournal;
-use journal::partition_journal::FRONTIER_FILE_NAME;
+use journal::partition_journal::{FRONTIER_FILE_NAME, SegmentBodies};
 use partitions::segment_chain::{self, ChainRecord, HashSource, SegmentRecord};
 use partitions::{SegmentInspectionError, SegmentRepair};
 use std::collections::BTreeMap;
@@ -110,12 +110,22 @@ async fn given_an_unmarked_empty_genesis_reservation_when_reopening_should_only_
     let wal = legacy_reservation(&config, reserved).await;
 
     for _ in 0..2 {
-        let loaded = Box::pin(load_solo(&config, TopicRuntimeOptions::default()))
+        let mut loaded = Box::pin(load_solo(&config, TopicRuntimeOptions::default()))
             .await
             .unwrap();
         assert_eq!(loaded.log.active_segment().start_offset, reserved);
         assert_eq!(loaded.mint_frontier(), reserved);
         assert_eq!(loaded.offset_frontier(), 0);
+        assert_eq!(loaded.handover_append_reservation(), Some(reserved));
+        let offer = Box::pin(loaded.state_transfer_offer(&solo_partitions_config(&config)))
+            .await
+            .unwrap();
+        assert_eq!(offer.commit_op, 0);
+        assert!(offer.segments.is_empty());
+        assert_eq!(
+            offer.offsets.1[4],
+            partitions::state_transfer::CONSUMER_OFFSETS_RESERVATION_VERSION
+        );
     }
     assert_eq!(
         recorded_reservation(&config.get_partition_path(1, 1, 0)).await,
@@ -142,6 +152,122 @@ async fn given_an_unmarked_empty_genesis_reservation_when_reopening_should_only_
     );
     assert_eq!(loaded.offset_frontier(), reserved + 1);
     assert_eq!(loaded.log.active_segment().end_offset, reserved);
+}
+
+#[compio::test]
+async fn given_an_offset_only_checkpoint_on_an_unmarked_reservation_when_reopening_should_only_restore_minting()
+ {
+    const RESERVED: u64 = 65_537;
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let wal = legacy_reservation(&config, RESERVED).await;
+    let runtime = TopicRuntimeOptions::default();
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    journal
+        .append(
+            control_prepare(
+                &config,
+                1,
+                Operation::StoreConsumerOffset,
+                0,
+                &store_offset_body(),
+            )
+            .into_frozen(),
+        )
+        .await
+        .unwrap();
+    let frontier = wal.join(FRONTIER_FILE_NAME);
+    let before = std::fs::read(&frontier).unwrap();
+    assert_eq!(
+        journal
+            .mark_reserved_checkpoint(RESERVED)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(std::fs::read(&frontier).unwrap(), before);
+    write_receipt_checkpoint(&wal, &config, NAMESPACE, 1, 0);
+    journal.checkpoint(1).await.unwrap();
+    let before = std::fs::read(&frontier).unwrap();
+    assert_eq!(
+        journal
+            .mark_reserved_checkpoint(RESERVED + 1)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(std::fs::read(&frontier).unwrap(), before);
+    assert!(!journal.segment_checkpoint_is_reserved());
+    drop(journal);
+
+    for _ in 0..2 {
+        let (_, committed) = Box::pin(inspect_sealed_checkpoint(&config, runtime, 1))
+            .await
+            .unwrap();
+        assert_eq!(committed, None);
+        let loaded = Box::pin(load_solo(&config, runtime)).await.unwrap();
+        assert_eq!(loaded.offset_frontier(), 0);
+        assert_eq!(loaded.mint_frontier(), RESERVED);
+        assert_eq!(loaded.handover_append_reservation(), Some(RESERVED));
+        assert_eq!(loaded.log.active_segment().start_offset, RESERVED);
+    }
+}
+
+#[compio::test]
+async fn given_only_a_retained_send_when_marking_a_legacy_reservation_should_keep_its_frontier() {
+    const RESERVED: u64 = 100;
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let directory = config.get_partition_path(1, 1, 0);
+    let wal = legacy_reservation(&config, RESERVED).await;
+    let runtime = TopicRuntimeOptions::default();
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let cursor = journal.segment_checkpoint().unwrap();
+    let send = send_prepare(&config, 1, 0, 0);
+    let checksum = send.header().checksum;
+    let body = send.body().to_vec();
+    // Only the checkpoint prepare still identifies the trimmed message.
+    journal
+        .reset_with_segment_checkpoint(
+            1,
+            Some(checksum),
+            Some(send.into_frozen()),
+            cursor,
+            runtime.effective_segment_size().as_bytes_u64(),
+            runtime.effective_segment_max_age(),
+            SegmentBodies::Whole,
+        )
+        .await
+        .unwrap();
+    journal.certify_log_view(0, 1, checksum).await.unwrap();
+    write_receipt_checkpoint(&wal, &config, NAMESPACE, 1, 0);
+    assert!(!journal.segment_checkpoint_is_reserved());
+    drop(journal);
+
+    for _ in 0..2 {
+        let loaded = Box::pin(load_solo(&config, runtime)).await.unwrap();
+        assert_eq!(loaded.offset_frontier(), 1);
+        assert_eq!(loaded.handover_append_reservation(), Some(RESERVED));
+        drop(loaded);
+        let (_, state) = open_partition_superblock(&directory, solo_identity(), 0)
+            .await
+            .unwrap();
+        assert_eq!(state.unwrap().offset_frontier, 1);
+        let journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+            .await
+            .unwrap();
+        assert!(journal.segment_checkpoint_is_reserved());
+        assert_eq!(journal.segment_checkpoint(), Some(cursor));
+        let retained = journal.prepares().await.unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].body(), body.as_slice());
+    }
 }
 
 struct SealedCheckpoint {
@@ -593,7 +719,7 @@ async fn given_an_exact_seal_with_a_retained_roll_when_reopening_should_keep_the
     let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
         .await
         .unwrap();
-    let roll = control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]);
+    let roll = control_prepare(&config, 2, Operation::RollSegment, fixture.checksum, &[]);
     let checksum = roll.header().checksum;
     journal.append(roll.into_frozen()).await.unwrap();
     let next = send_prepare(&config, 3, checksum, 1);
@@ -632,8 +758,9 @@ async fn given_an_exact_seal_with_a_retained_roll_when_reopening_should_keep_the
     assert_eq!((tail.start_offset, tail.next_offset), (1, 2));
 }
 
-fn control_prepare(
+pub(super) fn control_prepare(
     config: &ServerConfig,
+    op: u64,
     operation: Operation,
     parent: u128,
     body: &[u8],
@@ -647,15 +774,30 @@ fn control_prepare(
         header.operation = operation;
         header.cluster = CLUSTER;
         header.group = NAMESPACE.inner();
-        header.op = 2;
+        header.op = op;
         header.parent = parent;
         header.retry_capacity = u32::try_from(config.partition.dedup_clients_max).unwrap();
         header.client = message_bus::AUTO_COMMIT_CLIENT_ID;
         header.session = 1;
-        header.request = 2;
+        header.request = op;
         header.size = u32::try_from(size).unwrap();
         header.checksum = header.identity_checksum();
     })
+}
+
+pub(super) fn store_offset_body() -> Vec<u8> {
+    let mut body = StoreConsumerOffsetRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::Numeric(1)),
+        stream_id: WireIdentifier::Numeric(1),
+        topic_id: WireIdentifier::Numeric(1),
+        partition_id: Some(0),
+        offset: 0,
+        ack: AckLevel::Quorum,
+    }
+    .to_bytes()
+    .to_vec();
+    body.extend_from_slice(&0_u64.to_le_bytes());
+    body
 }
 
 #[compio::test]
@@ -669,17 +811,6 @@ async fn given_a_full_checkpoint_with_a_retained_offset_when_reopening_should_ke
         Some(IggyByteSize::from(256_u64)),
     ))
     .await;
-    let mut body = StoreConsumerOffsetRequest {
-        consumer: WireConsumer::consumer(WireIdentifier::Numeric(1)),
-        stream_id: WireIdentifier::Numeric(1),
-        topic_id: WireIdentifier::Numeric(1),
-        partition_id: Some(0),
-        offset: 0,
-        ack: AckLevel::Quorum,
-    }
-    .to_bytes()
-    .to_vec();
-    body.extend_from_slice(&0_u64.to_le_bytes());
     let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
         .await
         .unwrap();
@@ -687,9 +818,10 @@ async fn given_a_full_checkpoint_with_a_retained_offset_when_reopening_should_ke
         .append(
             control_prepare(
                 &config,
+                2,
                 Operation::StoreConsumerOffset,
                 fixture.checksum,
-                &body,
+                &store_offset_body(),
             )
             .into_frozen(),
         )
@@ -703,6 +835,70 @@ async fn given_a_full_checkpoint_with_a_retained_offset_when_reopening_should_ke
     assert_eq!(loaded.offset_frontier(), 1);
     drop(loaded);
     assert_unchanged_checkpoint(&fixture).await;
+}
+
+#[compio::test]
+async fn given_an_underfilled_seal_with_a_retained_offset_when_reopening_should_roll_and_replay_it()
+{
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let fixture = Box::pin(sealed_checkpoint(&config, Seal::Local)).await;
+    let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let prepare = control_prepare(
+        &config,
+        2,
+        Operation::StoreConsumerOffset,
+        fixture.checksum,
+        &store_offset_body(),
+    );
+    let frame = prepare.as_slice().to_vec();
+    journal.append(prepare.into_frozen()).await.unwrap();
+    assert_eq!(journal.segment_tail(), Some(fixture.checkpoint));
+    drop(journal);
+
+    let (repairs, _) = Box::pin(inspect_sealed_checkpoint(&config, fixture.runtime, 1))
+        .await
+        .unwrap();
+    assert!(repairs.contains(&SegmentRepair::MoveWalTail { from: 0, to: 1 }));
+    let paths = solo_partitions_config(&config);
+    let mut loaded = Box::pin(load_solo(&config, fixture.runtime)).await.unwrap();
+    Box::pin(loaded.commit_journal(&paths)).await;
+    assert_eq!(loaded.consensus().commit_min(), 2);
+    assert_eq!(
+        loaded
+            .consumer_offsets
+            .borrow()
+            .get(&1)
+            .map(|stored| stored.offset.load(Ordering::Relaxed)),
+        Some(0)
+    );
+    assert_eq!(loaded.offset_frontier(), 1);
+    assert_eq!(loaded.log.active_segment().start_offset, 1);
+    assert!(loaded.log.segments()[0].sealed);
+    drop(loaded);
+
+    let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 1);
+    assert_eq!(
+        journal.prepares().await.unwrap().last().unwrap().as_slice(),
+        frame
+    );
+    journal.truncate_from(2).await.unwrap();
+    let replacement = send_prepare(&config, 2, fixture.checksum, 1);
+    let body = replacement.body().to_vec();
+    journal.append(replacement.into_frozen()).await.unwrap();
+    assert_eq!(
+        std::fs::read(paths.get_messages_path(1, 1, 0, 0)).unwrap(),
+        fixture.body
+    );
+    assert_eq!(
+        std::fs::read(paths.get_messages_path(1, 1, 0, 1)).unwrap(),
+        body
+    );
 }
 
 #[compio::test]
@@ -754,7 +950,8 @@ async fn given_an_underfilled_seal_with_a_rewindable_roll_when_replicated_should
         .unwrap();
     journal
         .append(
-            control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]).into_frozen(),
+            control_prepare(&config, 2, Operation::RollSegment, fixture.checksum, &[])
+                .into_frozen(),
         )
         .await
         .unwrap();
@@ -864,7 +1061,7 @@ async fn given_an_underfilled_seal_with_a_committed_roll_when_replicated_should_
     let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
         .await
         .unwrap();
-    let roll = control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]);
+    let roll = control_prepare(&config, 2, Operation::RollSegment, fixture.checksum, &[]);
     let parent = roll.header().checksum;
     journal.append(roll.into_frozen()).await.unwrap();
     let next = send_prepare(&config, 3, parent, 1).transmute_header(
@@ -963,7 +1160,7 @@ async fn assert_sealed_gap_reopens(roll_first: bool) {
         .await
         .unwrap();
     let (op, parent) = if roll_first {
-        let roll = control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]);
+        let roll = control_prepare(&config, 2, Operation::RollSegment, fixture.checksum, &[]);
         let checksum = roll.header().checksum;
         journal.append(roll.into_frozen()).await.unwrap();
         (3, checksum)
@@ -1134,7 +1331,7 @@ async fn given_an_owned_empty_tail_behind_a_committed_install_when_reopening_sho
         let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
             .await
             .unwrap();
-        let roll = control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]);
+        let roll = control_prepare(&config, 2, Operation::RollSegment, fixture.checksum, &[]);
         let parent = roll.header().checksum;
         journal.append(roll.into_frozen()).await.unwrap();
         if checkpoint_roll {
@@ -1198,7 +1395,7 @@ async fn given_an_owned_nonempty_tail_behind_a_committed_install_when_reopening_
     let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
         .await
         .unwrap();
-    let roll = control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]);
+    let roll = control_prepare(&config, 2, Operation::RollSegment, fixture.checksum, &[]);
     let parent = roll.header().checksum;
     journal.append(roll.into_frozen()).await.unwrap();
     let old = send_prepare(&config, 3, parent, 1);
@@ -1268,7 +1465,7 @@ async fn given_an_unowned_successor_of_a_stale_rolled_tail_when_reopening_should
     let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
         .await
         .unwrap();
-    let roll = control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]);
+    let roll = control_prepare(&config, 2, Operation::RollSegment, fixture.checksum, &[]);
     let parent = roll.header().checksum;
     journal.append(roll.into_frozen()).await.unwrap();
     let tail = journal.segment_tail().unwrap();

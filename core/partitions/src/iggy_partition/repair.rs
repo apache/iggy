@@ -136,8 +136,26 @@ where
             return Ok(());
         }
         let namespace = self.namespace();
-        self.persist_committed_frontier_before_reanchor(frontier)
-            .await?;
+        let persistence = self.persistence.as_ref().map(Rc::clone);
+        let checkpoint = persistence
+            .as_ref()
+            .and_then(|wal| wal.segment_checkpoint());
+        // A legacy cursor can already be at the recovered lease. Only a local
+        // voter that actually resumed that lease can supply the missing marker.
+        let legacy_reservation = checkpoint
+            .is_some_and(|cursor| cursor.length == 0 && cursor.next_offset == frontier)
+            && persistence
+                .as_ref()
+                .is_some_and(|wal| !wal.segment_checkpoint_is_reserved())
+            && !self.consensus.is_learner()
+            && !self.linked
+            && !self.requires_state_transfer()
+            && frontier == self.durable_offset_reserved.get()
+            && frontier > self.offset_frontier()
+            && self.reserved_tail_at(frontier).is_some();
+        if legacy_reservation || checkpoint.is_some_and(|cursor| cursor.next_offset < frontier) {
+            self.persist_committed_frontier_before_reanchor().await?;
+        }
         self.trim_before_reanchoring_empty_front(frontier).await?;
         let retired = self.unlink_empty_tail_segments(frontier, namespace).await?;
         // Durable before anything is planted beside them: a crash in between
@@ -162,12 +180,15 @@ where
         }
         self.plant_at_offset_frontier(config, frontier, namespace)
             .await?;
-        if let Some(persistence) = self.persistence.as_ref().map(Rc::clone)
-            && persistence.segment_checkpoint().is_some_and(|checkpoint| {
-                checkpoint.next_offset < self.log.active_segment().start_offset
-            })
+        if let Some(persistence) = persistence
+            && let Some(cursor) = checkpoint
+            && (legacy_reservation || cursor.next_offset < self.log.active_segment().start_offset)
         {
-            persistence.reanchor_segments(self.log.active_segment().start_offset);
+            if legacy_reservation {
+                persistence.mark_reserved_checkpoint(frontier);
+            } else {
+                persistence.reanchor_segments(self.log.active_segment().start_offset);
+            }
             self.start_persistence();
             persistence
                 .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
@@ -180,19 +201,11 @@ where
         Ok(())
     }
 
-    async fn persist_committed_frontier_before_reanchor(
-        &self,
-        frontier: u64,
-    ) -> Result<(), IggyError> {
+    async fn persist_committed_frontier_before_reanchor(&self) -> Result<(), IggyError> {
         let committed = self.offset_frontier();
         // The old checkpoint can be the last evidence of committed data
         // below the trim. An empty cursor at the reservation cannot replace it.
-        if self
-            .persistence
-            .as_ref()
-            .and_then(|persistence| persistence.segment_checkpoint())
-            .is_some_and(|cursor| cursor.next_offset < frontier)
-            && committed > self.durable_offset_frontier.get()
+        if committed > self.durable_offset_frontier.get()
             && !self
                 .complete_superblock_intent(SuperblockIntent::Advance {
                     frontier: committed,
@@ -684,9 +697,7 @@ where
         {
             return None;
         }
-        let [tail] = self.log.segments().as_slice() else {
-            return None;
-        };
+        let tail = self.log.segments().last()?;
         let append = self.mint_frontier();
         if tail.size.as_bytes_u64() != 0 || tail.start_offset != append {
             return None;

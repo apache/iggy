@@ -119,10 +119,11 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_VERSION,
             CONSUMER_OFFSETS_ACTIVATED_VERSION,
             CONSUMER_OFFSETS_RESERVATION_VERSION,
+            CONSUMER_OFFSETS_ANCHORED_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
-        (24, *b"ICO1", 8, 9, 12, 13, b"IGGYSMS1".as_slice(), 2)
+        (25, *b"ICO1", 8, 9, 12, 13, 14, b"IGGYSMS1".as_slice(), 2)
     );
 }
 
@@ -497,7 +498,10 @@ fn given_truncated_bytes_when_decoded_should_reject() {
 fn given_a_reserved_append_position_when_transferring_should_keep_the_committed_frontier() {
     let wire = ConsumerOffsetsWire {
         next_offset: 1,
-        reserved_append_offset: Some(100),
+        reserved_append_offset: Some(AppendReservation {
+            offset: 100,
+            sealed_start: None,
+        }),
         ..Default::default()
     };
     let bytes = wire.encode();
@@ -506,7 +510,14 @@ fn given_a_reserved_append_position_when_transferring_should_keep_the_committed_
         CONSUMER_OFFSETS_RESERVATION_VERSION
     );
     let legacy = wire.encode_for_checkpoint();
-    assert_eq!(ConsumerOffsetsWire::decode(&bytes), Ok(wire));
+    // Revision 13 inserted exactly one little-endian offset after next_offset.
+    let mut v13 = legacy[..legacy.len() - size_of::<u64>()].to_vec();
+    v13[4] = 13;
+    drop(v13.splice(13..13, 100_u64.to_le_bytes()));
+    let trailer = state_artifact_checksum(&v13);
+    v13.extend_from_slice(&trailer.to_le_bytes());
+    assert_eq!(bytes, v13);
+    assert_eq!(ConsumerOffsetsWire::decode(&v13), Ok(wire));
     let decoded = ConsumerOffsetsWire::decode(&legacy).unwrap();
     assert_eq!(decoded.next_offset, 1);
     assert_eq!(decoded.reserved_append_offset, None);
@@ -515,7 +526,10 @@ fn given_a_reserved_append_position_when_transferring_should_keep_the_committed_
     for invalid in [0, 1] {
         let wire = ConsumerOffsetsWire {
             next_offset: 1,
-            reserved_append_offset: Some(invalid),
+            reserved_append_offset: Some(AppendReservation {
+                offset: invalid,
+                sealed_start: None,
+            }),
             ..Default::default()
         };
         assert_eq!(
@@ -526,10 +540,47 @@ fn given_a_reserved_append_position_when_transferring_should_keep_the_committed_
 }
 
 #[test]
+fn given_a_reservation_after_history_when_decoded_should_bind_its_predecessor() {
+    for (start, offset) in [(0, 100), (9, 100), (10, 100), (11, 100), (0, 10), (0, 9)] {
+        let wire = ConsumerOffsetsWire {
+            next_offset: 10,
+            reserved_append_offset: Some(AppendReservation {
+                offset,
+                sealed_start: Some(start),
+            }),
+            ..Default::default()
+        };
+        let bytes = wire.encode();
+        assert_eq!(
+            bytes[CONSUMER_OFFSETS_MAGIC.len()],
+            CONSUMER_OFFSETS_ANCHORED_VERSION
+        );
+        if start < 10 && offset > 10 {
+            assert_eq!(&bytes[13..21], &offset.to_le_bytes());
+            assert_eq!(&bytes[21..29], &start.to_le_bytes());
+            let checkpoint = wire.encode_for_checkpoint();
+            assert_eq!(checkpoint[4], CONSUMER_OFFSETS_VERSION);
+            assert_eq!(
+                ConsumerOffsetsWire::decode(&checkpoint)
+                    .unwrap()
+                    .reserved_append_offset,
+                None
+            );
+            assert_eq!(ConsumerOffsetsWire::decode(&bytes), Ok(wire));
+        } else {
+            assert_eq!(
+                ConsumerOffsetsWire::decode(&bytes),
+                Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+            );
+        }
+    }
+}
+
+#[test]
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_RESERVATION_VERSION + 1,
+        CONSUMER_OFFSETS_ANCHORED_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;

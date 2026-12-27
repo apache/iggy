@@ -50,6 +50,7 @@ use iggy_common::{
     TopicRuntimeOptions, calculate_checksum,
 };
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
+#[cfg(test)]
 use journal::partition_journal::SegmentPosition;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::IggyMessageBus;
@@ -57,6 +58,7 @@ use metadata::stm::stream::Partition;
 use metadata::{IdentityField, ReplicaIdentity};
 use partitions::segment_anchor::{SegmentAnchor, read_anchor};
 use partitions::segment_chain::{Chain, HEADER_SIZE, ObjectPrefix, RECORD_SIZE, write_chain};
+use partitions::state_transfer::ReceiptFrontier;
 use partitions::{
     ChainLoss, ChainLost, IggyPartition, IggyPartitions, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
@@ -1252,7 +1254,7 @@ async fn load_partition(
         recovered_state.as_ref(),
         partition_dir.clone(),
     )?;
-    restore_loaded_checkpoint(
+    let receipt_frontier = restore_loaded_checkpoint(
         &mut partition,
         &placement,
         load.self_replica_id,
@@ -1265,7 +1267,7 @@ async fn load_partition(
         &load,
         partitions_config,
         &partition_dir,
-        recovered_state.as_ref(),
+        (recovered_state.as_ref(), receipt_frontier),
         recovered,
         history_published,
     )
@@ -1331,15 +1333,17 @@ async fn restore_loaded_checkpoint(
     placement: &GroupPlacement,
     node: u8,
     checkpoint_op: u64,
-) -> std::io::Result<()> {
-    partition.restore_retry_checkpoint(checkpoint_op).await?;
+) -> std::io::Result<ReceiptFrontier> {
+    let frontier = partition
+        .restore_retry_checkpoint_frontier(checkpoint_op)
+        .await?;
     if placement.singleton_checkpoint_missing_cut(node, checkpoint_op, partition.handover()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "singleton checkpoint does not confirm the committed partition move",
         ));
     }
-    Ok(())
+    Ok(frontier)
 }
 
 async fn check_loaded_history(
@@ -1670,7 +1674,7 @@ async fn recover_loaded_log(
     load: &PartitionLoad<'_>,
     partitions_config: &PartitionsConfig,
     partition_dir: &str,
-    recovered_state: Option<&VsrState>,
+    (recovered_state, receipt_frontier): (Option<&VsrState>, ReceiptFrontier),
     RecoveredPartitionWal {
         mut persistence,
         evidence,
@@ -1718,6 +1722,24 @@ async fn recover_loaded_log(
                 namespace,
                 prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
             });
+    let materialized_end = recovered
+        .segments
+        .iter()
+        .filter(|item| item.segment.size.as_bytes_u64() > 0)
+        .map(|item| item.segment.end_offset.saturating_add(1))
+        .max();
+    let committed_checkpoint = committed_checkpoint_frontier(
+        &persistence.0,
+        recovered_state,
+        receipt_frontier,
+        &persistence.1,
+        materialized_end,
+    )
+    .map_err(|source| {
+        let wal = Path::new(partition_dir)
+            .join(format!("prepares-{}", partition_metadata.created_revision));
+        prepare_wal_error(partition_dir, namespace, &wal, source)
+    })?;
     hydrate_partition_log(
         partition,
         partition_dir,
@@ -1729,7 +1751,6 @@ async fn recover_loaded_log(
     .await?;
 
     partition.created_at = partition_metadata.created_at;
-    let committed_checkpoint = committed_segment_checkpoint(&persistence.0, recovered_state);
     restore_partition_offsets(partition, recovered_state, committed_checkpoint);
     if let Some(cursor) = persistence.0.segment_checkpoint()
         && persistence.0.recovered_checkpoint_is_reserved()
@@ -1756,21 +1777,86 @@ async fn recover_loaded_log(
     Ok((lost_chain, persistence))
 }
 
-/// A reservation names the WAL append position, not a committed message.
-pub fn committed_segment_checkpoint<S: DurableStorage>(
+/// Recover the committed message frontier independently of the physical append cursor.
+///
+/// # Errors
+/// An unmarked legacy cursor with no surviving proof could name either a roll
+/// past committed messages or an unused lease. Refuse before reanchoring it.
+pub fn committed_checkpoint_frontier<S: DurableStorage>(
     persistence: &PartitionPersistence<S>,
     recovered_state: Option<&VsrState>,
-) -> Option<SegmentPosition> {
-    persistence.segment_checkpoint().filter(|checkpoint| {
-        // An unmarked genesis cursor can also be a reservation. A real roll has a nonzero op.
-        let legacy_reservation = persistence.checkpoint_op() == 0
-            && checkpoint.length == 0
-            && recovered_state.is_some_and(|state| {
-                state.offset_frontier < checkpoint.next_offset
-                    && checkpoint.next_offset <= state.offset_reserved
-            });
-        !persistence.recovered_checkpoint_is_reserved() && !legacy_reservation
-    })
+    receipt_frontier: ReceiptFrontier,
+    prepares: &[server_common::Message<iggy_binary_protocol::PrepareHeader>],
+    materialized_end: Option<u64>,
+) -> std::io::Result<Option<u64>> {
+    use iggy_binary_protocol::Operation;
+
+    let op = persistence.checkpoint_op();
+    let wal_checksum = if op == 0 {
+        Some(0)
+    } else {
+        persistence.checksum(op)
+    };
+    let receipt = receipt_frontier.confirmed(wal_checksum)?;
+    let Some(cursor) = persistence.segment_checkpoint() else {
+        return Ok(receipt.filter(|offset| *offset > 0));
+    };
+    if receipt.is_some_and(|offset| offset > cursor.next_offset) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "receipt checkpoint message frontier exceeds the WAL cursor",
+        ));
+    }
+    if persistence.recovered_checkpoint_is_reserved() {
+        // A reservation proves no data. A retained receipt can still prove
+        // the prior frontier after retention has removed its last segment.
+        return Ok(receipt.filter(|offset| *offset > materialized_end.unwrap_or(0)));
+    }
+    let Some(state) = recovered_state.filter(|state| {
+        cursor.length == 0
+            && state.offset_frontier < cursor.next_offset
+            && cursor.next_offset <= state.offset_reserved
+    }) else {
+        return Ok(Some(cursor.next_offset));
+    };
+    if let Some(offset) = receipt {
+        return Ok((offset > 0).then_some(offset));
+    }
+    if op == 0 {
+        return Ok(None);
+    }
+    if materialized_end.is_some_and(|end| end >= cursor.next_offset) {
+        return Ok(Some(cursor.next_offset));
+    }
+    if let Some(prepare) = prepares.iter().find(|p| p.header().op == op) {
+        if prepare.header().operation == Operation::SendMessages {
+            let batch = server_common::send_messages::decode_prepare_batch(prepare.as_slice())
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let end = batch
+                .header
+                .base_offset
+                .checked_add(u64::from(batch.header.message_count))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "checkpoint batch offset overflow",
+                    )
+                })?;
+            if end <= cursor.next_offset {
+                return Ok(Some(end));
+            }
+        }
+        if op == 1 && prepare.header().operation == Operation::StoreConsumerOffset {
+            return Ok(None);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "legacy WAL checkpoint {op} has empty cursor {} with no proven message frontier (superblock frontier {}, reservation {}). Preserve this disk and restore from a verified replica or consistent backup before preflight",
+            cursor.next_offset, state.offset_frontier, state.offset_reserved,
+        ),
+    ))
 }
 
 /// Refuse a loaded copy whose chain is lost, or rebuild the chain from the
@@ -2017,7 +2103,7 @@ fn chain_lost(partition_dir: &str, namespace: IggyNamespace, refusal: ChainLost)
 fn restore_partition_offsets(
     partition: &mut IggyPartition<Rc<IggyMessageBus>>,
     recovered_state: Option<&VsrState>,
-    committed_checkpoint: Option<SegmentPosition>,
+    committed_checkpoint: Option<u64>,
 ) {
     let sized_end = partition
         .log
@@ -2047,8 +2133,7 @@ fn restore_partition_offsets(
         .max()
         .map(|start| start.min(durable_frontier))
         .filter(|&start| sized_end.is_none() && start > 0);
-    let checkpoint_end =
-        committed_checkpoint.and_then(|checkpoint| checkpoint.next_offset.checked_sub(1));
+    let checkpoint_end = committed_checkpoint.and_then(|next_offset| next_offset.checked_sub(1));
     let current_offset = sized_end
         .or_else(|| empty_frontier.map(|start| start - 1))
         .max(checkpoint_end);

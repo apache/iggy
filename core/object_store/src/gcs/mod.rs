@@ -38,7 +38,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use chrono::DateTime;
 use futures::stream::{self, StreamExt};
-use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE};
+use http::header::DATE;
 use http::{HeaderMap, Method, StatusCode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
@@ -47,7 +47,9 @@ pub use credentials::{AccessToken, GcsAuth, SharedToken};
 
 use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
-use crate::http::{streamed, transport, within};
+use crate::http::{
+    MAX_RANGE_OFFSET, range_error_body, ranged_response, streamed, transport, within,
+};
 use crate::layout::KeyLayout;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEYS_PER_REQUEST, ObjectMeta,
@@ -72,9 +74,6 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// The largest offset that a `Range` header carries, as for S3. No object is
-/// that large.
-const MAX_RANGE_OFFSET: u64 = i64::MAX.unsigned_abs();
 const GENERATION_HEADER: &str = "x-goog-generation";
 /// How many pages a listing follows by their token, within one call, while
 /// they come back empty. The API can answer an empty page with a token.
@@ -684,16 +683,15 @@ impl ObjectStore for GcsStore {
     ) -> Result<ObjectRange, ObjectStoreError> {
         validate_key(key)?;
         validate_range(&range)?;
-        let invalid_range = || ObjectStoreError::InvalidRange {
-            key: key.to_owned(),
-            start: range.start,
-            end: range.end,
-        };
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
             let _: ObjectMeta = self.head(key).await?;
-            return Err(invalid_range());
+            return Err(ObjectStoreError::InvalidRange {
+                key: key.to_owned(),
+                start: range.start,
+                end: range.end,
+            });
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
         let headers = [("range", format!("bytes={}-{last}", range.start))];
@@ -707,45 +705,15 @@ impl ObjectStore for GcsStore {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let (failure_status, error) = read_failure(response).await;
-            let subject = Subject::Range {
-                key,
-                range: range.clone(),
-            };
-            return Err(self.failure(failure_status, &error, &subject));
+            let body = range_error_body(response).await;
+            return Err(self.failure(
+                status,
+                &json::parse_error(&body),
+                &Subject::Range { key, range },
+            ));
         }
         let etag = header_text(response.headers(), GENERATION_HEADER)?.to_owned();
-        let size = match status {
-            StatusCode::PARTIAL_CONTENT => content_range_size(response.headers())?,
-            // A store that ignores the range sends the whole object.
-            StatusCode::OK => header_number(response.headers(), CONTENT_LENGTH.as_str())?,
-            status => {
-                return Err(ObjectStoreError::Malformed(format!(
-                    "a ranged read answered {status}"
-                )));
-            }
-        };
-        if range.start >= size {
-            return Err(invalid_range());
-        }
-        let expected = range.end.min(size) - range.start;
-        let bytes = response.bytes().await.map_err(transport)?;
-        let bytes = if status == StatusCode::OK {
-            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-            let end = usize::try_from(range.end.min(size)).unwrap_or(usize::MAX);
-            bytes.slice(start.min(bytes.len())..end.min(bytes.len()))
-        } else {
-            bytes
-        };
-        if bytes.len() as u64 != expected {
-            return Err(ObjectStoreError::Malformed(format!(
-                "a ranged read of {}..{} answered {} bytes of a {size}-byte object",
-                range.start,
-                range.end,
-                bytes.len()
-            )));
-        }
-        Ok(ObjectRange { bytes, etag, size })
+        ranged_response(response, key, range, etag).await
     }
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
@@ -1395,20 +1363,6 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Object
         .map_err(|_| ObjectStoreError::Malformed(format!("{name} is not ASCII")))
 }
 
-fn header_number(headers: &HeaderMap, name: &str) -> Result<u64, ObjectStoreError> {
-    let text = header_text(headers, name)?;
-    text.parse()
-        .map_err(|_| ObjectStoreError::Malformed(format!("{name} {text:?} is not a number")))
-}
-
-/// The size of the whole object from `Content-Range: bytes a-b/size`.
-fn content_range_size(headers: &HeaderMap) -> Result<u64, ObjectStoreError> {
-    let text = header_text(headers, CONTENT_RANGE.as_str())?;
-    text.rsplit_once('/')
-        .and_then(|(_, size)| size.parse().ok())
-        .ok_or_else(|| ObjectStoreError::Malformed(format!("Content-Range {text:?}")))
-}
-
 #[cfg(test)]
 #[expect(
     unused_results,
@@ -1426,7 +1380,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::http::test_endpoints::run;
+    use crate::http::test_endpoints::{Recorder, run};
 
     /// Whether an error is the one that a case expects.
     type Expected = fn(&ObjectStoreError) -> bool;
@@ -2691,6 +2645,32 @@ mod tests {
 
         assert_eq!(stored.unwrap(), PutOutcome::with_etag("1700000000000042"));
         assert_eq!(without_generation.unwrap(), PutOutcome { etag: None });
+    }
+
+    #[test]
+    fn given_a_partial_media_response_when_reading_should_return_its_generation_and_object_size() {
+        let fake = Recorder::start(|request| {
+            assert_eq!(request.headers["range"], "bytes=2-7");
+            (
+                206,
+                vec![
+                    (GENERATION_HEADER, "42".to_owned()),
+                    ("content-range", "bytes 2-4/5".to_owned()),
+                ],
+                b"llo".to_vec(),
+            )
+        });
+        let store = GcsStore::new(GcsConfig {
+            endpoint: fake.endpoint,
+            bucket: "segments".to_owned(),
+            auth: GcsAuth::Anonymous,
+        })
+        .unwrap();
+        let read = run(store.get_range("a/b", 2..8)).unwrap();
+        assert_eq!(
+            (read.bytes.as_ref(), read.size, read.etag.as_str()),
+            (&b"llo"[..], 5, "42")
+        );
     }
 
     #[test]

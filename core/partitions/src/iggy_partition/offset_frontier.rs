@@ -21,6 +21,7 @@ use super::{IggyPartition, OffsetSpace, SuperblockIntent, materialization_batch_
 #[cfg(feature = "simulator")]
 use crate::persistence::PartitionPersistence;
 
+use crate::state_transfer::AppendReservation;
 #[cfg(any(test, feature = "simulator"))]
 use crate::types::FatalCommit;
 #[cfg(any(test, feature = "simulator"))]
@@ -67,6 +68,10 @@ where
             || self.superblock.is_none()
             || self.linked
             || self.durable_offset_reserved.get() > end_offset
+    }
+
+    pub(crate) const fn has_install_superblock(&self) -> bool {
+        self.superblock.is_some()
     }
 
     // A failed install can leave the local chain behind the durable frontier.
@@ -368,23 +373,54 @@ where
     /// distinct from the end of an unused lease.
     #[must_use]
     pub fn handover_append_reservation(&self) -> Option<u64> {
-        let [tail] = self.log.segments().as_slice() else {
+        self.handover_append_witness()
+            .map(|reserved| reserved.offset)
+    }
+
+    /// The gap this copy can attest to at cut, after all admitted writes settle.
+    #[must_use]
+    pub fn handover_append_witness(&self) -> Option<AppendReservation> {
+        let position = self.checkpoint_append_reservation()?;
+        if self.mint_frontier() != position {
             return None;
-        };
-        let position = tail.start_offset;
-        (tail.size.as_bytes_u64() == 0
-            && position > self.offset_frontier()
-            && position == self.mint_frontier()
-            && position <= self.durable_offset_reserved.get()
-            && self.persistence.as_ref().is_some_and(|wal| {
-                wal.segment_checkpoint_is_reserved()
-                    && wal.segment_checkpoint().is_some_and(|cursor| {
-                        cursor.length == 0
-                            && cursor.start_offset == position
-                            && cursor.next_offset == position
-                    })
-            }))
-        .then_some(position)
+        }
+        self.reserved_tail_at(position)
+    }
+
+    pub(crate) const fn can_persist_append_reservation(&self) -> bool {
+        self.persistence.is_some() && self.superblock.is_some()
+    }
+
+    pub(crate) fn reserved_tail_at(&self, offset: u64) -> Option<AppendReservation> {
+        let (tail, history) = self.log.segments().split_last()?;
+        if tail.size.as_bytes_u64() != 0
+            || tail.start_offset != offset
+            || history.last().is_some_and(|sealed| {
+                !sealed.sealed
+                    || sealed.size.as_bytes_u64() == 0
+                    || sealed.start_offset > sealed.end_offset
+                    || sealed.end_offset.checked_add(1) != Some(self.offset_frontier())
+            })
+        {
+            return None;
+        }
+        Some(AppendReservation {
+            offset,
+            sealed_start: history.last().map(|sealed| sealed.start_offset),
+        })
+    }
+
+    /// A pinned snapshot describes the committed prefix. Its first post-snapshot
+    /// prepare may already have advanced the live mint counter.
+    pub(crate) fn checkpoint_append_reservation(&self) -> Option<u64> {
+        let wal = self.persistence.as_ref()?;
+        let cursor = wal.segment_checkpoint()?;
+        (wal.segment_checkpoint_is_reserved()
+            && cursor.length == 0
+            && cursor.start_offset == cursor.next_offset
+            && cursor.next_offset > self.offset_frontier()
+            && cursor.next_offset <= self.durable_offset_reserved.get())
+        .then_some(cursor.next_offset)
     }
 
     /// Path of the anchor whose lifecycle is this segment's.

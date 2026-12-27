@@ -594,17 +594,24 @@ fn given_a_split_indexed_header_when_verifying_should_recheck_the_index_file() {
             Some(u64::from_le_bytes(entry.try_into().ok()?))
         }
 
-        fn matches(&self, _entry: &[u8], header: &[u8]) -> bool {
-            if let Some((replacement, original)) = self.replace.take() {
-                std::fs::rename(replacement, original).unwrap();
+        fn batch_len(&self, header: &[u8], entry: Option<&[u8]>) -> Option<u64> {
+            match (header, entry) {
+                (b"CD", None) => Some((WRITE_LEN - 1) as u64),
+                (b"AB", Some(_)) => {
+                    if let Some((replacement, original)) = self.replace.take() {
+                        std::fs::rename(replacement, original).unwrap();
+                    }
+                    Some(2)
+                }
+                _ => None,
             }
-            header == b"AB"
         }
     }
 
     let (directory, store) = store();
     let (log, index) = ("a/log", "a/index");
     let mut body = vec![0; WRITE_LEN + 1];
+    body[..2].copy_from_slice(b"CD");
     body[WRITE_LEN - 1..].copy_from_slice(b"AB");
     let size = body.len() as u64;
     let position = (WRITE_LEN - 1) as u64;
@@ -626,7 +633,7 @@ fn given_a_split_indexed_header_when_verifying_should_recheck_the_index_file() {
             .unwrap();
         assert!(
             store
-                .head_verified_indexed(log, index, size, &check)
+                .head_verified_indexed(log, index, size, &check, &VerificationProgress::default())
                 .await
                 .unwrap()
                 .is_some()
@@ -642,7 +649,7 @@ fn given_a_split_indexed_header_when_verifying_should_recheck_the_index_file() {
             .unwrap();
         check.replace.set(Some((replacement, path)));
         assert!(matches!(
-            store.head_verified_indexed(log, index, size, &check).await,
+            store.head_verified_indexed(log, index, size, &check, &VerificationProgress::default()).await,
             Err(ObjectStoreError::Contended { key }) if key == index
         ));
     });

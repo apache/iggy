@@ -359,6 +359,9 @@ async fn given_a_committed_abandonment_when_checkpointed_should_write_version_11
     );
     assert_eq!(CONSUMER_OFFSETS_HANDOVER_VERSION, 11);
     let decoded = ConsumerOffsetsWire::decode(wire).expect("version 11 decodes");
+    let prepare_checksum = source.consensus().last_prepare_checksum();
+    assert_eq!(decoded.next_offset, 0);
+    assert_eq!(decoded.prepare_checksum, Some(prepare_checksum));
     assert_eq!(
         decoded.encode(),
         wire,

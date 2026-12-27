@@ -30,7 +30,7 @@ use crate::s3::S3Store;
 use crate::store::{
     DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
     PartsLimits, PartsUpload, PutBody, PutOptions, PutOutcome, StoredPart, SweptUploads,
-    compose_unsupported, copies_unsupported,
+    VerificationProgress, compose_unsupported, copies_unsupported,
 };
 
 /// One of the providers, chosen at boot.
@@ -110,9 +110,14 @@ impl ObjectStore for Backend {
         index: &str,
         size: u64,
         check: &dyn IndexedLogCheck,
+        progress: &VerificationProgress,
     ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
         match self {
-            Self::Fs(store) => store.head_verified_indexed(log, index, size, check).await,
+            Self::Fs(store) => {
+                store
+                    .head_verified_indexed(log, index, size, check, progress)
+                    .await
+            }
             Self::S3(_) | Self::Gcs(_) | Self::MockS3(_) => Ok(None),
         }
     }

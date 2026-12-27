@@ -100,34 +100,6 @@ fn remote_replacement_indices(
     replacements
 }
 
-fn reserve_transferred_tail(
-    offsets: &ConsumerOffsetsWire,
-    staged: &[StagedSegmentMeta],
-    chain: Option<&mut TransferredChain>,
-) -> Result<(), PartitionInstallError> {
-    let Some(reserved) = offsets.reserved_append_offset else {
-        return Ok(());
-    };
-    if !staged.is_empty() {
-        return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
-    }
-    if let Some(chain) = chain {
-        let next_offset = offsets.next_offset;
-        if chain.chain.records.iter().any(|record| {
-            !matches!(record, ChainRecord::TrimPoint(trim)
-                if trim.checked_add(1) == Some(next_offset))
-        }) || (next_offset > 0 && chain.live.trim_point().is_none())
-        {
-            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
-        }
-        // Recovery needs the physical tail; the wire trim covers only the offered cut.
-        chain.chain.records = vec![ChainRecord::TrimPoint(reserved - 1)];
-        chain.chain.valid_len = chain.chain.encoded_len() as u64;
-        chain.live = LiveChain::new(&chain.chain);
-    }
-    Ok(())
-}
-
 impl RemoteReplacementProof {
     fn is_fresh(&self) -> bool {
         self.store
@@ -319,7 +291,10 @@ where
                 return self
                     .drive_install_frontier(
                         install.next_offset,
-                        install.offsets_wire.reserved_append_offset,
+                        install
+                            .offsets_wire
+                            .reserved_append_offset
+                            .map(|reservation| reservation.offset),
                         false,
                     )
                     .await;
@@ -328,7 +303,10 @@ where
                 return self
                     .drive_install_frontier(
                         self.offset_frontier(),
-                        install.offsets_wire.reserved_append_offset,
+                        install
+                            .offsets_wire
+                            .reserved_append_offset
+                            .map(|reservation| reservation.offset),
                         true,
                     )
                     .await;
@@ -338,9 +316,7 @@ where
     }
 
     fn drive_install_step(&mut self) -> crate::PartitionIoStep {
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(mut install)) =
-            self.transition.take()
-        else {
+        let Some(PendingPartitionTransition::Install(mut install)) = self.transition.take() else {
             return crate::PartitionIoStep::Pending;
         };
         let mut step = crate::PartitionIoStep::Progress;
@@ -364,8 +340,10 @@ where
             InstallPhase::OpenSegments(cursor)
                 if cursor == install.staged.len() && !install.plant_empty_tail =>
             {
-                self.clear_install_journal(&mut install);
-                install.phase = InstallPhase::OldOffsets(Some(ConsumerKind::Consumer));
+                match self.retire_install_journal(&mut install) {
+                    Ok(phase) => install.phase = phase,
+                    Err(error) => self.fail_install(&mut install, error),
+                }
             }
             InstallPhase::OldOffsets(None) if self.emptied_marker_path().is_none() => {
                 self.clear_install_offsets(install.emptied_at);
@@ -425,18 +403,14 @@ where
             | InstallPhase::ClearMissing
             | InstallPhase::DiscardOffsets(_)
             | InstallPhase::Converge => {
-                self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
-                    install,
-                ));
+                self.transition = Some(PendingPartitionTransition::Install(install));
                 return self.plan_install_io();
             }
         }
         if matches!(step, crate::PartitionIoStep::Progress) {
             self.note_install_progress(&mut install);
         }
-        self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
-            install,
-        ));
+        self.transition = Some(PendingPartitionTransition::Install(install));
         step
     }
 
@@ -794,9 +768,10 @@ where
         } else if let Err(error) = self.check_held_ops(install.commit_op) {
             // A commit beyond the cut can arrive during the frontier write.
             // The old files are intact, but a durable frontier needs rollback.
-            self.fence_install_failure(install.commit_op);
-            install.failure = Some(error);
-            install.phase = InstallPhase::Done;
+            if self.has_install_superblock() {
+                self.fence_install_failure(install.commit_op);
+            }
+            self.fail_install(&mut install, error);
         } else {
             self.begin_install_swap(&mut install);
             install.phase = InstallPhase::RemoveSegments;
@@ -979,6 +954,14 @@ where
     }
 
     fn fail_install(&mut self, install: &mut PendingInstall, error: PartitionInstallError) {
+        if matches!(error, PartitionInstallError::OfferErasesHeldOps { .. }) {
+            if !matches!(install.disposition, InstallDisposition::Prepared) {
+                self.fence_install_failure(install.commit_op);
+            }
+            install.failure = Some(error);
+            install.phase = InstallPhase::DiscardOffsets(0);
+            return;
+        }
         install.failure = Some(error);
         install.phase = match install.disposition {
             InstallDisposition::Prepared => InstallPhase::DiscardOffsets(0),
@@ -1158,6 +1141,10 @@ where
                     .flat_map(|meta| [meta.log_staging.clone(), meta.index_staging.clone()])
                     .collect(),
                 bodies: self.persistence.is_some(),
+                anchor: install
+                    .offsets_wire
+                    .reserved_append_offset
+                    .and_then(|reserved| reserved.anchor(install.next_offset)),
                 chain: install
                     .chain
                     .as_ref()
@@ -1532,15 +1519,21 @@ where
         install: &mut PendingInstall,
         outcome: std::io::Result<()>,
     ) -> Result<InstallPhase, PartitionInstallError> {
-        outcome
-            .map(|()| {
-                self.clear_install_journal(install);
-                InstallPhase::OldOffsets(Some(ConsumerKind::Consumer))
-            })
-            .map_err(|source| PartitionInstallError::SwapIo {
-                path: install.partition_dir.clone(),
-                source,
-            })
+        outcome.map_err(|source| PartitionInstallError::SwapIo {
+            path: install.partition_dir.clone(),
+            source,
+        })?;
+        self.retire_install_journal(install)
+    }
+
+    fn retire_install_journal(
+        &mut self,
+        install: &mut PendingInstall,
+    ) -> Result<InstallPhase, PartitionInstallError> {
+        // A commit can arrive while segment files are being installed.
+        self.check_held_ops(install.commit_op)?;
+        self.clear_install_journal(install);
+        Ok(InstallPhase::OldOffsets(Some(ConsumerKind::Consumer)))
     }
 
     fn accept_old_offsets(
@@ -1905,7 +1898,17 @@ where
         self.invalidate_poll_history();
         self.invalidate_segment_reads();
         while self.log.retire_front().is_some() {}
-        self.clear_install_journal(install);
+        // Failed replacement restores the applied history. Keep acknowledged
+        // prepares above that point for repair, even ones covered by the offer.
+        if self
+            .check_held_journal(self.consensus().commit_min())
+            .is_ok()
+        {
+            self.clear_install_journal(install);
+        } else {
+            self.materialization_missing = true;
+            self.consensus().begin_storage_recovery();
+        }
         self.recover_install_tail(install, self.consensus().commit_min());
         // The journal wipe took the bodies of the pipeline's prepares, and its
         // queued requests were admitted under the history retired above.
@@ -1932,6 +1935,69 @@ where
         let _: Option<Rc<PartitionStateTransferOffer>> =
             self.transfer_offer_cache.borrow_mut().take();
         self.forget_whole_end();
+    }
+
+    fn reserve_transferred_tail(
+        &self,
+        offsets: &ConsumerOffsetsWire,
+        staged: &[StagedSegmentMeta],
+        chain: Option<&mut TransferredChain>,
+    ) -> Result<(), PartitionInstallError> {
+        let Some(reserved) = offsets.reserved_append_offset else {
+            return Ok(());
+        };
+        if let Some(anchor) = reserved.anchor(offsets.next_offset) {
+            // The staged walk (or the checked remote chain) supplies the exact
+            // near side. Never create an anchor for a missing or shorter log.
+            let predecessor = staged
+                .last()
+                .map(|tail| (tail.start_offset, tail.end_offset))
+                .or_else(|| {
+                    chain
+                        .as_deref()?
+                        .remote
+                        .last()
+                        .map(|tail| (tail.start_offset, tail.end_offset))
+                });
+            return if predecessor == Some((anchor.sealed_start, anchor.sealed_end)) {
+                Ok(())
+            } else {
+                Err(ConsumerOffsetsWireError::InvalidAppendReservation.into())
+            };
+        }
+        // A v13 reservation does not name a predecessor. A matching trim must
+        // account for any local history that the new empty tail replaces.
+        if self
+            .log
+            .segments()
+            .iter()
+            .any(|segment| segment.size.as_bytes_u64() > 0)
+            && chain
+                .as_deref()
+                .and_then(|chain| chain.live.trim_point())
+                .and_then(|trim| trim.checked_add(1))
+                != Some(offsets.next_offset)
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+        }
+        if !staged.is_empty() {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+        }
+        if let Some(chain) = chain {
+            let next_offset = offsets.next_offset;
+            if chain.chain.records.iter().any(|record| {
+                !matches!(record, ChainRecord::TrimPoint(trim)
+                    if trim.checked_add(1) == Some(next_offset))
+            }) || (next_offset > 0 && chain.live.trim_point().is_none())
+            {
+                return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+            }
+            // Recovery needs the physical tail; the wire trim covers only the offered cut.
+            chain.chain.records = vec![ChainRecord::TrimPoint(reserved.offset - 1)];
+            chain.chain.valid_len = chain.chain.encoded_len() as u64;
+            chain.live = LiveChain::new(&chain.chain);
+        }
+        Ok(())
     }
 
     fn prepare_state_transfer_install(
@@ -1977,28 +2043,8 @@ where
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
         let floor = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
-        // Anti-rewind against the LOCAL OFFSET COUNTER, not the commit
-        // frontier: the partition journal is memory-only and
-        // `restore_partition_view` restores view/log_view alone, so `commit_min`
-        // is 0 after every restart however much data sits on disk -- the
-        // `StaleTransfer` refusal above is inert on exactly the canonical
-        // rejoin. The counter is the one signal that is `Some`-equivalent in
-        // EVERY state the offset space has advanced through (recovered bytes,
-        // an installed frontier, a converge after a failed install --
-        // `recovered_durable_offset` is `None` in the last two), and it is
-        // precisely what a rewind corrupts: received prepares are pre-stamp,
-        // `stamp_prepare_for_persistence` overwrites `base_offset` from this
-        // counter and recomputes `batch_checksum` over it, so a rewound
-        // counter persists different bytes and a different checksum on this
-        // replica than on the rest of the group.
-        //
-        // The COMMITTED frontier, which is what an offer is comparable against:
-        // `held_offset_frontier` reads 0 for a chain installed empty at frontier
-        // N (its disk arm filters empty segments and the install clears the
-        // journal), and a 0 skips the guard below entirely, letting a stale offer
-        // rewind the counter under data this replica already claimed. The append
-        // point is not usable either -- it can stand a lease block high -- but
-        // only on a solo group, which never receives an offer.
+        // A restart or an empty install can reset commit_min while the disk
+        // still owns offsets. Check the committed frontier and the reservation.
         self.check_transfer_frontiers(&offsets_wire)?;
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
         Self::check_staged_segments(&mut staged)?;
@@ -2015,8 +2061,9 @@ where
         let mut chain = chain_bytes
             .map(|bytes| self.check_transferred_chain(bytes, &staged, next_offset))
             .transpose()?;
-        reserve_transferred_tail(&offsets_wire, &staged, chain.as_mut())?;
-        let plant_empty_tail = Self::check_transferred_seals(&staged, chain.as_ref())?;
+        self.reserve_transferred_tail(&offsets_wire, &staged, chain.as_mut())?;
+        let sealed_tail = Self::check_transferred_seals(&staged, chain.as_ref())?;
+        let plant_empty_tail = sealed_tail || offsets_wire.reserved_append_offset.is_some();
         let size_bytes = Self::checked_install_size(&staged, chain.as_ref())?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
         let retry_checkpoint = if self.persistence.is_some() {
@@ -2071,6 +2118,11 @@ where
         &self,
         offsets: &ConsumerOffsetsWire,
     ) -> Result<(), PartitionInstallError> {
+        if offsets.reserved_append_offset.is_some()
+            && (self.consensus().replica_count() != 1 || !self.can_persist_append_reservation())
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+        }
         let local_next_offset = self.offset_frontier();
         if local_next_offset > 0 && offsets.next_offset < local_next_offset {
             return Err(PartitionInstallError::OfferRewindsDurableData {
@@ -2079,10 +2131,10 @@ where
             });
         }
         if self.consensus().is_learner()
-            && let Some(local_append) = self.handover_append_reservation()
+            && let Some(local_append) = self.checkpoint_append_reservation()
             && offsets
                 .reserved_append_offset
-                .unwrap_or(offsets.next_offset)
+                .map_or(offsets.next_offset, |reservation| reservation.offset)
                 < local_append
         {
             return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
@@ -2099,18 +2151,7 @@ where
     /// committed tail past the op the offer pinned. Without a WAL, protect
     /// the recorded acknowledgement frontier and the known commit instead.
     fn check_held_ops(&self, commit_op: u64) -> Result<(), PartitionInstallError> {
-        let commit_max = self.consensus().commit_max();
-        let held_max = self.persistence.as_ref().map_or_else(
-            || commit_max.max(self.acknowledged_op.get()),
-            |persistence| persistence.head(),
-        );
-        let journal = &self.log.journal().inner;
-        if commit_op < held_max && journal.holds_op_in(commit_op + 1..=held_max) {
-            return Err(PartitionInstallError::OfferErasesHeldOps {
-                commit_op,
-                held_max,
-            });
-        }
+        self.check_held_journal(commit_op)?;
         // A replica that booted awaiting a transfer skipped its WAL replay, so
         // the journal read above is empty while its WAL still holds ops. An
         // offer at op 0 comes from a primary that holds nothing applied, and a
@@ -2123,6 +2164,22 @@ where
             return Err(PartitionInstallError::OfferErasesHeldOps {
                 commit_op,
                 held_max: self.unreplayed_commit,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_held_journal(&self, commit_op: u64) -> Result<(), PartitionInstallError> {
+        let commit_max = self.consensus().commit_max();
+        let held_max = self.persistence.as_ref().map_or_else(
+            || commit_max.max(self.acknowledged_op.get()),
+            |persistence| persistence.head(),
+        );
+        let journal = &self.log.journal().inner;
+        if commit_op < held_max && journal.holds_op_in(commit_op + 1..=held_max) {
+            return Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op,
+                held_max,
             });
         }
         Ok(())

@@ -308,8 +308,8 @@ pub async fn inspect_wal_segments(
             &evidence,
             storage,
             Path::new(&directory),
-            mint_frontier,
-            tiered_floor,
+            (mint_frontier, tiered_floor),
+            wal,
         )?
     } else {
         None
@@ -356,8 +356,8 @@ fn inspect_empty_reanchor(
     evidence: &WalRecoveryEvidence,
     storage: &ReadOnlyStorage,
     directory: &Path,
-    to: u64,
-    tiered_floor: Option<u64>,
+    (to, tiered_floor): (u64, Option<u64>),
+    wal: &PartitionPersistence<ReadOnlyStorage>,
 ) -> Result<Option<SegmentRepair>, SegmentInspectionError> {
     let old_start = match planned {
         [front] if front.segment.size.as_bytes_u64() == 0 => Some(front.segment.start_offset),
@@ -387,14 +387,17 @@ fn inspect_empty_reanchor(
     }
     // The WAL can restore the old public log only in the overlay. An orphan
     // sidecar directory also survives the best-effort scratch sweep.
-    for (offset, extension) in [
+    let paths = [
         (from, LOG_EXTENSION),
         (from, INDEX_EXTENSION),
         (from, ANCHOR_EXTENSION),
         (to, LOG_EXTENSION),
         (to, INDEX_EXTENSION),
-    ] {
-        let path = directory.join(format!("{offset:020}.{extension}"));
+    ]
+    .into_iter()
+    .map(|(offset, extension)| directory.join(format!("{offset:020}.{extension}")))
+    .chain(wal.recovered_reanchor_path(to));
+    for path in paths {
         storage
             .check_file_or_absent(&path)
             .map_err(|source| SegmentInspectionError::ReanchorPath { path, source })?;

@@ -18,7 +18,7 @@
 use super::recovery::{refuse_retired_durability, refuse_unreadable_topics};
 use super::topology::TcpTopology;
 use crate::partition_helpers::{
-    GroupPlacement, StorageDates, committed_segment_checkpoint, decode_partition_superblock,
+    GroupPlacement, StorageDates, committed_checkpoint_frontier, decode_partition_superblock,
     history_record_pending, keeps_chain, partition_initialization_path, partition_retirement_fence,
     prepare_history_missing, read_anchors, validate_recorded_group,
 };
@@ -38,14 +38,15 @@ use metadata::ReplicaIdentity;
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
-    builtin_state_machines, inspect_offsets, inspect_retry_checkpoint, install_backup_path,
-    prepared_data_end, recovered_import_end, recovered_tiered_floor, unowned_commands,
-    verify_remote_segments,
+    builtin_state_machines, inspect_offsets, install_backup_path, prepared_data_end,
+    recovered_import_end, recovered_tiered_floor, unowned_commands, verify_remote_segments,
 };
 use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
 use partitions::state_machine::StateMachines;
-use partitions::state_transfer::materialization_is_missing;
+use partitions::state_transfer::{
+    ReceiptFrontier, inspect_retry_checkpoint_frontier, materialization_is_missing,
+};
 use partitions::{
     CREATED_REVISION_FILE, ChainLoss, LocalFront, PartitionPathLayout, PartitionPersistence,
     PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentInspection,
@@ -466,18 +467,14 @@ impl Preflight<'_> {
         recovered: Option<&VsrState>,
         missing: bool,
     ) -> Result<(WalFacts, SegmentInspection), RefusalReason> {
-        let OwnedCopy {
-            namespace,
-            metadata,
-            runtime,
-            ..
-        } = copy;
-        let created_revision = metadata.created_revision;
+        let namespace = copy.namespace;
+        let runtime = copy.runtime;
+        let created_revision = copy.metadata.created_revision;
         let wal_directory = &located.wal_directory;
         let effective = located.effective.to_string_lossy();
         let evidence = WalRecoveryEvidence::read(
             &effective,
-            *namespace,
+            namespace,
             created_revision,
             recovered.map_or(0, |state| state.offset_frontier),
             self.config.partition.disk_io,
@@ -498,42 +495,33 @@ impl Preflight<'_> {
         )
         .await
         .map_err(RefusalReason::PrepareWal)?;
-        inspect_wal_checkpoint(copy, located, machines, &persistence, missing).await?;
+        let receipt_frontier =
+            inspect_wal_checkpoint(copy, located, machines, &persistence, missing).await?;
         let checkpoint_op = persistence.checkpoint_op();
-        inspect_wal_view(metadata.created_view, recovered, &persistence)?;
-        if let Some(command) = unowned_commands(&prepares, machines).first() {
-            return Err(RefusalReason::UnsupportedCommand {
-                op: command.op,
-                kind: command.kind,
-            });
-        }
-        let data_end = prepared_data_end(
-            &prepares,
-            *namespace,
-            created_revision,
-            checkpoint_op,
-            *runtime,
-            copy.linked,
-        )
-        .map_err(RefusalReason::Replay)?;
+        inspect_wal_view(copy.metadata.created_view, recovered, &persistence)?;
+        let data_end = inspect_prepared_data(copy, &prepares, machines, checkpoint_op)?;
         let head = persistence.head();
         let commit_max = inspect_recorded_commit(copy, recovered, replicas, head)?;
         let proven_commit = persistence.replay_commit(&prepares, replicas);
         let tiered_floor =
             recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit);
         let import_end = recovered_import_end(machines, &prepares, checkpoint_op, proven_commit);
-        let empty_reanchor = (replicas == 1
-            && !runtime.topic.durability.is_persisted()
-            && data_end.is_none())
-        .then(|| {
-            (
-                projected_singleton_mint(&persistence, recovered, runtime.topic.geo_link_shadow),
-                tiered_floor,
-            )
-        });
+        let empty_reanchor =
+            if replicas == 1 && !runtime.topic.durability.is_persisted() && data_end.is_none() {
+                let mint = projected_singleton_mint(
+                    &persistence,
+                    recovered,
+                    receipt_frontier,
+                    runtime.topic.geo_link_shadow,
+                )
+                .map_err(RefusalReason::PrepareWal)?;
+                Some((mint, tiered_floor))
+            } else {
+                None
+            };
         let segments = inspect_wal_segments(
             &self.partitions_config(&runtime.topic),
-            *namespace,
+            namespace,
             &effective,
             runtime.topic,
             &located.storage,
@@ -546,9 +534,14 @@ impl Preflight<'_> {
         )
         .await
         .map_err(RefusalReason::Segments)?;
-        let committed_checkpoint_next_offset =
-            committed_segment_checkpoint(&persistence, recovered)
-                .map(|checkpoint| checkpoint.next_offset);
+        let committed_checkpoint_next_offset = committed_checkpoint_frontier(
+            &persistence,
+            recovered,
+            receipt_frontier,
+            &prepares,
+            segments.next_offset,
+        )
+        .map_err(RefusalReason::PrepareWal)?;
         let wal = WalFacts {
             head,
             proven_commit: proven_commit.max(commit_max),
@@ -947,7 +940,7 @@ async fn inspect_wal_checkpoint(
     machines: &mut StateMachines,
     persistence: &PartitionPersistence<ReadOnlyStorage>,
     missing: bool,
-) -> Result<(), RefusalReason> {
+) -> Result<ReceiptFrontier, RefusalReason> {
     if located.history_required && !persistence.recovered_frontier() {
         return Err(RefusalReason::MissingFrontier);
     }
@@ -961,7 +954,7 @@ async fn inspect_wal_checkpoint(
         });
     }
     let checkpoint_op = persistence.checkpoint_op();
-    let _: bool = inspect_retry_checkpoint(
+    let frontier = inspect_retry_checkpoint_frontier(
         &located.storage,
         &located.wal_directory,
         copy.namespace.inner(),
@@ -978,7 +971,7 @@ async fn inspect_wal_checkpoint(
     if missing {
         return Err(RefusalReason::MaterializationMissing);
     }
-    Ok(())
+    Ok(frontier.unwrap_or_default())
 }
 
 fn inspect_wal_view(
@@ -997,12 +990,35 @@ fn inspect_wal_view(
     Ok(())
 }
 
+fn inspect_prepared_data(
+    copy: &OwnedCopy,
+    prepares: &[server_common::Message<iggy_binary_protocol::PrepareHeader>],
+    machines: &StateMachines,
+    checkpoint_op: u64,
+) -> Result<Option<u64>, RefusalReason> {
+    if let Some(command) = unowned_commands(prepares, machines).first() {
+        return Err(RefusalReason::UnsupportedCommand {
+            op: command.op,
+            kind: command.kind,
+        });
+    }
+    prepared_data_end(
+        prepares,
+        copy.namespace,
+        copy.metadata.created_revision,
+        checkpoint_op,
+        copy.runtime,
+        copy.linked,
+    )
+    .map_err(RefusalReason::Replay)
+}
+
 fn projected_singleton_mint(
     persistence: &PartitionPersistence<ReadOnlyStorage>,
     recovered: Option<&VsrState>,
+    receipt_frontier: ReceiptFrontier,
     geo_link_shadow: bool,
-) -> u64 {
-    // Boot restores the mint counter from the superblock and committed cursor.
+) -> io::Result<u64> {
     let recorded = recovered.map_or(0, |state| {
         if geo_link_shadow {
             state.offset_frontier
@@ -1010,9 +1026,27 @@ fn projected_singleton_mint(
             state.offset_frontier.max(state.offset_reserved)
         }
     });
-    let cursor =
-        committed_segment_checkpoint(persistence, recovered).map_or(0, |cursor| cursor.next_offset);
-    recorded.max(cursor)
+    let Some(cursor) = persistence.segment_checkpoint() else {
+        return Ok(recorded);
+    };
+    let unproven = persistence.recovered_checkpoint_is_reserved()
+        || recovered.is_some_and(|state| {
+            cursor.length == 0
+                && state.offset_frontier < cursor.next_offset
+                && cursor.next_offset <= state.offset_reserved
+        });
+    // Only the linked shadow excludes unused reservation space. Its empty
+    // log can be projected from the durable state and the confirmed receipt.
+    if unproven {
+        let op = persistence.checkpoint_op();
+        let checksum = if op == 0 {
+            Some(0)
+        } else {
+            persistence.checksum(op)
+        };
+        return Ok(recorded.max(receipt_frontier.confirmed(checksum)?.unwrap_or(0)));
+    }
+    Ok(recorded.max(cursor.next_offset))
 }
 
 fn inspect_recorded_commit(

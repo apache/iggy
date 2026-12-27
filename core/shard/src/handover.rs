@@ -37,6 +37,7 @@ use partitions::handover::{
     AppliedCut, GroupAbandon, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover, HandoverCutError,
     HandoverStoreProbe, HandoverVersions,
 };
+use partitions::state_transfer::AppendReservation;
 use partitions::{IggyPartition, PartitionIncarnation};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -98,6 +99,8 @@ struct AppendProbeScope {
     view: u32,
     op: u64,
     append: u64,
+    committed_offset: u64,
+    predecessor: u64,
     target: u8,
     target_disk: StorageIncarnation,
     deadline: Instant,
@@ -128,12 +131,12 @@ enum LearnerAppendAction {
 fn learner_append_action(
     applied: Option<u64>,
     op: u64,
-    reserved: Option<u64>,
-    append: u64,
+    local: Option<(AppendReservation, u64)>,
+    source: (AppendReservation, u64),
 ) -> LearnerAppendAction {
     if applied != Some(op) {
         LearnerAppendAction::Wait
-    } else if reserved == Some(append) {
+    } else if local == Some(source) {
         LearnerAppendAction::Reply
     } else {
         LearnerAppendAction::Restage
@@ -223,6 +226,8 @@ impl Handovers {
                 probe.scope.op,
                 probe.scope.append,
             )
+            && probe.scope.committed_offset == reply.held_op
+            && probe.scope.predecessor == reply.received_op
             && probe.nonce == reply.nonce
         {
             probe.proved = true;
@@ -648,8 +653,16 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         let action = learner_append_action(
             partition.durable_applied_op(),
             header.commit_op,
-            partition.handover_append_reservation(),
-            header.observed_op,
+            partition
+                .handover_append_witness()
+                .map(|reserved| (reserved, partition.offset_frontier())),
+            (
+                AppendReservation {
+                    offset: header.observed_op,
+                    sealed_start: header.received_op.checked_sub(1),
+                },
+                header.held_op,
+            ),
         );
         match action {
             LearnerAppendAction::Wait => {}
@@ -1281,11 +1294,15 @@ fn check_cut_append<B: MessageBus, SB: SuperblockStore>(
 ) -> Option<HandoverAction> {
     let consensus = partition.consensus();
     let reservation = (consensus.replica_count() == 1)
-        .then(|| partition.handover_append_reservation())
+        .then(|| partition.handover_append_witness())
         .flatten();
-    let Some(append) = reservation else {
+    let Some(reserved) = reservation else {
         let _probe = handovers.append_probes.remove(&record.namespace);
-        return None;
+        // At a drained singleton a mint point ahead of committed data must
+        // survive the move, even when the source lacks a provable cursor.
+        return (consensus.replica_count() == 1
+            && partition.mint_frontier() > partition.offset_frontier())
+        .then_some(HandoverAction::Idle);
     };
     let members = cut.target.members();
     let (Some(target), Some(&target_disk), Some(deadline)) = (
@@ -1310,7 +1327,9 @@ fn check_cut_append<B: MessageBus, SB: SuperblockStore>(
         epoch: consensus.configuration_epoch(),
         view: consensus.view(),
         op,
-        append,
+        append: reserved.offset,
+        committed_offset: partition.offset_frontier(),
+        predecessor: reserved.sealed_start.map_or(0, |start| start + 1),
         target,
         target_disk,
         deadline,
@@ -1333,6 +1352,8 @@ fn check_cut_append<B: MessageBus, SB: SuperblockStore>(
                     probe.nonce = nonce;
                     probe.commit_op = scope.op;
                     probe.observed_op = scope.append;
+                    probe.held_op = scope.committed_offset;
+                    probe.received_op = scope.predecessor;
                     probe.seal();
                 },
             );
@@ -1894,6 +1915,8 @@ mod tests {
             view: 2,
             op: 3,
             append: 200,
+            committed_offset: 10,
+            predecessor: 1,
             target: 1,
             target_disk: StorageIncarnation::from(1_u128),
             deadline: now + HANDOVER_DRAIN_DEADLINE,
@@ -1922,6 +1945,8 @@ mod tests {
                 reply.view = scope.view;
                 reply.commit_op = scope.op;
                 reply.observed_op = 100;
+                reply.held_op = scope.committed_offset;
+                reply.received_op = scope.predecessor;
                 reply.nonce = nonce;
                 reply.seal();
             },
@@ -1948,6 +1973,13 @@ mod tests {
         );
 
         reply.nonce = nonce;
+        reply.received_op = 0;
+        handovers.note_append_proof(group, scope.target, &reply, now);
+        assert_eq!(
+            handovers.append_probe(group, scope, now),
+            AppendProbeStep::Wait
+        );
+        reply.received_op = scope.predecessor;
         handovers.note_append_proof(group, scope.target, &reply, now);
         assert_eq!(
             handovers.append_probe(group, scope, now),
@@ -1983,24 +2015,48 @@ mod tests {
 
     #[test]
     fn given_a_learner_at_the_same_op_when_the_append_position_differs_should_restage() {
+        let witness = |offset| {
+            (
+                AppendReservation {
+                    offset,
+                    sealed_start: Some(0),
+                },
+                1,
+            )
+        };
         assert_eq!(
-            learner_append_action(None, 3, Some(100), 200),
+            learner_append_action(None, 3, Some(witness(100)), witness(200)),
             LearnerAppendAction::Wait
         );
         assert_eq!(
-            learner_append_action(Some(2), 3, Some(100), 200),
+            learner_append_action(Some(2), 3, Some(witness(100)), witness(200)),
             LearnerAppendAction::Wait
         );
         assert_eq!(
-            learner_append_action(Some(3), 3, Some(100), 200),
+            learner_append_action(Some(3), 3, Some(witness(100)), witness(200)),
             LearnerAppendAction::Restage
         );
         assert_eq!(
-            learner_append_action(Some(3), 3, None, 200),
+            learner_append_action(Some(3), 3, None, witness(200)),
             LearnerAppendAction::Restage
         );
         assert_eq!(
-            learner_append_action(Some(3), 3, Some(200), 200),
+            learner_append_action(
+                Some(3),
+                3,
+                Some((
+                    AppendReservation {
+                        offset: 200,
+                        sealed_start: None
+                    },
+                    1
+                )),
+                witness(200)
+            ),
+            LearnerAppendAction::Restage
+        );
+        assert_eq!(
+            learner_append_action(Some(3), 3, Some(witness(200)), witness(200)),
             LearnerAppendAction::Reply
         );
     }

@@ -530,7 +530,7 @@ async fn given_uploads_waiting_when_confirming_an_eviction_should_check_both_obj
 }
 
 #[compio::test]
-async fn given_a_busy_verification_slot_when_rechecking_install_objects_should_read_metadata() {
+async fn given_uploads_and_a_busy_scan_when_rechecking_segment_versions_should_read_metadata() {
     let service = service(&single_slots());
     let scope = TierScope::new();
     for (key, size) in [("segment/log", 12), ("segment/index", 24)] {
@@ -545,13 +545,26 @@ async fn given_a_busy_verification_slot_when_rechecking_install_objects_should_r
             .unwrap();
     }
     let started = Rc::new(RefCell::new(Vec::new()));
+    let (_upload, _running_upload) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "upload",
+        &started,
+    );
+    let (_waiting, _queued_upload) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "waiting",
+        &started,
+    );
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
     let (_hold, _running) = gated(
         &service,
-        request(TierJobClass::Delete, &scope),
+        request(TierJobClass::SegmentVerification, &scope),
         "verifying a filesystem log",
         &started,
     );
-    until(|| !started.borrow().is_empty()).await;
+    until(|| started.borrow().contains(&"verifying a filesystem log")).await;
     let objects = ExecutorObjects::new(service.clone());
     let (log, index) = compio::time::timeout(
         Duration::from_secs(1),
@@ -566,7 +579,8 @@ async fn given_a_busy_verification_slot_when_rechecking_install_objects_should_r
     .expect("metadata recheck must not wait for a full log verification")
     .unwrap();
     assert_eq!((log.size, index.size), (12, 24));
-    assert_eq!(service.load(TierJobClass::Delete).running, 1);
+    assert_eq!(service.load(TierJobClass::SegmentVerification).running, 1);
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
 }
 
 #[compio::test]

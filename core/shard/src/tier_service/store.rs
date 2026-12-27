@@ -37,7 +37,8 @@ use futures::{Stream, StreamExt};
 use iggy_object_store::{
     ComposeSource, CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId,
     IndexedLogCheck, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
-    ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome, SweptUploads, validate_metadata,
+    ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome, SweptUploads, VerificationProgress,
+    validate_metadata,
 };
 use message_bus::MessageBus;
 use metadata::applied_frontier::{AppliedFrontier, StoreMutation};
@@ -889,18 +890,26 @@ where
         index: &str,
         size: u64,
         check: &dyn IndexedLogCheck,
+        progress: &VerificationProgress,
     ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
         let read = size.saturating_add(check.index_read_bound(size));
         let budget = self
             .policy
             .request_timeout
             .saturating_add(self.verification_read_budget(read));
-        self.retried_unbounded("VERIFY", log, || {
-            self.bounded_by(
-                "VERIFY",
-                budget,
-                self.provider.head_verified_indexed(log, index, size, check),
-            )
+        self.retried_unbounded("VERIFY", log, || async {
+            progress
+                .while_progressing(
+                    self.provider
+                        .head_verified_indexed(log, index, size, check, progress),
+                    || self.bus.sleep(budget),
+                )
+                .await
+                .ok_or_else(|| {
+                    ObjectStoreError::Transport(format!(
+                        "verification of {log:?} made no progress within {budget:?}"
+                    ))
+                })?
         })
         .await
     }

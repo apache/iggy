@@ -483,6 +483,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
     }
 
+    /// Private segment name a reanchor after replay will need, if it moves the WAL.
+    #[must_use]
+    pub fn reanchor_segment_path(&self, next_offset: u64) -> Option<PathBuf> {
+        let segments = self.state.segment_storage?;
+        (segments.tail.position.next_offset < next_offset)
+            .then(|| segment_path(&self.directory, segments.next_generation, next_offset))
+    }
+
     /// A full checkpoint cannot receive another body even after tail rewind.
     #[must_use]
     pub const fn segment_checkpoint_is_full(&self) -> bool {
@@ -528,9 +536,42 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .map(|_| ())
     }
 
-    /// Repair the WAL of a fully checkpointed copy whose verified segment is
-    /// already sealed on disk. Keep the same operation and message frontier,
-    /// but put subsequent bodies in a new segment.
+    /// Record that recovery proved the existing empty checkpoint is a reservation.
+    ///
+    /// # Errors
+    /// The WAL has a pending tail, its cursor differs, or publication fails.
+    pub async fn mark_reserved_checkpoint(&mut self, next_offset: u64) -> io::Result<()> {
+        self.ensure_healthy()?;
+        let mut segments = self
+            .state
+            .segment_storage
+            .ok_or_else(|| invalid("segment storage is not enabled"))?;
+        if self.state.checkpoint != self.state.head
+            || self.durable_head != self.state.head
+            || segments.tail != segments.checkpoint
+            || segments.checkpoint.position.length != 0
+            || segments.checkpoint.position.next_offset != next_offset
+            || next_offset == 0
+        {
+            return Err(invalid(
+                "WAL does not hold the expected empty reserved checkpoint",
+            ));
+        }
+        if !self.segment_checkpoint_is_reserved() {
+            segments.reserved_generation = Some(segments.checkpoint.generation);
+            self.poisoned = true;
+            self.replace_frontier(JournalState {
+                segment_storage: Some(segments),
+                ..self.state
+            })
+            .await?;
+            self.poisoned = false;
+        }
+        Ok(())
+    }
+
+    /// Roll a verified seal without consuming retained control prepares. They
+    /// can be replayed or rewound against either physical segment boundary.
     ///
     /// # Errors
     /// Returns an error if the caller's verified boundary is not the durable
@@ -547,11 +588,19 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if checkpoint.length == 0
             || segments.checkpoint.position != checkpoint
             || segments.tail != segments.checkpoint
-            || self.state.checkpoint != self.state.head
             || self.durable_head != self.state.head
+            || self
+                .entries
+                .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+                .any(|(_, entry)| {
+                    matches!(
+                        entry.operation,
+                        Operation::SendMessages | Operation::RollSegment
+                    )
+                })
         {
             return Err(invalid(
-                "cannot roll a segment before its tail is checkpointed",
+                "cannot roll a seal across a pending segment change or an undurable tail",
             ));
         }
         let next_offset = checkpoint.next_offset;

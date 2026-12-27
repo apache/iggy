@@ -460,6 +460,10 @@ fn given_an_append_witness_when_validating_should_keep_it_out_of_voter_progress(
 
     reply.received_op = 1;
     assert!(reply.validate().is_err());
+    reply.held_op = 1;
+    assert_eq!(reply.validate(), Ok(()));
+    reply.held_op = reply.observed_op;
+    assert!(reply.validate().is_err());
     probe.group = crate::namespace::METADATA_GROUP;
     assert!(probe.validate().is_err());
 }

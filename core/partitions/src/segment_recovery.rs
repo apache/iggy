@@ -37,7 +37,7 @@ use crate::segment_chain::{
     Chain, ChainRecord, ObjectPrefix, SegmentHasher, SegmentHashes, SegmentRecord, chain_path,
     object_prefix, sync_chain_file, truncate_chain,
 };
-use crate::state_transfer::{ChunkHasher, STAGING_SUFFIX, segment_dir_entries};
+use crate::state_transfer::{ChunkHasher, STAGING_SUFFIX, hash_yielding, segment_dir_entries};
 use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
 
 use compio::fs;
@@ -3090,7 +3090,7 @@ async fn recover_by_walking_log(
             }
         }
         if let Some(hasher) = seal_hasher.as_deref_mut() {
-            hasher.update(batch);
+            hash_yielding(hasher, [batch]).await;
         }
         walked.record(header.message_count);
         position = extent;
