@@ -203,3 +203,30 @@ async fn given_two_seeds_when_the_first_leaves_the_register_unanswered_should_gi
         [started + ENDPOINT_SIGN_IN_TIMEOUT]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_started_sign_in_when_fifteen_dials_stall_should_sign_in_on_the_seventeenth_seed() {
+    let cluster = FakeCluster::new(17);
+    cluster
+        .hang_up_on_register
+        .lock()
+        .unwrap()
+        .insert(endpoint(0));
+    cluster.silent.lock().unwrap().extend((1..16).map(endpoint));
+    let seeds: Vec<String> = (0..17).map(endpoint).collect();
+    let links = links(&cluster, &seeds.join(","), policy());
+    let started = Instant::now();
+
+    links.connect().await.unwrap();
+
+    assert_eq!(links.state(), ClientState::Authenticated);
+    assert_eq!(cluster.codes(&endpoint(16))[0], LOGIN_REGISTER_CODE);
+    for seed in &seeds[1..16] {
+        assert_eq!(cluster.dials_to(seed).len(), 1, "{seed}");
+    }
+    assert!(
+        started.elapsed() < OPERATION_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+}

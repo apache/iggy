@@ -945,9 +945,8 @@ impl LinksShared {
     /// Dials `endpoint` and signs in there. The first endpoint that accepts the connection
     /// starts `sign_in_deadline`, which bounds every later dial, sign-in and roster read of the
     /// sweep. While `followers` endpoints that no sign-in passed come after this one in the
-    /// pass, the sign-in gets an even share of the time left, at most
-    /// [`ENDPOINT_SIGN_IN_TIMEOUT`], and a sign-in without an answer by then, or with only a
-    /// transient refusal, gives the next endpoint its turn.
+    /// pass, the turn of this endpoint ends at [`endpoint_deadline`], and a sign-in without an
+    /// answer by then, or with only a transient refusal, gives the next endpoint its turn.
     async fn try_endpoint(
         self: &Arc<Self>,
         endpoint: &str,
@@ -960,6 +959,10 @@ impl LinksShared {
         if passed(*sign_in_deadline) {
             return Err(Attempt::SignInLost(IggyError::TransientNotAccepted));
         }
+        // Once a sign-in started, the permit wait and the dial also count
+        // toward the turn of this endpoint, so stalled dials cannot use up
+        // the time of a healthy endpoint later in the pass.
+        let turn_deadline = sign_in_deadline.map(|deadline| endpoint_deadline(deadline, followers));
         info!("Connecting to {endpoint}...");
         let dial = async {
             match self.dial_permits.acquire().await {
@@ -967,7 +970,7 @@ impl LinksShared {
                 Err(_) => Err(IggyError::CannotEstablishConnection),
             }
         };
-        let dialed = match *sign_in_deadline {
+        let dialed = match turn_deadline {
             Some(deadline) => timeout_at(deadline, dial)
                 .await
                 .map_err(|_| Attempt::SignInLost(IggyError::TransientNotAccepted))?,
@@ -991,16 +994,8 @@ impl LinksShared {
         // An earlier deadline of the caller, such as the one of an explicit
         // login, still applies.
         let sweep_deadline = *sign_in_deadline.get_or_insert_with(binary_operation_deadline);
-        let deadline = if followed {
-            // Endpoints that accept and never answer then cannot use up the
-            // time of a healthy endpoint later in the pass.
-            let now = Instant::now();
-            let share = sweep_deadline.saturating_duration_since(now)
-                / u32::try_from(followers + 1).unwrap_or(u32::MAX);
-            now + share.min(ENDPOINT_SIGN_IN_TIMEOUT)
-        } else {
-            sweep_deadline
-        };
+        let deadline =
+            turn_deadline.unwrap_or_else(|| endpoint_deadline(sweep_deadline, followers));
         let signed_in =
             with_binary_deadline(deadline, self.resume_or_sign_in(&link, automatic_sign_in)).await;
         if let Err(failure) = signed_in {
@@ -2204,6 +2199,20 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
 /// Whether a sweep used up its sign-in deadline.
 fn passed(sign_in_deadline: Option<Instant>) -> bool {
     sign_in_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// The end of the turn of an endpoint in a sweep that `sweep_deadline` bounds. While `followers`
+/// endpoints come after it in the pass, the turn gets an even share of the time left, at most
+/// [`ENDPOINT_SIGN_IN_TIMEOUT`]. Endpoints that accept and never answer then cannot use up the
+/// time of a healthy endpoint later in the pass.
+fn endpoint_deadline(sweep_deadline: Instant, followers: usize) -> Instant {
+    if followers == 0 {
+        return sweep_deadline;
+    }
+    let now = Instant::now();
+    let share = sweep_deadline.saturating_duration_since(now)
+        / u32::try_from(followers + 1).unwrap_or(u32::MAX);
+    now + share.min(ENDPOINT_SIGN_IN_TIMEOUT)
 }
 
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
