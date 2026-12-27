@@ -412,13 +412,14 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     /**
-     * The offset that this reader last stored for {@code partitionId}. It is empty until the reader stores, and a
-     * delete empties it. Under {@code OnRead} a seek to offset 0 deletes the stored offset and empties it too. Under
-     * {@code Manual} and {@code Auto} a seek writes nothing, so it stays. It is kept locally and sends no request, so
-     * stores by other readers do not change it. Under {@code OnRead} it can be ahead of the batches that
-     * {@link #next()} returned, because each read stores the end of its batch before the reader hands that batch
-     * over. The server answers such a read before it replicates the offset that the read stored, so a failover of
-     * the primary can lose that offset. A write whose outcome is unknown never moves it forward, and can empty it.
+     * The offset that this reader last stored for {@code partitionId}. It is kept locally and sends no request, so
+     * stores by other readers do not change it. It is empty until the reader stores, a delete empties it, and a
+     * {@link #commit} that stores nothing leaves it. Under {@code OnRead} it is the end of the last committing read,
+     * which can be ahead of the batches that {@link #next()} returned. The server never moves its offset back, so after
+     * a read of messages that it already stored past, the value is below the offset of the server. A read without a
+     * commit, as the read of a gap after a lost read, leaves it. A seek to offset 0 deletes the offset and empties it,
+     * and under {@code Manual} and {@code Auto} a seek writes nothing. The server answers a read before it replicates
+     * its store, so a failover can lose it. A write whose outcome is unknown never moves it forward, and can empty it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return offsetTracker.lastStoredOffset(partitionId);
