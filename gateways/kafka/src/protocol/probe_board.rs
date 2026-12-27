@@ -443,6 +443,33 @@ impl Topic {
         ends
     }
 
+    /// Wakes each Fetch that the first record wait of a pair in `ended` covered on its partition,
+    /// unless the second one, the wait in its place, covers it now.
+    fn wake_uncovered(&self, ended: &[(WaitFrom, Option<WaitFrom>)]) {
+        if ended.is_empty() {
+            return;
+        }
+        let waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        for (before, now) in ended {
+            let Some(offsets) = waits.get(&before.partition) else {
+                continue;
+            };
+            for (&offset, waiters) in offsets.range(before.offset..) {
+                for waiter in waiters {
+                    let from = WaitFrom {
+                        partition: before.partition,
+                        offset,
+                        incarnation: waiter.incarnation,
+                    };
+                    if before.covers(&from) && !now.is_some_and(|now| now.covers(&from)) {
+                        waiter.wake.notify_one();
+                    }
+                }
+            }
+        }
+        drop(waits);
+    }
+
     /// Whether a Fetch waits on a partition of the topic now.
     fn waiting(&self) -> bool {
         !self
@@ -938,6 +965,9 @@ impl TopicWatch {
     /// Marks each partition of `starts` as covered by a record wait in Iggy from its start, until
     /// the returned cover drops. A write through this gateway then needs no probe for a Fetch that
     /// the wait covers, since the wait reads the records of the write. See [`WaitGuard::covered`].
+    ///
+    /// Wakes each Fetch that the wait before it covered and this one does not, so it probes for a
+    /// write that it left to that wait.
     #[must_use]
     pub fn cover(&self, starts: Vec<WaitFrom>) -> Cover {
         let id = self.topic.next_cover.fetch_add(1, Ordering::Relaxed);
@@ -946,10 +976,16 @@ impl TopicWatch {
             .covers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut replaced = Vec::new();
         for &start in &starts {
-            let _: Option<(WaitFrom, u64)> = covers.insert(start.partition, (start, id));
+            if let Some((ended, _)) = covers.insert(start.partition, (start, id))
+                && ended != start
+            {
+                replaced.push((ended, Some(start)));
+            }
         }
         drop(covers);
+        self.topic.wake_uncovered(&replaced);
         Cover {
             topic: Arc::clone(&self.topic),
             id,
@@ -991,8 +1027,15 @@ impl TopicWatch {
     /// that wait on one of those partitions from an offset below its end, in the same history, or
     /// in an older one. See [`WaitGuard::replaced`].
     ///
+    /// Returns the partitions on which a Fetch waits in a newer history. The node that served the
+    /// record wait does not know yet that the topic was made again, so the same wait would read the
+    /// same records again.
+    ///
     /// Within one history an end never goes back. An end of another history replaces it.
-    pub fn observe(&self, ends: &[SeenEnd]) {
+    pub fn observe(&self, ends: &[SeenEnd]) -> Vec<u32> {
+        if ends.is_empty() {
+            return Vec::new();
+        }
         let now = Instant::now();
         {
             let mut seen = self
@@ -1024,44 +1067,25 @@ impl TopicWatch {
             .waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut outdated = Vec::new();
         for end in ends {
             let Some(offsets) = waits.get(&end.partition) else {
                 continue;
             };
+            let mut newer = false;
             for (&offset, waiters) in offsets {
                 for waiter in waiters {
                     let behind = waiter.incarnation == end.incarnation && offset < end.end;
                     if behind || replaces(end.incarnation, waiter.incarnation) {
                         waiter.wake.notify_one();
                     }
+                    newer |= replaces(waiter.incarnation, end.incarnation);
                 }
             }
+            if newer {
+                outdated.push(end.partition);
+            }
         }
-        drop(waits);
-    }
-
-    /// The partitions of `ends`, which a record wait saw, on which each Fetch waits in a newer
-    /// history. The node that served the wait does not know yet that the topic was made again, so
-    /// the same wait would read the same records again.
-    #[must_use]
-    pub fn outdated(&self, ends: &[SeenEnd]) -> Vec<u32> {
-        let waits = self
-            .topic
-            .waits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let outdated = ends
-            .iter()
-            .filter(|end| {
-                waits.get(&end.partition).is_some_and(|offsets| {
-                    offsets
-                        .values()
-                        .flatten()
-                        .all(|waiter| replaces(waiter.incarnation, end.incarnation))
-                })
-            })
-            .map(|end| end.partition)
-            .collect();
         drop(waits);
         outdated
     }
@@ -1103,30 +1127,11 @@ impl Drop for Cover {
                 && cover.get().1 == self.id
             {
                 let _: (WaitFrom, u64) = cover.remove();
-                ended.push(start);
+                ended.push((start, None));
             }
         }
         drop(covers);
-        if ended.is_empty() {
-            return;
-        }
-        let waits = self
-            .topic
-            .waits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for start in ended {
-            let Some(offsets) = waits.get(&start.partition) else {
-                continue;
-            };
-            for waiter in offsets
-                .range(start.offset..)
-                .flat_map(|(_, waiters)| waiters)
-            {
-                waiter.wake.notify_one();
-            }
-        }
-        drop(waits);
+        self.topic.wake_uncovered(&ended);
     }
 }
 
@@ -1515,7 +1520,7 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let reading = board.wait_on("a", vec![from(0, 5)], &wake(), None);
-        watch.observe(&[seen(0, 9)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 9)]);
         let now = Instant::now();
         let wanted = watch.wanted(&[floor(0, 0)], now);
         assert_eq!(wanted.starts, Vec::new(), "it has records to read");
@@ -1546,7 +1551,7 @@ mod tests {
         assert!(!higher, "the watch waits from 5 already");
         let (lower, _lower) = new_waits(3);
         assert!(lower);
-        watch.observe(&[seen(0, 20)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 20)]);
         let (reading, _reading) = new_waits(10);
         assert!(!reading, "below the end, it has records to read");
         let (past, _past) = new_waits(20);
@@ -1562,7 +1567,7 @@ mod tests {
         let _caught_up = board.wait_on("a", vec![from(0, 9)], &caught_up, None);
         let _other = board.wait_on("a", vec![from(1, 0)], &other, None);
 
-        watch.observe(&[seen(0, 9)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 9)]);
         assert!(woken(&behind));
         assert!(!woken(&caught_up), "no record past its offset");
         assert!(!woken(&other), "no record on its partition");
@@ -1570,7 +1575,7 @@ mod tests {
         assert_eq!(board.seen("a", now), vec![seen(0, 9)]);
 
         sleep(Duration::from_millis(10)).await;
-        watch.observe(&[seen(0, 8)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 8)]);
         let later = Instant::now();
         assert_eq!(
             board.seen("a", later),
@@ -1756,7 +1761,7 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let both = board.wait_on("a", vec![from(0, 5), from(1, 5)], &wake(), None);
-        watch.observe(&[seen(0, 9)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 9)]);
         assert!(
             !both.covered(),
             "a write to partition 1 still needs a probe"
@@ -1771,13 +1776,13 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let wait = board.wait_on("a", vec![from(0, 5)], &wake(), None);
-        watch.observe(&[seen(0, 9)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 9)]);
         let after = Instant::now() + Duration::from_millis(1);
         assert!(wait.records_since(0, Instant::now()));
         assert!(!wait.records_since(0, after), "they came before");
 
         sleep(Duration::from_millis(1)).await;
-        watch.observe(&[seen(0, 10)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 10)]);
         assert!(wait.records_since(0, after));
         let past = board.wait_on("a", vec![from(0, 10)], &wake(), None);
         assert!(!past.records_since(0, after), "none past its offset");
@@ -1830,7 +1835,7 @@ mod tests {
     async fn given_a_fetch_of_a_new_history_should_wait_past_no_end_or_floor_of_the_old_one() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
-        watch.observe(&[seen(0, 50)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 50)]);
         let (old, new) = (wake(), wake());
         let _old = board.wait_on("a", vec![from(0, 10)], &old, None);
 
@@ -1852,7 +1857,7 @@ mod tests {
             "the old end and floor keep it out of nothing"
         );
 
-        watch.observe(&[seen(0, 60)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 60)]);
         assert!(woken(&old));
         assert!(
             !woken(&new),
@@ -1876,7 +1881,7 @@ mod tests {
         drop(other);
         drop(old);
 
-        watch.observe(&[SeenEnd {
+        let _: Vec<u32> = watch.observe(&[SeenEnd {
             incarnation: 2,
             ..seen(0, 1)
         }]);
@@ -1895,7 +1900,7 @@ mod tests {
             ..from(0, 3)
         };
         let on_new = board.wait_on("a", vec![recreated], &new, None);
-        watch.observe(&[seen(0, 4)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 4)]);
         assert_eq!(on_old.replaced(), None, "an end of its own history");
 
         sleep(Duration::from_millis(10)).await;
@@ -1903,7 +1908,7 @@ mod tests {
             incarnation: 2,
             ..seen(0, 3)
         };
-        watch.observe(&[end]);
+        assert_eq!(watch.observe(&[end]), Vec::<u32>::new());
         let now = Instant::now();
         assert!(woken(&old));
         assert!(woken(&past), "whatever its offset");
@@ -1911,7 +1916,6 @@ mod tests {
         assert_eq!(on_old.replaced(), Some(now));
         assert_eq!(past_the_end.replaced(), Some(now));
         assert_eq!(on_new.replaced(), None);
-        assert_eq!(watch.outdated(&[end]), Vec::<u32>::new());
         assert_eq!(watch.wanted(&[floor(0, 0)], now).starts, vec![(0, 3)]);
         drop(on_new);
         assert_eq!(
@@ -1926,22 +1930,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_records_of_an_old_history_should_be_outdated_once_each_fetch_waits_on_a_new_one()
-    {
+    async fn given_records_of_an_old_history_should_be_outdated_once_a_fetch_waits_on_a_new_one() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let recreated = WaitFrom {
             incarnation: 2,
             ..from(0, 0)
         };
+        let _old = board.wait_on("a", vec![from(0, 9)], &wake(), None);
+        assert_eq!(watch.observe(&[seen(0, 9)]), Vec::<u32>::new());
         let _new = board.wait_on("a", vec![recreated], &wake(), None);
         assert_eq!(
-            watch.outdated(&[seen(0, 9), seen(1, 9)]),
+            watch.observe(&[seen(0, 9), seen(1, 9)]),
             vec![0],
-            "no Fetch waits on partition 1"
+            "the same wait reads the same records for it again, and no Fetch waits on partition 1"
         );
-        let _old = board.wait_on("a", vec![from(0, 9)], &wake(), None);
-        assert_eq!(watch.outdated(&[seen(0, 9)]), Vec::<u32>::new());
+    }
+
+    #[tokio::test]
+    async fn given_a_wait_in_place_of_another_should_wake_the_fetches_that_only_the_old_one_covered()
+     {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let (below, past, new) = (wake(), wake(), wake());
+        let _below = board.wait_on("a", vec![from(0, 5)], &below, None);
+        let _past = board.wait_on("a", vec![from(0, 7)], &past, None);
+        let recreated = WaitFrom {
+            incarnation: 2,
+            ..from(0, 7)
+        };
+        let _new = board.wait_on("a", vec![recreated], &new, None);
+
+        let first = watch.cover(vec![from(0, 5)]);
+        let higher = watch.cover(vec![from(0, 7)]);
+        drop(first);
+        assert!(woken(&below), "the new wait starts past its offset");
+        assert!(!woken(&past));
+        let _of_the_new_history = watch.cover(vec![recreated]);
+        drop(higher);
+        assert!(woken(&past), "the new wait reads another history");
+        assert!(!woken(&below), "no wait covered it any more");
+        assert!(!woken(&new));
     }
 
     #[tokio::test]
@@ -1968,12 +1997,12 @@ mod tests {
     async fn given_an_end_of_another_history_should_replace_the_old_one() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
-        watch.observe(&[seen(0, 90)]);
+        let _: Vec<u32> = watch.observe(&[seen(0, 90)]);
         let recreated = SeenEnd {
             incarnation: 2,
             ..seen(0, 3)
         };
-        watch.observe(&[recreated]);
+        let _: Vec<u32> = watch.observe(&[recreated]);
         assert_eq!(board.seen("a", Instant::now()), vec![recreated]);
     }
 

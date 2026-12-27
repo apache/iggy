@@ -385,7 +385,7 @@ async fn given_a_wait_that_still_reads_the_old_topic_should_pause_its_partition(
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_a_start_that_moved_on_without_a_record_should_wait_past_it_and_wake_nothing() {
+async fn given_a_start_that_moved_on_without_a_record_should_wait_past_it() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
     let fetch = wake();
@@ -396,7 +396,10 @@ async fn given_a_start_that_moved_on_without_a_record_should_wait_past_it_and_wa
     fake.answer(0, Ok(advanced(0, 1)));
     fake.until_waits(2).await;
     assert_eq!(fake.starts()[1], vec![(0, 1)]);
-    assert!(!was_woken(&fetch), "no record arrived");
+    assert!(
+        was_woken(&fetch),
+        "the new wait starts past its offset, so it probes for writes itself"
+    );
     let waits = fake.waits();
     assert!(waits[1].1 - waits[0].1 < RETRY_PAUSE, "with no pause");
 }
