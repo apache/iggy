@@ -1219,10 +1219,15 @@ where
                 *phase = QuarantinePhase::Done(outcome.map(Some));
                 Ok(())
             }
-            crate::PartitionIoContinuation::Retention => self
-                .accept_segment_removal(&result)
-                .map(|_| ())
-                .ok_or(IggyError::CannotDeleteFile),
+            crate::PartitionIoContinuation::Retention => {
+                let retryable = matches!(result, crate::PartitionIoResult::LocalExpiryFailed(_));
+                let outcome = self.accept_segment_removal(result).map(|_| ());
+                if retryable {
+                    self.notify_io();
+                    return outcome;
+                }
+                outcome
+            }
             crate::PartitionIoContinuation::Eviction => {
                 self.accept_segment_eviction(result).map(|_| ())
             }

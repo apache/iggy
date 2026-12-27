@@ -143,11 +143,13 @@ pub fn anchor_path(partition_dir: &str, start_offset: u64) -> String {
 /// Any I/O failure. The caller must NOT plant the segment: a planted segment
 /// whose anchor is missing reads as damage on the next boot.
 pub async fn write_anchor(partition_dir: &str, anchor: SegmentAnchor) -> io::Result<()> {
-    // Temp, fsync, rename, fsync the dir, like the superblock in this same
-    // directory. There is no second slot to fall back on, so a truncating
-    // in-place write would leave a torn record where the guard needs either the
-    // old one or the new one.
-    //
+    replace_anchor(partition_dir, anchor).await?;
+    crate::state_transfer::fsync_dir(partition_dir).await
+}
+
+/// Sync the record and rename it into place. The caller syncs the directory
+/// before publishing the chain or segment that relies on it.
+pub(crate) async fn replace_anchor(partition_dir: &str, anchor: SegmentAnchor) -> io::Result<()> {
     // The path comes from the record's own `planted_start` rather than a second
     // parameter: the guard matches the two for equality, so a caller that could
     // pass them separately could write a record that never satisfies anything.
@@ -165,8 +167,7 @@ pub async fn write_anchor(partition_dir: &str, anchor: SegmentAnchor) -> io::Res
         .into();
     result?;
     file.sync_all().await?;
-    compio::fs::rename(&tmp_path, &path).await?;
-    crate::state_transfer::fsync_dir(partition_dir).await
+    compio::fs::rename(&tmp_path, &path).await
 }
 
 /// Persist the gap before a zero-byte WAL checkpoint hides its first batch.

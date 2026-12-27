@@ -121,11 +121,12 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_RESERVATION_VERSION,
             CONSUMER_OFFSETS_ANCHORED_VERSION,
             CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
+            CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
         (
-            27,
+            28,
             *b"ICO1",
             8,
             9,
@@ -133,6 +134,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             13,
             14,
             15,
+            16,
             b"IGGYSMS1".as_slice(),
             2
         )
@@ -552,6 +554,79 @@ fn given_a_reserved_append_position_when_transferring_should_keep_the_committed_
 }
 
 #[test]
+fn given_local_expiry_when_decoding_a_reserved_tail_should_require_its_record_and_exact_frontier() {
+    let wire = ConsumerOffsetsWire {
+        next_offset: 10,
+        reserved_append_offset: Some(AppendReservation {
+            offset: 100,
+            sealed_start: None,
+        }),
+        ..table()
+    };
+    let expiry = LocalExpiry {
+        group: 42,
+        incarnation: 7,
+        through: 9,
+    };
+    let v16 = wire.encode_with_expiry(expiry);
+    let record_end = 6 + LocalExpiry::ENCODED_LEN;
+    assert_eq!(&v16[4..6], &[16, 13]);
+    assert_eq!(&v16[6..14], b"IGGYEXPR");
+    assert_eq!(&v16[14..22], &42_u64.to_le_bytes());
+    assert_eq!(&v16[22..30], &7_u64.to_le_bytes());
+    assert_eq!(&v16[30..38], &9_u64.to_le_bytes());
+    let v13 = wire.encode();
+    assert_eq!(&v16[record_end..v16.len() - 8], &v13[5..v13.len() - 8]);
+    let (decoded, proofs) = ConsumerOffsetsWire::decode_with_proofs(&v16).unwrap();
+    assert_eq!(decoded, wire);
+    assert_eq!(
+        proofs,
+        TransferProofs {
+            anchors: Vec::new(),
+            local_expiry: Some(expiry)
+        }
+    );
+    let normal = ConsumerOffsetsWire {
+        reserved_append_offset: None,
+        ..wire.clone()
+    };
+    assert_eq!(decoded.encode_for_checkpoint(), normal.encode());
+    let mut normal_bytes = normal.encode_with_expiry(expiry);
+    assert_eq!(&normal_bytes[4..6], &[16, 9]);
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&normal_bytes),
+        Ok((normal, proofs))
+    );
+    for layout in [8, 10, 14, 15, 16, u8::MAX] {
+        normal_bytes[5] = layout;
+        let content_len = normal_bytes.len() - size_of::<u64>();
+        let (body, trailer) = normal_bytes.split_at_mut(content_len);
+        trailer.copy_from_slice(&state_artifact_checksum(body).to_le_bytes());
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&normal_bytes),
+            Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout })
+        );
+    }
+    for through in [8, 10, u64::MAX] {
+        assert_eq!(
+            ConsumerOffsetsWire::decode(
+                &wire.encode_with_expiry(LocalExpiry { through, ..expiry })
+            ),
+            Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+        );
+    }
+    let mut damaged = v16;
+    damaged[14] ^= 1;
+    let length = damaged.len() - size_of::<u64>();
+    let trailer = state_artifact_checksum(&damaged[..length]);
+    damaged[length..].copy_from_slice(&trailer.to_le_bytes());
+    assert_eq!(
+        ConsumerOffsetsWire::decode(&damaged),
+        Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+    );
+}
+
+#[test]
 fn given_a_reservation_after_history_when_decoded_should_bind_its_predecessor() {
     for (start, offset) in [(0, 100), (9, 100), (10, 100), (11, 100), (0, 10), (0, 9)] {
         let wire = ConsumerOffsetsWire {
@@ -611,6 +686,8 @@ async fn given_many_pinned_gap_anchors_when_building_should_resume_the_disk_chec
         offsets: ConsumerOffsetsWire::default(),
         gaps,
         checked_anchors: Cell::new(0),
+        expected_expiry: None,
+        expiry_read: RefCell::default(),
     };
     assert!(matches!(
         partition.verify_transfer_anchors(&plan).await,
@@ -692,15 +769,47 @@ fn given_segment_anchors_when_encoded_should_prefix_the_selected_offsets_layout(
         assert_eq!(wire.encode_for_checkpoint(), checkpoint.encode());
         assert_eq!(wire.encode_with_anchors(&[]), legacy);
         assert_eq!(
-            ConsumerOffsetsWire::decode_with_anchors(&legacy),
-            Ok((wire.clone(), vec![]))
+            ConsumerOffsetsWire::decode_with_proofs(&legacy),
+            Ok((wire.clone(), TransferProofs::default()))
         );
         let body = &legacy[5..legacy.len() - size_of::<u64>()];
+        if layout != CONSUMER_OFFSETS_ANCHORED_VERSION {
+            let expiry = LocalExpiry {
+                group: 42,
+                incarnation: 7,
+                through: wire.next_offset - 1,
+            };
+            let bytes = wire.encode_with_expiry(expiry);
+            assert_eq!(
+                &bytes[4..6],
+                &[CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION, layout]
+            );
+            assert_eq!(
+                &bytes[6 + LocalExpiry::ENCODED_LEN..bytes.len() - size_of::<u64>()],
+                body
+            );
+            assert_eq!(
+                ConsumerOffsetsWire::decode_with_proofs(&bytes),
+                Ok((
+                    wire.clone(),
+                    TransferProofs {
+                        anchors: vec![],
+                        local_expiry: Some(expiry)
+                    }
+                ))
+            );
+        }
         let expected = v15_offsets(layout, 2, &records, body);
         assert_eq!(wire.encode_with_anchors(&anchors), expected);
         assert_eq!(
-            ConsumerOffsetsWire::decode_with_anchors(&expected),
-            Ok((wire.clone(), anchors.to_vec()))
+            ConsumerOffsetsWire::decode_with_proofs(&expected),
+            Ok((
+                wire.clone(),
+                TransferProofs {
+                    anchors: anchors.to_vec(),
+                    local_expiry: None
+                }
+            ))
         );
         assert_eq!(ConsumerOffsetsWire::decode(&expected), Ok(wire));
     }
@@ -732,7 +841,7 @@ fn given_invalid_segment_anchor_counts_when_decoded_should_reject_before_allocat
         ),
     ] {
         assert_eq!(
-            ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(9, count, records, &[])),
+            ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(9, count, records, &[])),
             Err(error)
         );
     }
@@ -753,7 +862,7 @@ fn given_invalid_segment_anchors_when_decoded_should_reject_the_proof() {
     ] {
         let records = [first.to_bytes(), invalid.to_bytes()].concat();
         assert_eq!(
-            ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(9, 2, &records, body)),
+            ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(9, 2, &records, body)),
             Err(ConsumerOffsetsWireError::InvalidSegmentAnchor),
             "{invalid:?}"
         );
@@ -762,13 +871,13 @@ fn given_invalid_segment_anchors_when_decoded_should_reject_the_proof() {
     let mut corrupt_trailer = v15_offsets(9, 1, &first.to_bytes(), body);
     *corrupt_trailer.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        ConsumerOffsetsWire::decode_with_anchors(&corrupt_trailer),
+        ConsumerOffsetsWire::decode_with_proofs(&corrupt_trailer),
         Err(ConsumerOffsetsWireError::ChecksumMismatch { .. })
     ));
     let mut damaged = first.to_bytes();
     damaged[8] ^= 1;
     assert_eq!(
-        ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(9, 1, &damaged, body)),
+        ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(9, 1, &damaged, body)),
         Err(ConsumerOffsetsWireError::InvalidSegmentAnchor)
     );
 }
@@ -780,12 +889,12 @@ fn given_segment_anchors_when_the_layout_selector_is_invalid_should_reject() {
     let record = gap(0, 0, 12).to_bytes();
     for layout in [0, 8, 10, 15, u8::MAX] {
         assert_eq!(
-            ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(layout, 1, &record, body)),
+            ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(layout, 1, &record, body)),
             Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout })
         );
     }
     assert_eq!(
-        ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(12, 1, &record, body)),
+        ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(12, 1, &record, body)),
         Err(ConsumerOffsetsWireError::InvalidActivationFloor)
     );
 }
@@ -794,7 +903,7 @@ fn given_segment_anchors_when_the_layout_selector_is_invalid_should_reject() {
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION + 1,
+        CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;

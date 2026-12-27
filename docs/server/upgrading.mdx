@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 25 and revision 27 on this branch. Check `iggy-server --build-identity` to identify the wire revision of the build you are running.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 25, 27 and 28 on this branch. Check `iggy-server --build-identity` to identify the wire revision of the build you are running.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -89,7 +89,7 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":2,"server":"0.10.1-edge.16","replica_wire_revision":27,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
+{"format":2,"server":"0.10.1-edge.16","replica_wire_revision":28,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12295`, is `client_protocol=0.12.7` in the log.
@@ -318,8 +318,6 @@ Revision 24 changes the partition transfer format and refuses replica links from
 
 Revision 25 carries the sealed predecessor across a singleton move with a reserved append gap. It requires the target learner to prove the same committed frontier and predecessor bounds before the source cuts. Revision 24 omits those bounds. Replica links require matching revisions. Finish active moves before stopping the cluster and follow the manual coordinated restart below.
 
-Before upgrading a tiered cluster, check the S3 or GCS endpoint and any proxy in front of it. A partial GET of an object larger than 64 KiB must return HTTP 206 with a matching `Content-Range` and the requested bytes. An endpoint that ignores `Range` and returns the entire object with HTTP 200 will fail these reads.
-
 On restart, a singleton with a proven legacy reservation records it on the existing empty WAL cursor. A learner can then install the same append position even if the source has accepted no new messages. The committed message frontier remains at its recovered value.
 
 If preflight reports a legacy WAL checkpoint with no proven message frontier, keep that disk untouched. Older receipt checkpoints could record zero after a data segment had rolled and retention had removed it. Restore the copy from a verified replica or a consistent backup and run preflight again.
@@ -328,15 +326,26 @@ If preflight reports a legacy WAL checkpoint with no proven message frontier, ke
 
 Revision 27 carries verified gap anchors between populated segments in partition offsets artifact version 15. A learner that appends into a reserved segment can then pass the same proof to its successor. Revision 26 belongs to a separate development line. Use the manual coordinated restart procedure below for the move from 25 to 27.
 
+## Upgrade from replica wire revision 27 to 28
+
+Revision 28 uses offsets artifact v16 when an empty non-tiered singleton has recorded local expiry through its last committed offset. It transfers that evidence with or without an append reservation. Revision 27 cannot read v16. Follow the manual coordinated restart below for all voters and learners.
+
+Keep each partition's `local.expiry` and `local.expiry-reservation` files with its data directory when backing up or restoring. An in-place restart reads the expiry prefix and any installed reservation evidence from those files. Older releases did not write it. Upgrading cannot reconstruct the reason for a missing segment from an empty directory or a lease anchor.
+
+Without matching evidence, a legacy empty offer with no reservation can still populate an empty learner. A learner holding messages refuses that offer. A donor with a reserved tail above a nonzero committed frontier needs the expiry record if it has neither retained history nor a tiered trim. The receipt checkpoint format stays the same.
+
+<a id="coordinated-restart-for-replica-wire-revisions-19-through-25-and-27" />
 <a id="coordinated-restart-for-replica-wire-revisions-19-through-25" />
 <a id="coordinated-restart-for-replica-wire-revisions-19-through-24" />
 
-## Coordinated restart for replica wire revisions 19 through 25 and 27
+## Coordinated restart for replica wire revisions 19 through 25, 27 and 28
 
-Check the [storage preflight scope](#storage-preflight) for your target release. Revision 23 refuses replica links from revisions 17 through 22. Revision 24 adds a partition transfer format and refuses links from revision 23. Follow this procedure manually for revisions 24, 25 and 27. The catalog's qualified upgrade paths end at revision 23.
+Check the [storage preflight scope](#storage-preflight) for your target release. Revision 23 refuses replica links from revisions 17 through 22. Revision 24 adds a partition transfer format and refuses links from revision 23. Follow this procedure manually for revisions 24, 25, 27 and 28. The catalog's qualified upgrade paths end at revision 23.
+
+Before upgrading a tiered cluster, check the S3 or GCS endpoint and any proxy in front of it. A partial GET of an object larger than 64 KiB must return HTTP 206 with a matching `Content-Range` and the requested bytes. An endpoint that ignores `Range` and returns the entire object with HTTP 200 will fail these reads.
 
 1. Finish membership changes, pause clients and stop all voters and learners.
-2. Back up the complete data directory of each replica and all object-store roots at the same recovery point.
+2. Back up the complete data directory of each replica and all object-store roots at the same recovery point. Preserve hard links between partition logs and WAL segments in both the backup and the restore. Recovery checks that these paths refer to the same file.
 3. Run `iggy-server --storage-preflight --replica-id N` from the target build with each stopped replica's ID and configuration. Resolve every refusal.
 4. Restart all replicas with the same target build. Verify reads and writes before resuming traffic.
 
@@ -555,7 +564,7 @@ If a coordinated controller is still running, stop it before using `cancel`. The
 
 ## Move to an independent cluster
 
-Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run replica wire revision 27 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
+Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run replica wire revision 28 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
 
 Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).
 

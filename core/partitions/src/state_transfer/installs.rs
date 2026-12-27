@@ -20,18 +20,19 @@ use super::{
     InstallPhase, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError, PartitionInstallOutcome,
     PartitionStateTransferOffer, PendingInstall, RemoteInstallCheck, RemoteReplacementProof,
     ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo, StagedSegmentMeta,
-    TransferredChain, ValidatedReplacements, checked_retry_table, final_paths,
+    TransferProofs, TransferredChain, ValidatedReplacements, checked_retry_table, final_paths,
     retry_checkpoint_bytes,
 };
 use crate::IggyPartition;
 use crate::iggy_partition::{
     PendingPartitionTransition, SuperblockIntent, materialization_batch_meta,
 };
+use crate::io::InstallLocalExpiry;
 use crate::repair_memory::InstallFloor;
 use crate::segment::SegmentLocation;
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, LiveChain, SegmentHashes, SegmentRecord, decode_chain};
-use crate::state_transfer::TransferSlot;
+use crate::state_transfer::{LocalExpiry, TransferSlot};
 use crate::types::PartitionsConfig;
 use consensus::{Consensus as _, Sequencer as _};
 use futures::channel::oneshot;
@@ -56,6 +57,23 @@ use std::time::Duration;
 // After rechecking, do not wait indefinitely for a file worker to retire the
 // backup. This handoff is separate from the time budget of the HEAD pass.
 const REMOTE_RETIREMENT_HANDOFF: Duration = Duration::from_secs(5);
+
+// An offered checkpoint commits its prefix. A missing parent does not
+// disprove an old batch, but a known different checksum excludes that fork.
+fn batch_belongs_to_offer(
+    op: u64,
+    checksum: u128,
+    commit_op: u64,
+    floor: u64,
+    history: &BTreeMap<u64, u128>,
+) -> bool {
+    op <= commit_op
+        && (op <= floor
+            || checksum == 0
+            || history
+                .get(&op)
+                .is_none_or(|&canonical| canonical == checksum))
+}
 
 fn remote_replacement_indices(
     remote: &[SegmentRecord],
@@ -223,7 +241,7 @@ where
             | InstallPhase::CommitOffsets(_) => base.checked_mul(OFFSET_PERSIST_CONCURRENCY),
             InstallPhase::Sweep => pending.staged.iter().try_fold(
                 base.checked_add(SEGMENT_SWEEP_STACK_BYTES)?
-                    .checked_add(std::mem::size_of_val(pending.anchors.as_slice()))?
+                    .checked_add(std::mem::size_of_val(pending.proofs.anchors.as_slice()))?
                     .checked_add(
                         pending
                             .chain
@@ -457,6 +475,19 @@ where
                 self.fail_install(install, error);
                 return crate::PartitionIoStep::Progress;
             }
+            // Selected materialization can finish after the install was queued.
+            if install.staged.is_empty()
+                && install.chain.is_none()
+                && self.transfer_expiry_at(install.next_offset).is_some()
+                && let Err(error) = self.check_empty_transfer_messages(
+                    &install.offsets_wire,
+                    install.commit_op,
+                    install.proofs.local_expiry,
+                )
+            {
+                self.fail_install(install, error);
+                return crate::PartitionIoStep::Progress;
+            }
             // A selected commit or a read-side update could have advanced the
             // mirror since the offer was queued. No live files have changed yet.
             if self.peer_log().is_some()
@@ -643,17 +674,10 @@ where
             if resident.is_empty() && unreplayed.as_deref().is_none_or(<[_]>::is_empty) {
                 BTreeMap::new()
             } else {
-                self.offer_history(install, floor)
+                self.offer_history(&install.offsets_wire, floor)
             };
-        // The snapshot commits its own prefix. Missing identity evidence does
-        // not rule out an old batch, and actual ranges keep gaps out of the set.
         let belongs_to_offer = |op, checksum| {
-            op <= install.commit_op
-                && (op <= floor
-                    || checksum == 0
-                    || offer_history
-                        .get(&op)
-                        .is_none_or(|&canonical| canonical == checksum))
+            batch_belongs_to_offer(op, checksum, install.commit_op, floor, &offer_history)
         };
         let resident_ranges = resident.iter().filter_map(|entry| {
             let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
@@ -682,10 +706,9 @@ where
         remote_replacement_indices(remote, local, resident_ranges, wal_ranges.into_iter())
     }
 
-    fn offer_history(&self, install: &PendingInstall, floor: u64) -> BTreeMap<u64, u128> {
+    fn offer_history(&self, offsets: &ConsumerOffsetsWire, floor: u64) -> BTreeMap<u64, u128> {
         let mut history = BTreeMap::new();
-        let Some(checkpoint) = install
-            .offsets_wire
+        let Some(checkpoint) = offsets
             .checkpoint_prepare
             .get(..size_of::<PrepareHeader>())
             .and_then(|bytes| {
@@ -1145,6 +1168,7 @@ where
                 ],
                 strict: true,
                 trim: None,
+                expiry: None,
             },
             InstallFilePhase::RemoveSegment,
         ))
@@ -1163,7 +1187,27 @@ where
                     .flat_map(|meta| [meta.log_staging.clone(), meta.index_staging.clone()])
                     .collect(),
                 bodies: self.persistence.is_some(),
-                anchors: install.anchors.clone(),
+                proofs: crate::io::InstallProofs {
+                    anchors: install.proofs.anchors.clone(),
+                    local_expiry: match install.proofs.local_expiry {
+                        Some(expiry) => InstallLocalExpiry::Replace(
+                            expiry,
+                            install
+                                .offsets_wire
+                                .reserved_append_offset
+                                .map(|reserved| reserved.offset),
+                        ),
+                        None if install.chain.is_none() => {
+                            let first = install
+                                .staged
+                                .first()
+                                .map_or(install.next_offset, |segment| segment.start_offset);
+                            self.transfer_expiry_at(first)
+                                .map_or(InstallLocalExpiry::Clear, InstallLocalExpiry::KeepMatching)
+                        }
+                        None => InstallLocalExpiry::Clear,
+                    },
+                },
                 chain: install
                     .chain
                     .as_ref()
@@ -1958,13 +2002,99 @@ where
         self.forget_whole_end();
     }
 
+    // A boot awaiting transfer skips WAL replay. Empty segment files alone
+    // cannot authorize resetting a batch that belongs to the offered prefix.
+    fn check_empty_transfer_messages(
+        &self,
+        offsets: &ConsumerOffsetsWire,
+        commit_op: u64,
+        expiry: Option<LocalExpiry>,
+    ) -> Result<(), PartitionInstallError> {
+        if self.offset_frontier() > offsets.next_offset
+            || self
+                .log
+                .segments()
+                .iter()
+                .rev()
+                .find(|segment| segment.size.as_bytes_u64() > 0)
+                .is_some_and(|segment| {
+                    expiry.is_none_or(|record| segment.end_offset > record.through)
+                })
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+        }
+        let journal = &self.log.journal().inner;
+        let pending = self
+            .persistence
+            .as_ref()
+            .map(|wal| (wal, wal.unreplayed_messages()));
+        if journal.oldest_resident_offset().is_none()
+            && pending
+                .as_ref()
+                .is_none_or(|(_, batches)| batches.is_empty())
+        {
+            return Ok(());
+        }
+        let floor = self.fence_floor();
+        let history = self.offer_history(offsets, floor);
+        let belongs =
+            |op, checksum| batch_belongs_to_offer(op, checksum, commit_op, floor, &history);
+        let unproven = |end| expiry.is_none_or(|expiry| end > expiry.through);
+        if let Some((wal, batches)) = pending
+            && batches.iter().any(|batch| {
+                unproven(batch.end)
+                    && belongs(batch.op, batch.checksum)
+                    && wal.checksum(batch.op) == Some(batch.checksum)
+            })
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+        }
+        for entry in journal.resident_message_entries() {
+            let header = entry
+                .as_slice()
+                .get(..size_of::<PrepareHeader>())
+                .and_then(|bytes| bytemuck::checked::try_from_bytes::<PrepareHeader>(bytes).ok())
+                .ok_or(ConsumerOffsetsWireError::InvalidAppendReservation)?;
+            if belongs(header.op, header.checksum)
+                && let Some(batch) = materialization_batch_meta(&entry, None)
+                    .map_err(|_| ConsumerOffsetsWireError::InvalidAppendReservation)?
+                && unproven(batch.base_offset + (u64::from(batch.message_count) - 1))
+            {
+                return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
+            }
+        }
+        Ok(())
+    }
+
     fn reserve_transferred_tail(
         &self,
+        commit_op: u64,
         offsets: &ConsumerOffsetsWire,
         staged: &[StagedSegmentMeta],
         chain: Option<&mut TransferredChain>,
+        local_expiry: Option<LocalExpiry>,
     ) -> Result<(), PartitionInstallError> {
+        if let Some(expiry) = local_expiry {
+            // Decode checked the exact exclusive frontier. A locally held tail
+            // past it or a chain describing retained data contradicts the proof.
+            return if self.transfer_expiry_at(offsets.next_offset) == Some(expiry)
+                && staged.is_empty()
+                && chain.is_none()
+            {
+                self.check_empty_transfer_messages(offsets, commit_op, local_expiry)
+            } else {
+                Err(ConsumerOffsetsWireError::InvalidAppendReservation.into())
+            };
+        }
         let Some(reserved) = offsets.reserved_append_offset else {
+            // A pre-v16 empty singleton can still populate an empty learner.
+            // Its frontier alone cannot retire a learner's local or resident messages.
+            if staged.is_empty()
+                && chain.is_none()
+                && self.transfer_expiry_at(offsets.next_offset).is_some()
+            {
+                return self.check_empty_transfer_messages(offsets, commit_op, None);
+            }
             return Ok(());
         };
         if let Some(anchor) = reserved.anchor(offsets.next_offset) {
@@ -1985,6 +2115,9 @@ where
             } else {
                 Err(ConsumerOffsetsWireError::InvalidAppendReservation.into())
             };
+        }
+        if offsets.next_offset != 0 && chain.is_none() {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
         }
         // A v13 reservation does not name a predecessor. A matching trim must
         // account for any local history that the new empty tail replaces.
@@ -2046,7 +2179,7 @@ where
             });
         }
         self.check_held_ops(commit_op)?;
-        let (offsets_wire, mut anchors) = ConsumerOffsetsWire::decode_with_anchors(offsets_bytes)?;
+        let (offsets_wire, mut proofs) = ConsumerOffsetsWire::decode_with_proofs(offsets_bytes)?;
         offsets_wire.validate_owners(self.created_revision(), commit_op)?;
         self.check_machines_snapshot(offsets_wire.machines.as_ref(), commit_op)
             .map_err(PartitionInstallError::StateMachines)?;
@@ -2063,22 +2196,18 @@ where
             &offsets_wire,
             !staged.is_empty()
                 || chain_bytes.is_some()
-                || !anchors.is_empty()
+                || !proofs.anchors.is_empty()
                 || offsets_wire.reserved_append_offset.is_some(),
         )?;
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
+        let chain = self.checked_install_chain(
+            commit_op,
+            &offsets_wire,
+            &mut staged,
+            chain_bytes,
+            &mut proofs,
+        )?;
         let next_offset = offsets_wire.next_offset;
-        Self::order_staged_segments(&mut staged, next_offset)?;
-        let mut chain = chain_bytes
-            .map(|bytes| self.check_transferred_chain(bytes, &staged, next_offset))
-            .transpose()?;
-        Self::check_segment_gaps(chain.as_ref(), &staged, &anchors)?;
-        self.reserve_transferred_tail(&offsets_wire, &staged, chain.as_mut())?;
-        anchors.extend(
-            offsets_wire
-                .reserved_append_offset
-                .and_then(|reserved| reserved.anchor(next_offset)),
-        );
         let sealed_tail = Self::check_transferred_seals(&staged, chain.as_ref())?;
         let plant_empty_tail = self.peer_log().is_none()
             && (sealed_tail || offsets_wire.reserved_append_offset.is_some());
@@ -2105,7 +2234,7 @@ where
             peer,
             partition_dir,
             staged,
-            anchors,
+            proofs,
             size_bytes,
             chain,
             remote_replacements: Vec::new(),
@@ -2131,6 +2260,34 @@ where
             failure: None,
             disposition: InstallDisposition::Prepared,
         })
+    }
+
+    fn checked_install_chain(
+        &self,
+        commit_op: u64,
+        offsets: &ConsumerOffsetsWire,
+        staged: &mut [StagedSegmentMeta],
+        bytes: Option<&[u8]>,
+        proofs: &mut TransferProofs,
+    ) -> Result<Option<TransferredChain>, PartitionInstallError> {
+        Self::order_staged_segments(staged, offsets.next_offset)?;
+        let mut chain = bytes
+            .map(|bytes| self.check_transferred_chain(bytes, staged, offsets.next_offset))
+            .transpose()?;
+        Self::check_segment_gaps(chain.as_ref(), staged, &proofs.anchors)?;
+        self.reserve_transferred_tail(
+            commit_op,
+            offsets,
+            staged,
+            chain.as_mut(),
+            proofs.local_expiry,
+        )?;
+        proofs.anchors.extend(
+            offsets
+                .reserved_append_offset
+                .and_then(|reserved| reserved.anchor(offsets.next_offset)),
+        );
+        Ok(chain)
     }
 
     fn order_staged_segments(

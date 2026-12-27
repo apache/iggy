@@ -49,6 +49,9 @@ use crate::offset_storage::{
     delete_persisted_offset_with_storage, persist_emptied_marker_with_storage, persist_offset,
     persist_offset_retained_with_hint, read_offset_max,
 };
+use crate::state_transfer::{
+    EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE, LocalExpiry, fsync_dir,
+};
 use crate::{IggyIndexWriter, MessagesWriter, Segment};
 
 // Slot cells, Rc headers, the executor task header and completion token storage.
@@ -134,6 +137,73 @@ pub struct MaterializationIoResult {
     pub(crate) digest: Option<Box<crate::segment_chain::SegmentDigest>>,
 }
 
+/// The sealed segment whose removal may extend a singleton's durable local expiry.
+pub struct ExpiringSegment {
+    pub(crate) directory: String,
+    pub(crate) start_offset: u64,
+    pub(crate) size: u64,
+    pub(crate) prefix: LocalExpiry,
+}
+
+impl ExpiringSegment {
+    pub(crate) async fn remove(
+        self,
+        paths: [Option<String>; 3],
+        mut sync_directory: impl AsyncFnMut(&str) -> std::io::Result<()>,
+    ) -> PartitionIoResult {
+        let [log, index, anchor] = &paths;
+        let Some(log) = log.as_deref() else {
+            warn!(
+                group = self.prefix.group,
+                start_offset = self.start_offset,
+                "sealed segment has no backing log for local expiry"
+            );
+            return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotReadFile));
+        };
+        let covered = match self
+            .prefix
+            .advance(&self.directory, self.start_offset, log, self.size)
+            .await
+        {
+            Ok(covered) => covered,
+            Err(error) if error.is_data_loss() => {
+                warn!(%log, %error, "sealed segment is damaged before local expiry");
+                return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotReadFile));
+            }
+            Err(error) => {
+                warn!(group = self.prefix.group, start_offset = self.start_offset, %error, "cannot prepare local expiry before segment removal");
+                return PartitionIoResult::LocalExpiryFailed(IggyError::CannotWriteToFile);
+            }
+        };
+        // A retry can see the rename even if the previous directory sync failed.
+        if covered && let Err(error) = sync_directory(&self.directory).await {
+            warn!(directory = self.directory, %error, "cannot sync local expiry before segment removal");
+            return PartitionIoResult::LocalExpiryFailed(IggyError::CannotSyncFile);
+        }
+        let unlink_log = if covered {
+            remove_if_present(log).await
+        } else {
+            compio::fs::remove_file(log).await
+        };
+        if let Err(error) = unlink_log {
+            warn!(%log, %error, "failed to unlink locally expired segment log");
+            return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotDeleteFile));
+        }
+        // Boot sweeps the orphan index and anchor if removal stops after the log.
+        for path in [index.as_deref(), anchor.as_deref()].into_iter().flatten() {
+            if let Err(error) = remove_if_present(path).await {
+                warn!(%path, %error, "failed to unlink locally expired segment file");
+                return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotDeleteFile));
+            }
+        }
+        let outcome = sync_directory(&self.directory).await.map_err(|error| {
+            warn!(directory = self.directory, %error, "failed to sync locally expired segment removal");
+            IggyError::CannotSyncFile
+        });
+        PartitionIoResult::SegmentRemoved(outcome)
+    }
+}
+
 /// File work that an owner captured for the partition's I/O lane. It runs
 /// without the partition, see [`Self::execute`].
 pub enum PartitionIoJob<SB = PingPongSuperblock> {
@@ -161,6 +231,8 @@ pub enum PartitionIoJob<SB = PingPongSuperblock> {
         strict: bool,
         /// The trim point that must be durable before anything is unlinked.
         trim: Option<Box<crate::segment_chain::ChainAppend>>,
+        /// A singleton's local retention decision, synced before unlinking.
+        expiry: Option<ExpiringSegment>,
     },
     /// Evict one sealed segment, see [`crate::segment_chain::EvictionJob`].
     EvictSegment(Box<crate::segment_chain::EvictionJob>),
@@ -239,6 +311,8 @@ pub enum PartitionIoResult {
         /// Whether the sync succeeded.
         outcome: Result<(), IggyError>,
     },
+    /// The singleton could not prepare its expiry. Its segment files are untouched.
+    LocalExpiryFailed(IggyError),
     /// The outcome of [`PartitionIoJob::RemoveSegment`].
     SegmentRemoved(Result<(), IggyError>),
     /// The outcome of [`PartitionIoJob::EvictSegment`].
@@ -713,6 +787,42 @@ pub struct InstalledSegment {
     pub(crate) index_writer: Option<Rc<IggyIndexWriter>>,
 }
 
+/// How the install sweep updates local retention evidence before publishing the new tail.
+#[derive(Clone, Copy)]
+pub enum InstallLocalExpiry {
+    /// Publish the donor's verified evidence.
+    Replace(LocalExpiry, Option<u64>),
+    /// Keep an existing local prefix that ends exactly before the installed history.
+    KeepMatching(LocalExpiry),
+    /// The new materialization supersedes the local record.
+    Clear,
+}
+
+/// Evidence the install sweep must make durable before publishing the new history.
+pub struct InstallProofs {
+    pub(crate) anchors: Vec<crate::segment_anchor::SegmentAnchor>,
+    pub(crate) local_expiry: InstallLocalExpiry,
+}
+
+impl InstallLocalExpiry {
+    async fn install(self, directory: &str) -> std::io::Result<()> {
+        match self {
+            Self::Replace(prefix, reserved) => {
+                prefix.replace(directory).await?;
+                if let Some(start) = reserved {
+                    return ExpiryReservation { prefix, start }.replace(directory).await;
+                }
+            }
+            Self::KeepMatching(expected)
+                if LocalExpiry::read(directory).await? == Some(expected) => {}
+            Self::KeepMatching(_) | Self::Clear => {
+                remove_if_present(&format!("{directory}/{LOCAL_EXPIRY_FILE}")).await?;
+            }
+        }
+        remove_if_present(&format!("{directory}/{EXPIRY_RESERVATION_FILE}")).await
+    }
+}
+
 pub enum TransferFileJob {
     StageOffsets(Vec<crate::state_transfer::PlannedOffsetWrite>),
     DiscardOffsets(Vec<crate::state_transfer::PlannedOffsetWrite>),
@@ -726,8 +836,8 @@ pub enum TransferFileJob {
         directory: String,
         keep: Vec<std::path::PathBuf>,
         bodies: bool,
-        /// Persist the proofs before publishing the segments on their far sides.
-        anchors: Vec<crate::segment_anchor::SegmentAnchor>,
+        /// The predecessor anchors and local expiry to publish with the new history.
+        proofs: InstallProofs,
         /// The transferred chain's bytes, which replace the chain; `None`
         /// removes it.
         chain: Option<Vec<u8>>,
@@ -1019,6 +1129,7 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
                 paths,
                 strict,
                 trim,
+                expiry,
             } => {
                 // Boxed so the rarely taken append does not grow every job's future.
                 if let Some(trim) = &trim
@@ -1027,16 +1138,15 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
                     warn!(namespace_raw = namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
                     return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotWriteToFile));
                 }
+                if let Some(expiry) = expiry {
+                    return Box::pin(expiry.remove(paths, fsync_dir)).await;
+                }
                 let mut outcome = Ok(());
                 for path in paths.into_iter().flatten() {
-                    match compio::fs::remove_file(&path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
-                            if strict {
-                                outcome = Err(IggyError::CannotDeleteFile);
-                            }
+                    if let Err(error) = remove_if_present(&path).await {
+                        warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
+                        if strict {
+                            outcome = Err(IggyError::CannotDeleteFile);
                         }
                     }
                 }
@@ -1299,8 +1409,8 @@ impl TransferFileJob {
                 keep,
                 bodies,
                 chain,
-                anchors,
-            } => Self::sweep(directory, keep, bodies, chain, anchors).await,
+                proofs,
+            } => Self::sweep(directory, keep, bodies, chain, proofs, fsync_dir).await,
             Self::Rename {
                 from,
                 to,
@@ -1408,15 +1518,21 @@ impl TransferFileJob {
         keep: Vec<std::path::PathBuf>,
         bodies: bool,
         chain: Option<Vec<u8>>,
-        anchors: Vec<crate::segment_anchor::SegmentAnchor>,
+        proofs: InstallProofs,
+        mut sync_directory: impl AsyncFnMut(&str) -> std::io::Result<()>,
     ) -> TransferFileResult {
         crate::state_transfer::sweep_staging_except(&directory, keep.into_iter().collect()).await;
         let outcome = async {
             if bodies {
                 crate::state_transfer::remove_public_segment_files(&directory).await?;
             }
-            for anchor in anchors {
-                crate::segment_anchor::write_anchor(&directory, anchor).await?;
+            proofs.local_expiry.install(&directory).await?;
+            if !proofs.anchors.is_empty() {
+                for anchor in proofs.anchors {
+                    crate::segment_anchor::replace_anchor(&directory, anchor).await?;
+                }
+                // The new chain must never outlive the names of its gap proofs.
+                sync_directory(&directory).await?;
             }
             // The chain describes the segments the install replaces.
             match chain {
@@ -1427,7 +1543,7 @@ impl TransferFileJob {
                     remove_if_present(&crate::segment_chain::chain_path(&directory)).await?;
                 }
             }
-            crate::state_transfer::fsync_dir(&directory).await
+            sync_directory(&directory).await
         }
         .await;
         TransferFileResult::Finished(outcome.map_err(|source| {
@@ -1661,6 +1777,8 @@ impl TransferFileJob {
                     crate::state_transfer::STAGING_SUFFIX,
                     crate::segment_anchor::ANCHOR_SUFFIX,
                     crate::segment_chain::CHAIN_FILE,
+                    LOCAL_EXPIRY_FILE,
+                    EXPIRY_RESERVATION_FILE,
                 ]
                 .iter()
                 .any(|suffix| path.ends_with(suffix))
@@ -1928,6 +2046,8 @@ impl OffsetDirectoriesIoJob {
 
 #[cfg(test)]
 mod tests {
+    mod transfer_anchors;
+
     use super::*;
     use journal::durable_storage::{OpenMode, RegularFiles, StorageEntry};
     use server_common::iobuf::Owned;

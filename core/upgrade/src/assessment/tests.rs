@@ -1305,9 +1305,9 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
 }
 
 #[test]
-fn given_wire_27_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
+fn given_wire_28_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
-    let target = ReleaseKey::parse("0.10.1-edge.16", 27).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.16", 28).unwrap();
     assert!(matrix.identity(&target).is_some());
     let request = request(
         target.clone(),
@@ -1323,6 +1323,7 @@ fn given_wire_27_when_assessing_cross_revision_upgrades_should_require_a_manual_
         ("0.10.1-edge.16", 24),
         ("0.10.1-edge.16", 25),
         ("0.10.1-edge.16", 26),
+        ("0.10.1-edge.16", 27),
     ] {
         let source = ReleaseKey::parse(release, wire).unwrap();
         let snapshot = DeploymentObservation {

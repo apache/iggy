@@ -18,10 +18,13 @@
 use super::legacy_wal_recovery::disk_snapshot;
 use super::*;
 use crate::server_error::RefusalReason;
-use consensus::Consensus;
+use consensus::{Consensus, state_artifact_checksum};
+use iggy_binary_protocol::RoutedRequestHeader;
+use iggy_common::IggyExpiry;
 use partitions::segment_chain::{self, ChainRecord, HashSource, SegmentRecord};
 use partitions::state_transfer::{
-    AppendReservation, PartitionStateTransferOffer, PartitionTransferSession,
+    AppendReservation, ConsumerOffsetsWireError, PartitionInstallError,
+    PartitionStateTransferOffer, PartitionTransferSession, PartitionTransferUnavailable,
 };
 use partitions::tiered_floor::AdvanceTieredFloor;
 use partitions::{SegmentInspectionError, SegmentRepair};
@@ -49,6 +52,7 @@ async fn fresh_copy(
     dates: StorageDates,
     placement: &GroupPlacement,
     self_replica_id: u8,
+    runtime: TopicRuntimeOptions,
 ) -> IggyPartition<Rc<IggyMessageBus>> {
     let namespace = IggyNamespace::new(1, 1, 0);
     Box::pin(build_partition_fresh(
@@ -61,7 +65,7 @@ async fn fresh_copy(
             created_revision: 0,
             created_op: 0,
             created_at_us: 0,
-            runtime_options: trimmed_empty_runtime(config).into(),
+            runtime_options: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id,
         },
@@ -73,12 +77,16 @@ async fn fresh_copy(
     .unwrap()
 }
 
-async fn fresh_source(config: &ServerConfig) -> IggyPartition<Rc<IggyMessageBus>> {
+async fn fresh_source(
+    config: &ServerConfig,
+    runtime: TopicRuntimeOptions,
+) -> IggyPartition<Rc<IggyMessageBus>> {
     fresh_copy(
         config,
         StorageDates::read(&config.get_system_path()).await.unwrap(),
         &ReplicaSet::all(1).into(),
         0,
+        runtime,
     )
     .await
 }
@@ -90,7 +98,7 @@ async fn prepare_reserved_history(
     let namespace = IggyNamespace::new(1, 1, 0);
     let dir = config.get_partition_path(1, 1, 0);
     let wal = Path::new(&dir).join("prepares-0");
-    drop(Box::pin(fresh_source(config)).await);
+    drop(Box::pin(fresh_source(config, trimmed_empty_runtime(config))).await);
     let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
         .await
         .unwrap();
@@ -342,16 +350,19 @@ async fn loading_a_trimmed_empty_partition_twice_recovers_the_reserved_segment()
 }
 
 fn learner_placement() -> (StorageDates, GroupPlacement) {
-    let incoming = 1;
+    singleton_move_to(&ReplicaSet::all(1).into(), 1)
+}
+
+fn singleton_move_to(current: &GroupPlacement, incoming: u8) -> (StorageDates, GroupPlacement) {
     let dates = StorageDates {
-        incarnation: Some(StorageIncarnation::from(100_u128)),
+        incarnation: Some(StorageIncarnation::from(100 + u128::from(incoming))),
         ..StorageDates::default()
     };
     let placement = GroupPlacement {
         transition: Some((
             AuthorizedTransition {
                 target: GroupConfiguration::new(
-                    ConfigurationEpoch::from(1),
+                    ConfigurationEpoch::from(u64::from(current.committed.epoch()) + 1),
                     ReplicaSet::new(&[incoming]).unwrap(),
                     &[dates.incarnation.unwrap()],
                 )
@@ -360,7 +371,7 @@ fn learner_placement() -> (StorageDates, GroupPlacement) {
             },
             None,
         )),
-        ..GroupPlacement::from(ReplicaSet::all(1))
+        ..*current
     };
     (dates, placement)
 }
@@ -370,23 +381,38 @@ async fn reopen_learner(
     dates: StorageDates,
     placement: &GroupPlacement,
 ) -> IggyPartition<Rc<IggyMessageBus>> {
-    let learner = Box::pin(reopen_incoming_copy(config, dates, placement)).await;
+    let learner = Box::pin(reopen_copy(
+        config,
+        dates,
+        placement,
+        1,
+        trimmed_empty_runtime(config),
+    ))
+    .await;
     assert!(learner.consensus().is_learner());
     learner
 }
 
-async fn reopen_incoming_copy(
+async fn reopen_copy(
     config: &ServerConfig,
     dates: StorageDates,
     placement: &GroupPlacement,
+    self_replica_id: u8,
+    runtime: TopicRuntimeOptions,
 ) -> IggyPartition<Rc<IggyMessageBus>> {
     let namespace = IggyNamespace::new(1, 1, 0);
     let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
     Box::pin(load_partition(
         PartitionLoad {
+            config,
             dates,
-            self_replica_id: 1,
-            ..trimmed_empty_load(config, &metadata).await
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &metadata,
+            peer_prefix: None,
+            topic_runtime: runtime.into(),
+            cluster_id: CLUSTER,
+            self_replica_id,
         },
         &solo_partitions_config(config),
         *placement,
@@ -417,7 +443,14 @@ async fn transferring_a_reserved_empty_tail_preserves_both_frontiers_after_reope
     let destination_root = tempfile::tempdir().unwrap();
     let destination_config = solo_config(&destination_root);
     let (dates, placement) = learner_placement();
-    let mut destination = Box::pin(fresh_copy(&destination_config, dates, &placement, 1)).await;
+    let mut destination = Box::pin(fresh_copy(
+        &destination_config,
+        dates,
+        &placement,
+        1,
+        trimmed_empty_runtime(&destination_config),
+    ))
+    .await;
     assert!(destination.consensus().is_learner());
     Box::pin(destination.install_state_transfer_with_chain(
         &solo_partitions_config(&destination_config),
@@ -528,6 +561,7 @@ fn adopt_source_view(
             header.cluster = primary.cluster();
             header.group = primary.group();
             header.view = primary.view();
+            header.configuration_epoch = primary.configuration_epoch();
             header.replica = primary.replica();
             header.op = primary.sequencer().current_sequence();
             header.commit = primary.commit_max();
@@ -544,7 +578,7 @@ fn adopt_source_view(
     assert!(local.is_normal() && local.is_learner());
 }
 
-async fn install_reserved_offer(
+async fn install_learner_offer(
     config: &ServerConfig,
     learner: &mut IggyPartition<Rc<IggyMessageBus>>,
     offer: &PartitionStateTransferOffer,
@@ -599,7 +633,7 @@ async fn install_reserved_offer(
         offer.chain.as_ref().map(|(_, bytes)| bytes.as_slice()),
     ))
     .await
-    .expect("install the reserved cursor and its history");
+    .expect("install the offered state on the learner");
     learner
         .consensus()
         .set_state_transfer_stage(StateTransferStage::Idle);
@@ -685,7 +719,7 @@ async fn reserved_source_offer(
     if has_history {
         Box::pin(prepare_reserved_history(config, false)).await;
     } else {
-        drop(Box::pin(fresh_source(config)).await);
+        drop(Box::pin(fresh_source(config, trimmed_empty_runtime(config))).await);
     }
     let source_dir = config.get_partition_path(1, 1, 0);
     let reserved = recorded_reservation(&source_dir).await;
@@ -725,7 +759,16 @@ async fn stage_reserved_learner(
     offer: &PartitionStateTransferOffer,
     witness: AppendReservation,
 ) -> Box<IggyPartition<Rc<IggyMessageBus>>> {
-    let mut learner = Box::new(Box::pin(fresh_copy(config, dates, placement, 1)).await);
+    let mut learner = Box::new(
+        Box::pin(fresh_copy(
+            config,
+            dates,
+            placement,
+            1,
+            trimmed_empty_runtime(config),
+        ))
+        .await,
+    );
     if witness.sealed_start.is_some() {
         let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
         let before = disk_snapshot(&directory);
@@ -745,7 +788,7 @@ async fn stage_reserved_learner(
         assert_eq!(disk_snapshot(&directory), before);
     }
     adopt_source_view(&learner, source);
-    Box::pin(install_reserved_offer(config, &mut learner, offer)).await;
+    Box::pin(install_learner_offer(config, &mut learner, offer)).await;
     assert_eq!(learner.handover_append_witness(), Some(witness));
     assert!(!learner.requires_state_transfer());
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -774,7 +817,7 @@ async fn stage_reserved_learner(
     // A restarted learner must adopt the primary's view and restage before
     // acknowledging, even when the disk already holds the exact cursor.
     adopt_source_view(&target, source);
-    Box::pin(install_reserved_offer(config, &mut target, offer)).await;
+    Box::pin(install_learner_offer(config, &mut target, offer)).await;
     assert_eq!(target.durable_applied_op(), Some(offer.commit_op));
     assert_eq!(target.handover_append_witness(), Some(witness));
     target
@@ -788,10 +831,11 @@ async fn commit_move(
     placement: &GroupPlacement,
     cut_op: u64,
 ) -> (partitions::handover::GroupCut, u32) {
+    let configuration = placement.transition.unwrap().0.target;
     let cut = partitions::handover::GroupCut {
-        authorized_op: 1,
-        source_epoch: ConfigurationEpoch::STATIC,
-        target: placement.transition.unwrap().0.target,
+        authorized_op: u64::from(configuration.epoch()),
+        source_epoch: placement.committed.epoch(),
+        target: configuration,
         designated: 0,
     };
     source
@@ -833,7 +877,12 @@ async fn commit_move(
     assert_eq!(target.applied_header(cut_op).unwrap().checksum, checksum);
     Box::pin(apply_through(target, target_config, cut_op)).await;
     assert!(target.cut_survives_restart());
-    let target_view = consensus::target_view_after(view, cut.target.members().nodes(), 1).unwrap();
+    let target_view = consensus::target_view_after(
+        view,
+        cut.target.members().nodes(),
+        target.consensus().node_id(),
+    )
+    .unwrap();
     assert_eq!(target.enter_cut_target(target_view).unwrap(), cut);
     compio::time::timeout(Duration::from_secs(5), async {
         while !target.persist_superblock_if_needed().await {
@@ -852,6 +901,38 @@ async fn commit_move(
     assert_eq!(target.handover().unwrap().confirmed_cut().unwrap().cut, cut);
 
     (cut, target_view)
+}
+
+async fn append_one_at(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    op: u64,
+    client: u128,
+    offset: u64,
+) {
+    let request = send_prepare(config, op, 0, 0).transmute_header(
+        |prepare, header: &mut RoutedRequestHeader| {
+            header.command = Command::Request;
+            header.operation = Operation::SendMessages;
+            header.client = client;
+            header.session = 1;
+            header.request = 1;
+            header.group = prepare.group;
+            header.partition_incarnation = partition.created_revision();
+            header.size = prepare.size;
+        },
+    );
+    Box::pin(partition.on_request(request, None)).await;
+    assert_eq!(partition.consensus().sequencer().current_sequence(), op);
+    Box::pin(apply_through(partition, config, op)).await;
+    assert_eq!(partition.offset_frontier(), offset + 1);
+    let paths = solo_partitions_config(config);
+    let bytes = std::fs::read(paths.get_messages_path(1, 1, 0, offset)).unwrap();
+    let batch = server_common::send_messages::decode_batch_slice(&bytes).unwrap();
+    assert_eq!(
+        (batch.header.base_offset, batch.header.message_count),
+        (offset, 1)
+    );
 }
 
 async fn move_and_append_at_reservation(has_history: bool) {
@@ -884,30 +965,8 @@ async fn move_and_append_at_reservation(has_history: bool) {
     .await;
     assert!(target.consensus().is_acting_primary());
     let op = cut_op + 2;
-    let request = send_prepare(&target_config, op, 0, 0).transmute_header(
-        |prepare, header: &mut iggy_binary_protocol::RoutedRequestHeader| {
-            header.command = Command::Request;
-            header.operation = Operation::SendMessages;
-            header.client = 1;
-            header.session = 1;
-            header.request = 1;
-            header.group = prepare.group;
-            header.partition_incarnation = target.created_revision();
-            header.size = prepare.size;
-        },
-    );
-    Box::pin(target.on_request(request, None)).await;
-    assert_eq!(target.consensus().sequencer().current_sequence(), op);
-    Box::pin(apply_through(&mut target, &target_config, op)).await;
-    assert_eq!(target.offset_frontier(), reserved + 1);
-    let paths = solo_partitions_config(&target_config);
+    Box::pin(append_one_at(&mut target, &target_config, op, 1, reserved)).await;
     drop(target);
-    let bytes = std::fs::read(paths.get_messages_path(1, 1, 0, reserved)).unwrap();
-    let batch = server_common::send_messages::decode_batch_slice(&bytes).unwrap();
-    assert_eq!(
-        (batch.header.base_offset, batch.header.message_count),
-        (reserved, 1)
-    );
     // The cut and its confirmation live in the command WAL. Server recovery
     // opens it with the sparse data WAL and verifies their combined history.
     let committed_placement = GroupPlacement {
@@ -916,10 +975,12 @@ async fn move_and_append_at_reservation(has_history: bool) {
         transition: None,
         staged_cut: None,
     };
-    let reopened = Box::pin(reopen_incoming_copy(
+    let reopened = Box::pin(reopen_copy(
         &target_config,
         dates,
         &committed_placement,
+        1,
+        trimmed_empty_runtime(&target_config),
     ))
     .await;
     assert!(reopened.consensus().is_acting_primary());
@@ -929,6 +990,650 @@ async fn move_and_append_at_reservation(has_history: bool) {
         cut
     );
     assert_eq!(reopened.offset_frontier(), reserved + 1);
+}
+
+#[compio::test]
+async fn moving_a_singleton_after_local_expiry_replaces_the_learners_active_copy() {
+    let runtime = local_expiry_runtime();
+    let source_root = tempfile::tempdir().unwrap();
+    let source_config = solo_config(&source_root);
+    let source_dir = source_config.get_partition_path(1, 1, 0);
+    let mut source = Box::new(Box::pin(fresh_source(&source_config, runtime)).await);
+    let target_root = tempfile::tempdir().unwrap();
+    let target_config = solo_config(&target_root);
+    let (dates, placement) = learner_placement();
+    let mut target =
+        Box::new(Box::pin(fresh_copy(&target_config, dates, &placement, 1, runtime)).await);
+    Box::pin(stage_active_copy(
+        &mut source,
+        &source_config,
+        &mut target,
+        &target_config,
+        1,
+        0,
+    ))
+    .await;
+    let active_op = source.consensus().commit_min();
+    let reserved = recorded_reservation(&source_dir).await;
+    assert!(reserved > source.mint_frontier());
+    drop(source);
+
+    let (mut source, offer) = Box::pin(offer_after_local_expiry(
+        &source_config,
+        runtime,
+        active_op,
+        reserved,
+    ))
+    .await;
+    Box::pin(assert_empty_offer_refused(
+        &mut target,
+        &target_config,
+        offer.commit_op,
+        &without_expiry(&offer),
+        "v13 without proof",
+    ))
+    .await;
+    Box::pin(assert_invalid_expiry_refused(
+        &mut target,
+        &target_config,
+        &offer,
+    ))
+    .await;
+    adopt_source_view(&target, &source);
+    target.require_append_restage();
+    target.consensus().begin_state_transfer_await();
+    Box::pin(install_learner_offer(&target_config, &mut target, &offer)).await;
+    assert!(
+        !Path::new(&solo_partitions_config(&target_config).get_messages_path(1, 1, 0, 0)).exists()
+    );
+    let proof = std::fs::read(expiry_marker(&source_config)).unwrap();
+    assert_eq!(std::fs::read(expiry_marker(&target_config)).unwrap(), proof);
+    assert_eq!(target.offset_frontier(), 1);
+    assert_eq!(target.handover_append_reservation(), Some(reserved));
+    let namespace = IggyNamespace::new(1, 1, 0);
+    clear_history_pending(&target_config.get_system_path(), namespace)
+        .await
+        .unwrap();
+    drop(target);
+
+    let mut target =
+        Box::new(Box::pin(reopen_copy(&target_config, dates, &placement, 1, runtime)).await);
+    assert!(target.consensus().is_learner());
+    assert_eq!(target.durable_applied_op(), None);
+    assert_eq!(target.offset_frontier(), 1);
+    assert_eq!(target.handover_append_reservation(), Some(reserved));
+    assert_eq!(target.log.active_segment().start_offset, reserved);
+    assert_eq!(target.log.active_segment().size.as_bytes_u64(), 0);
+    adopt_source_view(&target, &source);
+    Box::pin(install_learner_offer(&target_config, &mut target, &offer)).await;
+    assert_eq!(target.durable_applied_op(), Some(offer.commit_op));
+    let cut_op = offer.commit_op + 1;
+    Box::pin(commit_move(
+        &mut source,
+        &source_config,
+        &mut target,
+        &target_config,
+        &placement,
+        cut_op,
+    ))
+    .await;
+    assert!(target.consensus().is_acting_primary());
+    // Use a different client so the transferred receipt cannot satisfy this append.
+    let op = cut_op + 2;
+    Box::pin(append_one_at(&mut target, &target_config, op, 2, reserved)).await;
+}
+
+#[compio::test]
+async fn moving_a_singleton_after_local_expiry_replaces_the_learners_active_copy_across_two_idle_moves()
+ {
+    let runtime = local_expiry_runtime();
+    let source_root = tempfile::tempdir().unwrap();
+    let source_config = solo_config(&source_root);
+    let mut source = Box::new(Box::pin(fresh_source(&source_config, runtime)).await);
+    let first_root = tempfile::tempdir().unwrap();
+    let first_config = solo_config(&first_root);
+    let (first_dates, first_move) = learner_placement();
+    let (mut first, proof) = Box::pin(stage_expired_roll(
+        &mut source,
+        &source_config,
+        &first_config,
+        first_dates,
+        &first_move,
+    ))
+    .await;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    clear_history_pending(&first_config.get_system_path(), namespace)
+        .await
+        .unwrap();
+    let cut_op = first.consensus().commit_min() + 1;
+    let (cut, view) = Box::pin(commit_move(
+        &mut source,
+        &source_config,
+        &mut first,
+        &first_config,
+        &first_move,
+        cut_op,
+    ))
+    .await;
+    drop(source);
+    assert!(first.consensus().is_acting_primary());
+    assert_ordinary_empty_tail(&first, 1);
+    assert!(first.needs_offset_reservation_extension());
+    assert!(first.extend_offset_reservation().await);
+    assert_eq!(first.consensus().sequencer().current_sequence(), cut_op + 1);
+    assert_ordinary_empty_tail(&first, 1);
+    drop(first);
+
+    let current = GroupPlacement {
+        committed: cut.target,
+        committed_view: Some(view),
+        transition: None,
+        staged_cut: None,
+    };
+    let (next_dates, second_move) = singleton_move_to(&current, 2);
+    let mut first = Box::new(
+        Box::pin(reopen_copy(
+            &first_config,
+            first_dates,
+            &second_move,
+            1,
+            runtime,
+        ))
+        .await,
+    );
+    let reserved = 1 + u64::from(first_config.partition.offset_reservation_lease.get());
+    assert_eq!(std::fs::read(expiry_marker(&first_config)).unwrap(), proof);
+    assert_eq!(first.offset_frontier(), 1);
+    assert_eq!(first.handover_append_reservation(), Some(reserved));
+    assert!(first.persist_superblock_if_needed().await);
+    let second = Box::pin(first.state_transfer_offer(&solo_partitions_config(&first_config)))
+        .await
+        .unwrap();
+    assert_expiry_offer(&second, cut_op + 1, 1, Some(reserved), &proof);
+
+    let next_root = tempfile::tempdir().unwrap();
+    let next_config = solo_config(&next_root);
+    let mut next = Box::new(
+        Box::pin(fresh_copy(
+            &next_config,
+            next_dates,
+            &second_move,
+            2,
+            runtime,
+        ))
+        .await,
+    );
+    adopt_source_view(&next, &first);
+    Box::pin(install_learner_offer(&next_config, &mut next, &second)).await;
+    assert_eq!(next.handover_append_reservation(), Some(reserved));
+    assert_eq!(std::fs::read(expiry_marker(&next_config)).unwrap(), proof);
+    let cut_op = second.commit_op + 1;
+    let (cut, view) = Box::pin(commit_move(
+        &mut first,
+        &first_config,
+        &mut next,
+        &next_config,
+        &second_move,
+        cut_op,
+    ))
+    .await;
+    let current = GroupPlacement {
+        committed: cut.target,
+        committed_view: Some(view),
+        ..current
+    };
+    Box::pin(expire_and_transfer_first_reserved_write(
+        &mut next,
+        &next_config,
+        &current,
+        reserved,
+    ))
+    .await;
+}
+
+async fn expire_and_transfer_first_reserved_write(
+    source: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    current: &GroupPlacement,
+    reserved: u64,
+) {
+    assert!(source.consensus().is_acting_primary());
+    assert!(reserved > 1);
+    let (third_dates, third_move) = singleton_move_to(current, 3);
+    let third_root = tempfile::tempdir().unwrap();
+    let third_config = solo_config(&third_root);
+    let mut third = Box::new(
+        Box::pin(fresh_copy(
+            &third_config,
+            third_dates,
+            &third_move,
+            3,
+            local_expiry_runtime(),
+        ))
+        .await,
+    );
+    Box::pin(stage_active_copy(
+        source,
+        config,
+        &mut third,
+        &third_config,
+        2,
+        reserved,
+    ))
+    .await;
+    let (offer, proof) = Box::pin(roll_and_expire(source, config, reserved)).await;
+    adopt_source_view(&third, source);
+    third.consensus().begin_state_transfer_await();
+    Box::pin(install_learner_offer(&third_config, &mut third, &offer)).await;
+    let old_log = solo_partitions_config(&third_config).get_messages_path(1, 1, 0, reserved);
+    assert!(!Path::new(&old_log).exists());
+    assert_eq!(std::fs::read(expiry_marker(&third_config)).unwrap(), proof);
+    assert_eq!(third.durable_applied_op(), Some(offer.commit_op));
+    assert_ordinary_empty_tail(&third, reserved + 1);
+}
+
+async fn stage_expired_roll(
+    source: &mut IggyPartition<Rc<IggyMessageBus>>,
+    source_config: &ServerConfig,
+    config: &ServerConfig,
+    dates: StorageDates,
+    placement: &GroupPlacement,
+) -> (Box<IggyPartition<Rc<IggyMessageBus>>>, Vec<u8>) {
+    let mut first = Box::new(
+        Box::pin(fresh_copy(
+            config,
+            dates,
+            placement,
+            1,
+            local_expiry_runtime(),
+        ))
+        .await,
+    );
+    Box::pin(stage_active_copy(
+        source,
+        source_config,
+        &mut first,
+        config,
+        1,
+        0,
+    ))
+    .await;
+    let (offer, proof) = Box::pin(roll_and_expire(source, source_config, 0)).await;
+    let legacy = Box::pin(legacy_offer_without_local_expiry(
+        source,
+        source_config,
+        &offer,
+        &proof,
+    ))
+    .await;
+    Box::pin(assert_empty_offer_refused(
+        &mut first,
+        config,
+        legacy.commit_op,
+        &legacy.offsets.1,
+        "legacy offer over local data",
+    ))
+    .await;
+    Box::pin(assert_invalid_expiry_refused(&mut first, config, &offer)).await;
+    Box::pin(install_on_empty_learner(source, dates, placement, &legacy)).await;
+
+    adopt_source_view(&first, source);
+    first.consensus().begin_state_transfer_await();
+    Box::pin(install_learner_offer(config, &mut first, &offer)).await;
+    let marker = expiry_marker(config);
+    assert_eq!(std::fs::read(&marker).unwrap(), proof);
+    let old_log = solo_partitions_config(config).get_messages_path(1, 1, 0, 0);
+    assert!(!Path::new(&old_log).exists());
+    assert_ordinary_empty_tail(&first, 1);
+    Box::pin(assert_invalid_expiry_refused(&mut first, config, &offer)).await;
+    // An older peer can restage the same empty frontier without knowing its local proof.
+    first.consensus().begin_state_transfer_await();
+    Box::pin(install_learner_offer(config, &mut first, &legacy)).await;
+    assert_eq!(std::fs::read(&marker).unwrap(), proof);
+    assert_ordinary_empty_tail(&first, 1);
+    (first, proof)
+}
+
+fn expiry_marker(config: &ServerConfig) -> PathBuf {
+    PathBuf::from(config.get_partition_path(1, 1, 0)).join("local.expiry")
+}
+
+async fn roll_and_expire(
+    source: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    offset: u64,
+) -> (Rc<PartitionStateTransferOffer>, Vec<u8>) {
+    let paths = solo_partitions_config(config);
+    let op = source.consensus().commit_min() + 1;
+    let size = size_of::<RoutedRequestHeader>();
+    let roll = Message::<RoutedRequestHeader>::new(size).transmute_header(
+        |_, header: &mut RoutedRequestHeader| {
+            header.command = Command::Request;
+            header.operation = Operation::RollSegment;
+            header.client = message_bus::AUTO_COMMIT_CLIENT_ID;
+            header.session = 1;
+            header.request = op;
+            header.group = source.consensus().group();
+            header.partition_incarnation = source.created_revision();
+            header.size = u32::try_from(size).unwrap();
+        },
+    );
+    Box::pin(source.on_request(roll, None)).await;
+    Box::pin(apply_through(source, config, op)).await;
+    assert!(
+        Box::pin(source.flush_committed_messages(&paths))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(source.log.segments().as_slice(), [sealed, tail]
+        if sealed.sealed && sealed.start_offset == offset && sealed.end_offset == offset
+            && sealed.size.as_bytes_u64() > 0 && tail.start_offset == offset + 1
+            && tail.size.as_bytes_u64() == 0));
+    let proof = Box::pin(expire_last_segment(source, config, offset)).await;
+    assert!(!Path::new(&paths.get_messages_path(1, 1, 0, offset)).exists());
+    assert_ordinary_empty_tail(source, offset + 1);
+    let offer = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert_expiry_offer(&offer, op, offset + 1, None, &proof);
+    (offer, proof)
+}
+
+fn assert_ordinary_empty_tail(partition: &IggyPartition<Rc<IggyMessageBus>>, frontier: u64) {
+    assert_eq!(partition.offset_frontier(), frontier);
+    assert_eq!(partition.mint_frontier(), frontier);
+    assert_eq!(partition.handover_append_reservation(), None);
+    assert!(matches!(partition.log.segments().as_slice(), [tail]
+        if tail.start_offset == frontier && tail.size.as_bytes_u64() == 0));
+}
+
+async fn legacy_offer_without_local_expiry(
+    source: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    proven: &PartitionStateTransferOffer,
+    proof: &[u8],
+) -> Rc<PartitionStateTransferOffer> {
+    let paths = solo_partitions_config(config);
+    let marker = expiry_marker(config);
+    std::fs::remove_file(&marker).unwrap();
+    let missing = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert!(missing.segments.is_empty() && missing.chain.is_none());
+    assert_eq!(missing.commit_op, proven.commit_op);
+    assert_eq!(missing.offsets.1.as_slice(), without_expiry(proven));
+    let mut foreign = proof.to_vec();
+    foreign[16] ^= 1;
+    replace_trailer(&mut foreign);
+    std::fs::write(&marker, foreign).unwrap();
+    let wrong = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert_eq!(wrong.offsets.1, missing.offsets.1);
+    std::fs::write(&marker, proof).unwrap();
+    let restored = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert_expiry_offer(&restored, proven.commit_op, 1, None, proof);
+    missing
+}
+
+async fn install_on_empty_learner(
+    source: &IggyPartition<Rc<IggyMessageBus>>,
+    dates: StorageDates,
+    placement: &GroupPlacement,
+    legacy: &PartitionStateTransferOffer,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let mut empty = Box::new(
+        Box::pin(fresh_copy(
+            &config,
+            dates,
+            placement,
+            1,
+            local_expiry_runtime(),
+        ))
+        .await,
+    );
+    let marker = expiry_marker(&config);
+    assert_eq!(empty.offset_frontier(), 0);
+    assert_eq!(empty.log.active_segment().size.as_bytes_u64(), 0);
+    assert!(!marker.exists());
+    adopt_source_view(&empty, source);
+    Box::pin(install_learner_offer(&config, &mut empty, legacy)).await;
+    assert_eq!(empty.durable_applied_op(), Some(legacy.commit_op));
+    assert_ordinary_empty_tail(&empty, 1);
+    assert!(!marker.exists());
+}
+
+fn local_expiry_runtime() -> TopicRuntimeOptions {
+    TopicRuntimeOptions {
+        durability: iggy_common::Durability::Replicated,
+        segment_size: Some(IggyByteSize::from(1024_u64)),
+        preallocate_segments: Some(false),
+        tiered_storage: false,
+        ..Default::default()
+    }
+}
+
+async fn stage_active_copy(
+    source: &mut IggyPartition<Rc<IggyMessageBus>>,
+    source_config: &ServerConfig,
+    target: &mut IggyPartition<Rc<IggyMessageBus>>,
+    target_config: &ServerConfig,
+    client: u128,
+    offset: u64,
+) {
+    assert!(source.persist_superblock_if_needed().await);
+    let op = source.consensus().commit_min() + 1;
+    Box::pin(append_one_at(source, source_config, op, client, offset)).await;
+    let active = Box::pin(source.state_transfer_offer(&solo_partitions_config(source_config)))
+        .await
+        .unwrap();
+    assert!(
+        matches!(source.log.segments().as_slice(), [segment] if !segment.sealed && segment.start_offset == offset)
+    );
+    assert_eq!(active.commit_op, op);
+    assert!(active.chain.is_none());
+    assert_eq!(active.segments.len(), 1);
+    let target_log = solo_partitions_config(target_config).get_messages_path(1, 1, 0, offset);
+    adopt_source_view(target, source);
+    Box::pin(install_learner_offer(target_config, target, &active)).await;
+    assert!(!target.transfer_reads_store());
+    assert_eq!(target.log.segments().len(), 1);
+    assert!(!target.log.active_segment().sealed);
+    assert!(target.log.active_segment().size.as_bytes_u64() > 0);
+    assert_eq!(target.mint_frontier(), offset + 1);
+    assert_eq!(
+        std::fs::read(target_log).unwrap(),
+        std::fs::read(&active.segments[0].log_path).unwrap()
+    );
+}
+
+async fn offer_after_local_expiry(
+    config: &ServerConfig,
+    runtime: TopicRuntimeOptions,
+    op: u64,
+    reserved: u64,
+) -> (
+    Box<IggyPartition<Rc<IggyMessageBus>>>,
+    Rc<PartitionStateTransferOffer>,
+) {
+    let paths = solo_partitions_config(config);
+    let directory = config.get_partition_path(1, 1, 0);
+    let marker = expiry_marker(config);
+    let dates = StorageDates::read(&config.get_system_path()).await.unwrap();
+    let placement = ReplicaSet::all(1).into();
+    let reopen = || reopen_copy(config, dates, &placement, 0, runtime);
+    let mut source = Box::new(Box::pin(reopen()).await);
+    let sealed = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert_eq!(sealed.commit_op, op);
+    assert_eq!(sealed.segments.len(), 1);
+    assert_eq!(source.handover_append_reservation(), Some(reserved));
+    assert!(!marker.exists());
+    let proof = Box::pin(expire_last_segment(&mut source, config, 0)).await;
+    assert!(!Path::new(&sealed.segments[0].log_path).exists());
+    let offer = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert_expiry_offer(&offer, op, 1, Some(reserved), &proof);
+    drop(source);
+
+    let mut source = Box::new(Box::pin(reopen()).await);
+    let offer = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert_expiry_offer(&offer, op, 1, Some(reserved), &proof);
+    // The surviving anchor proves the lease gap, but cannot authorize expiry.
+    assert!(
+        partitions::segment_anchor::read_anchor(&directory, reserved)
+            .await
+            .unwrap()
+            .is_some_and(|anchor| anchor.covers(reserved, 0, 0))
+    );
+    assert_eq!(
+        std::fs::metadata(paths.get_messages_path(1, 1, 0, reserved))
+            .unwrap()
+            .len(),
+        0
+    );
+    let saved = marker.with_extension("saved");
+    std::fs::rename(&marker, &saved).unwrap();
+    let missing = Box::pin(source.state_transfer_offer(&paths)).await;
+    assert!(
+        matches!(missing, Err(PartitionTransferUnavailable::UnprovenAppendReservation { offset }) if offset == reserved),
+        "{missing:?}"
+    );
+    std::fs::rename(saved, marker).unwrap();
+    let restored = Box::pin(source.state_transfer_offer(&paths)).await.unwrap();
+    assert_expiry_offer(&restored, op, 1, Some(reserved), &proof);
+    (source, restored)
+}
+
+async fn expire_last_segment(
+    source: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    through: u64,
+) -> Vec<u8> {
+    let paths = solo_partitions_config(config);
+    let expires_at = IggyTimestamp::from(source.log.segments()[0].max_timestamp + 1);
+    // Retention requests a WAL checkpoint if the old segment still owns its cursor.
+    compio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let removed =
+                Box::pin(source.clean_expired_segments(expires_at, IggyExpiry::from(1), None))
+                    .await;
+            if removed.segments != 0 {
+                assert_eq!((removed.segments, removed.messages), (1, 1));
+                break;
+            }
+            assert!(source.fatal().is_none(), "{:?}", source.fatal());
+            let _started = Box::pin(source.checkpoint_persistence(&paths)).await;
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("retention deletes the sealed segment after its checkpoint");
+    let proof = std::fs::read(expiry_marker(config)).unwrap();
+    assert_eq!(proof.len(), 40);
+    assert_eq!(&proof[..8], b"IGGYEXPR");
+    assert_eq!(&proof[8..16], &source.consensus().group().to_le_bytes());
+    assert_eq!(&proof[16..24], &source.created_revision().to_le_bytes());
+    assert_eq!(&proof[24..32], &through.to_le_bytes());
+    assert_eq!(
+        &proof[32..],
+        &state_artifact_checksum(&proof[..32]).to_le_bytes()
+    );
+    proof
+}
+
+fn assert_expiry_offer(
+    offer: &PartitionStateTransferOffer,
+    op: u64,
+    frontier: u64,
+    reserved: Option<u64>,
+    proof: &[u8],
+) {
+    assert_eq!(offer.commit_op, op);
+    assert!(offer.segments.is_empty());
+    assert!(offer.chain.is_none());
+    let (layout, record) = offer
+        .offsets
+        .1
+        .strip_prefix(b"ICO1\x10")
+        .unwrap()
+        .split_first()
+        .unwrap();
+    let body = record.strip_prefix(proof).unwrap();
+    assert_eq!(&body[..8], &frontier.to_le_bytes());
+    if let Some(reserved) = reserved {
+        assert_eq!(*layout, 13);
+        assert_eq!(&body[8..16], &reserved.to_le_bytes());
+    } else {
+        assert!(matches!(*layout, 9 | 11 | 12));
+    }
+}
+
+const EXPIRY_PROOF_START: usize = b"ICO1".len() + 2;
+const EXPIRY_PROOF_END: usize = EXPIRY_PROOF_START + 40;
+
+fn without_expiry(offer: &PartitionStateTransferOffer) -> Vec<u8> {
+    let offsets = offer.offsets.1.as_slice();
+    let mut legacy = b"ICO1".to_vec();
+    legacy.push(offsets[EXPIRY_PROOF_START - 1]);
+    legacy.extend_from_slice(&offsets[EXPIRY_PROOF_END..]);
+    replace_trailer(&mut legacy);
+    legacy
+}
+
+async fn assert_invalid_expiry_refused(
+    target: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    offer: &PartitionStateTransferOffer,
+) {
+    // Both checksums stay valid so the receiver has to check the evidence.
+    for (field, case) in [
+        (8, "foreign group"),
+        (16, "foreign incarnation"),
+        (24, "wrong frontier"),
+    ] {
+        let mut offsets = offer.offsets.1.as_slice().to_vec();
+        let proof = &mut offsets[EXPIRY_PROOF_START..EXPIRY_PROOF_END];
+        proof[field] ^= 1;
+        replace_trailer(proof);
+        replace_trailer(&mut offsets);
+        Box::pin(assert_empty_offer_refused(
+            target,
+            config,
+            offer.commit_op,
+            &offsets,
+            case,
+        ))
+        .await;
+    }
+}
+
+async fn assert_empty_offer_refused(
+    target: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    op: u64,
+    offsets: &[u8],
+    case: &str,
+) {
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let before = disk_snapshot(&directory);
+    let result = Box::pin(target.install_state_transfer(
+        &solo_partitions_config(config),
+        op,
+        Vec::new(),
+        offsets,
+    ))
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(PartitionInstallError::Offsets(
+                ConsumerOffsetsWireError::InvalidAppendReservation
+            ))
+        ),
+        "{case}: {result:?}"
+    );
+    assert_eq!(disk_snapshot(&directory), before, "{case}");
+    assert_eq!(target.mint_frontier(), 1);
+}
+
+fn replace_trailer(bytes: &mut [u8]) {
+    let (body, trailer) = bytes.split_at_mut(bytes.len() - size_of::<u64>());
+    trailer.copy_from_slice(&state_artifact_checksum(body).to_le_bytes());
 }
 
 #[compio::test]
@@ -962,7 +1667,7 @@ async fn offering_a_reserved_singleton_requires_the_predecessor_anchor_on_disk()
 async fn offering_a_new_singleton_requires_more_than_an_unused_lease() {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
-    let mut source = Box::pin(fresh_source(&config)).await;
+    let mut source = Box::pin(fresh_source(&config, trimmed_empty_runtime(&config))).await;
     assert_eq!(source.consensus().commit_min(), 0);
     assert!(recorded_reservation(&config.get_partition_path(1, 1, 0)).await > 0);
     assert_eq!(source.handover_append_witness(), None);

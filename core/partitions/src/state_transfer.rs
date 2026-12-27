@@ -97,6 +97,9 @@ pub use retry_checkpoints::{
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;
+mod local_expiry;
+pub use local_expiry::LocalExpiry;
+pub(crate) use local_expiry::{EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE};
 mod offers;
 mod offsets_wire;
 mod spills;
@@ -120,6 +123,8 @@ pub const CONSUMER_OFFSETS_RESERVATION_VERSION: u8 = 13;
 pub const CONSUMER_OFFSETS_ANCHORED_VERSION: u8 = 14;
 /// Transfer of verified predecessor anchors between populated segments.
 pub const CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION: u8 = 15;
+/// Transfer of a durable local retention decision for an empty partition.
+pub const CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION: u8 = 16;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -868,7 +873,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
             Self::UnsupportedVersion { version } => write!(
                 f,
                 "consumer-offsets artifact version {version} is not understood \
-                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION})"
+                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -1326,6 +1331,8 @@ impl PartitionStateTransferOffer {
     }
 }
 
+type LocalExpiryRead = futures::channel::oneshot::Receiver<std::io::Result<Option<LocalExpiry>>>;
+
 /// The state one offer describes, captured in the turn that found every
 /// applied op in its segment and none after it. Later commits only append past
 /// these lengths, so hash rounds that span them still describe `commit_op`.
@@ -1336,6 +1343,9 @@ pub(crate) struct TransferPlan {
     /// Unmarked gaps in the retained logs. Each needs a matching on-disk anchor.
     gaps: Vec<SegmentAnchor>,
     checked_anchors: Cell<usize>,
+    /// Only a lone physical tail at the offered append position can carry expiry.
+    expected_expiry: Option<LocalExpiry>,
+    expiry_read: RefCell<Option<LocalExpiryRead>>,
     /// The chain as of `commit_op`, `None` for a partition without one.
     chain: Option<Chain>,
     offsets: ConsumerOffsetsWire,
@@ -1485,7 +1495,7 @@ pub enum PartitionTransferUnavailable {
     /// The plan of the offer waits for a flush of the committed messages, or
     /// for a new pin after its repair tail went. The next request asks again.
     FlushPending,
-    /// A pinned plan still has on-disk gap proofs to check in a later turn.
+    /// A pinned plan is still checking on-disk predecessor or expiry evidence.
     AnchorCheckPending,
     /// The store has not answered yet whether it holds the stored segments
     /// that this replica still keeps on its disk.
@@ -1499,6 +1509,8 @@ pub enum PartitionTransferUnavailable {
         /// The I/O error.
         source: std::io::Error,
     },
+    /// Reading the partition's durable local retention decision failed.
+    LocalExpiryUnreadable(std::io::Error),
     /// The machines' snapshot is past the size a receiver accepts.
     StateMachines(StateMachineError),
 }
@@ -1531,6 +1543,7 @@ impl PartitionTransferUnavailable {
             | Self::ManifestTooLarge { .. }
             | Self::FlushFailed(_)
             | Self::SegmentUnreadable { .. }
+            | Self::LocalExpiryUnreadable(_)
             | Self::StateMachines(_) => false,
         }
     }
@@ -1591,7 +1604,9 @@ impl fmt::Display for PartitionTransferUnavailable {
                  resuming on the next request"
             ),
             Self::FlushPending => write!(f, "committed partition flush is pending"),
-            Self::AnchorCheckPending => write!(f, "checking segment anchors for the pinned offer"),
+            Self::AnchorCheckPending => {
+                write!(f, "checking retention or gap evidence for the pinned offer")
+            }
             Self::StoreCheckPending => write!(
                 f,
                 "the object store has not confirmed the stored segments still on this disk"
@@ -1603,6 +1618,9 @@ impl fmt::Display for PartitionTransferUnavailable {
                 start_offset,
                 source,
             } => write!(f, "segment {start_offset:0>20}.log is unreadable: {source}"),
+            Self::LocalExpiryUnreadable(source) => {
+                write!(f, "cannot read {LOCAL_EXPIRY_FILE}: {source}")
+            }
             Self::StateMachines(source) => {
                 write!(f, "cannot offer the state machines: {source}")
             }
@@ -2174,9 +2192,17 @@ pub async fn quarantine_partition_files(
         for entry in std::fs::read_dir(source)? {
             let path = entry?.path();
             let quarantined = path.to_str().is_some_and(|path| {
-                [".log", ".index", STAGING_SUFFIX, ANCHOR_SUFFIX, CHAIN_FILE]
-                    .iter()
-                    .any(|suffix| path.ends_with(suffix))
+                [
+                    ".log",
+                    ".index",
+                    STAGING_SUFFIX,
+                    ANCHOR_SUFFIX,
+                    CHAIN_FILE,
+                    LOCAL_EXPIRY_FILE,
+                    EXPIRY_RESERVATION_FILE,
+                ]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
             });
             if quarantined && let Some(name) = path.file_name() {
                 std::fs::rename(&path, Path::new(&target).join(name))?;
@@ -2316,6 +2342,12 @@ pub struct PlannedOffsetWrite {
     pub(crate) value: u64,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TransferProofs {
+    anchors: Vec<SegmentAnchor>,
+    local_expiry: Option<LocalExpiry>,
+}
+
 pub(crate) struct PendingInstall {
     _floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
@@ -2326,7 +2358,7 @@ pub(crate) struct PendingInstall {
     peer: u8,
     partition_dir: String,
     staged: Vec<StagedSegmentMeta>,
-    anchors: Vec<SegmentAnchor>,
+    proofs: TransferProofs,
     size_bytes: u64,
     /// The sender's chain, which replaces this replica's.
     chain: Option<TransferredChain>,
@@ -2500,10 +2532,17 @@ pub(crate) async fn discard_offset_writes(planned: &[PlannedOffsetWrite]) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DIRECTORY_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// fsync the partition directory so a rename made durable stays durable.
 /// Async so the wait parks the task instead of the whole shard reactor;
 /// every other future on the pump keeps running through it.
 pub(crate) async fn fsync_dir(partition_dir: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    DIRECTORY_SYNC_CALLS.set(DIRECTORY_SYNC_CALLS.get() + 1);
     compio::fs::File::open(partition_dir)
         .await
         .note_descriptor_exhaustion(|| format!("opening directory {partition_dir}"))?

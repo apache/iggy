@@ -933,6 +933,12 @@ struct PendingMaterializationSave {
     written: u64,
 }
 
+enum PendingSegmentRemoval {
+    Retired(Segment),
+    /// The segment stays in the log until its local expiry is durable.
+    LocalExpiry(u64),
+}
+
 struct PendingPartitionMaintenance {
     flush_through: Option<u64>,
     /// The last op of the commit that found a flush due while a checkpoint
@@ -945,7 +951,7 @@ struct PendingPartitionMaintenance {
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
-    removing: Option<Segment>,
+    removing: Option<PendingSegmentRemoval>,
     /// The trim point the removal appends before it unlinks.
     removal_trim: Option<u64>,
     eviction: Option<u64>,

@@ -27,7 +27,7 @@ use crate::migration_import::ImportFence;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
-use crate::state_transfer::TransferPeer;
+use crate::state_transfer::{LocalExpiry, TransferPeer};
 use crate::types::PartitionsConfig;
 use crate::{IggyPartition, RemoteSegments};
 use consensus::state_manifest::artifact_kind;
@@ -36,7 +36,7 @@ use iggy_common::{ConsumerGroupId, ConsumerKind};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::yield_to_reactor;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -345,7 +345,11 @@ where
         // ops proven to hold none, so this primary holds every message the
         // group committed. A receiver that holds data refuses an offer that
         // would erase it.
-        let offsets_bytes = Rc::new(plan.offsets.encode_with_anchors(&plan.gaps));
+        let expiry = self.offered_local_expiry(&plan).await?;
+        let offsets_bytes = Rc::new(expiry.map_or_else(
+            || plan.offsets.encode_with_anchors(&plan.gaps),
+            |expiry| plan.offsets.encode_with_expiry(expiry),
+        ));
         let offsets_entry = consensus::StateArtifact::for_bytes(
             artifact_kind::CONSUMER_OFFSETS,
             plan.commit_op,
@@ -373,13 +377,84 @@ where
             .borrow()
             .as_ref()
             .is_some_and(|check| check.source.is_some());
-        // A reservation can change at the same op. Recheck its WAL cursor and
-        // on-disk predecessor anchor for each new offer.
+        // A reservation or its expiry evidence can change at the same op.
+        // Recheck the disk even when the previous empty offer had no evidence.
         *self.transfer_offer_cache.borrow_mut() = (!probed_store
+            && plan.expected_expiry.is_none()
             && plan.offsets.reserved_append_offset.is_none()
             && plan.gaps.is_empty())
         .then(|| Rc::clone(&offer));
         Ok(offer)
+    }
+
+    /// The only local retention record that could justify this empty singleton
+    /// frontier. The donor or the install sweep must still verify it on disk.
+    pub(super) fn transfer_expiry_at(&self, next_offset: u64) -> Option<LocalExpiry> {
+        let through = next_offset.checked_sub(1)?;
+        self.uses_local_expiry().then_some(LocalExpiry {
+            group: self.namespace().inner(),
+            incarnation: self.created_revision(),
+            through,
+        })
+    }
+
+    fn planned_local_expiry(&self, offsets: &ConsumerOffsetsWire) -> Option<LocalExpiry> {
+        match self.log.segments().as_slice() {
+            [tail]
+                if tail.location == SegmentLocation::Local
+                    && tail.size.as_bytes_u64() == 0
+                    && tail.start_offset == offsets.append_start() =>
+            {
+                self.transfer_expiry_at(offsets.next_offset)
+            }
+            _ => None,
+        }
+    }
+
+    async fn offered_local_expiry(
+        &self,
+        plan: &TransferPlan,
+    ) -> Result<Option<LocalExpiry>, PartitionTransferUnavailable> {
+        let Some(expected) = plan.expected_expiry else {
+            return Ok(None);
+        };
+        let directory = self
+            .partition_dir
+            .as_deref()
+            .ok_or(PartitionTransferUnavailable::NoPartitionDir)?;
+        // The mounted shard must keep ticking during a slow disk read. Only
+        // the pinned plan that requested the proof can consume the result.
+        let read = if self.has_io_dispatcher() {
+            let mut pending = plan.expiry_read.borrow_mut();
+            if let Some(receiver) = pending.as_mut() {
+                receiver
+                    .try_recv()
+                    .map_err(|_| PartitionTransferUnavailable::SegmentSetChanged)?
+                    .ok_or(PartitionTransferUnavailable::AnchorCheckPending)?
+            } else {
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                *pending = Some(receiver);
+                let directory = directory.to_owned();
+                self.consensus().message_bus().spawn(async move {
+                    drop(sender.send(LocalExpiry::read(&directory).await));
+                });
+                return Err(PartitionTransferUnavailable::AnchorCheckPending);
+            }
+        } else {
+            LocalExpiry::read(directory).await
+        };
+        let proof = read.map_err(PartitionTransferUnavailable::LocalExpiryUnreadable)?;
+        if proof == Some(expected) {
+            return Ok(proof);
+        }
+        // An older disk can offer its ordinary empty tail. Only a receiver
+        // holding no messages may take it without proof of the missing prefix.
+        if let Some(reserved) = plan.offsets.reserved_append_offset {
+            return Err(PartitionTransferUnavailable::UnprovenAppendReservation {
+                offset: reserved.offset,
+            });
+        }
+        Ok(None)
     }
 
     pub(super) async fn verify_transfer_anchors(
@@ -623,6 +698,8 @@ where
                 segments: Vec::new(),
                 gaps: Vec::new(),
                 checked_anchors: Cell::new(0),
+                expected_expiry: None,
+                expiry_read: RefCell::default(),
                 chain: None,
                 offsets,
             });
@@ -708,6 +785,8 @@ where
         Ok(TransferPlan {
             gaps: self.transfer_segment_gaps()?,
             checked_anchors: Cell::new(0),
+            expected_expiry: self.planned_local_expiry(&offsets),
+            expiry_read: RefCell::default(),
             commit_op: self.consensus().commit_min(),
             segments,
             // The same pass decides which segments send bytes and which the

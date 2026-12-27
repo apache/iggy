@@ -21,11 +21,12 @@
 
 use super::{
     AppendReservation, CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ANCHORED_VERSION,
-    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_HANDOVER_VERSION, CONSUMER_OFFSETS_MAGIC,
+    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_HANDOVER_VERSION,
+    CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION, CONSUMER_OFFSETS_MAGIC,
     CONSUMER_OFFSETS_RESERVATION_VERSION, CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
     CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire,
-    ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX,
-    PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN,
+    ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, LocalExpiry, OWNERSHIP_ENTRY_LEN,
+    PARTITION_RECEIPT_BYTES_MAX, PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN, TransferProofs,
 };
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::producer_state::{
@@ -46,6 +47,32 @@ use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::ConsumerKind;
 
 impl ConsumerOffsetsWire {
+    #[cfg(test)]
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_anchors(&[])
+    }
+
+    /// Include the verified gaps between populated segments in a transfer.
+    /// Version 15 prefixes the original layout with its version selector,
+    /// a little-endian count and the ordered, checksummed anchor records.
+    ///
+    /// # Panics
+    /// If the anchor count exceeds the per-section transfer limit.
+    #[must_use]
+    pub fn encode_with_anchors(&self, anchors: &[SegmentAnchor]) -> Vec<u8> {
+        self.encode_with_reservation(self.reserved_append_offset, anchors, None)
+    }
+
+    pub(super) fn encode_for_checkpoint(&self) -> Vec<u8> {
+        // The superblock and WAL cursor carry the reservation on disk.
+        self.encode_with_reservation(None, &[], None)
+    }
+
+    pub(crate) fn encode_with_expiry(&self, expiry: LocalExpiry) -> Vec<u8> {
+        self.encode_with_reservation(self.reserved_append_offset, &[], Some(expiry))
+    }
+
     /// Encode: `magic | version u8 | next_offset u64 | [reserved_append_offset u64 [sealed_start u64]] |
     /// emptied_at u64 |
     /// required_metadata_frontier u64 | dedup_capacity u32 |
@@ -62,34 +89,11 @@ impl ConsumerOffsetsWire {
     /// last_sequence u32, base_offset u64}xB}xP | [machines_length u32 |
     /// state machine snapshot] | XxHash3_64 trailer`.
     /// Little-endian throughout.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        self.encode_with_reservation(self.reserved_append_offset, &[])
-    }
-
-    /// Include the verified gaps between populated segments in a transfer.
-    /// Version 15 prefixes the original layout with its version selector,
-    /// a little-endian count and the ordered, checksummed anchor records.
-    ///
-    /// # Panics
-    /// If the anchor count exceeds the per-section transfer limit.
-    #[must_use]
-    pub fn encode_with_anchors(&self, anchors: &[SegmentAnchor]) -> Vec<u8> {
-        if anchors.is_empty() {
-            return self.encode();
-        }
-        self.encode_with_reservation(self.reserved_append_offset, anchors)
-    }
-
-    pub(super) fn encode_for_checkpoint(&self) -> Vec<u8> {
-        // The superblock and WAL cursor carry the reservation on disk.
-        self.encode_with_reservation(None, &[])
-    }
-
     fn encode_with_reservation(
         &self,
         reservation: Option<AppendReservation>,
         anchors: &[SegmentAnchor],
+        expiry: Option<LocalExpiry>,
     ) -> Vec<u8> {
         let count = u32::try_from(anchors.len()).unwrap_or(u32::MAX);
         assert!(
@@ -98,11 +102,15 @@ impl ConsumerOffsetsWire {
         );
         let reserved = self.encoded_size(reservation)
             + usize::from(!anchors.is_empty()) * (size_of::<u8>() + size_of::<u32>())
-            + anchors.len() * ANCHOR_ENCODED_LEN;
+            + anchors.len() * ANCHOR_ENCODED_LEN
+            + usize::from(expiry.is_some()) * (size_of::<u8>() + LocalExpiry::ENCODED_LEN);
         let mut out = Vec::with_capacity(reserved);
         out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
         let layout = self.release_version(reservation);
-        if anchors.is_empty() {
+        if let Some(expiry) = expiry {
+            out.extend_from_slice(&[CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION, layout]);
+            out.extend_from_slice(&expiry.encode());
+        } else if anchors.is_empty() {
             out.push(layout);
         } else {
             out.extend_from_slice(&[CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION, layout]);
@@ -320,16 +328,16 @@ impl ConsumerOffsetsWire {
     /// Any [`ConsumerOffsetsWireError`]; the input is never partially
     /// trusted.
     pub fn decode(bytes: &[u8]) -> Result<Self, ConsumerOffsetsWireError> {
-        Self::decode_with_anchors(bytes).map(|(offsets, _)| offsets)
+        Self::decode_with_proofs(bytes).map(|(offsets, _)| offsets)
     }
 
-    /// Decode the offsets and any proofs of gaps between populated segments.
+    /// Decode the offsets and any transferred predecessor anchors or expiry record.
     ///
     /// # Errors
-    /// Returns an error if the artifact or any of its anchor records is invalid.
-    pub fn decode_with_anchors(
+    /// Returns an error if the artifact or its proof records are invalid.
+    pub(super) fn decode_with_proofs(
         bytes: &[u8],
-    ) -> Result<(Self, Vec<SegmentAnchor>), ConsumerOffsetsWireError> {
+    ) -> Result<(Self, TransferProofs), ConsumerOffsetsWireError> {
         let content = split_verified_trailer(bytes).map_err(|mismatch| match mismatch {
             None => ConsumerOffsetsWireError::Truncated,
             Some((expected, actual)) => {
@@ -342,7 +350,25 @@ impl ConsumerOffsetsWire {
         if magic != CONSUMER_OFFSETS_MAGIC {
             return Err(ConsumerOffsetsWireError::BadMagic);
         }
-        let (layout, anchors) = match version {
+        let mut proofs = TransferProofs::default();
+        let layout = match version {
+            CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION => {
+                let layout = cursor.u8()?;
+                if !matches!(
+                    layout,
+                    CONSUMER_OFFSETS_VERSION
+                        | CONSUMER_OFFSETS_HANDOVER_VERSION
+                        | CONSUMER_OFFSETS_ACTIVATED_VERSION
+                        | CONSUMER_OFFSETS_RESERVATION_VERSION
+                ) {
+                    return Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout });
+                }
+                proofs.local_expiry = Some(
+                    LocalExpiry::decode(cursor.take(LocalExpiry::ENCODED_LEN)?)
+                        .ok_or(ConsumerOffsetsWireError::InvalidAppendReservation)?,
+                );
+                layout
+            }
             CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION => {
                 let layout = cursor.u8()?;
                 if !matches!(
@@ -355,14 +381,20 @@ impl ConsumerOffsetsWire {
                 ) {
                     return Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout });
                 }
-                (layout, Self::decode_segment_anchors(&mut cursor)?)
+                proofs.anchors = Self::decode_segment_anchors(&mut cursor)?;
+                layout
             }
-            CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ANCHORED_VERSION => {
-                (version, Vec::new())
-            }
+            CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ANCHORED_VERSION => version,
             _ => return Err(ConsumerOffsetsWireError::UnsupportedVersion { version }),
         };
-        Ok((Self::decode_layout(cursor, layout)?, anchors))
+        let offsets = Self::decode_layout(cursor, layout)?;
+        if proofs
+            .local_expiry
+            .is_some_and(|expiry| expiry.through.checked_add(1) != Some(offsets.next_offset))
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation);
+        }
+        Ok((offsets, proofs))
     }
 
     fn decode_segment_anchors(

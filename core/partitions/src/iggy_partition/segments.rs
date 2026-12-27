@@ -20,12 +20,13 @@ use super::SegmentEviction;
 use super::link_hold::held_retention;
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
-    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
-    leading_expired_end, leading_oversized_end, peek_operation, retention_end,
+    LocalEnvelope, PendingSegmentRemoval, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS,
+    SegmentRemoval, leading_expired_end, leading_oversized_end, peek_operation, retention_end,
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
 use crate::segment::{Segment, SegmentLocation};
+use crate::state_transfer::LocalExpiry;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
@@ -810,19 +811,25 @@ where
                 break;
             };
             let result = job.execute().await;
-            if let Some(messages) = self.accept_segment_removal(&result) {
+            if let Ok(messages) = self.accept_segment_removal(result) {
                 removal.segments += 1;
                 removal.messages += messages;
+            } else if self.maintenance.retention.is_none() {
+                break;
             }
         }
-        removal.budget_spent = self.retention_is_ready(up_to_offset);
+        removal.budget_spent =
+            self.maintenance.retention.is_some() && self.retention_is_ready(up_to_offset);
         self.maintenance.retention = None;
         self.maintenance.release_if_idle();
         removal
     }
 
     pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
-        if self.migration_seal().is_some() || self.log.segments().len() < 2 {
+        if (self.fatal().is_some() && self.uses_local_expiry())
+            || self.migration_seal().is_some()
+            || self.log.segments().len() < 2
+        {
             self.maintenance.retention = None;
             return false;
         }
@@ -858,71 +865,113 @@ where
             self.maintenance.retention = None;
             return None;
         }
-        let (segment, storage) = self.log.retire_front()?;
-        self.log
-            .journal()
-            .inner
-            .forget_segment(segment.start_offset);
-        let (messages, indexes) = storage.segment_and_index_paths();
-        // A segment that came here remote has no `.index` in its storage, and
-        // a poll may have fetched one since or be fetching it now.
-        self.index_fetches.retire_through(segment.end_offset);
+        let [segment, next, ..] = self.log.segments().as_slice() else {
+            return None;
+        };
+        let (messages, indexes) = self.log.storages().first()?.segment_and_index_paths();
+        // A poll can fetch an index even if the remote segment arrived without one.
         let indexes = indexes.or_else(|| {
             let dir = self.partition_dir.as_deref()?;
             (segment.location == SegmentLocation::Remote)
                 .then(|| format!("{dir}/{:0>20}.index", segment.start_offset))
         });
         let anchor = self.anchor_cleanup_path(segment.start_offset);
-        let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
-            .segment_checksum_cache
-            .borrow_mut()
-            .remove(&segment.start_offset);
         // Boot refuses a front above the trim point, and keeps no record at or
         // below it, so the trim point must cover the segment before it goes.
         // It runs up to the next segment: the anchor that certifies a gap
         // between the two names the segment leaving now, so past this removal
         // only the trim point vouches for the new front.
-        let trim_point = self
-            .log
-            .segments()
-            .first()
-            .map_or(segment.end_offset, |next| {
-                next.start_offset.saturating_sub(1).max(segment.end_offset)
-            });
+        let trim_point = next.start_offset.saturating_sub(1).max(segment.end_offset);
         let trim = self
             .segment_chain
             .as_ref()
             .and_then(|chain| chain.trim(trim_point))
             .map(Box::new);
+        let expiry = if self.uses_local_expiry()
+            && segment.size.as_bytes_u64() > 0
+            && segment.end_offset < self.offset_frontier()
+        {
+            Some(crate::io::ExpiringSegment {
+                directory: self.partition_dir()?,
+                start_offset: segment.start_offset,
+                size: segment.size.as_bytes_u64(),
+                prefix: LocalExpiry {
+                    group: self.namespace().inner(),
+                    incarnation: self.created_revision(),
+                    through: segment.end_offset,
+                },
+            })
+        } else {
+            None
+        };
+        let removing = if expiry.is_some() {
+            PendingSegmentRemoval::LocalExpiry(segment.start_offset)
+        } else {
+            let (retired, _) = self.log.retire_front()?;
+            self.forget_retired_segment(&retired);
+            PendingSegmentRemoval::Retired(retired)
+        };
         self.maintenance.removal_trim = trim.as_ref().map(|_| trim_point);
-        self.maintenance.removing = Some(segment);
+        self.maintenance.removing = Some(removing);
         self.clear_state_transfer_offer_cache();
         Some(crate::PartitionIoJob::RemoveSegment {
             namespace: self.namespace(),
             paths: [messages, indexes, anchor],
-            // TODO: Retain failed retention unlinks for retry and sync the
-            // partition directory before reporting cleanup complete.
-            strict: false,
+            strict: expiry.is_some(),
             trim,
+            expiry,
         })
     }
 
     pub(super) fn accept_segment_removal(
         &mut self,
-        result: &crate::PartitionIoResult,
-    ) -> Option<u64> {
+        result: crate::PartitionIoResult,
+    ) -> Result<u64, IggyError> {
         let trim_point = self.maintenance.removal_trim.take();
-        if !matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(()))) {
-            return None;
-        }
-        let segment = self.maintenance.removing.take()?;
+        let removing = self
+            .maintenance
+            .removing
+            .take()
+            .ok_or(IggyError::CannotDeleteFile)?;
+        let segment = match removing {
+            PendingSegmentRemoval::LocalExpiry(start_offset) => {
+                if let crate::PartitionIoResult::LocalExpiryFailed(error) = result {
+                    // No unlink was attempted. A later cleaner tick can retry this front.
+                    self.maintenance.retention = None;
+                    return Err(error);
+                }
+                if let crate::PartitionIoResult::SegmentRemoved(Err(error)) = result {
+                    // An unlink may have succeeded. Recover the durable layout before serving.
+                    self.maintenance.retention = None;
+                    self.fence_flush_failure();
+                    return Err(error);
+                }
+                if !matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(())))
+                    || self.log.segments().first().map(|front| front.start_offset)
+                        != Some(start_offset)
+                {
+                    self.fence_flush_failure();
+                    return Err(IggyError::CannotDeleteFile);
+                }
+                let (segment, _) = self.log.retire_front().ok_or(IggyError::CannotDeleteFile)?;
+                self.forget_retired_segment(&segment);
+                self.clear_state_transfer_offer_cache();
+                segment
+            }
+            PendingSegmentRemoval::Retired(segment) => {
+                if !matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(()))) {
+                    return Err(IggyError::CannotDeleteFile);
+                }
+                segment
+            }
+        };
         if let (Some(trim_point), Some(chain)) = (trim_point, self.segment_chain.as_mut()) {
             let _: Vec<u64> =
                 chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
         }
         if self.holds_a_local_copy(&segment) {
             self.evict_local_copy(&segment);
-            return Some(0);
+            return Ok(0);
         }
         let (messages, shortfall) = settle_cleaned_segment(&self.stats, &segment);
         shortfall.report(
@@ -934,7 +983,19 @@ where
             segment.end_offset,
             IggyTimestamp::now(),
         );
-        Some(messages)
+        Ok(messages)
+    }
+
+    fn forget_retired_segment(&self, segment: &Segment) {
+        self.log
+            .journal()
+            .inner
+            .forget_segment(segment.start_offset);
+        self.index_fetches.retire_through(segment.end_offset);
+        let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+            .segment_checksum_cache
+            .borrow_mut()
+            .remove(&segment.start_offset);
     }
 
     /// Whether `segment` is only a local copy of messages the long-term log
@@ -1158,6 +1219,16 @@ where
     /// partition, instead of each replica expiring its own segments.
     const fn commits_retention(&self) -> bool {
         self.is_tiered() || self.runtime_options.geo_link_origin
+    }
+
+    pub(crate) const fn uses_local_expiry(&self) -> bool {
+        self.consensus().replica_count() == 1
+            && self.can_persist_append_reservation()
+            && !self.commits_retention()
+            && !self.runtime_options.tiered_storage
+            && !self.runtime_options.geo_link_shadow
+            && self.peer_log.is_none()
+            && !self.keeps_long_term_log()
     }
 
     /// Whether this partition keeps a chain.

@@ -303,7 +303,12 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 26 is allocated to a separate replica protocol change.
 /// Revision 27 transfers verified gaps between populated partition segments in
 /// offsets artifact version 15. Earlier receivers cannot install that artifact.
-pub const REPLICA_WIRE_REVISION: u32 = 27;
+///
+/// Revision 28 adds transfer-only offsets artifact version 16 for an empty
+/// non-tiered singleton, with or without an append reservation. Its record binds
+/// the last expired offset to the partition group and creation revision.
+/// Revision 27 cannot read this artifact.
+pub const REPLICA_WIRE_REVISION: u32 = 28;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

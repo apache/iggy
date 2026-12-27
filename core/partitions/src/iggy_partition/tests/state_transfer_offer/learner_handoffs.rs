@@ -18,12 +18,14 @@
 use super::*;
 use crate::segment_anchor::{SegmentAnchor, anchor_path, read_anchor, write_anchor};
 use crate::state_transfer::{
-    ConsumerOffsetsWire, PartitionInstallError, PartitionStateTransferOffer,
+    ConsumerOffsetsWire, ConsumerOffsetsWireError, LocalExpiry, PartitionInstallError,
+    PartitionStateTransferOffer,
 };
 use consensus::{
     ConfigurationEpoch, ConsensusClock, GroupConfiguration, Learner, LearnerSet, ReplicaSet,
 };
 use iggy_common::StorageIncarnation;
+use server_common::send_messages::stamp_prepare_for_persistence;
 use std::time::Duration;
 
 const ANCHOR: SegmentAnchor = SegmentAnchor {
@@ -35,6 +37,119 @@ const ANCHOR: SegmentAnchor = SegmentAnchor {
 // and positions at and above the exclusive end of the reservation.
 const STORED: [(u32, u64); 4] = [(7, 5), (8, 99), (9, 100), (10, 101)];
 const EXPECTED: [(u32, u64); 4] = [(7, 5), (8, 99), (9, 0), (10, 0)];
+
+#[compio::test]
+async fn given_a_wal_only_learner_when_offered_legacy_empty_should_protect_the_matching_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut learner, batch) =
+        Box::pin(learner_with_unreplayed_batch(&offsets_config(&root))).await;
+    let op = batch.header().op;
+    let offsets = empty_offsets_at(&batch, 2).encode();
+    assert_empty_offer_keeps_wal(&mut learner, &batch, &offsets);
+
+    // The other checkpoint proves that the held prepare at the same op is a fork.
+    let other = checksummed_segment_prepare(op, 0, 0, b"other history");
+    assert_ne!(other.header().checksum, batch.header().checksum);
+    learner
+        .queue_state_transfer_install(op, vec![], &empty_offsets_at(&other, 1).encode(), 0)
+        .unwrap();
+}
+
+#[compio::test]
+async fn given_a_wal_only_learner_when_expiry_is_offered_should_require_the_last_offset() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut learner, batch) =
+        Box::pin(learner_with_unreplayed_batch(&offsets_config(&root))).await;
+    let expiry = LocalExpiry {
+        group: learner.namespace().inner(),
+        incarnation: learner.created_revision(),
+        through: 0,
+    };
+    let wire = empty_offsets_at(&batch, 1);
+    let short = wire.encode_with_expiry(expiry);
+    assert_eq!(ConsumerOffsetsWire::decode(&short).unwrap(), wire);
+    assert_empty_offer_keeps_wal(&mut learner, &batch, &short);
+
+    let covered = empty_offsets_at(&batch, 2).encode_with_expiry(LocalExpiry {
+        through: 1,
+        ..expiry
+    });
+    learner
+        .queue_state_transfer_install(batch.header().op, vec![], &covered, 0)
+        .unwrap();
+}
+
+async fn learner_with_unreplayed_batch(
+    config: &PartitionsConfig,
+) -> (
+    Box<IggyPartition<Rc<IggyMessageBus>>>,
+    Message<PrepareHeader>,
+) {
+    let donor = Box::new(test_partition_on_shared_bus(1));
+    let prepare = consensus::seal_prepare_capacity(
+        checksumless_send_request(donor.namespace(), 2).project(donor.consensus()),
+        donor.dedup().capacity(),
+    );
+    let timestamp = prepare.header().timestamp;
+    let (batch, _, _) = stamp_prepare_for_persistence(prepare, 0, timestamp).unwrap();
+    let mut learner = learner_of(&donor, 1);
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut journal = journal::PartitionPrepareJournal::open(
+        &Path::new(&directory).join("prepares-0"),
+        learner.namespace().inner(),
+        learner.created_revision(),
+    )
+    .await
+    .unwrap();
+    journal.append(batch.clone().into_frozen()).await.unwrap();
+    drop(journal);
+    crate::state_transfer::mark_materialization_missing(&directory, learner.created_revision())
+        .await
+        .unwrap();
+    Box::pin(open_disk_partition(&mut learner, config)).await;
+    assert!(learner.requires_state_transfer() && learner.uses_local_expiry());
+    assert_eq!(learner.offset_frontier(), 0);
+    assert!(matches!(learner.log.segments().as_slice(), [tail] if tail.size.as_bytes_u64() == 0));
+    assert!(!learner.log.journal().inner.holds_op(batch.header().op));
+    let wal = learner.persistence.as_ref().unwrap();
+    assert!(matches!(&*wal.unreplayed_messages(), [held]
+        if (held.op, held.checksum, held.start, held.end) == (1, batch.header().checksum, 0, 1)));
+    assert_eq!(wal.checksum(1), Some(batch.header().checksum));
+    (learner, batch)
+}
+
+fn empty_offsets_at(checkpoint: &Message<PrepareHeader>, next_offset: u64) -> ConsumerOffsetsWire {
+    ConsumerOffsetsWire {
+        prepare_checksum: Some(checkpoint.header().checksum),
+        checkpoint_prepare: checkpoint.as_slice().to_vec(),
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        next_offset,
+        ..Default::default()
+    }
+}
+
+fn assert_empty_offer_keeps_wal(
+    learner: &mut IggyPartition<Rc<IggyMessageBus>>,
+    batch: &Message<PrepareHeader>,
+    offsets: &[u8],
+) {
+    let header = batch.header();
+    let result = learner.queue_state_transfer_install(header.op, vec![], offsets, 0);
+    assert!(
+        matches!(
+            result,
+            Err(PartitionInstallError::Offsets(
+                ConsumerOffsetsWireError::InvalidAppendReservation
+            ))
+        ),
+        "{result:?}"
+    );
+    assert!(learner.transition.is_none());
+    let wal = learner.persistence.as_ref().unwrap();
+    assert_eq!(wal.checkpoint_op(), 0);
+    assert_eq!(wal.checksum(header.op), Some(header.checksum));
+}
 
 #[compio::test]
 async fn given_a_reserved_tail_when_two_learners_install_should_preserve_offsets_and_the_gap() {
