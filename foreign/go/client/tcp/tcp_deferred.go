@@ -207,7 +207,7 @@ func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) (
 		}
 		return nil, nil, err
 	}
-	sections, err := binaryserialization.DeserializeFetchSections(reply, c.MessageCompression)
+	sections, err := binaryserialization.DeserializeFetchSections(reply)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -233,7 +233,7 @@ type fetchCompletion struct {
 // classifyFetchReply validates only the section table while all progress lanes
 // are still held. Record decoding remains the caller's responsibility.
 func classifyFetchReply(ctx context.Context, operation *pendingOperation, ticket *laneTicket, body []byte) error {
-	sections, err := binaryserialization.DeserializeFetchSections(body, "")
+	sections, err := binaryserialization.DeserializeFetchSections(body)
 	if err != nil {
 		return err
 	}
