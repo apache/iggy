@@ -591,9 +591,10 @@ mod tests {
         );
     }
 
-    /// The environment provider hands every all-digit value over as a number,
-    /// so a setting that parses the same digits from text has to take the
-    /// number too. Settings that take any text are plain strings and exempt.
+    /// The environment provider hands an all-digit value over as a number,
+    /// unless the setting is a `String`, so a setting that parses the same
+    /// digits from text has to take the number too. The string lists that also
+    /// take one bare value accept any text and are exempt.
     #[test]
     #[serial_test::serial]
     fn given_digits_from_env_for_a_setting_parsing_them_as_text_when_loading_should_accept_them() {
@@ -1478,7 +1479,7 @@ mod tests {
     }
 
     /// Whether `file` deserializes with `text` written as a string at `path`,
-    /// the form the environment cannot produce for digits.
+    /// the form the environment produces for digits only in a `String` setting.
     fn loads_as_text(file: &Figment, path: &str, text: &str) -> bool {
         file.clone()
             .merge(Serialized::default(path, text))

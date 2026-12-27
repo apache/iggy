@@ -49,6 +49,8 @@ export IGGY_LOGGING_LEVEL=debug              # [logging] level
 export IGGY_SHARDING_CPU_ALLOCATION=4        # [sharding] cpu_allocation
 ```
 
+A text setting keeps the value as written, so `IGGY_CLUSTER_NAME=2024` sets the name `2024`. The elements of a bracketed list do not, even in quotes: `IGGY_HTTP_JWT_VALID_ISSUERS=[2024,b]` stops the server at startup, because `2024` becomes a number. Set such a list in the config file.
+
 Two variables live outside the config schema: `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` set the root credentials, always as a pair. They initialize the root user **only at first creation**. On an existing data directory the stored root user is recovered unchanged, but supplied environment credentials must still pass validation.
 
 ### Secrets
