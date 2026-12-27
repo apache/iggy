@@ -26,7 +26,11 @@ import io.netty.channel.IoEventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
 import org.apache.iggy.client.ConnectionInfo;
+import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientFailoverSignInTest.WalkingClient;
+import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Response;
+import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
 import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
+import org.apache.iggy.exception.IggyOperationException;
 import org.junit.jupiter.api.Test;
 
 import java.io.EOFException;
@@ -52,8 +56,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.CREATE_STREAM_CODE;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_CLUSTER_METADATA_CODE;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_CREATE_STREAM;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_NON_REPLICATED;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.TRANSIENT_NOT_ACCEPTED;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.registerBody;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.serve;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.threeNodeMetadata;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * One client drives one channel, so the group that it creates for itself runs one loop
@@ -266,6 +279,114 @@ class AsyncIggyTcpClientEventLoopGroupTest {
             awaitOwnedEventLoopThreadsSince(before, 1, SHUTDOWN_TIMEOUT);
             client.close().get(SHUTDOWN_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
             awaitOwnedEventLoopThreadsSince(before, 0, SHUTDOWN_TIMEOUT);
+        }
+    }
+
+    @Test
+    void shouldLeaveNoOwnedEventLoopThreadWhenClientClosesDuringRosterWalkDial() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        Set<Thread> before = ownedEventLoopThreads();
+        CompletableFuture<Void> dial = new CompletableFuture<>();
+        try (ServerSocket leader = new ServerSocket(0, 8, loopback);
+                ServerSocket first = new ServerSocket(0, 4, loopback);
+                ServerSocket second = new ServerSocket(0, 4, loopback)) {
+            serve(leader, 4, request -> {
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED,
+                            threeNodeMetadata(
+                                    leader.getLocalPort(),
+                                    first.getLocalPort(),
+                                    second.getLocalPort(),
+                                    leader.getLocalPort()));
+                }
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(
+                            OPERATION_REGISTER, AsyncIggyTcpClientTransientFailoverTest.registerBody(1));
+                }
+                if (request.operation() == OPERATION_CREATE_STREAM) {
+                    return Response.error(OPERATION_CREATE_STREAM, TRANSIENT_NOT_ACCEPTED);
+                }
+                return Response.success(request.operation(), Unpooled.EMPTY_BUFFER);
+            });
+
+            WalkingClient client = new WalkingClient(leader, dial);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.users().login("iggy", "iggy").get(5, TimeUnit.SECONDS);
+                CompletableFuture<byte[]> create = client.sendBinaryRequest(CREATE_STREAM_CODE, new byte[0]);
+                client.walking.get(5, TimeUnit.SECONDS);
+                client.close().get(SHUTDOWN_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+                dial.completeExceptionally(new IOException("Dial failed"));
+                assertThat(create).failsWithin(SHUTDOWN_TIMEOUT);
+                assertThat(client.attempts).hasValue(1);
+                awaitOwnedEventLoopThreadsSince(before, 0, SHUTDOWN_TIMEOUT);
+            } finally {
+                dial.completeExceptionally(new IOException("Dial failed"));
+                client.close().get(SHUTDOWN_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    void shouldReleasePendingOperationBytesWhenResolveFailsOnShutDownSharedEventLoop() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        IoEventLoopGroup shared = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        try (ServerSocket socket = new ServerSocket(0, 4, loopback)) {
+            serve(socket, 2, request -> {
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED,
+                            AsyncIggyTcpClientTransientFailoverTest.singleNodeMetadata(socket.getLocalPort()));
+                }
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(
+                            OPERATION_REGISTER, AsyncIggyTcpClientTransientFailoverTest.registerBody(1));
+                }
+                if (request.operation() == OPERATION_CREATE_STREAM) {
+                    return Response.noReply();
+                }
+                return Response.success(request.operation(), Unpooled.EMPTY_BUFFER);
+            });
+            AsyncIggyTcpClient client = AsyncIggyTcpClient.builder()
+                    .host(loopback.getHostAddress())
+                    .port(socket.getLocalPort())
+                    .credentials("iggy", "iggy")
+                    .eventLoopGroup(shared)
+                    .requestTimeout(Duration.ofMillis(200))
+                    .heartbeatInterval(Duration.ofHours(1))
+                    .build();
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                CompletableFuture<byte[]> create = client.sendBinaryRequest(CREATE_STREAM_CODE, new byte[0]);
+                Throwable failure = PollRouter.unwrap(
+                        create.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS));
+                assertThat(failure).isInstanceOf(IggyOperationException.class);
+                long operationId = ((IggyOperationException) failure).getOperationId();
+
+                // Shut down the shared event loop before calling resolveOperation.
+                shared.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+
+                assertThatThrownBy(() -> client.resolveOperation(operationId, Duration.ofSeconds(1))
+                                .get(5, TimeUnit.SECONDS))
+                        .isInstanceOf(Exception.class);
+                client.abandonOperation(operationId).get(5, TimeUnit.SECONDS);
+
+                var sessionField = AsyncIggyTcpClient.class.getDeclaredField("session");
+                sessionField.setAccessible(true);
+                ConsensusSession session = (ConsensusSession) sessionField.get(client);
+                var pendingBytesField = ConsensusSession.class.getDeclaredField("pendingBytes");
+                pendingBytesField.setAccessible(true);
+                assertThat((long) pendingBytesField.get(session))
+                        .as("failed resolve on shut-down loop must not leak pending operation bytes")
+                        .isZero();
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            shared.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
         }
     }
 

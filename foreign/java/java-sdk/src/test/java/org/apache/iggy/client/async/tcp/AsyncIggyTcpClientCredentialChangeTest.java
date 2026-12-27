@@ -124,6 +124,123 @@ class AsyncIggyTcpClientCredentialChangeTest {
         }
     }
 
+    @ParameterizedTest(name = "byName={0}")
+    @ValueSource(booleans = {true, false})
+    void shouldUseNewPasswordOnConfiguredLoginAfterSelfPasswordChangeInTokenSession(boolean byName) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            List<String> logins = new CopyOnWriteArrayList<>();
+            CompletableFuture<Void> server = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    logins.add(request.bodyAsText());
+                    return Response.success(OPERATION_REGISTER, registerBody(logins.size()));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(serverSocket.getLocalPort()));
+                }
+                if (request.is(CommandCode.User.GET.getValue(), OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, userDetailsBody(1L, "configured-user"));
+                }
+                if (request.operation() == CHANGE_PASSWORD_OPERATION) {
+                    return Response.committed(
+                            committedOperation(request.operation()),
+                            11,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                if (request.operation() == OPERATION_LOGOUT) {
+                    return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected request: " + request);
+            });
+            AsyncIggyTcpClient client = client(serverSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.personalAccessTokens()
+                        .loginWithPersonalAccessToken("iggy-pat-token")
+                        .get(5, TimeUnit.SECONDS);
+                UserId target = byName ? UserId.of("configured-user") : UserId.of(1L);
+                client.users()
+                        .changePassword(target, "configured-password", "new-password")
+                        .get(5, TimeUnit.SECONDS);
+                client.users().logout().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                assertThat(logins).hasSize(2);
+                assertThat(logins.get(1))
+                        .contains("configured-user")
+                        .contains("new-password")
+                        .doesNotContain("configured-password");
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            server.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepBuilderCredentialsWhenAnotherUsersPasswordChangesByIdInTokenSession() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            List<String> logins = new CopyOnWriteArrayList<>();
+            CompletableFuture<Void> server = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    logins.add(request.bodyAsText());
+                    return Response.success(OPERATION_REGISTER, registerBody(logins.size()));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(serverSocket.getLocalPort()));
+                }
+                if (request.is(CommandCode.User.GET.getValue(), OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, userDetailsBody(OTHER_USER_ID, "other-user"));
+                }
+                if (request.operation() == CHANGE_PASSWORD_OPERATION) {
+                    return Response.committed(
+                            committedOperation(request.operation()),
+                            11,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                if (request.operation() == OPERATION_LOGOUT) {
+                    return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected request: " + request);
+            });
+            AsyncIggyTcpClient client = client(serverSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.personalAccessTokens()
+                        .loginWithPersonalAccessToken("iggy-pat-token")
+                        .get(5, TimeUnit.SECONDS);
+                client.users()
+                        .changePassword(UserId.of(OTHER_USER_ID), "configured-password", "other-new-password")
+                        .get(5, TimeUnit.SECONDS);
+                client.users().logout().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                assertThat(logins).hasSize(2);
+                assertThat(logins.get(1))
+                        .contains("configured-user")
+                        .contains("configured-password")
+                        .doesNotContain("other-new-password");
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            server.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static io.netty.buffer.ByteBuf userDetailsBody(long userId, String username) {
+        byte[] nameBytes = username.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return Unpooled.buffer()
+                .writeIntLE((int) userId)
+                .writeLongLE(0L)
+                .writeByte(1)
+                .writeByte(nameBytes.length)
+                .writeBytes(nameBytes)
+                .writeIntLE(0)
+                .writeIntLE(0)
+                .writeIntLE(0);
+    }
+
     /**
      * A committed password change or rename of the signed-in user reaches every later sign-in, also when the
      * change was sent raw, or ended uncertain until a resolve proved it. Only the request names the new

@@ -27,8 +27,12 @@ import org.apache.iggy.exception.IggyErrorCode;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -40,6 +44,7 @@ import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailov
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.CREATE_STREAM_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_CLUSTER_METADATA_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_CREATE_STREAM;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_LOGOUT;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_NON_REPLICATED;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_REGISTER;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.POLL_CODE;
@@ -202,6 +207,61 @@ class AsyncIggyTcpClientReplicaRequestTest {
                 client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             }
             cluster.awaitServed();
+        }
+    }
+
+    @Test
+    void shouldRetryInsteadOfFailingAsCancelledWhenClientSignsInAgainDuringReplicaDial() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        List<Socket> fillers = new ArrayList<>();
+        try (ServerSocket leader = new ServerSocket(0, 4, loopback);
+                ServerSocket backup = new ServerSocket(0, 1, loopback)) {
+            int leaderPort = leader.getLocalPort();
+            int backupPort = backup.getLocalPort();
+            AtomicInteger registers = new AtomicInteger();
+            CompletableFuture<Void> leaderServed = serve(leader, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(registers.incrementAndGet()));
+                }
+                if (request.operation() == OPERATION_LOGOUT) {
+                    return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED, clusterMetadata(leaderPort, backupPort, leaderPort));
+                }
+                throw new IllegalStateException("Unexpected leader request: " + request);
+            });
+            // Fill the backup listen backlog so the client's TCP dial to replica 1 stays pending.
+            for (int i = 0; i < 64; i++) {
+                Socket filler = new Socket();
+                try {
+                    filler.connect(new InetSocketAddress(loopback, backupPort), 50);
+                    fillers.add(filler);
+                } catch (SocketTimeoutException queueFull) {
+                    filler.close();
+                    break;
+                }
+            }
+            AsyncIggyTcpClient client = client(leader);
+            try {
+                client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.login().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                CompletableFuture<byte[]> replica = client.sendBinaryRequestToReplica(GET_STATS_CODE, new byte[0], 1);
+                assertThat(replica).isNotDone();
+
+                // Signing in again clears the poll router slots while the dial to replica 1 is in flight.
+                client.login().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                assertServerError(replica, TRANSIENT_NOT_ACCEPTED);
+            } finally {
+                for (Socket filler : fillers) {
+                    filler.close();
+                }
+                client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+            leaderServed.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
     }
 

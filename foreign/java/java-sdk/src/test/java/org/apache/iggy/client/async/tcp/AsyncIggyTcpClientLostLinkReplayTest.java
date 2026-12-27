@@ -28,8 +28,14 @@ import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -255,6 +261,82 @@ class AsyncIggyTcpClientLostLinkReplayTest {
                         client.sendBinaryRequest(CREATE_STREAM_CODE, new byte[0]),
                         IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode());
                 assertThat(writes).isEmpty();
+            } finally {
+                client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    /** A frame whose write fails mid-flight never reached the server as a whole, so it ends with 58, not 14006. */
+    @Test
+    void shouldEndWith58InsteadOfUncertainWhenLargeWriteResetsMidFlight() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket socket = new ServerSocket(0, BACKLOG, loopback)) {
+            int port = socket.getLocalPort();
+            CompletableFuture<Void> serverDone = CompletableFuture.runAsync(() -> {
+                try (Socket clientSocket = socket.accept()) {
+                    clientSocket.setReceiveBufferSize(4096);
+                    InputStream in = clientSocket.getInputStream();
+                    OutputStream out = clientSocket.getOutputStream();
+                    // Serve REGISTER and GET_CLUSTER_METADATA, then read only the 256-byte header of CREATE_STREAM
+                    // and hard-reset the TCP connection while the 16 MiB body is still being written.
+                    while (true) {
+                        byte[] header = in.readNBytes(256);
+                        if (header.length < 256) {
+                            return;
+                        }
+                        ByteBuffer hdr = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                        int size = hdr.getInt(48);
+                        long reqId = hdr.getLong(168);
+                        int op = hdr.getInt(176);
+                        if (op == OPERATION_CREATE_STREAM) {
+                            clientSocket.setSoLinger(true, 0);
+                            clientSocket.close();
+                            socket.close();
+                            return;
+                        }
+                        int bodyLen = size - 256;
+                        if (bodyLen > 0) {
+                            in.readNBytes(bodyLen);
+                        }
+                        ByteBuf replyBody = op == OPERATION_REGISTER
+                                ? registerBody(1)
+                                : AsyncIggyTcpClientTransientFailoverTest.singleNodeMetadata(port);
+                        byte[] replyBytes = new byte[replyBody.readableBytes()];
+                        replyBody.readBytes(replyBytes);
+                        replyBody.release();
+                        byte[] replyHeader = new byte[256];
+                        ByteBuffer reply = ByteBuffer.wrap(replyHeader).order(ByteOrder.LITTLE_ENDIAN);
+                        reply.putInt(48, 256 + replyBytes.length);
+                        reply.put(60, (byte) 8);
+                        reply.putLong(200, reqId);
+                        reply.putInt(208, op);
+                        reply.putInt(216, 0);
+                        out.write(replyHeader);
+                        out.write(replyBytes);
+                        out.flush();
+                    }
+                } catch (IOException ignored) {
+                    // Expected after socket close / reset.
+                }
+            });
+            AsyncIggyTcpClient client = AsyncIggyTcpClient.builder()
+                    .host(loopback.getHostAddress())
+                    .port(port)
+                    .credentials("iggy", "iggy")
+                    .requestTimeout(Duration.ofSeconds(1))
+                    .heartbeatInterval(Duration.ofHours(1))
+                    .shutdownQuietPeriod(Duration.ZERO)
+                    .build();
+            try {
+                client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.login().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                byte[] largePayload = new byte[16 * 1024 * 1024];
+                AsyncIggyTcpClientTransientFailoverTest.assertServerError(
+                        client.sendBinaryRequest(CREATE_STREAM_CODE, largePayload),
+                        IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode());
+                serverDone.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             } finally {
                 client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             }

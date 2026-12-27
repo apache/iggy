@@ -237,7 +237,15 @@ public final class ConsensusSession {
      * did. The caller signed out, so the lineage ends too.
      */
     public boolean resetIfCurrent(long clientLow, long clientHigh) {
-        return clearIdentityIfCurrent(clientLow, clientHigh, false, true);
+        return clearIdentityIfCurrent(clientLow, clientHigh, false, true, -1);
+    }
+
+    /**
+     * {@link #resetIfCurrent(long, long)}, ending the lineage only if {@code expectedLineage} is still current so a
+     * delayed logout reply cannot kill a newer login that already advanced the lineage.
+     */
+    boolean resetIfCurrent(long clientLow, long clientHigh, long expectedLineage) {
+        return clearIdentityIfCurrent(clientLow, clientHigh, false, true, expectedLineage);
     }
 
     /**
@@ -245,7 +253,7 @@ public final class ConsensusSession {
      * because that sign-in ended it as it began.
      */
     boolean resetForSignIn(long clientLow, long clientHigh) {
-        return clearIdentityIfCurrent(clientLow, clientHigh, false, false);
+        return clearIdentityIfCurrent(clientLow, clientHigh, false, false, -1);
     }
 
     /**
@@ -256,14 +264,15 @@ public final class ConsensusSession {
      * them.
      */
     public boolean replaceLostSession(long clientLow, long clientHigh) {
-        return clearIdentityIfCurrent(clientLow, clientHigh, true, false);
+        return clearIdentityIfCurrent(clientLow, clientHigh, true, false, -1);
     }
 
     /**
      * A lost session keeps the live lanes and the lineage, because the client recovers it. A logout ends both. The
      * logout that a sign-in sends first ends the lanes and keeps the lineage, because that sign-in ended it.
      */
-    private boolean clearIdentityIfCurrent(long clientLow, long clientHigh, boolean keepLiveLanes, boolean endLineage) {
+    private boolean clearIdentityIfCurrent(
+            long clientLow, long clientHigh, boolean keepLiveLanes, boolean endLineage, long expectedLineage) {
         ConsensusSession owner = owner();
         List<Ticket> ended;
         synchronized (owner) {
@@ -271,7 +280,7 @@ public final class ConsensusSession {
                 return false;
             }
             ended = owner.clearIdentity(keepLiveLanes);
-            if (endLineage) {
+            if (endLineage && (expectedLineage < 0 || owner.lineage == expectedLineage)) {
                 owner.lineage++;
             }
         }
@@ -823,6 +832,14 @@ public final class ConsensusSession {
             ticket.complete();
         } else {
             owner.changed();
+        }
+    }
+
+    /** Completes once the session state changes, or immediately if {@code lineage} already ended. */
+    public CompletableFuture<Void> lineageChanged(long lineage) {
+        ConsensusSession owner = owner();
+        synchronized (owner) {
+            return owner.lineage != lineage ? CompletableFuture.completedFuture(null) : owner.admissionChanged;
         }
     }
 

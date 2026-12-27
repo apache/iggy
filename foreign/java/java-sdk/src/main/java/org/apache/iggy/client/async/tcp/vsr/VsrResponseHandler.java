@@ -320,7 +320,7 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
             if (pending.keepsLineage) {
                 session.resetForSignIn(pending.identity.clientLow, pending.identity.clientHigh);
             } else {
-                session.resetIfCurrent(pending.identity.clientLow, pending.identity.clientHigh);
+                session.resetIfCurrent(pending.identity.clientLow, pending.identity.clientHigh, pending.logoutLineage);
             }
         }
     }
@@ -369,6 +369,7 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
         private volatile boolean failedByLink;
         private volatile boolean detachedSession;
         private volatile boolean keepsLineage;
+        private volatile long logoutLineage = -1;
         private byte[] cancellation;
         private boolean sent;
         private boolean abandoned;
@@ -429,6 +430,11 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
         /** Marks the logout that a sign-in sends first, so that its reply keeps the lineage that the sign-in began. */
         public void keepLineage() {
             keepsLineage = true;
+        }
+
+        /** Records the lineage in which a logout was sent so a late reply cannot end a newer login's lineage. */
+        public void logoutLineage(long lineage) {
+            logoutLineage = lineage;
         }
 
         /** Bounds the reply body, before the request is written, to what the request asked for. */

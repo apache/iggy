@@ -113,16 +113,17 @@ final class FetchMessages {
      * targets of its uncertain sections.
      */
     static RuntimeException completeAttempt(
-            VsrExchange exchange, ByteBuf response, Throwable error, boolean failedByLink) {
+            VsrExchange exchange, ByteBuf response, Throwable error, boolean failedByLink, boolean unsentWriteFailure) {
         AsyncTcpConnection.TransientFailoverState state = exchange.failoverState();
         if (state.ticket() == null || !state.ticket().commitsOnRead()) {
             return null;
         }
         IggyServerException refusal = AsyncTcpConnection.findServerError(error);
         if (error != null) {
-            if (!failedByLink
-                    && refusal != null
-                    && CommitErrorScope.REQUEST.provesNothingStored(refusal.getRawErrorCode())) {
+            if (unsentWriteFailure
+                    || (!failedByLink
+                            && refusal != null
+                            && CommitErrorScope.REQUEST.provesNothingStored(refusal.getRawErrorCode()))) {
                 state.ticket().settleSent(false);
                 return null;
             }

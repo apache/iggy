@@ -151,6 +151,7 @@ class PartitionRoutesTest {
                 view,
                 0,
                 false,
-                null);
+                null,
+                0L);
     }
 }

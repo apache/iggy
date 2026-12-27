@@ -30,6 +30,7 @@ import org.apache.iggy.system.OptionsScope;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * The login that registers a session again. A connection that binds the session of another connection holds
@@ -62,6 +63,18 @@ final class SessionLogin {
 
     synchronized long version() {
         return version;
+    }
+
+    synchronized boolean isPasswordLogin() {
+        return payload != null && commandCode == CommandCode.User.LOGIN.getValue();
+    }
+
+    synchronized Optional<String> username() {
+        if (!isPasswordLogin()) {
+            return Optional.empty();
+        }
+        ByteBuf current = Unpooled.wrappedBuffer(payload);
+        return readField(current);
     }
 
     synchronized Optional<AsyncTcpConnection.AuthenticationSnapshot> snapshot() {
@@ -150,6 +163,59 @@ final class SessionLogin {
                 .toString());
     }
 
+    /**
+     * Parses a committed password change or user rename request frame regardless of whether the session used a
+     * password or a personal access token.
+     */
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    static Optional<ParsedChange> parseChange(int requestCode, ByteBuf frame) {
+        boolean passwordChange = requestCode == CommandCode.User.CHANGE_PASSWORD.getValue();
+        if (!passwordChange && requestCode != CommandCode.System.UPDATE_RESOURCE.getValue()) {
+            return Optional.empty();
+        }
+        ByteBuf change = frame.slice(
+                frame.readerIndex() + VsrHeaders.HEADER_SIZE, frame.readableBytes() - VsrHeaders.HEADER_SIZE);
+        if (!passwordChange && (!change.isReadable() || change.readUnsignedByte() != OptionsScope.User.asCode())) {
+            return Optional.empty();
+        }
+        if (change.readableBytes() < 2) {
+            return Optional.empty();
+        }
+        int kind = change.readUnsignedByte();
+        int length = change.readUnsignedByte();
+        if (change.readableBytes() < length) {
+            return Optional.empty();
+        }
+        OptionalLong targetUserId = OptionalLong.empty();
+        Optional<String> targetUsername = Optional.empty();
+        if (kind == 1 && length == Integer.BYTES) {
+            targetUserId = OptionalLong.of(change.readUnsignedIntLE());
+        } else if (kind == 2 && length > 0) {
+            targetUsername = Optional.of(
+                    change.readCharSequence(length, StandardCharsets.UTF_8).toString());
+        } else {
+            return Optional.empty();
+        }
+        Optional<String> nextUsername = Optional.empty();
+        Optional<String> nextPassword = Optional.empty();
+        if (passwordChange) {
+            nextPassword = readField(change).flatMap(currentPassword -> readField(change));
+        } else {
+            nextUsername = UserPatchCredentials.patchedUsername(change);
+        }
+        if (nextUsername.isEmpty() && nextPassword.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new ParsedChange(targetUserId, targetUsername, nextUsername, nextPassword));
+    }
+
     /** A credential change that {@link #refresh} applied, with the username that the login had before it. */
     record Change(String previousUsername, Optional<String> username, Optional<String> password) {}
+
+    /** A parsed user password change or rename from a committed request frame. */
+    record ParsedChange(
+            OptionalLong targetUserId,
+            Optional<String> targetUsername,
+            Optional<String> username,
+            Optional<String> password) {}
 }

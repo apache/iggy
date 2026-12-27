@@ -56,7 +56,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
-import java.util.function.Supplier;
 
 /** The helpers of {@link PartitionReader} that hold no state. */
 final class ReaderSupport {
@@ -248,30 +247,6 @@ final class ReaderSupport {
     }
 
     /**
-     * Sends {@code write}. A refusal as not the owner is no leave either: the session can have changed after the write
-     * took its context, or a rebalance gave the partition to the member at an op that no reply of the client named. So
-     * after such a refusal, if {@code installed} gives the context of the owner that the server installed, and that
-     * context serves the incarnation of the write, the write goes once more with its owner and op. Otherwise the
-     * refusal stands.
-     */
-    static CompletableFuture<Void> ownedWrite(
-            ReaderTransport transport,
-            long partitionId,
-            BigInteger offset,
-            PartitionContext context,
-            OffsetWrite write,
-            Supplier<CompletableFuture<Optional<PartitionContext>>> installed) {
-        return write.write(transport, partitionId, offset, context)
-                .exceptionallyCompose(refusal -> notOwned(refusal)
-                        ? installed
-                                .get()
-                                .thenCompose(owner -> reowned(context, owner)
-                                        .map(fenced -> write.write(transport, partitionId, offset, fenced))
-                                        .orElseGet(() -> CompletableFuture.failedFuture(unwrap(refusal))))
-                        : CompletableFuture.failedFuture(unwrap(refusal)));
-    }
-
-    /**
      * The context of the owner that the server installed for the member on {@code partitionId}. One poll from the next
      * offset without a store, a context or a wait: the server serves owner generation 0 for the installed owner of the
      * member. The poll reads only the context of its reply, so a message that does not decode fails nothing. While
@@ -343,7 +318,7 @@ final class ReaderSupport {
      * The context of a write from {@code context} under {@code installed}, if that serves its incarnation. The client
      * sends a write without an incarnation with the incarnation of its route, so any incarnation serves it.
      */
-    private static Optional<PartitionContext> reowned(PartitionContext context, Optional<PartitionContext> installed) {
+    static Optional<PartitionContext> reowned(PartitionContext context, Optional<PartitionContext> installed) {
         return installed
                 .filter(owner -> context.incarnation().signum() == 0
                         || owner.incarnation().equals(context.incarnation()))
@@ -398,15 +373,12 @@ final class ReaderSupport {
         if (delivered == null || beforeLoss(partition, delivered)) {
             return false;
         }
-        return (partition.committed == null || partition.committed.compareTo(delivered.offset()) < 0)
-                && (partition.stored == null || partition.stored.offset().compareTo(delivered.offset()) < 0);
+        return partition.committed == null || partition.committed.compareTo(delivered.offset()) < 0;
     }
 
     /** Whether the counted position of {@code partition} is ahead of its last store, and its owner can store it. */
     static boolean storable(Partition partition) {
-        return partition.counted != null
-                && partition.counted != partition.stored
-                && !beforeLoss(partition, partition.counted);
+        return partition.hasPendingStore() && !beforeLoss(partition, partition.counted);
     }
 
     /** Drops {@code partition} from {@code left} once nothing of it waits for a store. */

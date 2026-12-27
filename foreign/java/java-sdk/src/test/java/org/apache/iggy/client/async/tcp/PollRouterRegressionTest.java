@@ -1,0 +1,888 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package org.apache.iggy.client.async.tcp;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.DefaultEventLoop;
+import io.netty.channel.EventLoop;
+import io.netty.channel.IoEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
+import io.netty.util.ResourceLeakDetector;
+import io.netty.util.concurrent.ScheduledFuture;
+import org.apache.iggy.client.ConnectionInfo;
+import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Request;
+import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Response;
+import org.apache.iggy.client.async.tcp.vsr.VsrFrameDecoder;
+import org.apache.iggy.client.async.tcp.vsr.VsrOperation;
+import org.apache.iggy.cluster.ClusterNodeStatus;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
+import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.identifier.StreamId;
+import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.Message;
+import org.apache.iggy.message.Partitioning;
+import org.apache.iggy.message.SendMessagesResponse;
+import org.apache.iggy.serde.BytesDeserializer;
+import org.apache.iggy.serde.CommandCode;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.BIND_SESSION_CODE;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_CLUSTER_METADATA_CODE;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_PARTITION_ROUTE_CODE;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_NON_REPLICATED;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_REGISTER;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.bindBody;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.clusterMetadata;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.pollRoute;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.registerBody;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.serve;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.singleNodeMetadata;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.threeNodeMetadata;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PollRouterRegressionTest {
+    private static final int OPERATION_SEND_MESSAGES = 160;
+    private static final Duration TIMEOUT = Duration.ofSeconds(5);
+
+    private static ResourceLeakDetector.Level leakDetection;
+
+    @BeforeAll
+    static void detectEveryLeak() {
+        leakDetection = ResourceLeakDetector.getLevel();
+        ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
+    }
+
+    @AfterAll
+    static void restoreLeakDetection() {
+        ResourceLeakDetector.setLevel(leakDetection);
+    }
+
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    @ParameterizedTest(name = "local route: {0}, after super.sendRouted: {1}")
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void shouldNotLeakLaneOrPendingOperationWhenRoutedSendCancelsDuringSendRouted(
+            boolean local, boolean pauseAfterSuper) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        String host = loopback.getHostAddress();
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+        CompletableFuture<Void> enteredSendRouted = new CompletableFuture<>();
+        CompletableFuture<Void> cancelDone = new CompletableFuture<>();
+        CompletableFuture<Void> secondWriteSeen = new CompletableFuture<>();
+        CompletableFuture<Void> holdSecondWriteReply = new CompletableFuture<>();
+        AtomicBoolean pauseNextSend = new AtomicBoolean();
+        AtomicBoolean holdCancelledWrite = new AtomicBoolean(true);
+        List<Request> writes = new CopyOnWriteArrayList<>();
+
+        try (ServerSocket coordinatorSocket = new ServerSocket(0, 4, loopback);
+                ServerSocket primarySocket = new ServerSocket(0, 4, loopback)) {
+            int coordinatorPort = coordinatorSocket.getLocalPort();
+            int primaryPort = local ? coordinatorPort : primarySocket.getLocalPort();
+
+            CompletableFuture<Void> coordinatorServed = serve(coordinatorSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(1));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    ByteBuf roster = local
+                            ? singleNodeMetadata(coordinatorPort)
+                            : clusterMetadata(coordinatorPort, primaryPort, coordinatorPort);
+                    return Response.success(OPERATION_NON_REPLICATED, roster);
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, primaryPort));
+                }
+                if (request.operation() == OPERATION_SEND_MESSAGES) {
+                    writes.add(request);
+                    if (writes.size() == 2 && holdCancelledWrite.get()) {
+                        secondWriteSeen.complete(null);
+                        holdSecondWriteReply.join();
+                    }
+                    return Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected coordinator request: " + request);
+            });
+
+            CompletableFuture<Void> primaryServed = local
+                    ? CompletableFuture.completedFuture(null)
+                    : serve(primarySocket, request -> {
+                        if (request.is(BIND_SESSION_CODE, OPERATION_NON_REPLICATED)) {
+                            return Response.success(OPERATION_NON_REPLICATED, bindBody(request));
+                        }
+                        if (request.operation() == OPERATION_SEND_MESSAGES) {
+                            writes.add(request);
+                            if (writes.size() == 2 && holdCancelledWrite.get()) {
+                                secondWriteSeen.complete(null);
+                                holdSecondWriteReply.join();
+                            }
+                            return Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER);
+                        }
+                        throw new IllegalStateException("Unexpected primary request: " + request);
+                    });
+
+            PausingConnection coordinator = new PausingConnection(
+                    host, coordinatorPort, group, pauseNextSend, pauseAfterSuper, enteredSendRouted, cancelDone);
+            PollRouter router = new PollRouter(
+                    () -> coordinator,
+                    endpoint -> new PausingConnection(
+                            endpoint.host(),
+                            endpoint.port(),
+                            group,
+                            pauseNextSend,
+                            pauseAfterSuper,
+                            enteredSendRouted,
+                            cancelDone),
+                    Duration.ofSeconds(2));
+            router.coordinatorEndpoint(() -> new ConnectionInfo(host, coordinatorPort));
+            MessagesTcpClient messages = new MessagesTcpClient(() -> coordinator, new ClientRoutingState(), router);
+            try {
+                coordinator.sessionOwner().configurePendingOperations(1, 1024 * 1024);
+                coordinator.connect().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                new UsersTcpClient(() -> coordinator, LoginRoutingHook.NONE)
+                        .login("iggy", "iggy")
+                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+                // Warm the route and data link so the second send uses the established link.
+                send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(writes).hasSize(1);
+
+                // Clear cached routes so the next send enters sendRouted on the Netty event loop thread.
+                router.clear();
+                pauseNextSend.set(true);
+                CompletableFuture<SendMessagesResponse> cancelled = send(messages);
+                enteredSendRouted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                if (pauseAfterSuper && !local) {
+                    secondWriteSeen.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                }
+                assertThat(cancelled.cancel(false)).isTrue();
+                cancelDone.complete(null);
+
+                if (pauseAfterSuper && !local) {
+                    // The frame was already written before cancel took effect, so it must be retained
+                    // (never completed while in flight) and freed cleanly by abandon.
+                    assertThat(send(messages))
+                            .failsWithin(TIMEOUT)
+                            .withThrowableThat()
+                            .havingRootCause()
+                            .isInstanceOfSatisfying(IggyOperationException.class, opError -> {
+                                assertThat(opError.getErrorCode()).isEqualTo(IggyErrorCode.LANE_BLOCKED);
+                                coordinator.sessionOwner().abandon(opError.getOperationId());
+                            });
+                    holdSecondWriteReply.complete(null);
+                    send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                } else {
+                    holdCancelledWrite.set(false);
+                    holdSecondWriteReply.complete(null);
+                    // With pendingOperations capacity 1, the second send also proves zero leaked pending operations.
+                    CompletableFuture<SendMessagesResponse> next = send(messages);
+                    try {
+                        next.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    } catch (ExecutionException blocked) {
+                        Throwable cause = PollRouter.unwrap(blocked.getCause());
+                        assertThat(cause).isInstanceOfSatisfying(IggyOperationException.class, opError -> {
+                            assertThat(opError.getErrorCode()).isEqualTo(IggyErrorCode.LANE_BLOCKED);
+                            coordinator.sessionOwner().abandon(opError.getOperationId());
+                        });
+                        send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    }
+                }
+            } finally {
+                cancelDone.complete(null);
+                holdSecondWriteReply.complete(null);
+                router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                coordinator.close().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            coordinatorServed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            primaryServed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } finally {
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldNotOpenOrphanConnectionWhenRemovedSlotEntersPrepareAfterClearSession() throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        CompletableFuture<Void> beforePrepare = new CompletableFuture<>();
+        CompletableFuture<Void> allowPrepare = new CompletableFuture<>();
+        AtomicBoolean pauseOnWatermark = new AtomicBoolean();
+        AtomicInteger opened = new AtomicInteger();
+        AtomicInteger closed = new AtomicInteger();
+        int coordinatorPort = 8091;
+        int peerPort = 8090;
+        String host = InetAddress.getLoopbackAddress().getHostAddress();
+        OfflineCoordinator coordinator = new OfflineCoordinator(group, timers, () -> {
+            if (pauseOnWatermark.compareAndSet(true, false)) {
+                beforePrepare.complete(null);
+                allowPrepare.join();
+            }
+        });
+        PollRouter router = new PollRouter(() -> coordinator, endpoint -> {
+            opened.incrementAndGet();
+            return new CountingDataLink(group, closed);
+        });
+        router.coordinatorEndpoint(() -> new ConnectionInfo(host, coordinatorPort));
+        try {
+            ByteBuf metadata = clusterMetadata(coordinatorPort, peerPort, coordinatorPort);
+            try {
+                router.observeTopology(BytesDeserializer.readClusterMetadata(metadata));
+            } finally {
+                metadata.release();
+            }
+            assertThat(timers.scheduled).hasSize(2);
+            Runnable peerMaintain = timers.scheduled.get(1);
+            pauseOnWatermark.set(true);
+            CompletableFuture<Void> maintainDone = CompletableFuture.runAsync(peerMaintain);
+            beforePrepare.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            allowPrepare.complete(null);
+            maintainDone.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            // A second clearSession cannot reach a connection opened in a removed slot.
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(opened.get() - closed.get())
+                    .as("open connections left behind after clearSession")
+                    .isZero();
+
+            // A closed router must also refuse new slots instead of opening links after disconnect/close.
+            router.markClosed();
+            assertThatThrownBy(() -> router.connectionFor(
+                            new ConnectionInfo(host, peerPort), System.nanoTime() + TIMEOUT.toNanos()))
+                    .isInstanceOf(org.apache.iggy.exception.IggyServerException.class)
+                    .satisfies(error -> assertThat(
+                                    ((org.apache.iggy.exception.IggyServerException) error).getRawErrorCode())
+                            .isEqualTo(AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED));
+            assertThat(opened.get() - closed.get()).isZero();
+        } finally {
+            allowPrepare.complete(null);
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldRetryUntilLeaderBecomesHealthyWhenNamespaceMissReturnsForStartingLeader() throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        int coordinatorPort = 8091;
+        int peerPort = 8090;
+        String host = InetAddress.getLoopbackAddress().getHostAddress();
+        AtomicInteger leaderStatus = new AtomicInteger(ClusterNodeStatus.Starting.asCode());
+        AtomicBoolean topicMissing = new AtomicBoolean(true);
+        AtomicInteger writes = new AtomicInteger();
+
+        AsyncTcpConnection coordinator = new OfflineCoordinator(group, timers, () -> {}) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int commandCode,
+                    ByteBuf payload,
+                    long sessionGeneration,
+                    long deadline,
+                    TransientFailoverState state) {
+                payload.release();
+                if (commandCode == GET_CLUSTER_METADATA_CODE) {
+                    return CompletableFuture.completedFuture(
+                            metadataWithLeaderStatus(coordinatorPort, peerPort, leaderStatus.get()));
+                }
+                if (commandCode == GET_PARTITION_ROUTE_CODE) {
+                    if (topicMissing.get()) {
+                        return CompletableFuture.failedFuture(IggyServerException.fromTcpResponse(
+                                IggyErrorCode.TOPIC_ID_NOT_FOUND.getCode(), new byte[0]));
+                    }
+                    return CompletableFuture.completedFuture(routeBody(1, 1, 0, 1));
+                }
+                if (commandCode == CommandCode.Messages.SEND.getValue()) {
+                    writes.incrementAndGet();
+                    return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected coordinator command: " + commandCode);
+            }
+        };
+        AsyncTcpConnection peer = new CountingDataLink(group, new AtomicInteger()) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int commandCode,
+                    ByteBuf payload,
+                    long sessionGeneration,
+                    long deadline,
+                    TransientFailoverState state) {
+                payload.release();
+                if (commandCode == CommandCode.System.BIND_SESSION.getValue()) {
+                    return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+                }
+                if (commandCode == GET_CLUSTER_METADATA_CODE) {
+                    return CompletableFuture.completedFuture(
+                            metadataWithLeaderStatus(coordinatorPort, peerPort, leaderStatus.get()));
+                }
+                if (commandCode == GET_PARTITION_ROUTE_CODE) {
+                    return CompletableFuture.failedFuture(IggyServerException.fromTcpResponse(
+                            IggyErrorCode.TOPIC_ID_NOT_FOUND.getCode(), new byte[0]));
+                }
+                if (commandCode == CommandCode.Messages.SEND.getValue()) {
+                    writes.incrementAndGet();
+                    return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected peer command: " + commandCode);
+            }
+        };
+        PollRouter router = new PollRouter(() -> coordinator, endpoint -> peer);
+        router.coordinatorEndpoint(() -> new ConnectionInfo(host, coordinatorPort));
+        MessagesTcpClient messages = new MessagesTcpClient(() -> coordinator, new ClientRoutingState(), router);
+        try {
+            CompletableFuture<SendMessagesResponse> sent = send(messages);
+            // Leader is still Starting, so TOPIC_ID_NOT_FOUND must not fail the send.
+            assertThat(sent).isNotDone();
+            assertThat(writes).hasValue(0);
+
+            leaderStatus.set(ClusterNodeStatus.Healthy.asCode());
+            topicMissing.set(false);
+            for (int step = 0; step < 5 && !sent.isDone(); step++) {
+                timers.runLast();
+            }
+
+            sent.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(writes).hasValue(1);
+        } finally {
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldRerouteBeforeDeadlineWhenOldPrimaryIsSilentAndNewPrimaryIsInCluster(boolean clearCache)
+            throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        String host = loopback.getHostAddress();
+        CompletableFuture<Void> silentWriteHeld = new CompletableFuture<>();
+        CompletableFuture<Void> silentWriteArrived = new CompletableFuture<>();
+        AtomicInteger routeView = new AtomicInteger(0);
+        AtomicInteger primaryPort = new AtomicInteger();
+        List<Request> oldPrimaryWrites = new CopyOnWriteArrayList<>();
+        List<Request> newPrimaryWrites = new CopyOnWriteArrayList<>();
+        AtomicInteger pings = new AtomicInteger();
+
+        try (ServerSocket coordinatorSocket = new ServerSocket(0, 4, loopback);
+                ServerSocket oldPrimarySocket = new ServerSocket(0, 4, loopback);
+                ServerSocket newPrimarySocket = new ServerSocket(0, 4, loopback)) {
+            int coordPort = coordinatorSocket.getLocalPort();
+            int oldPort = oldPrimarySocket.getLocalPort();
+            int newPort = newPrimarySocket.getLocalPort();
+            primaryPort.set(oldPort);
+
+            CompletableFuture<Void> coordServed = serve(coordinatorSocket, request -> {
+                if (request.operation() == VsrOperation.CREATE_PARTITIONS) {
+                    return Response.success(
+                            VsrOperation.CREATE_PARTITIONS, Unpooled.buffer().writeIntLE(0));
+                }
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(1));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED, threeNodeMetadata(coordPort, oldPort, newPort, coordPort));
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    ByteBuf route =
+                            pollRoute(request, 1, 1, primaryPort.get()).setIntLE(Long.BYTES * 2, routeView.get());
+                    return Response.success(OPERATION_NON_REPLICATED, route);
+                }
+                if (request.is(CommandCode.System.PING.getValue(), OPERATION_NON_REPLICATED)) {
+                    pings.incrementAndGet();
+                    return Response.success(OPERATION_NON_REPLICATED, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected coordinator request: " + request);
+            });
+            CompletableFuture<Void> oldServed = serve(oldPrimarySocket, request -> {
+                if (request.is(BIND_SESSION_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, bindBody(request));
+                }
+                if (request.is(CommandCode.System.PING.getValue(), OPERATION_NON_REPLICATED)) {
+                    pings.incrementAndGet();
+                    return Response.success(OPERATION_NON_REPLICATED, Unpooled.EMPTY_BUFFER);
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    ByteBuf route = pollRoute(request, 1, 1, oldPort).setIntLE(Long.BYTES * 2, 0);
+                    return Response.success(OPERATION_NON_REPLICATED, route);
+                }
+                if (request.operation() == OPERATION_SEND_MESSAGES) {
+                    oldPrimaryWrites.add(request);
+                    if (oldPrimaryWrites.size() == 2) {
+                        silentWriteArrived.complete(null);
+                        silentWriteHeld.join();
+                    }
+                    return Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected old primary request: " + request);
+            });
+            CompletableFuture<Void> newServed = serve(newPrimarySocket, request -> {
+                if (request.is(BIND_SESSION_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, bindBody(request));
+                }
+                if (request.is(CommandCode.System.PING.getValue(), OPERATION_NON_REPLICATED)) {
+                    pings.incrementAndGet();
+                    return Response.success(OPERATION_NON_REPLICATED, Unpooled.EMPTY_BUFFER);
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    ByteBuf route =
+                            pollRoute(request, 1, 1, primaryPort.get()).setIntLE(Long.BYTES * 2, routeView.get());
+                    return Response.success(OPERATION_NON_REPLICATED, route);
+                }
+                if (request.operation() == OPERATION_SEND_MESSAGES) {
+                    newPrimaryWrites.add(request);
+                    return Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected new primary request: " + request);
+            });
+
+            AsyncIggyTcpClient client = AsyncIggyTcpClient.builder()
+                    .host(host)
+                    .port(coordPort)
+                    .credentials("iggy", "iggy")
+                    .requestTimeout(Duration.ofSeconds(6))
+                    .heartbeatInterval(Duration.ofMillis(500))
+                    .build();
+            try {
+                client.connect().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                client.login().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+                // Warm the route to old primary (view 0).
+                client.messages()
+                        .sendMessages(
+                                StreamId.of(1L), TopicId.of(1L), Partitioning.partitionId(0L), List.of(Message.of("1")))
+                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(oldPrimaryWrites).hasSize(1);
+
+                // The old primary holds the second write while the cluster elects a new primary in view 1.
+                CompletableFuture<SendMessagesResponse> second = client.messages()
+                        .sendMessages(
+                                StreamId.of(1L),
+                                TopicId.of(1L),
+                                Partitioning.partitionId(0L),
+                                List.of(Message.of("2")));
+                silentWriteArrived.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                if (clearCache) {
+                    client.partitions()
+                            .createPartitions(StreamId.of(1L), TopicId.of(2L), 1L)
+                            .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                }
+                primaryPort.set(newPort);
+                routeView.set(1);
+
+                // Must discover the moved route after ~2 s and complete on the new primary before the 6 s deadline.
+                second.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(newPrimaryWrites).hasSize(1);
+                assertThat(newPrimaryWrites.get(0).requestId())
+                        .isEqualTo(oldPrimaryWrites.get(1).requestId());
+            } finally {
+                silentWriteHeld.complete(null);
+                client.close().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            coordServed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            oldServed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            newServed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldNotProbeAWriteThatStillWaitsForAdmission() throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        AtomicLong clock = new AtomicLong(1);
+        AtomicInteger lookups = new AtomicInteger();
+        CompletableFuture<ByteBuf> queued = new CompletableFuture<>();
+        AsyncTcpConnection coordinator = new OfflineCoordinator(group, timers, () -> {}) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int command, ByteBuf payload, long generation, long deadline, TransientFailoverState state) {
+                payload.release();
+                if (command == GET_CLUSTER_METADATA_CODE) {
+                    return CompletableFuture.completedFuture(clusterMetadata(8091, 8090, 8091));
+                }
+                lookups.incrementAndGet();
+                return CompletableFuture.completedFuture(routeBody(1, 1, 0, 1));
+            }
+        };
+        AsyncTcpConnection peer = new CountingDataLink(group, new AtomicInteger()) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int command, ByteBuf payload, long generation, long deadline, TransientFailoverState state) {
+                payload.release();
+                return command == CommandCode.Messages.SEND.getValue()
+                        ? queued
+                        : CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+            }
+        };
+        PollRouter router = new PollRouter(() -> coordinator, endpoint -> peer);
+        router.coordinatorEndpoint(
+                () -> new ConnectionInfo(InetAddress.getLoopbackAddress().getHostAddress(), 8091));
+        router.configureRouteWatch(Duration.ofSeconds(5), Duration.ofSeconds(2), clock::get);
+        try {
+            CompletableFuture<SendMessagesResponse> write =
+                    send(new MessagesTcpClient(() -> coordinator, new ClientRoutingState(), router));
+            assertThat(lookups).hasValue(1);
+            clock.addAndGet(Duration.ofSeconds(2).toNanos());
+            timers.probes.forEach(Runnable::run);
+            assertThat(lookups).hasValue(1);
+            queued.complete(Unpooled.EMPTY_BUFFER);
+            write.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } finally {
+            queued.cancel(false);
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldLookUpRouteAgainWhenCachedRouteIsIdleForFiveSeconds() throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        int coordinatorPort = 8091;
+        int peerPort = 8090;
+        String host = InetAddress.getLoopbackAddress().getHostAddress();
+        AtomicLong clock = new AtomicLong(1_000_000_000L);
+        AtomicInteger routeLookups = new AtomicInteger();
+        AtomicInteger writes = new AtomicInteger();
+
+        AsyncTcpConnection coordinator = new OfflineCoordinator(group, timers, () -> {}) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int commandCode,
+                    ByteBuf payload,
+                    long sessionGeneration,
+                    long deadline,
+                    TransientFailoverState state) {
+                payload.release();
+                if (commandCode == GET_CLUSTER_METADATA_CODE) {
+                    return CompletableFuture.completedFuture(
+                            clusterMetadata(coordinatorPort, peerPort, coordinatorPort));
+                }
+                if (commandCode == GET_PARTITION_ROUTE_CODE) {
+                    routeLookups.incrementAndGet();
+                    return CompletableFuture.completedFuture(routeBody(1, 1, 0, 1));
+                }
+                throw new IllegalStateException("Unexpected coordinator command: " + commandCode);
+            }
+        };
+        AsyncTcpConnection peer = new CountingDataLink(group, new AtomicInteger()) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int commandCode,
+                    ByteBuf payload,
+                    long sessionGeneration,
+                    long deadline,
+                    TransientFailoverState state) {
+                payload.release();
+                if (commandCode == CommandCode.System.BIND_SESSION.getValue()) {
+                    return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+                }
+                if (commandCode == CommandCode.Messages.SEND.getValue()) {
+                    writes.incrementAndGet();
+                    return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected peer command: " + commandCode);
+            }
+        };
+        PollRouter router = new PollRouter(() -> coordinator, endpoint -> peer);
+        router.coordinatorEndpoint(() -> new ConnectionInfo(host, coordinatorPort));
+        router.configureRouteWatch(Duration.ofSeconds(5), Duration.ofSeconds(2), clock::get);
+        MessagesTcpClient messages = new MessagesTcpClient(() -> coordinator, new ClientRoutingState(), router);
+        try {
+            // First send populates the cache.
+            send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(routeLookups).hasValue(1);
+
+            // 4 seconds later: still fresh, uses cache, and the reply refreshes primary liveness.
+            clock.addAndGet(Duration.ofSeconds(4).toNanos());
+            send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(routeLookups).hasValue(1);
+
+            // 4 more seconds after the last primary reply (8 s since lookup): still fresh due to reply!
+            clock.addAndGet(Duration.ofSeconds(4).toNanos());
+            send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(routeLookups).hasValue(1);
+
+            clock.addAndGet(Duration.ofSeconds(4).toNanos());
+            router.partitionCount(
+                            StreamId.of(1L),
+                            TopicId.of(2L),
+                            System.nanoTime() + TIMEOUT.toNanos(),
+                            new AsyncTcpConnection.TransientFailoverState())
+                    .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(routeLookups).hasValue(2);
+            clock.addAndGet(Duration.ofSeconds(1).toNanos());
+            send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(routeLookups).hasValue(3);
+            assertThat(writes).hasValue(4);
+        } finally {
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static ByteBuf metadataWithLeaderStatus(int leaderPort, int followerPort, int leaderStatusCode) {
+        String host = InetAddress.getLoopbackAddress().getHostAddress();
+        ByteBuf body = Unpooled.buffer();
+        writeString(body, "test-cluster");
+        body.writeIntLE(2);
+        writeNode(body, 0, "leader-node", host, leaderPort, true, leaderStatusCode);
+        writeNode(body, 1, "follower-node", host, followerPort, false, ClusterNodeStatus.Healthy.asCode());
+        return body;
+    }
+
+    private static void writeNode(
+            ByteBuf body, int replicaId, String name, String host, int port, boolean leader, int statusCode) {
+        body.writeByte(replicaId);
+        writeString(body, name);
+        writeString(body, host);
+        body.writeShortLE(port);
+        body.writeShortLE(0);
+        body.writeShortLE(0);
+        body.writeShortLE(0);
+        body.writeByte(leader ? 0 : 1);
+        body.writeByte(statusCode);
+    }
+
+    private static void writeString(ByteBuf body, String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        body.writeIntLE(bytes.length);
+        body.writeBytes(bytes);
+    }
+
+    private static ByteBuf routeBody(long incarnation, long watermark, int view, int primaryReplica) {
+        return Unpooled.buffer()
+                .writeLongLE(incarnation)
+                .writeLongLE(watermark)
+                .writeIntLE(view)
+                .writeIntLE(1)
+                .writeByte(primaryReplica);
+    }
+
+    private static CompletableFuture<SendMessagesResponse> send(MessagesTcpClient messages) {
+        return messages.sendMessages(
+                StreamId.of(1L), TopicId.of(1L), Partitioning.partitionId(0L), List.of(Message.of("m")));
+    }
+
+    private static final class PausingConnection extends AsyncTcpConnection {
+        private final AtomicBoolean pauseNextSend;
+        private final boolean pauseAfterSuper;
+        private final CompletableFuture<Void> enteredSendRouted;
+        private final CompletableFuture<Void> cancelDone;
+
+        PausingConnection(
+                String host,
+                int port,
+                IoEventLoopGroup group,
+                AtomicBoolean pauseNextSend,
+                boolean pauseAfterSuper,
+                CompletableFuture<Void> enteredSendRouted,
+                CompletableFuture<Void> cancelDone) {
+            super(
+                    host,
+                    port,
+                    false,
+                    Optional.empty(),
+                    TcpConnectionPoolConfig.builder().build(),
+                    Optional.of(group),
+                    1,
+                    Optional.empty(),
+                    Optional.empty(),
+                    Duration.ofSeconds(5),
+                    VsrFrameDecoder.DEFAULT_MAX_FRAME_SIZE,
+                    null,
+                    errorCode -> {},
+                    (source, cause) -> {});
+            this.pauseNextSend = pauseNextSend;
+            this.pauseAfterSuper = pauseAfterSuper;
+            this.enteredSendRouted = enteredSendRouted;
+            this.cancelDone = cancelDone;
+        }
+
+        @Override
+        CompletableFuture<ByteBuf> sendRouted(
+                int commandCode,
+                ByteBuf payload,
+                long requiredSessionGeneration,
+                long deadline,
+                TransientFailoverState failoverState) {
+            boolean shouldPause =
+                    commandCode == CommandCode.Messages.SEND.getValue() && pauseNextSend.compareAndSet(true, false);
+            if (shouldPause && !pauseAfterSuper) {
+                enteredSendRouted.complete(null);
+                cancelDone.join();
+            }
+            CompletableFuture<ByteBuf> exchange =
+                    super.sendRouted(commandCode, payload, requiredSessionGeneration, deadline, failoverState);
+            if (shouldPause && pauseAfterSuper) {
+                enteredSendRouted.complete(null);
+                cancelDone.join();
+            }
+            return exchange;
+        }
+    }
+
+    private static final class ManualTimers extends DefaultEventLoop {
+        private final List<Runnable> scheduled = new CopyOnWriteArrayList<>();
+        private final List<Runnable> probes = new CopyOnWriteArrayList<>();
+
+        void runLast() {
+            scheduled.get(scheduled.size() - 1).run();
+        }
+
+        @Override
+        public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            scheduled.add(command);
+            if (unit.toNanos(delay) == Duration.ofSeconds(2).toNanos()) {
+                probes.add(command);
+            }
+            return super.schedule(command, Duration.ofDays(1).toNanos(), TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private static class OfflineCoordinator extends AsyncTcpConnection {
+        private final EventLoop timers;
+        private final Runnable onWatermark;
+
+        OfflineCoordinator(IoEventLoopGroup group, EventLoop timers, Runnable onWatermark) {
+            super(
+                    InetAddress.getLoopbackAddress().getHostAddress(),
+                    8091,
+                    false,
+                    Optional.empty(),
+                    TcpConnectionPoolConfig.builder().build(),
+                    Optional.of(group),
+                    1,
+                    Optional.empty(),
+                    Optional.empty(),
+                    Duration.ofDays(1),
+                    VsrFrameDecoder.DEFAULT_MAX_FRAME_SIZE,
+                    null,
+                    errorCode -> {},
+                    (source, cause) -> {});
+            this.timers = timers;
+            this.onWatermark = onWatermark;
+        }
+
+        @Override
+        EventLoop eventLoop() {
+            return timers;
+        }
+
+        @Override
+        boolean isAuthenticated() {
+            return true;
+        }
+
+        @Override
+        boolean hasOpenChannel() {
+            return true;
+        }
+
+        @Override
+        long metadataWatermark() {
+            onWatermark.run();
+            return 1;
+        }
+
+        @Override
+        byte[] bindSecret(long clientLow, long clientHigh, long epoch) {
+            return new byte[32];
+        }
+
+        @Override
+        long[] sessionIdentity() {
+            return new long[] {1, 2, 3};
+        }
+    }
+
+    private static class CountingDataLink extends AsyncTcpConnection {
+        private final AtomicInteger closes;
+
+        CountingDataLink(IoEventLoopGroup group, AtomicInteger closes) {
+            super(
+                    InetAddress.getLoopbackAddress().getHostAddress(),
+                    8090,
+                    false,
+                    Optional.empty(),
+                    TcpConnectionPoolConfig.builder().build(),
+                    Optional.of(group),
+                    1,
+                    Optional.empty(),
+                    Optional.empty(),
+                    Duration.ofDays(1),
+                    VsrFrameDecoder.DEFAULT_MAX_FRAME_SIZE,
+                    null,
+                    errorCode -> {},
+                    (source, cause) -> {});
+            this.closes = closes;
+        }
+
+        @Override
+        public CompletableFuture<Void> connect() {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        boolean hasOpenChannel() {
+            return true;
+        }
+
+        @Override
+        CompletableFuture<ByteBuf> sendRouted(
+                int commandCode, ByteBuf payload, long sessionGeneration, long deadline, TransientFailoverState state) {
+            payload.release();
+            return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+        }
+
+        @Override
+        public CompletableFuture<Void> close() {
+            closes.incrementAndGet();
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+}

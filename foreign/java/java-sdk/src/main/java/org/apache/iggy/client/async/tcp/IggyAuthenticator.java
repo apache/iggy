@@ -20,20 +20,27 @@
 package org.apache.iggy.client.async.tcp;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.util.AttributeKey;
+import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
+import org.apache.iggy.exception.IggyConnectionException;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.serde.CommandCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 final class IggyAuthenticator {
+    private static final int STALE_CLIENT = 30;
+    private static final int UNAUTHENTICATED = 40;
     private static final Logger log = LoggerFactory.getLogger(IggyAuthenticator.class);
     private static final AttributeKey<Long> AUTH_GENERATION_KEY = AttributeKey.valueOf("AUTH_GENERATION");
 
@@ -115,16 +122,30 @@ final class IggyAuthenticator {
             return CompletableFuture.completedFuture(null);
         }
         if (connection.sessionOwner().signingIn()) {
+            if (state.isKeepingLineage() && !connection.consensusSession().isBound()) {
+                state.markLocalNoSession();
+            }
             return CompletableFuture.failedFuture(new IggyServerException(IggyErrorCode.UNAUTHENTICATED.getCode()));
         }
         if (!signInOwed.getAsBoolean()) {
+            if (state.isKeepingLineage() && !connection.consensusSession().isBound()) {
+                state.markLocalNoSession();
+            }
             return CompletableFuture.failedFuture(notSignedIn(connection));
         }
-        // Register binds the session before publishing the connection's authentication state.
-        return connection
-                .sessionOwner()
-                .awaitSession(state.lineage(), deadline, connection.eventLoop())
-                .thenRunAsync(() -> {}, connection.eventLoop());
+        // Wait for the shared session when unbound, then wait for this connection itself to become authenticated
+        // (or closed / lineage-ended) so a bound session on another connection never spins the event loop.
+        if (!connection.sessionOwner().isBound()) {
+            return connection
+                    .sessionOwner()
+                    .awaitSession(state.lineage(), deadline, connection.eventLoop())
+                    .thenComposeAsync(
+                            ignored -> connection.isAuthenticated()
+                                    ? CompletableFuture.completedFuture(null)
+                                    : connection.awaitAuthenticated(state.lineage(), deadline),
+                            connection.eventLoop());
+        }
+        return connection.awaitAuthenticated(state.lineage(), deadline);
     }
 
     static CompletableFuture<Void> authenticate(
@@ -132,8 +153,15 @@ final class IggyAuthenticator {
             Channel channel,
             long deadline,
             AsyncTcpConnection.TransientFailoverState state) {
+        if (state.isKeepingLineage() && !connection.consensusSession().isBound()) {
+            state.markLocalNoSession();
+            return CompletableFuture.failedFuture(notSignedIn(connection));
+        }
         var authentication = connection.authenticationSnapshot();
         if (authentication.isEmpty()) {
+            if (state.isKeepingLineage() && !connection.consensusSession().isBound()) {
+                state.markLocalNoSession();
+            }
             return CompletableFuture.failedFuture(notSignedIn(connection));
         }
         var snapshot = authentication.get();
@@ -141,7 +169,151 @@ final class IggyAuthenticator {
                 channel,
                 snapshot.payload(),
                 connection.authenticationGeneration(),
-                ignored -> connection.sendAuthenticationFrame(channel, snapshot, deadline, state));
+                ignored -> sendAuthenticationFrame(connection, channel, snapshot, deadline, state));
+    }
+
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    static CompletableFuture<ByteBuf> sendAuthenticationFrame(
+            AsyncTcpConnection connection,
+            Channel channel,
+            AsyncTcpConnection.AuthenticationSnapshot authentication,
+            long requestDeadlineNanos,
+            AsyncTcpConnection.TransientFailoverState callerState) {
+        ConsensusSession consensusSession = connection.consensusSession();
+        ByteBuf payload = authentication.payload();
+        if (consensusSession.isBound()) {
+            long[] identity = consensusSession.identity();
+            ByteBuf binding = connection.vsrEncoder().bindSession(channel.alloc());
+            CompletableFuture<ByteBuf> bindingFuture = new CompletableFuture<>();
+            AsyncTcpConnection.TransientFailoverState bindState = new AsyncTcpConnection.TransientFailoverState();
+            bindState.startIn(consensusSession);
+            connection.sendFrame(
+                    channel,
+                    binding,
+                    CommandCode.System.BIND_SESSION.getValue(),
+                    bindingFuture,
+                    bindingFuture,
+                    requestDeadlineNanos,
+                    bindState);
+            return bindingFuture
+                    .handle((response, error) -> {
+                        if (error == null) {
+                            payload.release();
+                            return CompletableFuture.completedFuture(response);
+                        }
+                        IggyServerException serverError = AsyncTcpConnection.findServerError(error);
+                        if (serverError != null) {
+                            // A stale client eviction drops the link and keeps the session, so the request
+                            // binds it again on a new link.
+                            if (serverError.getRawErrorCode() == STALE_CLIENT
+                                    && AsyncTcpConnection.lostLink(bindState, serverError)) {
+                                payload.release();
+                                return CompletableFuture.<ByteBuf>failedFuture(new IggyConnectionException(
+                                        "The server dropped the link during BindSession", serverError));
+                            }
+                            if (serverError.getRawErrorCode() == UNAUTHENTICATED
+                                    || serverError.getRawErrorCode() == STALE_CLIENT) {
+                                payload.release();
+                                if (callerState.signedOut() || bindState.signedOut()) {
+                                    return CompletableFuture.<ByteBuf>failedFuture(
+                                            callerState.signedOut()
+                                                    ? callerState.lineageEnded(error)
+                                                    : bindState.lineageEnded(error));
+                                }
+                                connection.resetRefusedSession(identity[0], identity[1], serverError.getRawErrorCode());
+                                if (callerState.isKeepingLineage()) {
+                                    callerState.markLocalNoSession();
+                                    return CompletableFuture.<ByteBuf>failedFuture(notSignedIn(connection));
+                                }
+                                return signInAfterRefusedBind(connection, channel, requestDeadlineNanos, callerState);
+                            }
+                        }
+                        payload.release();
+                        return CompletableFuture.<ByteBuf>failedFuture(error);
+                    })
+                    .thenCompose(Function.identity());
+        }
+        if (callerState.signedOut()) {
+            payload.release();
+            return CompletableFuture.failedFuture(callerState.lineageEnded(null));
+        }
+        if (callerState.isKeepingLineage()) {
+            payload.release();
+            callerState.markLocalNoSession();
+            return CompletableFuture.failedFuture(notSignedIn(connection));
+        }
+        long generation = consensusSession.owner().generation();
+        CompletableFuture<ByteBuf> loginFuture = new CompletableFuture<>();
+        AsyncTcpConnection.TransientFailoverState signInState = new AsyncTcpConnection.TransientFailoverState();
+        signInState.startIn(consensusSession);
+        connection.sendFrame(
+                channel,
+                payload,
+                authentication.commandCode(),
+                loginFuture,
+                loginFuture,
+                requestDeadlineNanos,
+                signInState);
+        return loginFuture.whenComplete((response, error) ->
+                connection.forgetRefusedSignIn(generation, authentication.version(), signInState, callerState, error));
+    }
+
+    /** Uses credentials after any change that committed while the refused bind awaited its reply. */
+    private static CompletableFuture<ByteBuf> signInAfterRefusedBind(
+            AsyncTcpConnection connection,
+            Channel channel,
+            long requestDeadlineNanos,
+            AsyncTcpConnection.TransientFailoverState callerState) {
+        if (callerState.signedOut()) {
+            return CompletableFuture.failedFuture(callerState.lineageEnded(null));
+        }
+        return connection
+                .authenticationSnapshot()
+                .map(current ->
+                        sendAuthenticationFrame(connection, channel, current, requestDeadlineNanos, callerState))
+                .orElseGet(() -> CompletableFuture.failedFuture(notSignedIn(connection)));
+    }
+
+    /** Logs out first because a bound connection would replay its original Register identity. */
+    static CompletableFuture<ByteBuf> logoutThenLogin(
+            AsyncTcpConnection connection, int commandCode, ByteBuf payload, long deadline) {
+        ConsensusSession consensusSession = connection.consensusSession();
+        // A sign-in ends the lineage once, as in Rust. The client already did it for a link that follows its session.
+        if (consensusSession.owner() == consensusSession) {
+            consensusSession.endLineage();
+        }
+        AsyncTcpConnection.TransientFailoverState signInState = new AsyncTcpConnection.TransientFailoverState();
+        signInState.startIn(consensusSession);
+        signInState.skipLogout();
+        if (!consensusSession.isBound() || !connection.isAuthenticated()) {
+            if (signInState.signedOut()) {
+                payload.release();
+                return CompletableFuture.failedFuture(signInState.lineageEnded(null));
+            }
+            return connection.send(commandCode, payload, deadline, signInState);
+        }
+        AsyncTcpConnection.TransientFailoverState logout = signInState.nextHistory();
+        logout.keepsLineage();
+        return connection
+                .send(CommandCode.User.LOGOUT.getValue(), Unpooled.EMPTY_BUFFER, deadline, logout)
+                .handle((logoutResponse, logoutError) -> {
+                    if (logoutError == null) {
+                        logoutResponse.release();
+                        return null;
+                    }
+                    if (!signInState.signedOut() && logout.isLocalNoSession()) {
+                        return null;
+                    }
+                    payload.release();
+                    throw new CompletionException(logoutError);
+                })
+                .thenCompose(ignored -> {
+                    if (signInState.signedOut()) {
+                        payload.release();
+                        return CompletableFuture.failedFuture(signInState.lineageEnded(null));
+                    }
+                    return connection.send(commandCode, payload, deadline, signInState);
+                });
     }
 
     /**

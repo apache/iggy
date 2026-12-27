@@ -78,22 +78,18 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.completeSeek;
 import static org.apache.iggy.client.async.reader.ReaderSupport.due;
 import static org.apache.iggy.client.async.reader.ReaderSupport.expected;
 import static org.apache.iggy.client.async.reader.ReaderSupport.failSeeks;
-import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext;
 import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsCheck;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsProbe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.nextAfter;
 import static org.apache.iggy.client.async.reader.ReaderSupport.noClosePoint;
-import static org.apache.iggy.client.async.reader.ReaderSupport.notOwned;
 import static org.apache.iggy.client.async.reader.ReaderSupport.outcome;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probed;
 import static org.apache.iggy.client.async.reader.ReaderSupport.releaseUnknown;
 import static org.apache.iggy.client.async.reader.ReaderSupport.remember;
-import static org.apache.iggy.client.async.reader.ReaderSupport.settle;
 import static org.apache.iggy.client.async.reader.ReaderSupport.skipPast;
-import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
 import static org.apache.iggy.client.async.reader.ReaderSupport.takeLookup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.targetsOf;
 import static org.apache.iggy.client.async.reader.ReaderSupport.transientRefusal;
@@ -128,9 +124,11 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  *       its partition until a {@link #seek} when the position came from an earlier read of a history that is gone.
  *       {@code TieredReadFailed} stops its partition until a {@link #seek} at the first refusal. A
  *       refusal that a quick retry does not change, such as {@code Unauthorized}, is retried after a wait that doubles
- *       each time, and after six in a row it stops its partition until a {@link #seek} with one error. A refusal
- *       because another member owns a partition is not a leave: the partition keeps its state, names owner generation
- *       0, and asks for its assignment. It reads again after a wait that doubles each time, and six such refusals in
+ *       each time, and after six in a row it stops its partition until a {@link #seek} with one error.
+ *       {@code Unauthenticated} (40) is an exception: while signed out, the partition retries at the flat retry
+ *       interval, reports once after six refusals in a row without stopping, and resumes after the next login. A
+ *       refusal because another member owns a partition is not a leave: the partition keeps its state, names owner
+ *       generation 0, and asks for its assignment. It reads again after a wait that doubles each time, and six such refusals in
  *       a row are reported once. After such a refusal of an offset write of a partition that stays assigned, the
  *       reader reads the partition once for the owner that the server installed. If that read serves the incarnation
  *       of the write, the write goes once more for that owner. The start of {@link #closeAsync()} ends that read for a
@@ -176,7 +174,7 @@ public final class PartitionReader implements AutoCloseable {
     private final CompletableFuture<Void> closeEnded = new CompletableFuture<>();
 
     // The generation of each assigned partition. The loop writes it, and an IggyConsumer reads it from any thread.
-    private final Map<Long, Long> assignedGenerations = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, PartitionDelivery> assignedGenerations = new ConcurrentHashMap<>();
 
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
@@ -210,9 +208,9 @@ public final class PartitionReader implements AutoCloseable {
     // The start joins before the first sync.
     private boolean joinedSinceSync = true;
     private long lastGeneration;
+    private long nextAssignmentEpoch;
     private Uncounted uncounted;
-    private CompletableFuture<Void> flushing;
-    private boolean flushAgain;
+    private final PartitionOffsetStore offsetStore;
     private ScheduledFuture<?> wake;
     private ScheduledFuture<?> interval;
     // The future of the first close call.
@@ -243,6 +241,21 @@ public final class PartitionReader implements AutoCloseable {
         this.loop.setRemoveOnCancelPolicy(true);
         this.untilClose = () -> closed == null;
         this.untilCloseBudget = () -> !closed.isCancelled() && System.nanoTime() - closeDeadline < 0;
+        this.offsetStore = new PartitionOffsetStore(
+                transport,
+                options,
+                autoCommit,
+                loop,
+                retryIntervalNanos,
+                partitions,
+                left,
+                untilClose,
+                untilCloseBudget,
+                partition -> {
+                    loseOwner(partition);
+                    refreshAt = System.nanoTime();
+                    pump();
+                });
     }
 
     /** Starts the builder of a reader that sends its requests through {@code transport}. */
@@ -280,7 +293,29 @@ public final class PartitionReader implements AutoCloseable {
 
     /** The generation of {@code partitionId}, or -1 outside the assignment. A seek and a return start a new one. */
     long partitionGeneration(long partitionId) {
-        return assignedGenerations.getOrDefault(partitionId, -1L);
+        PartitionDelivery delivery = assignedGenerations.get(partitionId);
+        return delivery == null ? -1L : delivery.generation;
+    }
+
+    /**
+     * Atomically checks that {@code partitionId} is still assigned in {@code generation} and records {@code checkpoint}
+     * as handed over so a concurrent revocation or membership loss applies the delivery before checking whether the
+     * partition is unsettled.
+     */
+    boolean claimDelivery(long partitionId, long generation, BigInteger offset, Checkpoint checkpoint) {
+        if (onRead) {
+            return true;
+        }
+        PartitionDelivery claimed = assignedGenerations.computeIfPresent(partitionId, (id, delivery) -> {
+            if (delivery.generation == generation) {
+                if (delivery.firstOffset == null) {
+                    delivery.firstOffset = offset;
+                }
+                delivery.lastDelivered = checkpoint;
+            }
+            return delivery;
+        });
+        return claimed != null && claimed.generation == generation;
     }
 
     /**
@@ -316,7 +351,6 @@ public final class PartitionReader implements AutoCloseable {
      */
     public CompletableFuture<Void> commit(Checkpoint checkpoint) {
         CompletableFuture<Void> result = new CompletableFuture<>();
-        BooleanSupplier retries = () -> !result.isCancelled() && untilClose.getAsBoolean();
         this.<CompletableFuture<Void>>call(() -> {
                     if (onRead) {
                         throw invalid("The server stores the offsets of a reader with OnRead");
@@ -325,16 +359,7 @@ public final class PartitionReader implements AutoCloseable {
                     if (partition == null) {
                         throw invalid("This reader does not read partition " + checkpoint.partitionId());
                     }
-                    if (!partition.delivered(checkpoint)
-                            || (partition.committed != null
-                                    && checkpoint.offset().compareTo(partition.committed) <= 0)) {
-                        return CompletableFuture.completedFuture(null);
-                    }
-                    long generation = partition.generation;
-                    PartitionContext context = storeContext(partition, checkpoint);
-                    return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
-                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
-                            .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
+                    return offsetStore.commit(partition, checkpoint, result);
                 })
                 .thenCompose(store -> store)
                 .whenComplete((ignored, error) -> complete(result, error));
@@ -536,6 +561,7 @@ public final class PartitionReader implements AutoCloseable {
         closed = result;
         cancel(wake);
         cancel(interval);
+        offsetStore.beginClose();
         IggyClientException closing = closedError();
         waiters.forEach(waiter -> waiter.future.completeExceptionally(closing));
         waiters.clear();
@@ -567,12 +593,7 @@ public final class PartitionReader implements AutoCloseable {
 
     /** With {@code Auto}, the final store of each partition. */
     private CompletableFuture<Void> flushThen() {
-        if (autoCommit.isEmpty()) {
-            return CompletableFuture.completedFuture(null);
-        }
-        CompletableFuture<Void> pending = flushing == null ? CompletableFuture.completedFuture(null) : flushing;
-        return pending.handle((ignored, error) -> null)
-                .thenComposeAsync(ignored -> storeCounted(untilCloseBudget), loop);
+        return offsetStore.flushThen();
     }
 
     /**
@@ -786,13 +807,15 @@ public final class PartitionReader implements AutoCloseable {
      * {@code OnRead} the writes of the seek moved the stored offset before an offset target.
      */
     private void move(Partition partition, PollingStrategy target) {
+        partition.assignmentEpoch = ++nextAssignmentEpoch;
         seekGenerations.put(partition.id, ++lastGeneration);
         queue.removeIf(entry -> entry.partition == partition.id);
         partition.generation = ++lastGeneration;
-        assignedGenerations.put(partition.id, partition.generation);
+        assignedGenerations.put(partition.id, new PartitionDelivery(partition.generation));
         partition.stopped = null;
         partition.retryAt = 0;
-        partition.lastingRefusals = 0;
+        partition.resetRefusals();
+        partition.signInError = null;
         partition.received = null;
         partition.baseline = null;
         partition.delivered = null;
@@ -831,9 +854,10 @@ public final class PartitionReader implements AutoCloseable {
         left.remove(id);
         Partition partition = new Partition(id);
         partition.generation = ++lastGeneration;
+        partition.assignmentEpoch = ++nextAssignmentEpoch;
         takeStart(partition);
         partitions.put(id, partition);
-        assignedGenerations.put(id, partition.generation);
+        assignedGenerations.put(id, new PartitionDelivery(partition.generation));
     }
 
     private void takeStart(Partition partition) {
@@ -1095,10 +1119,10 @@ public final class PartitionReader implements AutoCloseable {
                     if (current && error != null) {
                         refuse(Map.of(partition.id, generation), error);
                     } else if (current && found.messages().isEmpty()) {
-                        partition.lastingRefusals = 0;
+                        partition.resetRefusals();
                         partition.retryAt = System.nanoTime() + retryIntervalNanos;
                     } else if (current) {
-                        partition.lastingRefusals = 0;
+                        partition.resetRefusals();
                         partition.position = partition.owners.fence(probed(partition.position, found));
                         partition.fromRead = true;
                         partition.context = partition.owners.take(found.context());
@@ -1247,7 +1271,7 @@ public final class PartitionReader implements AutoCloseable {
                 refuseSection(partition, section.status(), now);
                 continue;
             }
-            partition.lastingRefusals = 0;
+            partition.resetRefusals();
             if (!commit && partition.gapFrom != null && ReaderSupport.unserved(section)) {
                 partition.retryAt = now + retryIntervalNanos;
                 continue;
@@ -1490,6 +1514,19 @@ public final class PartitionReader implements AutoCloseable {
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private void handleRefusal(Partition partition, int code, IggyServerException error, long now) {
+        if (code == IggyErrorCode.UNAUTHENTICATED.getCode()) {
+            partition.lastingRefusals = 0;
+            partition.retryAt = now + retryIntervalNanos;
+            if (++partition.signInRefusals == LASTING_REFUSALS_BEFORE_STOP) {
+                partition.signInRefusals = 0;
+                if (partition.signInError == null) {
+                    partition.signInError = new ReadException(OptionalLong.of(partition.id), error, Optional.empty());
+                    queue.addLast(new Entry(partition.id, partition.generation, null, partition.signInError));
+                }
+            }
+            return;
+        }
+        partition.signInRefusals = 0;
         if (code == IggyErrorCode.NOT_PRIMARY.getCode()) {
             // The groups name the old primary until the next lookup, so a read before it would go there again.
             partition.misrouted = true;
@@ -1504,7 +1541,7 @@ public final class PartitionReader implements AutoCloseable {
             int refusals = ++partition.lastingRefusals;
             partition.retryAt = now + backoff(refusals);
             if (refusals >= LASTING_REFUSALS_BEFORE_STOP) {
-                partition.lastingRefusals = 0;
+                partition.resetRefusals();
                 queue.addLast(new Entry(
                         partition.id,
                         partition.generation,
@@ -1626,16 +1663,28 @@ public final class PartitionReader implements AutoCloseable {
         left.clear();
         partitions.values().forEach(partition -> {
             loseOwner(partition);
+            partition.assignmentEpoch = ++nextAssignmentEpoch;
+            if (!onRead) {
+                applyRecordedDelivery(partition, assignedGenerations.remove(partition.id));
+            }
             partition.deliveredAtLoss = partition.delivered == null ? null : partition.delivered.offset();
-            partition.lastingRefusals = 0;
+            partition.resetRefusals();
             partition.retryAt = 0;
             if (!onRead) {
                 queue.removeIf(entry -> entry.partition == partition.id);
+                partition.signInError = null;
                 partition.generation = ++lastGeneration;
-                assignedGenerations.remove(partition.id);
                 partition.awaitGrant();
             }
         });
+    }
+
+    private static void applyRecordedDelivery(Partition partition, PartitionDelivery recorded) {
+        if (recorded != null
+                && recorded.lastDelivered != null
+                && partition.owners.named(recorded.lastDelivered.context())) {
+            partition.deliver(recorded.firstOffset, recorded.lastDelivered, recorded.generation);
+        }
     }
 
     /** The server installs the owner again under a higher generation, so the partition names owner generation 0. */
@@ -1652,7 +1701,7 @@ public final class PartitionReader implements AutoCloseable {
         for (Long id : List.copyOf(partitions.keySet())) {
             if (!next.contains(id)) {
                 Partition revoked = partitions.remove(id);
-                assignedGenerations.remove(id);
+                applyRecordedDelivery(revoked, assignedGenerations.remove(id));
                 failSeeks(revoked, invalid("Partition " + id + " left the assignment of this reader"));
                 if (!onRead) {
                     queue.removeIf(entry -> entry.partition == id);
@@ -1674,7 +1723,7 @@ public final class PartitionReader implements AutoCloseable {
                 changed = true;
             } else if (partition.ungranted) {
                 partition.ungranted = false;
-                assignedGenerations.put(id, partition.generation);
+                assignedGenerations.put(id, new PartitionDelivery(partition.generation));
             }
         }
         if (changed) {
@@ -1704,6 +1753,11 @@ public final class PartitionReader implements AutoCloseable {
             if (entry.error != null) {
                 if (!waiter.completeExceptionally(entry.error)) {
                     queue.addFirst(entry);
+                } else {
+                    Partition partition = partitions.get(entry.partition);
+                    if (partition != null && partition.signInError == entry.error) {
+                        partition.signInError = null;
+                    }
                 }
                 continue;
             }
@@ -1763,162 +1817,32 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     private void count(Partition partition, Checkpoint checkpoint, long messages, boolean endsBatch) {
-        if (autoCommit.isEmpty()) {
-            return;
-        }
-        boolean advances = partition.counted == null || checkpoint.offset().compareTo(partition.counted.offset()) > 0;
-        if (advances) {
-            partition.counted = checkpoint;
-        }
-        if (left.get(partition.id) == partition) {
-            // The handoff waits for this store, so it does not wait for the interval or the event of the policy. A
-            // flush in flight stores only the latest counted position after it.
-            if (advances) {
-                flush();
-            }
-            return;
-        }
-        partition.sinceStore += messages;
-        if (storeDue(autoCommit.get(), partition.sinceStore, endsBatch)) {
-            flush();
-        }
+        offsetStore.count(partition, checkpoint, messages, endsBatch);
     }
 
     /** Stores the counted positions once the store in flight ends. */
     private void flush() {
-        if (flushing != null) {
-            flushAgain = true;
-            return;
-        }
-        flushing = storeCounted(untilClose);
-        flushing.whenCompleteAsync(
-                (ignored, error) -> {
-                    flushing = null;
-                    if (error != null) {
-                        log.error(
-                                "Failed to store the counted offsets of a reader: {}",
-                                unwrap(error).getMessage());
-                    }
-                    if (flushAgain && closed == null) {
-                        flushAgain = false;
-                        flush();
-                    } else if (error != null && left.values().stream().anyMatch(ReaderSupport::storable)) {
-                        // The handoff waits for these stores, so they go again without waiting for the policy.
-                        loop.schedule(() -> run(this::flush), retryIntervalNanos, TimeUnit.NANOSECONDS);
-                    }
-                },
-                loop);
-    }
-
-    /** Stores the counted positions of the partitions that left, then of the assigned ones, one at a time. */
-    private CompletableFuture<Void> storeCounted(BooleanSupplier retries) {
-        List<Retired> stores = new ArrayList<>();
-        left.values().stream()
-                .filter(ReaderSupport::storable)
-                .forEach(partition -> stores.add(new Retired(partition, partition.counted)));
-        for (Partition partition : partitions.values()) {
-            if (partition.counted != null && partition.counted != partition.stored) {
-                stores.add(new Retired(partition, partition.counted));
-            }
-        }
-        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
-        List<Throwable> failures = new ArrayList<>();
-        for (Retired store : stores) {
-            Checkpoint checkpoint = store.checkpoint;
-            PartitionContext context = storeContext(store.partition, checkpoint);
-            long sinceStore = Optional.ofNullable(partitions.get(store.partition.id))
-                    .map(partition -> partition.sinceStore)
-                    .orElse(0L);
-            chain = chain.thenCompose(ignored -> owned(
-                            store.partition, checkpoint.offset(), context, ReaderTransport::store, retries)
-                    .exceptionallyCompose(error -> releaseUnknown(transport, error))
-                    .handleAsync(
-                            (stored, error) -> {
-                                if (error != null) {
-                                    if (notOwned(error)) {
-                                        // The server handed the partition over, so no later store of it can succeed.
-                                        left.remove(store.partition.id, store.partition);
-                                    }
-                                    failures.add(unwrap(error));
-                                    return null;
-                                }
-                                Partition partition = store.partition;
-                                if (assignedOrLeft(partition.id) == partition && partition.delivered(checkpoint)) {
-                                    partition.stored = checkpoint;
-                                    partition.sinceStore = Math.max(0, partition.sinceStore - sinceStore);
-                                    settle(left, partition);
-                                }
-                                return null;
-                            },
-                            loop));
-        }
-        return chain.thenCompose(ignored -> outcome(failures.isEmpty() ? null : failures.get(0)));
+        offsetStore.flush();
     }
 
     /** The context of an offset write of {@code partition} from {@code source}, as {@link PartitionOwners#write}. */
     private PartitionContext writeContext(Partition partition, PartitionContext source) {
-        return partition.owners.write(source, partition.context, transport.metadataWatermark());
-    }
-
-    private PartitionContext storeContext(Partition partition, Checkpoint checkpoint) {
-        return partitions.get(partition.id) == partition || !partition.owners.lost(partition.context)
-                ? writeContext(partition, checkpoint.context())
-                // Owner generation 0 could bind to a later owner of this member and move its offset back.
-                : checkpoint.context();
+        return offsetStore.writeContext(partition, source);
     }
 
     /** The partition of the assignment, or the one that left it and can still store, or null. */
     private Partition assignedOrLeft(long id) {
-        Partition partition = partitions.get(id);
-        return partition != null ? partition : left.get(id);
+        return offsetStore.assignedOrLeft(id);
     }
 
-    /** {@link ReaderSupport#ownedWrite} of {@code partition}, which reads its owner while {@code retries} holds. */
+    /** {@link PartitionOffsetStore#owned} of {@code partition}, which reads its owner while {@code retries} holds. */
     private CompletableFuture<Void> owned(
             Partition partition,
             BigInteger offset,
             PartitionContext context,
             ReaderSupport.OffsetWrite write,
             BooleanSupplier retries) {
-        return ReaderSupport.ownedWrite(
-                transport, partition.id, offset, context, write, () -> installedOwner(partition, retries));
-    }
-
-    /**
-     * The context of the owner that the server installed for {@code partition}, after a refusal of a write as not the
-     * owner. The reader takes the owner as lost, as after such a refusal of a read, and asks for its assignment. A
-     * partition that left the assignment keeps the refusal, and one that came back has a state of its own. So the
-     * context is empty for it, and once the reader stopped.
-     */
-    private CompletableFuture<Optional<PartitionContext>> installedOwner(Partition partition, BooleanSupplier retries) {
-        try {
-            return CompletableFuture.supplyAsync(
-                            () -> {
-                                boolean stayed = partitions.get(partition.id) == partition;
-                                if (stayed) {
-                                    loseOwner(partition);
-                                    refreshAt = System.nanoTime();
-                                    pump();
-                                }
-                                return stayed;
-                            },
-                            loop)
-                    .thenCompose(stayed -> stayed
-                            ? installedContext(transport, options, partition.id, loop, retryIntervalNanos, retries)
-                            : CompletableFuture.completedFuture(Optional.empty()));
-        } catch (RejectedExecutionException stopped) {
-            return CompletableFuture.completedFuture(Optional.empty());
-        }
-    }
-
-    private void recordCommit(Checkpoint checkpoint, long generation) {
-        Partition partition = assignedOrLeft(checkpoint.partitionId());
-        if (partition != null
-                && partition.generation == generation
-                && (partition.committed == null || checkpoint.offset().compareTo(partition.committed) > 0)) {
-            partition.committed = checkpoint.offset();
-            settle(left, partition);
-        }
+        return offsetStore.owned(partition, offset, context, write, retries);
     }
 
     private Partition delivering(Checkpoint checkpoint) {
@@ -1992,7 +1916,16 @@ public final class PartitionReader implements AutoCloseable {
 
     private record Uncounted(long partition, long generation, Checkpoint checkpoint, long messages) {}
 
-    private record Retired(Partition partition, Checkpoint checkpoint) {}
-
     record Lost(BigInteger from, PartitionContext context) {}
+
+    /** Per-partition generation and latest consumer handover, updated atomically inside {@link #assignedGenerations}. */
+    private static final class PartitionDelivery {
+        private final long generation;
+        private BigInteger firstOffset;
+        private Checkpoint lastDelivered;
+
+        PartitionDelivery(long generation) {
+            this.generation = generation;
+        }
+    }
 }

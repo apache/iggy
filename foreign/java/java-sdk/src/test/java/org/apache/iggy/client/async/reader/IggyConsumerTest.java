@@ -22,6 +22,7 @@ package org.apache.iggy.client.async.reader;
 import org.apache.iggy.client.async.reader.FakeTransport.Store;
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.exception.IggyClientException;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.AutoCommit;
@@ -41,7 +42,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
@@ -139,6 +142,113 @@ class IggyConsumerTest {
 
             assertThat(offset(resumed)).isZero();
             assertThat(offset(consumer.next())).isEqualTo(1);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepTheBatchWhenNextCompletesAsynchronously() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, auto(CommitAfter.DELIVERY));
+        try {
+            CompletableFuture<ReceivedMessage> pending = consumer.next();
+            FakeTransport.Read read = transport.nextRead();
+            assertThat(pending.completeAsync(() -> null, Runnable::run)).isSameAs(pending);
+            assertThat(pending).isCompletedWithValue(null);
+            read.answer(section(1, 0, 1));
+            await(() -> transport.reads.size() > 0);
+            assertThat(offset(consumer.next())).isZero();
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldStopAnIdleReadWhenNextCompletesAsynchronouslyWithAnError() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
+        try {
+            CompletableFuture<ReceivedMessage> pending = consumer.next();
+            FakeTransport.Read read = transport.nextRead();
+            IllegalStateException failure = new IllegalStateException();
+            pending.completeAsync(() -> {
+                throw failure;
+            });
+            assertThatThrownBy(() -> pending.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCause(failure);
+            read.reply().complete(List.of());
+            assertThat(transport.readsNothingFor(QUIET)).isTrue();
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepMessageForNextCallWhenNextEndsByOrTimeout() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, auto(CommitAfter.DELIVERY));
+        try {
+            for (long expected = 0; expected < 100; expected++) {
+                CompletableFuture<ReceivedMessage> pending = consumer.next();
+                FakeTransport.Read read = transport.nextRead();
+                long offset = expected;
+                CompletableFuture<Void> timeout =
+                        CompletableFuture.runAsync(() -> pending.completeExceptionally(new TimeoutException()));
+                read.answer(section(1, offset));
+                timeout.join();
+                ReceivedMessage delivered;
+                try {
+                    delivered = pending.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                } catch (ExecutionException timedOut) {
+                    assertThat(timedOut).hasCauseInstanceOf(TimeoutException.class);
+                    delivered = consumer.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                }
+                assertThat(delivered.checkpoint().offset().longValue())
+                        .as("message %d must not be lost when next() times out concurrently", expected)
+                        .isEqualTo(expected);
+            }
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldDeliverStoppedPartitionErrorToNextCallWhenNextEndsByOrTimeout() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT);
+        try {
+            FakeTransport.Read read = transport.nextRead();
+            CompletableFuture<ReceivedMessage> timedOut = consumer.next().orTimeout(20, TimeUnit.MILLISECONDS);
+            assertThatThrownBy(() -> timedOut.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(TimeoutException.class);
+
+            read.reply()
+                    .completeExceptionally(IggyServerException.fromTcpResponse(
+                            IggyErrorCode.INVALID_SIZE_BYTES.getCode(), new byte[0]));
+            // Wait until the reader has delivered the error to the consumer before calling next() again.
+            assertThat(transport.readsNothingFor(QUIET)).isTrue();
+            assertThatThrownBy(() -> consumer.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(ReadException.class);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldNotSendAnotherStoringReadWhenOnReadNextEndsByOrTimeout() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
+        try {
+            CompletableFuture<ReceivedMessage> timedOut = consumer.next().orTimeout(20, TimeUnit.MILLISECONDS);
+            FakeTransport.Read read = transport.nextRead();
+            assertThatThrownBy(() -> timedOut.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(TimeoutException.class);
+
+            read.reply().complete(List.of());
+            assertThat(transport.readsNothingFor(QUIET))
+                    .as("no further storing read should start after next() timed out")
+                    .isTrue();
         } finally {
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
