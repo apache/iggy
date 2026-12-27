@@ -383,6 +383,33 @@ impl Streams {
         self.read(|state| state.lifecycle_blocks(stream_id, topic_id))
     }
 
+    /// Whether a delete of the consumer group itself still waits for fences.
+    /// A pending delete of its topic or stream does not count.
+    pub fn group_deletion_pending(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        group_id: &WireIdentifier,
+    ) -> bool {
+        self.read(|state| {
+            let stream_id = state.resolve_stream_id(stream_id)?;
+            let topic_id = state.resolve_topic_id(stream_id, topic_id)?;
+            let topic = state.items.get(stream_id)?.topics.get(topic_id)?;
+            let group_id = topic.resolve_group_id(group_id)?;
+            let deleted = state
+                .lifecycle_blockers(stream_id, Some(topic_id))
+                .any(|intent| {
+                    matches!(
+                        intent.action,
+                        LifecycleAction::DeleteConsumerGroup { group_id: deleted }
+                            if u64::from(deleted) == group_id
+                    )
+                });
+            Some(deleted)
+        })
+        .unwrap_or(false)
+    }
+
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only the operations named here change a stream or a topic that a pending \
@@ -1906,6 +1933,36 @@ mod tests {
                 .copied()
                 .collect::<Vec<_>>()),
             vec![1]
+        );
+    }
+
+    #[test]
+    fn given_a_pending_delete_when_asked_for_a_group_should_tell_only_the_deletion_of_that_group() {
+        let streams = pending_owned_group_deletion(INTENT_OP - 1);
+        let zero = WireIdentifier::numeric(0);
+        let pending = |group: &WireIdentifier| streams.group_deletion_pending(&zero, &zero, group);
+
+        assert!(pending(&WireIdentifier::named("group").unwrap()));
+        assert!(pending(&zero));
+        assert!(!pending(&WireIdentifier::named("another-group").unwrap()));
+
+        let taken_over = apply(
+            &streams,
+            Operation::DeleteTopic,
+            &DeleteTopicRequest {
+                stream_id: zero.clone(),
+                topic_id: zero.clone(),
+            },
+            ApplyContext {
+                metadata_op: INTENT_OP + 1,
+                ..context()
+            },
+        );
+        assert_eq!(taken_over.code, 0);
+        assert!(streams.lifecycle_pending(INTENT_OP + 1));
+        assert!(
+            !pending(&zero),
+            "the offsets of the group go with the topic, whose delete does not count"
         );
     }
 
