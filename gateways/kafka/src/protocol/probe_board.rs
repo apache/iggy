@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::futures::Notified;
@@ -423,11 +423,7 @@ impl Topic {
     /// The end of each partition that a record wait saw within [`SEEN_TTL`] before `now`.
     fn seen_ends(&self, now: Instant) -> Vec<SeenEnd> {
         let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let ends = seen
-            .values()
-            .filter(|&&(_, at)| now.saturating_duration_since(at) < SEEN_TTL)
-            .map(|&(end, _)| end)
-            .collect();
+        let ends = fresh_ends(&seen, now);
         drop(seen);
         ends
     }
@@ -612,6 +608,14 @@ impl ProbeBoard {
     }
 }
 
+/// Each end in `seen` within [`SEEN_TTL`] before `now`.
+fn fresh_ends(seen: &HashMap<u32, (SeenEnd, Instant)>, now: Instant) -> Vec<SeenEnd> {
+    seen.values()
+        .filter(|&&(_, at)| now.saturating_duration_since(at) < SEEN_TTL)
+        .map(|&(end, _)| end)
+        .collect()
+}
+
 /// The end of `partition` in `seen` within [`SEEN_TTL`] before `now`, and when it expires.
 fn fresh_end(
     seen: &HashMap<u32, (SeenEnd, Instant)>,
@@ -631,6 +635,26 @@ pub struct WaitGuard {
     wake: Arc<Notify>,
 }
 
+/// What the record waits of a topic cover and saw, locked for one look. See
+/// [`WaitGuard::covered`].
+struct Coverage<'a> {
+    covers: MutexGuard<'a, HashMap<u32, (u64, u64)>>,
+    seen: MutexGuard<'a, HashMap<u32, (SeenEnd, Instant)>>,
+    now: Instant,
+}
+
+impl Coverage<'_> {
+    fn covers(&self, from: &WaitFrom) -> bool {
+        let waited = self
+            .covers
+            .get(&from.partition)
+            .is_some_and(|&(start, _)| start <= from.offset);
+        waited
+            || fresh_end(&self.seen, from.partition, self.now)
+                .is_some_and(|(end, _)| from.behind(&end))
+    }
+}
+
 impl WaitGuard {
     /// Where the Fetch waits on each partition.
     #[must_use]
@@ -644,7 +668,10 @@ impl WaitGuard {
     /// in its history. See [`TopicWatch::cover`].
     #[must_use]
     pub fn covered(&self) -> bool {
-        self.covering(self.partitions.iter())
+        let coverage = self.coverage(Instant::now());
+        let covered = self.partitions.iter().all(|from| coverage.covers(from));
+        drop(coverage);
+        covered
     }
 
     /// [`Self::covered`] for `partition` alone. `false` for a partition that this wait does not
@@ -655,12 +682,27 @@ impl WaitGuard {
             .partitions
             .iter()
             .find(|from| from.partition == partition);
-        from.is_some() && self.covering(from.into_iter())
+        from.is_some_and(|from| self.coverage(Instant::now()).covers(from))
     }
 
-    /// Whether the Fetch learns of the next record of each partition of `waits` with no probe.
-    fn covering<'w>(&self, mut waits: impl Iterator<Item = &'w WaitFrom>) -> bool {
-        let now = Instant::now();
+    /// The ends that record waits saw on the topic (see [`ProbeBoard::seen`]), and the partitions
+    /// of this wait that are not [`Self::covered`], both from one look at `now`. So an end that
+    /// leaves a partition out of the second is always in the first.
+    #[must_use]
+    pub fn seen_and_uncovered(&self, now: Instant) -> (Vec<SeenEnd>, Vec<u32>) {
+        let coverage = self.coverage(now);
+        let seen = fresh_ends(&coverage.seen, now);
+        let uncovered = self
+            .partitions
+            .iter()
+            .filter(|from| !coverage.covers(from))
+            .map(|from| from.partition)
+            .collect();
+        drop(coverage);
+        (seen, uncovered)
+    }
+
+    fn coverage(&self, now: Instant) -> Coverage<'_> {
         let covers = self
             .topic
             .covers
@@ -671,16 +713,7 @@ impl WaitGuard {
             .seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let covered = waits.all(|from| {
-            let waited = covers
-                .get(&from.partition)
-                .is_some_and(|&(start, _)| start <= from.offset);
-            waited
-                || fresh_end(&seen, from.partition, now).is_some_and(|(end, _)| from.behind(&end))
-        });
-        drop(seen);
-        drop(covers);
-        covered
+        Coverage { covers, seen, now }
     }
 
     /// Whether a record wait saw records of `partition` past the offset of this wait there, in its
