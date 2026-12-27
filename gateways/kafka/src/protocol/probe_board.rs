@@ -794,10 +794,11 @@ impl Drop for WaitGuard {
                 continue;
             };
             if let Some(waiters) = offsets.get_mut(&from.offset) {
-                if let Some(at) = waiters
-                    .iter()
-                    .position(|waiter| Arc::ptr_eq(&waiter.wake, &self.wake))
-                {
+                // A Fetch that moves to a new history of the partition waits in both for a moment,
+                // with one wake.
+                if let Some(at) = waiters.iter().position(|waiter| {
+                    waiter.incarnation == from.incarnation && Arc::ptr_eq(&waiter.wake, &self.wake)
+                }) {
                     let _: Waiter = waiters.swap_remove(at);
                 }
                 if waiters.is_empty() {
@@ -1857,6 +1858,29 @@ mod tests {
             !woken(&new),
             "a record of the old history wakes no Fetch of the new one"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_fetch_that_moves_to_a_new_history_should_keep_its_wait_there() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let other = board.wait_on("a", vec![from(0, 0)], &wake(), None);
+        let moves = wake();
+        let old = board.wait_on("a", vec![from(0, 0)], &moves, None);
+        let recreated = WaitFrom {
+            incarnation: 2,
+            ..from(0, 0)
+        };
+        let _new = board.wait_on("a", vec![recreated], &moves, None);
+        // The end of the first wait puts the newest one in its place, before the old one.
+        drop(other);
+        drop(old);
+
+        watch.observe(&[SeenEnd {
+            incarnation: 2,
+            ..seen(0, 1)
+        }]);
+        assert!(woken(&moves), "it waits on in the new history");
     }
 
     #[tokio::test(start_paused = true)]
