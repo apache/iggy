@@ -117,7 +117,9 @@ Each worker flushes when it reaches `batch_size` or `batch_length`, or when `lin
 
 A flush can also combine adjacent sends with the same stream, topic and partitioning. `batch_size` does not limit this step, which also happens with `batch_size = 0`.
 
-The producer measures sizes before encryption, so encrypted requests can be larger.
+Both batching steps keep sends separate if their combined origin timestamps span more than `u32::MAX` microseconds (about 72 minutes).
+
+The producer measures sizes before encryption. When setting `batch_size`, leave room below the server's request size limit for framing and encryption, and over HTTP also for JSON and base64 encoding. On TCP, QUIC and WebSocket, the client also rejects a request with `InvalidSizeBytes` if its header and body together exceed `max_pending_operation_bytes` (64 MiB by default).
 
 A full worker queue can delay a send regardless of `failure_mode`. A send larger than the entire byte budget fails in every mode. Values of `max_buffer_size` or `max_in_flight` above `tokio::sync::Semaphore::MAX_PERMITS` cause a panic when the dispatcher is created.
 
@@ -137,7 +139,11 @@ On binary transports, the worker replays a write with an unknown outcome under i
 
 For `geo` topics, origin recovery with `[geo] recover_unproven` can restore a batch that was refused with `FreeSpaceReserveReached` as well as its retry, which leaves duplicates.
 
-`error_callback` receives the messages of each write that the producer stops retrying. One failed request can trigger several calls in submission order. Each call groups consecutive messages with the same partitioning override. The default callback logs the failure and drops the messages. Messages reported with `OperationUncertain`, or with `TransientNotCommitted` over HTTP, may already be committed, so resending them can create duplicates.
+`error_callback` receives the messages of each write that the producer stops retrying. The default callback logs the failure and drops the messages.
+
+When a merged write fails as a single request, the producer reports unconfirmed messages in submission order. Each call groups consecutive messages with the same partitioning override. If a partition disappears and the producer reroutes the sends independently, callbacks can arrive out of order.
+
+Messages reported with `OperationUncertain`, or with `TransientNotCommitted` over HTTP, may already be committed, so resending them can create duplicates.
 
 #### Shutdown
 

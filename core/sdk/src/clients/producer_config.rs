@@ -187,8 +187,13 @@ pub struct BackgroundConfig {
     /// - WebSocket: `websocket.max_frame_size`, 16 MiB by default
     /// - HTTP: `http.max_request_size`, 2 MB by default
     ///
-    /// The producer measures sizes before encryption and before the base64 encoding of HTTP, so
-    /// requests can be larger.
+    /// On TCP, QUIC and WebSocket, each request must also fit the client's
+    /// `max_pending_operation_bytes` budget (64 MiB by default). The client rejects a request
+    /// larger than this budget with `InvalidSizeBytes` before sending it.
+    ///
+    /// Leave room below the applicable limits for request framing and encryption. The producer
+    /// measures sizes before encryption. HTTP also adds JSON and base64 overhead.
+    ///
     /// [`max_buffer_size`](Self::max_buffer_size) independently limits the total buffered and
     /// in-flight bytes across all workers.
     #[builder(default = MIB)]

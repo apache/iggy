@@ -18,9 +18,11 @@
 use crate::clients::producer::ProducerCoreBackend;
 use crate::clients::producer_config::{BackgroundConfig, BackpressureMode};
 use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
-use crate::clients::producer_sharding::{Destination, Shard, ShardMessage, ShardMessageWithPermit};
+use crate::clients::producer_sharding::{
+    Destination, MeasuredMessage, Shard, ShardMessage, ShardMessageWithPermit,
+};
 use futures::FutureExt;
-use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
+use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning};
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -483,13 +485,13 @@ impl ProducerDispatcher {
             return Err(IggyError::ProducerClosed);
         }
 
-        let shard_message = ShardMessage {
+        let measured = MeasuredMessage::new(ShardMessage {
             stream,
             topic,
             messages,
             partitioning,
-        };
-        let batch_bytes = shard_message.get_size_bytes();
+        });
+        let batch_bytes = measured.size_bytes();
 
         if self.config.max_buffer_size != 0 && batch_bytes > self.config.max_buffer_size {
             return Err(IggyError::BackgroundSendBufferOverflow);
@@ -534,7 +536,7 @@ impl ProducerDispatcher {
 
         let shard_ix = self.config.sharding.pick_shard(
             self.shards.len(),
-            &shard_message.messages,
+            measured.messages(),
             &topic_order.stream,
             &topic_order.topic,
         );
@@ -546,7 +548,7 @@ impl ProducerDispatcher {
         shard
             .send(ShardMessageWithPermit::in_order_of(
                 topic_order,
-                shard_message,
+                measured,
                 bytes_permit,
             ))
             .await
@@ -605,6 +607,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    use iggy_common::Sizeable;
     use tokio::time::sleep;
 
     use crate::clients::producer::{MockProducerCoreBackend, no_confirmations};

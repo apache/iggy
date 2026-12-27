@@ -131,6 +131,13 @@ pub struct ShardMessage {
 
 impl Sizeable for ShardMessage {
     fn get_size_bytes(&self) -> IggyByteSize {
+        self.size_bytes_visiting(|_| ())
+    }
+}
+
+impl ShardMessage {
+    /// Calls `visit` for each message, so a caller can measure more in the same pass.
+    fn size_bytes_visiting(&self, mut visit: impl FnMut(&IggyMessage)) -> IggyByteSize {
         let mut total = IggyByteSize::new(0);
         total += self.stream.get_size_bytes();
         total += self.topic.get_size_bytes();
@@ -138,6 +145,7 @@ impl Sizeable for ShardMessage {
             total += partitioning.get_size_bytes();
         }
         for message in &self.messages {
+            visit(message);
             total += message.get_size_bytes();
         }
         total
@@ -187,15 +195,14 @@ struct RequestExtent {
 impl RequestExtent {
     fn of(batch: &ShardMessage) -> Self {
         // These bounds keep an empty batch from changing the combined timestamp range.
-        let (earliest_timestamp, latest_timestamp) = batch
-            .messages
-            .iter()
-            .map(|message| message.header.origin_timestamp)
-            .fold((u64::MAX, 0), |(earliest, latest), timestamp| {
-                (earliest.min(timestamp), latest.max(timestamp))
-            });
+        let mut earliest_timestamp = u64::MAX;
+        let mut latest_timestamp = 0;
+        let size_bytes = batch.size_bytes_visiting(|message| {
+            earliest_timestamp = earliest_timestamp.min(message.header.origin_timestamp);
+            latest_timestamp = latest_timestamp.max(message.header.origin_timestamp);
+        });
         Self {
-            size_bytes: batch.get_size_bytes().as_bytes_u64(),
+            size_bytes: size_bytes.as_bytes_u64(),
             earliest_timestamp,
             latest_timestamp,
         }
@@ -215,6 +222,28 @@ impl RequestExtent {
         (joined.size_bytes <= size_bytes_max.min(u64::from(u32::MAX))
             && timestamp_span <= MAX_TIMESTAMP_DELTA_MICROS)
             .then_some(joined)
+    }
+}
+
+/// A [`ShardMessage`] with the extent measured from it. The private fields keep the two in step
+/// until the batch is queued.
+pub(crate) struct MeasuredMessage {
+    message: ShardMessage,
+    extent: RequestExtent,
+}
+
+impl MeasuredMessage {
+    pub(crate) fn new(message: ShardMessage) -> Self {
+        let extent = RequestExtent::of(&message);
+        Self { message, extent }
+    }
+
+    pub(crate) fn size_bytes(&self) -> IggyByteSize {
+        self.extent.size_bytes.into()
+    }
+
+    pub(crate) fn messages(&self) -> &[IggyMessage] {
+        &self.message.messages
     }
 }
 
@@ -254,18 +283,18 @@ impl ShardMessageWithPermit {
             Arc::clone(&msg.stream),
             Arc::clone(&msg.topic),
         ));
-        Self::in_order_of(topic_order, msg, bytes_permit)
+        Self::in_order_of(topic_order, MeasuredMessage::new(msg), bytes_permit)
     }
 
     /// [`Self::new`] for a batch that keeps its order with the batches of `topic_order`.
     pub(crate) fn in_order_of(
         topic_order: Arc<Destination>,
-        msg: ShardMessage,
+        measured: MeasuredMessage,
         bytes_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
-        let extent = RequestExtent::of(&msg);
+        let MeasuredMessage { message, extent } = measured;
         Self {
-            inner: msg,
+            inner: message,
             topic_order,
             transforms: None,
             reroutes: 0,
@@ -501,7 +530,7 @@ mod tests {
     use super::*;
     use crate::clients::producer::{MockProducerCoreBackend, no_confirmations};
     use bytes::Bytes;
-    use iggy_common::IggyDuration;
+    use iggy_common::{IGGY_MESSAGE_HEADER_SIZE, IggyDuration};
     use std::time::Duration;
     use tokio::time::sleep;
 
@@ -543,6 +572,60 @@ mod tests {
             .await
             .unwrap();
         ShardMessageWithPermit::new(message, Some(permit))
+    }
+
+    #[test]
+    fn test_measured_message_counts_metadata_and_messages() {
+        let header = u64::try_from(IGGY_MESSAGE_HEADER_SIZE).unwrap();
+        // An identifier and a partitioning have a kind and a length byte before the value.
+        let numeric_identifier = 2 + 4;
+        let without_override = 2 * numeric_identifier + (header + 10) + (header + 5);
+
+        for (partitioning, override_size) in [
+            (None, 0),
+            (Some(Partitioning::messages_key_str("key").unwrap()), 2 + 3),
+        ] {
+            let measured = MeasuredMessage::new(ShardMessage {
+                stream: dummy_identifier(),
+                topic: dummy_identifier(),
+                messages: vec![dummy_message(10), dummy_message(5)],
+                partitioning: partitioning.map(Arc::new),
+            });
+            assert_eq!(
+                measured.size_bytes().as_bytes_u64(),
+                without_override + override_size
+            );
+        }
+    }
+
+    #[test]
+    fn test_request_extent_covers_unordered_timestamps_and_ignores_empty_batches() {
+        let mut batch = dummy_batch(dummy_message(1));
+        batch.messages = [20, 10, 30]
+            .map(|timestamp| {
+                let mut message = dummy_message(1);
+                message.header.origin_timestamp = timestamp;
+                message
+            })
+            .into();
+        let extent = RequestExtent::of(&batch);
+        assert_eq!(
+            (extent.earliest_timestamp, extent.latest_timestamp),
+            (10, 30)
+        );
+
+        batch.messages.clear();
+        let empty = RequestExtent::of(&batch);
+        for joined in [
+            extent.joined(empty, u64::MAX),
+            empty.joined(extent, u64::MAX),
+        ] {
+            let joined = joined.unwrap();
+            assert_eq!(
+                (joined.earliest_timestamp, joined.latest_timestamp),
+                (10, 30)
+            );
+        }
     }
 
     #[tokio::test]

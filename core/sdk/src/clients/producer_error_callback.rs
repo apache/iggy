@@ -37,12 +37,17 @@ use tracing::error;
 ///
 /// # Merged requests
 ///
-/// A single failed request can trigger multiple calls in submission order. Each call contains
-/// a consecutive group of unconfirmed messages with the same partitioning override.
+/// When a merged write ends with [`PartitionSendError::Failed`](super::producer::PartitionSendError::Failed),
+/// the producer reports unconfirmed messages in submission order. Each callback receives
+/// one consecutive group of messages with the same partitioning override.
 ///
 /// For example, if a request containing keys `A`, `B`, `A` fails with all messages unconfirmed,
 /// the producer invokes the callback three times in that order. Only the first call includes any
 /// [`confirmations`](Self::committed) for earlier chunks.
+///
+/// After [`PartitionSendError::Missing`](super::producer::PartitionSendError::Missing), the producer
+/// can reroute the sends independently. A later send can fail while an earlier send is still
+/// waiting for a new target, so callbacks can arrive out of submission order.
 ///
 /// # Uncertain outcomes
 ///

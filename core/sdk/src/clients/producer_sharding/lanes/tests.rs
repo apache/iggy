@@ -29,7 +29,7 @@ use crate::clients::producer::{
 use crate::clients::producer_config::BackgroundConfig;
 use crate::clients::producer_error_callback::ErrorCtx;
 use crate::clients::producer_sharding::{
-    Destination, QUEUE_CAPACITY, Shard, ShardMessage, ShardMessageWithPermit,
+    Destination, MeasuredMessage, QUEUE_CAPACITY, Shard, ShardMessage, ShardMessageWithPermit,
 };
 use bytes::Bytes;
 use iggy_common::{
@@ -1223,7 +1223,7 @@ async fn given_a_refusal_after_the_retries_ended_when_later_batches_come_should_
         shard
             .send(ShardMessageWithPermit::in_order_of(
                 Arc::clone(order),
-                batch,
+                MeasuredMessage::new(batch),
                 None,
             ))
             .await
@@ -1475,7 +1475,7 @@ async fn given_two_names_of_one_topic_when_the_first_batch_is_unanswered_should_
         shard
             .send(ShardMessageWithPermit::in_order_of(
                 Arc::clone(&topic),
-                batch,
+                MeasuredMessage::new(batch),
                 None,
             ))
             .await

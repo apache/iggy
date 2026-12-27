@@ -697,22 +697,30 @@ async fn given_a_partitioner_that_fails_when_a_worker_targets_a_batch_should_rep
 }
 
 #[tokio::test]
-async fn given_an_http_client_when_a_worker_asks_for_an_explicit_target_should_name_the_partition()
-{
+async fn given_an_http_client_when_targeting_an_explicit_partition_should_require_exactly_four_bytes()
+ {
     let client = HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap();
     let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
 
-    let target = producer
-        .core
-        .target_partition(
-            producer.stream(),
-            producer.topic(),
-            &[],
-            Some(Arc::new(Partitioning::partition_id(3))),
-        )
-        .await;
+    for (length, expected) in [
+        (3, SendTarget::Unknown),
+        (4, SendTarget::Partition(3)),
+        (5, SendTarget::Unknown),
+    ] {
+        let mut partitioning = Partitioning::partition_id(3);
+        partitioning.value.resize(length, 0);
+        let target = producer
+            .core
+            .target_partition(
+                producer.stream(),
+                producer.topic(),
+                &[],
+                Some(Arc::new(partitioning)),
+            )
+            .await;
 
-    assert_eq!(target.unwrap(), SendTarget::Partition(3));
+        assert_eq!(target.unwrap(), expected, "partition ID length {length}");
+    }
 }
 
 #[tokio::test]
