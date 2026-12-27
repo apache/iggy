@@ -733,7 +733,7 @@ impl LongTermMerges {
     }
 
     /// Forget what this view learned and cancel the merge in flight.
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Self {
             jobs: self.jobs,
             ..Self::default()

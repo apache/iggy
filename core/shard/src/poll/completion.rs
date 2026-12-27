@@ -321,6 +321,7 @@ impl PollCompletionSender {
                 namespace: self.namespace,
                 result,
                 target: self.target,
+                detached: true,
                 #[cfg(feature = "poll-diagnostics")]
                 queued_at: Some(std::time::Instant::now()),
             }),

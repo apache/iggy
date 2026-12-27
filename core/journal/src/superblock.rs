@@ -45,10 +45,11 @@ use std::hash::Hasher;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use compio::io::AsyncReadAtExt;
 use server_common::fatal::NoteDescriptorExhaustion;
 
-use crate::prepare_journal::{TmpFileGuard, sweep_tmp_files};
+use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage};
+use crate::temporary_files::{TmpFileGuard, sweep_tmp_files};
 use futures::lock::Mutex;
 use std::sync::Arc;
 use twox_hash::XxHash3_64;
@@ -219,7 +220,11 @@ impl PingPongSuperblock {
         dir: impl Into<PathBuf>,
     ) -> io::Result<(Self, SuperblockContents)> {
         let dir = dir.into();
-        sweep_tmp_files(&[FILE_A, FILE_B].map(|name| dir.join(format!("{name}.tmp")))).await;
+        sweep_tmp_files(
+            &DiskStorage::default(),
+            &[FILE_A, FILE_B].map(|name| dir.join(format!("{name}.tmp"))),
+        )
+        .await;
         let slot_a = read_slot(&dir.join(FILE_A)).await?;
         let slot_b = read_slot(&dir.join(FILE_B)).await?;
         let seq_a = sequence_of(&slot_a);
@@ -544,15 +549,15 @@ async fn atomic_replace(
     bytes: Vec<u8>,
     gate: &Arc<Mutex<()>>,
 ) -> io::Result<()> {
+    let storage = DiskStorage::default();
     let (mut tmp, guard) =
-        TmpFileGuard::create(&dir.join(format!("{file_name}.tmp")), gate).await?;
+        TmpFileGuard::create(&storage, &dir.join(format!("{file_name}.tmp")), gate).await?;
     let final_path = dir.join(file_name);
 
     let prepared = async {
-        let (result, _buf) = tmp.write_all_at(bytes, 0).await.into();
-        result?;
-        tmp.sync_all().await?;
-        compio::fs::rename(guard.path(), &final_path).await
+        tmp.write(0, bytes).await?;
+        tmp.sync().await?;
+        storage.rename(guard.path(), &final_path).await
     }
     .await;
     if let Err(error) = prepared {
@@ -561,11 +566,7 @@ async fn atomic_replace(
     }
     guard.defuse();
 
-    let dir_file = compio::fs::File::open(dir)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening directory {}", dir.display()))?;
-    dir_file.sync_all().await?;
-    Ok(())
+    storage.sync_directory(dir).await
 }
 
 #[cfg(test)]

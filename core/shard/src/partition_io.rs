@@ -704,7 +704,19 @@ where
             self.partition_io.release(token.slot);
         }
         match step {
-            partitions::PartitionIoStep::WireActions(actions) => {
+            partitions::PartitionIoStep::WireActions(mut actions) => {
+                actions.retain(|action| {
+                    if !matches!(action, VsrAction::SendCommitReply { .. }) {
+                        return true;
+                    }
+                    crate::commit_batch::queue_commit_reply(
+                        &self.reply_outbox,
+                        partition.consensus(),
+                        action,
+                        self.node_handoff_state().partition_reply_flags(partition),
+                    );
+                    false
+                });
                 crate::dispatch_partition_wire_actions_batched::<B, _, MJ, _>(
                     partition.consensus(),
                     partition,

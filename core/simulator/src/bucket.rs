@@ -759,7 +759,7 @@ mod tests {
             .claim
             .expect("transferred claim")
             .node;
-        sim.replica_crash(0);
+        wait(sim, |sim| sim.is_crashed(0));
         successor
     }
 

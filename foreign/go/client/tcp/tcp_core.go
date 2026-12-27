@@ -96,6 +96,9 @@ type config struct {
 	maxPendingOperations int
 	maxPendingBytes      int
 	heartbeatInterval    time.Duration
+	// silenceTimeout is how long a link that the heartbeat pings may hear
+	// nothing from its peer before the heartbeat closes it.
+	silenceTimeout time.Duration
 }
 
 func defaultTcpClientConfig() config {
@@ -110,6 +113,7 @@ func defaultTcpClientConfig() config {
 		maxPendingOperations: DefaultMaxPendingOperations,
 		maxPendingBytes:      DefaultMaxPendingOperationBytes,
 		heartbeatInterval:    5 * time.Second,
+		silenceTimeout:       linkSilenceTimeout,
 	}
 }
 

@@ -42,6 +42,7 @@
 //! the local disk, and it stops while the store does not answer.
 
 use crate::fresh_writes::micros;
+use crate::poll::ConsumerAttachment;
 use crate::rewrite_pacing::{backlog_delay, backlog_refuses};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, RestorableMetadataStm, Sender};
@@ -84,6 +85,7 @@ enum BacklogPace {
 struct HeldSend {
     request: Message<RoutedRequestHeader>,
     reply: SubmitReply,
+    attachment: Option<ConsumerAttachment>,
     /// The bus's monotonic clock before which it does not leave, for the
     /// backlog of its partition.
     due_at: Option<u64>,
@@ -207,10 +209,13 @@ where
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
     ) {
         match self.backlog_pace(request.header()) {
             BacklogPace::Now => self.submit_direct_send(request, reply).await,
-            BacklogPace::Until(due_at) => self.hold_send_until(request, reply, Some(due_at)),
+            BacklogPace::Until(due_at) => {
+                self.hold_send_until(request, reply, attachment, Some(due_at));
+            }
             BacklogPace::Refused => {
                 let _: bool = Self::answer_partition_submit_deny(
                     request.header(),
@@ -306,13 +311,29 @@ where
                     }
                     next
                 };
-                let Some(HeldSend { request, reply, .. }) = next else {
+                let Some(HeldSend {
+                    request,
+                    reply,
+                    attachment,
+                    ..
+                }) = next
+                else {
                     break;
                 };
+                if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                    self.metrics.record_fresh_send_denied();
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    if matches!(error, IggyError::TransientNotAccepted) {
+                        self.deny_held_sends(namespace);
+                        break;
+                    }
+                    continue;
+                }
                 if route == SendRoute::Place {
                     // The sends behind a refused one would commit ahead of
                     // its resend.
-                    if self.offer_routed_fresh_send(request, reply) {
+                    if self.offer_routed_fresh_send(request, reply, attachment) {
                         self.deny_held_sends(namespace);
                         break;
                     }
@@ -332,7 +353,12 @@ where
 {
     /// Keep `request` until the sends of its partition on the other way
     /// are done, and the backlog of its partition lets it go on.
-    pub(crate) fn hold_send(&self, request: Message<RoutedRequestHeader>, reply: SubmitReply) {
+    pub(crate) fn hold_send(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
+    ) {
         let due_at = match self.backlog_pace(request.header()) {
             BacklogPace::Refused => {
                 let _: bool = Self::answer_partition_submit_deny(
@@ -345,7 +371,7 @@ where
             BacklogPace::Until(due_at) => Some(due_at),
             BacklogPace::Now => None,
         };
-        self.hold_send_until(request, reply, due_at);
+        self.hold_send_until(request, reply, attachment, due_at);
     }
 
     /// How the long-term backlog of the partition of `request` lets it go
@@ -386,6 +412,7 @@ where
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
         due_at: Option<u64>,
     ) {
         let namespace = IggyNamespace::from_raw(request.header().group);
@@ -418,6 +445,7 @@ where
         sends.sends.push_back(HeldSend {
             request,
             reply,
+            attachment,
             due_at,
         });
         routes

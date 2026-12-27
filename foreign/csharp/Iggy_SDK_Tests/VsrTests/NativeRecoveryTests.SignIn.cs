@@ -238,6 +238,8 @@ public sealed partial class NativeRecoveryTests
         // A lost link ends the roster read only at its 30 s deadline.
         using var cluster = new RecoveryCluster(TimeSpan.FromSeconds(45));
         using var client = await cluster.ConnectAsync();
+        // The first session binds its second node in the background, and that bind must not count as one of the recovery.
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
         const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
         var malformed = failure == "malformed roster";
         var corrupt = malformed;
@@ -363,6 +365,8 @@ public sealed partial class NativeRecoveryTests
     {
         using var cluster = new RecoveryCluster(TimeSpan.FromSeconds(45));
         using var client = await cluster.ConnectAsync();
+        // The first session binds its second node in the background, and that bind must not count as one of the attempt.
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
         var roster = Signal();
         var release = Signal();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cluster.Token);
