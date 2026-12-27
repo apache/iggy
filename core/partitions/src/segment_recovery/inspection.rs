@@ -241,7 +241,9 @@ pub async fn inspect_segments(
         overlay: Some((storage, Path::new(&directory))),
     };
     let evidence = WalRecoveryEvidence::read_for(load.identity, None, 0).await?;
-    let plan = plan_segments(config, namespace, files, &load, &evidence, None).await?;
+    let plan =
+        plan_segments::<ReadOnlyStorage>(config, namespace, files, &load, &evidence, None, None)
+            .await?;
     inspect_plan(&load, files, &evidence, plan).await
 }
 
@@ -284,14 +286,16 @@ pub async fn inspect_wal_segments(
         max_size: runtime.effective_segment_size(),
         overlay: Some((storage, Path::new(&directory))),
     };
-    let checkpoint_seal = super::checkpoint_seal_for_repair(
+    let mut plan = plan_segments(
+        config,
+        namespace,
+        files,
         &load,
         &evidence,
         Some(wal),
-        replicated_prepares.is_some(),
-    );
-    let mut plan =
-        plan_segments(config, namespace, files, &load, &evidence, checkpoint_seal).await?;
+        replicated_prepares,
+    )
+    .await?;
     let roll = plan_active_tail(
         &load,
         &evidence.live,
@@ -447,6 +451,7 @@ async fn inspect_plan(
 ) -> Result<SegmentInspection, SegmentInspectionError> {
     let SegmentPlan {
         planned,
+        first_start,
         stems_without_log,
         swept,
         trimmed,
@@ -456,7 +461,7 @@ async fn inspect_plan(
     let mut inspection = SegmentInspection {
         remote_segments: tiered,
         missing_chain: files == SegmentFiles::TieredLogs && evidence.chain.is_none(),
-        first_start: planned.first().map(|plan| plan.segment.start_offset),
+        first_start,
         first_gap_start: planned.first().and_then(|plan| plan.gap_start),
         stems_without_log,
         repairs: swept

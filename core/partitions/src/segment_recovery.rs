@@ -518,7 +518,13 @@ pub enum PartitionRecoveryRefusal {
         /// The durable trim point.
         trim_point: u64,
     },
-    /// The chain names a live segment missing from the recovery plan.
+    /// The chain names a sealed segment missing from the recovery plan before the first trim.
+    #[error("no segment found for live seal at {start_offset} before the first trim")]
+    MissingSealedSegment {
+        /// The missing segment's start offset.
+        start_offset: u64,
+    },
+    /// A live segment above the durable trim point is missing from the recovery plan.
     #[error("no live segment found at {start_offset} after trim point {trim_point}")]
     MissingUntrimmedSegment {
         /// The missing segment's start offset.
@@ -817,6 +823,8 @@ pub struct RecoveredSegment {
 
 /// Every segment boot recovered for one partition, and the chain beside them.
 pub struct RecoveredLog {
+    /// The local or remote front, including an empty front boot must plant for WAL replay.
+    pub first_start: Option<u64>,
     /// The recovered segments, in offset order.
     pub segments: Vec<RecoveredSegment>,
     /// The partition's `remote.chain`, `None` when it keeps none.
@@ -1110,19 +1118,23 @@ async fn load_segments(
         max_size: segment_size,
         overlay: None,
     };
-    let checkpoint_seal = checkpoint_seal_for_repair(
-        &load,
-        &evidence,
-        wal.as_deref(),
-        replicated_prepares.is_some(),
-    );
     let SegmentPlan {
         mut planned,
+        first_start,
         stems_without_log,
         trimmed,
         mut scratch,
         ..
-    } = plan_segments(config, namespace, files, &load, &evidence, checkpoint_seal).await?;
+    } = plan_segments(
+        config,
+        namespace,
+        files,
+        &load,
+        &evidence,
+        wal.as_deref(),
+        replicated_prepares,
+    )
+    .await?;
     let roll = plan_active_tail(
         &load,
         &evidence.live,
@@ -1145,6 +1157,7 @@ async fn load_segments(
     sweep_trimmed_local_segments(&load, &trimmed).await;
 
     Ok(RecoveredLog {
+        first_start,
         segments,
         chain: evidence.chain,
         stems_without_log,

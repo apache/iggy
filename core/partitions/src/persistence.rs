@@ -1135,11 +1135,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         }
     }
 
-    pub(crate) fn has_committed_segment_successor(&self, through_op: u64) -> bool {
+    pub(crate) fn committed_segment_successor(&self, through_op: u64) -> Option<SegmentPosition> {
         self.journal
             .borrow()
             .as_ref()
-            .is_some_and(|logs| logs.data.committed_segment_successor(through_op).is_some())
+            .and_then(|logs| logs.data.committed_segment_successor(through_op))
     }
 
     pub(crate) async fn roll_sealed_checkpoint<F>(

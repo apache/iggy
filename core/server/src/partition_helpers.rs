@@ -1381,13 +1381,19 @@ async fn check_loaded_history(
     } else {
         false
     };
-    // Before the prepare WAL opens and recreates the `.log` its frontier ends
-    // in: the refusal holds only while no `.log` stands in the directory, and
-    // the store may extend a local log backwards but never stands in for one.
+    // Check before writable WAL recovery can republish a lost public log.
+    // An exact local expiry can account for a crash after the WAL swept its empty successor.
     if keeps_chain(load.topic_runtime.topic)
         && !first_initialization
         && !unbuilt_learner
         && holds_neither_chain_nor_log(partitions_config, namespace).await?
+        && !WalRecoveryEvidence::has_expired_wal_tail(
+            partition_dir,
+            namespace,
+            load.partition_metadata.created_revision,
+        )
+        .await
+        .map_err(|source| prepare_wal_error(partition_dir, namespace, wal_directory, source))?
     {
         let local = LocalFront {
             front: None,
@@ -1720,10 +1726,7 @@ async fn recover_loaded_log(
     let lost_chain =
         (keeps_chain(runtime_options.topic) && recovered.chain.is_none() && history_published)
             .then(|| LostChain {
-                front: recovered
-                    .segments
-                    .first()
-                    .map(|recovered| recovered.segment.start_offset),
+                front: recovered.first_start,
                 stems_without_log: recovered.stems_without_log.clone(),
                 watermark: partition_metadata.delete_watermark(),
                 checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
@@ -1971,7 +1974,7 @@ pub const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
 
 /// What a load knows of a tiered partition that found no chain file.
 struct LostChain {
-    /// The first offset of the first `.log` segment loading found.
+    /// First recovered segment offset, including a verified front planted for WAL replay.
     front: Option<u64>,
     stems_without_log: Vec<u64>,
     watermark: Option<u64>,

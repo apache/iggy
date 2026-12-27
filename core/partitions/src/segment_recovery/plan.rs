@@ -17,25 +17,27 @@
 
 //! Recovery layout shared by writable boot and stopped-disk inspection.
 
-use super::trimmed::{
-    verify_live_plan, verify_trimmed_front, verify_trimmed_prefix, verify_trimmed_records,
-};
+use super::trimmed::{verify_trimmed_front, verify_trimmed_prefix, verify_trimmed_records};
 use super::{
     PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
     ScanScratch, SegmentFiles, SweptDirectory, WalRecoveryEvidence, ensure_contiguous_chain,
     file_len, plan_local_segment, sweep_scratch_files_and_collect_offsets, tiered_prefix,
 };
-use crate::PartitionsConfig;
-use crate::segment_chain::{Chain, SegmentRecord};
+use crate::segment_chain::{Chain, ChainRecord, SegmentRecord};
+use crate::{PartitionPersistence, PartitionsConfig};
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyByteSize, IggyError};
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::partition_journal::SegmentPosition;
 use journal::read_only_storage::ReadOnlyStorage;
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(super) struct SegmentPlan {
     pub(super) planned: Vec<PlannedSegment>,
+    pub(super) first_start: Option<u64>,
     pub(super) stems_without_log: Vec<u64>,
     pub(super) swept: Vec<PathBuf>,
     pub(super) trimmed: Vec<u64>,
@@ -43,15 +45,18 @@ pub(super) struct SegmentPlan {
     pub(super) scratch: ScanScratch,
 }
 
-pub(super) async fn plan_segments(
+pub(super) async fn plan_segments<S: DurableStorage>(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
     files: SegmentFiles,
     load: &SegmentLoad<'_>,
     evidence: &WalRecoveryEvidence,
-    checkpoint_seal: Option<&SegmentRecord>,
+    wal: Option<&PartitionPersistence<S>>,
+    replicated_prepares: Option<&[Message<PrepareHeader>]>,
 ) -> Result<SegmentPlan, PartitionRecoveryError> {
     let identity = load.identity;
+    let checkpoint_seal =
+        super::checkpoint_seal_for_repair(load, evidence, wal, replicated_prepares.is_some());
     let trim_point = evidence.chain.as_ref().and_then(Chain::trim_point);
     let tiered_logs = files == SegmentFiles::TieredLogs;
     let live = &evidence.live;
@@ -86,7 +91,7 @@ pub(super) async fn plan_segments(
     let local_starts = &start_offsets[first_live..];
     let tiered = tiered_prefix(identity, live, local_starts, load.checkpoint)?;
     let local_prefix = local_starts.partition_point(|&start| load.includes_segment(start));
-    let local_starts = &local_starts[..local_prefix];
+    let (local_starts, replay_starts) = local_starts.split_at(local_prefix);
     // Pass A: derive every segment's bounds without touching an existing
     // byte (the only write is each rebuilt index staged to a fresh
     // `.staging` scratch file). Nothing moves until the WHOLE chain is
@@ -121,10 +126,26 @@ pub(super) async fn plan_segments(
 
     if let Some(trim_point) = trim_point {
         verify_trimmed_front(identity, trim_point, &planned)?;
-        if tiered_logs {
-            verify_live_plan(load, trim_point, live, &planned)?;
-        }
     }
+    verify_live_seals(load, trim_point, live, &planned)?;
+    let recorded_tiering = evidence
+        .chain
+        .as_ref()
+        .is_some_and(|chain| !chain.records.is_empty());
+    let replay_front = if tiered_logs || recorded_tiering {
+        verify_tiered_checkpoint(
+            load,
+            evidence,
+            trim_point,
+            local_starts,
+            replay_starts.first().copied(),
+            wal.filter(|_| !recorded_tiering),
+            replicated_prepares,
+        )
+        .await?
+    } else {
+        None
+    };
 
     // Pass B: the chain guard reads the planned bounds and, for a gap, the
     // anchor beside it, so it can refuse BEFORE anything is truncated.
@@ -132,6 +153,10 @@ pub(super) async fn plan_segments(
 
     start_offsets.truncate(first_live);
     Ok(SegmentPlan {
+        first_start: planned
+            .first()
+            .map(|plan| plan.segment.start_offset)
+            .or(replay_front),
         planned,
         stems_without_log,
         swept,
@@ -143,6 +168,135 @@ pub(super) async fn plan_segments(
         },
         scratch,
     })
+}
+
+/// Seals can reach disk before the WAL checkpoints the batches that produced them.
+/// Only the prefix being recovered must already be present in the segment plan.
+fn verify_live_seals(
+    load: &SegmentLoad<'_>,
+    trim_point: Option<u64>,
+    live: &BTreeMap<u64, ChainRecord>,
+    planned: &[PlannedSegment],
+) -> Result<(), PartitionRecoveryError> {
+    let mut plans = planned.iter().peekable();
+    for record in live
+        .values()
+        .filter_map(ChainRecord::segment)
+        .take_while(|record| load.includes_segment(record.start_offset))
+    {
+        let start_offset = record.start_offset;
+        while plans
+            .next_if(|plan| plan.segment.start_offset < start_offset)
+            .is_some()
+        {}
+        let Some(plan) = plans.next_if(|plan| plan.segment.start_offset == start_offset) else {
+            return Err(load.identity.refusal(trim_point.map_or(
+                PartitionRecoveryRefusal::MissingSealedSegment { start_offset },
+                |trim_point| PartitionRecoveryRefusal::MissingUntrimmedSegment {
+                    start_offset,
+                    trim_point,
+                },
+            )));
+        };
+        // A later seal can cover bytes beyond the checkpoint in the cursor's segment.
+        if load
+            .checkpoint
+            .is_none_or(|checkpoint| checkpoint.start_offset != start_offset)
+        {
+            verify_sealed_end(load, plan, record.end_offset)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_sealed_end(
+    load: &SegmentLoad<'_>,
+    plan: &PlannedSegment,
+    expected_end: u64,
+) -> Result<(), PartitionRecoveryError> {
+    let end_offset = plan.segment.end_offset;
+    if plan.segment.size == IggyByteSize::default() || end_offset < expected_end {
+        return Err(load
+            .identity
+            .refusal(PartitionRecoveryRefusal::UntrimmedSegmentTooShort {
+                start_offset: plan.segment.start_offset,
+                expected_end,
+            }));
+    }
+    if end_offset > expected_end {
+        return Err(load
+            .identity
+            .refusal(PartitionRecoveryRefusal::UntrimmedSegmentTooLong {
+                start_offset: plan.segment.start_offset,
+                end_offset,
+                expected_end,
+            }));
+    }
+    Ok(())
+}
+
+/// A missing, nonempty cursor can hide checkpointed messages even without a seal.
+/// Return the verified front boot will plant when local retention retired the cursor.
+async fn verify_tiered_checkpoint<S: DurableStorage>(
+    load: &SegmentLoad<'_>,
+    evidence: &WalRecoveryEvidence,
+    trim_point: Option<u64>,
+    local_starts: &[u64],
+    first_replay_start: Option<u64>,
+    wal: Option<&PartitionPersistence<S>>,
+    replicated_prepares: Option<&[Message<PrepareHeader>]>,
+) -> Result<Option<u64>, PartitionRecoveryError> {
+    let Some(cursor) = load.checkpoint else {
+        return Ok(None);
+    };
+    if cursor.length == 0 || local_starts.binary_search(&cursor.start_offset).is_ok() {
+        return Ok(None);
+    }
+    if let Some(trim_point) = trim_point {
+        if cursor.next_offset <= trim_point.saturating_add(1) {
+            return Ok(None);
+        }
+        return Err(load
+            .identity
+            .refusal(PartitionRecoveryRefusal::MissingUntrimmedSegment {
+                start_offset: cursor.start_offset,
+                trim_point,
+            }));
+    }
+    // Local retention could only remove a prefix. A surviving predecessor or
+    // a chain that already recorded tiering rules out the pre-enable history.
+    if local_starts.is_empty()
+        && let Some(wal) = wal.filter(|wal| wal.segment_checkpoint_is_full())
+        && wal
+            .recovered_segment_tail()
+            .is_some_and(|tail| tail.next_offset >= evidence.committed_frontier)
+    {
+        let expiry = evidence.local_expiry_through(load.identity).await?;
+        // An exact expiry authorizes this front even if nothing after the
+        // cursor committed. A later expiry cannot authorize replay from here.
+        if expiry.is_some() && expiry == cursor.next_offset.checked_sub(1) {
+            return Ok(Some(cursor.next_offset));
+        }
+        if expiry.is_none_or(|through| through < cursor.next_offset)
+            && first_replay_start == Some(cursor.next_offset)
+        {
+            let commit = replicated_prepares
+                .map_or_else(|| wal.head(), |prepares| wal.prepare_commit(prepares));
+            if wal
+                .committed_segment_successor(commit)
+                .is_some_and(|next| next.start_offset == cursor.next_offset)
+            {
+                return Ok(Some(cursor.next_offset));
+            }
+        }
+    }
+    Err(load
+        .identity
+        .refusal(PartitionRecoveryRefusal::CheckpointSizeMismatch {
+            start_offset: cursor.start_offset,
+            validated_bytes: 0,
+            expected_bytes: cursor.length,
+        }))
 }
 
 pub(super) fn verify_checkpoint_prefix(

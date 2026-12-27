@@ -316,7 +316,14 @@ impl Preflight<'_> {
                             .to_str()
                             .and_then(|name| name.strip_suffix(".log"))
                             .is_some_and(|stem| stem.parse::<u64>().is_ok()))
-            }) {
+            }) && !WalRecoveryEvidence::has_expired_wal_tail(
+                &located.effective.to_string_lossy(),
+                copy.namespace,
+                copy.metadata.created_revision,
+            )
+            .await
+            .map_err(RefusalReason::PrepareWal)?
+            {
                 return Err(RefusalReason::MissingChain);
             }
         }
@@ -1673,6 +1680,219 @@ mod tests {
         .to_string();
         assert!(report.contains("assigned: 1. Intact: 0."));
         assert!(report.contains("Chain rebuild unverified: 1."));
+    }
+
+    fn checkpoint_batch(namespace: IggyNamespace) -> Vec<u8> {
+        use server_common::send_messages::{
+            IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+        };
+
+        let mut messages = IggyMessages::with_capacity(3);
+        for id in 1..=3 {
+            messages.push(IggyMessage {
+                header: IggyMessageHeader {
+                    id,
+                    ..Default::default()
+                },
+                payload: bytes::Bytes::from_static(b"retired"),
+                user_headers: None,
+            });
+        }
+        let batch = SendMessagesOwned::from_messages(namespace, &messages).unwrap();
+        let mut bytes = vec![0; iggy_binary_protocol::batch::BATCH_HEADER_SIZE];
+        batch.header.encode_into(&mut bytes);
+        bytes.extend_from_slice(&batch.blob);
+        bytes
+    }
+
+    fn write_expiry(path: &std::path::Path, group: u64, incarnation: u64, through: u64) {
+        let mut record = b"IGGYEXPR".to_vec();
+        for value in [group, incarnation, through] {
+            record.extend_from_slice(&value.to_le_bytes());
+        }
+        record.extend_from_slice(&consensus::state_artifact_checksum(&record).to_le_bytes());
+        fs::write(path.join("local.expiry"), record).unwrap();
+    }
+
+    async fn interrupt_empty_tail_rebuild(
+        preflight: &Preflight<'_>,
+        namespace: IggyNamespace,
+        revision: u64,
+        runtime: &TopicRuntimeOptions,
+        bytes: &[u8],
+    ) {
+        use journal::partition_journal::SegmentPosition;
+        use partitions::create_partition_file_hierarchy;
+
+        let dir = preflight.partition_directory(namespace);
+        let paths = preflight.partitions_config(runtime);
+        create_partition_file_hierarchy(1, 1, 0, &paths)
+            .await
+            .unwrap();
+        let initialized =
+            partition_initialization_path(&preflight.config.get_system_path(), namespace);
+        fs::create_dir_all(&initialized).unwrap();
+        for path in [&initialized, dir.to_str().unwrap()] {
+            write_revision_record(path, CREATED_REVISION_FILE, revision)
+                .await
+                .unwrap();
+        }
+        let wal_directory = dir.join(format!("prepares-{revision}"));
+        let retired = paths.get_messages_path(1, 1, 0, 0);
+        let tail = paths.get_messages_path(1, 1, 0, 3);
+        let size = bytes.len() as u64;
+        fs::write(&retired, bytes).unwrap();
+        let open = || PartitionPrepareJournal::open(&wal_directory, namespace.inner(), revision);
+        let mut journal = open().await.unwrap();
+        journal
+            .enable_segment_storage(
+                SegmentPosition {
+                    start_offset: 0,
+                    length: size,
+                    next_offset: 3,
+                    first_timestamp: 0,
+                },
+                size,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(journal);
+        write_expiry(&dir, namespace.inner(), revision, 2);
+        fs::remove_file(&retired).unwrap();
+        fs::write(&tail, []).unwrap();
+        // Crash after the writable WAL has synced its sweep, before boot plants the tail.
+        drop(open().await.unwrap());
+        assert!(!std::path::Path::new(&tail).exists());
+        assert!(!std::path::Path::new(&retired).exists());
+    }
+
+    async fn load_inspected_copy(
+        preflight: &Preflight<'_>,
+        copy: &OwnedCopy,
+    ) -> crate::partition_helpers::LoadedPartition {
+        use crate::partition_helpers::{PartitionLoad, load_partition_or_fence};
+        use message_bus::IggyMessageBus;
+        use partitions::IggyPartitions;
+        use server_common::sharding::ShardId;
+        use std::rc::Rc;
+
+        let load = PartitionLoad {
+            config: preflight.config,
+            dates: preflight.dates,
+            namespace: copy.namespace,
+            partition_stats: std::sync::Arc::default(),
+            partition_metadata: &copy.metadata,
+            topic_runtime: copy.runtime,
+            peer_prefix: copy.peer_prefix,
+            cluster_id: preflight.topology.cluster_id,
+            self_replica_id: preflight.topology.self_replica_id,
+        };
+        let partitions = IggyPartitions::new(
+            ShardId::new(0),
+            preflight.partitions_config(&copy.runtime.topic),
+        );
+        Box::pin(load_partition_or_fence(
+            load,
+            ReplicaSet::all(1),
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    #[compio::test]
+    async fn given_an_interrupted_empty_tail_rebuild_when_retrying_should_require_the_exact_expiry()
+    {
+        use crate::partition_helpers::ChainRecovery;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            path: root.path().to_string_lossy().into_owned(),
+            ..ServerConfig::default()
+        };
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
+        metadata.members = Some(ReplicaSet::all(1));
+        let revision = metadata.created_revision;
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates: StorageDates::default(),
+            store: None,
+        };
+        let dir = preflight.partition_directory(namespace);
+        let bytes = checkpoint_batch(namespace);
+        let size = bytes.len() as u64;
+        let runtime = TopicRuntimeOptions {
+            tiered_storage: true,
+            durability: Durability::Replicated,
+            preallocate_segments: Some(false),
+            segment_size: Some(iggy_common::IggyByteSize::from(size)),
+            ..Default::default()
+        };
+        interrupt_empty_tail_rebuild(&preflight, namespace, revision, &runtime, &bytes).await;
+        let wal_directory = dir.join(format!("prepares-{revision}"));
+        let saved = dir.join("saved-wal");
+        let paths = preflight.partitions_config(&runtime);
+        let retired = paths.get_messages_path(1, 1, 0, 0);
+        let tail = paths.get_messages_path(1, 1, 0, 3);
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: runtime.into(),
+            linked: false,
+            peer_prefix: None,
+            movement: None,
+            release_floor: None,
+        };
+        let group = namespace.inner();
+        for (owner, incarnation, through, wal_present) in [
+            (group + 1, revision, 2, true),
+            (group, revision + 1, 2, true),
+            (group, revision, 1, true),
+            (group, revision, 3, true),
+            (group, revision, 2, false),
+            (group, revision, 2, true),
+        ] {
+            write_expiry(&dir, owner, incarnation, through);
+            if !wal_present {
+                fs::rename(&wal_directory, &saved).unwrap();
+            }
+            let exact = wal_present && (owner, incarnation, through) == (group, revision, 2);
+            let result = preflight
+                .inspect_copy(&copy, &mut builtin_state_machines().unwrap())
+                .await;
+            assert!(!std::path::Path::new(&tail).exists());
+            assert!(!std::path::Path::new(&retired).exists());
+            let (loaded, chain) = load_inspected_copy(&preflight, &copy).await;
+            if exact {
+                assert!(
+                    matches!(result, Ok(Verdict::Intact(_) | Verdict::Repairable(_, _))),
+                    "preflight: {:?}, boot: {chain:?}",
+                    result.err()
+                );
+                assert_eq!(chain, ChainRecovery::Kept);
+                let loaded = loaded.unwrap();
+                assert_eq!(loaded.offset_frontier(), 3);
+                assert_eq!(loaded.log.segments().len(), 1);
+                assert_eq!(loaded.log.active_segment().start_offset, 3);
+                assert_eq!(fs::metadata(&tail).unwrap().len(), 0);
+            } else {
+                assert!(matches!(result, Err(RefusalReason::MissingChain)));
+                assert_eq!(chain, ChainRecovery::Refused);
+                assert!(loaded.is_none());
+                assert!(!std::path::Path::new(&tail).exists());
+            }
+            assert!(!std::path::Path::new(&retired).exists());
+            if !wal_present {
+                assert!(!wal_directory.exists());
+                fs::rename(&saved, &wal_directory).unwrap();
+            }
+        }
     }
 
     #[compio::test]

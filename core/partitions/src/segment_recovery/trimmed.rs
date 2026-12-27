@@ -23,9 +23,8 @@ use super::{
     PlannedSegment, ScanScratch, SegmentLoad, fsync_dir, open_messages_file,
     walk_chain_from_anchor,
 };
-use crate::{IggyIndex, segment::SegmentLocation};
+use crate::IggyIndex;
 use compio::fs;
-use iggy_common::IggyByteSize;
 use std::collections::BTreeMap;
 use std::io;
 use tracing::warn;
@@ -66,85 +65,6 @@ pub(super) fn verify_trimmed_front(
                 trim_point,
             }),
         );
-    }
-    Ok(())
-}
-
-pub(super) fn verify_live_plan(
-    load: &SegmentLoad<'_>,
-    trim_point: u64,
-    live: &BTreeMap<u64, ChainRecord>,
-    planned: &[PlannedSegment],
-) -> Result<(), PartitionRecoveryError> {
-    let mut plans = planned.iter().peekable();
-    for record in live
-        .values()
-        .filter_map(ChainRecord::segment)
-        .filter(|record| load.includes_segment(record.start_offset))
-    {
-        let start_offset = record.start_offset;
-        while plans
-            .next_if(|plan| plan.segment.start_offset < start_offset)
-            .is_some()
-        {}
-        let Some(plan) = plans.next_if(|plan| plan.segment.start_offset == start_offset) else {
-            return Err(missing_untrimmed(load, start_offset, trim_point));
-        };
-        // A later seal can cover bytes beyond the checkpoint in the cursor's segment.
-        if load
-            .checkpoint
-            .is_none_or(|checkpoint| checkpoint.start_offset != start_offset)
-        {
-            verify_sealed_end(load, plan, record.end_offset)?;
-        }
-    }
-    // Check the cursor separately: it can name checkpointed messages in an unsealed segment.
-    if let Some(checkpoint) = load.checkpoint
-        && checkpoint.length > 0
-        && checkpoint.next_offset > trim_point.saturating_add(1)
-        && !planned
-            .binary_search_by_key(&checkpoint.start_offset, |plan| plan.segment.start_offset)
-            .is_ok_and(|index| planned[index].segment.location == SegmentLocation::Local)
-    {
-        return Err(missing_untrimmed(load, checkpoint.start_offset, trim_point));
-    }
-    Ok(())
-}
-
-fn missing_untrimmed(
-    load: &SegmentLoad<'_>,
-    start_offset: u64,
-    trim_point: u64,
-) -> PartitionRecoveryError {
-    load.identity
-        .refusal(PartitionRecoveryRefusal::MissingUntrimmedSegment {
-            start_offset,
-            trim_point,
-        })
-}
-
-fn verify_sealed_end(
-    load: &SegmentLoad<'_>,
-    plan: &PlannedSegment,
-    expected_end: u64,
-) -> Result<(), PartitionRecoveryError> {
-    let end_offset = plan.segment.end_offset;
-    if plan.segment.size == IggyByteSize::default() || end_offset < expected_end {
-        return Err(load
-            .identity
-            .refusal(PartitionRecoveryRefusal::UntrimmedSegmentTooShort {
-                start_offset: plan.segment.start_offset,
-                expected_end,
-            }));
-    }
-    if end_offset > expected_end {
-        return Err(load
-            .identity
-            .refusal(PartitionRecoveryRefusal::UntrimmedSegmentTooLong {
-                start_offset: plan.segment.start_offset,
-                end_offset,
-                expected_end,
-            }));
     }
     Ok(())
 }

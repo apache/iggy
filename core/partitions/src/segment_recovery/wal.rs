@@ -32,11 +32,13 @@ use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, PartitionStats, TopicRuntimeOptions};
 use journal::durable_storage::DurableStorage;
 use journal::partition_journal::{SegmentCheckpointExtent, SegmentPosition};
+use journal::read_only_storage::ReadOnlyStorage;
 use server_common::Message;
 use server_common::disk_io::DiskIo;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::io;
+use std::path::Path;
 use tracing::error;
 
 /// Recover a partition's segment layout with exclusive access to its opened
@@ -125,6 +127,7 @@ pub struct WalRecoveryEvidence {
     pub(super) chain: Option<Chain>,
     pub(super) live: BTreeMap<u64, ChainRecord>,
     pub(super) committed_frontier: u64,
+    created_revision: Option<u64>,
 }
 
 impl WalRecoveryEvidence {
@@ -173,7 +176,57 @@ impl WalRecoveryEvidence {
             chain,
             live,
             committed_frontier,
+            created_revision: expected.map(|prefix| prefix.created_revision),
         })
+    }
+
+    pub(super) async fn local_expiry_through(
+        &self,
+        identity: PartitionIdentity<'_>,
+    ) -> Result<Option<u64>, PartitionRecoveryError> {
+        let Some(revision) = self.created_revision else {
+            return Ok(None);
+        };
+        let namespace =
+            IggyNamespace::new(identity.stream_id, identity.topic_id, identity.partition_id);
+        let directory = identity.partition_path;
+        matching_local_expiry(directory, namespace, revision)
+            .await
+            .map_err(|source| {
+                error!(directory, %source, "failed to read the local expiry during recovery");
+                IggyError::CannotReadFile.into()
+            })
+    }
+
+    /// Check an initialized directory that lost both its chain and its last public log.
+    /// WAL open can recreate a public name, so inspect a private overlay before writable
+    /// recovery. An interrupted sweep of an unowned empty successor leaves the WAL tail
+    /// on the full checkpoint that local retention retired.
+    ///
+    /// # Errors
+    /// Returns a read error or a failure to verify the partition WAL.
+    pub async fn has_expired_wal_tail(
+        directory: &str,
+        namespace: IggyNamespace,
+        created_revision: u64,
+    ) -> io::Result<bool> {
+        let Some(through) = matching_local_expiry(directory, namespace, created_revision).await?
+        else {
+            return Ok(false);
+        };
+        let root = Path::new(directory);
+        let (wal, _) = Box::pin(PartitionPersistence::open_with_storage(
+            &root.join(format!("prepares-{created_revision}")),
+            namespace.inner(),
+            created_revision,
+            ReadOnlyStorage::new(root)?,
+        ))
+        .await?;
+        Ok(wal.segment_checkpoint_is_full()
+            && wal.segment_checkpoint().is_some_and(|cursor| {
+                cursor.next_offset.checked_sub(1) == Some(through)
+                    && wal.recovered_segment_tail() == Some(cursor)
+            }))
     }
 
     pub(crate) fn protect_seal(
@@ -195,6 +248,19 @@ impl WalRecoveryEvidence {
     pub(crate) const fn committed_frontier(&self) -> u64 {
         self.committed_frontier
     }
+}
+
+async fn matching_local_expiry(
+    directory: &str,
+    namespace: IggyNamespace,
+    created_revision: u64,
+) -> io::Result<Option<u64>> {
+    Ok(crate::state_transfer::LocalExpiry::read(directory)
+        .await?
+        .filter(|expiry| {
+            expiry.group == namespace.inner() && expiry.incarnation == created_revision
+        })
+        .map(|expiry| expiry.through))
 }
 
 pub(super) struct SealedTailRepair {
@@ -432,7 +498,7 @@ pub(super) fn plan_active_tail<S: DurableStorage>(
                 None
             } else if let Some(prepares) = replicated_prepares {
                 let commit = wal.prepare_commit(prepares);
-                if !wal.has_committed_segment_successor(commit) {
+                if wal.committed_segment_successor(commit).is_none() {
                     return Err(refuse("the retained segment change can be rewound"));
                 }
                 Some(commit)

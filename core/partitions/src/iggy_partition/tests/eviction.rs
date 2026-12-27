@@ -731,6 +731,17 @@ async fn given_retention_of_the_segment_before_an_anchored_gap_when_rebooted_sho
     )
     .await
     .unwrap();
+    // A real lease gap has no seal inside it. The fixture originally wrote
+    // messages at SEALED[1], so its second seal also has to go.
+    let directory_name = directory.to_string_lossy();
+    let chain = read_chain(&directory_name).await.unwrap().unwrap();
+    let [ChainRecord::Sealed(first), ChainRecord::Sealed(second)] = chain.records.as_slice() else {
+        panic!("expected the two fixture seals");
+    };
+    assert_eq!([first.start_offset, second.start_offset], SEALED);
+    crate::segment_chain::truncate_chain(&directory_name, chain.valid_len - RECORD_SIZE as u64)
+        .await
+        .unwrap();
     let mut partition = Box::pin(reboot(&config)).await;
     assert_eq!(partition.log.segments().len(), 2);
 
