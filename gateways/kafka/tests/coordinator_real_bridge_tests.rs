@@ -48,10 +48,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use iggy::prelude::{
-    Consumer, ConsumerGroupClient, GlobalPermissions, Identifier, IggyMessage, MessageClient,
-    PartitionClient, Partitioning, Permissions, PollOptions, PollingStrategy, StreamClient,
-    StreamCreateOptions, TopicClient, TopicCreateOptions, UserClient, UserCreateOptions,
-    UserStatus,
+    Consumer, ConsumerGroupClient, Identifier, IggyMessage, MessageClient, PartitionClient,
+    Partitioning, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions, TopicClient,
+    TopicCreateOptions,
 };
 use iggy_binary_protocol::codes::{
     GET_METADATA_CHANGES_CODE, GET_TOPIC_CODE, SYNC_CONSUMER_GROUP_CODE,
@@ -77,7 +76,6 @@ use kafka_protocol::messages::{
     OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
-use secrecy::SecretString;
 use serial_test::serial;
 use tokio::sync::broadcast;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -85,8 +83,8 @@ use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::auth::{AuthenticatedPrincipal, UserKey};
 use iggy_gateway_kafka::bridge::{
-    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, IggyBridgeConfig,
-    OffsetCalls, OffsetWrite, cluster_id_stream,
+    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, OffsetCalls,
+    OffsetWrite, cluster_id_stream,
 };
 use iggy_gateway_kafka::coordinator::record::{Announcement, Body, FORMAT_VERSION, Record};
 use iggy_gateway_kafka::coordinator::{
@@ -114,7 +112,7 @@ use gateways::{
     join_and_sync_for, join_and_sync_within, listed, named_controller, start_gateway,
     start_gateways,
 };
-use iggy_server::{TestServer, raw_client};
+use iggy_server::{TestServer, raw_client, without_manage_servers};
 use poll_relay::PollRelay;
 
 /// The longest session that the gateways of the expiry tests allow, and the one their members ask
@@ -2561,37 +2559,6 @@ async fn describe(addr: std::net::SocketAddr, group: &'static str) -> i16 {
         .with_groups(vec![GroupId(StrBytes::from_static_str(group))]);
     let response: DescribeGroupsResponse = call(addr, API_KEY_DESCRIBE_GROUPS, 5, &request).await;
     response.groups[0].error_code
-}
-
-/// A bridge config for a new Iggy user that may do all but read Iggy's metadata change log.
-async fn without_manage_servers(server: &TestServer) -> IggyBridgeConfig {
-    let username = "no-servers";
-    raw_client(server)
-        .await
-        .create_user(
-            username,
-            "no-servers-password",
-            UserStatus::Active,
-            Some(Permissions {
-                global: GlobalPermissions {
-                    manage_streams: true,
-                    read_streams: true,
-                    manage_topics: true,
-                    read_topics: true,
-                    poll_messages: true,
-                    send_messages: true,
-                    ..GlobalPermissions::default()
-                },
-                ..Permissions::default()
-            }),
-            &UserCreateOptions::default(),
-        )
-        .await
-        .expect("create the user");
-    let mut bridge = server.test_config();
-    bridge.username = username.to_string();
-    bridge.password = SecretString::from("no-servers-password");
-    bridge
 }
 
 /// A member joins `group` through `state`. Its code.
