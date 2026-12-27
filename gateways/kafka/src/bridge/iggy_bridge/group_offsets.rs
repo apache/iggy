@@ -36,7 +36,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{debug, error, info, warn};
 
-use super::group_index::Scanned;
+use super::group_index::{Deleting, EarlierDeletion, Scanned};
 use super::{
     IggyBridge, KafkaTopicMetadata, LazyClient, OffsetGroups, REQUEST_TIMEOUT, SDK_STOP_ROOM,
     SLOT_LIMIT, ScannedGroups, TopicTarget, permit_by, resolve_blocker, with_request_timeout,
@@ -356,6 +356,7 @@ impl IggyBridge {
                     found.entry(listed.group).or_default().push(ListedOn {
                         topic: target.clone(),
                         id: listed.id,
+                        partitions: topic.partitions_count,
                     });
                 }
             }
@@ -380,12 +381,14 @@ impl IggyBridge {
     /// Each topic whose Iggy group this deletes then gets a deletion of each offset of the group
     /// in `__consumer_offsets`, as Kafka writes it there, also when the deletion ends after its
     /// request answered. `calls` still fence the group then. The deletion of the group itself goes
-    /// there once the caller deleted the rest of it.
+    /// there once the caller deleted the rest of it. So no result is `Ok` while another request
+    /// still deletes the group: it has offset deletions to append.
     ///
     /// # Errors
     ///
     /// Per group, as [`Self::commit_group_offsets`]: a deletion that does not end by the deadline
-    /// of `calls` is [`BridgeError::Timeout`], and can still land.
+    /// of `calls` is [`BridgeError::Timeout`], and can still land. Also while the deletion of
+    /// another request runs.
     pub async fn delete_listed_offset_groups(
         &self,
         groups: &[&str],
@@ -393,10 +396,18 @@ impl IggyBridge {
         calls: &OffsetCalls,
     ) -> Vec<Result<bool, BridgeError>> {
         let deletions = self.deletions(groups, listing);
+        let deleted_groups = self.group_index.deleted();
+        // One for all topics of a group. Each deletion keeps it, also past this call.
+        let deleting: Vec<Arc<Deleting>> = groups
+            .iter()
+            .map(|group| Arc::new(deleted_groups.begin(group)))
+            .collect();
         let deletion_results = join_all(deletions.iter().map(|deletion| {
-            self.delete_offset_group_on(groups[deletion.at], &deletion.topic, deletion.id, calls)
+            let deleting = Arc::clone(&deleting[deletion.at]);
+            self.delete_offset_group_on(groups[deletion.at], deletion, deleting, calls)
         }))
         .await;
+        drop(deleting);
         let mut results: Vec<Result<bool, BridgeError>> =
             groups.iter().map(|_| Ok(false)).collect();
         for (deletion, deleted) in deletions.iter().zip(deletion_results) {
@@ -411,13 +422,18 @@ impl IggyBridge {
             }
         }
         for (group, result) in groups.iter().zip(&mut results) {
-            if let Ok(held) = result {
-                // Taken also when this request found the group, so no later request answers for
-                // this deletion.
-                let deleted = self.group_index.deleted().take(group);
-                *held |= deleted;
-                self.group_index.forget(group);
+            let Ok(held) = result else { continue };
+            // Taken also when this request found the group, so no later request answers for this
+            // deletion.
+            match deleted_groups.take(group) {
+                EarlierDeletion::None => {}
+                EarlierDeletion::Ended => *held = true,
+                EarlierDeletion::Runs => {
+                    *result = Err(BridgeError::Timeout);
+                    continue;
+                }
             }
+            self.group_index.forget(group);
         }
         results
     }
@@ -591,6 +607,7 @@ impl IggyBridge {
                         at,
                         topic: listed.topic.clone(),
                         id: Some(listed.id),
+                        partitions: Some(listed.partitions),
                     })
             })
             .collect();
@@ -601,7 +618,12 @@ impl IggyBridge {
                 self.group_index
                     .stored_topics(group)
                     .into_iter()
-                    .map(move |(topic, id)| GroupToDelete { at, topic, id })
+                    .map(move |(topic, id)| GroupToDelete {
+                        at,
+                        topic,
+                        id,
+                        partitions: None,
+                    })
             })
             .collect();
         with_stored(listed, stored)
@@ -628,52 +650,64 @@ impl IggyBridge {
             .buffer_unordered(LISTING_CALLS)
     }
 
-    /// Deletes the Iggy group of Kafka group `group` on `topic`, on the commit lane of partition 0
-    /// of the topic, so the delete follows the commits of that partition. `false` when the topic
-    /// holds no such group.
+    /// Deletes the Iggy group of Kafka group `group` that `deletion` names, on the commit lane of
+    /// partition 0 of its topic, so the delete follows the commits of that partition. `false` when
+    /// the topic holds no such group.
     ///
     /// Deletes by numeric id. So a copy of the delete that lands late cannot hit a newer group of
     /// the same name. Iggy never reuses a group id within a topic, but a topic deleted and created
     /// again numbers its groups from the start. So the gateway reads the name of the group behind
-    /// `id` right before each delete (see `delete_by_id`).
+    /// the id right before each delete (see `delete_by_id`).
     ///
     /// The lane frees once Iggy answers the delete. The rest runs off it, and keeps what `calls`
     /// keep, also past their deadline: a delete that ended in doubt settles first (see
     /// `group_deleted`). Iggy then deletes the group once every partition of the topic dropped it,
     /// and in a cluster another replica can list it a little longer. A commit could still land in
     /// it until then. So the gateway waits until the topic no longer lists the id. It checks on
-    /// the client that deleted the group, which reads what it wrote.
+    /// the client that deleted the group, which reads what it wrote. `deleting` drops at the end,
+    /// once the offset deletions are in the queue of `__consumer_offsets`.
     async fn delete_offset_group_on(
         &self,
         group: &str,
-        topic: &TopicTarget,
-        id: Option<u32>,
+        deletion: &GroupToDelete,
+        deleting: Arc<Deleting>,
         calls: &OffsetCalls,
     ) -> Result<bool, BridgeError> {
         let names = Arc::new(OffsetNames::new(group).map_err(BridgeError::Iggy)?);
-        let slot = slot_of(topic, 0);
-        let topic = Arc::new(topic.clone());
+        let (id, listed_partitions) = (deletion.id, deletion.partitions);
+        let slot = slot_of(&deletion.topic, 0);
+        let topic = Arc::new(deletion.topic.clone());
         let delete = {
             let (topic, names) = (Arc::clone(&topic), Arc::clone(&names));
             move |client: Arc<IggyClient>| async move { delete_by_id(&client, &topic, &names, id).await }
         };
         let offset_deletions = self.offset_deletions(group, &topic);
-        let (deleted, group) = (self.group_index.deleted().clone(), group.to_owned());
         self.write_in_slot(
             slot,
             calls,
             delete,
             move |client, sent, answer| async move {
+                let shown = sent
+                    .as_ref()
+                    .ok()
+                    .and_then(|sent| sent.as_ref()?.partitions);
                 let gone = group_gone(&client, &topic, &names.group, sent).await;
-                if let Ok(Some(partitions)) = gone {
-                    deleted.record(&group);
+                if matches!(gone, Ok(true)) {
                     if let Some(offset_deletions) = offset_deletions {
-                        offset_deletions.append(partitions);
+                        let partitions = match shown.or(listed_partitions) {
+                            Some(partitions) => Some(partitions),
+                            None => partitions_of(&client, &topic, &names.group).await,
+                        };
+                        if let Some(partitions) = partitions {
+                            offset_deletions.append(partitions);
+                        }
                     }
+                    deleting.found();
                 }
+                drop(deleting);
                 // The caller stops waiting at the deadline of `calls`, and then no one reads the
                 // answer.
-                let _: Option<()> = answer.send(gone.map(|held| held.is_some())).ok();
+                let _: Option<()> = answer.send(gone).ok();
             },
         )
         .await
@@ -917,6 +951,8 @@ struct ListedOn {
     topic: TopicTarget,
     /// The numeric id of the Iggy group there.
     id: u32,
+    /// The partitions of the topic.
+    partitions: u32,
 }
 
 /// One Iggy group for `IggyBridge::delete_listed_offset_groups` to delete.
@@ -928,6 +964,8 @@ struct GroupToDelete {
     /// this gateway created the group with it up to a minute before. `None` when only the topic is
     /// known.
     id: Option<u32>,
+    /// The partitions of the topic, when the listing of the request found the group.
+    partitions: Option<u32>,
 }
 
 /// The delete of one Iggy group by its numeric id, and Iggy's reply.
@@ -1023,12 +1061,17 @@ async fn numeric_id(
 ) -> Result<Option<(Identifier, Option<u32>)>, BridgeError> {
     if let Some(id) = id {
         let id = Identifier::numeric(id).map_err(BridgeError::Iggy)?;
-        let found = offset_group(client, topic, &id).await?;
+        let found = offset_group(client, topic, &id)
+            .await
+            .map_err(BridgeError::Iggy)?;
         if found.as_ref().is_none_or(|group| group.name == names.group) {
             return Ok(Some((id, found.map(|group| group.partitions_count))));
         }
     }
-    let Some(group) = offset_group(client, topic, &names.consumer.id).await? else {
+    let Some(group) = offset_group(client, topic, &names.consumer.id)
+        .await
+        .map_err(BridgeError::Iggy)?
+    else {
         return Ok(None);
     };
     let group_id = Identifier::numeric(group.id).map_err(BridgeError::Iggy)?;
@@ -1041,14 +1084,13 @@ async fn offset_group(
     client: &IggyClient,
     topic: &TopicTarget,
     id: &Identifier,
-) -> Result<Option<ConsumerGroupDetails>, BridgeError> {
+) -> Result<Option<ConsumerGroupDetails>, IggyError> {
     match client
         .get_consumer_group(&topic.stream_id, &topic.topic_id, id)
         .await
-        .map_err(BridgeError::Iggy)
     {
-        Err(BridgeError::Iggy(IggyError::ConsumerGroupIdNotFound(..))) => Ok(None),
-        Err(error) if topic_deleted(&error) => Ok(None),
+        Err(IggyError::ConsumerGroupIdNotFound(..)) => Ok(None),
+        Err(error) if topic_deleted(&BridgeError::Iggy(error.clone())) => Ok(None),
         found => found,
     }
 }
@@ -1076,29 +1118,40 @@ async fn delete_group(
     Some(reply)
 }
 
-/// The partitions of `topic`, when it held the Iggy group `name` of a delete that `sent` holds.
-/// Once it did, this waits until the delete can no longer land and the topic no longer lists the
-/// group.
+/// Whether `topic` held the Iggy group `name` of a delete that `sent` holds. Once it did, this
+/// waits until the delete can no longer land and the topic no longer lists the group.
 async fn group_gone(
     client: &IggyClient,
     topic: &TopicTarget,
     name: &str,
     sent: Result<Option<SentDelete>, BridgeError>,
-) -> Result<Option<u32>, BridgeError> {
-    let Some(sent) = sent? else {
-        return Ok(None);
+) -> Result<bool, BridgeError> {
+    let Some(SentDelete { id, reply, .. }) = sent? else {
+        return Ok(false);
     };
-    group_deleted(client, topic, &sent.id, name, sent.reply).await?;
-    until_unlisted(client, topic, &sent.id, name).await?;
-    if sent.partitions.is_some() {
-        return Ok(sent.partitions);
-    }
-    // Another delete of the group landed first, or the read came from a node that was behind. The
-    // node knows the topic now, because `client` reads what its delete wrote. That other delete can
-    // append the same offset deletions, which no reader minds.
-    let topic = client.get_topic(&topic.stream_id, &topic.topic_id).await;
-    let partitions = topic.ok().flatten().map(|topic| topic.partitions_count);
-    Ok(Some(partitions.unwrap_or_default()))
+    group_deleted(client, topic, &id, name, reply).await?;
+    until_unlisted(client, topic, &id, name).await?;
+    Ok(true)
+}
+
+/// The partitions of `topic`, whose Iggy group `name` is gone but no read showed before: another
+/// delete landed first, or the read came from a node that was behind. The node knows the topic now,
+/// because `client` reads what its delete wrote. That other delete can append the same offset
+/// deletions, which no reader minds.
+async fn partitions_of(client: &IggyClient, topic: &TopicTarget, name: &str) -> Option<u32> {
+    let failed = match client.get_topic(&topic.stream_id, &topic.topic_id).await {
+        Ok(Some(found)) => return Some(found.partitions_count),
+        Ok(None) => "it does not exist".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    warn!(
+        stream = %topic.stream_id,
+        topic = %topic.topic_id,
+        group = name,
+        "cannot read the partitions of a topic ({failed}), so __consumer_offsets gets no offset \
+         deletions of the group there"
+    );
+    None
 }
 
 /// Waits until the delete of the Iggy group `id`, `name`, which Iggy answered with `reply`, can
@@ -1133,7 +1186,8 @@ async fn group_deleted(
 
 /// Deletes the Iggy group `id`, `name`, until Iggy answers. A failure that a retry can fix goes
 /// on: the first delete, which Iggy may still run, could be what Iggy refuses it for. Once `id`
-/// names another group, this one went with an older topic of the same name.
+/// names another group, this one went with an older topic of the same name. So no delete goes out
+/// before a read of the group answered.
 async fn deleted_again(
     client: &IggyClient,
     topic: &TopicTarget,
@@ -1142,16 +1196,19 @@ async fn deleted_again(
 ) -> Result<(), IggyError> {
     let mut pause = SETTLE_PAUSE_FIRST;
     loop {
-        if matches!(offset_group(client, topic, id).await, Ok(Some(other)) if other.name != name) {
-            return Ok(());
-        }
-        let deadline = (Instant::now() + SLOT_LIMIT).into_std();
-        let answer = match delete_group(client, topic, id, deadline).await {
-            None => continue,
-            Some(Err(IggyError::OperationUncertain(operation))) => {
-                replayed(client, operation).await
+        let answer = match offset_group(client, topic, id).await {
+            Ok(Some(other)) if other.name != name => return Ok(()),
+            Ok(_) => {
+                let deadline = (Instant::now() + SLOT_LIMIT).into_std();
+                match delete_group(client, topic, id, deadline).await {
+                    None => continue,
+                    Some(Err(IggyError::OperationUncertain(operation))) => {
+                        replayed(client, operation).await
+                    }
+                    Some(answer) => answer,
+                }
             }
-            Some(answer) => answer,
+            Err(error) => Err(error),
         };
         let again = match &answer {
             Ok(())
@@ -1766,6 +1823,7 @@ mod tests {
             at,
             topic: target(topic),
             id,
+            partitions: None,
         };
         let listed = vec![
             deletion(0, "orders", Some(3)),

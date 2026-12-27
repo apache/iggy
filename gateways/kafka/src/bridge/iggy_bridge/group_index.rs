@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -47,8 +48,8 @@ const SCAN_STALE_LIMIT: Duration = Duration::from_mins(1);
 const STORED_TOPICS_MAX_AGE: Duration = Duration::from_mins(1);
 
 /// How long `DeleteGroups` answers 0, once, for a group that this gateway deleted but no longer
-/// finds. A deletion can end after its request answered 14, and the Java admin client retries
-/// that request for up to 60 s (`default.api.timeout.ms`).
+/// finds, counted from the end of the deletion. It can end after its request answered 14, and the
+/// Java admin client retries that request for up to 60 s (`default.api.timeout.ms`).
 const DELETED_MAX_AGE: Duration = Duration::from_mins(1);
 
 /// How long a group that this gateway stored offsets for, or deleted, keeps that state while the
@@ -153,9 +154,37 @@ pub(super) struct Storing {
     topics: Mutex<HashMap<TopicTarget, Option<u32>>>,
 }
 
-/// The groups whose offsets this gateway deleted, and when. See `DELETED_MAX_AGE`.
+/// The groups whose offsets this gateway deletes, or deleted lately. See `DELETED_MAX_AGE`.
 #[derive(Clone, Default)]
-pub(super) struct DeletedGroups(Arc<Mutex<HashMap<String, Instant>>>);
+pub(super) struct DeletedGroups(Arc<Mutex<HashMap<String, Deletions>>>);
+
+/// The deletions of the offsets of one group.
+#[derive(Default)]
+struct Deletions {
+    /// The requests with a deletion that still runs on a topic.
+    running: usize,
+    /// When the last one ended that found the group on a topic.
+    ended: Option<Instant>,
+}
+
+/// The deletions of one request that delete the offsets of `group`, one per topic. Each keeps this
+/// until it ended, so the group counts as deleted only once all of them did.
+pub(super) struct Deleting {
+    deleted: DeletedGroups,
+    group: String,
+    found: AtomicBool,
+}
+
+/// What an earlier request did with the offsets of a group. See [`DeletedGroups::take`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum EarlierDeletion {
+    /// Nothing in the last `DELETED_MAX_AGE`.
+    None,
+    /// It still deletes them.
+    Runs,
+    /// It deleted them.
+    Ended,
+}
 
 #[derive(Default)]
 struct Published {
@@ -557,19 +586,63 @@ impl Drop for Storing {
 }
 
 impl DeletedGroups {
-    /// Notes that the offsets of `group` went from a topic.
-    pub(super) fn record(&self, group: &str) {
+    /// Counts the deletions of one request for `group` as running, until what this returns drops.
+    pub(super) fn begin(&self, group: &str) -> Deleting {
         let now = Instant::now();
         let mut deleted = lock(&self.0);
-        deleted.retain(|_, at| now.duration_since(*at) < DELETED_MAX_AGE);
-        let _: Option<Instant> = deleted.insert(group.to_owned(), now);
+        deleted.retain(|_, deletions| deletions.running > 0 || deletions.fresh(now));
+        deleted.entry(group.to_owned()).or_default().running += 1;
+        drop(deleted);
+        Deleting {
+            deleted: self.clone(),
+            group: group.to_owned(),
+            found: AtomicBool::new(false),
+        }
     }
 
-    /// Whether the offsets of `group` went in the last `DELETED_MAX_AGE`. Forgets that they did.
-    pub(super) fn take(&self, group: &str) -> bool {
-        lock(&self.0)
-            .remove(group)
-            .is_some_and(|at| at.elapsed() < DELETED_MAX_AGE)
+    /// What the earlier requests did with the offsets of `group`. Forgets a deletion that ended,
+    /// so only one later request answers for it.
+    pub(super) fn take(&self, group: &str) -> EarlierDeletion {
+        let mut deleted = lock(&self.0);
+        if deleted
+            .get(group)
+            .is_some_and(|earlier| earlier.running > 0)
+        {
+            return EarlierDeletion::Runs;
+        }
+        let earlier = deleted.remove(group);
+        drop(deleted);
+        if earlier.is_some_and(|earlier| earlier.fresh(Instant::now())) {
+            EarlierDeletion::Ended
+        } else {
+            EarlierDeletion::None
+        }
+    }
+}
+
+impl Deletions {
+    fn fresh(&self, now: Instant) -> bool {
+        self.ended
+            .is_some_and(|ended| now.duration_since(ended) < DELETED_MAX_AGE)
+    }
+}
+
+impl Deleting {
+    /// Notes that the offsets of the group went from a topic.
+    pub(super) fn found(&self) {
+        self.found.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Deleting {
+    fn drop(&mut self) {
+        let mut deleted = lock(&self.deleted.0);
+        if let Some(deletions) = deleted.get_mut(&self.group) {
+            deletions.running -= 1;
+            if *self.found.get_mut() {
+                deletions.ended = Some(Instant::now());
+            }
+        }
     }
 }
 
@@ -1034,15 +1107,44 @@ mod tests {
     /// A deletion can end after its request answered 14. The retry then finds no offsets, and
     /// answers for that deletion once.
     #[tokio::test(start_paused = true)]
-    async fn given_a_recorded_deletion_should_answer_once_while_it_is_fresh() {
+    async fn given_a_deletion_that_ended_should_answer_once_while_it_is_fresh() {
         let deleted = DeletedGroups::default();
-        deleted.record("orders-app");
-        deleted.record("payments-app");
+        for group in ["orders-app", "payments-app"] {
+            deleted.begin(group).found();
+        }
+        drop(deleted.begin("audit-app"));
 
-        assert!(deleted.take("orders-app"));
-        assert!(!deleted.take("orders-app"), "only once");
+        assert_eq!(deleted.take("orders-app"), EarlierDeletion::Ended);
+        assert_eq!(deleted.take("orders-app"), EarlierDeletion::None, "once");
+        assert_eq!(
+            deleted.take("audit-app"),
+            EarlierDeletion::None,
+            "no topic held it"
+        );
         tokio::time::advance(DELETED_MAX_AGE).await;
-        assert!(!deleted.take("payments-app"), "too old");
+        assert_eq!(
+            deleted.take("payments-app"),
+            EarlierDeletion::None,
+            "too old"
+        );
+    }
+
+    /// A retry must not answer for a deletion that still has records to append.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_deletion_that_ended_on_one_topic_should_run_until_it_ended_on_each() {
+        let deleted = DeletedGroups::default();
+        let on_one_topic = Arc::new(deleted.begin("orders-app"));
+        let on_another = Arc::clone(&on_one_topic);
+        on_one_topic.found();
+        drop(on_one_topic);
+        assert_eq!(deleted.take("orders-app"), EarlierDeletion::Runs);
+
+        let of_the_retry = deleted.begin("orders-app");
+        drop(on_another);
+        assert_eq!(deleted.take("orders-app"), EarlierDeletion::Runs);
+        drop(of_the_retry);
+        tokio::time::advance(DELETED_MAX_AGE / 2).await;
+        assert_eq!(deleted.take("orders-app"), EarlierDeletion::Ended);
     }
 
     fn set(groups: &[&str]) -> BTreeSet<String> {
