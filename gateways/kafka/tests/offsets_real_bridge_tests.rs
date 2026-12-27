@@ -24,16 +24,19 @@
     clippy::let_underscore_must_use,
     clippy::let_underscore_untyped,
     clippy::panic,
+    clippy::shadow_unrelated,
     clippy::unwrap_used,
     unused_results,
-    reason = "test code stops at the first broken assumption and discards the results that it \
-              does not assert on"
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on, and reuses names from one step to the next"
 )]
 
 #[path = "common/codec.rs"]
 mod codec;
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/poll_relay.rs"]
+mod poll_relay;
 #[path = "common/wire.rs"]
 mod wire;
 
@@ -46,21 +49,24 @@ use iggy::prelude::{
     Consumer, ConsumerGroupClient, ConsumerOffsetClient, Identifier, Permissions, StreamClient,
     StreamPermissions, TopicClient, TopicPermissions,
 };
+use iggy_binary_protocol::codes::GET_METADATA_CHANGES_CODE;
 use serial_test::serial;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::auth::{AuthenticatedPrincipal, TopicReads, UserKey};
-use iggy_gateway_kafka::bridge::{IggyBridge, OFFSET_GROUP_PREFIX};
+use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig, OFFSET_GROUP_PREFIX};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
-    ConnectionState, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
+    ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED,
+    ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
 };
 use iggy_gateway_kafka::protocol::handlers::{offset_commit, offset_fetch};
 
 use codec::Decoder;
 use iggy_server::TestServer;
+use poll_relay::PollRelay;
 use wire::{
     build_offset_commit_request, build_offset_fetch_groups_request, build_offset_fetch_request,
 };
@@ -75,7 +81,11 @@ const UNKNOWN_OFFSET: i64 = -1;
 type Fetched = (String, i32, i64, i16);
 
 async fn connected_state(server: &TestServer) -> GatewayState {
-    let bridge = IggyBridge::connect(server.test_config())
+    state_with(server.test_config()).await
+}
+
+async fn state_with(config: IggyBridgeConfig) -> GatewayState {
+    let bridge = IggyBridge::connect(config)
         .await
         .expect("bridge should connect to a ready server");
     GatewayState::new(
@@ -497,6 +507,56 @@ async fn given_a_restarted_gateway_fetch_should_return_the_committed_offset() {
     assert_eq!(
         fetch(&restarted, GROUP, "orders").await,
         (ERROR_NONE, 1_234, ERROR_NONE)
+    );
+}
+
+/// Waits until the bridge of `state` read Iggy's change log once.
+async fn until_change_log_read(state: &GatewayState) {
+    let bridge = state.bridge.as_deref().expect("a bridge");
+    let read = bridge.follows_change_log(Instant::now() + Duration::from_secs(20));
+    assert_eq!(read.await, Some(true), "the bridge follows the change log");
+}
+
+/// A name with a dot can name the shadow of another datacenter's topic. A new gateway knows none
+/// of those before it read Iggy's change log, so it cannot tell yet where the offset is. An answer
+/// of -1 would make the consumer start over.
+#[tokio::test]
+#[serial]
+async fn given_a_new_gateway_when_a_topic_name_has_a_dot_should_answer_14_until_it_can_read_it() {
+    const DOTTED: &str = "orders.events";
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let first = connected_state(&server).await;
+    until_change_log_read(&first).await;
+    for (topic, offset) in [(DOTTED, 42), ("orders", 7)] {
+        seed_topic(&server, topic).await;
+        assert_eq!(commit(&first, topic, offset).await, ERROR_NONE);
+    }
+    drop(first);
+
+    let relay = PollRelay::start(&server, &[]).await;
+    relay.stall_reads(Some(GET_METADATA_CHANGES_CODE));
+    let restarted = state_with(relay.config(&server)).await;
+    let body = build_offset_fetch_request(FETCH_VERSION, GROUP, Some(DOTTED));
+    let connection = ConnectionState::default();
+    let response = offset_fetch::handle(&restarted, &connection, FETCH_VERSION, body)
+        .await
+        .expect_response("OffsetFetch answers");
+    assert_eq!(
+        decode_fetch(response),
+        (ERROR_COORDINATOR_LOAD_IN_PROGRESS, Vec::new())
+    );
+    assert_eq!(
+        fetch(&restarted, GROUP, "orders").await,
+        (ERROR_NONE, 7, ERROR_NONE),
+        "no shadow can take a name without a dot"
+    );
+
+    relay.stall_reads(None);
+    until_change_log_read(&restarted).await;
+    assert_eq!(
+        fetch(&restarted, GROUP, DOTTED).await,
+        (ERROR_NONE, 42, ERROR_NONE)
     );
 }
 
