@@ -188,6 +188,11 @@ before the deletion began. So a commit lands whole before the deletion or whole 
 member subscribes to a topic between the check of `OffsetDelete` and its deletions. If one of those
 commits still runs at the deadline of the deletion, the deletion answers 14.
 
+Only the gateway that deletes a group knows of the deletion, and it forgets it when it restarts. So
+Iggy also refuses each offset of a group that it still deletes. Another gateway, and one that
+restarted, then answers such a commit with 14 too. A retry after the deletion creates the Iggy group
+again and stores the offset.
+
 `DeleteGroups` and `OffsetDelete` give up at 25 seconds on a connection where no member heartbeats,
 as on an admin client's. A deletion can list every topic, which takes longer than the offset
 deadline. On a connection where a member heartbeats, they give up at the offset deadline.
@@ -198,8 +203,14 @@ ends in doubt, and Iggy can still run it. So the gateway sends it again until Ig
 did. When the SDK lost such a delete, the gateway deletes the group again, by numeric id, until Iggy
 answers. Each call holds its lane for at most 45 seconds. A later write on the same client first
 waits up to 45 seconds for the write in doubt to settle. A delete that still waits then is not sent,
-and its deletion answers 14. While Iggy deletes a group, an offset stored there is deleted with the
-group. That happens even after the gateway acknowledged the commit.
+and its deletion answers 14.
+
+Iggy deletes the offsets of a group with the group. An acknowledged commit goes with them in three
+cases:
+
+- A partition took the commit before the deletion reached that partition.
+- `DeleteGroups` answered 14 with its delete in doubt, and Iggy ran the delete after the commit.
+- The Iggy server is older, and does not refuse the offsets of a group that it deletes.
 
 When Iggy ends the session of the gateway, the SDK loses the commits in doubt of that session, and
 they no longer count. A partition that took such a commit before still stores it. That does no harm,

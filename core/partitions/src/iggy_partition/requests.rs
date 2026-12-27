@@ -1295,10 +1295,14 @@ where
     ) -> ControlFlow<(), Message<RoutedRequestHeader>> {
         let consensus = self.consensus();
         // A group's offsets wait for its installation, or they would land
-        // behind the install under the old owner token. The latch names only
-        // the last install, so after a view change every group waits for the
+        // behind the install under the old owner token. An external group has
+        // no owner token, but the install can be the fence of its deletion.
+        // The deletion removes the offsets of the group after that, and with
+        // them an acknowledged one behind the fence. The latch names only the
+        // last install, so after a view change every group waits for the
         // barrier.
-        if let Some((ConsumerKind::ConsumerGroup, consumer_id, _, _)) = consumer_offset
+        if let Some((ConsumerKind::ConsumerGroup | ConsumerKind::ExternalGroup, consumer_id, _, _)) =
+            consumer_offset
             && (self
                 .pending_owner_install
                 .get()
