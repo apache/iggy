@@ -794,34 +794,45 @@ fn failures(failed: &flume::Receiver<ErrorCtx>) -> Vec<(Bytes, IggyError)> {
         .collect()
 }
 
+/// The batches behind the refusal were never sent, so the server refused none of them below
+/// the reserve, and they fail with `TransientNotAccepted`.
 #[tokio::test]
 async fn given_batches_behind_a_refusing_partition_when_the_worker_stops_should_wait_for_one_refusal()
  {
-    let mut backend = GatedBackend::new(2, &[0]);
-    backend.failing.insert(0, IggyError::TransientNotAccepted);
-    let backend = Arc::new(backend);
-    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+    for refusal in [
+        IggyError::TransientNotAccepted,
+        IggyError::FreeSpaceReserveReached,
+    ] {
+        let mut backend = GatedBackend::new(2, &[0]);
+        backend.failing.insert(0, refusal.clone());
+        let backend = Arc::new(backend);
+        let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
 
-    for payload in ["a", "b", "c"] {
-        send(&shard, payload, Some(Partitioning::partition_id(0))).await;
+        for payload in ["a", "b", "c"] {
+            send(&shard, payload, Some(Partitioning::partition_id(0))).await;
+        }
+        send(&shard, "x", Some(Partitioning::partition_id(1))).await;
+        wait_for(&backend, "end p1 x").await;
+        stop_tx.send(()).unwrap();
+        wait_for_stop(&backend).await;
+        backend.release(0);
+        timeout(WAIT_MAX, shard.handle)
+            .await
+            .expect("the batches behind the refusal need no write")
+            .unwrap();
+
+        let failure = |payload: &'static str, cause: &IggyError| {
+            (Bytes::from_static(payload.as_bytes()), cause.clone())
+        };
+        assert_eq!(
+            failures(&failed),
+            [
+                failure("a", &refusal),
+                failure("b", &IggyError::TransientNotAccepted),
+                failure("c", &IggyError::TransientNotAccepted),
+            ]
+        );
     }
-    send(&shard, "x", Some(Partitioning::partition_id(1))).await;
-    wait_for(&backend, "end p1 x").await;
-    stop_tx.send(()).unwrap();
-    wait_for_stop(&backend).await;
-    backend.release(0);
-    timeout(WAIT_MAX, shard.handle)
-        .await
-        .expect("the batches behind the refusal need no write")
-        .unwrap();
-
-    let refused = |payload: &'static str| {
-        (
-            Bytes::from_static(payload.as_bytes()),
-            IggyError::TransientNotAccepted,
-        )
-    };
-    assert_eq!(failures(&failed), ["a", "b", "c"].map(refused));
 }
 
 #[tokio::test]

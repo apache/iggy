@@ -2105,6 +2105,10 @@ impl ClusterState {
     }
 
     /// Apply a seal or unseal receipt of a frozen partition.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "every report kind is matched or refused in one exhaustive match"
+    )]
     pub(crate) fn migration_report(
         &mut self,
         report: &ReportClusterTransitionRequest,
@@ -2196,7 +2200,11 @@ impl ClusterState {
             | ReportClusterTransitionRequest::AuthorizeActivation { .. }
             | ReportClusterTransitionRequest::ActivationCrossed { .. }
             | ReportClusterTransitionRequest::FinishActivation { .. }
-            | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. } => {
+            | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }
+            | ReportClusterTransitionRequest::AbandonedDonorsReleased { .. }
+            | ReportClusterTransitionRequest::MetadataTransitionPruned { .. }
+            | ReportClusterTransitionRequest::ReleasedDiskRecorded { .. }
+            | ReportClusterTransitionRequest::StoreReleaseDropped { .. } => {
                 return Err(ReportClusterTransitionResult::InvalidCommand);
             }
         };

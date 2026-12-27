@@ -988,7 +988,7 @@ fn given_a_two_member_partition_when_either_member_returns_without_its_storage_s
     }
 }
 
-fn partition_fresh(sim: &Simulator, replica: u8) -> bool {
+pub fn partition_fresh(sim: &Simulator, replica: u8) -> bool {
     let shard = &sim.replicas[usize::from(replica)].shards[0];
     shard
         .plane

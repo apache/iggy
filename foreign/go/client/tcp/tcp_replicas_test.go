@@ -40,6 +40,9 @@ const (
 	managedLinkHeartbeat  = 20 * time.Millisecond
 	managedLinkPoll       = 5 * time.Millisecond
 	managedLinkSession    = uint64(128)
+	// A link of these tests retires after this long without a byte from its
+	// peer. It spans several heartbeats, so one unanswered ping retires no link.
+	managedLinkSilence = 5 * managedLinkHeartbeat
 	// One ticker delivers at most one tick per interval. The slack covers a
 	// tick buffered before the window and a ping still in transit at its start.
 	heartbeatCadenceWindow = 10 * managedLinkHeartbeat
@@ -1289,6 +1292,167 @@ func TestManagedHeartbeatRestartsExhaustedReplicaRetries(t *testing.T) {
 		managedLinkTestBudget, managedLinkPoll)
 	require.NoError(t, client.Ping(ctx))
 	require.Len(t, registerRequests(server), 1)
+}
+
+// The Go counterpart of the Rust SDK's
+// given_silent_links_when_keepalive_expires_should_rebind_the_same_session.
+// The connection stays open and nothing answers on it, as when the address of
+// a replica went away.
+func TestManagedHeartbeat_RebindsASilentLinkToTheSameSession(t *testing.T) {
+	var silent atomic.Bool
+	var rebound atomic.Uint64
+	released := make(chan struct{})
+	t.Cleanup(func() { close(released) })
+	var server *testListener
+	server = listenVSR(t, nil, func(connection, index int, read request) []byte {
+		if silent.Load() && connection == 0 {
+			<-released
+			return nil
+		}
+		if connection == 1 && read.code() == uint32(command.BindSessionCode) {
+			rebound.Store(read.sessionID())
+		}
+		return singleNodeHandler(t, func() string { return server.address() })(connection, index, read)
+	})
+	client := newDialingClient(t, server.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")),
+		WithHeartbeatInterval(managedLinkHeartbeat))
+	client.config.silenceTimeout = managedLinkSilence
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	silent.Store(true)
+
+	require.Eventually(t, func() bool {
+		return server.connections() == 2 && client.links.replica(0) != nil
+	}, managedLinkTestBudget, managedLinkPoll, "the silent link rebinds")
+	// A call binds its link on demand, so the bind must show before the first call.
+	require.Equal(t, managedLinkSession, rebound.Load(), "the replacement connection binds the session of the silent one")
+	require.Equal(t, managedLinkSession, client.session.SessionID())
+	require.Len(t, registerRequests(server), 1)
+	require.NoError(t, client.Ping(ctx))
+}
+
+// newHeartbeatPipeClient is a pipe client whose one link the heartbeat pings
+// once the test starts it. Nothing dials for the client, so a link that the
+// heartbeat closes stays closed.
+func newHeartbeatPipeClient(t *testing.T) (*IggyTcpClient, net.Conn, *tcpLink) {
+	t.Helper()
+	client, peer := newRosterPipeClient(t)
+	client.config.heartbeatInterval = managedLinkHeartbeat
+	client.config.silenceTimeout = managedLinkSilence
+	return client, peer, client.links.replica(0)
+}
+
+// A ping that the server refuses, or answers after the heartbeat stopped
+// waiting for it, comes from a server that still answers. Closing the link
+// would end the poll that waits on it without telling whether the server
+// stored its offset, and that outcome blocks the next poll of the partition.
+func TestManagedHeartbeat_KeepsALinkWhosePeerStillAnswers(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// ping is how the server at peer answers each ping.
+		ping func(peer net.Conn) func(read request) []byte
+	}{
+		{"refused_ping", func(net.Conn) func(request) []byte {
+			return func(read request) []byte {
+				return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil)
+			}
+		}},
+		// The heartbeat sends a ping only after it stopped waiting for the one
+		// before, so an answer that waits for the next ping always comes late.
+		{"late_ping", func(peer net.Conn) func(request) []byte {
+			var unanswered *request
+			return func(read request) []byte {
+				if last := unanswered; last != nil {
+					answer := replyFrame(last.operation(), nil)
+					echoReplyRequest(answer, *last)
+					_, _ = peer.Write(answer)
+				}
+				unanswered = &read
+				return nil
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, peer, link := newHeartbeatPipeClient(t)
+			ping := test.ping(peer)
+			var park atomic.Bool
+			park.Store(true)
+			parked := make(chan request, 1)
+			server := servePartitionOperations(t, peer, func(_ int, read request) []byte {
+				switch {
+				case read.code() == uint32(command.PingCode):
+					return ping(read)
+				case read.code() == uint32(command.PollMessagesCode) && park.CompareAndSwap(true, false):
+					parked <- read
+					return nil
+				default:
+					return replyFrame(read.operation(), emptyBatchBody(0))
+				}
+			})
+			stream, topic, group := groupConsumer(t)
+			partition := uint32(0)
+			poll := func() error {
+				_, err := client.pollMessages(context.Background(), stream, topic, iggcon.NewSingleConsumer(group.Id),
+					iggcon.NextPollingStrategy(), 1, true, &partition)
+				return err
+			}
+			polled := make(chan error, 1)
+			go func() { polled <- poll() }()
+			var pending request
+			select {
+			case pending = <-parked:
+			case <-time.After(managedLinkTestBudget):
+				t.Fatal("the poll did not reach the server")
+			}
+
+			client.links.startHeartbeat()
+
+			require.Never(t, func() bool { return !linkReady(link) }, 3*managedLinkSilence, managedLinkPoll,
+				"a link whose peer answers is not silent")
+			require.GreaterOrEqual(t, requestCount(server.recorded(), command.PingCode), 2, "the heartbeat pinged the link")
+			answer := replyFrame(pending.operation(), emptyBatchBody(0))
+			echoReplyRequest(answer, pending)
+			_, err := peer.Write(answer)
+			require.NoError(t, err)
+			require.NoError(t, <-polled, "the pending poll keeps its link and its reply")
+			require.NoError(t, poll(), "nothing blocks the next poll of the partition")
+		})
+	}
+}
+
+// Requests that wait for their replies can take every pending slot of a link.
+// The ping has a slot of its own, so it still goes out and its answer shows
+// that the peer is there.
+func TestManagedHeartbeat_PingsALinkWhosePendingSlotsAreAllTaken(t *testing.T) {
+	client, peer, link := newHeartbeatPipeClient(t)
+	server := servePartitionOperations(t, peer, func(_ int, read request) []byte {
+		return replyFrame(read.operation(), nil)
+	})
+	for range cap(link.capacity) {
+		link.capacity <- struct{}{}
+	}
+
+	client.links.startHeartbeat()
+
+	require.Never(t, func() bool { return !linkReady(link) }, 3*managedLinkSilence, managedLinkPoll,
+		"a link whose peer answers is not silent")
+	require.GreaterOrEqual(t, requestCount(server.recorded(), command.PingCode), 2, "the pings went out past the taken slots")
+}
+
+// A peer that reads nothing stalls the writer of the link, so no ping leaves
+// it and no failed ping can tell. The link reads nothing either, and that
+// silence retires it, no sooner than the silence timeout.
+func TestManagedHeartbeat_RetiresALinkWhoseWriterStalls(t *testing.T) {
+	client, _, link := newHeartbeatPipeClient(t)
+	started := time.Now()
+
+	client.links.startHeartbeat()
+
+	require.Eventually(t, func() bool { return !linkReady(link) }, managedLinkTestBudget, managedLinkPoll,
+		"the stalled link retires")
+	require.GreaterOrEqual(t, time.Since(started), managedLinkSilence, "one unanswered ping retires no link")
 }
 
 func TestPublicMultiRequestCallsStopAfterCallerSignIn(t *testing.T) {

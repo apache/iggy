@@ -27,7 +27,6 @@
 use crate::shards_table::ShardsTable;
 use crate::{FinishedTopicObjectCheck, IggyShard, LifecycleFrame, ShardFrame};
 use consensus::PartitionsHandle;
-use iggy_common::IggyTimestamp;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::TopicObjects;
@@ -69,21 +68,21 @@ where
 
     /// Stage a pass over the partitions of geo topics on this shard's pump.
     /// A refused frame is picked up by the timer's next tick.
-    pub fn request_check_topic_objects(&self, now: IggyTimestamp) {
+    pub fn request_check_topic_objects(&self, monotonic_now: u64) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
         // The timer's next tick stages a refused pass again.
         let _: Option<()> = sender
             .try_send(ShardFrame::lifecycle(LifecycleFrame::CheckTopicObjects {
-                now,
+                monotonic_now,
             }))
             .ok();
     }
 
     /// Run a pass over the partitions of geo topics on the pump. Does
     /// nothing on a shard without topic objects.
-    pub(crate) fn on_check_topic_objects(&self, now: IggyTimestamp) {
+    pub(crate) fn on_check_topic_objects(&self, monotonic_now: u64) {
         let Some(topic_objects) = self.topic_objects() else {
             return;
         };
@@ -105,7 +104,7 @@ where
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 continue;
             };
-            let Some((id, key, scope)) = partition.begin_topic_object_check(now) else {
+            let Some((id, key, scope)) = partition.begin_topic_object_check(monotonic_now) else {
                 continue;
             };
             let created_revision = partition.created_revision();
@@ -149,7 +148,7 @@ where
             partition.finish_topic_object_check(
                 finished.id,
                 &finished.outcome,
-                IggyTimestamp::from(self.bus.realtime_micros()),
+                self.bus.monotonic_micros(),
             );
         }
     }

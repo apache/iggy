@@ -72,10 +72,21 @@
 //! `default.api.timeout.ms`, so a caller that retries at once finds the lock free within the
 //! budget it set for the call.
 //!
-//! The lock is per gateway process. Several gateways in front of one Iggy cluster, or Iggy
-//! clients that call `create_partitions` directly, can still both add to the same count. The
-//! check after the write then reports the mismatch instead of `NONE`, but the extra partitions
-//! stay. Closing that needs Iggy to take an expected count (grow to N) on `create_partitions`.
+//! The lock is per gateway process. With the coordinator log, only the controller grows topics,
+//! but another gateway can become the controller between the read and the write:
+//!
+//! - The controller makes sure of its place again after the read, right before its first write. It
+//!   writes nothing once another gateway is the controller, and answers `NOT_CONTROLLER`. The check
+//!   takes at most `CONTROL_LIMIT`, and each write ends by `SETTLE_LIMIT` after it.
+//! - A new controller answers `NOT_CONTROLLER` too, until the count that it reads has every
+//!   partition that the one before it added: `DEFAULT_CONTROLLER_HANDOVER`, both limits together.
+//!   Kafka admin clients retry that code. `CreateTopics` and `DeleteTopics` do not wait.
+//!
+//! Several gateways without the coordinator log, or Iggy clients that call `create_partitions`
+//! directly, can still both add to the same count. So can a write that Iggy applies after
+//! `SETTLE_LIMIT`. The check after the write then reports the mismatch instead of `NONE`, but the
+//! extra partitions stay. Closing that needs Iggy to take an expected count (grow to N) on
+//! `create_partitions`.
 //!
 //! `CreatePartitionsTopicResult.error_message` is encoded at every version this module advertises
 //! (v0-v3), unlike `DeleteTopics`, whose equivalent field only reaches the wire at v5+. Rejection
@@ -103,6 +114,7 @@ use crate::bridge::iggy_bridge::{REQUEST_TIMEOUT, in_slot};
 use crate::bridge::{
     BridgeError, IggyBridge, MAX_TOPIC_PARTITIONS, RetentionBytes, SettingChange, TopicConfigUpdate,
 };
+use crate::coordinator::{Coordination, DEFAULT_CONTROLLER_HANDOVER};
 use crate::error::Result;
 use crate::protocol::api::{
     API_KEY_CREATE_PARTITIONS, ApiVersionRange, ConnectionState, ERROR_INVALID_PARTITIONS,
@@ -114,9 +126,9 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_create_partitions_shape;
 use crate::protocol::handlers::topic_config::{RequestedNames, topic_cap_message};
 use crate::protocol::handlers::{
-    MAX_REQUEST_TIMEOUT, another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
-    unsupported_version_response,
+    MAX_REQUEST_TIMEOUT, clamp_request_timeout, decode_guarded, encode_message,
+    handle_versioned_request, is_controller, is_supported_version, log_undecoded_admin_request,
+    respond_or_close, shared_control, unsupported_version_response,
 };
 
 /// Every version Kafka itself serves. v0 and v1 are the legacy wire shape, v2 and v3 flexible.
@@ -137,6 +149,14 @@ const JAVA_DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(60);
 const _: () = assert!(
     MAX_REQUEST_TIMEOUT.as_secs() + SETTLE_LIMIT.as_secs() < JAVA_DEFAULT_API_TIMEOUT.as_secs(),
     "the longest lock hold must leave a caller that retries at once inside its call budget"
+);
+
+/// How long the check before the first write can take, that this gateway still is the controller.
+const CONTROL_LIMIT: Duration = Duration::from_secs(5);
+
+const _: () = assert!(
+    CONTROL_LIMIT.as_secs() + SETTLE_LIMIT.as_secs() <= DEFAULT_CONTROLLER_HANDOVER.as_secs(),
+    "the writes of a controller must end before the next one goes by a partition count"
 );
 
 /// The longest one bridge write takes: `with_request_timeout` ends each one.
@@ -217,7 +237,8 @@ pub async fn handle(
             );
         }
     };
-    if another_controller(state, &connection.brokers) {
+    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
+    if !is_controller(state, &connection.brokers, deadline).await {
         return respond_or_close(
             encode_inner(api_version, &req.topics, ERROR_NOT_CONTROLLER),
             "CreatePartitions",
@@ -258,10 +279,13 @@ pub async fn handle(
         return respond(api_version, results);
     }
 
-    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
+    let growth = Arc::new(Growth {
+        bridge: Arc::clone(bridge),
+        control: shared_control(state, &connection.brokers).cloned(),
+    });
     results.extend(
         grow_all_topics(
-            bridge,
+            &growth,
             &state.partition_growth,
             &topics,
             req.validate_only,
@@ -350,9 +374,9 @@ fn authorize(
     )
 }
 
-/// The two Iggy calls a grow makes, kept behind a trait so the timing and error paths of
-/// [`grow_locked`] run in unit tests against scripted replies.
-pub(crate) trait GrowthBridge: Send + Sync + 'static {
+/// The Iggy calls a grow makes, and its check of the controller, kept behind a trait so the timing
+/// and error paths of [`grow_locked`] run in unit tests against scripted replies.
+trait GrowthBridge: Send + Sync + 'static {
     /// The topic `kafka_topic` resolves to, or `None` when it does not exist.
     fn read_topic(
         &self,
@@ -372,16 +396,31 @@ pub(crate) trait GrowthBridge: Send + Sync + 'static {
         kafka_topic: &str,
         max_topic_size: MaxTopicSize,
     ) -> impl Future<Output = core::result::Result<(), BridgeError>> + Send;
+
+    /// Whether this gateway is the controller, and a topic that it read at `read_at` shows every
+    /// partition that a controller before it added. Ends by `deadline`, with `false` when it cannot
+    /// tell.
+    fn controls_since(
+        &self,
+        read_at: Instant,
+        deadline: Instant,
+    ) -> impl Future<Output = bool> + Send;
 }
 
-impl GrowthBridge for IggyBridge {
+/// Iggy, for a gateway that shares the topics with the others of `control`, if any.
+struct Growth {
+    bridge: Arc<IggyBridge>,
+    control: Option<Arc<Coordination>>,
+}
+
+impl GrowthBridge for Growth {
     async fn read_topic(
         &self,
         kafka_topic: &str,
     ) -> core::result::Result<Option<TopicState>, BridgeError> {
         // Here, so `validate_only` answers as the grow itself does.
-        self.refuse_internal(kafka_topic)?;
-        let (names, details) = self.read_kafka_topic(kafka_topic).await?;
+        self.bridge.refuse_internal(kafka_topic)?;
+        let (names, details) = self.bridge.read_kafka_topic(kafka_topic).await?;
         Ok(details.as_ref().map(|details| TopicState {
             shadow: names.origin.is_some(),
             ..TopicState::from(details)
@@ -393,7 +432,9 @@ impl GrowthBridge for IggyBridge {
         kafka_topic: &str,
         added: u32,
     ) -> core::result::Result<(), BridgeError> {
-        self.create_kafka_partitions(kafka_topic, added).await
+        self.bridge
+            .create_kafka_partitions(kafka_topic, added)
+            .await
     }
 
     async fn resize_topic(
@@ -405,11 +446,21 @@ impl GrowthBridge for IggyBridge {
             max_topic_size: Some(SettingChange::Set(max_topic_size)),
             ..TopicConfigUpdate::default()
         };
-        self.update_kafka_topic_config(kafka_topic, &update).await
+        self.bridge
+            .update_kafka_topic_config(kafka_topic, &update)
+            .await
+    }
+
+    async fn controls_since(&self, read_at: Instant, deadline: Instant) -> bool {
+        match &self.control {
+            Some(control) => control.controls_since(read_at, deadline).await,
+            None => true,
+        }
     }
 }
 
-/// Grows every requested topic, independently of the others.
+/// Grows every requested topic, independently of the others, until one finds that this gateway may
+/// not. See [`refuse_rest`].
 ///
 /// `deadline` bounds each topic's own bridge work individually, not the whole loop, and is
 /// checked before each topic's work starts. Same reasoning as `delete_topics::delete_all_topics`:
@@ -426,7 +477,7 @@ async fn grow_all_topics<B: GrowthBridge>(
 ) -> Vec<CreatePartitionsTopicResult> {
     let mut results = Vec::with_capacity(topics.len());
     let mut deadline_exceeded = false;
-    for topic in topics {
+    for (index, topic) in topics.iter().enumerate() {
         if deadline_exceeded || Instant::now() >= deadline {
             if !deadline_exceeded {
                 deadline_exceeded = true;
@@ -443,9 +494,37 @@ async fn grow_all_topics<B: GrowthBridge>(
         } else {
             grow_one_topic(bridge, partition_growth, topic, deadline, node_id).await
         };
+        if result.error_code == ERROR_NOT_CONTROLLER {
+            refuse_rest(&mut results, &topics[index..]);
+            break;
+        }
         results.push(result);
     }
     results
+}
+
+/// Answers for the topics of a request from the one on that found another gateway to be the
+/// controller, or this one to be it for too short a time. Nothing was added to them.
+///
+/// An admin client that finds `NOT_CONTROLLER` on any topic sends the whole request again. A topic
+/// that grew would then answer that it has the partitions already. So behind a topic that can have
+/// grown, the others answer a timeout, for the client to ask for each of them again.
+fn refuse_rest(results: &mut Vec<CreatePartitionsTopicResult>, rest: &[&CreatePartitionsTopic]) {
+    let grew = results
+        .iter()
+        .any(|result| matches!(result.error_code, ERROR_NONE | ERROR_REQUEST_TIMED_OUT));
+    let (code, message) = if grew {
+        (
+            ERROR_REQUEST_TIMED_OUT,
+            Some(StrBytes::from_static_str(NOTHING_ADDED)),
+        )
+    } else {
+        (ERROR_NOT_CONTROLLER, None)
+    };
+    results.extend(
+        rest.iter()
+            .map(|topic| topic_result(topic, code, message.clone())),
+    );
 }
 
 /// Runs every check a real grow runs and writes nothing.
@@ -526,9 +605,10 @@ async fn lock_by(lock: &Arc<Mutex<()>>, deadline: Instant) -> Option<OwnedMutexG
 /// The read, the checks, the raise of the size cap, the write and the check after it, all under
 /// the lock.
 ///
-/// Nothing is written once `deadline` has passed, since the caller has answered by then. Every
-/// Iggy call after the first write ends by `SETTLE_LIMIT` after it started, which with the
-/// deadline bounds how long the lock is held.
+/// Nothing is written once `deadline` has passed, since the caller has answered by then, nor once
+/// another gateway is the controller. Every Iggy call after the first write ends by `SETTLE_LIMIT`
+/// after it started, which with the deadline bounds how long the lock is held, and with
+/// [`CONTROL_LIMIT`] how long the next controller waits.
 async fn grow_locked<B: GrowthBridge>(
     bridge: Arc<B>,
     topic: CreatePartitionsTopic,
@@ -537,12 +617,22 @@ async fn grow_locked<B: GrowthBridge>(
 ) -> Verdict {
     let kafka_topic = topic.name.as_str();
     let bridge = bridge.as_ref();
+    let read_at = Instant::now();
     let plan = match timeout_at(deadline, plan_growth(bridge, &topic, node_id)).await {
         Ok(Ok(plan)) => plan,
         Ok(Err((error_code, error_message))) => return (error_code, Some(error_message)),
         Err(_elapsed) => return nothing_added(kafka_topic),
     };
-    // The read can finish exactly at the deadline, which `timeout_at` still lets through.
+    let control_by = deadline.min(Instant::now() + CONTROL_LIMIT);
+    if !bridge.controls_since(read_at, control_by).await {
+        tracing::debug!(
+            kafka_topic,
+            "CreatePartitions added nothing: another gateway is the controller, or was a moment ago"
+        );
+        return (ERROR_NOT_CONTROLLER, None);
+    }
+    // The read and the check can finish exactly at the deadline, which `timeout_at` still lets
+    // through.
     if Instant::now() >= deadline {
         return nothing_added(kafka_topic);
     }
@@ -1323,6 +1413,8 @@ fn encode_inner(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
     use iggy::prelude::{Identifier, IggyByteSize};
     use kafka_protocol::messages::TopicName;
 
@@ -1689,6 +1781,8 @@ mod tests {
         writes: Script<()>,
         resizes: Script<()>,
         calls: std::sync::Mutex<Vec<Call>>,
+        /// How many more checks find this gateway to be the controller.
+        controls: AtomicUsize,
     }
 
     impl ScriptedIggy {
@@ -1709,7 +1803,13 @@ mod tests {
                 writes: Box::new(writes),
                 resizes: Box::new(resizes),
                 calls: std::sync::Mutex::new(Vec::new()),
+                controls: AtomicUsize::new(usize::MAX),
             })
+        }
+
+        /// Lets another gateway become the controller after `checks` more checks.
+        fn lose_control_after(&self, checks: usize) {
+            self.controls.store(checks, Ordering::SeqCst);
         }
 
         /// Records `call`, and returns how many calls of its kind came before it.
@@ -1779,6 +1879,81 @@ mod tests {
             let call = self.take(Call::Resize(max_topic_size));
             (self.resizes)(call).resolve().await
         }
+
+        fn controls_since(
+            &self,
+            _read_at: Instant,
+            _deadline: Instant,
+        ) -> impl Future<Output = bool> + Send {
+            let left = self
+                .controls
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+            std::future::ready(left.is_ok())
+        }
+    }
+
+    /// A topic that two gateways grow, the second of which takes over as the controller.
+    struct Handoff {
+        /// The partitions that Iggy holds.
+        count: AtomicU32,
+        /// When the second gateway becomes the controller.
+        at: Instant,
+    }
+
+    /// One of the gateways of a [`Handoff`].
+    struct Grower {
+        handoff: Arc<Handoff>,
+        /// Whether it is the second one.
+        next: bool,
+        /// How long the count takes to reach it once Iggy read it, it takes to make sure that it is
+        /// the controller, and Iggy takes to apply its write.
+        takes: [Duration; 3],
+    }
+
+    impl GrowthBridge for Grower {
+        async fn read_topic(
+            &self,
+            _kafka_topic: &str,
+        ) -> core::result::Result<Option<TopicState>, BridgeError> {
+            let count = self.handoff.count.load(Ordering::SeqCst);
+            tokio::time::sleep(self.takes[0]).await;
+            Ok(Some(topic_state(7, 1_000, count)))
+        }
+
+        async fn add_partitions(
+            &self,
+            _kafka_topic: &str,
+            added: u32,
+        ) -> core::result::Result<(), BridgeError> {
+            let (handoff, takes) = (Arc::clone(&self.handoff), self.takes[2]);
+            // Iggy applies it also when the gateway gives up on it.
+            let write = tokio::spawn(async move {
+                tokio::time::sleep(takes).await;
+                let _: u32 = handoff.count.fetch_add(added, Ordering::SeqCst);
+            });
+            write.await.expect("the write ends");
+            Ok(())
+        }
+
+        fn resize_topic(
+            &self,
+            _kafka_topic: &str,
+            _max_topic_size: MaxTopicSize,
+        ) -> impl Future<Output = core::result::Result<(), BridgeError>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        async fn controls_since(&self, read_at: Instant, deadline: Instant) -> bool {
+            let controls = if self.next {
+                self.handoff.at + DEFAULT_CONTROLLER_HANDOVER <= read_at
+            } else {
+                Instant::now() < self.handoff.at
+            };
+            let checked = tokio::time::sleep(self.takes[1]);
+            timeout_at(deadline, checked).await.is_ok() && controls
+        }
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -1846,6 +2021,127 @@ mod tests {
             ERROR_REQUEST_TIMED_OUT,
             Some(StrBytes::from_static_str(NOTHING_ADDED)),
         )
+    }
+
+    /// Both gateways are asked for 5 partitions, of a topic that has 3. The first one starts right
+    /// away, and the client of the second one asks it again until it no longer refuses.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_handoff_at_any_moment_when_both_controllers_grow_a_topic_should_add_once() {
+        // The milliseconds of the read, the check and the write of the first one.
+        let slow = [
+            [0, 0, 0],
+            [0, 4_900, 19_900],
+            [0, 6_000, 19_900],
+            [10_000, 4_900, 19_900],
+            [29_000, 0, 19_900],
+        ];
+        for takes in slow {
+            for half_seconds in 0..70 {
+                let handoff = Arc::new(Handoff {
+                    count: AtomicU32::new(3),
+                    at: Instant::now() + Duration::from_millis(half_seconds * 500 + 1),
+                });
+                let first = Arc::new(Grower {
+                    handoff: Arc::clone(&handoff),
+                    next: false,
+                    takes: takes.map(Duration::from_millis),
+                });
+                let first = tokio::spawn(grow_locked(
+                    first,
+                    topic("orders", 5),
+                    far_deadline(),
+                    NODE_ID,
+                ));
+                tokio::time::sleep_until(handoff.at).await;
+                let second = Arc::new(Grower {
+                    handoff: Arc::clone(&handoff),
+                    next: true,
+                    takes: [Duration::ZERO; 3],
+                });
+                loop {
+                    let second = Arc::clone(&second);
+                    let (code, _) =
+                        grow_locked(second, topic("orders", 5), far_deadline(), NODE_ID).await;
+                    if code != ERROR_NOT_CONTROLLER {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let _: Verdict = first.await.expect("the first grow ends");
+
+                assert_eq!(
+                    handoff.count.load(Ordering::SeqCst),
+                    5,
+                    "takes {takes:?} ms, handoff after {half_seconds} half seconds"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_another_controller_since_the_count_was_read_should_write_nothing() {
+        let bridge = ScriptedIggy::new(capped_then(|| capped_at(3)), |_| Reply::Now(Ok(())));
+        bridge.lose_control_after(0);
+        assert_eq!(
+            grow_orders(&bridge, far_deadline()).await,
+            (ERROR_NOT_CONTROLLER, None)
+        );
+        assert_eq!(bridge.calls(), [Call::Read], "not the size cap either");
+    }
+
+    /// An admin client sends the whole request again when any topic answers 41, also those that grew.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_controller_that_changes_between_topics_should_not_ask_again_for_one_that_grew()
+    {
+        let topics = |first: i32| {
+            [("orders", first), ("payments", 5), ("refunds", 5)]
+                .map(|(name, count)| topic(name, count))
+        };
+        // The count the first topic asks for, the checks that pass, and the code of each topic.
+        let cases = [
+            (5, 0, [ERROR_NOT_CONTROLLER; 3]),
+            (
+                5,
+                1,
+                [ERROR_NONE, ERROR_REQUEST_TIMED_OUT, ERROR_REQUEST_TIMED_OUT],
+            ),
+            (
+                3,
+                0,
+                [
+                    ERROR_INVALID_PARTITIONS,
+                    ERROR_NOT_CONTROLLER,
+                    ERROR_NOT_CONTROLLER,
+                ],
+            ),
+        ];
+        for (first, checks, expected) in cases {
+            // The read after the write of the first topic shows its new partitions.
+            let after_write = (checks > 0).then_some(1);
+            let bridge = ScriptedIggy::new(
+                move |call| at(if Some(call) == after_write { 5 } else { 3 }),
+                |_| Reply::Now(Ok(())),
+            );
+            bridge.lose_control_after(checks);
+            let topics = topics(first);
+            let results = grow_all_topics(
+                &bridge,
+                &Arc::default(),
+                &topics.iter().collect::<Vec<_>>(),
+                false,
+                far_deadline(),
+                NODE_ID,
+            )
+            .await;
+            assert_eq!(
+                results
+                    .iter()
+                    .map(|result| result.error_code)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(bridge.writes(), checks);
+        }
     }
 
     #[tokio::test(start_paused = true)]

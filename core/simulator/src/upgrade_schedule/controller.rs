@@ -17,8 +17,8 @@
 
 use super::journal_store::{CrashableDisk, StoreCall, StoreFault};
 use super::{
-    COPIES, Cluster, Guards, ORDERS, Patience, REPLICATED_STREAM, REPLICATED_TOPIC, ROLLING_SEEDS,
-    SENDS_PER_STOP, SETTLE_STEPS, Topology, metadata_primary,
+    COPIES, Cluster, Guards, ORDERS, Patience, REPLICATED_STREAM, REPLICATED_TOPIC, REPLY_STEPS,
+    ROLLING_SEEDS, SENDS_PER_STOP, SETTLE_STEPS, Topology, metadata_primary, step_until,
 };
 use crate::storage::{Crash, SimStorage, StorageOperation};
 use iggy_common::Durability;
@@ -921,6 +921,17 @@ fn stop_cluster_with_paused_wal(
             .send(namespace)
             .unwrap_or_else(|error| cluster.fail(&error));
     }
+    let receipt = cluster.ledger.sends[&persisted]
+        .last()
+        .expect("a persisted receipt");
+    let applied_op = receipt.op;
+    // The quorum answers before the stopping node hears of the commit, and only an applied op can outrun the WAL.
+    assert!(
+        step_until(&mut cluster.sim, REPLY_STEPS, |sim| sim
+            .partition_consensus_state(usize::from(node), persisted)
+            .is_some_and(|state| state.commit_min >= applied_op)),
+        "node {node} did not apply op {applied_op} before the stop"
+    );
     let trace = wal.trace();
     assert!(
         trace.contains(&StorageOperation::Write),

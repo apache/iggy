@@ -443,6 +443,23 @@ impl IggyBridge {
         self.append_consumer_offsets(records);
     }
 
+    /// Appends the deletion of the offset of `group` for each of `partitions`, a Kafka topic and
+    /// its partition. The group keeps its other offsets.
+    pub fn append_partition_deletions(&self, group: &str, partitions: &[(String, i32)]) {
+        if !self.serves_consumer_offsets() {
+            return;
+        }
+        let timestamp_ms = unix_millis();
+        // A valid group id and a Kafka topic name fit an `int16` length, so each record encodes.
+        let records = partitions
+            .iter()
+            .filter_map(|(topic, partition)| {
+                offset_commit_record(group, topic, *partition, None, timestamp_ms).ok()
+            })
+            .collect();
+        self.append_consumer_offsets(records);
+    }
+
     /// Appends the deletion of each offset of `removed`, a group and a partition of
     /// `kafka_topic`, which Iggy deleted, as Kafka writes it for each offset of a deleted topic.
     pub fn append_topic_deletion(&self, kafka_topic: &str, removed: &[(String, i32)]) {

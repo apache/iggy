@@ -495,6 +495,11 @@ pub enum ShadowTopicRequest {
         /// This cluster's origin and the retired cluster.
         source: ShadowStream,
     },
+    /// A request decoded from an older journal entry written before revision
+    /// 23, which did not refuse `CreateStream`, `RenameStream`, `AdoptTopic`,
+    /// `DetachTopic`, `FollowSuccessor` or `ProveTopics` on a retired origin.
+    /// Kept so journal replay reproduces what the older build committed.
+    LegacyUnchecked(Box<Self>),
 }
 
 /// A shadow topic that [`ShadowTopicRequest::ProveTopics`] proves.
@@ -531,6 +536,25 @@ const FINISH_RECOVERY: u8 = 16;
 /// [`FOLLOW_SUCCESSOR`] with the revision that the recovery ended at.
 const FOLLOW_PROVEN_SUCCESSOR: u8 = 17;
 
+/// Set on the `kind` byte of requests produced from revision 23 onward for the
+/// six follow operations that now refuse a retired origin. Older journal
+/// entries omit this bit and replay under the original rules so replicas with
+/// different checkpoints reach the same state.
+const RETIRE_GUARDED_KIND: u8 = 0x80;
+
+const fn is_legacy_unguarded_kind(kind: u8) -> bool {
+    matches!(
+        kind,
+        CREATE_STREAM
+            | RENAME_STREAM
+            | ADOPT_TOPIC
+            | DETACH_TOPIC
+            | FOLLOW_SUCCESSOR
+            | PROVE_TOPICS
+            | FOLLOW_PROVEN_SUCCESSOR
+    )
+}
+
 /// Set on the mode byte of an adoption when the topic tiers in the peer.
 const ORIGIN_TIERS: u8 = 0x80;
 /// Set on the mode byte of an adoption of a topic that the store published.
@@ -545,6 +569,26 @@ const READ_CACHE_SIZE_KEY: u8 = 1;
 const READ_AHEAD_KEY: u8 = 2;
 
 impl ShadowTopicRequest {
+    /// Unwrap a legacy journal wrapper to inspect the underlying operation.
+    #[must_use]
+    pub fn operation(&self) -> &Self {
+        if let Self::LegacyUnchecked(inner) = self {
+            inner.operation()
+        } else {
+            self
+        }
+    }
+
+    /// Unwrap a legacy journal wrapper into the underlying operation.
+    #[must_use]
+    pub fn into_operation(self) -> Self {
+        if let Self::LegacyUnchecked(inner) = self {
+            inner.into_operation()
+        } else {
+            self
+        }
+    }
+
     /// Lower the count of partitions that this operation creates to the
     /// most whose assignments, of `members` node ids each, fit one prepare
     /// of `frame_limit` bytes with the rest of the operation, and to at most
@@ -590,6 +634,7 @@ impl ShadowTopicRequest {
             | Self::StartTiering { .. }
             | Self::ProveTopics { .. }
             | Self::FinishRecovery { .. } => None,
+            Self::LegacyUnchecked(inner) => inner.fit_partitions_to_frame(members, frame_limit),
         }
     }
 
@@ -598,6 +643,9 @@ impl ShadowTopicRequest {
     /// not even one fits.
     #[must_use]
     pub fn fit_proofs_to_frame(&mut self, frame_limit: usize) -> bool {
+        if let Self::LegacyUnchecked(inner) = self {
+            return inner.fit_proofs_to_frame(frame_limit);
+        }
         let size = size_of::<PrepareHeader>() + self.encoded_size();
         let Self::ProveTopics { topics, .. } = self else {
             return true;
@@ -629,10 +677,11 @@ impl ShadowTopicRequest {
             | Self::StartTiering { .. }
             | Self::ProveTopics { .. }
             | Self::FinishRecovery { .. } => {}
+            Self::LegacyUnchecked(inner) => inner.set_assignments(partitions),
         }
     }
 
-    const fn kind(&self) -> u8 {
+    const fn base_kind(&self) -> u8 {
         match self {
             Self::CreateStream { .. } => CREATE_STREAM,
             Self::RenameStream { .. } => RENAME_STREAM,
@@ -654,6 +703,20 @@ impl ShadowTopicRequest {
             Self::StartTiering { .. } => START_TIERING,
             Self::ProveTopics { .. } => PROVE_TOPICS,
             Self::FinishRecovery { .. } => FINISH_RECOVERY,
+            Self::LegacyUnchecked(inner) => inner.base_kind(),
+        }
+    }
+
+    const fn kind(&self) -> u8 {
+        if let Self::LegacyUnchecked(inner) = self {
+            inner.base_kind()
+        } else {
+            let kind = self.base_kind();
+            if is_legacy_unguarded_kind(kind) {
+                kind | RETIRE_GUARDED_KIND
+            } else {
+                kind
+            }
         }
     }
 
@@ -675,6 +738,7 @@ impl ShadowTopicRequest {
             | Self::RestorePartitions { target, .. }
             | Self::SetGeoMode { target, .. }
             | Self::StartTiering { target, .. } => &target.source,
+            Self::LegacyUnchecked(inner) => inner.source(),
         }
     }
 }
@@ -722,9 +786,10 @@ const READ_CACHE_LEN: usize = 1 + 8 + 8;
 
 impl WireEncode for ShadowTopicRequest {
     fn encoded_size(&self) -> usize {
-        let source = self.source();
+        let operation = self.operation();
+        let source = operation.source();
         let head = 1 + 1 + source.origin.len() + 16 + 8;
-        head + match self {
+        head + match operation {
             Self::CreateStream { name, .. } | Self::RestoreStream { name, .. } => {
                 name.encoded_size()
             }
@@ -746,6 +811,7 @@ impl WireEncode for ShadowTopicRequest {
                 restored_revision, ..
             } => 16 + restored_revision.map_or(0, |_| 8),
             Self::SetGeoMode { .. } | Self::StartTiering { .. } => TARGET_LEN + 1,
+            Self::LegacyUnchecked(_) => unreachable!("operation() unwraps LegacyUnchecked"),
         }
     }
 
@@ -762,14 +828,15 @@ impl WireEncode for ShadowTopicRequest {
                   `MAX_PROOFS_PER_REQUEST`"
     )]
     fn encode(&self, buf: &mut BytesMut) {
-        let source = self.source();
+        let operation = self.operation();
+        let source = operation.source();
         buf.put_u8(self.kind());
         let origin = u8::try_from(source.origin.len()).expect("an origin fits a name");
         buf.put_u8(origin);
         buf.put_slice(source.origin.as_bytes());
         buf.put_u128_le(source.cluster_uid);
         buf.put_u64_le(source.stream_id);
-        match self {
+        match operation {
             Self::CreateStream { name, .. } | Self::RestoreStream { name, .. } => name.encode(buf),
             Self::RenameStream {
                 stream_id, name, ..
@@ -852,6 +919,7 @@ impl WireEncode for ShadowTopicRequest {
                 encode_target(target, buf);
                 buf.put_u8(geo_mode_code(*geo_mode));
             }
+            Self::LegacyUnchecked(_) => unreachable!("operation() unwraps LegacyUnchecked"),
         }
     }
 }
@@ -952,7 +1020,14 @@ fn decode_read_cache(buf: &[u8], position: usize) -> Result<ShadowReadCache, Wir
 
 impl WireDecode for ShadowTopicRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
-        let kind = read_u8(buf, 0)?;
+        let raw_kind = read_u8(buf, 0)?;
+        let guarded = raw_kind & RETIRE_GUARDED_KIND != 0;
+        let kind = raw_kind & !RETIRE_GUARDED_KIND;
+        if guarded && !is_legacy_unguarded_kind(kind) {
+            return Err(WireError::Validation(
+                format!("unknown shadow topic request kind {raw_kind}").into(),
+            ));
+        }
         let (origin, origin_len) = WireName::decode(slice_from(buf, 1)?)?;
         let mut position = 1 + origin_len;
         let cluster_uid = read_u128_le(buf, position)?;
@@ -1025,9 +1100,14 @@ impl WireDecode for ShadowTopicRequest {
             }
             _ => {
                 return Err(WireError::Validation(
-                    format!("unknown shadow topic request kind {kind}").into(),
+                    format!("unknown shadow topic request kind {raw_kind}").into(),
                 ));
             }
+        };
+        let request = if !guarded && is_legacy_unguarded_kind(kind) {
+            Self::LegacyUnchecked(Box::new(request))
+        } else {
+            request
         };
         Ok((request, position))
     }
@@ -1248,8 +1328,16 @@ impl StateHandler for ShadowTopicRequest {
     type State = StreamsInner;
 
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
+        let (operation, check_legacy_follow) = if let Self::LegacyUnchecked(inner) = self {
+            (inner.operation(), false)
+        } else {
+            (self, true)
+        };
+        if let Some(refusal) = retired_origin_refusal(operation, state, check_legacy_follow) {
+            return refusal;
+        }
         state.shadow_write = true;
-        let reply = match self {
+        let reply = match operation {
             Self::CreateStream { source, name } => create_stream(state, source, name, timestamp),
             Self::RenameStream {
                 stream_id,
@@ -1309,10 +1397,60 @@ impl StateHandler for ShadowTopicRequest {
             } => start_tiering(state, target, *here, *published),
             Self::ProveTopics { source, topics } => prove_topics(state, source, topics),
             Self::FinishRecovery { source } => finish_recovery(state, source, timestamp),
+            Self::LegacyUnchecked(_) => unreachable!("operation() unwraps LegacyUnchecked"),
         };
         state.shadow_write = false;
         reply
     }
+}
+
+/// Refuse any shadow follow operation for an origin that already retired,
+/// while leaving cleanup and recovery operations allowed. When replaying a
+/// pre-revision-23 entry (`check_legacy_follow == false`), preserve the
+/// original rules that refused only `SetReadCache`, `AddPartitions`,
+/// `SetGeoMode` and `StartTiering`.
+fn retired_origin_refusal(
+    request: &ShadowTopicRequest,
+    state: &StreamsInner,
+    check_legacy_follow: bool,
+) -> Option<ApplyReply> {
+    let refusal = match request {
+        ShadowTopicRequest::CreateStream { .. }
+        | ShadowTopicRequest::RenameStream { .. }
+        | ShadowTopicRequest::FollowSuccessor { .. }
+            if check_legacy_follow =>
+        {
+            ShadowTopicResult::StreamNotFound
+        }
+        ShadowTopicRequest::AdoptTopic { .. }
+        | ShadowTopicRequest::DetachTopic { .. }
+        | ShadowTopicRequest::ProveTopics { .. }
+            if check_legacy_follow =>
+        {
+            ShadowTopicResult::TopicNotFound
+        }
+        ShadowTopicRequest::SetReadCache { .. }
+        | ShadowTopicRequest::AddPartitions { .. }
+        | ShadowTopicRequest::SetGeoMode { .. }
+        | ShadowTopicRequest::StartTiering { .. } => ShadowTopicResult::TopicNotFound,
+        ShadowTopicRequest::CreateStream { .. }
+        | ShadowTopicRequest::RenameStream { .. }
+        | ShadowTopicRequest::RemoveStream { .. }
+        | ShadowTopicRequest::AdoptTopic { .. }
+        | ShadowTopicRequest::DetachTopic { .. }
+        | ShadowTopicRequest::RemoveTopic { .. }
+        | ShadowTopicRequest::RestoreStream { .. }
+        | ShadowTopicRequest::RestoreTopic { .. }
+        | ShadowTopicRequest::RestorePartitions { .. }
+        | ShadowTopicRequest::FollowSuccessor { .. }
+        | ShadowTopicRequest::ProveTopics { .. }
+        | ShadowTopicRequest::FinishRecovery { .. }
+        | ShadowTopicRequest::LegacyUnchecked(_) => return None,
+    };
+    state
+        .retired_origins
+        .contains_key(request.source().origin.as_str())
+        .then(|| ApplyReply::err(refusal))
 }
 
 /// Move every shadow stream of `source.origin` that came from
@@ -1649,9 +1787,6 @@ fn set_read_cache(
     target: &ShadowTopicTarget,
     read_cache: ShadowReadCache,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
@@ -1690,9 +1825,6 @@ fn start_tiering(
     here: bool,
     published: bool,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
@@ -1820,9 +1952,6 @@ fn set_geo_mode(
     target: &ShadowTopicTarget,
     geo_mode: GeoMode,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
@@ -1863,9 +1992,6 @@ fn add_shadow_partitions(
     create: &CreatePartitionsWithAssignmentsRequest,
     timestamp: IggyTimestamp,
 ) -> ApplyReply {
-    if state.retired_origins.contains_key(&target.source.origin) {
-        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
-    }
     let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };

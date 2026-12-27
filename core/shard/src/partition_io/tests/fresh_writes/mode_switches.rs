@@ -16,6 +16,10 @@
 // under the License.
 
 use super::*;
+use crate::ConsumerAttachment;
+use consensus::build_reply_message_with;
+use iggy_common::IggyError;
+use metadata::impls::metadata::StreamsFrontend;
 use partitions::ExecutorManifestPublisher;
 
 /// Give `owner` a store for the manifests of its partitions, which a
@@ -531,6 +535,155 @@ async fn given_a_send_held_behind_unpublished_whole_batches_when_the_shard_is_at
 
     assert!(not_accepted(&refused));
     assert_eq!(owner.metrics().fresh_cap_denials_value(), (0, 1));
+}
+
+#[test]
+fn given_no_users_when_authorizing_a_send_without_an_attachment_should_refuse() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.plane.inner_mut().0 =
+        IggyMetadata::new(None, None, None, None, IoTestMetadata::default(), None);
+    assert_eq!(
+        owner.authorize_partition_write(&send_request(namespace(), 1), None),
+        Err(IggyError::Unauthorized)
+    );
+}
+
+#[compio::test]
+async fn given_a_held_send_when_freshness_expires_should_count_each_refusal_once() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let answers = [1, 2].map(|client| {
+        let (reply, answer) = channel(1);
+        owner.hold_send(send_request(namespace(), client), reply, None);
+        answer
+    });
+    owner
+        .plane
+        .metadata()
+        .applied_frontier()
+        .begin_storage_verification();
+    owner.release_held_sends().await;
+    assert!(answers.iter().all(not_accepted));
+    assert_eq!(owner.metrics().fresh_load_value().1, 2);
+}
+
+#[compio::test]
+async fn given_two_staged_sends_when_the_first_session_ends_should_refuse_both() {
+    assert_staged_refusals(IggyError::StaleClient).await;
+}
+
+#[compio::test]
+async fn given_two_staged_sends_when_freshness_expires_should_refuse_both() {
+    assert_staged_refusals(IggyError::TransientNotAccepted).await;
+}
+
+async fn assert_staged_refusals(first_error: IggyError) {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 2);
+    let metadata = owner.plane.metadata();
+    let registration = PrepareHeader {
+        operation: Operation::Register,
+        client: 1,
+        op: 1,
+        ..Default::default()
+    };
+    let attachment = {
+        let mut table = metadata.client_table.borrow_mut();
+        table
+            .commit_register(
+                1,
+                0,
+                [0x5a; 32],
+                build_reply_message_with(&registration, 0, |_| {}),
+            )
+            .unwrap();
+        ConsumerAttachment {
+            session: table.attach_session(1, 1, 0).unwrap(),
+            metadata: metadata
+                .mux_stm
+                .streams()
+                .consumer_offset_metadata(namespace(), None, 1)
+                .unwrap(),
+        }
+    };
+    pumped(&owner, async {
+        let (reply, first) = channel(1);
+        assert!(!owner.offer_routed_fresh_send(
+            send_request(namespace(), 1),
+            reply,
+            Some(attachment)
+        ));
+        until(&owner, |_| uploader.started() == 1).await;
+        let second = submit_send(&owner, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        if first_error == IggyError::StaleClient {
+            assert!(metadata.client_table.borrow_mut().end_session(1, 0, 1, 2));
+        } else {
+            metadata.applied_frontier().begin_storage_verification();
+        }
+        uploader.settle(0, true);
+        until(&owner, |_| !first.is_empty()).await;
+        assert_eq!(status(&first), first_error.as_code());
+        assert!(
+            !second.is_empty(),
+            "the second claim must be refused before its upload finishes"
+        );
+        assert!(not_accepted(&second));
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert!(owner.fresh_writes.unanswered_sends().borrow().is_empty());
+        uploader.settle(1, true);
+        until(&owner, |owner| owner.metrics().fresh_load_value().2 == 0).await;
+        assert_eq!(committed_end(&owner), 0);
+        assert_eq!(owner.metrics().fresh_load_value().1, 2);
+    })
+    .await;
+}
+
+/// Two sends wait behind unpublished whole batches, and the shard stops
+/// taking partition requests. The first is refused when its delay ends, well
+/// before the hold itself does, and the second is refused with it.
+#[compio::test]
+async fn given_delayed_sends_when_partition_requests_stop_should_refuse_them_before_their_upload() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_whole_tail_hold_max(Duration::from_secs(3600));
+
+    let (first, second) = pumped(&owner, async {
+        place_behind_an_unpublished_whole_batch(&owner).await;
+        let first = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 1
+        })
+        .await;
+        let second = submit_send(&owner, 3, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 2
+        })
+        .await;
+
+        owner
+            .plane
+            .metadata()
+            .applied_frontier()
+            .begin_storage_verification();
+        until(&owner, |_| !first.is_empty() && !second.is_empty()).await;
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert_eq!(uploader.attempts.get(), 0);
+        assert_eq!(committed_end(&owner), 1);
+        (first, second)
+    })
+    .await;
+
+    assert!(not_accepted(&first));
+    assert!(not_accepted(&second));
 }
 
 /// Two sends wait behind unpublished whole batches. The first is asked

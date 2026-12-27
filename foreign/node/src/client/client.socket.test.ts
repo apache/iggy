@@ -87,6 +87,7 @@ import { SimpleClient } from './client.js';
 const TEST_SESSION = 42n;
 const PARTITION_ID_SIZE = 4;
 const DEFERRED_POLL_CAPACITY_EXCEEDED = 90;
+const FREE_SPACE_RESERVE_REACHED = 4109;
 const INVALID_SIZE_BYTES = 80;
 const HISTORY_UNAVAILABLE = 87;
 const LIFECYCLE_BUSY = 88;
@@ -773,6 +774,84 @@ describe('unified partition routing', () => {
       assert.ok(ids.every((id) => id > 0n));
       assert.equal(framesOf(cluster.primary, Operation.Register).length, 0);
     } finally {
+      await cluster.close();
+    }
+  });
+
+  /**
+   * Answers the first `refusals` sends below the free-space reserve, and every later one with success. `atSend` sees
+   * the number of each send before its answer, and a send that it returns false for gets no answer.
+   */
+  const reserveCluster = (refusals: number, atSend: (send: number) => boolean = () => true) => {
+    let sends = 0;
+    return startPollCluster((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] !== Operation.SendMessages) return false;
+      sends += 1;
+      if (atSend(sends))
+        socket.write(sends <= refusals
+          ? replyFrame(frame, Operation.SendMessages, Buffer.alloc(0), FREE_SPACE_RESERVE_REACHED)
+          : replyFrame(frame, Operation.SendMessages, Buffer.alloc(0)));
+      return true;
+    });
+  };
+
+  /** The budget of a send below the reserve, on a mocked clock that only the server moves. */
+  const RESERVE_BUDGET_MS = 300;
+
+  it('sends the same request again on its route while the primary is below its free-space reserve', async () => {
+    const cluster = await reserveCluster(2);
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend);
+      const sends = framesOf(cluster.primary, Operation.SendMessages);
+      assert.equal(sends.length, 3);
+      for (const send of sends) assert.deepEqual(send, sends[0]);
+      assert.equal(countCommand(cluster.coordinator, COMMAND_CODE.GetPartitionRoute), 1);
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  it('ends a send refused below the free-space reserve until its deadline with that refusal', async (context) => {
+    // The deadline passes as the second refusal arrives, so it ends the call between two sends.
+    const cluster = await reserveCluster(Number.POSITIVE_INFINITY, (send) => {
+      if (send === 2) context.mock.timers.tick(RESERVE_BUDGET_MS);
+      return true;
+    });
+    try {
+      context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const deadline = Date.now() + RESERVE_BUDGET_MS;
+      await assert.rejects(
+        cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline }),
+        (error: unknown) => error instanceof ResponseError &&
+          error.errorCode === FREE_SPACE_RESERVE_REACHED && error.commandCode === COMMAND_CODE.SendMessages);
+      const sends = framesOf(cluster.primary, Operation.SendMessages);
+      assert.equal(sends.length, 2);
+      for (const send of sends) assert.deepEqual(send, sends[0]);
+      assert.equal(countCommand(cluster.coordinator, COMMAND_CODE.GetPartitionRoute), 1);
+    } finally {
+      context.mock.timers.reset();
+      await cluster.close();
+    }
+  });
+
+  it('ends a send as uncertain when its deadline passes before its last attempt is answered', async (context) => {
+    // The second send can still commit after the deadline, so the earlier refusal does not settle the call.
+    const cluster = await reserveCluster(Number.POSITIVE_INFINITY, (send) => {
+      if (send === 1) return true;
+      context.mock.timers.tick(RESERVE_BUDGET_MS);
+      return false;
+    });
+    try {
+      context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const deadline = Date.now() + RESERVE_BUDGET_MS;
+      await assert.rejects(
+        cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline }),
+        OperationUncertainError);
+      const sends = framesOf(cluster.primary, Operation.SendMessages);
+      assert.equal(sends.length, 2);
+      for (const send of sends) assert.deepEqual(send, sends[0]);
+    } finally {
+      context.mock.timers.reset();
       await cluster.close();
     }
   });

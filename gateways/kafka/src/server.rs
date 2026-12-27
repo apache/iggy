@@ -47,7 +47,7 @@ use crate::bridge::{IggyBridge, PermissionBoard, UserAccess};
 use crate::cluster_id::ClusterId;
 use crate::coordinator::{Coordination, CoordinationConfig};
 use crate::error::{KafkaProtocolError, Result};
-use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
+use crate::group::{AnotherGateway, GroupCoordinator, GroupCoordinatorConfig};
 use crate::listener::{
     BROKERS_BY_CLIENT_CIDR, BrokerEntry, ClientNetworkBroker, ListenerConfig, NetworkEndpoints,
     SecurityProtocol, check_brokers, check_brokers_by_client_cidr, endpoints_by_network, peers_of,
@@ -771,7 +771,8 @@ impl KafkaGateway {
     }
 
     /// The state every connection of [`Self::run`] shares. The group coordinator stops with
-    /// `cancel`. With the coordinator log, the groups are shared with the other gateways.
+    /// `cancel`. With the coordinator log, the groups are shared with the other gateways. Without
+    /// it, the listed gateway with the lowest node id coordinates every group.
     async fn shared_state(
         &self,
         cluster_id: ClusterId,
@@ -787,8 +788,11 @@ impl KafkaGateway {
         .with_node_id(self.config.node_id)
         .with_max_topics_per_admin_request(self.config.max_topics_per_admin_request)
         .with_auto_topic_creation(self.config.auto_topic_creation);
+        let own = self.config.node_id;
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);
+        } else if self.config.brokers.iter().any(|entry| entry.node_id < own) {
+            state.groups.set_home(Arc::new(AnotherGateway));
         }
         Ok(state)
     }

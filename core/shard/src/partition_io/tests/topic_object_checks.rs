@@ -97,7 +97,7 @@ async fn publish(owner: &IoTestShard, objects: &Objects) {
 
 /// Run one pass and settle the read it started.
 async fn settled_pass(owner: &IoTestShard) {
-    owner.on_check_topic_objects(IggyTimestamp::now());
+    owner.on_check_topic_objects(owner.bus.monotonic_micros());
     until(owner, |owner| owner.inbox_len() > 0).await;
     match owner.inbox.try_recv() {
         Ok(ShardFrame::Lifecycle(LifecycleFrame::TopicObjectCheckFinished(finished))) => {
@@ -119,7 +119,7 @@ async fn given_the_object_of_its_geo_topic_in_the_store_when_a_pass_runs_should_
 
     publish(&owner, &objects).await;
     // A read that found nothing waits its retry before the next one.
-    owner.on_check_topic_objects(IggyTimestamp::now());
+    owner.on_check_topic_objects(owner.bus.monotonic_micros());
     compio::time::sleep(TASK_POLL_INTERVAL * 10).await;
     assert_eq!(owner.inbox_len(), 0, "no read is on its way");
     compio::time::sleep(partitions::TOPIC_OBJECT_RETRY).await;
@@ -136,7 +136,7 @@ async fn given_no_topic_objects_when_a_pass_runs_should_read_nothing() {
     let (owner, objects) = geo_owner(false);
     publish(&owner, &objects).await;
 
-    owner.on_check_topic_objects(IggyTimestamp::now());
+    owner.on_check_topic_objects(owner.bus.monotonic_micros());
     compio::time::sleep(TASK_POLL_INTERVAL * 10).await;
 
     assert_eq!(owner.inbox_len(), 0, "no read is on its way");

@@ -440,7 +440,20 @@ where
         self.ensure_materialization_recovery();
     }
 
-    /// Capture the ideal-storage simulator's durable state at process loss.
+    /// Whether no job and no WAL write of this partition runs, so a simulator
+    /// can unmount it and open its stores again.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn writers_idle(&self) -> bool {
+        !self.io_active.has_work()
+            && self
+                .persistence
+                .as_ref()
+                .is_none_or(|persistence| persistence.is_quiescent())
+    }
+
+    /// Capture the ideal-storage simulator's durable state at process loss, or
+    /// when its node unmounts it.
     #[cfg(any(test, feature = "simulator"))]
     pub fn take_retained_state(&mut self) -> crate::RetainedPartitionState {
         crate::RetainedPartitionState {
