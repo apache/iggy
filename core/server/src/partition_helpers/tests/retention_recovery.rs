@@ -15,11 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::legacy_wal_recovery::disk_snapshot;
 use super::*;
 use crate::server_error::RefusalReason;
-use partitions::SegmentInspectionError;
 use partitions::segment_chain::{self, ChainRecord, HashSource, SegmentRecord};
 use partitions::tiered_floor::AdvanceTieredFloor;
+use partitions::{SegmentInspectionError, SegmentRepair};
 use std::os::unix::fs::FileExt;
 
 const RESERVED_START: u64 = 100;
@@ -140,6 +141,19 @@ async fn trimmed_empty_load<'a>(
     }
 }
 
+async fn inspect_trimmed_empty_partition(
+    config: &ServerConfig,
+) -> Result<Vec<SegmentRepair>, RefusalReason> {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
+    let load = trimmed_empty_load(config, &metadata).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let before = disk_snapshot(&directory);
+    let result = crate::boot::inspect_fixture_wal(&load, 1, false).await;
+    assert_eq!(disk_snapshot(&directory), before);
+    result.map(|(repairs, _)| repairs)
+}
+
 async fn load_trimmed_empty_partition(
     config: &ServerConfig,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
@@ -202,6 +216,11 @@ async fn loading_a_trimmed_empty_partition_twice_recovers_the_reserved_segment()
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
     prepare_trimmed_empty_partition(&config, false).await;
+    let repairs = inspect_trimmed_empty_partition(&config).await.unwrap();
+    assert!(repairs.contains(&SegmentRepair::ReanchorEmpty {
+        from: OLD_EMPTY_START,
+        to: RESERVED_START,
+    }));
     assert_empty_partition_reopens_at_reservation(&config).await;
 }
 
@@ -423,6 +442,12 @@ async fn loading_after_a_partial_reanchor_recovers_without_a_second_trim() {
             partitions::segment_anchor::anchor_path(&dir, OLD_EMPTY_START)
         };
         std::fs::create_dir(&blocker).unwrap();
+        let refused = inspect_trimmed_empty_partition(&config).await.unwrap_err();
+        assert!(matches!(
+            refused,
+            RefusalReason::Segments(SegmentInspectionError::ReanchorPath { path, source })
+                if path == Path::new(&blocker) && source.kind() == std::io::ErrorKind::IsADirectory
+        ));
         let err = load_trimmed_empty_partition(&config).await.unwrap_err();
         let expected = if advance_to_plant {
             IggyError::CannotCreateSegmentLogFile(planted.clone())
@@ -441,6 +466,11 @@ async fn loading_after_a_partial_reanchor_recovers_without_a_second_trim() {
         assert_eq!(chain.trim_point(), Some(RESERVED_START - 1));
 
         std::fs::remove_dir(&blocker).unwrap();
+        let repairs = inspect_trimmed_empty_partition(&config).await.unwrap();
+        assert!(repairs.contains(&SegmentRepair::ReanchorEmpty {
+            from: OLD_EMPTY_START,
+            to: RESERVED_START,
+        }));
         assert_empty_partition_reopens_at_reservation(&config).await;
     }
 }

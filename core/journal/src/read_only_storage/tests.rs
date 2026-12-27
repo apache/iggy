@@ -176,6 +176,38 @@ async fn given_a_link_out_of_the_data_directory_when_opening_should_refuse_it() 
 }
 
 #[compio::test]
+async fn given_projected_file_names_when_checking_the_layout_should_leave_the_overlay_unchanged() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    let file = root.join("file");
+    let link = root.join("link");
+    let missing = root.join("missing");
+    std::fs::write(&file, b"retained").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let storage = ReadOnlyStorage::new(root).unwrap();
+    let _through_link = storage.open(&link, OpenMode::Read).await.unwrap();
+    assert_eq!(
+        storage.check_file_or_absent(&link).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        storage.check_file_or_absent(root).unwrap_err().kind(),
+        io::ErrorKind::IsADirectory
+    );
+    storage.check_file_or_absent(&missing).unwrap();
+    storage.check_file_or_absent(&file).unwrap();
+    let projected = root.join("projected");
+    storage.hard_link(&file, &projected).await.unwrap();
+    storage.remove_file(&file).await.unwrap();
+    let changes = storage.planned_changes();
+    storage.check_file_or_absent(&projected).unwrap();
+    storage.check_file_or_absent(&file).unwrap();
+    assert_eq!(storage.planned_changes(), changes);
+    assert!(!projected.exists());
+    assert_eq!(std::fs::read(file).unwrap(), b"retained");
+}
+
+#[compio::test]
 async fn given_changes_through_the_storage_when_reading_back_should_see_them_and_leave_the_disk_unchanged()
  {
     let directory = tempdir().expect("temporary directory");

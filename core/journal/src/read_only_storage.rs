@@ -188,6 +188,32 @@ impl ReadOnlyStorage {
         })
     }
 
+    /// Check that a name in the projected directory is free or names a regular file.
+    /// Unlike opening the file, this also works for a name boot only needs to unlink.
+    ///
+    /// # Errors
+    /// Returns an error for a directory, link, special file, or an unreadable layout.
+    pub fn check_file_or_absent(&self, path: &Path) -> io::Result<()> {
+        let key = self.key(path)?;
+        self.require_parent(&key)?;
+        match self.overlay_entry(&key)? {
+            Some(Entry::Removed | Entry::File(_)) => return Ok(()),
+            Some(Entry::Directory) => return Err(io::ErrorKind::IsADirectory.into()),
+            // A cached open follows the final symlink. Check the directory entry itself.
+            Some(Entry::DiskFile(_)) | None => {}
+        }
+        match std::fs::symlink_metadata(key) {
+            Ok(metadata) if metadata.is_file() => Ok(()),
+            Ok(metadata) if metadata.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Return the disk file behind a name that WAL recovery republishes.
     ///
     /// # Errors

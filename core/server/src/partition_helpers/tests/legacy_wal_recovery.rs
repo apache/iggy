@@ -335,7 +335,7 @@ async fn inspect_sealed_checkpoint(
     result
 }
 
-fn disk_snapshot(directory: &Path) -> BTreeMap<PathBuf, (u64, Option<Vec<u8>>)> {
+pub(super) fn disk_snapshot(directory: &Path) -> BTreeMap<PathBuf, (u64, Option<Vec<u8>>)> {
     let mut files = BTreeMap::new();
     for entry in std::fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
