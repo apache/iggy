@@ -6574,6 +6574,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.13.5",
  "rmcp",
+ "rustls",
  "secrecy",
  "serde",
  "serde_json",
@@ -6584,6 +6585,7 @@ dependencies = [
  "test-case",
  "testcontainers",
  "tokio",
+ "tokio-rustls",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
@@ -7498,6 +7500,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "x509-parser",
  "zeroize",
 ]
 
