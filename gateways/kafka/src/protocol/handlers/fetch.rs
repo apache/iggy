@@ -404,24 +404,16 @@ fn written_at(write: &mut watch::Receiver<Option<Instant>>) -> Instant {
     seen.unwrap_or_else(Instant::now)
 }
 
-/// The topics of `waits` that a record wait saw made again, each with the time when it saw that.
-/// Only a probe from then on shows the Fetch the new history.
-fn made_again(waits: &BTreeMap<usize, WaitGuard>) -> BTreeMap<usize, Instant> {
-    waits
-        .iter()
-        .filter_map(|(&topic, wait)| Some((topic, wait.replaced()?)))
-        .collect()
-}
-
-/// Adds `topics` to the probes that are `due`, each with the oldest start that a probe of it can
-/// have. A topic that is due already stays in its place, with the later of the two starts.
-fn add_due(due: &mut VecDeque<(usize, Instant)>, mut topics: BTreeMap<usize, Instant>) {
-    for (topic, since) in due.iter_mut() {
-        if let Some(later) = topics.remove(topic) {
-            *since = later.max(*since);
+/// Puts `topic` before the other probes that are `due`, with `since` as the oldest start that its
+/// probe can have, or the later one that it has there already.
+fn put_first(due: &mut VecDeque<(usize, Instant)>, topic: usize, mut since: Instant) {
+    due.retain(|&(other, start)| {
+        if other == topic {
+            since = since.max(start);
         }
-    }
-    due.extend(topics);
+        other != topic
+    });
+    due.push_front((topic, since));
 }
 
 /// The topics behind `writes` whose last gateway write ended at `since` or later, each with the
@@ -683,8 +675,9 @@ impl<'a> Fetch<'a> {
     /// until the waits see records of its topic after it, and it probes when they stop covering the
     /// Fetch first. A record that the record watch of a topic sees past a partition that waits
     /// wakes it with no probe, also while it waits for one, and a write to another partition wakes
-    /// nothing. One in a newer history of the partition shows that the topic was made again, and
-    /// probes it at once. A topic not probed keeps its last probe.
+    /// nothing. One in a newer history of the partition shows that the topic was made again. The
+    /// Fetch then probes it before the topics that are left, or takes a probe of another Fetch that
+    /// shows the new history. A topic not probed keeps its last probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
@@ -782,10 +775,20 @@ impl<'a> Fetch<'a> {
                     probes[topic] = readable(&snapshot, Instant::now());
                     fresh = true;
                 }
+                // The records of a topic made again can end the wait, and the next probe can be slow.
+                if waits
+                    .get(&topic)
+                    .is_some_and(|wait| wait.replaced().is_some())
+                {
+                    break;
+                }
             }
             if in_round && due.is_empty() {
                 in_round = false;
                 round_at = (Instant::now() + board.interval()).min(wait_until);
+            }
+            if seen {
+                fresh |= self.follow_replaced(&waits, &mut due, &mut probes, &mut left);
             }
             let now = Instant::now();
             for (&topic, wait) in &waits {
@@ -800,9 +803,6 @@ impl<'a> Fetch<'a> {
                 break HashSet::new();
             }
             missed.extend(left.lapsed(&waits));
-            if seen {
-                add_due(&mut due, made_again(&waits));
-            }
             if watched {
                 self.wait_on(&mut waits, held, &probes, (&wake, &mailbox));
             }
@@ -810,6 +810,36 @@ impl<'a> Fetch<'a> {
         drop(waits);
         let runs = mailbox.take();
         (probes, Watched { runs, uncovered })
+    }
+
+    /// Follows each topic of `waits` that a record wait saw made again. If the newest probe on the
+    /// board shows the new history, as one for another Fetch can, that probe goes to `probes`,
+    /// however old it is. Otherwise the topic goes to the front of `due`, for a probe that starts
+    /// after the record wait saw it. Whether a probe went to `probes`.
+    fn follow_replaced(
+        &self,
+        waits: &BTreeMap<usize, WaitGuard>,
+        due: &mut VecDeque<(usize, Instant)>,
+        probes: &mut Probes,
+        left: &mut LeftWrites,
+    ) -> bool {
+        let mut fresh = false;
+        for (&topic, wait) in waits {
+            let Some(at) = wait.replaced() else {
+                continue;
+            };
+            match self.state.probe_board.newest(self.topics[topic]) {
+                Some(snapshot) if wait.shown_by(&snapshot) => {
+                    left.probed(topic, snapshot.started);
+                    probes[topic] = readable(&snapshot, Instant::now());
+                    fresh = true;
+                }
+                // It failed, or read a node that lags. The next round probes the topic again.
+                Some(snapshot) if snapshot.started >= at => {}
+                _ => put_first(due, topic, at),
+            }
+        }
+        fresh
     }
 
     /// Raises `probes` to the ends that record waits saw, once the wait ran out, and returns the

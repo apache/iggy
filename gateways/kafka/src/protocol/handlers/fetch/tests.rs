@@ -1831,12 +1831,22 @@ fn offline_gateway() -> (Arc<IggyBridge>, GatewayState) {
 
 /// Starts a probe of topic `a` that takes `takes` and then shows `found`, for another Fetch.
 async fn hold_probe(board: &ProbeBoard, takes: Duration, found: (u32, PartitionProbe)) {
+    hold_probe_of(board, "a", takes, found).await;
+}
+
+/// [`hold_probe`] for `topic`.
+async fn hold_probe_of(
+    board: &ProbeBoard,
+    topic: &str,
+    takes: Duration,
+    found: (u32, PartitionProbe),
+) {
     let load = move || async move {
         sleep(takes).await;
         Ok(Arc::new(std::iter::once(found).collect()))
     };
     let now = Instant::now();
-    let probe = board.probe("a", now, now + Duration::from_millis(1), load);
+    let probe = board.probe(topic, now, now + Duration::from_millis(1), load);
     assert!(probe.await.is_none(), "the probe still runs");
 }
 
@@ -1970,14 +1980,81 @@ async fn given_more_new_topics_than_get_a_probe_should_follow_the_writes_to_no_o
 }
 
 #[test]
-fn given_a_topic_that_is_due_when_it_is_made_again_should_get_one_probe_from_the_later_time() {
+fn given_a_topic_that_is_due_when_it_is_made_again_should_get_one_probe_first_from_the_later_time()
+{
     let now = Instant::now();
     let later = now + PROBE_INTERVAL;
-    let mut due = VecDeque::from([(2, now), (0, later)]);
+    let mut due = VecDeque::from([(2, now), (0, later), (1, now)]);
     for _ in 0..2 {
-        add_due(&mut due, BTreeMap::from([(0, now), (1, now), (2, later)]));
+        put_first(&mut due, 0, now);
+        put_first(&mut due, 1, later);
     }
-    assert_eq!(due, VecDeque::from([(2, later), (0, later), (1, now)]));
+    assert_eq!(due, VecDeque::from([(1, later), (0, later), (2, now)]));
+}
+
+/// A round probes topic `slow` first, and that probe outlasts the wait. Meanwhile topic `a` gets
+/// deleted and created again, with a record. Another Fetch probes it before the record watch sees
+/// that, or after.
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_made_again_when_the_probe_of_another_is_slow_should_end_the_wait_at_once() {
+    let in_history = |incarnation, probe| PartitionProbe {
+        incarnation,
+        ..probe
+    };
+    let (empty, with_a_record) = (in_history(1, probe(0, 0)), in_history(2, probe(1, 10)));
+    let takes = PROBE_INTERVAL / 10;
+    let mut request = request(&[("slow", &[0]), ("a", &[0])])
+        .with_max_wait_ms(5_000)
+        .with_min_bytes(1)
+        .with_max_bytes(1024 * 1024);
+    for topic in &mut request.topics {
+        topic.partitions[0].partition_max_bytes = 1024 * 1024;
+    }
+    for probed_before in [true, false] {
+        let (bridge, state) = offline_gateway();
+        let board = &state.probe_board;
+        let watch = watch_of(board, "a").await;
+        hold_probe_of(board, "slow", Duration::from_mins(1), (0, empty)).await;
+        let connection = ConnectionState::default();
+        let started = Instant::now();
+        let give_up_at = started + REQUEST_DEADLINE;
+        let fetch = Fetch::new(&bridge, &state, &connection, &request, give_up_at);
+        let in_hand = [probes(&[(0, empty)]), probes(&[(0, empty)])].concat();
+        let wait = fetch.wait(
+            (in_hand, Writes::new()),
+            &[false, false],
+            request.min_bytes,
+            started,
+            started + fetch.max_wait,
+        );
+        let made_again = async {
+            // The first round waits for the slow probe by then.
+            sleep(2 * PROBE_INTERVAL).await;
+            if probed_before {
+                hold_probe(board, takes, (0, with_a_record)).await;
+                sleep(takes).await;
+            }
+            let _: Vec<u32> = watch.observe(&[SeenEnd {
+                partition: 0,
+                end: 1,
+                incarnation: 2,
+                record_size: 10,
+            }]);
+            if !probed_before {
+                hold_probe(board, takes, (0, with_a_record)).await;
+            }
+        };
+        let ((probes, _), ()) = tokio::join!(wait, made_again);
+        let took = started.elapsed();
+        assert!(
+            took < 3 * PROBE_INTERVAL,
+            "the record waited for the slow probe: {took:?}, probed before: {probed_before}"
+        );
+        assert!(
+            matches!(position(&fetch.wanted[1], &probes), Position::Behind { .. }),
+            "the record of the new topic, probed before: {probed_before}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

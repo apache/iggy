@@ -807,6 +807,31 @@ impl WaitGuard {
         drop(seen);
         newest
     }
+
+    /// Whether `snapshot` shows each newer history that [`Self::replaced`] tells of, or one after
+    /// it. The Fetch then needs no later probe.
+    #[must_use]
+    pub fn shown_by(&self, snapshot: &Snapshot) -> bool {
+        let Ok(probe) = &snapshot.probe else {
+            return false;
+        };
+        let seen = self
+            .topic
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let shown = self.partitions.iter().all(|from| {
+            let newest = seen
+                .get(&from.partition)
+                .map_or(from.incarnation, |(end, _)| end.incarnation);
+            !replaces(newest, from.incarnation)
+                || probe
+                    .get(from.partition)
+                    .is_some_and(|shown| shown.incarnation >= newest)
+        });
+        drop(seen);
+        shown
+    }
 }
 
 impl Drop for WaitGuard {
@@ -1161,7 +1186,7 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
-    use crate::bridge::iggy_bridge::test_pages;
+    use crate::bridge::iggy_bridge::{PartitionProbe, test_pages};
 
     /// A load that counts itself and ends when `release` says so.
     fn gated(
@@ -1926,6 +1951,48 @@ mod tests {
                 recheck_at: Some(now + SEEN_TTL),
             },
             "the Fetches of the old history probe, so they need no wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_topic_made_again_when_a_probe_shows_it_should_need_no_later_probe() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let wait = board.wait_on("a", vec![from(0, 5), from(1, 5)], &wake(), None);
+        // The record wait saw nothing of partition 1.
+        let end = SeenEnd {
+            incarnation: 3,
+            ..seen(0, 1)
+        };
+        let _: Vec<u32> = watch.observe(&[end]);
+        let probed = |incarnation: u64| {
+            let partition = PartitionProbe {
+                high_watermark: 0,
+                average_size: 0,
+                messages_count: 0,
+                incarnation,
+            };
+            Arc::new([(0, partition), (1, partition)].into_iter().collect())
+        };
+        let started = Instant::now();
+        let shows = |probe: TopicProbed, last_good: Option<Good>| {
+            wait.shown_by(&Snapshot {
+                started,
+                probe,
+                last_good,
+            })
+        };
+        assert!(!shows(Ok(probed(1)), None));
+        assert!(!shows(Ok(probed(2)), None), "made again since");
+        assert!(shows(Ok(probed(3)), None));
+        assert!(shows(Ok(probed(4)), None), "made again once more");
+        let last_good = Good {
+            started,
+            probe: probed(3),
+        };
+        assert!(
+            !shows(Err(3), Some(last_good)),
+            "the newest probe failed, so the topic can be gone"
         );
     }
 
