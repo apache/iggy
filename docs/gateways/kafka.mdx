@@ -91,6 +91,10 @@ Gateway idempotence is on by default. With `IGGY_KAFKA_IDEMPOTENT_PRODUCERS=true
 
 Deduplication is bounded. Each partition retains five batches per producer and at most 4096 producers. It expires producers after 24 hours without writes. A retry outside retained history can duplicate a batch. Message IDs do not provide this guarantee.
 
+A batch gets `UNKNOWN_PRODUCER_ID` (59) when the partition does not hold its producer and the batch does not start at sequence 0. Either the partition dropped the producer, or the first batch of the producer did not arrive yet. From Produce v5, the answer carries a `log_start_offset`. It is `-1` when a gateway refuses the batch for the first time, and `0` when the same gateway refuses it again within 2 minutes. Gateway 0.2.0 always answers `0`.
+
+A client can always send a refused batch again with the same producer ID, epoch and sequence, because the partition writes it once. The Java producer does that after `-1`, once its earlier batches ended. After `0`, it starts a new epoch at sequence 0 and sends its open batches again. A new epoch is safe only when the client knows how each earlier batch ended, because the partition does not compare the batches of two epochs. A gateway can work on a send for up to 45 seconds. So a client that does not wait for its first batch can get the `0` too early, and the partition can then store that batch twice. The [idempotence reference](https://github.com/apache/iggy/blob/master/gateways/kafka/docs/IDEMPOTENCE.md#behavior) describes the limits.
+
 Transactions are unsupported. Transactional producer initialization and Produce requests are refused. Do not configure `transactional.id`.
 
 The Iggy topic's durability policy controls storage guarantees. `IGGY_KAFKA_TOPIC_DURABILITY` sets the policy of each topic that the gateway creates, `replicated` by default, so an acknowledgement does not prove stable-storage synchronization. `flush.messages=1` or `flush.ms=0` on a create makes the messages of that topic `persisted`. Use `persisted` when acknowledged messages must survive loss of volatile copies. A named Docker volume alone does not strengthen an acknowledgement.
