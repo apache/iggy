@@ -388,7 +388,6 @@ pub fn name_reason(error: &BridgeError) -> String {
         BridgeError::InvalidConfig(_)
         | BridgeError::Iggy(_)
         | BridgeError::Timeout
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }
@@ -409,12 +408,10 @@ pub fn name_reason(error: &BridgeError) -> String {
 /// the present participle of what the bridge call was doing (`"reading"`/`"altering"`), reused
 /// in both the timeout log and the generic internal-error message.
 ///
-/// Only [`BridgeError::Timeout`] gets its own arm. `InvalidKafkaTopicName` and `SendLost` are
-/// unreachable here: the handler already validated the Kafka name before calling the bridge (so
-/// the bridge's own, redundant validation inside `get_kafka_topic`/`update_kafka_topic_config`
-/// cannot fail), and `SendLost` is only ever produced by the Produce path (`iggy_bridge/produce.rs`),
-/// never by a config read or write. Both fall into the generic arm below rather than keeping a
-/// branch no call site here can reach.
+/// `InvalidKafkaTopicName` is unreachable here: the handler already validated the Kafka name before
+/// calling the bridge, so the bridge's own, redundant validation inside
+/// `get_kafka_topic`/`update_kafka_topic_config` cannot fail. It falls into the generic arm below
+/// rather than keeping a branch no call site here can reach.
 #[must_use]
 pub fn bridge_failure(error: &BridgeError, handler: &str, action: &str) -> (i16, Option<StrBytes>) {
     let code = error.to_kafka_error_code();
@@ -429,7 +426,6 @@ pub fn bridge_failure(error: &BridgeError, handler: &str, action: &str) -> (i16,
         }
         other @ (BridgeError::InvalidConfig(_)
         | BridgeError::Iggy(_)
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }

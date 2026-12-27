@@ -828,7 +828,6 @@ const fn out_of_reach(error: &BridgeError) -> bool {
         BridgeError::Timeout => true,
         BridgeError::Iggy(error) => is_unreachable(error),
         BridgeError::InvalidConfig(_)
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }
