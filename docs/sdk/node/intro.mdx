@@ -202,6 +202,8 @@ The client constructor accepts a few options:
 - **poolSize**: the client currently supports exactly one pooled connection. `min`/`max` above 1 throw.
 - **TLS**: set `transport: 'TLS'` and pass Node `tls.ConnectionOptions` in `options`. See the [tcp-tls example](https://github.com/apache/iggy/tree/server-0.10.0/examples/node/src/tcp-tls).
 
+> Unreleased: `RawClient` replaces the `sessionReset` event with `session`. Its `SessionChange` payload contains `state` and `signedIn`. Ignore `state === 'active'` to handle resets only. On `active`, `signedIn` is always true. Otherwise it indicates whether a signed-in session ended. Read `sessionState` for the current state. `canAuthenticate` is true while the client is signed in, is signing in or has credentials to sign in again.
+
 ## Beyond the basics
 
 - **Consumer groups**: `client.group` manages groups (including ensure-and-join in one call), and `client.message.reader` or `client.consumerGroup` reads the assigned partitions. A one-shot poll names one partition.

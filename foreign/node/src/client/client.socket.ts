@@ -24,7 +24,8 @@ import { DeserializeError, ResponseError, responseError } from '../wire/error.ut
 import { IggyConnection, endpointKey, type Endpoint } from './client.connection.js';
 import { DEFAULT_MAX_RESPONSE_FRAME_SIZE, normalizeClientConfig } from './client.config.js';
 import {
-  ChangeSignal, FetchProgressUncertainError, MutationLanes, NotConnectedError, OperationUncertainError, OperationNotRetainedError,
+  ChangeSignal, FetchProgressUncertainError, FetchSessionChangedError, MutationLanes, NotConnectedError,
+  OperationUncertainError, OperationNotRetainedError,
   OPERATION_TIMEOUT_MS, PermitPool, VsrResponseTimeoutError, pause, waitWithin, type ClientOperation
 } from './client.operation.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT, PING } from '../wire/index.js';
@@ -653,9 +654,12 @@ export class CommandResponseStream extends EventEmitter {
           }
           mayHaveCommitted = false;
           if (lineage !== this.lineage) {
-            if (uncertain.size > 0)
-              throw new FetchProgressUncertainError(operation.id, responseError(command, UNAUTHENTICATED));
-            throw responseError(command, UNAUTHENTICATED);
+            const progress = new Set(uncertain);
+            for (const section of sections)
+              if (section.status === 0 && section.messagesCount > 0) progress.add(section.partitionId);
+            const interrupted = new FetchSessionChangedError(progress);
+            if (uncertain.size > 0) throw new FetchProgressUncertainError(operation.id, interrupted);
+            throw interrupted;
           }
         } else if (commits && !attempt.error) {
           mayHaveCommitted = false;

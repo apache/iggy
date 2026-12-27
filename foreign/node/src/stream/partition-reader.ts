@@ -18,7 +18,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { debug } from '../client/client.debug.js';
 import type { ClientProvider, RawClient, SessionChange } from '../client/client.type.js';
-import { FetchProgressUncertainError, OperationUncertainError } from '../client/client.operation.js';
+import { FetchProgressUncertainError, FetchSessionChangedError, OperationUncertainError } from '../client/client.operation.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { DeserializeError, ResponseError, responseError } from '../wire/error.utils.js';
 import type { Id } from '../wire/identifier.utils.js';
@@ -594,7 +594,14 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       if (this.endedError) throw this.endedError;
       let entry: Entry | undefined;
       while (this.queue.length > 0) {
-        const index = this.queue.findIndex((item) => !item.batch || !this.pendingOwner(item.batch));
+        const index = this.queue.findIndex((item, at) => {
+          if (item.batch) return !this.pendingOwner(item.batch);
+          // A seek past the error would also discard earlier messages still waiting for their owner.
+          if (item.error?.skip || item.error?.lost)
+            return !this.queue.some((held, earlier) => earlier < at && held.batch &&
+              held.partitionId === item.partitionId && held.generation === item.generation);
+          return true;
+        });
         if (index < 0) break;
         entry = index === 0 ? this.queue.shift()! : this.queue.splice(index, 1)[0];
         this.release(entry);
@@ -1121,6 +1128,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   async waitForOwner(batch: PolledBatch, signal?: AbortSignal): Promise<void> {
     if (this.paused) this.resumeFromDisconnect();
     while (!this.endedError && !this.closed && this.pendingOwner(batch)) {
+      const index = this.queue.findIndex((entry) => entry.partitionId === undefined && entry.error);
+      if (index >= 0) throw this.queue.splice(index, 1)[0].error;
       const arrival = this.arrival.promise;
       await (signal ? unlessAborted(arrival, signal) : arrival);
     }
@@ -1529,6 +1538,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     }
   }
 
+  private assignmentConfirmed(): boolean {
+    return !this.group || (!this.memberLost && this.joinedResets === this.sessionResets && !this.resync);
+  }
+
   /**
    * Starts the reads that may start now, and returns how long the worker may
    * sleep. The lookups of stored offsets go first, then the group fetches. The
@@ -1544,8 +1557,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     const alone: number[] = [];
     // After a new session or a lost membership no read starts until a refresh confirmed the assignment, as in the
     // Rust reader. The server would refuse a read before the join, and its partition would wait a retry interval.
-    const confirmed = !this.group ||
-      !(this.memberLost || this.joinedResets !== this.sessionResets || this.resync);
+    const confirmed = this.assignmentConfirmed();
     const reading = confirmed && (this.options.commit.kind === 'onRead'
       ? this.waiting > 0 && this.queue.length === 0
       : this.queuedMessages < this.prefetchMessages && this.queuedBytes < this.prefetchBytes);
@@ -1712,12 +1724,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     }
     const state = this.settle(target);
     if (!state?.ownerCheckDue || !this.stillApplies(target, state)) return;
-    if (this.matchesExpectedStored(state, stored)) {
-      state.ownerCheckDue = undefined;
-      this.notify();
-      return;
-    }
-    this.resetAssignment(target.partition, state);
+    this.applyOwnership(target.partition, state, stored);
   }
 
   private hasAssignmentProgress(state: PartitionState): boolean {
@@ -1731,13 +1738,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     if (actual === state.expectedStored) return true;
     if (state.uncertainStored !== undefined && actual === state.uncertainStored) return true;
     if (state.hasUncertainSeek && actual === state.uncertainSeek) return true;
-    if (this.options.commit.kind === 'onRead' && (state.lost || state.pendingStart !== undefined)) {
-      const start = state.position.kind === PollingStrategyKind.Offset ||
-        state.position.kind === PollingStrategyKind.Next ? state.position.value : state.pendingStart?.value;
-      if (actual !== null && start !== undefined && actual >= start && actual < start + BigInt(this.options.count))
-        return true;
-    }
-    return false;
+    // A later committing reply pins the stored offset even while a gap before its batch is still being repaired.
+    const start = state.pendingStart?.value;
+    return actual !== null && start !== undefined && actual >= start && actual < start + BigInt(this.options.count);
   }
 
   private async verifyOwnership(
@@ -1746,26 +1749,37 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     const generation = state.generation;
     const session = this.sessionResets;
     const stored = await getOffset(this.getClient)({ ...this.target(), partitionId, signal });
-    if (this.states.get(partitionId) !== state || generation !== state.generation || session !== this.sessionResets)
-      return false;
+    if (this.states.get(partitionId) !== state || generation !== state.generation) return false;
+    if (session !== this.sessionResets)
+      throw responseError(COMMAND_CODE.GetOffset, UNAUTHENTICATED, 'session changed during offset verification');
+    return this.applyOwnership(partitionId, state, stored, newOwner);
+  }
+
+  private applyOwnership(
+    partitionId: number, state: PartitionState, stored: OffsetResponse | null, newOwner?: bigint
+  ): boolean {
     if (this.matchesExpectedStored(state, stored)) {
-      state.ownerCheckDue = undefined;
-      this.notify();
+      // A commit can verify its checkpoint before the first sync of a new session confirms the assignment.
+      if (this.assignmentConfirmed()) {
+        state.ownerCheckDue = undefined;
+        this.notify();
+      }
       if (newOwner !== undefined) state.knownOwner = newOwner;
       return true;
     }
-    this.resetAssignment(partitionId, state);
-    return false;
-  }
-
-  private resetAssignment(partitionId: number, stale: PartitionState): void {
-    if (this.states.get(partitionId) !== stale) return;
     const fresh = this.newState();
+    if (this.options.commit.kind === 'onRead' && stored !== null &&
+        (state.expectedStored == null || stored.storedOffset > state.expectedStored)) {
+      // The next owner started after these committed batches. Only this reader can still deliver them.
+      this.giveUpGap(partitionId, state);
+    } else {
+      this.sought.set(partitionId, fresh.generation);
+      this.dropQueued((partition) => partition === partitionId);
+    }
     this.states.set(partitionId, fresh);
-    this.sought.set(partitionId, fresh.generation);
-    this.dropQueued((partition) => partition === partitionId);
     this.notify();
     this.wake();
+    return false;
   }
 
   private dropQueued(drop: (partition: number) => boolean): void {
@@ -2044,6 +2058,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     state.notOwned = 0;
     state.atEnd = polled.messages.length === 0;
     if (polled.messages.length === 0) {
+      if (target.commits && !state.lost) state.pendingStart = undefined;
       const next = nextOffset ?? polled.currentOffset + 1n;
       if (onRead && state.lost && target.sent.kind === PollingStrategyKind.Next && sentContext &&
           sameHistory(sentContext, polled.context) && next > target.sent.value) {
@@ -2188,17 +2203,18 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     }
     const state = this.settle(target);
     if (!state) return;
-    if (target.commits && code === CONSUMER_GROUP_PARTITION_NOT_OWNED && !state.lost) {
-      state.pendingStart = undefined;
-      if (this.group && this.hasAssignmentProgress(state)) state.ownerCheckDue = true;
+    if (target.commits) {
+      const refusal = error instanceof FetchProgressUncertainError ? error.cause : error;
+      const lost = refusal instanceof FetchSessionChangedError ? refusal.partitions.has(target.partition)
+        : code === FETCH_PROGRESS_UNCERTAIN || error instanceof OperationUncertainError;
+      if (lost) state.lost = true;
+      else if (!state.lost && (isAbort(error) || code === UNAUTHENTICATED ||
+          code === CONSUMER_GROUP_PARTITION_NOT_OWNED || refusal instanceof FetchSessionChangedError))
+        state.pendingStart = undefined;
+      if (code === CONSUMER_GROUP_PARTITION_NOT_OWNED && this.group && this.hasAssignmentProgress(state))
+        state.ownerCheckDue = true;
     }
-    if (this.closed || this.endedError) return;
-    if (this.paused) {
-      if (code === FETCH_PROGRESS_UNCERTAIN || error instanceof OperationUncertainError ||
-          (code === UNAUTHENTICATED && target.commits))
-        state.lost = true;
-      return;
-    }
+    if (this.closed || this.endedError || this.paused) return;
     state.backlogged = undefined;
     const now = Date.now();
     const report = (stop: boolean, resumable = false) => {
@@ -2217,12 +2233,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     };
     if (isAbort(error) || code === NOT_PRIMARY) return;
     if (code === FETCH_PROGRESS_UNCERTAIN || error instanceof OperationUncertainError) {
-      state.lost = true;
       state.retryAt = now + this.retryInterval;
       return;
     }
     if (code === UNAUTHENTICATED) {
-      if (target.commits) state.lost = true;
       state.retryAt = now + this.retryInterval;
       this.report(undefined, 0, error);
       return;

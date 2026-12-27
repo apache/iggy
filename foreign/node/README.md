@@ -51,16 +51,11 @@ Codes absent from the SDK command table use `Operation::NonReplicated` and
 carry the command code in the request header's reserved field. The server
 remains authoritative for classifying or rejecting extension commands.
 
-Sends always carry an explicit partition id. The client resolves
-`Partitioning.Balanced` round-robin and `Partitioning.MessageKey` as XXH32
-(seed 0) of the key modulo the topic's partition count, as the Rust SDK does.
-The count is cached per topic for 30 s, and newer route metadata ops win over
-older ones from lagging nodes. The client reads it again after a refused send
-(recomputing the partition after error 87 as well as 3007), on a session reset,
-and after the client creates or deletes a topic, deletes a stream, creates or
-deletes partitions, or updates a stream or topic resource. A raw `SendMessages`
-command without an explicit partition id fails with error code 5 before the
-client sends it.
+Sends always carry an explicit partition ID. The client resolves `Partitioning.Balanced` round-robin and `Partitioning.MessageKey` as XXH32 (seed 0) of the key modulo the topic's partition count. A raw `SendMessages` command without an explicit partition ID fails with error code 5 before the client sends it.
+
+After 30 seconds, the next send refreshes the count in the background. A slow or failed refresh leaves the cached count available. The client ignores older metadata from lagging replicas. Concurrent sends for a topic share a lookup within the same sign-in.
+
+After a session reset, a refused send or a local change to a stream, topic or partition, the next computed send waits for a new count. Errors 87 and 3007 trigger one retry with a newly computed partition. An explicit partition ID stays fixed.
 
 `sendBinaryRequestToReplica(code, payload, replica)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns, and `sendCommand` takes the same id as the `replica` option.
 
@@ -118,6 +113,8 @@ outcome of a mutation that the client already wrote. That call ends with
 the server keeps the session. The client binds the same session on a new link,
 as after any lost link, so retained operations and group membership stay.
 Explicit relogin logs out the previous session first.
+
+**Breaking change** The `RawClient` event `sessionReset` has been replaced by `session`. Update listeners to accept a `SessionChange` payload with `state` and `signedIn`. To handle resets only, ignore `state === 'active'`. On `active`, `signedIn` is always true. On other events it tells you whether a signed-in session ended. Read `sessionState` for the current state and `canAuthenticate` to check whether the client is signed in, is signing in or has credentials to sign in again.
 
 The client signs in by itself as the last sign-in of the caller, or with the
 configured `credentials` while the caller never signed in. After a logout, or
@@ -379,19 +376,9 @@ try {
   A Last start reads the last `count` messages. With `CommitPolicy.OnRead`, a
   read that stores nothing first finds the offset of a timestamp or Last
   position. Then `close()` can move the offset back before it.
-- A refusal 5009 is not a leave. After a 5009 on a read of a group partition,
-  the partition asks for a refresh of the assignment and checks the stored
-  offset once before trusting prior assignment state under a new owner
-  generation (and after a session change). If another member moved the stored
-  offset while the partition was away, the reader drops the stale assignment
-  state and queued batches and resumes from the server's offset. Otherwise it
-  keeps its position, its queued batches and what `close()` needs to move its
-  offset back, and a catch-up after a lost read goes on. Refusals with 5009
-  are counted separately from other lasting refusals, so a 5009 never stops the
-  partition. The wait before the next read starts at the retry interval and
-  doubles after each 5009 in a row. Each sixth 5009 in a row gives one
-  `ReadError`, and then the count and the wait start again. A read that
-  succeeds, a `seek` or a session change also starts them again.
+- After a session change or a 5009 ownership refusal, a group reader refreshes its assignment and checks the stored offset. If the offset still matches, the reader keeps its position and queued batches. If another member moved the offset, `Manual` and `Auto` discard stale checkpoints and batches and restart at `start`, just as on a new assignment. With `First` this can replay the entire partition. With `Next` they resume after the stored offset.
+- With `OnRead`, if another member advanced the offset, the reader still delivers batches that the server already committed for it. It reports any gap it could not recover and resumes after the new stored offset. Closing the reader cannot rewind that earlier assignment. A backward move or deletion discards the old batches.
+- A 5009 triggers a retry without stopping the partition. The wait starts at the retry interval and doubles after each consecutive 5009. Every sixth refusal raises a `ReadError` and resets the count and wait. A successful read, a `seek` or a session change also resets them.
 - If an offset store or delete of a partition that is still assigned gets 5009,
   a read without a commit finds the installed owner. If the partition stays on
   the same assignment and generation and another member did not move the stored

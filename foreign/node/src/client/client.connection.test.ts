@@ -129,9 +129,9 @@ describe('IggyConnection multiplexing', () => {
       const pending = connection.connect();
       assert.equal(connection.connect(), pending);
       await pending;
-      assert.equal(accepted, 1);
       assert.equal(connection.isConnectedTo('localhost', (server.address() as AddressInfo).port), true);
       assert.equal((await exchange(connection, 1n)).error, undefined);
+      assert.equal(accepted, 1);
     } finally { await closeConnection(connection, server); }
   });
 
@@ -238,9 +238,14 @@ describe('IggyConnection multiplexing', () => {
     } finally { cancel.abort(); await closeConnection(connection, server); }
   });
 
-  it('bounds queued writers and pins canceled frame bytes until the write callback completes', async () => {
+  it('bounds queued writers and pins canceled frame bytes until the write callback completes', { timeout: 5_000 }, async () => {
     const received: Buffer[] = [];
-    const server = await startServer((frame) => { received.push(frame); });
+    let receivedFirst!: () => void;
+    const firstFrame = new Promise<void>((resolve) => { receivedFirst = resolve; });
+    const server = await startServer((frame) => {
+      received.push(frame);
+      receivedFirst();
+    });
     const connection = new IggyConnection(connectionConfig(server));
     const cancel = new AbortController();
     let released = false;
@@ -268,10 +273,11 @@ describe('IggyConnection multiplexing', () => {
       connection.socket.write = write;
       assert.ok(completeWrite);
       completeWrite();
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await firstFrame;
       assert.equal(released, true);
       assert.throws(() => owner.buffer, /released/);
       assert.equal(received.length, 1);
+      assert.equal(received[0].readBigUInt64LE(REQUEST_OFFSET.request), 1n);
     } finally { cancel.abort(); completeWrite?.(); await closeConnection(connection, server); }
   });
 

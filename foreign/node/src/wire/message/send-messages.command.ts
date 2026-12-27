@@ -128,6 +128,7 @@ export const SEND_MESSAGES = {
 const MESSAGE_KEY_SEED = 0;
 const TOPIC_ID_NOT_FOUND = 2010;
 const PARTITION_NOT_FOUND = 3007;
+const UNAUTHENTICATED = 40;
 const HISTORY_UNAVAILABLE = 87;
 const SEND_TIMEOUT_MS = 30_000;
 const PARTITION_COUNT_TTL_MS = 30_000;
@@ -136,6 +137,7 @@ const TRANSIENT_NOT_ACCEPTED = 58;
 const NOT_PRIMARY = 89;
 
 type TopicPartitions = {
+  lineage?: number,
   count?: number,
   metadataOp?: bigint,
   updatedAt?: number,
@@ -155,9 +157,12 @@ const setTopicCount = (topic: TopicPartitions, count: number, metadataOp?: bigin
 };
 
 const clearTopicCount = (topic: TopicPartitions): void => {
+  // Concurrent refusals share the replacement lookup. Only discard a refresh of the old cached count.
+  if (topic.count === undefined) return;
   topic.count = undefined;
   topic.metadataOp = undefined;
   topic.updatedAt = undefined;
+  topic.refreshing = undefined;
 };
 
 const getTopicPartitions = (client: RawClient, streamId: Id, topicId: Id): TopicPartitions => {
@@ -175,7 +180,7 @@ const getTopicPartitions = (client: RawClient, streamId: Id, topicId: Id): Topic
       const change = event as SessionChange | undefined;
       if (change?.state !== 'active')
         for (const [key, topic] of created)
-          created.set(key, { cursor: topic.cursor, routeEvents: 0 });
+          created.set(key, { lineage: client.lineage, cursor: topic.cursor, routeEvents: 0 });
     });
     client.on('partitionRoute', (event) => {
       const { topic, count, metadataOp } = event as { topic: string, count: number, metadataOp: bigint };
@@ -189,11 +194,48 @@ const getTopicPartitions = (client: RawClient, streamId: Id, topicId: Id): Topic
   }
   const key = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex');
   let topic = topics.get(key);
-  if (!topic) {
-    topic = { cursor: 0, routeEvents: 0 };
+  // An explicit login changes the lineage before the preceding logout has a reply.
+  if (!topic || topic.lineage !== client.lineage) {
+    topic = { lineage: client.lineage, cursor: topic?.cursor ?? 0, routeEvents: 0 };
     topics.set(key, topic);
   }
   return topic;
+};
+
+type SendCall = SendCommandOptions & { deadline: number };
+
+const refreshCount = (
+  client: RawClient, topic: TopicPartitions, streamId: Id, topicId: Id, call: SendCall
+): Promise<void> => {
+  if (topic.refreshing) return topic.refreshing;
+  const lookup = async () => {
+    for (;;) {
+      try {
+        const events = topic.routeEvents;
+        if (client.partitionCount) {
+          const count = await client.partitionCount(streamId, topicId, call);
+          if (topic.refreshing === refresh && topic.routeEvents === events) setTopicCount(topic, count);
+        } else {
+          const response = await client.sendCommand(COMMAND_CODE.GetPartitionRoute,
+            serializePartitionRoute(streamId, topicId, 0), call);
+          const route = deserializePartitionRoute(response.data);
+          if (topic.refreshing === refresh) setTopicCount(topic, route.partitionsCount, route.context.metadataOp);
+        }
+        return;
+      } catch (error) {
+        if (topic.count || !(error instanceof ResponseError) ||
+            (error.errorCode !== TRANSIENT_NOT_ACCEPTED && error.errorCode !== NOT_PRIMARY) ||
+            call.deadline - Date.now() <= ROUTE_RETRY_INTERVAL_MS)
+          throw error;
+        await delay(ROUTE_RETRY_INTERVAL_MS);
+      }
+    }
+  };
+  const refresh = lookup().finally(() => {
+    if (topic.refreshing === refresh) topic.refreshing = undefined;
+  });
+  topic.refreshing = refresh;
+  return refresh;
 };
 
 /**
@@ -203,45 +245,24 @@ const getTopicPartitions = (client: RawClient, streamId: Id, topicId: Id): Topic
 const resolvePartitioning = async (
   client: RawClient,
   { streamId, topicId, partition }: SendMessages,
-  call: SendCommandOptions & { deadline: number }
+  call: SendCall
 ): Promise<Partitioning> => {
   if (partition?.kind === PartitionKind.PartitionId)
     return partition;
+  if (call.lineage !== client.lineage) throw responseError(COMMAND_CODE.SendMessages, UNAUTHENTICATED);
   const topic = getTopicPartitions(client, streamId, topicId);
-  const fresh = topic.count !== undefined && topic.count > 0 &&
-    topic.updatedAt !== undefined && Date.now() - topic.updatedAt < PARTITION_COUNT_TTL_MS;
-  if (!fresh) {
-    let pending = topic.refreshing;
-    if (!pending) {
-      const refresh = (async () => {
-        for (;;) {
-          try {
-            if (client.partitionCount) {
-              const prevEvents = topic.routeEvents;
-              const count = await client.partitionCount(streamId, topicId, call);
-              if (topic.routeEvents === prevEvents) setTopicCount(topic, count);
-              else if (topic.count !== undefined) topic.updatedAt = Date.now();
-              break;
-            }
-            const response = await client.sendCommand(COMMAND_CODE.GetPartitionRoute,
-              serializePartitionRoute(streamId, topicId, 0), call);
-            const route = deserializePartitionRoute(response.data);
-            setTopicCount(topic, route.partitionsCount, route.context.metadataOp);
-            break;
-          } catch (error) {
-            if (!(error instanceof ResponseError) ||
-                (error.errorCode !== TRANSIENT_NOT_ACCEPTED && error.errorCode !== NOT_PRIMARY) ||
-                call.deadline - Date.now() <= ROUTE_RETRY_INTERVAL_MS)
-              throw error;
-            await delay(ROUTE_RETRY_INTERVAL_MS);
-          }
-        }
-      })().finally(() => {
-        if (topic.refreshing === refresh) topic.refreshing = undefined;
-      });
-      topic.refreshing = pending = refresh;
+  if (!topic.count) {
+    const shared = topic.refreshing;
+    try {
+      await refreshCount(client, topic, streamId, topicId, call);
+    } catch (error) {
+      // The first sender's deadline may have expired while this sender still has time.
+      if (!shared || call.lineage !== client.lineage || Date.now() >= call.deadline) throw error;
+      await refreshCount(client, topic, streamId, topicId, call);
     }
-    await pending;
+  } else if (!topic.refreshing && topic.updatedAt !== undefined && Date.now() - topic.updatedAt >= PARTITION_COUNT_TTL_MS) {
+    // A slow metadata replica must not stall sends that already have a usable partition count.
+    void refreshCount(client, topic, streamId, topicId, call).catch(() => undefined);
   }
   if (!topic.count)
     throw responseError(COMMAND_CODE.SendMessages, TOPIC_ID_NOT_FOUND);
@@ -272,18 +293,15 @@ export const sendMessages = (getClient: ClientProvider) =>
           return SEND_MESSAGES.deserialize(await client.sendCommand(
             SEND_MESSAGES.code, SEND_MESSAGES.serialize({ ...request, partition }), sendCall));
         } catch (error) {
+          if (!(error instanceof ResponseError)) throw error;
+          // Only a send refusal invalidates a count. A failed lookup may already have a new sender retrying it.
+          if (client.lineage === call.lineage)
+            clearTopicCount(getTopicPartitions(client, request.streamId, request.topicId));
           if (attempt !== 0 || !computed ||
-              !(error instanceof ResponseError) ||
               (error.errorCode !== PARTITION_NOT_FOUND && error.errorCode !== HISTORY_UNAVAILABLE))
             throw error;
-          clearTopicCount(getTopicPartitions(client, request.streamId, request.topicId));
         }
       }
-    } catch (error) {
-      // A refusal can mean the topic changed shape since its count was read.
-      if (error instanceof ResponseError && client.lineage === call.lineage)
-        clearTopicCount(getTopicPartitions(client, request.streamId, request.topicId));
-      throw error;
     } finally {
       release?.();
     }

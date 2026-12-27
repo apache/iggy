@@ -295,11 +295,11 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
     { signal, throwsRetried = false }: { signal?: AbortSignal, throwsRetried?: boolean } = {}
   ): Promise<PolledBatch | undefined> {
     while (true) {
-      if (this.current && this.index < this.current.messages.length && !this.reader.keepsBatch(this.current))
-        await this.reader.waitForOwner(this.current, signal);
-      if (this.holds(this.current)) return this.current;
-      this.current = undefined;
       try {
+        if (this.current && this.index < this.current.messages.length && !this.reader.keepsBatch(this.current))
+          await this.reader.waitForOwner(this.current, signal);
+        if (this.holds(this.current)) return this.current;
+        this.current = undefined;
         const batch = await this.reader.next({ signal });
         this.index = 0;
         this.current = batch;

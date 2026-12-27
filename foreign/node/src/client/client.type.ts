@@ -112,7 +112,7 @@ export type SessionState =
 /** Payload of the `session` event emitted by a `RawClient`. */
 export type SessionChange = {
   readonly state: SessionState,
-  /** True when this change ended a signed-in session. */
+  /** Always true on `active`. Otherwise true if this change ended a signed-in session. */
   readonly signedIn: boolean
 };
 

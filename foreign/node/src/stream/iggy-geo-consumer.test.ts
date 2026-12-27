@@ -16,9 +16,10 @@
 // under the License.
 
 import assert from 'node:assert/strict';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { afterEach, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { RawClient } from '../client/client.type.js';
+import type { CommandResponse, RawClient, SendCommandOptions } from '../client/client.type.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { Checkpoint, continuation } from '../wire/message/checkpoint.js';
 import { PollingStrategy, PollingStrategyKind, type Message } from '../wire/message/poll.utils.js';
@@ -32,10 +33,12 @@ import { IggyConsumer } from './iggy-consumer.js';
 import { PartitionReader, ReadError } from './partition-reader.js';
 import { CommitPolicy } from '../wire/message/poll-options.js';
 import { encodeMessagesBatch } from '../wire/message/message.utils.js';
+import { HeaderValue } from '../wire/message/header.utils.js';
+import { serializeOptions } from '../wire/options.utils.js';
 import {
   FETCH_SECTION_FIELD, FETCH_TARGET_FIELD, FETCH_TARGET_SIZE, fetchReplyHeadSize
 } from '../wire/message/fetch-messages.command.js';
-import { u128ToBuf } from '../wire/number.utils.js';
+import { u128ToBuf, uint32ToBuf } from '../wire/number.utils.js';
 
 const DISCOVERY_MS = 5;
 const WAIT_MS = 5_000;
@@ -58,6 +61,18 @@ const until = async (condition: () => boolean) => {
     await sleep(1);
   }
 };
+
+/** Streams and topics share the fixed header, name and two option blocks. */
+const catalogEntry = (id: number, name: string, count: number, settings: Record<string, string> = {}) => {
+  const fixed = Buffer.alloc(33);
+  fixed.writeUInt32LE(id);
+  fixed.writeUInt32LE(count, 12);
+  fixed.writeUInt8(Buffer.byteLength(name), 32);
+  const options = serializeOptions(Object.entries(settings).map(([key, value]) => ({ key, value: HeaderValue.String(value) })));
+  return Buffer.concat([fixed, Buffer.from(name), uint32ToBuf(options.length), options, Buffer.alloc(4)]);
+};
+
+const reply = (data: Buffer): CommandResponse => ({ status: 0, length: data.length, data });
 
 /** The consumer of one topic. Its items are the partitions of messages, and errors. */
 class FakeLog implements GeoLogConsumer {
@@ -478,6 +493,89 @@ describe('IggyGeoConsumer', () => {
     assert.equal(listeners, 0);
   });
 
+  it('resumes discovery after disconnect and aborts a pending stream listing when the client is destroyed', async () => {
+    let listing: AbortSignal | undefined;
+    let searches = 0;
+    const client = Object.assign(new EventEmitter(), {
+      sessionState: 'disconnected',
+      sendCommand: async (code: number, _payload: Buffer, options?: SendCommandOptions) => {
+        assert.equal(code, COMMAND_CODE.GetStreams);
+        searches += 1;
+        listing = options?.signal;
+        return new Promise<never>((_, reject) =>
+          listing?.addEventListener('abort', () => reject(listing?.reason), { once: true }));
+      }
+    });
+    const errors: GeoReadError[] = [];
+    const consumer = await openGeoConsumerGroup(async () => client as unknown as RawClient)({
+      name: 'workers', streamId: 'orders', topicId: 'payments', sources: GeoSources.ShadowsOnly,
+      discoveryInterval: DISCOVERY_MS, onError: (error) => errors.push(error)
+    });
+    opened.push(consumer);
+    assert.equal(searches, 0);
+    const next = consumer[Symbol.asyncIterator]().next();
+    client.emit('session', { state: 'active', signedIn: true });
+    await until(() => listing !== undefined);
+    client.emit('session', { state: 'disconnected', signedIn: true });
+    client.emit('session', { state: 'active', signedIn: true });
+    await new Promise(setImmediate);
+    assert.equal(searches, 1);
+    client.emit('session', { state: 'destroyed', signedIn: true });
+    await assert.rejects(next, { message: 'client destroyed' });
+    assert.equal(listing?.aborted, true);
+    assert.equal(client.listenerCount('session'), 0);
+    assert.deepEqual(errors, []);
+  });
+
+  it('checks a shadow stream by ID before rejoining and refuses a different stream that reused it', async () => {
+    const shadow = catalogEntry(SHADOW_ID, '__shadow_dc-b_orders', 1, { shadow_origin: 'dc-b' });
+    const topic = catalogEntry(2, 'payments', 0, { topic_type: 'geo' });
+    const group = Buffer.concat([Buffer.alloc(12), Buffer.from([7]), Buffer.from('workers')]);
+    let replaced = false;
+    let shadowJoins = 0;
+    let discovered: AbortSignal | undefined;
+    const client = Object.assign(new EventEmitter(), {
+      sendCommand: async (code: number, payload: Buffer, options?: SendCommandOptions) => {
+        switch (code) {
+          case COMMAND_CODE.GetStream:
+            if (payload.readUInt32LE(2) !== SHADOW_ID) return reply(catalogEntry(1, 'orders', 1));
+            return reply(replaced ? catalogEntry(SHADOW_ID, 'other', 0) : shadow);
+          case COMMAND_CODE.GetTopic:
+            return reply(topic);
+          case COMMAND_CODE.GetStreams:
+            discovered = options?.signal;
+            return reply(Buffer.concat([Buffer.from([0]), uint32ToBuf(1), shadow]));
+          case COMMAND_CODE.GetGroup:
+            return reply(group);
+          case COMMAND_CODE.JoinGroup:
+            if (payload.readUInt32LE(2) === SHADOW_ID) shadowJoins += 1;
+            return reply(Buffer.alloc(0));
+          case COMMAND_CODE.SyncGroup:
+            return reply(Buffer.alloc(12));
+          case COMMAND_CODE.LeaveGroup:
+            return reply(Buffer.alloc(0));
+          default:
+            throw new Error(`unexpected command ${code}`);
+        }
+      }
+    });
+    const consumer = await openGeoConsumerGroup(async () => client as unknown as RawClient)({
+      name: 'workers', streamId: 1, topicId: 2, discoveryInterval: DISCOVERY_MS
+    });
+    opened.push(consumer);
+    await until(() => consumer.origins().length === 2);
+    assert.deepEqual(consumer.origins().map(labelOf), ['local', 'dc-b']);
+    assert.equal(shadowJoins, 1);
+    replaced = true;
+    client.emit('session', { state: 'lost', signedIn: true });
+    await until(() => consumer.origins().length === 1);
+    assert.equal(shadowJoins, 1);
+    assert.deepEqual(consumer.origins(), [{ kind: 'local' }]);
+    await consumer.shutdown();
+    assert.equal(discovered?.aborted, true);
+    assert.equal(client.listenerCount('session'), 0);
+  });
+
   it('starts one discovery when sign-in resumes during open', async () => {
     const catalog = new FakeCatalog();
     const consumer = await IggyGeoConsumer.open(Object.assign(catalog, {
@@ -499,6 +597,16 @@ describe('IggyGeoConsumer', () => {
     local.push(failure);
     local.push(1);
     await assert.rejects(receive(consumer, 1), (error) => error instanceof GeoReadError && error.error === failure);
+  });
+
+  it('ignores a late failure of the partition whose read a seek superseded', async () => {
+    const local = new FakeLog();
+    const { consumer, errors } = await open(new FakeCatalog(local), GeoSources.LocalOnly);
+    await consumer.seek({ kind: 'local' }, 1, PollingStrategy.Next);
+    local.push(new ReadError(1, new Error('old position'), undefined, true));
+    local.push(1);
+    assert.equal((await receive(consumer, 1))[0].partitionId, 1);
+    assert.deepEqual(errors, []);
   });
 
   it('does not replay a stale decode error after seeking past an undecodable message', async () => {
@@ -814,6 +922,23 @@ describe('IggyGeoConsumer', () => {
     await sleep(20);
     assert.equal(searchSignalAborted, true);
     assert.equal(shadowCallsAfterShutdown, 0);
+  });
+
+  it('forwards a later abort to a local topic and detaches the shutdown listener', async () => {
+    const local = new FakeLog();
+    let closing: AbortSignal | undefined;
+    local.shutdown = async ({ signal }: { signal?: AbortSignal } = {}) => {
+      closing = signal;
+      await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+    };
+    const { consumer } = await open(new FakeCatalog(local), GeoSources.LocalOnly);
+    const cancel = new AbortController();
+    const closed = consumer.shutdown({ signal: cancel.signal });
+    await until(() => closing !== undefined);
+    cancel.abort(new Error('stop waiting for the owner'));
+    await closed;
+    assert.equal(closing?.reason, cancel.signal.reason);
+    assert.equal(getEventListeners(cancel.signal, 'abort').length, 0);
   });
 
   it('forwards shutdown({ signal }) to a shadow topic that already started closing', async () => {

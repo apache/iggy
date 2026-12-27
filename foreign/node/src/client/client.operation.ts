@@ -17,10 +17,11 @@
 
 import { HEADER_SIZE, REQUEST_OFFSET, type PartitionContext } from '../wire/vsr/header.js';
 import type { VsrSession } from '../wire/vsr/index.js';
-import { responseError } from '../wire/error.utils.js';
+import { ResponseError, responseError } from '../wire/error.utils.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 
 const INVALID_MESSAGE_LENGTH = 80;
+const UNAUTHENTICATED = 40;
 const TRANSIENT_NOT_ACCEPTED = 58;
 export const OPERATION_TIMEOUT_MS = 30_000;
 export const LANE_BLOCKED = 14007;
@@ -31,6 +32,15 @@ export class OperationUncertainError extends Error {
   constructor(readonly operationId: bigint | undefined, cause: unknown) {
     super('The operation outcome is unknown.', { cause });
     this.name = 'OperationUncertainError';
+  }
+}
+
+/** @internal A session change hid a fetch reply. Only the listed partitions may have stored messages. */
+export class FetchSessionChangedError extends ResponseError {
+  constructor(readonly partitions: ReadonlySet<number>) {
+    super(COMMAND_CODE.FetchMessages, UNAUTHENTICATED);
+    this.name = 'FetchSessionChangedError';
+    Object.setPrototypeOf(this, FetchSessionChangedError.prototype);
   }
 }
 

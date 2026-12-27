@@ -78,7 +78,7 @@ import { Operation, operationForCode } from '../wire/vsr/operation.js';
 import { VsrEvictionError } from '../wire/vsr/reply.js';
 import { IggyConnection, type LinkAttempt } from './client.connection.js';
 import {
-  FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
+  FETCH_PROGRESS_UNCERTAIN, FetchSessionChangedError, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
 } from './client.operation.js';
 import {
   CommandResponseStream, FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
@@ -8701,6 +8701,36 @@ describe('deferred requests', () => {
     } finally { await cluster.close(); }
   });
 
+  it('distinguishes a superseded committing fetch reply from a 40 before the fetch was sent', async () => {
+    let reply: (() => void) | undefined;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (codeOf(frame) !== COMMAND_CODE.FetchMessages) return false;
+      reply = () => socket.write(replyFrame(frame, Operation.NonReplicated, fetchReplyBody(
+        { partitionId: 1, count: 2 }, { partitionId: 2 }, { partitionId: 3, status: 5009 }
+      )));
+      return true;
+    });
+    try {
+      const body = fetchBody(offsetTargets(1, 2, 3), { autocommit: true });
+      const lineage = cluster.client.lineage;
+      const fetching = cluster.client.sendCommand(COMMAND_CODE.FetchMessages, body);
+      await waitUntil(() => reply !== undefined);
+      const relogin = cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      reply!();
+      await assert.rejects(fetching, (error) => {
+        assert.ok(error instanceof FetchSessionChangedError);
+        assert.equal(error.errorCode, UNAUTHENTICATED);
+        assert.deepEqual([...error.partitions], [1]);
+        return true;
+      });
+      await relogin;
+      await assert.rejects(cluster.client.sendCommand(COMMAND_CODE.FetchMessages, body, { lineage }),
+        (error) => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED &&
+          !(error instanceof FetchSessionChangedError));
+      assert.equal(framesWith(cluster.primary, COMMAND_CODE.FetchMessages).length, 1);
+    } finally { await cluster.close(); }
+  });
+
   it('retains only uncertain partitions and throws FetchProgressUncertainError when explicit session replacement overtakes a partial committing fetch', async () => {
     let heldFetch: { frame: Buffer, socket: Socket } | undefined;
     const cluster = await startPollCluster((frame, socket) => {
@@ -8732,6 +8762,8 @@ describe('deferred requests', () => {
       let operationId!: bigint;
       await assert.rejects(fetching, (error: unknown) => {
         assert.ok(error instanceof FetchProgressUncertainError, String(error));
+        assert.ok(error.cause instanceof FetchSessionChangedError);
+        assert.deepEqual(error.cause.partitions, new Set([1, 2]));
         operationId = error.operationId!;
         return true;
       });

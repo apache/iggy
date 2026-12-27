@@ -397,6 +397,54 @@ describe("SendMessages partition resolution", () => {
     assert.equal(countOf(sent, COMMAND_CODE.GetPartitionRoute), 2);
   });
 
+  it("shares the replacement count when concurrent sends both hit the old incarnation", async () => {
+    const { client, sent } = sendClient(4);
+    const send = sendMessages(async () => client);
+    const keyed = { ...request, partition: Partitioning.MessageKey("abc") };
+    const submit = client.sendCommand;
+    let lookups = 0;
+    let attempts = 0;
+    client.partitionCount = async () => ++lookups === 1 ? 4 : 8;
+    client.sendCommand = async (code, payload, options) => {
+      const result = await submit(code, payload, options);
+      if (++attempts <= 2) throw responseError(code, 87);
+      return result;
+    };
+    await Promise.all([send(keyed), send(keyed)]);
+    assert.deepEqual(sentPartitions(sent), [3, 3, 7, 7]);
+    assert.equal(lookups, 2);
+  });
+
+  it("ignores an old background count that arrives after a history refusal forced a fresh lookup",
+    { timeout: 2_000 }, async (context) => {
+      const { client, sent } = sendClient(4);
+      const send = sendMessages(async () => client);
+      const keyed = { ...request, partition: Partitioning.MessageKey("abc") };
+      let now = Date.now();
+      context.mock.method(Date, "now", () => now);
+      let release!: () => void;
+      let reads = 0;
+      client.partitionCount = async () => {
+        if (++reads === 1) return 4;
+        if (reads === 2) return new Promise<number>((resolve) => { release = () => resolve(4); });
+        return 8;
+      };
+      await send(keyed);
+      const submit = client.sendCommand;
+      client.sendCommand = async (code, payload, options) => {
+        client.sendCommand = submit;
+        await submit(code, payload, options);
+        throw responseError(code, 87);
+      };
+      now += 30_000;
+      await send(keyed);
+      release();
+      await new Promise(setImmediate);
+      await send(keyed);
+      assert.deepEqual(sentPartitions(sent), [3, 3, 7, 7]);
+      assert.equal(reads, 3);
+    });
+
   it("reads the partition count again after the client changes topics", async () => {
     const { client, sent } = sendClient(2);
     const send = sendMessages(async () => client);
@@ -422,6 +470,88 @@ describe("SendMessages partition resolution", () => {
     await Promise.all([previous, next]);
     assert.deepEqual(sentPartitions(sent), [0]);
     assert.equal(reads, 2);
+  });
+
+  it("starts a separate count lookup for a send during explicit sign-in before the reset event", async () => {
+    const { client, sent } = sendClient(2);
+    const send = sendMessages(async () => client);
+    let lineage = 1;
+    Object.defineProperty(client, "lineage", { get: () => lineage });
+    const lookups: number[] = [];
+    let refuse!: () => void;
+    client.partitionCount = async (_stream, _topic, options) => {
+      lookups.push(options.lineage!);
+      if (options.lineage === 1) return new Promise<number>((_, reject) => {
+        refuse = () => reject(responseError(COMMAND_CODE.GetPartitionRoute, 40));
+      });
+      return 4;
+    };
+    const previous = assert.rejects(send(request), { errorCode: 40 });
+    await Promise.resolve();
+    lineage += 1;
+    const current = send({ ...request, partition: Partitioning.MessageKey("abc") });
+    await Promise.resolve();
+    refuse();
+    await Promise.all([previous, current]);
+    assert.deepEqual(lookups, [1, 2]);
+    assert.deepEqual(sentPartitions(sent), [3]);
+  });
+
+  it("lets a later sender retry a shared lookup that exhausted the first sender's deadline", async (context) => {
+    const { client, sent } = sendClient(2);
+    const send = sendMessages(async () => client);
+    let now = Date.now();
+    context.mock.method(Date, "now", () => now);
+    const deadlines: number[] = [];
+    let expire!: () => void;
+    client.partitionCount = async (_stream, _topic, options) => {
+      deadlines.push(options.deadline!);
+      if (deadlines.length === 1) return new Promise<number>((_, reject) => {
+        expire = () => reject(responseError(COMMAND_CODE.GetPartitionRoute, 58));
+      });
+      return 4;
+    };
+    const first = assert.rejects(send(request), { errorCode: 58 });
+    await Promise.resolve();
+    now += 29_999;
+    const second = send(request);
+    await Promise.resolve();
+    assert.equal(deadlines.length, 1);
+    expire();
+    await Promise.all([first, second]);
+    assert.equal(deadlines[1] - deadlines[0], 29_999);
+    assert.deepEqual(sentPartitions(sent), [0]);
+  });
+
+  it("continues sending with the held count while one refresh stalls or fails", async (context) => {
+    const { client, sent } = sendClient(2);
+    const send = sendMessages(async () => client);
+    const keyed = { ...request, partition: Partitioning.MessageKey("abc") };
+    let now = Date.now();
+    context.mock.method(Date, "now", () => now);
+    let fail!: () => void;
+    let reads = 0;
+    client.partitionCount = async () => {
+      if (++reads === 1) return 4;
+      if (reads === 2) return new Promise<number>((_, reject) => {
+        fail = () => reject(new Error("route unavailable"));
+      });
+      return 8;
+    };
+    await send(keyed);
+    now += 30_000;
+    const pending = Promise.all([send(keyed), send(request)]);
+    await new Promise(setImmediate);
+    const sentBeforeFailure = sentPartitions(sent);
+    fail();
+    await pending;
+    assert.deepEqual(sentBeforeFailure, [3, 3, 0]);
+    assert.equal(reads, 2);
+    await new Promise(setImmediate);
+    await send(keyed);
+    await send(keyed);
+    assert.deepEqual(sentPartitions(sent), [3, 3, 0, 3, 7]);
+    assert.equal(reads, 3);
   });
 
   it("reads the partition count again after a session reset and after the 30 s TTL expires", async (context) => {
