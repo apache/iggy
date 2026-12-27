@@ -919,13 +919,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .then(|| self.committed_segment_successor(self.state.head))
             .flatten()
             .filter(|successor| successor.start_offset > checkpoint.next_offset);
-        if gap_successor.is_some_and(|successor| successor.start_offset == tail.start_offset)
-            && !wal_is_behind
+        let tail_on_seal = protected && tail.start_offset == checkpoint.start_offset;
+        // WAL recovery can truncate the sealed log itself before the segment scan sees it.
+        if !wal_is_behind
+            && (tail_on_seal
+                || gap_successor
+                    .is_some_and(|successor| successor.start_offset == tail.start_offset))
         {
             self.check_recovered_public_tail(segments.tail).await?;
         }
-        let protect_all_unowned =
-            wal_is_behind || (protected && tail.start_offset == checkpoint.start_offset);
+        let protect_all_unowned = wal_is_behind || tail_on_seal;
         if !protect_all_unowned && gap_successor.is_none() {
             return Ok(None);
         }

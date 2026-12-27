@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::read_only_storage::ReadOnlyStorage;
 
 #[compio::test]
 async fn given_a_wal_behind_the_committed_frontier_when_reopening_should_discard_only_padding() {
@@ -68,6 +69,85 @@ async fn given_a_wal_behind_the_committed_frontier_when_reopening_should_discard
     let result = open().await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
     assert_eq!(std::fs::read(&log).unwrap(), padded);
+}
+
+#[compio::test]
+async fn given_an_underfilled_seal_at_the_wal_tail_when_reopening_should_preserve_extra_batches() {
+    const BODY: usize = 512;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let log = partition.path().join("00000000000000000000.log");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (4 * BODY) as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY);
+    let second = segment_prepare(2, first.header().checksum, 1, BODY);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    let checkpoint = journal.segment_checkpoint().unwrap();
+    drop(journal);
+
+    let original = std::fs::read(&log).unwrap();
+    let extended = [original.as_slice(), second.body()].concat();
+    std::fs::write(&log, &extended).unwrap();
+    let seal =
+        |cursor, extent| cursor == checkpoint && extent == SegmentCheckpointExtent::Underfilled;
+    let overlay = ReadOnlyStorage::new(partition.path()).unwrap();
+    let inspected = PartitionPrepareJournal::open_with_segment_guard(
+        &directory,
+        42,
+        7,
+        overlay,
+        WalOpenOptions::default(),
+        1,
+        &seal,
+    )
+    .await;
+    let loaded = PartitionPrepareJournal::open_with_segment_guard(
+        &directory,
+        42,
+        7,
+        DiskStorage::default(),
+        WalOpenOptions::default(),
+        1,
+        &seal,
+    )
+    .await;
+    assert!(matches!(inspected, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert!(matches!(loaded, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(std::fs::read(&log).unwrap(), extended);
+
+    // A direct write can leave zero padding in the final block of a sealed log.
+    let mut padded = original.clone();
+    padded.resize(PARTITION_WAL_BLOCK_SIZE, 0);
+    std::fs::write(&log, padded).unwrap();
+    drop(
+        PartitionPrepareJournal::open_with_segment_guard(
+            &directory,
+            42,
+            7,
+            DiskStorage::default(),
+            WalOpenOptions::default(),
+            1,
+            &seal,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+
+    // Without a seal, the WAL can discard an ordinary unpublished suffix.
+    std::fs::write(&log, &extended).unwrap();
+    drop(
+        PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(std::fs::read(log).unwrap(), original);
 }
 
 #[compio::test]
