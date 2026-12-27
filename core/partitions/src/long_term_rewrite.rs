@@ -32,6 +32,15 @@
 //! lists the one whose command commits. One that ends at the same offset
 //! holds the same bytes, and the rewrite takes it as its own.
 //!
+//! A segment of a cluster that this one recovered can hold other bytes under
+//! a key of the partition, since the recovery adopts batches under new
+//! timestamps. The rewrite never replaces such an object, and the plans of
+//! the view end the next segment at another batch instead. A partition whose
+//! only batch above the floor makes that key stores no segment until a later
+//! batch commits. In the `geo` mode, where sends wait behind the whole tail,
+//! none does, so an operator switches the topic back to `geo_tiered` to take
+//! the next send whole, as the geo topics documentation describes.
+//!
 //! The long-term log holds the registration of a segment before its object
 //! is stored. A plan reads the headers of the batches to find where the
 //! segment ends, the primary commits the registration of those offsets, and
@@ -110,6 +119,9 @@ pub struct SegmentPlan {
     pub start_offset: u64,
     /// The last offset the segment may hold: the commit point.
     pub up_to: u64,
+    /// The last offsets that the segment must not have, because the store
+    /// holds another object under the key they make.
+    pub(crate) taken_ends: Vec<u64>,
     pub(crate) read: PlacedReadPlan,
 }
 
@@ -156,6 +168,18 @@ pub enum RewriteError {
     Unregistered {
         /// The last offset of the batches read.
         end_offset: u64,
+    },
+    /// The store holds other objects under the key of every segment that the
+    /// committed batches can make. A batch that commits later makes another.
+    #[error(
+        "the store holds other objects under every key that a segment from offset {start_offset} \
+         to offset {up_to} can take"
+    )]
+    KeysTaken {
+        /// The first offset of the segment.
+        start_offset: u64,
+        /// The commit point the plan read up to.
+        up_to: u64,
     },
     /// The segment could not be stored.
     #[error(transparent)]
@@ -391,10 +415,22 @@ impl SegmentPlan {
     /// read.
     ///
     /// # Errors
-    /// Returns an error when the batches cannot be read, or leave a gap.
+    /// Returns an error when the batches cannot be read, or leave a gap, and
+    /// when the store holds other objects under every key the segment can
+    /// take.
     pub async fn run(self) -> Result<PlannedSegment, RewriteError> {
-        let placed = placed_batches(&self.read, self.start_offset, self.up_to).await?;
-        let built = BuiltSegment::of(self.start_offset, &placed)?;
+        let mut placed = placed_batches(&self.read, self.start_offset, self.up_to).await?;
+        let mut built = BuiltSegment::of(self.start_offset, &placed)?;
+        while self.taken_ends.contains(&built.end_offset) {
+            let _: Option<LogBatch> = placed.pop();
+            if placed.is_empty() {
+                return Err(RewriteError::KeysTaken {
+                    start_offset: self.start_offset,
+                    up_to: self.up_to,
+                });
+            }
+            built = BuiltSegment::of(self.start_offset, &placed)?;
+        }
         Ok(PlannedSegment {
             start_offset: self.start_offset,
             end_offset: built.end_offset,
@@ -602,6 +638,10 @@ pub struct LongTermRewrites {
     /// The segment this view's last plan found, registered at the time it
     /// carries. Its rewrite stores it once the log holds the registration.
     planned: Option<ObjectRegistration>,
+    /// The first and the last offset of the segments from the floor on that
+    /// this view planned and found other bytes under the key of. No plan
+    /// names one of them again, so this view registers each at most once.
+    taken: Vec<(u64, u64)>,
     /// The commit point the last plan started at.
     committed_at_start: u64,
     /// Whether a registration committed on this primary since the last
@@ -735,11 +775,14 @@ where
         rewrites.planned = rewrites
             .planned
             .filter(|planned| planned.start_offset == start_offset);
+        rewrites.taken.retain(|(start, _)| *start == start_offset);
         let Some(planned) = rewrites.planned else {
+            let taken_ends = rewrites.taken.iter().map(|(_, end)| *end).collect();
             let (id, _token) = self.start_rewrite_job(Some(committed));
             let plan = SegmentPlan {
                 start_offset,
                 up_to: committed,
+                taken_ends,
                 read: self.placed_read_plan(None),
             };
             return Some(RewriteStart::Plan(id, plan));
@@ -838,8 +881,20 @@ where
             Ok(Err(error)) => {
                 // The next pass plans again rather than repeat a rewrite
                 // that cannot store what was registered.
-                if matches!(error, RewriteError::Unregistered { .. }) {
-                    rewrites.planned = None;
+                match error {
+                    RewriteError::Unregistered { .. } => rewrites.planned = None,
+                    RewriteError::Upload(UploadError::Diverged { .. }) => {
+                        rewrites.taken.extend(
+                            rewrites
+                                .planned
+                                .take()
+                                .map(|planned| (planned.start_offset, planned.end_offset)),
+                        );
+                    }
+                    RewriteError::Read(_)
+                    | RewriteError::Gap { .. }
+                    | RewriteError::KeysTaken { .. }
+                    | RewriteError::Upload(_) => {}
                 }
                 warn!(
                     namespace_raw,

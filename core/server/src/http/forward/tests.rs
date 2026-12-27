@@ -1409,6 +1409,161 @@ async fn given_an_outcome_that_is_not_a_gate_refusal_when_routing_should_answer_
     );
 }
 
+/// A relay reaching a sealed source past its cut must not hold the slot until
+/// the deadline. The owner refuses the primary lookup as transient, and the
+/// route epoch check answers `NotPrimary` at once so the relay bounces back.
+#[compio::test]
+async fn given_a_sealed_source_relay_target_when_routing_by_epoch_should_refuse_not_primary_at_once()
+ {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(
+        PartitionHop::Target(PartitionRoute {
+            partition_id: 0,
+            context: NO_CONTEXT,
+            configuration_epoch: 1,
+            budget: BUDGET,
+        }),
+        BUDGET,
+    );
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Local,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("the route epoch check looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted,
+        ))
+        .unwrap();
+    let response = answer.await.expect("the sealed source answers");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !response.headers().contains_key(PARTITION_PRIMARY_HEADER),
+        "a refusing copy names no primary"
+    );
+    assert_eq!(attempts.get(), 0, "the relay never ran locally");
+}
+
+/// A relay reaching a copy whose history a delete fence removed answers the
+/// owner's own `HistoryUnavailable` at once rather than polling to the deadline.
+#[compio::test]
+async fn given_a_deleted_history_relay_target_when_routing_by_epoch_should_answer_history_unavailable()
+ {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(
+        PartitionHop::Target(PartitionRoute {
+            partition_id: 0,
+            context: NO_CONTEXT,
+            configuration_epoch: 1,
+            budget: BUDGET,
+        }),
+        BUDGET,
+    );
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Local,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("the route epoch check looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    let response = answer.await.expect("the deleted history answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(attempts.get(), 0, "the relay never ran locally");
+}
+
+/// A lookup-first contact whose owner reports the history as deleted answers at
+/// once: the lookup will never name a primary here, so it must not poll out the
+/// deadline into a 503.
+#[compio::test]
+async fn given_a_deleted_history_when_looking_up_the_primary_should_answer_at_once() {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(PartitionHop::Contacted, BUDGET);
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Lookup,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("a lookup-first contact looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    let response = answer.await.expect("the deleted history answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        attempts.get(),
+        0,
+        "no local attempt and no poll to the deadline"
+    );
+}
+
+/// A `?ack=none` write whose owner reports the history as deleted surfaces the
+/// deny, so the caller is answered instead of polling for a primary.
+#[compio::test]
+async fn given_a_deleted_history_when_requiring_the_local_primary_should_surface_it() {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let mut answer = pin!(require_local_primary(
+        &state,
+        IggyNamespace::new(1, 1, 0),
+        Instant::now() + BUDGET,
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("require_local_primary looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    assert_eq!(answer.await, Err(IggyError::HistoryUnavailable));
+}
+
 #[compio::test]
 async fn given_an_idle_relay_connection_when_dns_fails_should_reuse_the_socket() {
     const HOST: &str = "pooled.invalid";

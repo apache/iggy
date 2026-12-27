@@ -7,7 +7,7 @@ Iggy provides multiple layers of security covering authentication, authorization
 
 ## Authentication
 
-Iggy supports local credentials and personal access tokens. HTTP also accepts configured JWT issuers. An optional [external authentication service](/docs/server/external-authentication) handles unknown local usernames.
+Iggy supports local credentials and personal access tokens. HTTP also accepts configured JWT issuers. An optional [external authentication service](/docs/server/external-authentication) handles the credential types listed in `credential_types`: unknown local usernames, invalid personal access tokens, or both.
 
 ### Username and password
 

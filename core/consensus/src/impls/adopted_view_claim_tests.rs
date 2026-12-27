@@ -505,8 +505,7 @@ fn given_repaired_adopted_bodies_when_restoring_should_keep_the_older_certificat
     let durable = adopted
         .vsr_state(0, 0)
         .with_history_certificate(Some(certificate));
-    let recovery =
-        HistoryRecovery::new(Some(&durable), false, |op| Some(at(&history, op).checksum));
+    let recovery = HistoryRecovery::new(Some(&durable), false, history.iter().copied());
     let restarted = backup_at(OLD_VIEW, durable.view, HEAD - 1, HEAD - 2);
     restarted.restore_history(
         recovery,
