@@ -119,6 +119,12 @@ the outcome unknown. A session reset drops retained requests. An
 abandon came before a proved outcome, or the proved outcome aged out.
 Recovery is unavailable over HTTP.
 
+The server can refuse a replay for good, for example after the topic of the
+operation was deleted. `resolve_operation` then returns `OperationUncertain`
+each time. `IggyClient::replay_operation(operation_id, deadline)` returns
+`ReplayError::Refused` with that refusal instead, and `ReplayError::Failed` with
+any other error. After a refusal, call `abandon_operation` to release the lane.
+
 Receipt access follows the server's [session and revocation policy](../server/README.md#sessions-and-retry-receipts).
 An unresolved operation cannot recover its receipt after its original session
 ends, even after a new login or account reactivation. With a live session,
