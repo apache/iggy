@@ -105,6 +105,10 @@ pub struct IndexWalk<'a> {
 }
 
 impl<'a> IndexWalk<'a> {
+    /// Start a walk over one fixed version of each object.
+    ///
+    /// # Errors
+    /// If the index cannot consist of whole entries within the log.
     pub fn new(
         key: &'a str,
         index_size: u64,
@@ -143,7 +147,8 @@ impl<'a> IndexWalk<'a> {
         self.read_through == self.index_size && self.next_entry == self.entries.len()
     }
 
-    /// Both the final index chunk and every entry within it must be consumed.
+    /// # Errors
+    /// If the walk has not consumed every index entry.
     pub fn finish(&self) -> Result<(), ObjectStoreError> {
         if self.consumed_all_entries() {
             Ok(())
@@ -152,6 +157,10 @@ impl<'a> IndexWalk<'a> {
         }
     }
 
+    /// Check entries reachable from this log window, fetching index chunks on demand.
+    ///
+    /// # Errors
+    /// If an index read fails or the entries do not describe the log.
     pub async fn accept(
         &mut self,
         offset: u64,

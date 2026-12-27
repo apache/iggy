@@ -88,7 +88,7 @@ pub use fresh_index::{
 };
 pub use fs::FsStore;
 pub use identity::{IdentityRead, InvalidStoreIdentity, MAX_IDENTITY_LEN, StoreIdentity};
-pub use indexed_log::verify_indexed_ranges;
+pub use indexed_log::{IndexWalk, verify_indexed_ranges};
 pub use inline::InlineTierExecutor;
 pub use layout::{KeyLayout, LongTermKey, ObjectPrefix, SegmentKey, SegmentObject, TopicKey};
 pub use manifest::{ManifestError, ManifestSegment, ManifestWriter, PartitionManifest};

@@ -476,7 +476,8 @@ pub struct TierJobsConfig {
     #[serde(default = "default_speculative_fetch_bytes")]
     #[config_env(leaf)]
     pub speculative_fetch_bytes: IggyByteSize,
-    /// Object deletes.
+    /// Per-shard concurrency limit for each of two separate queues: object deletes
+    /// and segment verification. Each queue can use this many slots.
     #[serde(default = "default_deletes")]
     pub deletes: u32,
     /// Sweeps and verify passes, which start only while no fetch or upload

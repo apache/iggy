@@ -349,7 +349,14 @@ impl Handovers {
             .cut_checks
             .get(&operation)
             .filter(|check| (check.copy, check.view, &check.cut) == (copy, view, cut));
-        if previous.is_some_and(|check| check.result.borrow().is_none()) {
+        // Only snapshot the evicted history once the next attempt is due.
+        if previous.is_some_and(|check| match check.result.borrow().as_ref() {
+            None => true,
+            Some((finished, Err(HandoverCutError::Retry), _)) => {
+                now.saturating_duration_since(*finished) < STEP_RESEND_INTERVAL
+            }
+            Some(_) => false,
+        }) {
             return None;
         }
         let readiness_finished = self
@@ -382,12 +389,6 @@ impl Handovers {
                             )));
                         }
                         let _check = self.cut_checks.remove(&operation);
-                        return None;
-                    }
-                    Err(HandoverCutError::Retry)
-                        if now.saturating_duration_since(reply.0) < STEP_RESEND_INTERVAL =>
-                    {
-                        let _old = check.result.replace(Some(reply));
                         return None;
                     }
                     Ok(_) | Err(HandoverCutError::Retry) => versions = reply.2,
@@ -1904,6 +1905,58 @@ mod tests {
         assert_eq!(
             handovers.store_cut_deadline(OPERATION, partition, &cut, DrainStep::Cut, expected),
             None
+        );
+    }
+
+    #[test]
+    fn given_a_retrying_cut_when_history_changes_should_recheck_only_when_due() {
+        let (shard, _inbox) = owner(0);
+        let namespace = insert(&shard, 0, 1, 0);
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        partition.set_places_batches(true);
+        let cut = group_cut(&move_record(&[0, 1, 2], &[0, 1, 3], 0)).unwrap();
+        let finished = shard.bus.monotonic_now();
+        let mut handovers = Handovers::default();
+        let _old = handovers.cut_checks.insert(
+            OPERATION,
+            CutStoreCheck {
+                copy: partition.incarnation(),
+                view: partition.consensus().view(),
+                cut,
+                probe: Rc::new(partition.handover_store_probe()),
+                result: Rc::new(RefCell::new(Some((
+                    finished,
+                    Err(HandoverCutError::Retry),
+                    HandoverVersions::default(),
+                )))),
+                _scope: TierScope::new(),
+            },
+        );
+        partition.set_remote_segments(Rc::new(partitions::RemoteSegments::new(
+            Rc::new(iggy_object_store::MemoryStore::new()),
+            iggy_object_store::KeyLayout::new("retry").unwrap(),
+        )));
+        let due = finished + STEP_RESEND_INTERVAL;
+        assert_eq!(
+            handovers.store_cut_deadline(
+                OPERATION,
+                partition,
+                &cut,
+                DrainStep::Begin,
+                due.checked_sub(HANDOVER_PASS_INTERVAL).unwrap(),
+            ),
+            None
+        );
+        // The old proof cannot authorize a cut for the new store.
+        assert_eq!(
+            handovers.store_cut_deadline(OPERATION, partition, &cut, DrainStep::Cut, due),
+            None
+        );
+        assert!(handovers.cut_checks.contains_key(&OPERATION));
+        assert_eq!(
+            handovers.store_cut_deadline(OPERATION, partition, &cut, DrainStep::Begin, due),
+            Some(due + HANDOVER_DRAIN_DEADLINE)
         );
     }
 

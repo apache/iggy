@@ -591,6 +591,9 @@ async fn given_an_index_inside_a_payload_when_confirming_a_remote_pair_should_re
     record.end_offset = second.base_offset;
     record.size = body.len() as u64;
     record.crc32c = crc32c::crc32c(&body);
+    record.hash = *blake3::hash(&body).as_bytes();
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), &body).unwrap();
     store
         .put(&log_key, PutBody::from_bytes(body), &PutOptions::default())
         .await
@@ -607,7 +610,15 @@ async fn given_an_index_inside_a_payload_when_confirming_a_remote_pair_should_re
             .put(&index_key, PutBody::from_bytes(bad), &PutOptions::default())
             .await
             .unwrap();
-        assert!(!remote.confirms_eviction(prefix, &record).await);
+        assert!(
+            !remote
+                .confirms_eviction(
+                    prefix,
+                    &record,
+                    Some((local.path().to_str().unwrap(), DiskIo::Buffered))
+                )
+                .await
+        );
         assert!(remote.stored_front(prefix, vec![record]).await.is_empty());
         assert_eq!(
             remote

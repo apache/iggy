@@ -45,8 +45,9 @@ use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_object_store::{
     ErrorClass, IndexedLogCheck, KeyLayout, LongTermKey, ObjectMeta, ObjectPrefix, ObjectRange,
     ObjectStore, ObjectStoreError, SegmentKey, SegmentObject, TierExecutor, TierJobClass,
-    TierJobRequest, TierScope, TierScopeToken, VerificationProgress, verify_indexed_ranges,
+    TierJobRequest, TierScope, TierScopeToken, VerificationProgress,
 };
+use server_common::disk_io::{ByteBudget, DiskIo};
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
@@ -65,10 +66,11 @@ use crate::remote_blocks::{
     StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
-use crate::segment_chain::SegmentRecord;
+use crate::segment_chain::{HASH_STEP_LEN, SegmentRecord};
 use crate::segment_upload::{is_recorded_log, is_whole_index};
 use crate::state_transfer::STAGING_SUFFIX;
 
+mod eviction;
 mod handover_checks;
 
 #[cfg(test)]
@@ -105,10 +107,10 @@ pub fn version_pass_budget(base: Duration, pairs: usize) -> Duration {
 }
 
 #[derive(Clone, Copy)]
-enum SegmentVerification {
+enum SegmentVerification<'a> {
     Offer,
     Transfer,
-    Eviction,
+    Eviction(Option<(&'a str, DiskIo)>),
     Replacement,
 }
 
@@ -672,6 +674,7 @@ pub struct RemoteSegments {
     layout: KeyLayout,
     runtime: Rc<dyn ReadRuntime>,
     index_files: Rc<dyn IndexFiles>,
+    local_eviction_reads: ByteBudget,
     /// See [`INDEX_GET_TIMEOUT`].
     pub(crate) index_get_timeout: Duration,
     /// The reads through the shard's cache, `None` for reads that go to the
@@ -691,6 +694,7 @@ impl RemoteSegments {
             layout,
             runtime: Rc::new(CompioRuntime),
             index_files: Rc::new(DiskIndexFiles),
+            local_eviction_reads: ByteBudget::new((STORED_SEGMENT_CHECKS * HASH_STEP_LEN) as u64),
             index_get_timeout: INDEX_GET_TIMEOUT,
             blocks: None,
         }
@@ -1219,8 +1223,9 @@ impl RemoteSegments {
         &self,
         prefix: ObjectPrefix,
         record: &SegmentRecord,
+        local: Option<(&str, DiskIo)>,
     ) -> bool {
-        self.checked_segment_objects(prefix, record, SegmentVerification::Eviction)
+        self.checked_segment_objects(prefix, record, SegmentVerification::Eviction(local))
             .await
             .is_some()
     }
@@ -1366,7 +1371,7 @@ impl RemoteSegments {
         &self,
         prefix: ObjectPrefix,
         record: &SegmentRecord,
-        verification: SegmentVerification,
+        verification: SegmentVerification<'_>,
     ) -> Option<ReplacementVersion> {
         let (log_key, index_key) = self.segment_keys(prefix, record.start_offset);
         let scope = TierScope::new();
@@ -1379,7 +1384,7 @@ impl RemoteSegments {
                 SegmentVerification::Offer | SegmentVerification::Transfer => self
                     .objects
                     .transfer_heads(&log_key, &index_key, record.size, scope.token()),
-                SegmentVerification::Eviction | SegmentVerification::Replacement => self
+                SegmentVerification::Eviction(_) | SegmentVerification::Replacement => self
                     .objects
                     .eviction_heads(&log_key, &index_key, record.size, scope.token()),
             })
@@ -1389,23 +1394,24 @@ impl RemoteSegments {
             Ok((log, index))
                 if is_recorded_log(&log, record)
                     && is_whole_index(&index)
-                    && (!scans_locally || (!log.etag.is_empty() && !index.etag.is_empty())) =>
+                    && !log.etag.is_empty()
+                    && !index.etag.is_empty() =>
             {
                 if !scans_locally {
-                    let check = SegmentIndexCheck::from(record);
-                    let verified = verify_indexed_ranges(
-                        (&log_key, &log),
-                        (&index_key, &index),
-                        &check,
-                        record.crc32c,
-                        async |key, range| {
-                            self.timed_store_read(self.index_get_timeout, || {
-                                self.objects.get_range_scoped(key, range, scope.token())
-                            })
-                            .await
-                        },
-                    )
-                    .await;
+                    let verified = self
+                        .check_ranges(
+                            verification,
+                            (&log_key, &log),
+                            (&index_key, &index),
+                            record,
+                            async |key, range| {
+                                self.timed_store_read(self.index_get_timeout, || {
+                                    self.objects.get_range_scoped(key, range, scope.token())
+                                })
+                                .await
+                            },
+                        )
+                        .await;
                     if let Err(error) = verified {
                         warn!(target: "iggy.partitions.diag", key = index_key, %error, "stored index could not be verified");
                         return None;
@@ -1421,7 +1427,7 @@ impl RemoteSegments {
                 if !scans_locally
                     && matches!(
                         verification,
-                        SegmentVerification::Eviction | SegmentVerification::Transfer
+                        SegmentVerification::Eviction(_) | SegmentVerification::Transfer
                     )
                     && !matches!(
                         self.check_segment_version(prefix, &version, true).await,

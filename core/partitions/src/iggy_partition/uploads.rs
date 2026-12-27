@@ -1090,6 +1090,15 @@ where
         ))
     }
 
+    fn eviction_log_path(&self) -> Option<String> {
+        self.log
+            .storages()
+            .get(self.first_local_slot())?
+            .messages_reader
+            .as_ref()
+            .map(|reader| reader.path())
+    }
+
     fn current_eviction_check(&self) -> Option<&EvictionCheck> {
         let check = self.eviction_check.as_deref()?;
         let (prefix, record, store) = self.eviction_target()?;
@@ -1125,6 +1134,8 @@ where
             self.stop_eviction();
             return false;
         };
+        let path = self.eviction_log_path();
+        let disk_io = self.disk_io();
         let history = self.poll_history;
         let store = Rc::clone(store);
         let scope = TierScope::new();
@@ -1143,7 +1154,11 @@ where
         }));
         self.consensus().message_bus().spawn(async move {
             if let Ok(confirmed) = token
-                .run_until_cancelled(read.confirms_eviction(prefix, &record))
+                .run_until_cancelled(read.confirms_eviction(
+                    prefix,
+                    &record,
+                    path.as_deref().map(|path| (path, disk_io)),
+                ))
                 .await
             {
                 report.set(Some(confirmed.then(|| read.runtime().now()).ok_or(())));
@@ -1175,7 +1190,14 @@ where
         let Some((prefix, record, store)) = self.eviction_target() else {
             return false;
         };
-        store.confirms_eviction(prefix, &record).await
+        let path = self.eviction_log_path();
+        store
+            .confirms_eviction(
+                prefix,
+                &record,
+                path.as_deref().map(|path| (path, self.disk_io())),
+            )
+            .await
     }
 
     pub(super) fn segment_eviction_job(&self) -> Option<crate::PartitionIoJob<SB>> {

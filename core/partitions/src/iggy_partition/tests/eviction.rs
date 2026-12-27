@@ -26,7 +26,9 @@ use crate::{LocalEnvelope, SegmentEviction, SegmentLocation};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
-use iggy_object_store::{MemoryStore, ObjectMeta, ObjectRange, ObjectStoreError};
+use iggy_object_store::{
+    MemoryStore, ObjectMeta, ObjectRange, ObjectStoreError, PutBody, PutOptions, SegmentObject,
+};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -143,6 +145,133 @@ async fn upload_eviction_copies<B: MessageBus>(
         upload_segment(&*store, &layout(), &upload).await.unwrap();
     }
     store
+}
+
+/// Replace either object as its final version is checked.
+struct EvictionObjects {
+    store: Rc<MemoryStore>,
+    replace: Cell<Option<SegmentObject>>,
+    log_bytes: Cell<u64>,
+    archived: Cell<bool>,
+    index_reads: Cell<usize>,
+    provider_crc: Cell<bool>,
+}
+
+impl crate::RemoteObjects for EvictionObjects {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        async move {
+            let object = self.store.get_range(key, range).await?;
+            if layout()
+                .parse_segment_key(key)
+                .is_some_and(|key| key.object == SegmentObject::Log)
+            {
+                if self.archived.get() {
+                    return Err(ObjectStoreError::Archived {
+                        key: key.to_owned(),
+                    });
+                }
+                self.log_bytes
+                    .set(self.log_bytes.get() + object.bytes.len() as u64);
+            } else {
+                self.index_reads.set(self.index_reads.get() + 1);
+            }
+            Ok(object)
+        }
+        .boxed_local()
+    }
+
+    fn replacement_heads<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        _scope: iggy_object_store::TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        async move {
+            if let Some(replace) = self.replace.take() {
+                let key = match replace {
+                    SegmentObject::Log => log,
+                    SegmentObject::Index => index,
+                };
+                let bytes = self.store.get_range(key, 0..u64::MAX).await?.bytes;
+                let options = PutOptions {
+                    metadata: self.store.head(key).await?.metadata,
+                    ..PutOptions::default()
+                };
+                let _put = iggy_object_store::ObjectStore::put(
+                    &*self.store,
+                    key,
+                    PutBody::from_bytes(bytes),
+                    &options,
+                )
+                .await?;
+            }
+            futures::future::try_join(self.head(log), self.head(index)).await
+        }
+        .boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        async move {
+            let mut meta = self.store.head(key).await?;
+            if layout()
+                .parse_segment_key(key)
+                .is_some_and(|key| key.object == SegmentObject::Log)
+                && !self.provider_crc.get()
+            {
+                meta.crc32c = None;
+            }
+            Ok(meta)
+        }
+        .boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_a_verified_local_log_when_confirming_eviction_should_probe_readability_and_versions()
+{
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let objects = Rc::new(EvictionObjects {
+        store: upload_eviction_copies(&partition, &[0]).await,
+        replace: Cell::default(),
+        log_bytes: Cell::default(),
+        archived: Cell::default(),
+        index_reads: Cell::default(),
+        provider_crc: Cell::new(true),
+    });
+    attach(&mut partition, objects.clone());
+    objects.archived.set(true);
+    assert!(!partition.confirm_isolated_eviction().await);
+    objects.archived.set(false);
+    for object in SegmentObject::ALL {
+        objects.replace.set(Some(object));
+        assert!(!partition.confirm_isolated_eviction().await);
+    }
+
+    assert!(partition.confirm_isolated_eviction().await);
+    assert_eq!(objects.log_bytes.replace(0), 3);
+    assert_eq!(objects.index_reads.get(), 4);
+
+    // Without a provider checksum, verify the remote log even with a healthy local copy.
+    objects.provider_crc.set(false);
+    assert!(partition.confirm_isolated_eviction().await);
+    assert!(objects.log_bytes.replace(0) > 1);
+
+    // Local damage outside the indexed headers must also trigger remote verification.
+    objects.provider_crc.set(true);
+    let path = directory.path().join(format!("{:020}.log", 0));
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    assert!(partition.confirm_isolated_eviction().await);
+    assert!(objects.log_bytes.get() > 1);
 }
 
 struct EvictionClock {
