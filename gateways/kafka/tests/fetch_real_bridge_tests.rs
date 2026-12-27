@@ -690,6 +690,21 @@ async fn given_a_record_wait_that_native_writes_end_when_fetching_should_serve_i
     }
 }
 
+/// Waits until a record wait from `start`, a partition and an offset, is in flight.
+async fn until_record_wait(bridge: &IggyBridge, start: (u32, u64)) {
+    tokio::time::timeout(PROMPT, async {
+        while !bridge
+            .record_waits_in_flight()
+            .iter()
+            .any(|wait| wait.contains(&start))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the record wait is in flight");
+}
+
 /// A Produce through this gateway to a partition that a record wait covers neither probes nor polls
 /// for the waiting Fetch: the wait reads the records of the write and hands them over. The gateway
 /// probes each minute, and each round writes only once the record wait of the round is in flight.
@@ -709,17 +724,7 @@ async fn given_a_write_through_the_gateway_that_a_record_wait_covers_when_fetchi
         let start = (0, u64::try_from(offset).expect("a round offset"));
         let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
         let (response, asked) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
-            tokio::time::timeout(PROMPT, async {
-                while !bridge
-                    .record_waits_in_flight()
-                    .iter()
-                    .any(|wait| wait.contains(&start))
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the record wait of this round is in flight");
+            until_record_wait(&bridge, start).await;
             let asked = (relay.polls(), relay.topic_reads());
             produce(&state, &[keyed(b"through")]).await;
             asked
@@ -731,6 +736,34 @@ async fn given_a_write_through_the_gateway_that_a_record_wait_covers_when_fetchi
             "round {offset} asked Iggy for the records"
         );
     }
+}
+
+/// A record wait names the topic of its Fetch, so once the topic is deleted and created again, it
+/// reads the new one. The gateway probes each minute, so only the record wait can tell the Fetch.
+#[tokio::test]
+#[serial]
+async fn given_a_topic_created_again_when_a_fetch_waits_should_return_its_next_record_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = gateway_with_topic(&server, 1)
+        .await
+        .with_probe_interval(NO_PROBE_ROUNDS);
+    let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
+
+    let waiting = request(TOPIC, &[(0, 0)]).with_max_wait_ms(10_000);
+    let (response, written) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
+        until_record_wait(&bridge, (0, 0)).await;
+        recreate(&server, &state, 1).await;
+        produce(&state, &[keyed(b"new")]).await;
+        Instant::now()
+    });
+    let took = written.elapsed();
+    assert_eq!(offsets(only(&response)), vec![0]);
+    assert_eq!(
+        values(only(&response)),
+        vec![Some(Bytes::from_static(b"new"))]
+    );
+    assert!(took < Duration::from_secs(2), "answered after {took:?}");
 }
 
 /// A short record after large ones: the average size of the probe puts it above `min_bytes`,
