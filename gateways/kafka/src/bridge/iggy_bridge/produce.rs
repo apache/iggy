@@ -408,7 +408,7 @@ impl IggyBridge {
     /// Sends since the bridge connected whose outcome is unknown: the send went out, and its
     /// answer did not come back by the deadline, also when the connection broke. The client got
     /// `REQUEST_TIMED_OUT`, and the records may have landed. A send that never went out does not
-    /// count.
+    /// count. A send that outlives its request counts once it ends.
     #[must_use]
     pub fn sends_in_doubt(&self) -> u64 {
         self.produce_pool.in_doubt.load(Ordering::Relaxed)
@@ -474,6 +474,7 @@ impl IggyBridge {
             .filter(|stop| *stop > Instant::now())
             .unwrap_or(deadline)
             .min(binary_operation_deadline());
+        let pool = Arc::clone(&self.produce_pool);
         let send = async move {
             // Owns the messages, so a send cut off at the limit drops them.
             let send = {
@@ -516,15 +517,17 @@ impl IggyBridge {
                 }
             };
             let send = with_binary_deadline(sdk_deadline, send);
-            within_slot_limit(&session, &client, held, send).await
+            let (response, kept) = within_slot_limit(&session, &client, held, send).await;
+            // Not in the caller: with less than `SDK_STOP_ROOM` left, it can give up before the SDK
+            // tells whether the send went out.
+            if in_doubt(&response, Instant::now() >= deadline) {
+                let _: u64 = pool.in_doubt.fetch_add(1, Ordering::Relaxed);
+            }
+            (response, kept)
         };
         // The SDK cannot cancel a send. One that outlives this call keeps the turn in its task,
         // so the next one waits for it here instead of queueing its batch inside the SDK.
-        let finished = in_slot(send_turn, deadline, send).await;
-        if in_doubt(finished.as_ref().map(|((response, _), _)| response)) {
-            let _: u64 = self.produce_pool.in_doubt.fetch_add(1, Ordering::Relaxed);
-        }
-        let Some(((response, kept), turn)) = finished else {
+        let Some(((response, kept), turn)) = in_slot(send_turn, deadline, send).await else {
             return (Err(BridgeError::Timeout), None);
         };
         let base_offset = response.map(|response| {
@@ -561,17 +564,19 @@ async fn within_slot_limit<T, K>(
     }
 }
 
-/// Whether a send can have landed although its caller gets an error: it still ran when the
-/// caller gave up (`None`), or it went out and its answer was lost. The SDK ends each such send as
-/// `OperationUncertain`, also when its connection broke. A connection error means that the send
-/// never went out.
-fn in_doubt<T>(sent: Option<&Result<T, BridgeError>>) -> bool {
-    sent.is_none_or(|response| {
-        matches!(
-            response,
-            Err(BridgeError::Iggy(IggyError::OperationUncertain(_)))
-        )
-    })
+/// Whether the records of a send that ended with `response` can be in Iggy although its client got
+/// an error: it landed `late`, after its caller gave up, or its answer was lost. The SDK ends a
+/// send without an answer as `OperationUncertain`, also when its connection broke, and
+/// [`within_slot_limit`] ends one that it cut off as `Timeout`. With any other error, Iggy refused
+/// the send, or it never went out.
+const fn in_doubt<T>(response: &Result<T, BridgeError>, late: bool) -> bool {
+    match response {
+        Ok(_) => late,
+        Err(error) => matches!(
+            error,
+            BridgeError::Timeout | BridgeError::Iggy(IggyError::OperationUncertain(_))
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -736,22 +741,28 @@ mod tests {
         assert_eq!(bridge.sends_in_doubt(), 0);
     }
 
-    /// The SDK stops a send 50 ms before its caller does, so only a send that overruns the SDK's
-    /// own deadline is still running when the caller gives up.
+    /// A caller that gave up does not know whether its send went out. Only the end of the send
+    /// tells.
     #[test]
-    fn given_a_send_still_running_at_its_deadline_should_count_it_in_doubt() {
-        assert!(in_doubt::<u64>(None), "it can still land");
-        assert!(in_doubt::<u64>(Some(&Err(BridgeError::Iggy(
-            IggyError::OperationUncertain(1)
-        )))));
-        assert!(!in_doubt(Some(&Ok(7_u64))));
-        for never_sent in [
-            IggyError::Disconnected,
-            IggyError::NotConnected,
-            IggyError::LaneBlocked(1),
-        ] {
-            let sent = Err::<u64, _>(BridgeError::Iggy(never_sent));
-            assert!(!in_doubt(Some(&sent)), "it cannot land: {sent:?}");
+    fn given_a_send_that_ends_should_count_it_in_doubt_only_if_it_can_have_landed() {
+        assert!(in_doubt(&Ok(7_u64), true), "its client got an error");
+        assert!(!in_doubt(&Ok(7_u64), false), "its client got the offset");
+        for late in [false, true] {
+            for without_answer in [
+                BridgeError::Timeout,
+                BridgeError::Iggy(IggyError::OperationUncertain(1)),
+            ] {
+                let sent = Err::<u64, _>(without_answer);
+                assert!(in_doubt(&sent, late), "it can land: {sent:?}");
+            }
+            for never_sent in [
+                IggyError::Disconnected,
+                IggyError::NotConnected,
+                IggyError::LaneBlocked(1),
+            ] {
+                let sent = Err::<u64, _>(BridgeError::Iggy(never_sent));
+                assert!(!in_doubt(&sent, late), "it cannot land: {sent:?}");
+            }
         }
     }
 

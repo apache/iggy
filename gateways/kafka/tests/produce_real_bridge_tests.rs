@@ -52,7 +52,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::bridge::{
-    BridgeError, IggyBridge, IggyBridgeConfig, PartitionBatch, Producer, kafka_producer_id,
+    BridgeError, IggyBridge, IggyBridgeConfig, PartitionBatch, ProduceTurn, Producer,
+    kafka_producer_id,
 };
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
@@ -738,6 +739,19 @@ async fn given_a_send_behind_one_in_doubt_when_it_gives_up_should_not_count_it_i
     );
     assert_eq!(bridge.sends_in_doubt(), 1, "only the first send went out");
 
+    // Less than the time by which the SDK stops a send before its caller. So this caller can give
+    // up before it learns that the send never left.
+    let hurry = Duration::from_millis(20);
+    let (hurried, _) = send_within(bridge, second.clone(), "in a hurry", hurry).await;
+    assert_eq!(
+        hurried.expect_err("never left").to_produce_error_code(),
+        ERROR_REQUEST_TIMED_OUT
+    );
+    let turn = bridge.produce_turn(second.clone(), soon_enough()).await;
+    assert!(turn.is_some(), "the turn is free once the send ended");
+    drop(turn);
+    assert_eq!(bridge.sends_in_doubt(), 1, "the hurried send never left");
+
     relay.stall_sends(false);
     send(bridge, second, "behind it", STEP)
         .await
@@ -984,19 +998,32 @@ async fn send_each(bridge: &IggyBridge, producer: Producer, name: &str, count: u
     }
 }
 
-/// Sends one message of `producer` to partition 0, and gives up on it after `patience`.
+/// Sends one message of `producer` to partition 0, and gives up on it after `patience`. The send
+/// must end by then.
 async fn send(
     bridge: &IggyBridge,
     producer: Producer,
     payload: &str,
     patience: Duration,
 ) -> Result<Option<u64>, BridgeError> {
+    let (sent, turn) = send_within(bridge, producer, payload, patience).await;
+    assert!(turn.is_some(), "a send that ends hands its turn back");
+    sent
+}
+
+/// As [`send`], with the turn, or `None` when the send still ran after `patience`.
+async fn send_within(
+    bridge: &IggyBridge,
+    producer: Producer,
+    payload: &str,
+    patience: Duration,
+) -> (Result<Option<u64>, BridgeError>, Option<(ProduceTurn, ())>) {
     let target = bridge.topic_target(TOPIC).expect("a valid topic");
     let message = IggyMessage::builder()
         .payload(Bytes::from(payload.to_string()))
         .build()
         .expect("a message");
-    let (sent, held) = bridge
+    bridge
         .send_records(
             bridge
                 .produce_turn(producer, soon_enough())
@@ -1011,9 +1038,7 @@ async fn send(
             },
             tokio::time::Instant::now() + patience,
         )
-        .await;
-    assert!(held.is_some(), "a send that ends hands its turn back");
-    sent
+        .await
 }
 
 /// How many clients Iggy counts as connected, `raw` among them.
