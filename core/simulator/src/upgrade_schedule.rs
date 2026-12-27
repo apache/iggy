@@ -2646,6 +2646,7 @@ fn metadata_settled(sim: &Simulator, down: &[u8]) -> bool {
                         && consensus.commit_min() >= lead.commit_min()
                         && !consensus.is_transferring()
                         && !consensus.has_untrusted_log()
+                        && !consensus.needs_superblock_persist()
                 })
     })
 }
@@ -2681,6 +2682,7 @@ fn group_settled(sim: &Simulator, namespace: IggyNamespace, down: &[u8]) -> bool
                         && consensus.view() == lead.view
                         && consensus.commit_min() >= lead.commit_min
                         && !consensus.has_untrusted_log()
+                        && !consensus.needs_superblock_persist()
                 })
     })
 }

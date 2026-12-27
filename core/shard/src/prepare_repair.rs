@@ -32,7 +32,7 @@ use iggy_binary_protocol::{
     RepairRangeReplyHeader, RequestPreparesHeader,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::{CommitWalkStop, IggyMetadata};
@@ -194,6 +194,7 @@ where
             return Some(header.from_op.saturating_sub(1));
         };
         let journal = journal.handle();
+        stop_on_poisoned_journal(journal);
         let cluster = consensus.cluster();
         let self_id = consensus.replica();
         let range_reply = |command, op| RepairRangeReply {
@@ -723,6 +724,7 @@ where
             return;
         };
         let journal = journal.handle();
+        stop_on_poisoned_journal(journal);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "`Journal::header` takes the op as a usize, which holds every op on the 64-bit \
@@ -1154,6 +1156,24 @@ where
                 return;
             }
             *self.metadata_repair.borrow_mut() = None;
+            return;
+        }
+        // Only a caught-up primary serves a transfer, so no peer can serve the
+        // primary itself. It leaves the view as after a lost heartbeat quorum,
+        // and the next primary holds the range or can fetch it.
+        if consensus.is_acting_primary() {
+            *self.metadata_repair.borrow_mut() = None;
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                peer = header.replica,
+                retained_from = header.op,
+                local_commit = consensus.commit_min(),
+                view = consensus.view(),
+                "metadata primary needs a state transfer that no backup can serve, \
+                 relinquishing leadership and probing the view"
+            );
+            consensus.begin_view_probe();
             return;
         }
         if consensus.state_transfer_stage() == consensus::StateTransferStage::Idle {

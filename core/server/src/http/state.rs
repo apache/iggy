@@ -39,7 +39,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
 use configs::cluster::MAX_CLUSTER_REPLICAS;
 use configs::server::ServerConfig;
-use consensus::{Consensus, MetadataHandle, VsrConsensus};
+use consensus::{Consensus, MetadataHandle};
 use futures::channel::oneshot;
 use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
 use iggy_common::{ClusterIdentity, ClusterMetadata, IggyError, IggyTimestamp};
@@ -447,20 +447,6 @@ impl HttpInner {
     /// rather than serving possibly-stale local state as authoritative.
     pub(in crate::http) fn is_metadata_primary(&self) -> bool {
         self.metadata_primary_node() == Some(self.shard.replica_topology().self_replica_id)
-    }
-
-    /// True when this node is both in normal status and the primary. Used
-    /// by the ext-auth gate to block callouts during view changes, matching
-    /// the binary transport path in `session_ops::is_metadata_primary`.
-    pub(in crate::http) fn is_normal_primary(&self) -> bool {
-        self.is_metadata_primary()
-            && self
-                .shard
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .is_some_and(VsrConsensus::is_normal)
     }
 
     /// True when this node is the settled metadata primary: normal, unceded,

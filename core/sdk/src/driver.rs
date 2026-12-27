@@ -1441,9 +1441,10 @@ impl OperationDriver {
             }
             // The caller chose the replica, so its refusal is the answer.
             IggyError::NotPrimary if call.replica.is_some() => Err(Next::Fail(error)),
-            IggyError::DeferredPollCapacityExceeded => {
+            // The replica is the right one and can take the request later, so
+            // the route stays.
+            IggyError::DeferredPollCapacityExceeded | IggyError::FreeSpaceReserveReached => {
                 call.refusal = error;
-                call.settle_sent();
                 Err(Next::Pause)
             }
             // The refusal does not name the moved target, so the caller regroups.

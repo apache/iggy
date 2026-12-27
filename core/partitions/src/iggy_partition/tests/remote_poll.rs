@@ -833,6 +833,7 @@ async fn given_bytes_in_the_read_cache_when_a_failure_of_the_store_is_remembered
     // What a failed read of other bytes of the segments leaves behind.
     for state in partition.log.sealed_read_state() {
         state.remote_failure.set(Some(RemoteFailure {
+            store: crate::remote_segments::RemoteStoreKind::Primary,
             fault: DiskFault::Retryable,
             failures: 1,
             until: Instant::now() + Duration::from_secs(60),

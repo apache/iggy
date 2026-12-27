@@ -628,14 +628,16 @@ where
         ) {
             return;
         }
-        if partition.history_is_busy() {
-            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
-            return;
-        }
+        // Ahead of the deferral, which cancels a planned primary transfer: a
+        // descriptor of no session changes nothing.
         let session_matches = partition
             .transfer()
             .is_some_and(|session| session.nonce == header.nonce);
         if !session_matches {
+            return;
+        }
+        if partition.history_is_busy() {
+            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
             return;
         }
         // Offers only: a refusal is sent by whoever was asked, primary or not,

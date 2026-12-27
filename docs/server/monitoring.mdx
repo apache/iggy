@@ -9,7 +9,7 @@ This page covers the server's own metrics. The connectors runtime has a separate
 
 ## Get a token for the scraper
 
-`/metrics` needs a bearer token, like every other read on the HTTP API. Any logged-in user can scrape it and gets the aggregate gauges. The per-topic series need the `read_servers` or `manage_servers` permission. There's no separate monitoring permission. Prometheus can't log in, so create a personal access token and put it in the scrape config:
+`/metrics` needs a bearer token, like every other read on the HTTP API. Any logged-in user can scrape it and gets the aggregate gauges. The per-topic series and the series about the server's disk need the `read_servers` or `manage_servers` permission. There's no separate monitoring permission. Prometheus can't log in, so create a personal access token and put it in the scrape config:
 
 ```bash
 iggy pat create prometheus 90d
@@ -18,6 +18,26 @@ iggy pat create prometheus 90d
 The token is printed once. The Prometheus scrape config is in [`[http.metrics]`](/docs/server/configuration#httpmetrics).
 
 The token can read every metric the server exports. Keep it in a Kubernetes Secret or your secrets manager. With the [Helm chart](/docs/server/helm), set it through `server.serviceMonitor.authorization`.
+
+## Scrape one node of a cluster
+
+`/metrics` describes the node that answers. Behind a load balancer that can be a different node on each scrape, which makes counters appear to reset. Point Prometheus at each node, or, on master (edge builds), name the node in the path:
+
+```bash
+curl -s -H "Authorization: Bearer <token>" http://localhost:3000/cluster/nodes/1/metrics
+```
+
+`GET /cluster/metadata` lists the `replica_id` of each voting node. A learner, which is a node that joined the cluster but doesn't vote yet, is only in `GET /cluster/members`, as `node_id`. That route needs the `manage_servers` permission. A node that gets a request for another one relays it, and the named node checks the token and its permissions again. The path is the same on every node, whatever `http.metrics.endpoint` says.
+
+Relaying needs the same `http.jwt` secrets or `cluster.auth` on every node. With `http.tls`, every node also needs the same HTTP certificate. See [Security](/docs/clustering/security#http-tokens-across-the-cluster).
+
+| Status | Cause |
+| ------ | ----- |
+| 404 | The cluster has no such node, or metrics are off on the named node or on the node that got the request. |
+| 502 | The metrics are over the 64 MiB that a relay carries. Scrape the node itself. |
+| 503 | The `code` in the body names the cause. `node_unreachable`: the node didn't answer within 5 seconds, or its HTTP certificate differs. `relay_unavailable`: the nodes share no key material. `node_refused_credential`: the node doesn't accept the token yet, or its key material differs. `node_mismatch`: the address that the cluster has for the node belongs to another one. |
+
+On master, the [Web UI](/docs/web_ui/start#metrics-page) charts these metrics for one node or for all voting nodes.
 
 ## What's exported
 

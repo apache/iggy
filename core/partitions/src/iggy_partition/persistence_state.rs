@@ -168,7 +168,7 @@ where
     /// already runs, drops a superblock write that is not final, and retires
     /// the I/O lane.
     pub fn begin_quarantine(&mut self, frontier: u64) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::Quarantine);
         if self
             .superblock_intent
             .get()

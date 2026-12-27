@@ -190,6 +190,7 @@ where
             || consensus.is_follower()
             || !consensus.is_normal()
             || consensus.is_transferring()
+            || consensus.needs_superblock_persist()
     }
 
     /// Whether a send may go to the object store for this partition now: the
@@ -1253,8 +1254,8 @@ where
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
-                "data disk is below its free-space reserve",
+                IggyError::FreeSpaceReserveReached.as_code(),
+                "the batch would take the data disk below its free-space reserve",
                 reply.take(),
             )
             .await;
@@ -1612,6 +1613,7 @@ where
             if !self.consensus.is_primary()
                 || !self.consensus.is_normal()
                 || self.consensus.is_transferring()
+                || self.consensus.needs_superblock_persist()
                 || self.fatal.is_some()
             {
                 break;
@@ -1794,8 +1796,8 @@ where
             return ControlFlow::Break(
                 self.deny_queued_request(
                     header,
-                    IggyError::TransientNotAccepted.as_code(),
-                    "data disk fell below its free-space reserve",
+                    IggyError::FreeSpaceReserveReached.as_code(),
+                    "the batch would now take the data disk below its free-space reserve",
                     reply_sender.take(),
                     consecutive_denials,
                 )
@@ -1949,6 +1951,7 @@ where
                 && self.consensus.is_primary()
                 && self.consensus.is_normal()
                 && !self.consensus.is_transferring()
+                && !self.consensus.needs_superblock_persist()
                 && !self.consensus.pipeline_is_full()
                 && self.consensus.with_pipeline(|pipeline| {
                     pipeline.request_head().is_some_and(|request| {

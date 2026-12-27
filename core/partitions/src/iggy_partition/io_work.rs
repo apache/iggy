@@ -39,13 +39,36 @@ use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// How long a primary transfer waits for the prepares in the pipeline to
 /// commit. The transfer refuses new requests meanwhile, and a starved primary
 /// commits late. Past the wait, the view change leaves the prepares to the next
 /// primary, as a failover does, and a client sends the same request there.
 const PRIMARY_TRANSFER_PIPELINE_WAIT: Duration = Duration::from_millis(500);
+
+/// Why a deferred primary transfer ends without a view change.
+#[derive(Debug, Clone, Copy)]
+pub enum TransferCancel {
+    /// The shard asked for it.
+    Requested,
+    /// A view frame waits for the history writes to drain.
+    ViewFrame,
+    /// A view change cuts the log of this replica.
+    ViewTruncation,
+    /// The grant expired, or the partition no longer matches it.
+    NotCurrent,
+    /// The link to the target went down.
+    TargetDown,
+    /// The partition drains for a replica move, or the cut of one is open.
+    MoveDrain,
+    /// The I/O work of the partition failed.
+    IoFailure,
+    /// A state transfer replaces the history of this replica.
+    StateInstall,
+    /// The partition goes into quarantine.
+    Quarantine,
+}
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -247,7 +270,11 @@ where
     pub fn defer_primary_transfer(&mut self, request: crate::PreparedPrimaryTransfer) -> bool {
         if self.transition.is_some()
             || !self.deferred_views.is_empty()
-            || !self.primary_transfer_is_current(&request)
+            || self.primary_transfer_refusal(&request).is_some()
+            // A cut journaled above the commit point was proposed in a
+            // drain, which each lane turn checks, so only a grant scans the
+            // journal for one.
+            || self.open_cut().is_some()
         {
             return false;
         }
@@ -295,8 +322,25 @@ where
         )
     }
 
-    fn primary_transfer_is_current(&self, request: &crate::PreparedPrimaryTransfer) -> bool {
-        request.is_active_at(self.consensus.message_bus().monotonic_now())
+    /// Whether this primary refuses a transfer only until it applies the start
+    /// of its view and commits up to its recovery barrier, as a new primary
+    /// does once a write quorum acknowledges those ops.
+    #[must_use]
+    pub fn view_start_refuses_transfer(&self) -> bool {
+        self.consensus.is_primary()
+            && self.consensus.is_normal()
+            && !self.consensus.has_ceded_primaryship()
+            && (!self.consensus.applied_view_start()
+                || self.consensus.commit_max() < self.consensus.recovery_barrier())
+    }
+
+    /// Why the partition refuses the transfer of `request` now, `None` while
+    /// it can start.
+    fn primary_transfer_refusal(
+        &self,
+        request: &crate::PreparedPrimaryTransfer,
+    ) -> Option<TransferCancel> {
+        let current = request.is_active_at(self.consensus.message_bus().monotonic_now())
             && request.created_revision == self.created_revision()
             // A grant computed before a move names a view of the old voter set.
             && request.configuration_epoch == self.consensus.configuration_epoch()
@@ -313,23 +357,86 @@ where
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()
             && !self.consensus.view_log_unproven()
+            // The same proofs `request_primary_transfer` needs, so the drain
+            // never starts for a grant the election would refuse: a newer view,
+            // an unapplied view start or a commit short of the recovery barrier.
+            && !self.consensus.has_observed_newer_view()
+            && self.consensus.applied_view_start()
+            && self.consensus.commit_max() >= self.consensus.recovery_barrier()
             && self.fatal.is_none()
             && !self.materialization_missing
             && !self.io_active.is_retiring()
-            && !self.is_shutting_down()
+            && !self.is_shutting_down();
+        if !current {
+            return Some(TransferCancel::NotCurrent);
+        }
+        // The view the transfer would enter must not overflow the view counter.
+        let view = self.consensus.view();
+        let primary = self.consensus.primary_index(view);
+        let view_overflows =
+            self.consensus
+                .members()
+                .member(request.target)
+                .is_some_and(|target| {
+                    let replicas = u32::from(self.consensus.replica_count());
+                    let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
+                    view.checked_add(distance).is_none()
+                });
+        if view_overflows {
+            return Some(TransferCancel::NotCurrent);
+        }
+        // A view change aimed at a node that went away holds the group until
+        // its status timeout, so the drain ends at once instead.
+        if !self.consensus.message_bus().replica_is_up(request.target) {
+            return Some(TransferCancel::TargetDown);
+        }
+        // A transfer would end the drain or the cut of a move early, and the
+        // next primary would start the staging of the move again.
+        if self.handover_drain.is_some()
+            || self
+                .handover()
+                .is_some_and(|handover| handover.open_cut().is_some())
+        {
+            return Some(TransferCancel::MoveDrain);
+        }
+        None
     }
 
-    pub(crate) fn cancel_primary_transfer(&mut self) {
+    /// Cancels the deferred primary transfer if it is still `request`, so a
+    /// grant deferred after it keeps its drain. Returns whether it did.
+    pub fn cancel_primary_transfer_of(&mut self, request: &crate::PreparedPrimaryTransfer) -> bool {
         if !matches!(
-            self.transition,
-            Some(PendingPartitionTransition::PrimaryTransfer { .. })
+            &self.transition,
+            Some(PendingPartitionTransition::PrimaryTransfer { request: pending, .. })
+                if **pending == *request
         ) {
-            return;
+            return false;
         }
-        if let Some(PendingPartitionTransition::PrimaryTransfer { drain, .. }) =
-            self.transition.take()
-            && let (Some(persistence), Some(drain)) = (&self.persistence, drain)
-        {
+        self.cancel_primary_transfer(TransferCancel::Requested);
+        true
+    }
+
+    pub(crate) fn cancel_primary_transfer(&mut self, cause: TransferCancel) {
+        let Some(PendingPartitionTransition::PrimaryTransfer { request, drain, .. }) =
+            self.transition.take_if(|transition| {
+                matches!(
+                    transition,
+                    PendingPartitionTransition::PrimaryTransfer { .. }
+                )
+            })
+        else {
+            return;
+        };
+        debug!(
+            target: "partitions::iggy_partition",
+            namespace_raw = self.namespace().inner(),
+            created_revision = request.created_revision,
+            previous_view = request.expected_view,
+            target = request.target,
+            ?cause,
+            "cancelled a deferred primary transfer"
+        );
+        if let (Some(persistence), Some(drain)) = (&self.persistence, drain) {
             persistence.finish_drain(&drain);
         }
         self.notify_io();
@@ -361,7 +468,7 @@ where
         if sender >= self.consensus.replica_count() {
             return;
         }
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(TransferCancel::ViewFrame);
         if let Some(pending) = self.deferred_views.iter_mut().find(|pending| {
             deferred_view_order(pending).is_some_and(|(_, pending_phase, pending_sender)| {
                 pending_phase == phase && pending_sender == sender
@@ -394,7 +501,7 @@ where
         actions: Vec<consensus::VsrAction>,
         peer: Option<u8>,
     ) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(TransferCancel::ViewTruncation);
         self.transition = Some(PendingPartitionTransition::Truncate {
             ops,
             drain: None,
@@ -444,7 +551,7 @@ where
         let step = match self.resume_io_inner(config).await {
             Ok(step) => step,
             Err(error) => {
-                self.cancel_primary_transfer();
+                self.cancel_primary_transfer(TransferCancel::IoFailure);
                 self.fail_io_work(&error, false);
                 if self.maintenance.shutdown.is_some() {
                     self.maintenance.shutdown = Some(PartitionShutdownPhase::Complete);
@@ -463,9 +570,9 @@ where
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
-            && !self.primary_transfer_is_current(request)
+            && let Some(cause) = self.primary_transfer_refusal(request)
         {
-            self.cancel_primary_transfer();
+            self.cancel_primary_transfer(cause);
         }
         if self.transition.is_none() && !self.deferred_views.is_empty() {
             self.transition = Some(PendingPartitionTransition::View { drain: None });

@@ -37,14 +37,22 @@ struct PartitionAnswers {
     view: u32,
     first_sent: u64,
     last_sent: u64,
-    verdicts: BTreeMap<u8, Verdict>,
+    replies: BTreeMap<u8, Reply>,
 }
 
-/// What a node said last about taking the partition.
+/// What a node said last about taking the partition, and to which heartbeat.
 #[derive(Debug, Clone, Copy)]
-struct Verdict {
+struct Reply {
     heartbeat: u64,
-    takes_handoff: bool,
+    verdict: Verdict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The partition registered another life of the node since it replied.
+    Forgotten,
+    Declined,
+    Accepted,
 }
 
 impl HeartbeatAnswers {
@@ -75,13 +83,17 @@ impl HeartbeatAnswers {
         else {
             return;
         };
-        let verdict = Verdict {
+        let reply = Reply {
             heartbeat,
-            takes_handoff,
+            verdict: if takes_handoff {
+                Verdict::Accepted
+            } else {
+                Verdict::Declined
+            },
         };
-        let latest = answers.verdicts.entry(node).or_insert(verdict);
+        let latest = answers.replies.entry(node).or_insert(reply);
         if latest.heartbeat <= heartbeat {
-            *latest = verdict;
+            *latest = reply;
         }
     }
 
@@ -89,11 +101,11 @@ impl HeartbeatAnswers {
     /// heartbeat sent so far speaks for it.
     pub(super) fn forget(&mut self, namespace: IggyNamespace, node: u8) {
         if let Some(answers) = self.partitions.get_mut(&namespace) {
-            let _: Option<Verdict> = answers.verdicts.insert(
+            let _: Option<Reply> = answers.replies.insert(
                 node,
-                Verdict {
+                Reply {
                     heartbeat: answers.last_sent.saturating_add(1),
-                    takes_handoff: false,
+                    verdict: Verdict::Forgotten,
                 },
             );
         }
@@ -101,11 +113,21 @@ impl HeartbeatAnswers {
 
     /// The nodes that take a handoff of `namespace`, one bit per node.
     pub(super) fn takers(&self, namespace: IggyNamespace) -> u32 {
+        self.nodes(namespace, |verdict| verdict == Verdict::Accepted)
+    }
+
+    /// The nodes that said whether they take a handoff of `namespace`, one
+    /// bit per node.
+    pub(super) fn answered(&self, namespace: IggyNamespace) -> u32 {
+        self.nodes(namespace, |verdict| verdict != Verdict::Forgotten)
+    }
+
+    fn nodes(&self, namespace: IggyNamespace, counts: impl Fn(Verdict) -> bool) -> u32 {
         self.partitions.get(&namespace).map_or(0, |answers| {
             answers
-                .verdicts
+                .replies
                 .iter()
-                .filter(|(_, verdict)| verdict.takes_handoff)
+                .filter(|(_, reply)| counts(reply.verdict))
                 .filter_map(|(node, _)| 1_u32.checked_shl(u32::from(*node)))
                 .fold(0, |nodes, node| nodes | node)
         })
@@ -118,7 +140,7 @@ impl PartitionAnswers {
             view,
             first_sent: heartbeat,
             last_sent: heartbeat,
-            verdicts: BTreeMap::new(),
+            replies: BTreeMap::new(),
         }
     }
 }
@@ -178,6 +200,17 @@ mod tests {
         answers.note_sent(partition(), VIEW, 9);
         answers.note_answer(partition(), NODE, VIEW, 9, true);
         assert_eq!(answers.takers(partition()), 1 << NODE);
+    }
+
+    #[test]
+    fn given_a_decline_when_noted_should_answer_without_taking_until_another_life() {
+        let mut answers = pass_answers();
+        answers.note_answer(partition(), NODE, VIEW, 7, false);
+        assert_eq!(answers.answered(partition()), 1 << NODE);
+        assert_eq!(answers.takers(partition()), 0);
+
+        answers.forget(partition(), NODE);
+        assert_eq!(answers.answered(partition()), 0);
     }
 
     /// A new view numbers its heartbeats on its own.

@@ -35,11 +35,11 @@ use crate::bridge::{
 use crate::error::Result;
 use crate::protocol::api::{
     API_KEY_PRODUCE, ApiVersionRange, ConnectionState, ERROR_INVALID_RECORD,
-    ERROR_INVALID_REQUIRED_ACKS, ERROR_MESSAGE_TOO_LARGE, ERROR_NONE, ERROR_NOT_LEADER_OR_FOLLOWER,
-    ERROR_REQUEST_TIMED_OUT, ERROR_UNKNOWN_PRODUCER_ID, ERROR_UNKNOWN_SERVER_ERROR,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, ERROR_UNSUPPORTED_COMPRESSION_TYPE,
-    ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome, REQUEST_DEADLINE, UNKNOWN_OFFSET,
-    supported_max_version,
+    ERROR_INVALID_REQUIRED_ACKS, ERROR_KAFKA_STORAGE_ERROR, ERROR_MESSAGE_TOO_LARGE, ERROR_NONE,
+    ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_REQUEST_TIMED_OUT, ERROR_UNKNOWN_PRODUCER_ID,
+    ERROR_UNKNOWN_SERVER_ERROR, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERROR_UNSUPPORTED_COMPRESSION_TYPE, ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome,
+    REQUEST_DEADLINE, UNKNOWN_OFFSET, supported_max_version,
 };
 use crate::protocol::bounds_guard::validate_produce_shape;
 use crate::protocol::handlers::{
@@ -65,6 +65,11 @@ const ACKS_ALL: i16 = -1;
 
 /// First Produce version that may carry zstd batches.
 const ZSTD_MIN_VERSION: i16 = 7;
+
+/// First Produce version whose clients know `KAFKA_STORAGE_ERROR` (56), from KIP-112. An older
+/// client fails the batch on it without a retry, so it gets `NOT_LEADER_OR_FOLLOWER` (6), as a
+/// Kafka broker answers it.
+const KAFKA_STORAGE_ERROR_MIN_VERSION: i16 = 4;
 
 /// Frame bytes per record slot. Caps one partition at 131,072 slots, about 40 MB, at the default
 /// 8 MiB frame.
@@ -185,13 +190,9 @@ pub async fn handle(
         records: state.max_frame_size / FRAME_BYTES_PER_RECORD,
     };
     let budget = DecompressionBudget::new(per_partition, per_partition.times(REQUEST_ALLOWANCES));
-    let zstd = if api_version >= ZSTD_MIN_VERSION {
-        Zstd::Allowed
-    } else {
-        Zstd::Refused
-    };
     let (board, held) = (&state.probe_board, (turn, admission));
-    let responses = write_request(bridge, held, board, &request, budget, zstd, deadline).await;
+    let responses =
+        write_request(bridge, held, board, &request, budget, api_version, deadline).await;
 
     // Kafka closes an `acks=0` connection on any error, so the client refreshes metadata.
     if request.acks == ACKS_NONE {
@@ -373,9 +374,14 @@ async fn write_request(
     board: &ProbeBoard,
     request: &ProduceRequest,
     budget: DecompressionBudget,
-    zstd: Zstd,
+    api_version: i16,
     deadline: Deadline,
 ) -> Vec<TopicProduceResponse> {
+    let zstd = if api_version >= ZSTD_MIN_VERSION {
+        Zstd::Allowed
+    } else {
+        Zstd::Refused
+    };
     let max_send = bridge.max_send_bytes();
     let writes_producers = bridge.writes_producers();
     let mut held = Some(held);
@@ -416,7 +422,7 @@ async fn write_request(
             };
             held = kept;
             wrote |= outcome.is_ok();
-            responses.push(partition_outcome(partition.index, outcome));
+            responses.push(partition_outcome(api_version, partition.index, outcome));
         }
         if wrote {
             board.wrote(name);
@@ -450,6 +456,7 @@ fn plan(
 }
 
 fn partition_outcome(
+    version: i16,
     index: i32,
     outcome: std::result::Result<Option<u64>, Refusal>,
 ) -> PartitionProduceResponse {
@@ -462,6 +469,12 @@ fn partition_outcome(
             }),
         ),
         Err(Refusal { code, message }) => {
+            let code =
+                if code == ERROR_KAFKA_STORAGE_ERROR && version < KAFKA_STORAGE_ERROR_MIN_VERSION {
+                    ERROR_NOT_LEADER_OR_FOLLOWER
+                } else {
+                    code
+                };
             let response = partition_response(index, code)
                 .with_error_message(message.map(StrBytes::from_string));
             // The Java producer retries a 59 unchanged while the log start is unknown, until the
@@ -564,7 +577,8 @@ fn request_timeout(timeout_ms: i32) -> Duration {
 /// unless the send still runs and keeps it.
 ///
 /// 7 means nothing was written, or the send may still land and a retry duplicate it. 6 means that
-/// it never went out.
+/// it never went out. 56 means that the primary had no room on its data disk, and the partition
+/// committed nothing.
 async fn send_by(
     bridge: &IggyBridge,
     (turn, admission): Held,
@@ -579,12 +593,14 @@ async fn send_by(
         .await;
     let sent = match sent {
         Ok(base_offset) => Ok(base_offset),
-        // The SDK retries a send until the deadline, and then ends it with one of these two: not
-        // sent, or in doubt.
+        // The SDK retries a send until the deadline, and then ends it with one of these: not
+        // sent, refused for disk space, or in doubt.
         Err(
             error @ (BridgeError::Timeout
             | BridgeError::Iggy(
-                IggyError::TransientNotAccepted | IggyError::OperationUncertain(_),
+                IggyError::TransientNotAccepted
+                | IggyError::FreeSpaceReserveReached
+                | IggyError::OperationUncertain(_),
             )),
         ) => {
             // The client picks `timeout_ms`, so its expiry is no signal to the operator.
@@ -827,6 +843,31 @@ mod tests {
     }
 
     #[test]
+    fn given_a_storage_error_when_answering_a_produce_v3_client_should_send_not_leader_or_follower()
+    {
+        for (version, expected) in [
+            (3, ERROR_NOT_LEADER_OR_FOLLOWER),
+            (4, ERROR_KAFKA_STORAGE_ERROR),
+            (9, ERROR_KAFKA_STORAGE_ERROR),
+        ] {
+            let topic = TopicProduceResponse::default().with_partition_responses(vec![
+                partition_outcome(version, 0, Err(ERROR_KAFKA_STORAGE_ERROR.into())),
+                partition_outcome(version, 1, Ok(Some(0))),
+            ]);
+
+            let mut answer = encode_written_response(version, vec![topic]).unwrap();
+
+            let response = ProduceResponse::decode(&mut answer, version).unwrap();
+            let codes: Vec<i16> = response.responses[0]
+                .partition_responses
+                .iter()
+                .map(|partition| partition.error_code)
+                .collect();
+            assert_eq!(codes, [expected, ERROR_NONE], "Produce v{version}");
+        }
+    }
+
+    #[test]
     fn given_an_idempotent_batch_when_planned_should_carry_its_producer() {
         let planned = plan_partition(
             &partition_budget(TEST_BUDGET, usize::MAX),
@@ -878,11 +919,13 @@ mod tests {
 
     #[test]
     fn given_an_unknown_producer_when_answered_should_name_a_log_start() {
-        let unknown = partition_outcome(0, Err(ERROR_UNKNOWN_PRODUCER_ID.into()));
+        let unknown =
+            partition_outcome(RANGE.max_version, 0, Err(ERROR_UNKNOWN_PRODUCER_ID.into()));
         assert_eq!(unknown.error_code, ERROR_UNKNOWN_PRODUCER_ID);
         assert_eq!(unknown.log_start_offset, 0);
 
-        let timed_out = partition_outcome(0, Err(ERROR_REQUEST_TIMED_OUT.into()));
+        let timed_out =
+            partition_outcome(RANGE.max_version, 0, Err(ERROR_REQUEST_TIMED_OUT.into()));
         assert_eq!(timed_out.log_start_offset, UNKNOWN_OFFSET);
     }
 
@@ -1500,7 +1543,7 @@ mod tests {
     #[test]
     fn given_a_codec_refusal_when_answered_should_carry_its_reason() {
         let refusal = Refusal::from(RecordCodecError::RepeatedHeaderName("a".to_string()));
-        let response = partition_outcome(0, Err(refusal));
+        let response = partition_outcome(RANGE.max_version, 0, Err(refusal));
 
         assert_eq!(response.error_code, ERROR_INVALID_RECORD);
         assert_eq!(
@@ -1509,7 +1552,12 @@ mod tests {
             "Java shows this text instead of a generic one"
         );
         assert_eq!(
-            partition_outcome(0, Err(Refusal::from(ERROR_REQUEST_TIMED_OUT))).error_message,
+            partition_outcome(
+                RANGE.max_version,
+                0,
+                Err(Refusal::from(ERROR_REQUEST_TIMED_OUT))
+            )
+            .error_message,
             None
         );
     }
