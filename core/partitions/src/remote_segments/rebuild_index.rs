@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::pin::pin;
+use std::time::Duration;
+
 use futures::FutureExt;
 use iggy_binary_protocol::linked::LinkedStart;
 use iggy_common::MAX_TOPIC_SEGMENT_SIZE;
@@ -30,6 +33,8 @@ use crate::poll_plan::DiskFault;
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
 
 const LOG_GET_BYTES: u64 = 1024 * 1024;
+// Fence changes (including partition teardown) need not wake the byte-budget queue.
+const FENCE_RECHECK: Duration = Duration::from_millis(50);
 
 impl RemoteSegments {
     /// Stage a sparse index from one complete version of the segment's log.
@@ -59,8 +64,16 @@ impl RemoteSegments {
             if object.size != size || object.bytes.len() as u64 != end - at {
                 return Err(DiskFault::Tiered);
             }
-            scan.take(log, &object.bytes, &self.rebuild_budget)?;
-            at = end;
+            if let Some(length) = scan.take(log, &object.bytes, &self.rebuild_budget)? {
+                // The GET no longer has a tier-service byte charge. Keep only the header
+                // across admission, then read the body under its original etag.
+                drop(object);
+                let permit = self.wait_for_batch(fetch, length).await?;
+                scan.partial = Some(scan.start_batch(length, permit));
+                at = scan.index.position() + BATCH_HEADER_SIZE as u64;
+            } else {
+                at = end;
+            }
         }
         if scan.index.position() != size
             || log
@@ -82,6 +95,34 @@ impl RemoteSegments {
             .await
             .map_err(|error| local_fault(staging, &error))
     }
+
+    async fn wait_for_batch(
+        &self,
+        fetch: &IndexFetchTask,
+        length: usize,
+    ) -> Result<BytePermit, DiskFault> {
+        let runtime = self.runtime();
+        // Bound this admission like a GET, independently of any poll joining the fetch.
+        let deadline = runtime.now() + self.index_get_timeout;
+        // Rechecking the fence must not give up our FIFO position.
+        let mut room = pin!(self.rebuild_budget.acquire(length));
+        while fetch.may_publish() {
+            let remaining = deadline.saturating_duration_since(runtime.now());
+            if remaining.is_zero() {
+                break;
+            }
+            if let Some(permit) = runtime
+                .timeout(remaining.min(FENCE_RECHECK), room.as_mut())
+                .await
+            {
+                if fetch.may_publish() && runtime.now() < deadline {
+                    return Ok(permit);
+                }
+                break;
+            }
+        }
+        Err(DiskFault::Retryable)
+    }
 }
 
 #[derive(Default)]
@@ -100,12 +141,13 @@ struct PartialBatch {
 }
 
 impl LogScan {
+    /// On contention, keep the complete header and return the charge its batch needs.
     fn take(
         &mut self,
         log: &RemoteRange,
         mut chunk: &[u8],
         budget: &ByteBudget,
-    ) -> Result<(), DiskFault> {
+    ) -> Result<Option<usize>, DiskFault> {
         while !chunk.is_empty() {
             let mut partial = if let Some(partial) = self.partial.take() {
                 partial
@@ -135,18 +177,13 @@ impl LogScan {
 
                 // Admit the whole split record before allocating it. As with a disk read,
                 // an oversized valid batch can make progress when the shard budget is idle.
-                let permit = budget
-                    .acquire(length)
-                    .now_or_never()
-                    .ok_or(DiskFault::Retryable)?;
-                let mut bytes = Vec::with_capacity(length);
-                bytes.extend_from_slice(&self.header);
-                self.header.clear();
-                PartialBatch {
-                    bytes,
-                    length,
-                    _permit: permit,
-                }
+                let Some(permit) = budget.acquire(length).now_or_never() else {
+                    if self.header.is_empty() {
+                        self.header.extend_from_slice(&chunk[..BATCH_HEADER_SIZE]);
+                    }
+                    return Ok(Some(length));
+                };
+                self.start_batch(length, permit)
             };
 
             let take = (partial.length - partial.bytes.len()).min(chunk.len());
@@ -158,7 +195,18 @@ impl LogScan {
             }
             self.accept(log, &partial.bytes)?;
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn start_batch(&mut self, length: usize, permit: BytePermit) -> PartialBatch {
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend_from_slice(&self.header);
+        self.header.clear();
+        PartialBatch {
+            bytes,
+            length,
+            _permit: permit,
+        }
     }
 
     fn accept(&mut self, log: &RemoteRange, record: &[u8]) -> Result<(), DiskFault> {
@@ -361,6 +409,84 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_a_busy_budget_when_it_frees_should_resume_after_the_split_header() {
+        let chunk = usize::try_from(LOG_GET_BYTES).unwrap();
+        // Exercise a header split between GETs and one decoded directly from the second GET.
+        for (prefix, replaced) in [(13, false), (0, false), (13, true)] {
+            let first = batch(
+                START,
+                &[chunk - prefix - BATCH_HEADER_SIZE - BATCH_MESSAGE_HEADER_SIZE],
+            );
+            let second = batch(START + 1, &[chunk]);
+            let budget = ByteBudget::new(second.len() as u64);
+            let held = budget.try_acquire(1).unwrap();
+            let second_at = first.len() as u64;
+            let body = second_at + BATCH_HEADER_SIZE as u64;
+            let bytes = [first, second].concat();
+            let source = log(bytes.len());
+            let object = Rc::new(LogObject {
+                bytes: bytes.into(),
+                change_reply: move |at, reply: &mut ObjectRange| {
+                    if replaced && at == body {
+                        reply.etag.push_str("-replaced");
+                    }
+                },
+                asked: RefCell::default(),
+            });
+            let mut remote = RemoteSegments::new(object.clone(), KeyLayout::new("iggy").unwrap());
+            remote.rebuild_budget = budget.clone();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(source.index_file_name());
+            let fetch = IndexFetchFence::detached().begin(START).unwrap();
+            let mut rebuilding = Box::pin(remote.fetch_index(
+                &source,
+                directory.path().to_str().unwrap(),
+                path.to_str().unwrap(),
+                &fetch,
+            ));
+
+            assert!(futures::poll!(rebuilding.as_mut()).is_pending());
+            assert_eq!(
+                *object.asked.borrow(),
+                [0..LOG_GET_BYTES, LOG_GET_BYTES..2 * LOG_GET_BYTES]
+            );
+            assert!(
+                object.bytes.is_unique(),
+                "waiting should release the GET response"
+            );
+            assert_eq!(budget.used(), 1);
+            drop(held);
+            let result = rebuilding.await;
+            assert_eq!(budget.used(), 0);
+            if replaced {
+                assert_eq!(result, Err(DiskFault::Retryable));
+                assert_eq!(object.asked.borrow().len(), 3);
+                assert!(!path.exists());
+                continue;
+            }
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                &object.asked.borrow()[2..],
+                &[
+                    body..body + LOG_GET_BYTES,
+                    body + LOG_GET_BYTES..source.range.end
+                ]
+            );
+            let expected = [
+                IggyIndex::new(START, 1000 + START, 0),
+                IggyIndex::new(START + 1, 1001 + START, second_at),
+            ];
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                expected
+                    .iter()
+                    .flat_map(IggyIndexCache::serialize)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[compio::test]
     async fn given_a_segment_retired_during_a_rebuild_when_its_get_returns_should_stop_reading() {
         let bytes = batch(START, &[usize::try_from(LOG_GET_BYTES).unwrap()]);
         let source = log(bytes.len());
@@ -473,16 +599,20 @@ mod tests {
         );
         assert_eq!(budget.used(), size as u64);
         let competing_path = directory.path().join("other.index");
-        let competing = IndexFetchFence::detached().begin(START).unwrap();
+        let competing_fence = IndexFetchFence::detached();
+        let competing = competing_fence.begin(START).unwrap();
+        let mut queued = Box::pin(remote.rebuild_index(
+            &source,
+            &competing,
+            competing_path.to_str().unwrap(),
+            None,
+        ));
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        competing_fence.fetches.retire_through(START);
         assert_eq!(
-            remote
-                .fetch_index(
-                    &source,
-                    directory.path().to_str().unwrap(),
-                    competing_path.to_str().unwrap(),
-                    &competing
-                )
-                .await,
+            compio::time::timeout(Duration::from_secs(1), queued)
+                .await
+                .unwrap(),
             Err(DiskFault::Retryable)
         );
         assert!(!competing_path.exists());
@@ -503,6 +633,43 @@ mod tests {
         .unwrap();
         assert_eq!(budget.used(), 0);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[compio::test]
+    async fn given_a_busy_budget_past_the_deadline_when_rebuilding_should_release_its_queue_position()
+     {
+        let bytes = batch(START, &[usize::try_from(LOG_GET_BYTES).unwrap()]);
+        let source = log(bytes.len());
+        let object = Rc::new(LogObject {
+            bytes: bytes.into(),
+            change_reply: |_, _: &mut ObjectRange| {},
+            asked: RefCell::default(),
+        });
+        let mut remote = RemoteSegments::new(object.clone(), KeyLayout::new("iggy").unwrap());
+        remote.index_get_timeout = 2 * FENCE_RECHECK + Duration::from_millis(10);
+        remote.rebuild_budget = ByteBudget::new(2);
+        let held = remote.rebuild_budget.try_acquire(1).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("fetch.staging");
+        let fetch = IndexFetchFence::detached().begin(START).unwrap();
+        let mut queued =
+            Box::pin(remote.rebuild_index(&source, &fetch, staging.to_str().unwrap(), None));
+        let before = remote.runtime().now();
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        assert!(remote.rebuild_budget.try_acquire(1).is_none());
+        assert_eq!(
+            compio::time::timeout(Duration::from_secs(1), queued)
+                .await
+                .unwrap(),
+            Err(DiskFault::Retryable)
+        );
+        assert!(remote.runtime().now() - before >= remote.index_get_timeout);
+        assert!(remote.rebuild_budget.try_acquire(1).is_some());
+        assert_eq!(remote.rebuild_budget.used(), 1);
+        drop(held);
+        assert_eq!(remote.rebuild_budget.used(), 0);
+        assert_eq!(object.asked.borrow().len(), 1);
+        assert!(!staging.exists());
     }
 
     #[compio::test]
@@ -590,37 +757,37 @@ mod tests {
 
         // Whole batches borrow the GET and need no retained bytes.
         let mut whole = LogScan::default();
-        whole.take(&source, &record, &budget).unwrap();
+        assert_eq!(whole.take(&source, &record, &budget), Ok(None));
         assert_eq!(budget.used(), 1);
         let cut = BATCH_HEADER_SIZE + 37;
         assert_eq!(
             LogScan::default().take(&source, &record[..cut], &budget),
-            Err(DiskFault::Retryable)
+            Ok(Some(record.len()))
         );
         drop(other);
 
         let mut split = LogScan::default();
-        split.take(&source, &record[..13], &budget).unwrap();
+        assert_eq!(split.take(&source, &record[..13], &budget), Ok(None));
         assert_eq!(budget.used(), 0);
-        split.take(&source, &record[13..cut], &budget).unwrap();
+        assert_eq!(split.take(&source, &record[13..cut], &budget), Ok(None));
         assert_eq!(budget.used(), length);
         let buffer = &split.partial.as_ref().unwrap().bytes;
         assert_eq!(buffer.capacity(), record.len());
         let allocation = buffer.as_ptr();
-        split.take(&source, &record[cut..=cut], &budget).unwrap();
+        assert_eq!(split.take(&source, &record[cut..=cut], &budget), Ok(None));
         assert_eq!(split.partial.as_ref().unwrap().bytes.as_ptr(), allocation);
         assert_eq!(
             LogScan::default().take(&source, &record[..cut], &budget),
-            Err(DiskFault::Retryable)
+            Ok(Some(record.len()))
         );
-        split.take(&source, &record[cut + 1..], &budget).unwrap();
+        assert_eq!(split.take(&source, &record[cut + 1..], &budget), Ok(None));
         assert_eq!(split.index.into_bytes(), whole.index.into_bytes());
         assert_eq!(budget.used(), 0);
 
         let mut damaged = record;
         *damaged.last_mut().unwrap() ^= 1;
         let mut corrupt = LogScan::default();
-        corrupt.take(&source, &damaged[..cut], &budget).unwrap();
+        assert_eq!(corrupt.take(&source, &damaged[..cut], &budget), Ok(None));
         assert_eq!(
             corrupt.take(&source, &damaged[cut..], &budget),
             Err(DiskFault::Tiered)
@@ -632,14 +799,23 @@ mod tests {
     fn given_an_oversized_batch_when_its_header_arrives_should_refuse_it_before_its_body() {
         let mut record = batch(START, &[1]);
         let mut header = BatchHeader::decode(&record).unwrap();
-        header.batch_length = MAX_RECOVERABLE_BATCH_BYTES + 1;
-        header.encode_into(&mut record);
-        let source = log(usize::try_from(header.batch_length).unwrap());
-
-        assert_eq!(
-            LogScan::default().take(&source, &record[..BATCH_HEADER_SIZE], &ByteBudget::new(1)),
-            Err(DiskFault::Tiered)
-        );
+        let budget = ByteBudget::new(1);
+        let _held = budget.try_acquire(1).unwrap();
+        for (length, available) in [
+            (
+                MAX_RECOVERABLE_BATCH_BYTES + 1,
+                MAX_RECOVERABLE_BATCH_BYTES + 1,
+            ),
+            (record.len() as u64, record.len() as u64 - 1),
+        ] {
+            header.batch_length = length;
+            header.encode_into(&mut record);
+            let source = log(usize::try_from(available).unwrap());
+            assert_eq!(
+                LogScan::default().take(&source, &record[..BATCH_HEADER_SIZE], &budget),
+                Err(DiskFault::Tiered)
+            );
+        }
     }
 
     #[compio::test]
