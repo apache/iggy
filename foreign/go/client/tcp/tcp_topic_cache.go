@@ -41,9 +41,9 @@ const maxCachedTopics = 4096
 
 type cachedPartitionCount struct {
 	count uint32
-	// Lookups publish the floor under both polls.mu and mtx, so each cached
-	// route can check it while holding only polls.mu.
+	// Every lookup must respect metadataOp. Only a count change invalidates sibling routes.
 	metadataOp uint64
+	countOp    uint64
 	evicted    bool
 }
 
@@ -95,7 +95,10 @@ func (c *topicCache) setPartitionsCount(key topicKey, count uint32, metadataOp u
 		}
 		return entry, entry.count
 	}
-	entry.count = count
+	if entry.count != count {
+		entry.count = count
+		entry.countOp = metadataOp
+	}
 	entry.metadataOp = metadataOp
 	return entry, count
 }

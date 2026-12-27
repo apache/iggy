@@ -72,10 +72,11 @@ type IggyConsumer struct {
 	handlerShutdown context.Context
 }
 
-// NewIggyConsumer starts the reader of a consumer, which a group member joins
-// its group for. It takes the options of NewPartitionReader. A second consumer
-// or reader with the same client, stream, topic and group identifiers returns
-// ierror.ErrInvalidCommand until the first closes. A failed join frees the group.
+// NewIggyConsumer starts a reader with the options of NewPartitionReader. A group consumer joins its group before returning.
+//
+// Group consumers require a comparable client after unwrapping. Pass a pointer if your client contains a map or slice. A non-comparable value returns ierror.ErrInvalidCommand.
+//
+// A second reader or consumer on the same client with identical stream, topic and group identifiers also returns ierror.ErrInvalidCommand. A failed join or completed shutdown releases the reservation.
 func NewIggyConsumer(
 	ctx context.Context,
 	client iggcon.Client,
@@ -194,10 +195,11 @@ func (c *IggyConsumer) Partitions() []uint32 {
 	return c.reader.Partitions()
 }
 
-// Shutdown stops Consume and waits for its current handler until ctx ends.
-// With the active handler's context it requests a stop and returns immediately.
-// Consume then counts a successful handler, closes the reader and returns any
-// close error. Other callers wait for the reader to close.
+// Shutdown stops the consumer and closes the reader. Under every commit policy it waits for an active Consume handler to return or ctx to end.
+//
+// Under CommitAfterProcessing, Shutdown counts the last message from Next or Messages. Consume counts a message only when its handler succeeds.
+//
+// Inside a handler, pass the handler's context or one derived from it. Shutdown then returns immediately. Consume closes the reader after the handler returns and reports any close error. An unrelated context makes the handler wait for itself until that context ends. Calling Shutdown(context.Background()) inside the handler deadlocks.
 func (c *IggyConsumer) Shutdown(ctx context.Context) error {
 	caller, _ := ctx.Value(handlerContextKey{}).(*handlerContext)
 	c.mu.Lock()

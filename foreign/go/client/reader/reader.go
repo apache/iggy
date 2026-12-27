@@ -477,9 +477,10 @@ type PartitionReader struct {
 // It abandons a join with an unknown outcome and returns its error, so that the
 // join does not block the metadata writes of the client. If that join landed,
 // the client stays a member of the group until its session ends.
-// A second reader on the same client with identical stream, topic and group
-// identifiers returns ierror.ErrInvalidCommand until the first reader closes.
-// A failed join releases the reservation.
+//
+// Group readers require a comparable client after unwrapping. Pass a pointer if your client contains a map or slice. A non-comparable value returns ierror.ErrInvalidCommand.
+//
+// A second reader or consumer on the same client with identical stream, topic and group identifiers also returns ierror.ErrInvalidCommand. A failed join or completed Close releases the reservation.
 func NewPartitionReader(
 	ctx context.Context,
 	client iggcon.Client,
@@ -686,10 +687,10 @@ func (r *PartitionReader) Mark(checkpoint iggcon.Checkpoint) error {
 // with ierror.ErrInvalidCommand under CommitOnRead or for a partition that the
 // reader does not read. If a store has an unknown outcome, Commit abandons it
 // and returns its error. A retry can then store the checkpoint.
-// After a store refused as not the owner, it reads the partition for the
-// installed owner and stores once more under that owner. It retries a
-// transient refusal of that read until ctx ends or Close starts. Then it
-// returns the refusal of the store and stores nothing more.
+//
+// Before storing a checkpoint under a different owner, Commit checks the group offset and skips the store if the group has already reached the checkpoint.
+//
+// After an ownership refusal, Commit reads the partition for the installed owner and retries the store once. It retries transient read failures until ctx ends or Close starts, then returns the original refusal.
 func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoint) error {
 	r.mu.Lock()
 	if r.closed {
@@ -726,8 +727,7 @@ func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoi
 		return nil
 	}
 	count := r.beginStoreLocked(p, checkpoint.Offset())
-	position := checkpointPosition(checkpoint)
-	position.Context = r.writeContext(p, position.Context)
+	current := r.writeContext(p, checkpoint.Context())
 	r.mu.Unlock()
 	// The leave of Close gives the partition away, so the start of Close ends
 	// the read for the installed owner too, and the store goes no more.
@@ -735,11 +735,8 @@ func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoi
 	defer cancel()
 	stop := context.AfterFunc(r.run, cancel)
 	defer stop()
-	err := r.writePosition(ctx, retry, r.client.StoreConsumerPosition, p, position)
-	if err != nil {
-		r.abandonUncertain(err)
-	}
-	r.finishStore(p, id, generation, checkpoint.Offset(), count, err)
+	offset, err := r.storeCheckpoint(ctx, retry, p, checkpoint, current)
+	r.finishStore(p, id, generation, offset, count, err)
 	return err
 }
 
@@ -755,6 +752,38 @@ func (r *PartitionReader) beginStoreLocked(p *partition, offset uint64) uint64 {
 	count := p.sinceStore
 	p.sinceStore = 0
 	return count
+}
+
+// Another member may have advanced the group offset before the partition came back. Check on each attempt because an ownership refusal can change the owner on retry.
+func (r *PartitionReader) storeCheckpoint(ctx, retry context.Context, p *partition, checkpoint iggcon.Checkpoint, current iggcon.PartitionContext) (uint64, error) {
+	position := checkpointPosition(checkpoint)
+	owner := position.Context.OwnerGeneration
+	position.Context = current
+	offset := position.Offset
+	store := func(ctx context.Context, consumer iggcon.Consumer, stream, topic iggcon.Identifier, candidate iggcon.ConsumerPosition) error {
+		if r.group && candidate.Context.OwnerGeneration != owner {
+			stored, err := r.client.GetConsumerOffset(ctx, consumer, stream, topic, &candidate.PartitionId)
+			if err != nil {
+				return err
+			}
+			if stored != nil && stored.StoredOffset >= candidate.Offset {
+				offset = stored.StoredOffset
+				return nil
+			}
+			r.mu.Lock()
+			stayed := r.partitions[candidate.PartitionId] == p
+			r.mu.Unlock()
+			if !stayed {
+				return ierror.ErrConsumerGroupPartitionNotOwned
+			}
+		}
+		return r.client.StoreConsumerPosition(ctx, consumer, stream, topic, candidate)
+	}
+	err := r.writePosition(ctx, retry, store, p, position)
+	if err != nil {
+		r.abandonUncertain(err)
+	}
+	return offset, err
 }
 
 func (r *PartitionReader) finishStore(p *partition, id uint32, generation, offset, count uint64, err error) {
@@ -2448,18 +2477,14 @@ func (r *PartitionReader) flush(ctx, retry context.Context) error {
 			r.mu.Unlock()
 			continue
 		}
-		position := checkpointPosition(checkpoint)
-		position.Context = r.writeContext(p, position.Context)
+		writeContext := r.writeContext(p, checkpoint.Context())
 		count := r.beginStoreLocked(p, checkpoint.Offset())
 		r.mu.Unlock()
-		err := r.writePosition(ctx, retry, r.client.StoreConsumerPosition, current, position)
-		if err != nil {
-			r.abandonUncertain(err)
-			if failure == nil {
-				failure = err
-			}
+		offset, err := r.storeCheckpoint(ctx, retry, current, checkpoint, writeContext)
+		if err != nil && failure == nil {
+			failure = err
 		}
-		r.finishStore(p, id, pending.generation, checkpoint.Offset(), count, err)
+		r.finishStore(p, id, pending.generation, offset, count, err)
 	}
 	return failure
 }

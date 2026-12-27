@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -231,6 +232,62 @@ func TestBalancedSendRetriesThePartitionCountRouteWithoutChangingCoordinator(t *
 	assert.Equal(t, 2, requestCount(reads, command.GetPartitionRouteCode))
 	assert.Equal(t, uint32(0), reads[2].partitionID(t))
 	assert.Equal(t, reads[0].clientID(), reads[2].clientID())
+}
+
+func TestBalancedSendStopsWhenPartitionDiscoveryCannotFinish(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		timeout time.Duration
+		stop    string
+		lookups int
+		want    error
+	}{
+		{"cancelled before lookup", time.Second, "cancel", 0, ierror.ErrTransientNotAccepted},
+		{"closed before lookup", time.Second, "close", 0, ierror.ErrClientShutdown},
+		{"no time to retry", replayInterval / 2, "", 1, ierror.ErrTransientNotAccepted},
+		{"cancelled during backoff", time.Second, "cancel", 1, ierror.ErrTransientNotAccepted},
+		{"closed during backoff", time.Second, "close", 1, ierror.ErrClientShutdown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, conn := newPipeClient(t)
+				server := serve(conn, func(_ int, read request) []byte {
+					return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil)
+				})
+				stream, topic, _ := groupConsumer(t)
+				message, err := iggcon.NewIggyMessage([]byte("balanced"))
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(t.Context(), test.timeout)
+				defer cancel()
+				stop := func() {
+					switch test.stop {
+					case "close":
+						require.NoError(t, client.Close())
+					case "cancel":
+						cancel()
+					}
+				}
+				if test.lookups == 0 {
+					stop()
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := client.SendMessages(ctx, stream, topic, iggcon.None(), []iggcon.IggyMessage{message})
+					done <- err
+				}()
+				synctest.Wait()
+				if test.lookups > 0 {
+					stop()
+				}
+				require.ErrorIs(t, receive(t, done, "the balanced send"), test.want)
+				reads := server.recorded()
+				require.Len(t, reads, test.lookups)
+				require.Equal(t, test.lookups, requestCount(reads, command.GetPartitionRouteCode))
+				_, cached := client.topics.partitionsCount(newTopicKey(stream, topic))
+				require.False(t, cached)
+			})
+		})
+	}
 }
 
 func TestBalancedSendSucceedsWhenTopicCacheClearsAfterLookup(t *testing.T) {

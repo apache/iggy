@@ -59,7 +59,6 @@ type tcpLink struct {
 	pending    map[uint64]*linkPending
 	capacity   chan struct{}
 	writes     chan *operationFrame
-	writeSpace atomic.Pointer[chan struct{}]
 	closed     chan struct{}
 	senders    sync.WaitGroup
 	closeOnce  sync.Once
@@ -142,9 +141,11 @@ func (l *tcpLink) exchangeWithClose(
 	}()
 	queued := frame.acquire()
 	var err error
-	if client != nil && frame.uncancellable {
-		err = client.queueCommit(ctx, l, queued)
-	} else {
+	committing := client != nil && frame.uncancellable
+	if committing {
+		err = client.beginCommit(ctx, l)
+	}
+	if err == nil {
 		select {
 		case l.writes <- queued:
 		case <-ctx.Done():
@@ -153,6 +154,10 @@ func (l *tcpLink) exchangeWithClose(
 			err = ierror.ErrTransientNotAccepted
 		case <-closeDone:
 			err = ierror.ErrClientShutdown
+		}
+		// Once queued, the driver releases the count after recording the outcome.
+		if committing && err != nil {
+			client.commits.Done()
 		}
 	}
 	l.senders.Done()
@@ -293,9 +298,6 @@ func (l *tcpLink) writeLoop() {
 		case <-l.closed:
 			return
 		case frame := <-l.writes:
-			if space := l.writeSpace.Load(); space != nil && l.writeSpace.CompareAndSwap(space, nil) {
-				close(*space)
-			}
 			remaining := frame.data
 			for len(remaining) > 0 {
 				count, err := l.conn.Write(remaining)

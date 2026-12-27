@@ -2516,6 +2516,54 @@ func TestUncachedPartitionLookupSkipsSilentMetadataReplica(t *testing.T) {
 	}
 }
 
+func TestRosterRefreshForgetsASilentLeaderAndRediscoversItOnTheSameLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, conn := newRosterPipeClient(t)
+		server := serve(conn, func(index int, read request) []byte {
+			if index == 0 {
+				return nil
+			}
+			if read.code() == uint32(command.GetClusterMetadataCode) {
+				return clusterMetadataFrame(t, 0, "127.0.0.1:8090")
+			}
+			return replyFrame(read.operation(), nil)
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*partitionLookupTimeout)
+		defer cancel()
+		require.ErrorIs(t, client.refreshRosterWalk(ctx, nil, nil, nil, nil), ierror.ErrTransientNotCommitted)
+		require.NoError(t, ctx.Err(), "a silent node must leave time for another attempt")
+		require.NoError(t, client.Ping(ctx))
+		reads := server.recorded()
+		require.Len(t, reads, 3)
+		require.Equal(t, uint32(command.GetClusterMetadataCode), reads[0].code())
+		require.Equal(t, uint32(command.GetClusterMetadataCode), reads[1].code())
+		require.Equal(t, uint32(command.PingCode), reads[2].code())
+		require.Equal(t, reads[0].sessionID(), reads[2].sessionID())
+	})
+}
+
+func TestPartitionLookupRetriesAMissWhenTheRosterCannotConfirmLeadership(t *testing.T) {
+	client, conn := newRosterPipeClient(t)
+	server := serve(conn, func(index int, read request) []byte {
+		switch index {
+		case 0:
+			return statusReplyFrame(read.operation(), uint32(ierror.TopicIdNotFoundCode), nil)
+		case 1:
+			return replyFrame(read.operation(), []byte{1})
+		default:
+			return routeReply(t, read, 0)
+		}
+	})
+	query := newRouteCacheProbe(t, client).query(0)
+	_, err := client.consumerRoute(t.Context(), query)
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	route, err := client.consumerRoute(t.Context(), query)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), route.partitionsCount)
+	require.Equal(t, 1, requestCount(server.recorded(), command.GetClusterMetadataCode))
+	require.Equal(t, 2, requestCount(server.recorded(), command.GetPartitionRouteCode))
+}
+
 func TestPartitionLookupUsesReadyReplicaWhenMetadataCannotAnswer(t *testing.T) {
 	var requests atomic.Uint32
 	fixture := newPrimaryPollFixture(t, func(primary, _ int, read request) ([]byte, bool) {
@@ -2996,6 +3044,36 @@ func TestPartitionRouteCannotReplaceANewerMetadataFloorOrPartitionCount(t *testi
 	count, cached := client.topics.partitionsCount(key)
 	require.True(t, cached)
 	require.Equal(t, uint32(3), count)
+}
+
+func TestPartitionRouteOnlyInvalidatesSiblingsWhenTheCountChanges(t *testing.T) {
+	client, conn := newPipeClient(t)
+	server := serve(conn, func(_ int, read request) []byte {
+		return routeReply(t, read, 0)
+	})
+	cache := newRouteCacheProbe(t, client)
+	accept := func(partition uint32, op uint64, count uint32) {
+		t.Helper()
+		query := cache.query(partition)
+		_, err := client.acceptLookup(client.sessionFence, string(query), query, iggcon.PartitionRoute{
+			Incarnation: 17, MetadataOp: op, PartitionsCount: count,
+		}, 0)
+		require.NoError(t, err)
+	}
+	accept(0, 10, 3)
+	accept(1, 20, 3)
+	cached, err := client.consumerRoute(t.Context(), cache.query(0))
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), cached.context.MetadataOp)
+	require.Empty(t, server.recorded())
+
+	accept(1, 30, 2)
+	accept(1, 40, 2)
+	refreshed, err := client.consumerRoute(t.Context(), cache.query(0))
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), refreshed.partitionsCount)
+	require.Equal(t, uint64(40), refreshed.context.MetadataOp, "a miss still requests the latest metadata")
+	require.Len(t, server.recorded(), 1)
 }
 
 func TestPartitionRouteRejectsLateCountAfterInvalidation(t *testing.T) {

@@ -2002,8 +2002,30 @@ func TestClose_InterruptsInitialFetchRouteRetry(t *testing.T) {
 	require.ErrorIs(t, receive(t, fetched, "interrupted fetch").err, ierror.ErrClientShutdown)
 }
 
-func TestClose_WakesACommittingFetchWithAFullWriterQueue(t *testing.T) {
-	client, _ := newPipeClient(t)
+func TestClose_InterruptsBindBeforeACommittingFetchIsSent(t *testing.T) {
+	client, conn := newPipeClient(t)
+	calls := newLaneCalls(t)
+	query := partitionQueryForTest(t, calls.stream, calls.topic, 1)
+	_, err := client.acceptLookup(client.sessionFence, string(query), query, iggcon.PartitionRoute{
+		Incarnation: routedIncarnation, MetadataOp: routedMetadataOp, PartitionsCount: 2,
+	}, 0)
+	require.NoError(t, err)
+	client.links.any().bindProtocol(0, 0)
+	binding := make(chan request, 1)
+	server := serve(conn, func(_ int, read request) []byte {
+		binding <- read
+		return nil
+	})
+	fetched := startFetch(t.Context(), client, calls, iggcon.NextPollingStrategy(), true, 1)
+	require.Equal(t, uint32(command.BindSessionCode), receive(t, binding, "session bind").code())
+	require.NoError(t, client.Close())
+	require.ErrorIs(t, receive(t, fetched, "unsent fetch").err, ierror.ErrClientShutdown)
+	require.Zero(t, requestCount(server.recorded(), command.FetchMessagesCode))
+}
+
+func fetchWithFullWriter(t *testing.T) (*IggyTcpClient, net.Conn, <-chan fetchOutcome) {
+	t.Helper()
+	client, conn := newPipeClient(t)
 	calls := newLaneCalls(t)
 	query := partitionQueryForTest(t, calls.stream, calls.topic, 1)
 	_, err := client.acceptLookup(client.sessionFence, string(query), query, iggcon.PartitionRoute{
@@ -2015,9 +2037,40 @@ func TestClose_WakesACommittingFetchWithAFullWriterQueue(t *testing.T) {
 		link.writes <- linkTestFrame(uint64(id))
 	}
 	fetched := startFetch(t.Context(), client, calls, iggcon.NextPollingStrategy(), true, 1)
-	require.Eventually(t, func() bool { return link.writeSpace.Load() != nil }, time.Second, time.Millisecond)
-	require.NoError(t, client.Close())
-	require.ErrorIs(t, receive(t, fetched, "the queued fetch").err, ierror.ErrClientShutdown)
+	synctest.Wait()
+	require.Len(t, link.pending, 1)
+	return client, conn, fetched
+}
+
+func TestClose_WakesACommittingFetchWithAFullWriterQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _, fetched := fetchWithFullWriter(t)
+		require.NoError(t, client.Close())
+		require.ErrorIs(t, receive(t, fetched, "the unsent fetch").err, ierror.ErrClientShutdown)
+	})
+}
+
+func TestCommittingFetchKeepsItsTurnInAFullWriterQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, conn, fetched := fetchWithFullWriter(t)
+		link := client.links.any()
+		go func() { link.writes <- linkTestFrame(100) }()
+		synctest.Wait()
+
+		// Drain the in-flight frame and the frames that filled the queue.
+		for range cap(link.writes) + 1 {
+			_, err := readRequest(conn)
+			require.NoError(t, err)
+		}
+		first, err := readRequest(conn)
+		require.NoError(t, err)
+		require.Equal(t, uint32(command.FetchMessagesCode), first.code())
+		answerParked(t, conn, first, replyFrame(vsr.OperationNonReplicated, fetchBody(fetchSection{partition: 1, next: 5})))
+		require.NoError(t, receive(t, fetched, "the committing fetch").err)
+		later, err := readRequest(conn)
+		require.NoError(t, err)
+		require.Equal(t, uint64(100), later.requestID())
+	})
 }
 
 func TestClose_DoesNotWaitForUnsentFetchWithAutoCommit(t *testing.T) {

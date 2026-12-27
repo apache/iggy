@@ -113,6 +113,8 @@ type fakeClient struct {
 	deleted         []uint32
 	storeStarted    chan context.Context
 	storeRelease    chan struct{}
+	lookupStarted   chan struct{}
+	lookupRelease   chan struct{}
 	// failedStores is the number of the next stores that fail.
 	failedStores int
 	// failedDeletes is the number of the next deletes that fail.
@@ -374,6 +376,14 @@ func (f *fakeClient) StoreConsumerPosition(ctx context.Context, _ iggcon.Consume
 }
 
 func (f *fakeClient) GetConsumerOffset(ctx context.Context, _ iggcon.Consumer, _, _ iggcon.Identifier, partitionId *uint32) (*iggcon.ConsumerOffsetInfo, error) {
+	if f.lookupStarted != nil {
+		f.lookupStarted <- struct{}{}
+		select {
+		case <-f.lookupRelease:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1142,6 +1152,36 @@ func TestPartitionReader_CommitsADeliveredCheckpointUnderManualAndRefusesOneUnde
 	require.ErrorIs(t, onRead.Mark(delivered), ierror.ErrInvalidCommand)
 }
 
+func TestPartitionReader_OnlyAcceptsCheckpointsFromTheDeliveredRangeAndHistory(t *testing.T) {
+	client := newFakeClient()
+	auto := countsWithoutStoring
+	auto.After = iggcon.CommitAfterMarked
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+	reject := func(checkpoint iggcon.Checkpoint) {
+		t.Helper()
+		require.ErrorIs(t, reader.Mark(checkpoint), ierror.ErrInvalidCommand)
+		require.NoError(t, reader.Commit(t.Context(), checkpoint))
+		require.Empty(t, client.recordedStores())
+	}
+
+	other, err := binaryserialization.DeserializeSectionMessages(section(1, 2, 3, 4, 5))
+	require.NoError(t, err)
+	before, _ := other.CheckpointAt(0)
+	after, _ := other.Checkpoint()
+	reject(before)
+	client.nextRead(t).answer(section(1, 3, 4))
+	delivered, _ := next(t, reader).Checkpoint()
+	reject(before)
+	reject(after)
+	other.Context.Incarnation++
+	foreign, _ := other.CheckpointAt(2)
+	reject(foreign)
+
+	require.NoError(t, reader.Mark(delivered))
+	require.NoError(t, reader.Close(t.Context()))
+	require.Equal(t, []store{{1, 4}}, client.recordedStores())
+}
+
 type waitingCommitContext struct {
 	context.Context
 	waiting chan struct{}
@@ -1153,9 +1193,9 @@ func (ctx *waitingCommitContext) Done() <-chan struct{} {
 	return ctx.Context.Done()
 }
 
-func queueCommit(t *testing.T, reader *PartitionReader, checkpoint iggcon.Checkpoint) <-chan error {
+func queueCommit(t *testing.T, parent context.Context, reader *PartitionReader, checkpoint iggcon.Checkpoint) <-chan error {
 	t.Helper()
-	ctx := &waitingCommitContext{Context: t.Context(), waiting: make(chan struct{})}
+	ctx := &waitingCommitContext{Context: parent, waiting: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() { done <- reader.Commit(ctx, checkpoint) }()
 	select {
@@ -1164,6 +1204,33 @@ func queueCommit(t *testing.T, reader *PartitionReader, checkpoint iggcon.Checkp
 		t.Fatal("commit did not wait for the other store")
 	}
 	return done
+}
+
+func TestPartitionReader_CancellationAndCloseReleaseQueuedCommitsWithoutWriting(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 3), make(chan struct{})
+	reader := standalone(t, client, waitOneSecond, 1)
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
+	client.nextRead(t).answer(section(1, 3, 4))
+	batch := next(t, reader)
+	low, _ := batch.CheckpointAt(0)
+	high, _ := batch.Checkpoint()
+	first := make(chan error, 1)
+	go func() { first <- reader.Commit(t.Context(), low) }()
+	storeStarts(t, client)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cancelled := queueCommit(t, ctx, reader, high)
+	cancel()
+	require.ErrorIs(t, <-cancelled, context.Canceled)
+	waiting := queueCommit(t, t.Context(), reader, high)
+	require.NoError(t, reader.Close(t.Context()))
+	require.ErrorIs(t, <-waiting, ierror.ErrClientShutdown)
+	release()
+	require.NoError(t, <-first)
+	require.Equal(t, []store{{1, 3}}, client.recordedStores())
 }
 
 func TestPartitionReader_DropsAQueuedCommitAcrossASeek(t *testing.T) {
@@ -1179,7 +1246,7 @@ func TestPartitionReader_DropsAQueuedCommitAcrossASeek(t *testing.T) {
 	first := make(chan error, 1)
 	go func() { first <- reader.Commit(t.Context(), low) }()
 	storeStarts(t, client)
-	second := queueCommit(t, reader, high)
+	second := queueCommit(t, t.Context(), reader, high)
 	_ = client.nextRead(t)
 	require.NoError(t, reader.Seek(t.Context(), 1, iggcon.OffsetPollingStrategy(3)))
 	client.nextRead(t).answer(section(1, 3, 4))
@@ -1270,7 +1337,7 @@ func TestPartitionReader_ConcurrentCommitsNeverStoreALowerOffsetAfterAHigherOne(
 
 	release := sync.OnceFunc(func() { close(client.storeRelease) })
 	defer release()
-	secondErr := queueCommit(t, reader, low)
+	secondErr := queueCommit(t, t.Context(), reader, low)
 	release()
 
 	require.NoError(t, <-firstErr)
@@ -2856,6 +2923,40 @@ func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T)
 	assert.Equal(t, ierror.ErrTopicIdNotFound, err)
 }
 
+type signedOutGroup struct {
+	*fakeClient
+	signedIn atomic.Bool
+}
+
+func (c *signedOutGroup) SyncConsumerGroup(ctx context.Context, stream, topic, group iggcon.Identifier) (*iggcon.ConsumerGroupAssignment, error) {
+	if !c.signedIn.Load() {
+		return nil, ierror.ErrUnauthenticated
+	}
+	return c.fakeClient.SyncConsumerGroup(ctx, stream, topic, group)
+}
+
+func TestPartitionReader_ReportsGroupSignOutOnceAcrossAssignmentAndPartitionReads(t *testing.T) {
+	client := &signedOutGroup{fakeClient: newFakeClient()}
+	reader, err := NewPartitionReader(t.Context(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(waitOneSecond), WithRetryInterval(time.Millisecond))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close(t.Context())) }()
+
+	first := <-nextInBackground(reader)
+	var failure *ReadError
+	require.ErrorAs(t, first.err, &failure)
+	require.ErrorIs(t, failure, ierror.ErrUnauthenticated)
+	require.Nil(t, failure.PartitionID)
+
+	client.assignments <- []uint32{1, 2}
+	client.signedIn.Store(true)
+	client.nextRead(t).answer(iggcon.FetchMessagesSection{PartitionId: 1, Err: ierror.ErrUnauthenticated},
+		iggcon.FetchMessagesSection{PartitionId: 2, Err: ierror.ErrUnauthenticated})
+	client.nextRead(t).answer(section(1, 0), section(2, 0))
+	require.Equal(t, uint32(1), next(t, reader).PartitionId)
+	require.Equal(t, uint32(2), next(t, reader).PartitionId)
+}
+
 type signedOutClient struct{ *fakeClient }
 
 func (c signedOutClient) ReadinessGroups(context.Context, iggcon.Identifier, iggcon.Identifier, []uint32) ([][]uint32, error) {
@@ -4065,6 +4166,44 @@ func TestPartitionReader_StartsNoReadOfALostRangeWhileASeekOfItsPartitionStoresU
 	result := <-polled
 	require.NoError(t, result.err)
 	assert.Equal(t, []uint64{5}, offsets(result.polled), "the first read starts at the seek point")
+}
+
+func TestPartitionReader_ResumesAtNextWhenRetentionRemovesTheLastRange(t *testing.T) {
+	for _, recovering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovering_undecodable_batch_%t", recovering), func(t *testing.T) {
+			client := newFakeClient()
+			client.offsets[1] = 9
+			options := withCommit(waitOneSecond, iggcon.OnReadCommit())
+			options.Count = 3
+			reader := standalone(t, client, options, 1)
+			require.NoError(t, reader.Seek(t.Context(), 1, iggcon.LastPollingStrategy()))
+			polled := nextInBackground(reader)
+			poll := client.nextRead(t)
+			require.True(t, poll.poll)
+			poll.answer(section(1, 7, 8, 9))
+			read := client.nextRead(t)
+			require.True(t, read.commit)
+			require.Equal(t, uint64(7), read.targets[0].Strategy.Value)
+			if recovering {
+				read.answer(sectionOf(1, 10, 3, record(7), undecodable(8), record(9)))
+				read = client.nextRead(t)
+				require.False(t, read.commit)
+				require.Equal(t, uint32(1), read.count)
+				read.answer(iggcon.FetchMessagesSection{PartitionId: 1, Context: testContext, NextOffset: 9, CurrentOffset: 9})
+				read = client.nextRead(t)
+				require.False(t, read.commit)
+				require.Equal(t, iggcon.OffsetPollingStrategy(9).WithContext(testContext), read.targets[0].Strategy)
+			}
+			read.answer(iggcon.FetchMessagesSection{PartitionId: 1, Context: testContext, NextOffset: 10, CurrentOffset: 9})
+			live := client.nextRead(t)
+			require.True(t, live.commit)
+			require.Equal(t, iggcon.POLLING_NEXT, live.targets[0].Strategy.Kind)
+			live.answer(section(1, 10))
+			result := <-polled
+			require.NoError(t, result.err)
+			require.Equal(t, []uint64{10}, offsets(result.polled))
+		})
+	}
 }
 
 // A Last start delivers the last Count messages of its partition under every
@@ -5300,6 +5439,123 @@ func TestPartitionReader_CommitsACheckpointOfAReadBeforeANewSessionUnderTheInsta
 			require.NoError(t, r.Close(context.Background()))
 			assert.Equal(t, []store{{1, 4}}, c.recordedStores())
 			assert.Equal(t, []iggcon.PartitionContext{installedRead}, c.recordedStoreContexts())
+		})
+	}
+}
+
+func TestPartitionReader_ChecksGroupProgressBeforeCommittingAnOlderOwnersCheckpoint(t *testing.T) {
+	for _, stored := range []uint64{3, 4, 8} {
+		t.Run(fmt.Sprintf("stored_%d", stored), func(t *testing.T) {
+			client := newFakeClient()
+			reader := member(t, client, waitOneSecond, 1)
+			client.nextRead(t).answer(section(1, 3, 4))
+			older, _ := next(t, reader).Checkpoint()
+			losesItsSession(t, client, reader, 1)
+			client.mu.Lock()
+			client.offsets[1] = stored
+			client.mu.Unlock()
+			batch := section(1, 5, 6)
+			batch.Context = installedRead
+			client.nextRead(t).answer(batch)
+			current, _ := next(t, reader).Checkpoint()
+
+			require.NoError(t, reader.Commit(t.Context(), older))
+			if stored < older.Offset() {
+				require.Equal(t, []store{{1, 4}}, client.recordedStores())
+			} else {
+				require.Empty(t, client.recordedStores())
+			}
+			if stored > current.Offset() {
+				require.NoError(t, reader.Commit(t.Context(), current))
+				require.Empty(t, client.recordedStores(), "remember the higher offset observed on the server")
+			}
+		})
+	}
+}
+
+func TestPartitionReader_PreservesGroupProgressWhenFlushingAnOlderOwnersMark(t *testing.T) {
+	client := newFakeClient()
+	auto := countsWithoutStoring
+	auto.After = iggcon.CommitAfterMarked
+	reader := member(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+	losesItsSession(t, client, reader, 1)
+	client.mu.Lock()
+	client.offsets[1] = 8
+	client.mu.Unlock()
+	require.NoError(t, reader.Mark(checkpoint))
+
+	require.NoError(t, reader.Close(t.Context()))
+	require.Empty(t, client.recordedStores())
+}
+
+func TestPartitionReader_ChecksGroupProgressWhenRetryingARefusedCommit(t *testing.T) {
+	client := newFakeClient()
+	reader := member(t, client, waitOneSecond, 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+	installsTheOwnerAgain(client)
+	client.mu.Lock()
+	client.offsets[1] = 8
+	client.mu.Unlock()
+
+	require.NoError(t, reader.Commit(t.Context(), checkpoint))
+	require.Equal(t, []iggcon.PartitionContext{testContext}, client.recordedStoreContexts())
+	require.Empty(t, client.recordedStores())
+}
+
+func TestPartitionReader_RetriesAnOlderOwnersCheckpointAfterAnOffsetLookupFailure(t *testing.T) {
+	client := newFakeClient()
+	reader := member(t, client, waitOneSecond, 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+	losesItsSession(t, client, reader, 1)
+	client.mu.Lock()
+	client.failedLookups = 1
+	client.mu.Unlock()
+
+	require.ErrorIs(t, reader.Commit(t.Context(), checkpoint), errLookupFailed)
+	require.Empty(t, client.recordedStores())
+	require.NoError(t, reader.Commit(t.Context(), checkpoint))
+	require.Equal(t, []store{{1, 4}}, client.recordedStores())
+}
+
+func TestPartitionReader_DropsOffsetWritesWhenTheAssignmentChangesDuringLookup(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		policy iggcon.CommitPolicy
+		want   error
+	}{
+		{"commit after rejoin", iggcon.ManualCommit(), ierror.ErrConsumerGroupPartitionNotOwned},
+		{"seek before first read", iggcon.OnReadCommit(), ierror.ErrInvalidCommand},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := newFakeClient()
+			client.lookupStarted, client.lookupRelease = make(chan struct{}, 1), make(chan struct{})
+			release := sync.OnceFunc(func() { close(client.lookupRelease) })
+			reader := member(t, client, withCommit(waitOneSecond, test.policy), 1)
+			defer release()
+			done := make(chan error, 1)
+			if test.policy.Kind == iggcon.CommitManual {
+				client.nextRead(t).answer(section(1, 3, 4))
+				checkpoint, _ := next(t, reader).Checkpoint()
+				losesItsSession(t, client, reader, 1)
+				go func() { done <- reader.Commit(t.Context(), checkpoint) }()
+			} else {
+				require.Eventually(t, func() bool { return len(reader.Partitions()) == 1 }, testTimeout, time.Millisecond)
+				go func() { done <- reader.Seek(t.Context(), 1, iggcon.OffsetPollingStrategy(5)) }()
+			}
+			select {
+			case <-client.lookupStarted:
+			case <-time.After(testTimeout):
+				t.Fatal("the offset lookup did not start")
+			}
+			assign(t, client, reader)
+			assign(t, client, reader, 1)
+			release()
+			require.ErrorIs(t, <-done, test.want)
+			require.Empty(t, client.recordedStoreContexts(), "the new assignment must keep its own offset")
 		})
 	}
 }

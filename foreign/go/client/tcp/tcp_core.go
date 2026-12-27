@@ -74,9 +74,7 @@ type IggyTcpClient struct {
 	// deferred holds one slot for each deferred poll and fetch
 	// in flight.
 	deferred chan struct{}
-	// commits counts the fetches with auto-commit that may be in flight, and
-	// Close waits for them. Each Add happens under mtx before the close of
-	// closed, or not at all.
+	// Close interrupts committing requests waiting for queue space and waits for queued requests to settle.
 	commits sync.WaitGroup
 	// testHookPause, when set, turns the drawn length of each pause into the
 	// length the client waits, so a test sees a pause start and can hold it.
@@ -769,49 +767,20 @@ func (c *IggyTcpClient) closeBoundContext(ctx context.Context) (context.Context,
 	return derived, func() { stop(); cancel() }
 }
 
-// Only a frame in the queue can store an offset. Close shares the lock with
-// the enqueue and its count, but never waits for space in the writer.
-func (c *IggyTcpClient) queueCommit(ctx context.Context, link *tcpLink, frame *operationFrame) error {
-	for {
-		c.mtx.Lock()
-		select {
-		case <-c.closed:
-			c.mtx.Unlock()
-			return ierror.ErrClientShutdown
-		default:
-		}
-		if ctx.Err() != nil || !linkReady(link) {
-			c.mtx.Unlock()
-			return ierror.ErrTransientNotAccepted
-		}
-		select {
-		case link.writes <- frame:
-			c.commits.Add(1)
-			c.mtx.Unlock()
-			return nil
-		default:
-		}
-		space := link.writeSpace.Load()
-		if space == nil {
-			changed := make(chan struct{})
-			space = &changed
-			link.writeSpace.Store(space)
-		}
-		c.mtx.Unlock()
-		// The writer can drain the queue before it sees the new waiter.
-		if len(link.writes) < cap(link.writes) {
-			continue
-		}
-		select {
-		case <-*space:
-		case <-c.closed:
-			return ierror.ErrClientShutdown
-		case <-link.closed:
-			return ierror.ErrTransientNotAccepted
-		case <-ctx.Done():
-			return ierror.ErrTransientNotAccepted
-		}
+// Register before Close can start waiting, then release the lock so the sender can wait its turn on the link.
+func (c *IggyTcpClient) beginCommit(ctx context.Context, link *tcpLink) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	select {
+	case <-c.closed:
+		return ierror.ErrClientShutdown
+	default:
 	}
+	if ctx.Err() != nil || !linkReady(link) {
+		return ierror.ErrTransientNotAccepted
+	}
+	c.commits.Add(1)
+	return nil
 }
 
 func (c *IggyTcpClient) pause(ctx context.Context, interval time.Duration) error {

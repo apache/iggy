@@ -399,6 +399,8 @@ It regroups after a primary moves, keeps a prefetch, and stays usable after an e
 
 A standalone consumer names its partitions with `reader.WithPartitions`. A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
 
+For consumer groups, `reader.NewPartitionReader` and `reader.NewIggyConsumer` require a comparable client after unwrapping. If your custom client contains a map or slice, pass a pointer to it. Passing a non-comparable value returns `ierror.ErrInvalidCommand`.
+
 One client can open only one reader or consumer for the same stream, topic and group. A second open returns `ierror.ErrInvalidCommand`. A failed join or a completed close releases the reservation. Use the same identifiers each time. The client treats a name and a numeric ID as distinct, even if they identify the same resource.
 
 The server refuses a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000). The reader reports `ierror.ErrConsumerGroupNameNotFound` (5003) and wraps the server error. If the group disappears later, `Next` returns the same error in a `reader.ReadError`.
@@ -479,6 +481,8 @@ A refusal that a retry does not change is retried with a doubling wait and stops
 
 The reader reports `errors.ErrUnauthenticated` once for the whole reader, including during partition discovery. It keeps retrying and resumes when the client signs in again.
 
+If a partition stays assigned across an ownership change, `Commit` and automatic stores check the group offset before writing a checkpoint from the previous owner. They skip the write if the group has already reached or passed that checkpoint. If the lookup fails, the reader leaves the offset unchanged.
+
 A store or delete refused as not the owner, of a partition that the reader still reads, is no leave either.
 The reader reads the partition once without a store, for the owner that the server installed,
 and sends the write once more under that owner.
@@ -493,11 +497,11 @@ At the end of the context of the first `Close`, or 10 s after its start, `Close`
 
 ### Consumer
 
-`reader.NewIggyConsumer` hands over one message at a time from a reader, as `Next`, as an iterator from `Messages`, or to a handler in `Consume`. Under `CommitAfterProcessing` a message counts when the next one is asked for, or after its handler succeeds in `Consume`. A handler that fails leaves its message uncounted and ends `Consume` with its error. `Consume` also ends when its context ends, between the messages of a batch too.
+`reader.NewIggyConsumer` delivers one message at a time through `Next`, the `Messages` iterator or a `Consume` handler. Under `CommitAfterProcessing`, a message from `Next` or `Messages` counts when you ask for the next message or call `Shutdown`. In `Consume`, the message counts only when the handler succeeds. A handler error ends `Consume` and leaves that message uncounted. `Consume` checks its context between messages, even within a batch.
 
-`Shutdown` waits for the current handler until the shutdown context ends. Under `CommitAfterProcessing` only a successful handler counts. The reader flushes pending offsets, restores the `OnRead` close point and leaves its group. If the deadline expires first, the handler's message can be delivered again.
+Under every commit policy, `Shutdown` waits for an active `Consume` handler to return or the shutdown context to end. If the deadline expires first, the handler's message can be delivered again. On close, the reader flushes pending automatic commits or restores the `OnRead` close point. A group reader then leaves its group.
 
-A handler can request a stop with `Shutdown(ctx)` using its own callback context or a context derived from it. That call returns immediately. Once the handler returns, `Consume` closes the reader and reports any close error. An unrelated context makes `Shutdown` wait for the handler, which can only finish that call when the context expires.
+Inside a handler, call `Shutdown(ctx)` with the handler's context or one derived from it. The call returns immediately. Once the handler returns, `Consume` closes the reader and reports any close error. With an unrelated context, the handler waits for itself until that context ends. Using `context.Background()` deadlocks.
 
 ```go
 options := iggcon.WaitPollOptions(5 * time.Second)

@@ -308,7 +308,7 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 	if found && cached.fence == fence {
 		watermark = max(watermark, cached.context.MetadataOp)
 		if cached.topicCount != nil {
-			watermark = max(watermark, cached.topicCount.metadataOp)
+			watermark = max(watermark, cached.topicCount.countOp)
 		}
 	}
 	hint := c.polls.hints[cached.key]

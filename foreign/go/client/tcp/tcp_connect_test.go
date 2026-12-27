@@ -633,6 +633,60 @@ func TestCreateTLSConfig_ExtractsAnIPv6ServerName(t *testing.T) {
 	assert.Equal(t, "::1", config.ServerName)
 }
 
+func TestLoginUser_RejectedBindDiscardsTheTentativeSession(t *testing.T) {
+	var server *testListener
+	var refused atomic.Bool
+	answer := singleNodeHandler(t, func() string { return server.address() })
+	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+		if read.operation() == vsr.OperationRegister {
+			return registerReplyFrameAt(7, uint64(100+conn), vsr.PlacementStatusProtocol)
+		}
+		if read.code() == uint32(command.BindSessionCode) && !refused.Swap(true) {
+			return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+		}
+		return answer(conn, index, read)
+	})
+	client := newDialingClient(t, server.address())
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	_, err := client.LoginUser(ctx, "first", "secret")
+	require.Equal(t, ierror.ErrUnauthenticated, err)
+	require.False(t, sessionBound(client))
+	require.Nil(t, client.links.any())
+
+	_, err = client.LoginUser(ctx, "second", "secret")
+	require.NoError(t, err)
+	require.NoError(t, client.Ping(ctx))
+	registers := registerRequests(server)
+	require.Len(t, registers, 2)
+	require.Equal(t, "second", registerUsername(registers[1].payload))
+	require.Equal(t, 2, server.connections())
+}
+
+func TestConnect_RefusedReplacementLinkForcesAFreshRegistration(t *testing.T) {
+	var server *testListener
+	answer := singleNodeHandler(t, func() string { return server.address() })
+	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+		if read.code() == uint32(command.BindSessionCode) {
+			return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+		}
+		return answer(conn, index, read)
+	})
+	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	// Keep the session but stop the background dialer so Connect owns the replacement link.
+	client.links.detach()(true)
+
+	require.ErrorIs(t, client.Connect(ctx), ierror.ErrUnauthenticated)
+	require.False(t, sessionBound(client))
+	require.NoError(t, client.Connect(ctx))
+	require.NoError(t, client.Ping(ctx))
+	require.Len(t, registerRequests(server), 2)
+	require.Equal(t, 1, requestCount(server.recorded(), command.BindSessionCode))
+}
+
 func TestLoginUserCanRetryRejectedCredentialsOnTheSameClient(t *testing.T) {
 	var registers atomic.Uint32
 	var server *testListener

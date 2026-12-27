@@ -140,6 +140,64 @@ func TestIggyConsumer_ShutdownWaitsForRunningHandlerAndCountsItsMessage(t *testi
 	})
 }
 
+func TestIggyConsumer_ReportsBothHandlerAndLeaveErrorsOnHandlerShutdown(t *testing.T) {
+	client := newFakeClient()
+	client.assignments <- []uint32{1}
+	client.leaveErr = errors.New("leave failed")
+	consumer, err := NewIggyConsumer(t.Context(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(withCommit(waitOneSecond, iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit()))))
+	require.NoError(t, err)
+	client.nextRead(t).answer(section(1, 3, 4))
+	handlerErr := errors.New("processing failed")
+	err = consumer.Consume(t.Context(), func(ctx context.Context, _ ReceivedMessage) error {
+		derived, cancel := context.WithTimeout(ctx, testTimeout)
+		defer cancel()
+		require.NoError(t, consumer.Shutdown(derived))
+		return handlerErr
+	})
+	require.ErrorIs(t, err, handlerErr)
+	require.ErrorIs(t, err, client.leaveErr)
+	require.Empty(t, client.recordedStores())
+	require.Equal(t, []string{"join", "leave"}, client.membership)
+}
+
+func TestIggyConsumer_ShutdownDeadlineLeavesAnUnfinishedHandlerUncommitted(t *testing.T) {
+	client := newFakeClient()
+	consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)
+	client.nextRead(t).answer(section(1, 3, 4))
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- consumer.Consume(t.Context(), func(context.Context, ReceivedMessage) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := consumer.Shutdown(expired)
+	close(release)
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	require.Empty(t, client.recordedStores())
+}
+
+func TestIggyConsumer_ShutdownCountsTheLastMessageWhenIterationStopsEarly(t *testing.T) {
+	client := newFakeClient()
+	consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)
+	client.nextRead(t).answer(section(1, 3, 4))
+	for message, err := range consumer.Messages(t.Context()) {
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), message.Checkpoint.Offset())
+		break
+	}
+	require.Empty(t, client.recordedStores())
+	require.NoError(t, consumer.Shutdown(t.Context()))
+	require.Equal(t, []store{{1, 3}}, client.recordedStores())
+}
+
 func TestIggyConsumer_WaitsForTheCurrentHandlerWithAnEarlierContext(t *testing.T) {
 	client := newFakeClient()
 	consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)

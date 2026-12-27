@@ -129,6 +129,68 @@ func TestLogoutUser_UnsentLogoutLeavesRecoveryActive(t *testing.T) {
 	require.NoError(t, recovery.Err())
 }
 
+func TestLogoutUser_CancellationBeforeSendKeepsOrRecoversTheSession(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		loseSession   bool
+		registrations int
+	}{
+		{"keep the session", false, 1},
+		{"resume interrupted recovery", true, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var server *testListener
+			var refuseRoster atomic.Bool
+			answer := singleNodeHandler(t, func() string { return server.address() })
+			server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+				if read.code() == uint32(command.GetClusterMetadataCode) && refuseRoster.Swap(false) {
+					return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil)
+				}
+				return answer(conn, index, read)
+			})
+			client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+			ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+			defer cancel()
+			logout, stop := context.WithCancel(ctx)
+			defer stop()
+			var once sync.Once
+			client.testHookPause = func(delay time.Duration) time.Duration {
+				once.Do(func() {
+					if test.loseSession {
+						recoverNow(client)
+					}
+					stop()
+				})
+				return delay
+			}
+
+			require.NoError(t, client.Connect(ctx))
+			client.links.invalidateMetadataPrimary(client.links.metadata())
+			refuseRoster.Store(true)
+			require.ErrorIs(t, client.LogoutUser(logout), ierror.ErrTransientNotAccepted)
+			require.NoError(t, client.Ping(ctx))
+			require.True(t, sessionBound(client))
+			require.Empty(t, requestsFor(server.recorded(), vsr.OperationLogout))
+			require.Len(t, registerRequests(server), test.registrations)
+		})
+	}
+}
+
+func TestLogoutUser_AnEarlierCallCannotSignOutANewUser(t *testing.T) {
+	var server *testListener
+	server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
+	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+	require.NoError(t, client.Connect(t.Context()))
+	previous, cancel := client.OperationContext(t.Context())
+	defer cancel()
+	_, err := client.LoginUser(t.Context(), "other", "secret")
+	require.NoError(t, err)
+	before := len(server.recorded())
+	require.ErrorIs(t, client.LogoutUser(previous), ierror.ErrUnauthenticated)
+	require.Len(t, server.recorded(), before)
+	require.NoError(t, client.Ping(t.Context()))
+}
+
 func TestLogoutUser_LostReplyDoesNotResurrectSession(t *testing.T) {
 	t.Run("unknown_outcome_stays_signed_out", func(t *testing.T) {
 		var loggedOut atomic.Bool
