@@ -35,23 +35,24 @@
 mod codec;
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/poll_relay.rs"]
+mod poll_relay;
 #[path = "common/wire.rs"]
 mod wire;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use iggy::prelude::{
     Consumer, ConsumerGroupClient, ConsumerOffsetClient, Identifier, Permissions, StreamClient,
     StreamPermissions, TopicClient, UserClient, UserCreateOptions, UserStatus,
 };
+use iggy_binary_protocol::codes::GET_CONSUMER_GROUP_CODE;
+use iggy_binary_protocol::consensus::Operation;
 use secrecy::SecretString;
 use serial_test::serial;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig, TopicMapping, TopicOverride};
@@ -66,6 +67,7 @@ use iggy_gateway_kafka::protocol::api::{
 
 use codec::Decoder;
 use iggy_server::TestServer;
+use poll_relay::PollRelay;
 use wire::{
     JoinGroupParams, build_delete_groups_request, build_describe_groups_request,
     build_join_group_request, build_leave_group_request, build_list_groups_request,
@@ -136,17 +138,13 @@ async fn state_with_groups(
 /// A gateway whose bridge reaches `server` through `relay`. Its offset deadline is 500 ms, half
 /// the shortest session, and so is the deadline of a deletion. A test outwaits it while the relay
 /// holds a call.
-async fn state_through(server: &TestServer, relay: &PausingRelay) -> GatewayState {
-    let mut config = server.test_config();
-    config.address.clone_from(&relay.address);
-    // The shared memory link would take the bridge past the relay.
-    config.ipc_enabled = false;
+async fn state_through(server: &TestServer, relay: &PollRelay) -> GatewayState {
     let groups = GroupCoordinatorConfig {
         min_session_timeout: Duration::from_secs(1),
         deletion_hold: Duration::from_millis(500),
         ..groups_config()
     };
-    state_with_groups(config, groups).await
+    state_with_groups(relay.config(server), groups).await
 }
 
 /// Past the 30 s after which the SDK gives up on a call. A write that Iggy has not answered by
@@ -162,105 +160,6 @@ async fn expire_held_request() {
     tokio::time::pause();
     tokio::time::sleep(PAST_SDK_DEADLINE).await;
     tokio::time::resume();
-}
-
-/// A TCP relay to a server that numbers its connections in the order they open. It can hold what
-/// the client sends on one of them, so a call there waits, unanswered, until it is released.
-struct PausingRelay {
-    address: String,
-    holds: Arc<Mutex<Holds>>,
-}
-
-#[derive(Default)]
-struct Holds {
-    /// Per connection, in the order they opened: `true` holds what its client sends.
-    switches: Vec<watch::Sender<bool>>,
-    /// Whether a connection that opens now starts held.
-    new: bool,
-}
-
-impl PausingRelay {
-    async fn start(server: &TestServer) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the relay");
-        let address = listener.local_addr().expect("relay address").to_string();
-        let upstream = server.test_config().address;
-        let holds = Arc::new(Mutex::new(Holds::default()));
-        let connections = Arc::clone(&holds);
-        tokio::spawn(async move {
-            while let Ok((inbound, _)) = listener.accept().await {
-                let paused = {
-                    let mut holds = connections.lock().expect("relay connections");
-                    let (switch, paused) = watch::channel(holds.new);
-                    holds.switches.push(switch);
-                    paused
-                };
-                let upstream = upstream.clone();
-                tokio::spawn(async move {
-                    if let Ok(outbound) = TcpStream::connect(&upstream).await {
-                        relay(inbound, outbound, paused).await;
-                    }
-                });
-            }
-        });
-        Self { address, holds }
-    }
-
-    /// The connections opened so far.
-    fn opened(&self) -> usize {
-        self.holds.lock().expect("relay connections").switches.len()
-    }
-
-    /// Holds what the client of connection `index` sends from now on.
-    fn hold(&self, index: usize) {
-        self.holds.lock().expect("relay connections").switches[index].send_replace(true);
-    }
-
-    /// Sends on what connection `index` held.
-    fn release(&self, index: usize) {
-        self.holds.lock().expect("relay connections").switches[index].send_replace(false);
-    }
-
-    /// Holds what the client of each connection that opens from now on sends, so a client that
-    /// reconnects cannot get past a hold.
-    fn hold_new(&self) {
-        self.holds.lock().expect("relay connections").new = true;
-    }
-
-    /// Sends on what every connection held, and holds no connection that opens from now on.
-    fn release_all(&self) {
-        let mut holds = self.holds.lock().expect("relay connections");
-        holds.new = false;
-        for switch in &holds.switches {
-            switch.send_replace(false);
-        }
-    }
-}
-
-/// Copies both ways between a client and the server. What the client sends waits while `paused`
-/// is `true`.
-async fn relay(inbound: TcpStream, outbound: TcpStream, mut paused: watch::Receiver<bool>) {
-    let (mut from_client, mut to_client) = inbound.into_split();
-    let (mut from_server, mut to_server) = outbound.into_split();
-    let requests = async move {
-        let mut buf = vec![0; 64 * 1024];
-        loop {
-            let read = match from_client.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => read,
-            };
-            if paused.wait_for(|paused| !*paused).await.is_err()
-                || to_server.write_all(&buf[..read]).await.is_err()
-            {
-                break;
-            }
-        }
-    };
-    let replies = async move {
-        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
-    };
-    tokio::join!(requests, replies);
 }
 
 async fn seed_topic(server: &TestServer, topic: &str) {
@@ -799,16 +698,14 @@ async fn given_a_commit_past_its_deadline_delete_groups_should_wait_for_it_to_en
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     seed_topic_with(&server, "orders", 2).await;
-    let relay = PausingRelay::start(&server).await;
+    let relay = PollRelay::start(&server, &[]).await;
     let state = state_through(&server, &relay).await;
-    let lane = relay.opened();
     // Partition 1 commits on a lane of its own. The deletion uses the lane of partition 0.
     assert_eq!(
         commit_partition(&state, GROUP, "orders", 1, 5).await,
         ERROR_NONE
     );
-    assert_eq!(relay.opened(), lane + 1, "the commit lane connected");
-    relay.hold(lane);
+    relay.stall_writes(Some(Operation::StoreConsumerOffset));
 
     assert_eq!(
         commit_partition(&state, GROUP, "orders", 1, 9).await,
@@ -821,7 +718,7 @@ async fn given_a_commit_past_its_deadline_delete_groups_should_wait_for_it_to_en
         "the late commit still runs"
     );
 
-    relay.release(lane);
+    relay.stall_writes(None);
     assert_eq!(
         retried(|| delete_groups(&state, &[GROUP]), |answer| answer[0].1).await,
         vec![(GROUP.to_string(), ERROR_NONE)]
@@ -842,16 +739,14 @@ async fn given_a_group_deletion_past_its_deadline_commits_should_wait_for_it_to_
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     seed_topic_with(&server, "orders", 2).await;
-    let relay = PausingRelay::start(&server).await;
+    let relay = PollRelay::start(&server, &[]).await;
     let state = state_through(&server, &relay).await;
-    let lane = relay.opened();
     // The deletion of the group on `orders` runs on the commit lane of partition 0.
     assert_eq!(
         commit_partition(&state, GROUP, "orders", 0, 5).await,
         ERROR_NONE
     );
-    assert_eq!(relay.opened(), lane + 1, "the commit lane connected");
-    relay.hold(lane);
+    relay.stall_writes(Some(Operation::DeleteConsumerGroup));
 
     assert_eq!(
         delete_groups(&state, &[GROUP]).await,
@@ -864,7 +759,7 @@ async fn given_a_group_deletion_past_its_deadline_commits_should_wait_for_it_to_
         "the deletion still runs"
     );
 
-    relay.release(lane);
+    relay.stall_writes(None);
     assert_eq!(
         retried(
             || commit_partition(&state, GROUP, "orders", 1, 7),
@@ -887,9 +782,9 @@ async fn given_a_group_deletion_past_its_deadline_commits_should_wait_for_it_to_
 }
 
 /// A gateway with the scan client and the commit lanes of partitions 0 and 1 of `orders`
-/// connected through `relay`, and the connection of each lane. The scan client lists the groups
-/// to delete. A deletion runs on the lane of partition 0.
-async fn lanes_through(server: &TestServer, relay: &PausingRelay) -> (GatewayState, usize, usize) {
+/// connected through `relay`, so its next calls start at once. The scan client lists the groups to
+/// delete. A deletion runs on the lane of partition 0.
+async fn lanes_through(server: &TestServer, relay: &PollRelay) -> GatewayState {
     seed_topic_with(server, "orders", 2).await;
     let state = state_through(server, relay).await;
     // `ListGroups` reads the change log, so a deletion that finds nothing connects the scan client.
@@ -898,7 +793,6 @@ async fn lanes_through(server: &TestServer, relay: &PausingRelay) -> (GatewaySta
         vec![("never-committed".to_string(), ERROR_GROUP_ID_NOT_FOUND)],
         "the scan client connected"
     );
-    let first = relay.opened();
     assert_eq!(
         commit_partition(&state, GROUP, "orders", 0, 5).await,
         ERROR_NONE
@@ -907,8 +801,7 @@ async fn lanes_through(server: &TestServer, relay: &PausingRelay) -> (GatewaySta
         commit_partition(&state, GROUP, "orders", 1, 6).await,
         ERROR_NONE
     );
-    assert_eq!(relay.opened(), first + 2, "each lane connected");
-    (state, first, first + 1)
+    state
 }
 
 /// A delete that Iggy has not answered by the SDK's deadline ends in doubt, and Iggy can still
@@ -919,10 +812,9 @@ async fn lanes_through(server: &TestServer, relay: &PausingRelay) -> (GatewaySta
 async fn given_a_group_deletion_in_doubt_commits_should_wait_until_its_outcome_is_proved() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
-    let relay = PausingRelay::start(&server).await;
-    let (state, deletion_lane, _) = lanes_through(&server, &relay).await;
-    relay.hold(deletion_lane);
-    relay.hold_new();
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = lanes_through(&server, &relay).await;
+    relay.stall_writes(Some(Operation::DeleteConsumerGroup));
 
     assert_eq!(
         delete_groups(&state, &[GROUP]).await,
@@ -935,7 +827,7 @@ async fn given_a_group_deletion_in_doubt_commits_should_wait_until_its_outcome_i
         "the delete is in doubt"
     );
 
-    relay.release_all();
+    relay.stall_writes(None);
     assert_eq!(
         retried(
             || commit_partition(&state, GROUP, "orders", 1, 7),
@@ -965,10 +857,9 @@ async fn given_a_group_deletion_in_doubt_commits_should_wait_until_its_outcome_i
 async fn given_a_commit_in_doubt_delete_groups_should_wait_until_its_outcome_is_proved() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
-    let relay = PausingRelay::start(&server).await;
-    let (state, _, commit_lane) = lanes_through(&server, &relay).await;
-    relay.hold(commit_lane);
-    relay.hold_new();
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = lanes_through(&server, &relay).await;
+    relay.stall_writes(Some(Operation::StoreConsumerOffset));
 
     assert_eq!(
         commit_partition(&state, GROUP, "orders", 1, 9).await,
@@ -982,7 +873,7 @@ async fn given_a_commit_in_doubt_delete_groups_should_wait_until_its_outcome_is_
         "the commit is in doubt"
     );
 
-    relay.release_all();
+    relay.stall_writes(None);
     assert_eq!(
         retried(|| delete_groups(&state, &[GROUP]), |answer| answer[0].1).await,
         vec![(GROUP.to_string(), ERROR_NONE)]
@@ -1003,15 +894,15 @@ async fn given_a_group_deletion_that_ended_after_its_request_answered_the_retry_
 {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
-    let relay = PausingRelay::start(&server).await;
-    let (state, deletion_lane, _) = lanes_through(&server, &relay).await;
-    relay.hold(deletion_lane);
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = lanes_through(&server, &relay).await;
+    relay.stall_writes(Some(Operation::DeleteConsumerGroup));
 
     assert_eq!(
         delete_groups(&state, &[GROUP]).await,
         vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)]
     );
-    relay.release(deletion_lane);
+    relay.stall_writes(None);
     let raw = iggy_server::raw_client(&server).await;
     let iggy_id = |name: &str| Identifier::named(name).expect("valid Iggy name");
     let gone = async {
@@ -1055,14 +946,13 @@ async fn given_a_delete_that_a_delete_in_doubt_kept_from_iggy_its_group_should_t
     const OTHER: &str = "audit-app";
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
-    let relay = PausingRelay::start(&server).await;
-    let (state, deletion_lane, _) = lanes_through(&server, &relay).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = lanes_through(&server, &relay).await;
     assert_eq!(
         commit_partition(&state, OTHER, "orders", 0, 3).await,
         ERROR_NONE
     );
-    relay.hold(deletion_lane);
-    relay.hold_new();
+    relay.stall_writes(Some(Operation::DeleteConsumerGroup));
 
     assert_eq!(
         delete_groups(&state, &[GROUP]).await,
@@ -1083,7 +973,7 @@ async fn given_a_delete_that_a_delete_in_doubt_kept_from_iggy_its_group_should_t
         "the delete that was never sent let go of its group"
     );
 
-    relay.release_all();
+    relay.stall_writes(None);
     assert_eq!(
         retried(|| delete_groups(&state, &[OTHER]), |answer| answer[0].1).await,
         vec![(OTHER.to_string(), ERROR_NONE)]
@@ -1124,6 +1014,74 @@ async fn given_a_topic_created_again_delete_groups_should_keep_the_group_that_to
         vec![(GROUP.to_string(), ERROR_GROUP_ID_NOT_FOUND)]
     );
     assert_eq!(group_id("analytics").await, noted, "it stays");
+}
+
+/// A deletion can wait after its listing found the id of the Iggy group: on its way to Iggy, or for
+/// the creation of another group, in doubt on the same client. A topic deleted and created again
+/// meanwhile gives that id to another group, which stays.
+#[tokio::test]
+#[serial]
+async fn given_a_topic_created_again_while_a_deletion_waits_should_keep_the_group_that_took_the_id()
+{
+    for behind_a_creation in [false, true] {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let server = TestServer::spawn(data_dir.path()).await;
+        let relay = PollRelay::start(&server, &[]).await;
+        let state = lanes_through(&server, &relay).await;
+        if behind_a_creation {
+            relay.stall_writes(Some(Operation::CreateConsumerGroup));
+            assert_eq!(
+                commit_partition(&state, "billing-app", "orders", 0, 1).await,
+                ERROR_COORDINATOR_LOAD_IN_PROGRESS
+            );
+            expire_held_request().await;
+        } else {
+            // The deletion reads the name of the group first.
+            relay.stall_reads(Some(GET_CONSUMER_GROUP_CODE));
+        }
+        delete_groups_on_a_topic_created_again(&server, &relay, &state).await;
+    }
+}
+
+/// Deletes [`GROUP`] through `state` while `relay` keeps the deletion waiting. The topic is created
+/// again meanwhile, and another group takes the id of the Iggy group there.
+async fn delete_groups_on_a_topic_created_again(
+    server: &TestServer,
+    relay: &PollRelay,
+    state: &GatewayState,
+) {
+    const OTHER: &str = "audit-app";
+    let raw = iggy_server::raw_client(server).await;
+    let iggy_id = |name: &str| Identifier::named(name).expect("valid Iggy name");
+    let group_id = async |group: &str| {
+        let name = format!("kafka.cg.{group}");
+        raw.get_consumer_group(&iggy_id("kafka"), &iggy_id("orders"), &iggy_id(&name))
+            .await
+            .expect("get the Iggy group")
+            .map(|group| group.id)
+    };
+    let listed = group_id(GROUP).await;
+    assert_eq!(
+        delete_groups(state, &[GROUP]).await,
+        vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)]
+    );
+
+    raw.delete_topic(&iggy_id("kafka"), &iggy_id("orders"))
+        .await
+        .expect("delete the topic");
+    seed_topic(server, "orders").await;
+    let elsewhere = connected_state(server).await;
+    commit(&elsewhere, OTHER, "orders", 42).await;
+    assert_eq!(group_id(OTHER).await, listed, "it took the id");
+
+    relay.stall_reads(None);
+    relay.stall_writes(None);
+    assert_eq!(
+        retried(|| delete_groups(state, &[GROUP]), |answer| answer[0].1).await,
+        vec![(GROUP.to_string(), ERROR_GROUP_ID_NOT_FOUND)]
+    );
+    assert_eq!(group_id(OTHER).await, listed, "it stays");
+    assert_eq!(committed(&elsewhere, OTHER, "orders").await, 42);
 }
 
 /// Kafka refuses to delete a group while it has members. After they leave, the group goes with
@@ -1301,11 +1259,9 @@ async fn given_an_offset_deletion_past_a_session_a_member_that_rejoins_should_ke
     for topic in ["orders", "audit"] {
         seed_topic(&server, topic).await;
     }
-    let relay = PausingRelay::start(&server).await;
+    let relay = PollRelay::start(&server, &[]).await;
     let state = state_through(&server, &relay).await;
-    let lane = relay.opened();
     commit(&state, GROUP, "audit", 5).await;
-    assert_eq!(relay.opened(), lane + 1, "the commit lane connected");
     let orders = subscription(&["orders"]);
     let first_join = JoinGroupParams {
         group_id: GROUP,
@@ -1314,7 +1270,7 @@ async fn given_an_offset_deletion_past_a_session_a_member_that_rejoins_should_ke
         ..JoinGroupParams::default()
     };
     let member_id = join_with(&state, &first_join).await;
-    relay.hold(lane);
+    relay.stall_writes(Some(Operation::DeleteConsumerOffset));
     assert_eq!(
         delete_offsets(&state, GROUP, &[("audit", &[0])]).await,
         (ERROR_COORDINATOR_LOAD_IN_PROGRESS, vec![]),
@@ -1337,7 +1293,7 @@ async fn given_an_offset_deletion_past_a_session_a_member_that_rejoins_should_ke
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    relay.release(lane);
+    relay.stall_writes(None);
 
     assert_eq!(
         retried(|| join_answer(&state, &rejoin), |(code, _)| *code).await,

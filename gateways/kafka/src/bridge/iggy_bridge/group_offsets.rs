@@ -608,7 +608,7 @@ impl IggyBridge {
                     .map(move |listed| GroupToDelete {
                         at,
                         topic: listed.topic.clone(),
-                        id: OffsetGroupId::Listed(listed.id),
+                        id: Some(listed.id),
                     })
             })
             .collect();
@@ -619,11 +619,7 @@ impl IggyBridge {
                 self.group_index
                     .stored_topics(group)
                     .into_iter()
-                    .map(move |(topic, created)| GroupToDelete {
-                        at,
-                        topic,
-                        id: created.map_or(OffsetGroupId::Unknown, OffsetGroupId::Created),
-                    })
+                    .map(move |(topic, id)| GroupToDelete { at, topic, id })
             })
             .collect();
         with_stored(listed, stored)
@@ -654,10 +650,10 @@ impl IggyBridge {
     /// of the topic, so the delete follows the commits of that partition. `false` when the topic
     /// holds no such group.
     ///
-    /// Deletes by numeric id (see `numeric_id`). So a copy of the delete that lands late cannot
-    /// hit a newer group of the same name. Iggy never reuses a group id within a topic, but a
-    /// topic deleted and created again numbers its groups from the start. So where the id names
-    /// another group, the group of this id went with the older topic.
+    /// Deletes by numeric id. So a copy of the delete that lands late cannot hit a newer group of
+    /// the same name. Iggy never reuses a group id within a topic, but a topic deleted and created
+    /// again numbers its groups from the start. So the gateway reads the name of the group behind
+    /// `id` right before each delete (see `delete_by_id`).
     ///
     /// The lane frees once Iggy answers the delete. The rest runs off it, and keeps what `calls`
     /// keep, also past their deadline: a delete that ended in doubt settles first (see
@@ -669,7 +665,7 @@ impl IggyBridge {
         &self,
         group: &str,
         topic: &TopicTarget,
-        id: OffsetGroupId,
+        id: Option<u32>,
         calls: &OffsetCalls,
     ) -> Result<bool, BridgeError> {
         let names = Arc::new(OffsetNames::new(group).map_err(BridgeError::Iggy)?);
@@ -677,14 +673,7 @@ impl IggyBridge {
         let topic = Arc::new(topic.clone());
         let delete = {
             let (topic, names) = (Arc::clone(&topic), Arc::clone(&names));
-            move |client: Arc<IggyClient>| async move {
-                let Some(id) = numeric_id(&client, &topic, &names, id).await? else {
-                    return Ok(None);
-                };
-                let id = Identifier::numeric(id).map_err(BridgeError::Iggy)?;
-                let reply = delete_group(&client, &topic, &id).await;
-                Ok(Some(SentDelete { id, reply }))
-            }
+            move |client: Arc<IggyClient>| async move { delete_by_id(&client, &topic, &names, id).await }
         };
         let (deleted, group) = (self.group_index.deleted().clone(), group.to_owned());
         self.write_in_slot(
@@ -952,19 +941,10 @@ struct GroupToDelete {
     /// The index of its Kafka group in the request.
     at: usize,
     topic: TopicTarget,
-    id: OffsetGroupId,
-}
-
-/// Where the numeric id of an Iggy group to delete comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum OffsetGroupId {
-    /// The listing of the request found it.
-    Listed(u32),
-    /// A commit through this gateway created the group with it, up to a minute before. The topic
-    /// can have been deleted and created again since.
-    Created(u32),
-    /// The client that deletes the group looks it up by name.
-    Unknown,
+    /// The numeric id of the Iggy group: the listing of the request found it, or a commit through
+    /// this gateway created the group with it up to a minute before. `None` when only the topic is
+    /// known.
+    id: Option<u32>,
 }
 
 /// The delete of one Iggy group by its numeric id, and Iggy's reply.
@@ -1002,12 +982,7 @@ fn with_stored(mut listed: Vec<GroupToDelete>, stored: Vec<GroupToDelete>) -> Ve
     let missed: Vec<GroupToDelete> = {
         let ids: HashSet<(usize, &TopicTarget, u32)> = listed
             .iter()
-            .filter_map(|deletion| match deletion.id {
-                OffsetGroupId::Listed(id) | OffsetGroupId::Created(id) => {
-                    Some((deletion.at, &deletion.topic, id))
-                }
-                OffsetGroupId::Unknown => None,
-            })
+            .filter_map(|deletion| Some((deletion.at, &deletion.topic, deletion.id?)))
             .collect();
         let topics: HashSet<(usize, &TopicTarget)> = listed
             .iter()
@@ -1015,11 +990,11 @@ fn with_stored(mut listed: Vec<GroupToDelete>, stored: Vec<GroupToDelete>) -> Ve
             .collect();
         stored
             .into_iter()
-            .filter(|deletion| match deletion.id {
-                OffsetGroupId::Listed(id) | OffsetGroupId::Created(id) => {
-                    !ids.contains(&(deletion.at, &deletion.topic, id))
-                }
-                OffsetGroupId::Unknown => !topics.contains(&(deletion.at, &deletion.topic)),
+            .filter(|deletion| {
+                deletion.id.map_or_else(
+                    || !topics.contains(&(deletion.at, &deletion.topic)),
+                    |id| !ids.contains(&(deletion.at, &deletion.topic, id)),
+                )
             })
             .collect()
     };
@@ -1027,28 +1002,44 @@ fn with_stored(mut listed: Vec<GroupToDelete>, stored: Vec<GroupToDelete>) -> Ve
     listed
 }
 
+/// Deletes the Iggy group of `names` on `topic` by its numeric id, which `id` gives when it is
+/// known. `None` when the topic holds no such group. An earlier write in doubt can keep the delete
+/// waiting, and the topic can be created again meanwhile, so the id is read again after each wait.
+async fn delete_by_id(
+    client: &IggyClient,
+    topic: &TopicTarget,
+    names: &OffsetNames,
+    id: Option<u32>,
+) -> Result<Option<SentDelete>, BridgeError> {
+    let deadline = (Instant::now() + SLOT_LIMIT).into_std();
+    loop {
+        let Some(id) = numeric_id(client, topic, names, id).await? else {
+            return Ok(None);
+        };
+        let id = Identifier::numeric(id).map_err(BridgeError::Iggy)?;
+        if let Some(reply) = delete_group(client, topic, &id, deadline).await {
+            return Ok(Some(SentDelete { id, reply }));
+        }
+    }
+}
+
 /// The numeric id of the Iggy group of `names` on `topic`, as `id` gives it or as `client` finds
-/// it. `None` when the topic holds no such group. A created id that now names another group is
-/// from an older topic of the same name, so the group is looked up by name instead.
+/// it. `None` when the topic holds no such group. An id that now names another group is from an
+/// older topic of the same name, so the group is looked up by name instead.
 async fn numeric_id(
     client: &IggyClient,
     topic: &TopicTarget,
     names: &OffsetNames,
-    id: OffsetGroupId,
+    id: Option<u32>,
 ) -> Result<Option<u32>, BridgeError> {
-    match id {
-        OffsetGroupId::Listed(id) => Ok(Some(id)),
-        OffsetGroupId::Created(id) => {
-            let numeric = Identifier::numeric(id).map_err(BridgeError::Iggy)?;
-            match offset_group_name(client, topic, &numeric).await? {
-                Some(name) if name != names.group => {
-                    offset_group_id(client, topic, &names.consumer.id).await
-                }
-                _ => Ok(Some(id)),
-            }
+    if let Some(id) = id {
+        let numeric = Identifier::numeric(id).map_err(BridgeError::Iggy)?;
+        let holder = offset_group_name(client, topic, &numeric).await?;
+        if holder.is_none_or(|name| name == names.group) {
+            return Ok(Some(id));
         }
-        OffsetGroupId::Unknown => offset_group_id(client, topic, &names.consumer.id).await,
     }
+    offset_group_id(client, topic, &names.consumer.id).await
 }
 
 /// The name of the Iggy group `id` on `topic`, read on `client`. `None` when the topic, or the
@@ -1089,7 +1080,8 @@ async fn offset_group_id(
 }
 
 /// One delete of the Iggy group `id` on `topic`. An earlier write in doubt on the client's lane
-/// replays first. `LaneBlocked` when it stays in doubt: then the delete was not sent.
+/// replays first, and the delete is then not sent: `None`, for the caller to try again.
+/// `LaneBlocked` when that write stays in doubt past `deadline`. Also then the delete was not sent.
 ///
 /// Not [`write_with_recovery`], which then returns the earlier write's `OperationUncertain`. A
 /// replay of it would prove that write, not this delete.
@@ -1097,21 +1089,17 @@ async fn delete_group(
     client: &IggyClient,
     topic: &TopicTarget,
     id: &Identifier,
-) -> Result<(), IggyError> {
-    let deadline = (Instant::now() + SLOT_LIMIT).into_std();
-    loop {
-        match client
-            .delete_consumer_group(&topic.stream_id, &topic.topic_id, id)
-            .await
-        {
-            Err(IggyError::LaneBlocked(blocker)) => {
-                if resolve_blocker(client, blocker, deadline).await.is_err() {
-                    return Err(IggyError::LaneBlocked(blocker));
-                }
-            }
-            reply => return reply,
-        }
+    deadline: std::time::Instant,
+) -> Option<Result<(), IggyError>> {
+    let reply = client
+        .delete_consumer_group(&topic.stream_id, &topic.topic_id, id)
+        .await;
+    if let Err(IggyError::LaneBlocked(blocker)) = reply
+        && resolve_blocker(client, blocker, deadline).await.is_ok()
+    {
+        return None;
     }
+    Some(reply)
 }
 
 /// Whether `topic` held the Iggy group `name` of a delete that `sent` holds. Once it did, this
@@ -1174,9 +1162,13 @@ async fn deleted_again(
         if matches!(offset_group_name(client, topic, id).await, Ok(Some(other)) if other != name) {
             return Ok(());
         }
-        let answer = match delete_group(client, topic, id).await {
-            Err(IggyError::OperationUncertain(operation)) => replayed(client, operation).await,
-            answer => answer,
+        let deadline = (Instant::now() + SLOT_LIMIT).into_std();
+        let answer = match delete_group(client, topic, id, deadline).await {
+            None => continue,
+            Some(Err(IggyError::OperationUncertain(operation))) => {
+                replayed(client, operation).await
+            }
+            Some(answer) => answer,
         };
         let again = match &answer {
             Ok(())
@@ -1787,26 +1779,25 @@ mod tests {
     /// another Iggy group of the same name, and goes too.
     #[test]
     fn given_stored_topics_should_add_those_the_listing_missed() {
-        use OffsetGroupId::{Created, Listed, Unknown};
         let deletion = |at, topic: &str, id| GroupToDelete {
             at,
             topic: target(topic),
             id,
         };
         let listed = vec![
-            deletion(0, "orders", Listed(3)),
-            deletion(1, "orders", Listed(4)),
-            deletion(2, "orders", Listed(6)),
+            deletion(0, "orders", Some(3)),
+            deletion(1, "orders", Some(4)),
+            deletion(2, "orders", Some(6)),
         ];
         let stored = vec![
-            deletion(0, "orders", Unknown),
-            deletion(0, "payments", Unknown),
-            deletion(1, "orders", Created(4)),
-            deletion(1, "audit", Created(9)),
-            deletion(2, "orders", Created(5)),
+            deletion(0, "orders", None),
+            deletion(0, "payments", None),
+            deletion(1, "orders", Some(4)),
+            deletion(1, "audit", Some(9)),
+            deletion(2, "orders", Some(5)),
         ];
 
-        let deletions: Vec<(usize, TopicTarget, OffsetGroupId)> = with_stored(listed, stored)
+        let deletions: Vec<(usize, TopicTarget, Option<u32>)> = with_stored(listed, stored)
             .into_iter()
             .map(|deletion| (deletion.at, deletion.topic, deletion.id))
             .collect();
@@ -1814,12 +1805,12 @@ mod tests {
         assert_eq!(
             deletions,
             [
-                (0, target("orders"), Listed(3)),
-                (1, target("orders"), Listed(4)),
-                (2, target("orders"), Listed(6)),
-                (0, target("payments"), Unknown),
-                (1, target("audit"), Created(9)),
-                (2, target("orders"), Created(5)),
+                (0, target("orders"), Some(3)),
+                (1, target("orders"), Some(4)),
+                (2, target("orders"), Some(6)),
+                (0, target("payments"), None),
+                (1, target("audit"), Some(9)),
+                (2, target("orders"), Some(5)),
             ]
         );
     }

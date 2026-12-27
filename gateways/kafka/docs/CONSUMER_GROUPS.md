@@ -144,7 +144,7 @@ a bridge, no group holds offsets, and both APIs report only the groups in the ma
 `DeleteGroups` deletes the Iggy group `kafka.cg.<group>` on every Kafka topic, and Iggy deletes its
 offsets with it. It first lists the Kafka topics and the Iggy groups of each topic. It lists them on
 the client of the scan, so the listing does not wait behind `OffsetFetch`. That costs one call per
-topic, and at least two per deletion. In a cluster, that client can read a replica that missed a
+topic, and at least three per deletion. In a cluster, that client can read a replica that missed a
 recent commit. So `DeleteGroups` also deletes on each topic that a recent commit through this
 gateway stored offsets of the group to. A commit is recent for a minute after it ends. When the
 commit created the Iggy group, the gateway keeps the numeric id that the create returned, and
@@ -159,14 +159,16 @@ an `OffsetDelete`, the whole group gets its code, and the admin client asks the 
 
 The gateway deletes an Iggy group by its numeric id, so a delete that lands late cannot hit a newer
 group of the same name. Iggy never gives an id to a second group of the same topic. A topic that is
-deleted and created again numbers its groups from the start, though. So before the gateway deletes
-by an id that it kept, it reads the group with that id. When that group has another name, the kept
-group went with the older topic, and the gateway looks the group up by name instead. Iggy answers
-the delete of a group once every partition of the topic dropped the group, and it deletes the
-offsets after that. In a cluster, another replica can still list the group for a short time. So the
-gateway then looks up the id on the topic every 5 to 100 milliseconds. It looks on the client that
-deleted the group, which reads what it wrote. When the id is gone, or names another group, the
-gateway answers. Then `OffsetFetch` returns -1 for the group, and the admin APIs no longer find it.
+deleted and created again numbers its groups from the start, though. So right before the gateway
+deletes by an id, it reads the group with that id. When that group has another name, the group to
+delete went with the older topic, and the gateway looks it up by name instead. A topic that is
+created again between that read and the end of the deletion can still lose the group that took the
+id. Iggy answers the delete of a group once every partition of the topic dropped the group, and it
+deletes the offsets after that. In a cluster, another replica can still list the group for a short
+time. So the gateway then looks up the id on the topic every 5 to 100 milliseconds. It looks on the
+client that deleted the group, which reads what it wrote. When the id is gone, or names another
+group, the gateway answers. Then `OffsetFetch` returns -1 for the group, and the admin APIs no
+longer find it.
 
 `OffsetDelete` first finds out whether a group with no members here holds offsets. When the change
 log, or the last scan, shows the group, that answers. Otherwise the gateway asks each requested
