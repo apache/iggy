@@ -106,8 +106,7 @@ impl ProduceSession {
 /// Each request of the producer holds a clone, taken under the pool lock. A send that outlives a
 /// request keeps it, and so does one in doubt, until its replay ends (see [`replayed`]). So a count
 /// of 1 means that nothing of the producer runs. A send can then still land only when its replay
-/// ended without a proof: a new Iggy session replaced the one that sent it, or Iggy refused it for
-/// good.
+/// ended without a proof: a new Iggy session replaced the one that sent it, or Iggy refused it.
 struct Seat {
     session: Arc<ProduceSession>,
     own: bool,
@@ -454,8 +453,8 @@ impl IggyBridge {
     /// The gateway replays a send in doubt until Iggy proves how it ended. Until then, the producer
     /// keeps its session, so its later batches wait behind that send. The replay also ends when it
     /// can prove nothing any more: once a new Iggy session replaced the one that sent it
-    /// (`OperationNotRetained`), or once Iggy refuses it for good. The producer is then free, and
-    /// the send can still land.
+    /// (`OperationNotRetained`), or once Iggy refuses it, for good or because the producer's batch
+    /// before it is missing. The producer is then free, and the send can still land.
     ///
     /// # Errors
     ///

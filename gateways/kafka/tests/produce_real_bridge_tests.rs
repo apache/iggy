@@ -1229,6 +1229,59 @@ async fn given_a_send_in_doubt_when_its_topic_is_created_again_should_free_the_p
         .expect("nothing holds the first producer");
 }
 
+/// Iggy refuses each replay of a batch while the producer's batch before it is missing. The missing
+/// one takes the same lane, so it lands only once the gateway lets go of the later one.
+#[tokio::test]
+#[serial]
+async fn given_a_batch_in_doubt_that_skips_one_when_the_skipped_one_comes_should_store_both() {
+    const VERSION: i16 = 3;
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = gateway_on(relay.config(&server), 1).await;
+    let id = issued_producer_id(&state).await;
+    let batch_of = |sequence, value| [(0, producer_batch(id, 0, sequence, &[value]))];
+    assert_eq!(
+        produce(&state, VERSION, -1, TOPIC, &batch_of(0, b"first")).await,
+        vec![(0, ERROR_NONE, 0)]
+    );
+
+    relay.stall_sends(true);
+    let body = encode_timed_request(VERSION, -1, 500, TOPIC, &batch_of(2, b"third"));
+    let late = handle_request_bounded(&state, API_KEY_PRODUCE, VERSION, body)
+        .await
+        .expect_response("acks=-1 is answered");
+    assert_eq!(
+        partition_results(VERSION, late),
+        vec![(0, ERROR_REQUEST_TIMED_OUT, -1)]
+    );
+    relay.stall_sends(false);
+
+    for (sequence, value) in [(1, &b"second"[..]), (2, b"third")] {
+        let resent = async {
+            // As a Kafka client, which sends a batch again after 7.
+            loop {
+                let entries = batch_of(sequence, value);
+                let answer = produce(&state, VERSION, -1, TOPIC, &entries).await;
+                if answer != [(0, ERROR_REQUEST_TIMED_OUT, -1)] {
+                    return answer;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let answer = tokio::time::timeout(STEP, resent)
+            .await
+            .expect("nothing holds the batch back");
+        assert_eq!(answer, vec![(0, ERROR_NONE, i64::from(sequence))]);
+    }
+    let payloads: Vec<Bytes> = stored(&server, 0, 10)
+        .await
+        .into_iter()
+        .map(|message| message.payload)
+        .collect();
+    assert_eq!(payloads, [&b"first"[..], b"second", b"third"]);
+}
+
 #[tokio::test]
 #[serial]
 async fn given_open_produce_sessions_when_a_connection_or_the_bridge_ends_should_close_them() {

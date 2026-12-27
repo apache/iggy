@@ -1277,6 +1277,10 @@ async fn until_unlisted(
 /// once a new session replaced the one that sent it. Or Iggy refuses each replay, for example
 /// because the topic is gone. The SDK would hold such an operation and its lane without end, so
 /// this abandons it.
+///
+/// A batch that Iggy refuses because the producer's batch before it is missing is abandoned too.
+/// Kept, it would hold back the missing batch, which takes the same lane. Its client got no answer
+/// from Iggy, so it sends both again in their order.
 pub(super) async fn replayed(client: &IggyClient, operation: u64) -> Result<(), IggyError> {
     let mut pause = SETTLE_PAUSE_FIRST;
     loop {
@@ -1285,7 +1289,7 @@ pub(super) async fn replayed(client: &IggyClient, operation: u64) -> Result<(), 
             Ok(()) => return Ok(()),
             Err(ReplayError::Failed(IggyError::OperationUncertain(_))) => {}
             Err(ReplayError::Failed(proved)) => return Err(proved),
-            Err(ReplayError::Refused(refusal)) => {
+            Err(ReplayError::OutOfSequence(refusal) | ReplayError::Refused(refusal)) => {
                 debug!(operation, %refusal, "gave up a write in doubt that Iggy refuses to replay");
                 if let Err(error) = client.abandon_operation(operation).await {
                     debug!(%error, operation, "the lane of the refused write was free");

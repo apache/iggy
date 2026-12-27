@@ -125,6 +125,12 @@ each time. `IggyClient::replay_operation(operation_id, deadline)` returns
 `ReplayError::Refused` with that refusal instead, and `ReplayError::Failed` with
 any other error. After a refusal, call `abandon_operation` to release the lane.
 
+`replay_operation` returns `ReplayError::OutOfSequence` for a batch of an
+idempotent producer that does not follow the last batch that the partition
+holds. If the batch before it is still on its way, a later replay can succeed
+once that one arrived. If that one waits on the same lane, abandon the operation
+first.
+
 Receipt access follows the server's [session and revocation policy](../server/README.md#sessions-and-retry-receipts).
 An unresolved operation cannot recover its receipt after its original session
 ends, even after a new login or account reactivation. With a live session,
