@@ -369,6 +369,10 @@ impl Commits<'_> {
     /// The partitions of the topics that the gateway knows go first, so they do not wait for a read
     /// of the others.
     async fn run(&self, plans: Vec<Planned<'_>>, topics: &mut [OffsetCommitResponseTopic]) {
+        let mut answer = Answer {
+            topics,
+            unknown: UnknownFailures::default(),
+        };
         let known: Vec<Option<CommitTopic>> = self
             .request
             .topics
@@ -386,21 +390,18 @@ impl Commits<'_> {
                 None => unknown.push(planned),
             }
         }
-        self.log_then_store(&ready, topics).await;
+        self.log_then_store(&ready, &mut answer).await;
         if !unknown.is_empty() {
-            let found = self.find_in_iggy(unknown, topics).await;
-            self.log_then_store(&found, topics).await;
+            let found = self.find_in_iggy(unknown, &mut answer).await;
+            self.log_then_store(&found, &mut answer).await;
         }
+        answer.unknown.log(self.request);
     }
 
     /// Appends each offset of `plans` to the log, if there is one, and then stores it in Iggy. When
     /// the log refuses them, each gets its code, and Iggy keeps what it holds. When Iggy fails, the
     /// next commit of the same offset stores it there again.
-    async fn log_then_store(
-        &self,
-        plans: &[Planned<'_>],
-        topics: &mut [OffsetCommitResponseTopic],
-    ) {
+    async fn log_then_store(&self, plans: &[Planned<'_>], answer: &mut Answer<'_>) {
         if plans.is_empty() {
             return;
         }
@@ -411,19 +412,21 @@ impl Commits<'_> {
                 .commit_offsets(self.committer, offsets, self.calls.deadline())
                 .await;
             if let Err(code) = logged {
-                set_code(topics, plans, code);
+                for planned in plans {
+                    answer.set_code(planned.at, code);
+                }
                 return;
             }
         }
-        store_in_iggy(self.bridge, self.request, plans, self.calls, topics).await;
+        store_in_iggy(self.bridge, self.request, plans, self.calls, answer).await;
     }
 
     /// The partitions of `plans` that Iggy holds, with their incarnations. Each other one gets its
-    /// code in `topics`.
+    /// code in `answer`.
     async fn find_in_iggy<'p>(
         &self,
         plans: Vec<Planned<'p>>,
-        topics: &mut [OffsetCommitResponseTopic],
+        answer: &mut Answer<'_>,
     ) -> Vec<Planned<'p>> {
         let wanted: BTreeSet<usize> = plans.iter().map(|planned| planned.at.0).collect();
         let for_log = self.coordination.is_some();
@@ -435,26 +438,91 @@ impl Commits<'_> {
         .await;
         let read: BTreeMap<usize, core::result::Result<Option<CommitTopic>, BridgeError>> =
             wanted.into_iter().zip(reads).collect();
-        let mut refused = Vec::new();
-        let found = plans
+        plans
             .into_iter()
             .filter_map(|planned| {
-                let code = match &read[&planned.at.0] {
-                    Ok(topic) => match topic.as_ref().and_then(|topic| planned.of(topic)) {
-                        Some(found) => return Some(found),
-                        None => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-                    },
-                    Err(error) => {
-                        refused.push((planned.at, error));
-                        error.to_offset_error_code()
+                match &read[&planned.at.0] {
+                    Ok(topic) => {
+                        let found = topic.as_ref().and_then(|topic| planned.of(topic));
+                        if found.is_none() {
+                            answer.set_code(planned.at, ERROR_UNKNOWN_TOPIC_OR_PARTITION);
+                        }
+                        return found;
                     }
-                };
-                set_code(topics, &[planned], code);
+                    Err(error) => answer.refuse(planned.at, error),
+                }
                 None
             })
-            .collect();
-        log_unknown_failures(self.request, &refused);
-        found
+            .collect()
+    }
+}
+
+/// The codes of one request's partitions, as its commits fill them in.
+struct Answer<'a> {
+    topics: &'a mut [OffsetCommitResponseTopic],
+    unknown: UnknownFailures,
+}
+
+impl Answer<'_> {
+    /// Gives the partition `at`, (topic, partition) in the request, the code of `error`.
+    fn refuse(&mut self, at: (usize, usize), error: &BridgeError) {
+        self.set_code(at, error.to_offset_error_code());
+        self.unknown.note(at, error);
+    }
+
+    fn set_code(&mut self, at: (usize, usize), code: i16) {
+        let (topic_at, partition_at) = at;
+        self.topics[topic_at].partitions[partition_at].error_code = code;
+    }
+}
+
+/// The partitions of one request that its client sees as `UNKNOWN_SERVER_ERROR` (-1).
+#[derive(Default)]
+struct UnknownFailures {
+    count: usize,
+    first: Option<UnknownFailure>,
+}
+
+struct UnknownFailure {
+    /// The partition: (topic, partition) in the request.
+    at: (usize, usize),
+    error: String,
+    cause: &'static str,
+}
+
+impl UnknownFailures {
+    /// Counts `error`, which refused the partition `at`, when the client sees no other code for it.
+    fn note(&mut self, at: (usize, usize), error: &BridgeError) {
+        if error.to_offset_error_code() != ERROR_UNKNOWN_SERVER_ERROR {
+            return;
+        }
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(UnknownFailure {
+                at,
+                error: error.to_string(),
+                cause: offset_refusal_cause(error),
+            });
+        }
+    }
+
+    /// Logs the first failure, and how many there are. One line per request: a full partition or an
+    /// old server refuses each commit, every few seconds.
+    fn log(&self, request: &OffsetCommitRequest) {
+        let Some(first) = &self.first else {
+            return;
+        };
+        let (topic_at, partition_at) = first.at;
+        let topic = &request.topics[topic_at];
+        tracing::error!(
+            group = request.group_id.0.as_str(),
+            kafka_topic = topic.name.0.as_str(),
+            partition = topic.partitions[partition_at].partition_index,
+            refused = self.count,
+            error = first.error,
+            cause = first.cause,
+            "Iggy refused Kafka offset commits"
+        );
     }
 }
 
@@ -541,7 +609,7 @@ fn plan<'a>(
 }
 
 /// Stores the offset of each partition of `plans` in Iggy, and puts each failure's code in
-/// `topics`. The slots run at once, each one partition at a time, and a partition that the
+/// `answer`. The slots run at once, each one partition at a time, and a partition that the
 /// deadline leaves out answers 14 and makes no call. So does one that Iggy refuses because the topic
 /// was created again, and the next commit then goes to the new topic.
 async fn store_in_iggy(
@@ -549,7 +617,7 @@ async fn store_in_iggy(
     request: &OffsetCommitRequest,
     plans: &[Planned<'_>],
     calls: &OffsetCalls,
-    topics: &mut [OffsetCommitResponseTopic],
+    answer: &mut Answer<'_>,
 ) {
     let commits: Vec<_> = plans
         .iter()
@@ -566,50 +634,17 @@ async fn store_in_iggy(
     let results = bridge
         .commit_group_offsets(request.group_id.0.as_str(), &commits, calls)
         .await;
-    let mut refused = Vec::new();
     for (planned, result) in plans.iter().zip(&results) {
         let Err(error) = result else {
             continue;
         };
-        let code = error.to_offset_error_code();
         // The topic is gone, or another one has its name now.
-        if code == ERROR_UNKNOWN_TOPIC_OR_PARTITION
+        if error.to_offset_error_code() == ERROR_UNKNOWN_TOPIC_OR_PARTITION
             || matches!(error, BridgeError::Iggy(IggyError::HistoryUnavailable))
         {
             bridge.forget_commit_topic(request.topics[planned.at.0].name.0.as_str());
         }
-        set_code(topics, &[*planned], code);
-        refused.push((planned.at, error));
-    }
-    log_unknown_failures(request, &refused);
-}
-
-/// Logs the first of `refused` that the client sees as `UNKNOWN_SERVER_ERROR` (-1), and how many
-/// there are. One line per request: a full partition or an old server refuses each commit, every
-/// few seconds.
-fn log_unknown_failures(request: &OffsetCommitRequest, refused: &[((usize, usize), &BridgeError)]) {
-    let mut unknown = refused
-        .iter()
-        .filter(|(_, error)| error.to_offset_error_code() == ERROR_UNKNOWN_SERVER_ERROR);
-    let Some(((topic_at, partition_at), error)) = unknown.next() else {
-        return;
-    };
-    let topic = &request.topics[*topic_at];
-    tracing::error!(
-        group = request.group_id.0.as_str(),
-        kafka_topic = topic.name.0.as_str(),
-        partition = topic.partitions[*partition_at].partition_index,
-        refused = 1 + unknown.count(),
-        %error,
-        cause = offset_refusal_cause(error),
-        "Iggy refused Kafka offset commits"
-    );
-}
-
-fn set_code(topics: &mut [OffsetCommitResponseTopic], plans: &[Planned<'_>], code: i16) {
-    for planned in plans {
-        let (topic_at, partition_at) = planned.at;
-        topics[topic_at].partitions[partition_at].error_code = code;
+        answer.refuse(planned.at, error);
     }
 }
 
@@ -691,6 +726,35 @@ mod tests {
                             .with_committed_offset(7),
                     ]),
             ])
+    }
+
+    /// A partition can fail when the gateway reads its topic, and at either of two rounds of
+    /// stores. The log still gets one line for the whole request.
+    #[test]
+    fn given_partitions_refused_at_different_points_should_count_them_together() {
+        let mut topics = same_code(&request(1, "m"), ERROR_NONE);
+        let mut answer = Answer {
+            topics: &mut topics,
+            unknown: UnknownFailures::default(),
+        };
+
+        answer.refuse((0, 0), &BridgeError::Timeout);
+        assert!(answer.unknown.first.is_none(), "the client sees a 14");
+        answer.refuse(
+            (0, 1),
+            &BridgeError::Iggy(IggyError::TooManyConsumerOffsets),
+        );
+        answer.refuse((0, 0), &BridgeError::Iggy(IggyError::InvalidCommand));
+
+        let UnknownFailures { count, first } = answer.unknown;
+        assert_eq!(count, 2);
+        assert_eq!(first.map(|first| first.at), Some((0, 1)), "the first one");
+        let codes: Vec<i16> = topics[0]
+            .partitions
+            .iter()
+            .map(|partition| partition.error_code)
+            .collect();
+        assert_eq!(codes, [ERROR_UNKNOWN_SERVER_ERROR; 2]);
     }
 
     fn body(version: i16, request: &OffsetCommitRequest) -> Bytes {
