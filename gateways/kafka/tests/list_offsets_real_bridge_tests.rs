@@ -57,7 +57,7 @@ mod iggy_server;
 mod poll_relay;
 
 use codec::{Decoder, Encoder};
-use iggy_server::TestServer;
+use iggy_server::{TestCluster, TestServer};
 use poll_relay::PollRelay;
 
 const REQUEST_VERSION: i16 = 6;
@@ -71,6 +71,8 @@ const MAX_TIMESTAMP_VERSION: i16 = 7;
 const POLL_DEADLINE: Duration = Duration::from_secs(2);
 /// Room for a request that makes no Iggy call that waits.
 const AT_ONCE: Duration = Duration::from_millis(500);
+/// How long a new cluster can take before it accepts a bridge.
+const CLUSTER_START: Duration = Duration::from_secs(60);
 /// How much sooner than the gateway the SDK stops a poll, with room for the timer.
 const SDK_STOP_ROOM: Duration = Duration::from_millis(100);
 
@@ -264,6 +266,34 @@ async fn latest_reflects_produced_messages() {
     let (error_code, offset) = send(&state, "orders", 0, LATEST_TIMESTAMP).await;
     assert_eq!(error_code, ERROR_NONE);
     assert_eq!(offset, 3);
+}
+
+/// Only a server without a cluster lets the gateway answer `LATEST` from the topic probe alone, so
+/// the gateway must recognize the roster of one.
+#[tokio::test]
+#[serial]
+async fn given_one_node_when_connected_should_tell_a_server_without_a_cluster_from_a_cluster() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(&data_dir.path().join("alone")).await;
+    let bridge = IggyBridge::connect(server.test_config())
+        .await
+        .expect("bridge should connect to a ready server");
+    assert!(bridge.known_nodes().is_unclustered());
+
+    let cluster = TestCluster::spawn(&data_dir.path().join("cluster"), 1).await;
+    let deadline = Instant::now() + CLUSTER_START;
+    let bridge = loop {
+        match IggyBridge::connect(cluster.bridge_config(0)).await {
+            Ok(bridge) => break bridge,
+            Err(error) => assert!(
+                Instant::now() < deadline,
+                "the cluster never accepted a bridge: {error}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(bridge.iggy_node_count(), Some(1));
+    assert!(!bridge.known_nodes().is_unclustered());
 }
 
 #[tokio::test]

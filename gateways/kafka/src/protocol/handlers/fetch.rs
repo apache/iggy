@@ -2205,6 +2205,8 @@ pub(crate) enum Admit {
 pub(crate) enum PollKind {
     /// A poll for a consumer, of a page or a record.
     Read,
+    /// A lookup of a partition's end. It brings no page, so its time says nothing about one.
+    End,
     /// The re-check of a stalled partition.
     Recheck,
 }

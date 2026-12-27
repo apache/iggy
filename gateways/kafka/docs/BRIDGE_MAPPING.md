@@ -303,14 +303,16 @@ Produce takes the base offset from the send confirmation
 example for a request it classifies as a duplicate, in which case the response carries `-1`
 rather than a guessed offset; Kafka clients surface that as an unknown offset.
 
-ListOffsets LATEST answers the offset after the last record. With one Iggy node, that is the high
-watermark of the topic probe that `IggyBridge::partition_probes` reads on the bridge's probe
+ListOffsets LATEST answers the offset after the last record. If Iggy runs without a cluster, that is
+the high watermark of the topic probe that `IggyBridge::partition_probes` reads on the bridge's probe
 client. In a cluster, the node that answers the probe learns the end of a partition that it does not
 store from reports, about one a second, and knows none before the first. So there the gateway also
-polls the node that takes the partition's writes (`IggyBridge::partition_end`). The poll starts past
-every offset. It returns no record, and its reply names the last committed offset. The answer is the
-higher one of the two ends, or the polled one alone if the topic was deleted and created again after
-the probe. A partition whose node does not answer gets 6 or 7, as in a lookup by time.
+polls the node that takes the partition's writes (`IggyBridge::partition_end`). It does so for a
+cluster of one node too, because a cluster can grow before the gateway reads its nodes again. The
+poll starts past every offset. It returns no record, and its reply names the last committed offset.
+The answer is the higher one of the two ends, or the polled one alone if the topic was deleted and
+created again after the probe. A partition whose node does not answer gets 6 or 7, as in a lookup by
+time.
 
 EARLIEST has no server-side field today (`Partition` carries no log start offset), so it answers
 `0`. The `(messages_count, current_offset) == (0, 0)` ambiguity documented on `high_watermark` in

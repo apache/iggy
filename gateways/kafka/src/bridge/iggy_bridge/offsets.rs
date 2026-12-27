@@ -79,6 +79,13 @@ pub struct PartitionEnd {
 }
 
 impl PartitionEnd {
+    /// Whether this end of a probe proves a record in the history `polled`, which a poll after the
+    /// probe read.
+    const fn proves_a_record(self, polled: u64) -> bool {
+        let made_again = self.incarnation != 0 && polled > self.incarnation;
+        self.offset > 0 && !made_again
+    }
+
     /// The end to answer, from this one of a probe and `polled`, which a poll read after it.
     /// `None` if the poll read an older history than the probe: its node still serves a topic that
     /// was deleted and made again since.
@@ -197,8 +204,8 @@ impl IggyBridge {
     /// records that Fetch already served.
     ///
     /// The poll starts past every offset, so it returns no record. Its reply names the last
-    /// committed offset. That is 0 for one record and for none, which a poll at 0 then tells
-    /// apart.
+    /// committed offset. That is 0 for one record and for none. If the `probed` end does not prove
+    /// a record, a poll at 0 then tells them apart.
     ///
     /// # Errors
     ///
@@ -208,6 +215,7 @@ impl IggyBridge {
         client: &FetchClient,
         kafka_topic: &str,
         partition: u32,
+        probed: PartitionEnd,
         deadline: Instant,
     ) -> Result<PartitionEnd, BridgeError> {
         let poll = |offset| {
@@ -216,7 +224,7 @@ impl IggyBridge {
             self.poll_in(client, kafka_topic, partition, strategy, options, deadline)
         };
         let mut polled = poll(u64::MAX).await?;
-        if polled.current_offset == 0 {
+        if polled.current_offset == 0 && !probed.proves_a_record(polled.context().incarnation) {
             polled = poll(0).await?;
             if polled.current_offset == 0 && polled.messages.is_empty() {
                 return Ok(PartitionEnd {
@@ -305,6 +313,15 @@ mod tests {
             offset,
             incarnation,
         }
+    }
+
+    #[test]
+    fn given_a_probed_end_when_the_polled_history_is_not_newer_should_prove_a_record() {
+        assert!(end(1, 7).proves_a_record(7));
+        assert!(end(1, 0).proves_a_record(7), "the probe names no history");
+        assert!(end(1, 7).proves_a_record(0), "the poll names no history");
+        assert!(!end(1, 7).proves_a_record(9), "the topic was made again");
+        assert!(!end(0, 7).proves_a_record(7), "the probe saw no record");
     }
 
     #[test]
