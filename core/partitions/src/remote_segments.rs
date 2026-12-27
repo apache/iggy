@@ -44,6 +44,7 @@ use iggy_object_store::{
     ObjectStoreError, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor, TierJobClass,
     TierJobRequest, TierScope,
 };
+use server_common::disk_io::ByteBudget;
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
@@ -411,6 +412,7 @@ pub struct RemoteSegments {
     layout: KeyLayout,
     runtime: Rc<dyn ReadRuntime>,
     index_files: Rc<dyn IndexFiles>,
+    rebuild_budget: ByteBudget,
     /// See [`INDEX_GET_TIMEOUT`].
     pub(crate) index_get_timeout: Duration,
     /// The reads through the shard's cache, `None` for reads that go to the
@@ -425,11 +427,23 @@ impl RemoteSegments {
     /// gives them another place.
     #[must_use]
     pub fn new(objects: Rc<dyn RemoteObjects>, layout: KeyLayout) -> Self {
+        Self::uncached(objects, layout, None)
+    }
+
+    /// Read exact ranges from the store. Index rebuilds share the retained-byte
+    /// budget of `cache`, or the shard thread's default budget without one.
+    #[must_use]
+    pub fn uncached(
+        objects: Rc<dyn RemoteObjects>,
+        layout: KeyLayout,
+        cache: Option<&ReadCache>,
+    ) -> Self {
         Self {
             objects,
             layout,
             runtime: Rc::new(CompioRuntime),
             index_files: Rc::new(DiskIndexFiles),
+            rebuild_budget: ReadCache::rebuild_budget(cache),
             index_get_timeout: INDEX_GET_TIMEOUT,
             blocks: None,
         }
@@ -492,7 +506,7 @@ impl RemoteSegments {
         store: StoreSlot,
         gate: Rc<dyn ReadGate>,
     ) -> Self {
-        let mut remote = Self::new(Rc::clone(&demand), layout);
+        let mut remote = Self::uncached(Rc::clone(&demand), layout, Some(cache));
         remote.blocks = Some(RemoteBlocks::new(
             Rc::clone(cache),
             store,
@@ -522,7 +536,7 @@ impl RemoteSegments {
     {
         let demand: Rc<dyn RemoteObjects> = Rc::new(ExecutorObjects::new(executor.clone()));
         let Some(cache) = cache.filter(|cache| cache.keeps_fetched()) else {
-            return Self::new(demand, layout);
+            return Self::uncached(demand, layout, cache.map(Rc::as_ref));
         };
         let ahead = Rc::new(ExecutorObjects::with_class(
             executor,
@@ -538,6 +552,7 @@ impl RemoteSegments {
     /// `ahead`.
     #[must_use]
     pub fn with_cache(mut self, ahead: Rc<dyn RemoteObjects>, cache: &Rc<ReadCache>) -> Self {
+        self.rebuild_budget = ReadCache::rebuild_budget(Some(cache));
         self.blocks = Some(RemoteBlocks::own(
             Rc::clone(cache),
             Rc::clone(&self.objects),
@@ -1695,6 +1710,8 @@ mod tests {
     use iggy_object_store::{InlineTierExecutor, MemoryStore, ObjectPrefix, PutBody, PutOptions};
     use std::cell::RefCell;
 
+    use crate::ReadCacheSettings;
+
     const START_OFFSET: u64 = 100;
     /// Enough entries that the index takes three GETs.
     const ENTRIES: u64 = 2 * INDEX_FETCH_CHUNK / IGGY_INDEX_SIZE as u64 + 7;
@@ -2072,6 +2089,63 @@ mod tests {
                 .err(),
             Some(DiskFault::Tiered)
         );
+    }
+
+    #[test]
+    fn given_one_shard_when_stores_rebuild_should_share_the_retained_budget() {
+        for cache_bytes in [0, 4096] {
+            let cache = ReadCache::with_demand_limit(
+                ReadCacheSettings {
+                    cache_bytes,
+                    block_bytes: 512,
+                    read_ahead: 0,
+                    read_ahead_fetches: 0,
+                    read_ahead_fetch_bytes: 0,
+                },
+                7,
+            );
+            let layout = KeyLayout::new("iggy").unwrap();
+            let own = RemoteSegments::new(Rc::new(Silent), layout.clone())
+                .with_cache(Rc::new(Silent), &cache);
+            let peer = |slot| {
+                if cache.keeps_fetched() {
+                    RemoteSegments::through_cache(
+                        Rc::new(Silent),
+                        Rc::new(Silent),
+                        layout.clone(),
+                        &cache,
+                        StoreSlot(slot),
+                        Rc::new(OwnStoreGate),
+                    )
+                } else {
+                    RemoteSegments::uncached(Rc::new(Silent), layout.clone(), Some(&cache))
+                }
+            };
+            let first = peer(1);
+            let second = peer(2);
+            assert_eq!(first.blocks.is_some(), cache_bytes > 0);
+
+            let permit = first.rebuild_budget.try_acquire(7).unwrap();
+            assert_eq!(cache.take_metrics().block_bytes_in_flight, 7);
+            assert!(second.rebuild_budget.try_acquire(1).is_none());
+            assert!(own.rebuild_budget.try_acquire(1).is_none());
+            drop(permit);
+            assert!(own.rebuild_budget.try_acquire(8).is_none());
+            assert!(second.rebuild_budget.try_acquire(7).is_some());
+        }
+    }
+
+    #[test]
+    fn given_no_cache_when_stores_rebuild_should_share_only_within_the_shard_thread() {
+        let remote = || RemoteSegments::new(Rc::new(Silent), KeyLayout::new("iggy").unwrap());
+        let first = remote();
+        let permit = first.rebuild_budget.try_acquire(1).unwrap();
+        let second = remote();
+        assert_eq!(second.rebuild_budget.used(), 1);
+        let other = std::thread::spawn(move || remote().rebuild_budget.used());
+        assert_eq!(other.join().unwrap(), 0);
+        drop(permit);
+        assert_eq!(second.rebuild_budget.used(), 0);
     }
 
     /// A store that never answers.

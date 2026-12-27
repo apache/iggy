@@ -793,9 +793,10 @@ where
             .filter(|cache| cache.keeps_fetched())
             .map_or_else(
                 || {
-                    RemoteSegments::new(
+                    RemoteSegments::uncached(
                         Rc::new(self.objects(TierJobClass::DemandFetch)),
                         self.layout.clone(),
+                        cache.map(Rc::as_ref),
                     )
                 },
                 |cache| {
