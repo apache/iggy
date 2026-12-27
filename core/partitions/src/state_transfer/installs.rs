@@ -252,7 +252,8 @@ where
         }
         match self.capture_isolated_install_frontier(frontier) {
             Ok(Some(job)) => {
-                self.io_active.start_inline_install(job);
+                self.io_active
+                    .start_inline(crate::io::InlineIoKind::Install, job);
                 self.settle_inline_install_io().await;
                 crate::PartitionIoStep::Progress
             }
@@ -293,8 +294,10 @@ where
                 install.phase = InstallPhase::OpenSegments(0);
             }
             InstallPhase::OpenSegments(cursor) if cursor > 0 && cursor >= install.staged.len() => {
-                self.clear_install_journal(&mut install);
-                install.phase = InstallPhase::OldOffsets(Some(ConsumerKind::Consumer));
+                match self.retire_install_journal(&mut install) {
+                    Ok(phase) => install.phase = phase,
+                    Err(error) => self.fail_install(&mut install, error),
+                }
             }
             InstallPhase::OldOffsets(None) if self.emptied_marker_path().is_none() => {
                 self.clear_install_offsets(install.emptied_at);
@@ -390,6 +393,12 @@ where
     }
 
     fn drive_install_drain(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
+        if install.drain.is_none()
+            && let Err(error) = self.check_held_ops(install.commit_op, false)
+        {
+            self.fail_install(install, error);
+            return crate::PartitionIoStep::Progress;
+        }
         if let Some(persistence) = &self.persistence {
             if install.drain.is_none() && !install.backup_ready {
                 // Checkpoint syncs may be skipped when the frontier is unchanged.
@@ -457,7 +466,19 @@ where
                 PartitionInstallError::FrontierNotDurable { frontier },
             ),
             crate::PartitionIoVerdict::Ready => {
-                install.established_frontier = frontier;
+                // A commit can arrive while the frontier write is in flight. Keep
+                // the old journal and files if they now hold a protected operation.
+                if self.has_install_superblock() {
+                    install.disposition = InstallDisposition::Mutating;
+                }
+                if let Err(error) = self.check_held_ops(install.commit_op, false) {
+                    self.fail_install(install, error);
+                    return crate::PartitionIoStep::Progress;
+                }
+                install.established = super::InstallFrontier {
+                    commit_op: install.commit_op,
+                    next_offset: frontier,
+                };
                 install.disposition = InstallDisposition::Mutating;
                 self.cancel_history_maintenance();
                 self.take_over_retention_cleanup();
@@ -634,6 +655,16 @@ where
     }
 
     fn fail_install(&mut self, install: &mut PendingInstall, error: PartitionInstallError) {
+        if matches!(error, PartitionInstallError::OfferErasesHeldOps { .. }) {
+            // Convergence clears the journal. A retry may already own live
+            // mutations, but even then it must keep these prepares for repair.
+            if !matches!(install.disposition, InstallDisposition::Prepared) {
+                self.fence_install_failure(install.commit_op);
+            }
+            install.failure = Some(error);
+            install.phase = InstallPhase::DiscardOffsets(0);
+            return;
+        }
         install.failure = Some(error);
         install.phase = match install.disposition {
             InstallDisposition::Prepared => InstallPhase::DiscardOffsets(0),
@@ -984,7 +1015,7 @@ where
                     }),
                     sidecars: self.install_sidecar_sweep(),
                 }),
-                segment: self.prepare_empty_segment(config, install.established_frontier),
+                segment: self.prepare_empty_segment(config, install.established.next_offset),
             }),
             InstallFilePhase::Converge,
         )
@@ -1212,15 +1243,22 @@ where
         install: &mut PendingInstall,
         outcome: std::io::Result<()>,
     ) -> Result<InstallPhase, PartitionInstallError> {
-        outcome
-            .map(|()| {
-                self.clear_install_journal(install);
-                InstallPhase::OldOffsets(Some(ConsumerKind::Consumer))
-            })
-            .map_err(|source| PartitionInstallError::SwapIo {
-                path: install.partition_dir.clone(),
-                source,
-            })
+        outcome.map_err(|source| PartitionInstallError::SwapIo {
+            path: install.partition_dir.clone(),
+            source,
+        })?;
+        self.retire_install_journal(install)
+    }
+
+    fn retire_install_journal(
+        &mut self,
+        install: &mut PendingInstall,
+    ) -> Result<InstallPhase, PartitionInstallError> {
+        // Segment I/O can yield after the frontier check. Revalidate at the
+        // last point at which a newly committed prepare is still repairable.
+        self.check_held_ops(install.commit_op, false)?;
+        self.clear_install_journal(install);
+        Ok(InstallPhase::OldOffsets(Some(ConsumerKind::Consumer)))
     }
 
     fn accept_old_offsets(
@@ -1609,7 +1647,17 @@ where
             while self.log.retire_front().is_some() {}
             self.clear_install_removals();
         }
-        self.clear_install_journal(install);
+        // Failed replacement restores the applied history. Keep acknowledged
+        // prepares above that point for repair, even ones covered by the offer.
+        if self
+            .check_held_journal(self.consensus().commit_min())
+            .is_ok()
+        {
+            self.clear_install_journal(install);
+        } else {
+            self.materialization_missing = true;
+            self.consensus().begin_storage_recovery();
+        }
         self.recover_install_tail(install, self.consensus().commit_min());
         // The journal wipe took the bodies of the pipeline's prepares, and its
         // queued requests were admitted under the history retired above.
@@ -1623,7 +1671,7 @@ where
         self.segment_checksum_cache.borrow_mut().clear();
         self.drop_segment_chain();
         let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
-        let frontier = install.established_frontier;
+        let frontier = install.established.next_offset;
         let end = frontier.saturating_sub(1);
         self.offset.store(end, Ordering::Release);
         self.dirty_offset.store(end, Ordering::Relaxed);
@@ -1648,11 +1696,7 @@ where
         peer: u8,
         isolated_retry: bool,
     ) -> Result<PendingInstall, PartitionInstallError> {
-        // ---- check phase: nothing below may mutate live state. Staging
-        // writes only sibling files the install can abandon. ----
-        let Some(partition_dir) = self.partition_dir.clone() else {
-            return Err(PartitionInstallError::NoPartitionDir);
-        };
+        let partition_dir = self.install_directory()?;
         let commit_min = self.consensus().commit_min();
         if commit_op < commit_min {
             // The receiver's commit walk is frozen while transferring (the
@@ -1772,9 +1816,23 @@ where
             retry_checkpoint,
             failure: None,
             disposition: InstallDisposition::Prepared,
-            established_frontier: 0,
+            established: super::InstallFrontier::default(),
             backup_ready: false,
         })
+    }
+
+    fn install_directory(&self) -> Result<String, PartitionInstallError> {
+        let directory = self
+            .partition_dir
+            .as_ref()
+            .ok_or(PartitionInstallError::NoPartitionDir)?;
+        if self.fatal().is_some() {
+            return Err(PartitionInstallError::SwapIo {
+                path: directory.clone(),
+                source: std::io::Error::other("failed partition requires recovery before install"),
+            });
+        }
+        Ok(directory.clone())
     }
 
     fn protected_install_retry(&self, isolated_retry: bool) -> Option<&PendingInstall> {
@@ -1792,7 +1850,7 @@ where
     fn install_rewind_frontier(&self, isolated_retry: bool) -> u64 {
         self.offset_frontier().max(
             self.protected_install_retry(isolated_retry)
-                .map_or(0, |previous| previous.established_frontier),
+                .map_or(0, |previous| previous.established.next_offset),
         )
     }
 
@@ -1834,7 +1892,7 @@ where
         // offer. A mutating install can clear that evidence even without a WAL.
         let discarded_floor = self.discarded_install_op_floor().max(
             self.protected_install_retry(isolated_retry)
-                .map_or(0, |previous| previous.commit_op),
+                .map_or(0, |previous| previous.established.commit_op),
         );
         if commit_op < discarded_floor {
             return Err(PartitionInstallError::OfferErasesHeldOps {
@@ -1842,14 +1900,7 @@ where
                 held_max: discarded_floor,
             });
         }
-        let held_max = self.install_protected_op_ceiling();
-        let journal = &self.log.journal().inner;
-        if commit_op < held_max && journal.holds_op_in(commit_op + 1..=held_max) {
-            return Err(PartitionInstallError::OfferErasesHeldOps {
-                commit_op,
-                held_max,
-            });
-        }
+        self.check_held_journal(commit_op)?;
         // A replica that booted awaiting a transfer skipped its WAL replay, so
         // the journal read above is empty while its WAL still holds ops. An
         // offer at op 0 comes from a primary that holds nothing applied, and a
@@ -1862,6 +1913,18 @@ where
             return Err(PartitionInstallError::OfferErasesHeldOps {
                 commit_op,
                 held_max: self.unreplayed_commit,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_held_journal(&self, commit_op: u64) -> Result<(), PartitionInstallError> {
+        let held_max = self.install_protected_op_ceiling();
+        let journal = &self.log.journal().inner;
+        if commit_op < held_max && journal.holds_op_in(commit_op + 1..=held_max) {
+            return Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op,
+                held_max,
             });
         }
         Ok(())
@@ -2087,16 +2150,21 @@ where
         // A retry must accept the completion in the original transition
         // before replacing it or reusing any of its final names.
         self.settle_inline_install_io().await;
-        if self.persistence.is_some()
-            && self.fatal().is_some()
-            && let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
-                &self.transition
-            && previous.failure.is_some()
+        if let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
+            &self.transition
+            && matches!(
+                previous.phase,
+                InstallPhase::Done | InstallPhase::DiscardOffsets(_)
+            )
+            && matches!(
+                previous.failure,
+                Some(
+                    PartitionInstallError::OfferErasesHeldOps { .. }
+                        | PartitionInstallError::ConvergeFailed { .. }
+                )
+            )
         {
-            return Err(PartitionInstallError::SwapIo {
-                path: previous.partition_dir.clone(),
-                source: std::io::Error::other("failed install requires recovery before retry"),
-            });
+            return self.run_inline_install(config).await;
         }
         // Failed cleanup also needs acceptance: the remaining paths transfer
         // to install at the frontier, and a failed trim fences until repair.
@@ -2123,7 +2191,7 @@ where
             &self.transition
         {
             pending.disposition = previous.disposition;
-            pending.established_frontier = previous.established_frontier;
+            pending.established = previous.established;
             pending.cleared_journal_head = previous.cleared_journal_head;
             // A rescan cannot rediscover files the old attempt unlinked.
             pending.offset_dirs_changed = previous.offset_dirs_changed;
@@ -2157,7 +2225,10 @@ where
                     match self.capture_install_io::<journal::superblock::PingPongSuperblock>(config)
                     {
                         Ok(job) => {
-                            self.io_active.start_inline_install(Box::pin(job.execute()));
+                            self.io_active.start_inline(
+                                crate::io::InlineIoKind::Install,
+                                Box::pin(job.execute()),
+                            );
                             self.settle_inline_install_io().await;
                         }
                         Err(error) => self.fail_install_capture(error),
@@ -2206,11 +2277,12 @@ where
     }
 
     pub(crate) fn inline_install_io_pending(&self) -> bool {
-        self.io_active.inline_install_pending()
+        self.io_active.inline_kind() == Some(crate::io::InlineIoKind::Install)
     }
 
     pub(crate) async fn settle_inline_install_io(&mut self) {
-        if let Some(result) = self.io_active.settle_inline_install().await
+        if self.inline_install_io_pending()
+            && let Some(result) = self.io_active.settle_inline().await
             && !self.io_active.is_retiring()
             && matches!(
                 self.transition,

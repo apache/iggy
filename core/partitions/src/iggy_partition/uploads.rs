@@ -111,7 +111,7 @@ where
         let token = scope.token();
         self.segment_upload_attempts += 1;
         let attempt = crate::SegmentUploadAttempt(self.segment_upload_attempts);
-        self.segment_upload = Some((attempt, scope));
+        self.segment_upload = Some((attempt, scope, upload.record.start_offset));
         Some((upload, token, attempt))
     }
 
@@ -123,8 +123,8 @@ where
     pub fn segment_upload_attempt(&self) -> Option<crate::SegmentUploadAttempt> {
         self.segment_upload
             .as_ref()
-            .filter(|(_, scope)| !scope.is_cancelled())
-            .map(|(attempt, _)| *attempt)
+            .filter(|(_, scope, _)| !scope.is_cancelled())
+            .map(|(attempt, _, _)| *attempt)
     }
 
     /// Take the result of upload `attempt`, of the segment in `record`.
@@ -476,17 +476,22 @@ where
         }
         let (work, running) = if self.object_deletes.swept {
             let segments = self.log.segments();
+            let uploading = self.segment_upload.as_ref().map(|(_, _, start)| *start);
             let due = self.object_deletes.retired.due(now, bound, |start_offset| {
-                segments
-                    .binary_search_by_key(&start_offset, |segment| segment.start_offset)
-                    .is_ok()
+                uploading == Some(start_offset)
+                    || segments
+                        .binary_search_by_key(&start_offset, |segment| segment.start_offset)
+                        .is_ok()
             });
             if due.is_empty() {
                 return None;
             }
             let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
             (
-                crate::ObjectDeleteWork::Delete { start_offsets },
+                crate::ObjectDeleteWork::Delete {
+                    start_offsets,
+                    bound,
+                },
                 RunningObjectDelete::Delete(due),
             )
         } else {
@@ -567,7 +572,7 @@ where
                 for (start_offset, end_offset) in &found {
                     deletes
                         .retired
-                        .retire_swept(*start_offset, *end_offset, now);
+                        .observe_range(*start_offset, *end_offset, now);
                 }
                 deletes.swept = true;
                 debug!(
@@ -588,8 +593,12 @@ where
             }
             (
                 RunningObjectDelete::Delete(sent),
-                Ok(crate::ObjectDeleteDone::Deleted { failed }),
+                Ok(crate::ObjectDeleteDone::Deleted { failed, wider }),
             ) => {
+                // Keep a wider log until both watermarks reach its actual end.
+                for (start, end) in wider {
+                    self.object_deletes.retired.observe_range(start, end, now);
+                }
                 self.object_deletes.retired.settle(&sent, &failed);
                 if !failed.is_empty() {
                     warn!(
@@ -801,15 +810,9 @@ where
         let (Some(envelope), Some(floor)) = (self.local_envelope, self.tiered_floor()) else {
             return;
         };
-        let Some(through) = self.eviction_end(now, floor, envelope) else {
-            return;
-        };
-        self.maintenance.eviction = Some(
-            self.maintenance
-                .eviction
-                .map_or(through, |previous| previous.max(through)),
-        );
-        self.notify_io();
+        if self.queue_eviction(now, floor, envelope).is_some() {
+            self.notify_io();
+        }
     }
 
     /// Whether the tiering job that is ready lets other work go first. It

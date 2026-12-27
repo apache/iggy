@@ -16,7 +16,9 @@
 // under the License.
 
 use super::*;
+use crate::IggyPartitions;
 use crate::state_transfer::ConsumerOffsetsWire;
+use server_common::sharding::ShardId;
 
 fn offer(receiver: &IggyPartition<RecordingBus>, offsets: &[(u32, u64)]) -> Vec<u8> {
     ConsumerOffsetsWire {
@@ -158,4 +160,50 @@ async fn given_an_unmounted_receiver_when_draining_should_wait_for_its_cancelled
     assert!(!orphan.exists());
     assert!(offsets.join("42.tmp").is_file());
     assert!(!offsets.join("42").exists());
+}
+
+#[compio::test]
+async fn given_a_cancelled_install_when_mounted_should_finish_the_original_offer() {
+    let (directory, mut receiver) = transfer_receiver();
+    let config = repair_config();
+    let offsets = directory.path().join("offsets/external_groups");
+    let orphan = offsets.join("99.tmp");
+    std::fs::write(&orphan, []).unwrap();
+    let incoming = offer(&receiver, &[(42, 62)]);
+    let (started, release, finished) =
+        crate::io::test_file_op::hold(orphan.to_str().unwrap().to_owned(), 0);
+    let mut install = Box::pin(receiver.install_state_transfer(&config, 1, Vec::new(), &incoming));
+    assert!(matches!(
+        futures::future::select(started, install.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(install);
+
+    let (notified, mut wake) = futures::channel::mpsc::unbounded();
+    let namespace = receiver.namespace();
+    let partitions = IggyPartitions::new(ShardId::new(0), config);
+    partitions.set_io_notifier(
+        Rc::new(move |_, _| notified.unbounded_send(()).unwrap()),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    partitions.insert(namespace, receiver);
+    let receiver = partitions.get_io_owner(&namespace).unwrap();
+    wake.try_recv().unwrap();
+    assert!(matches!(
+        Box::pin(receiver.resume_io(partitions.config())).await,
+        crate::PartitionIoStep::Pending
+    ));
+    assert!(!receiver.needs_io_retry());
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    futures::StreamExt::next(&mut wake).await.unwrap();
+    Box::pin(finish_install_io(receiver)).await.unwrap();
+    assert!(receiver.writers_idle());
+    assert_eq!(receiver.external_group_offset(42), Some(62));
+    assert_eq!(
+        std::fs::read(offsets.join("42")).unwrap(),
+        crate::offset_storage::encode_offset_record(62)
+    );
+    assert!(!orphan.exists());
+    assert!(!offsets.join("42.tmp").exists());
 }

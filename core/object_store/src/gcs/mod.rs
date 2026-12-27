@@ -608,14 +608,13 @@ impl GcsStore {
     }
 
     /// Deletes the object under `key`. A missing object counts as deleted.
-    async fn delete_one(&self, key: &str) -> Result<(), ObjectStoreError> {
+    async fn delete_one(&self, key: &str, generation: Option<u64>) -> Result<(), ObjectStoreError> {
+        let mut url = self.object_url(key);
+        if let Some(generation) = generation {
+            let _: Option<()> = write!(url, "?ifGenerationMatch={generation}").ok();
+        }
         let response = self
-            .send(
-                Method::DELETE,
-                &self.object_url(key),
-                &[],
-                cyper::Body::empty(),
-            )
+            .send(Method::DELETE, &url, &[], cyper::Body::empty())
             .await?;
         if response.status().is_success() {
             return Ok(());
@@ -649,13 +648,15 @@ fn put_generation(mode: &PutMode) -> Result<Option<u64>, ObjectStoreError> {
     match mode {
         PutMode::Overwrite => Ok(None),
         PutMode::IfAbsent => Ok(Some(0)),
-        PutMode::IfMatch(tag) => tag
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value != 0)
-            .map(Some)
-            .ok_or_else(|| ObjectStoreError::Malformed("invalid GCS object generation".to_owned())),
+        PutMode::IfMatch(tag) => parse_generation(tag).map(Some),
     }
+}
+
+fn parse_generation(tag: &str) -> Result<u64, ObjectStoreError> {
+    tag.parse::<u64>()
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or_else(|| ObjectStoreError::Malformed("invalid GCS object generation".to_owned()))
 }
 
 impl ObjectStore for GcsStore {
@@ -753,6 +754,11 @@ impl ObjectStore for GcsStore {
         self.live_object(key).await?.meta()
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        self.delete_one(key, Some(parse_generation(etag)?)).await
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         validate_delete(keys)?;
         let mut outcome = DeleteOutcome::default();
@@ -772,7 +778,7 @@ impl ObjectStore for GcsStore {
         // Without a token, no request of the batch can go out.
         let _: Option<String> = self.authorization()?;
         let mut deletes = stream::iter(valid)
-            .map(|key| async move { (key, self.delete_one(key).await) })
+            .map(|key| async move { (key, self.delete_one(key, None).await) })
             .buffer_unordered(DELETE_CONCURRENCY);
         while let Some((key, result)) = deletes.next().await {
             if let Err(error) = result {
@@ -1681,6 +1687,27 @@ mod tests {
         assert_eq!(
             store.list_url("", None, 1000, None),
             "https://storage.googleapis.com/storage/v1/b/segments/o?maxResults=1000"
+        );
+    }
+
+    #[test]
+    fn given_a_stale_generation_when_deleting_if_match_should_refuse_the_live_object() {
+        let fake = FakeGcs::start(|_| {
+            (
+                412,
+                br#"{"error":{"code":412,"message":"mismatch"}}"#.to_vec(),
+            )
+        });
+        let store = fake.store(GcsAuth::Anonymous);
+        assert!(matches!(
+            run(store.delete_if_match("a/b", "42")),
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        let [request] = fake.requests().try_into().unwrap();
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(
+            request.target,
+            "/storage/v1/b/segments/o/a%2Fb?ifGenerationMatch=42"
         );
     }
 

@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
@@ -28,6 +29,7 @@ use compio::buf::{self, IntoInner};
 use compio::fs::File;
 use compio::io::AsyncReadAtExt;
 use consensus::{StateArtifactHasher, VsrState};
+use futures::future::{LocalBoxFuture, MaybeDone, maybe_done};
 use futures::{StreamExt, TryStreamExt};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::MAX_MESSAGE_SIZE_UPPER_BYTES;
@@ -371,12 +373,29 @@ pub struct CapturedPartitionIo<SB> {
     pub quiescence: Rc<PartitionIoQuiescence>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InlineIoKind {
+    Install,
+    Retention(InlineRetentionKind),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InlineRetentionKind {
+    Log { invalidates_transfer: bool },
+    Sidecars,
+}
+
+// The inline caller, a newly attached dispatcher and teardown can all
+// finish this same future. Only the live owner needs its result.
+type InlineIoJob = MaybeDone<LocalBoxFuture<'static, PartitionIoResult>>;
+
 /// Captured before tombstoning, so teardown never depends on mounted lookup.
 #[derive(Default)]
 pub struct PartitionIoQuiescence {
     active: Cell<Option<PartitionIoIdentity>>,
-    // Teardown can finish a submitted inline syscall even after its owner is unmounted.
-    inline_install: futures::lock::Mutex<Option<crate::state_transfer::InlineInstallJob>>,
+    inline: futures::lock::Mutex<Option<Box<InlineIoJob>>>,
+    inline_kind: Cell<Option<InlineIoKind>>,
+    inline_wake: RefCell<Option<PartitionIoNotifier>>,
     local_work: Cell<usize>,
     retiring: Cell<bool>,
     deleting: Cell<bool>,
@@ -407,34 +426,77 @@ impl PartitionIoQuiescence {
     }
 
     /// No job, no local work, and no retirement or interruption under way.
-    pub(crate) fn is_idle(&self) -> bool {
+    pub(crate) const fn is_idle(&self) -> bool {
         !self.has_work() && !self.retiring.get() && !self.interrupted.get()
     }
 
-    pub(crate) fn has_work(&self) -> bool {
-        self.active.get().is_some() || self.local_work.get() != 0 || self.inline_install_pending()
+    pub(crate) const fn has_work(&self) -> bool {
+        self.active.get().is_some() || self.local_work.get() != 0 || self.inline_kind().is_some()
     }
 
-    pub(crate) fn inline_install_pending(&self) -> bool {
-        self.inline_install
-            .try_lock()
-            .is_none_or(|job| job.is_some())
+    pub(crate) const fn inline_kind(&self) -> Option<InlineIoKind> {
+        self.inline_kind.get()
     }
 
-    pub(crate) fn start_inline_install(&self, job: crate::state_transfer::InlineInstallJob) {
-        let Some(mut slot) = self.inline_install.try_lock() else {
-            unreachable!("the previous install job must settle before capture");
+    pub(crate) fn start_inline(
+        &self,
+        kind: InlineIoKind,
+        job: LocalBoxFuture<'static, PartitionIoResult>,
+    ) {
+        let Some(mut slot) = self.inline.try_lock() else {
+            unreachable!("the previous inline job must settle before capture");
         };
-        assert!(slot.is_none(), "an inline install job is still in flight");
-        *slot = Some(job);
+        assert!(slot.is_none(), "an inline job is still in flight");
+        *slot = Some(Box::new(maybe_done(job)));
+        self.inline_kind.set(Some(kind));
     }
 
-    pub(crate) async fn settle_inline_install(&self) -> Option<PartitionIoResult> {
-        let mut slot = self.inline_install.lock().await;
-        let result = slot.as_mut()?.await;
+    pub(crate) fn driving_inline(&self) -> bool {
+        self.inline_wake.borrow().is_some()
+    }
+
+    pub(crate) fn inline_ready(&self) -> bool {
+        self.inline
+            .try_lock()
+            .is_some_and(|slot| matches!(slot.as_deref(), Some(MaybeDone::Done(_))))
+    }
+
+    /// A mounted lane cannot await a file operation on the shard pump.
+    /// Drive the existing future off-pump and leave acceptance to the owner.
+    pub(crate) fn drive_inline(
+        self: &Rc<Self>,
+        bus: &impl message_bus::MessageBus,
+        notifier: PartitionIoNotifier,
+        namespace: IggyNamespace,
+        incarnation: PartitionIncarnation,
+    ) {
+        let start = self.inline_wake.borrow_mut().replace(notifier).is_none();
+        if start {
+            let io = Rc::clone(self);
+            bus.spawn(async move {
+                let mut slot = io.inline.lock().await;
+                if let Some(job) = slot.as_deref_mut() {
+                    job.await;
+                }
+                drop(slot);
+                let wake = io.inline_wake.borrow_mut().take();
+                if let Some(wake) = wake {
+                    wake(namespace, incarnation);
+                }
+            });
+        }
+    }
+
+    pub(crate) async fn settle_inline(&self) -> Option<PartitionIoResult> {
+        let mut slot = self.inline.lock().await;
+        let job = slot.as_deref_mut()?;
+        (&mut *job).await;
+        let result = Pin::new(job).take_output();
         *slot = None;
         drop(slot);
-        Some(result)
+        self.inline_kind.set(None);
+        self.wake_waiter();
+        result
     }
 
     pub(crate) fn set(&self, active: Option<PartitionIoIdentity>) {
@@ -486,9 +548,9 @@ impl PartitionIoQuiescence {
     }
 
     async fn drain(&self) -> std::io::Result<()> {
-        // Retirement closes admission. Only the retiring owner or its drain can
-        // finish this job, and neither drops a pending syscall on cancellation.
-        drop(self.settle_inline_install().await);
+        // Retirement closes admission. Finish the last inline job even if its
+        // caller was cancelled before the partition was unmounted.
+        drop(self.settle_inline().await);
         futures::future::poll_fn(|context| {
             if self.interrupted.get() {
                 return Poll::Ready(Err(std::io::Error::other(

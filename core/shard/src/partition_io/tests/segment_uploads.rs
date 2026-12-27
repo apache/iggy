@@ -238,7 +238,7 @@ async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_with
         std::fs::remove_file(&index).unwrap();
         std::fs::create_dir(&index).unwrap();
 
-        owner.request_truncate_partition(namespace(), 0);
+        owner.request_truncate_partition(namespace(), staged_revision(&owner), 0);
         until(&owner, |owner| {
             let partition = partitions.get_by_ns(&namespace()).unwrap();
             partition.log.segments()[0].start_offset == 1 && owner.partition_io.outstanding() == 0
@@ -293,7 +293,7 @@ async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_with
             .unwrap();
         assert_eq!(chain_after_retry, chain_before_retry);
 
-        owner.request_truncate_partition(namespace(), 1);
+        owner.request_truncate_partition(namespace(), staged_revision(&owner), 1);
         until(&owner, |owner| {
             let partition = partitions.get_by_ns(&namespace()).unwrap();
             partition.log.segments()[0].start_offset == 2 && owner.partition_io.outstanding() == 0
@@ -367,6 +367,34 @@ async fn finished_upload(owner: &IoTestShard) -> FinishedSegmentUpload {
         Ok(ShardFrame::Lifecycle(LifecycleFrame::SegmentUploadFinished(finished))) => *finished,
         _ => panic!("only the upload result is on its way"),
     }
+}
+
+#[compio::test]
+async fn given_a_trim_staged_for_another_incarnation_when_dispatched_should_keep_the_sealed_segments()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = tiered_owner(directory.path()).await;
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        let revision = staged_revision(&owner);
+        owner.request_truncate_partition(namespace(), revision + 1, 1);
+        // The next frame for this partition is processed after the stale trim.
+        owner.request_truncate_partition(namespace(), revision, 0);
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .chain_trim_point()
+                .is_some()
+        })
+        .await;
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        assert_eq!(partition.chain_trim_point(), Some(0));
+        assert_eq!(partition.log.segments()[0].start_offset, 1);
+    })
+    .await;
 }
 
 #[compio::test]

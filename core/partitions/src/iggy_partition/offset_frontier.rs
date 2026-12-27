@@ -173,6 +173,10 @@ where
             .await
     }
 
+    pub(crate) const fn has_install_superblock(&self) -> bool {
+        self.superblock.is_some()
+    }
+
     pub(crate) fn capture_isolated_install_frontier(
         &self,
         frontier: u64,

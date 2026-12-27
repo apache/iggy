@@ -70,20 +70,11 @@ enum Release {
     Revision15,
     Revision16,
     Revision17,
+    Revision23,
     Candidate,
 }
 
 impl Release {
-    /// Every build in order, then a second candidate boot.
-    const BOOTS: [Self; 6] = [
-        Self::Revision14,
-        Self::Revision15,
-        Self::Revision16,
-        Self::Revision17,
-        Self::Candidate,
-        Self::Candidate,
-    ];
-
     /// The `AUDIT_<side>_SERVER` and `AUDIT_<side>_CONFIG` pair naming the build.
     const fn side(self) -> &'static str {
         match self {
@@ -91,6 +82,7 @@ impl Release {
             Self::Revision15 => "CHAIN_15",
             Self::Revision16 => "CHAIN_16",
             Self::Revision17 => "CHAIN_17",
+            Self::Revision23 => "CHAIN_23",
             Self::Candidate => "CHAIN_CANDIDATE",
         }
     }
@@ -101,12 +93,19 @@ impl Release {
             Self::Revision15 => 15,
             Self::Revision16 => 16,
             Self::Revision17 => 17,
+            Self::Revision23 => 23,
             Self::Candidate => REPLICA_WIRE_REVISION,
         }
     }
 
-    const fn is_historical(self) -> bool {
-        !matches!(self, Self::Candidate)
+    const fn pinned_version(self) -> Option<&'static str> {
+        match self {
+            Self::Revision14 | Self::Revision15 | Self::Revision16 | Self::Revision17 => {
+                Some("0.10.1-edge.4")
+            }
+            Self::Revision23 => Some("0.10.1-edge.16"),
+            Self::Candidate => None,
+        }
     }
 }
 
@@ -114,6 +113,7 @@ impl Release {
 struct ChainBuild {
     release: Release,
     build: ServerBuild,
+    version: String,
     launch: LaunchIdentity,
 }
 
@@ -127,20 +127,26 @@ impl ChainBuild {
             executable: PathBuf::from(&build.executable),
             config: PathBuf::from(config),
         };
-        Self {
-            release,
-            build,
-            launch,
-        }
-    }
-
-    fn version(&self) -> String {
-        let output = Command::new(&self.launch.executable)
+        let output = Command::new(&launch.executable)
             .arg("--version")
             .output()
             .expect("run the server with --version");
-        assert!(output.status.success(), "{} --version failed", self.release);
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        assert!(output.status.success(), "{release} --version failed");
+        let version = String::from_utf8(output.stdout).expect("server version");
+        let version = version.trim().to_owned();
+        if let Some(expected) = release.pinned_version() {
+            assert_eq!(
+                version.split_whitespace().last(),
+                Some(expected),
+                "{release}"
+            );
+        }
+        Self {
+            release,
+            build,
+            version,
+            launch,
+        }
     }
 
     fn select(&self, harness: &mut TestHarness) {
@@ -507,10 +513,6 @@ impl History {
     }
 
     fn assert_wrong_launch_caught(&self, running: &ChainBuild, next: &ChainBuild) {
-        let version = running.version();
-        if running.release.is_historical() && next.release.is_historical() {
-            assert_eq!(next.version(), version, "pinned builds report one version");
-        }
         let foreign_config = LaunchIdentity {
             executable: running.launch.executable.clone(),
             config: next.launch.config.clone(),
@@ -538,8 +540,8 @@ impl History {
             );
         }
         println!(
-            "chain wrong launch: {} processes report {version}, fail the {} executable check and fail the configuration check with its configuration",
-            running.release, next.release
+            "chain wrong launch: {} processes report {}, fail the {} executable check and fail the configuration check with its configuration",
+            running.release, running.version, next.release
         );
     }
 
@@ -550,7 +552,7 @@ impl History {
         for (slot, node) in self.harness.all_servers().iter().enumerate() {
             let before = file_digests(&node.data_path());
             let report = assert_storage_preflight(&target.build, node, slot);
-            if !target.release.is_historical() {
+            if matches!(target.release, Release::Revision23 | Release::Candidate) {
                 assert!(
                     report.lines().any(|line| line == "Awaiting history: 0."),
                     "slot {slot}: {report}"
@@ -962,9 +964,7 @@ impl Display for Release {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Candidate => formatter.write_str("candidate"),
-            Self::Revision14 | Self::Revision15 | Self::Revision16 | Self::Revision17 => {
-                write!(formatter, "revision {}", self.wire())
-            }
+            _ => write!(formatter, "revision {}", self.wire()),
         }
     }
 }
@@ -993,10 +993,30 @@ impl Display for LaunchMismatch {
 
 #[tokio::test]
 #[parallel]
-#[ignore = "requires revision 14, 15, 16 and 17 and candidate server builds"]
+#[ignore = "requires revision 14, 15, 16, 17 and 23 server builds"]
 async fn given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record()
 {
-    let builds = Release::BOOTS.map(ChainBuild::from_env);
+    restart_history(Release::Revision23).await;
+}
+
+#[tokio::test]
+#[parallel]
+#[ignore = "requires revision 14, 15, 16 and 17 and candidate server builds"]
+async fn given_one_history_through_revision_17_when_restarting_on_the_candidate_should_keep_every_record()
+ {
+    restart_history(Release::Candidate).await;
+}
+
+async fn restart_history(destination: Release) {
+    let builds = [
+        Release::Revision14,
+        Release::Revision15,
+        Release::Revision16,
+        Release::Revision17,
+        destination,
+        destination,
+    ]
+    .map(ChainBuild::from_env);
     for pair in builds.windows(2) {
         if pair[0].release != pair[1].release {
             pair[0].build.assert_distinct(&pair[1].build);
@@ -1015,9 +1035,9 @@ async fn given_one_history_when_restarting_through_each_adjacent_revision_should
         history.reopen(target).await;
         history.write_epoch(target, false).await;
     }
-    let candidate = builds.last().expect("the chain includes the candidate");
-    history.verify(candidate).await;
-    history.stop(candidate, None).await;
+    let last = builds.last().expect("the chain includes the destination");
+    history.verify(last).await;
+    history.stop(last, None).await;
     let backup = backup.expect("the stopped revision 15 disks were backed up");
     history.restore(&backup, &builds[1]).await;
 }

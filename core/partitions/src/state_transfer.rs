@@ -2165,10 +2165,16 @@ pub(crate) struct PendingInstall {
     retry_checkpoint: Vec<u8>,
     failure: Option<PartitionInstallError>,
     disposition: InstallDisposition,
-    /// Last frontier authorized to replace local history across these retries.
-    established_frontier: u64,
+    /// The replacement history established on disk across isolated retries.
+    established: InstallFrontier,
     /// The original rollback snapshot exists until its retirement is accepted.
     backup_ready: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct InstallFrontier {
+    commit_op: u64,
+    next_offset: u64,
 }
 
 #[derive(Clone, Copy)]

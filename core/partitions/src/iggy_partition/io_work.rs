@@ -197,6 +197,9 @@ where
                 .shutdown
                 .is_some_and(|phase| phase != PartitionShutdownPhase::Complete);
         }
+        if self.io_active.inline_kind().is_some() {
+            return !self.io_active.driving_inline();
+        }
         self.io_active.get().is_none() && self.has_lane_work()
     }
 
@@ -213,7 +216,8 @@ where
             || self.maintenance.flush_through.is_some()
             || self.maintenance.checkpoint.is_some()
             || self.retention_lane_pending()
-            || self.maintenance.eviction.is_some()
+            // The log retry wakes eviction once its unlink is durable.
+            || (self.maintenance.eviction.is_some() && self.maintenance.removing.is_none())
             || self.maintenance.tiering.is_some()
             || self
                 .maintenance
@@ -612,15 +616,25 @@ where
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
-        if self.inline_install_io_pending() {
-            if !self.has_io_dispatcher() {
-                return Ok(self.drive_install_io().await);
+        if let Some(kind) = self.io_active.inline_kind() {
+            if !self.io_active.inline_ready()
+                && let Some(notifier) = self.io_notifier.borrow().clone()
+            {
+                self.io_active.drive_inline(
+                    self.consensus.message_bus(),
+                    notifier,
+                    self.namespace(),
+                    self.incarnation,
+                );
+                return Ok(crate::PartitionIoStep::Pending);
             }
-            // The dispatcher cannot submit a second copy of an isolated job.
-            return Ok(crate::PartitionIoStep::Pending);
-        }
-        if self.inline_retention_io_pending() {
-            return Ok(crate::PartitionIoStep::Pending);
+            match kind {
+                crate::io::InlineIoKind::Install => self.settle_inline_install_io().await,
+                crate::io::InlineIoKind::Retention(_) => {
+                    let _removal = self.settle_inline_retention_io().await?;
+                }
+            }
+            return Ok(crate::PartitionIoStep::Progress);
         }
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
             && let Some(cause) = self.primary_transfer_refusal(request)
@@ -1098,8 +1112,7 @@ where
         plan: crate::PartitionIoPlan,
         config: &PartitionsConfig,
     ) -> Result<Option<crate::CapturedPartitionIo<SB>>, IggyError> {
-        if self.inline_install_io_pending()
-            || self.inline_retention_io_pending()
+        if self.io_active.inline_kind().is_some()
             || self.io_active.get().is_some()
             || self.io_active.is_deleting()
             || (self.io_active.is_retiring()
@@ -1372,7 +1385,8 @@ where
     /// persistence queue is idle.
     #[must_use]
     pub fn shutdown_io_complete(&self) -> bool {
-        (self.io_active.get().is_none() || self.io_active.is_interrupted())
+        self.io_active.inline_kind().is_none()
+            && (self.io_active.get().is_none() || self.io_active.is_interrupted())
             && ((self.maintenance.shutdown == Some(PartitionShutdownPhase::Complete)
                 && (self.fatal.is_some()
                     || self.materialization_missing

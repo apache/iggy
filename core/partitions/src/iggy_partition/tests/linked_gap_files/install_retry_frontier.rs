@@ -108,7 +108,7 @@ async fn given_a_retry_stopped_in_offset_staging_should_keep_the_established_ins
             std::fs::remove_dir(&offset_dir).unwrap();
             std::fs::write(&offset_dir, []).unwrap();
             let result =
-                Box::pin(receiver.install_state_transfer(&config, 1, Vec::new(), &unestablished))
+                Box::pin(receiver.install_state_transfer(&config, 3, Vec::new(), &unestablished))
                     .await;
             assert!(
                 matches!(
@@ -121,7 +121,7 @@ async fn given_a_retry_stopped_in_offset_staging_should_keep_the_established_ins
             std::fs::create_dir(&offset_dir).unwrap();
         } else {
             let mut second =
-                Box::pin(receiver.install_state_transfer(&config, 1, Vec::new(), &unestablished));
+                Box::pin(receiver.install_state_transfer(&config, 3, Vec::new(), &unestablished));
             std::future::poll_fn(|cx| {
                 assert!(second.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
@@ -133,7 +133,7 @@ async fn given_a_retry_stopped_in_offset_staging_should_keep_the_established_ins
 
         let stale = empty_install_wire(41).encode();
         let result =
-            Box::pin(receiver.install_state_transfer(&config, 1, Vec::new(), &stale)).await;
+            Box::pin(receiver.install_state_transfer(&config, 2, Vec::new(), &stale)).await;
         assert!(
             matches!(
                 result,
@@ -151,11 +151,186 @@ async fn given_a_retry_stopped_in_offset_staging_should_keep_the_established_ins
                 "queue replaced an active install: {result:?}"
             );
         }
-        Box::pin(receiver.install_state_transfer(&config, 1, Vec::new(), &established))
+        Box::pin(receiver.install_state_transfer(&config, 2, Vec::new(), &established))
             .await
             .unwrap();
         assert_eq!(receiver.offset_frontier(), 42);
     }
+}
+
+#[compio::test]
+async fn given_a_commit_before_an_in_memory_frontier_when_installing_should_keep_serving() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    receiver.io_notifier.borrow_mut().take();
+    let first = checksummed_segment_prepare(1, 0, 0, b"first");
+    let held = checksummed_segment_prepare(2, first.header().checksum, 1, b"second");
+    let expected = held.as_slice().to_vec();
+    for prepare in [first, held] {
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(prepare.into_frozen())
+            .await
+            .unwrap();
+    }
+    let mut offsets = empty_install_wire(42);
+    offsets.consumers.push((7, 1));
+    receiver
+        .queue_state_transfer_install(1, Vec::new(), &offsets.encode(), 0)
+        .unwrap();
+    // The queued file job stages the replacement, then two slices enter
+    // Drain and Frontier. The latter has no superblock to write.
+    let step = Box::pin(receiver.resume_io(&config)).await;
+    let crate::PartitionIoStep::Ready(plan) = step else {
+        panic!("expected staged offsets")
+    };
+    Box::pin(execute_partition_io_plan(&mut receiver, &config, plan)).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            Box::pin(receiver.resume_io(&config)).await,
+            crate::PartitionIoStep::Progress
+        ));
+    }
+    let offset = receiver
+        .persisted_offset_path(ConsumerKind::Consumer, 7)
+        .unwrap();
+    let temp = format!(
+        "{offset}{}",
+        crate::offset_storage::OFFSET_REPLACEMENT_SUFFIX
+    );
+    assert!(Path::new(&temp).exists());
+    receiver.consensus().advance_commit_max(2);
+    let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op: 1,
+                held_max: 2
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert!(!Path::new(&temp).exists());
+    assert!(receiver.fatal().is_none());
+    assert_eq!(
+        receiver
+            .log
+            .journal()
+            .inner
+            .repair_entry(2)
+            .unwrap()
+            .as_slice(),
+        expected
+    );
+    Box::pin(receiver.commit_journal(&config)).await;
+    assert_eq!(receiver.consensus().commit_min(), 2);
+}
+
+#[compio::test]
+async fn given_a_commit_during_retry_staging_when_refusing_should_preserve_the_prepare() {
+    Box::pin(protect_prepare_after_live_unlink(true)).await;
+}
+
+#[compio::test]
+async fn given_a_commit_after_live_unlink_when_installing_should_keep_the_original_prepare() {
+    Box::pin(protect_prepare_after_live_unlink(false)).await;
+}
+
+async fn protect_prepare_after_live_unlink(retry_during_staging: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    receiver.io_notifier.borrow_mut().take();
+    let held = checksummed_segment_prepare(4, 0, 2, b"kept for repair");
+    let expected = held.as_slice().to_vec();
+    receiver
+        .log
+        .journal()
+        .inner
+        .append(held.into_frozen())
+        .await
+        .unwrap();
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let (entered, release, finished) = crate::io::test_file_op::hold(log, 0);
+    let offsets = empty_install_wire(42).encode();
+    let mut first = Box::pin(receiver.install_state_transfer(&config, 1, Vec::new(), &offsets));
+    assert!(matches!(
+        futures::future::select(entered, first.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(first);
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    receiver.settle_inline_install_io().await;
+
+    let offered = if retry_during_staging {
+        let mut offsets = empty_install_wire(43);
+        offsets.consumers.push((7, 1));
+        let offsets = offsets.encode();
+        let mut retry = Box::pin(receiver.install_state_transfer(&config, 3, Vec::new(), &offsets));
+        std::future::poll_fn(|cx| {
+            assert!(retry.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(retry);
+        assert!(receiver.inline_install_io_pending());
+        3
+    } else {
+        1
+    };
+    receiver.consensus().advance_commit_max(4);
+    // Stop when the refusal is known, before its result is delivered.
+    for _ in 0..64 {
+        if receiver.fatal().is_some() {
+            break;
+        }
+        let step = Box::pin(receiver.resume_io(&config)).await;
+        if matches!(step, crate::PartitionIoStep::Progress) {
+            continue;
+        }
+        let crate::PartitionIoStep::Ready(plan) = step else {
+            panic!("install stopped before protecting the journal");
+        };
+        Box::pin(execute_partition_io_plan(&mut receiver, &config, plan)).await;
+    }
+    assert!(receiver.fatal().is_some());
+    let replacement = if retry_during_staging {
+        // A bad offer arriving during DiscardOffsets must see the old refusal.
+        Vec::new()
+    } else {
+        // With no staged offsets one more step moves the refusal to Done.
+        assert!(matches!(
+            Box::pin(receiver.resume_io(&config)).await,
+            crate::PartitionIoStep::Progress
+        ));
+        empty_install_wire(44).encode()
+    };
+    let outcome =
+        Box::pin(receiver.install_state_transfer(&config, 4, Vec::new(), &replacement)).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op,
+                held_max: 4
+            }) if commit_op == offered
+        ),
+        "{outcome:?}"
+    );
+    assert!(receiver.fatal().is_some());
+    assert_eq!(
+        receiver
+            .log
+            .journal()
+            .inner
+            .repair_entry(4)
+            .unwrap()
+            .as_slice(),
+        expected
+    );
 }
 
 type WriteGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
@@ -216,6 +391,15 @@ async fn isolated_install_receiver<SB: SuperblockStore>(
 
 #[compio::test]
 async fn given_cancelled_queued_superblock_write_when_resuming_should_finish_install() {
+    Box::pin(resume_cancelled_frontier_write(false)).await;
+}
+
+#[compio::test]
+async fn given_a_commit_during_the_frontier_write_when_resuming_should_keep_the_held_prepare() {
+    Box::pin(resume_cancelled_frontier_write(true)).await;
+}
+
+async fn resume_cancelled_frontier_write(late_commit: bool) {
     let root = tempfile::tempdir().unwrap();
     let mut config = repair_config();
     config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
@@ -233,6 +417,16 @@ async fn given_cancelled_queued_superblock_write_when_resuming_should_finish_ins
         }),
         None,
     );
+    if late_commit {
+        let held = checksummed_segment_prepare(2, 0, 1, b"held");
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(held.into_frozen())
+            .await
+            .unwrap();
+    }
     receiver
         .queue_state_transfer_install(1, Vec::new(), &empty_install_wire(42).encode(), 0)
         .unwrap();
@@ -261,6 +455,9 @@ async fn given_cancelled_queued_superblock_write_when_resuming_should_finish_ins
     }
     assert!(receiver.inline_install_io_pending());
     assert_eq!(receiver.durable_offset_frontier.get(), 0);
+    if late_commit {
+        receiver.consensus().advance_commit_max(2);
+    }
     release.send(()).unwrap();
 
     assert!(matches!(
@@ -268,8 +465,24 @@ async fn given_cancelled_queued_superblock_write_when_resuming_should_finish_ins
         crate::PartitionIoStep::Progress
     ));
     assert_eq!(receiver.durable_offset_frontier.get(), 42);
-    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
-    assert_eq!(receiver.offset_frontier(), 42);
+    let result = Box::pin(finish_install_io(&mut receiver)).await;
+    if late_commit {
+        assert!(
+            matches!(
+                result,
+                Err(PartitionInstallError::OfferErasesHeldOps {
+                    commit_op: 1,
+                    held_max: 2
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(receiver.log.journal().inner.holds_op(2));
+        assert!(receiver.fatal().is_some());
+    } else {
+        result.unwrap();
+        assert_eq!(receiver.offset_frontier(), 42);
+    }
 }
 
 #[compio::test]
@@ -342,4 +555,26 @@ async fn given_cancelled_superblock_io_when_retrying_should_settle_the_write_bef
             assert_eq!(receiver.offset_frontier(), 41);
         }
     }
+}
+
+#[compio::test]
+async fn given_an_in_flight_convergence_unlink_when_install_is_cancelled_should_wait_before_restaging()
+ {
+    Box::pin(reinstall_after_held_unlink(
+        HeldUnlinkPhase::InstallConvergence {
+            keep_obstruction: false,
+        },
+    ))
+    .await;
+}
+
+#[compio::test]
+async fn given_cancelled_convergence_when_a_stale_offer_arrives_should_report_the_original_failure()
+{
+    Box::pin(reinstall_after_held_unlink(
+        HeldUnlinkPhase::InstallConvergence {
+            keep_obstruction: true,
+        },
+    ))
+    .await;
 }

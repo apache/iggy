@@ -212,7 +212,11 @@ where
     evicted_copies: Option<Box<EvictedCopies>>,
     /// The upload in flight: its attempt, and the scope whose end stops the
     /// job.
-    segment_upload: Option<(crate::SegmentUploadAttempt, iggy_object_store::TierScope)>,
+    segment_upload: Option<(
+        crate::SegmentUploadAttempt,
+        iggy_object_store::TierScope,
+        u64,
+    )>,
     /// Attempts started so far, so that no two share a number.
     segment_upload_attempts: u64,
     /// The offset after the last segment this primary stored, when uploads
@@ -978,17 +982,6 @@ enum SidecarCleanupTarget {
     Replaced(u64),
 }
 
-struct InlineRetentionIo {
-    job: futures::future::LocalBoxFuture<'static, crate::io::RetentionIoResult>,
-    kind: InlineRetentionKind,
-}
-
-#[derive(Clone, Copy)]
-enum InlineRetentionKind {
-    Log { invalidates_transfer: bool },
-    Sidecars,
-}
-
 impl PendingPartitionMaintenance {
     const IDLE: Self = Self {
         flush_through: None,
@@ -1013,17 +1006,18 @@ impl PendingPartitionMaintenance {
 
     fn is_idle(&self) -> bool {
         self.retention.is_none()
+            && self.eviction.is_none()
             && self.removing.is_none()
             && self.removing_sidecars.is_empty()
             && self.deferred_sidecars.is_empty()
             && self.install_removals.is_empty()
             && self.discarded_install_op_floor == 0
-            && self.is_idle_except_retention()
+            && self.is_idle_except_retention_and_eviction()
     }
 
     /// Destructured, so a new field fails to compile here instead of being
     /// freed while it still holds work.
-    const fn is_idle_except_retention(&self) -> bool {
+    const fn is_idle_except_retention_and_eviction(&self) -> bool {
         let Self {
             flush_through,
             flush_after_checkpoint,
@@ -1041,7 +1035,7 @@ impl PendingPartitionMaintenance {
             install_removals: _,
             discarded_install_op_floor: _,
             install_offset_origin,
-            eviction,
+            eviction: _,
             tiering,
         } = self;
         flush_through.is_none()
@@ -1052,7 +1046,6 @@ impl PendingPartitionMaintenance {
             && shutdown_drain.is_none()
             && checkpoint.is_none()
             && install_offset_origin.is_none()
-            && eviction.is_none()
             && tiering.is_none()
     }
 }
@@ -1061,29 +1054,14 @@ impl PendingPartitionMaintenance {
 /// an unboxed state sees [`PendingPartitionMaintenance::IDLE`], and the first
 /// write boxes it. [`Self::release_if_idle`] frees it again.
 #[derive(Default)]
-struct LazyMaintenance(Option<Box<ActivePartitionMaintenance>>);
-
-struct ActivePartitionMaintenance {
-    pending: PendingPartitionMaintenance,
-    // The local future is deliberately absent from the shared idle value.
-    inline_retention: Option<InlineRetentionIo>,
-}
+struct LazyMaintenance(Option<Box<PendingPartitionMaintenance>>);
 
 impl LazyMaintenance {
-    fn active(&mut self) -> &mut ActivePartitionMaintenance {
-        self.0.get_or_insert_with(|| {
-            Box::new(ActivePartitionMaintenance {
-                pending: PendingPartitionMaintenance::IDLE,
-                inline_retention: None,
-            })
-        })
-    }
-
     fn release_if_idle(&mut self) {
         if self
             .0
             .as_deref()
-            .is_some_and(|active| active.inline_retention.is_none() && active.pending.is_idle())
+            .is_some_and(PendingPartitionMaintenance::is_idle)
         {
             self.0 = None;
         }
@@ -1095,13 +1073,14 @@ impl Deref for LazyMaintenance {
 
     fn deref(&self) -> &PendingPartitionMaintenance {
         static IDLE: PendingPartitionMaintenance = PendingPartitionMaintenance::IDLE;
-        self.0.as_deref().map_or(&IDLE, |active| &active.pending)
+        self.0.as_deref().unwrap_or(&IDLE)
     }
 }
 
 impl DerefMut for LazyMaintenance {
     fn deref_mut(&mut self) -> &mut PendingPartitionMaintenance {
-        &mut self.active().pending
+        self.0
+            .get_or_insert_with(|| Box::new(PendingPartitionMaintenance::IDLE))
     }
 }
 

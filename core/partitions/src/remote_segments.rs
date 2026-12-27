@@ -22,10 +22,9 @@
 //! the shard's read cache when it has one (see [`ReadCache`]). The cache
 //! also holds the fresh objects the shard uploaded, until the long-term
 //! floors of their partitions pass them.
-//! The segment's sparse index is the local `.index` while one is usable, and
-//! otherwise the `.index` object, fetched once and kept on disk. The fetch
-//! runs in a task of its own (see [`IndexFetch`]), apart from the polls that
-//! wait for it.
+//! Without a usable local sparse index, a poll fetches the remote hint or
+//! rebuilds it from the log. The task (see [`IndexFetch`]) keeps the result
+//! on disk and runs independently of the polls waiting for it.
 //!
 //! The shard hands its partitions one [`RemoteSegments`] over the tier
 //! service, see [`ExecutorObjects`].
@@ -42,8 +41,8 @@ use futures::future::{self, Either, LocalBoxFuture, Shared};
 use futures::{Stream, StreamExt, stream};
 use iggy_object_store::{
     ErrorClass, KeyLayout, LongTermKey, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
-    ObjectStoreError, SegmentKey, SegmentObject, TierExecutor, TierJobClass, TierJobRequest,
-    TierScope,
+    ObjectStoreError, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor, TierJobClass,
+    TierJobRequest, TierScope,
 };
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::PollHistoryId;
@@ -64,8 +63,10 @@ use crate::remote_blocks::{
 };
 use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::SegmentRecord;
-use crate::segment_upload::{is_recorded_log, is_whole_index};
+use crate::segment_upload::{MAX_SPARSE_INDEX_BYTES, is_recorded_log, is_whole_index};
 use crate::state_transfer::STAGING_SUFFIX;
+
+mod rebuild_index;
 
 /// Bytes of an index object that one GET asks for: a whole number of entries,
 /// so every response can be checked on its own.
@@ -931,9 +932,10 @@ impl RemoteSegments {
         })
     }
 
-    /// The leading run of `segments` whose `.log` and `.index` the store holds
-    /// under `prefix` as their records describe. The run ends at the first
-    /// segment the store lacks, holds otherwise, or does not answer for in
+    /// The leading run of `segments` whose recorded log is readable under
+    /// `prefix`, including one whose hint a cold reader needs to rebuild.
+    /// The run ends at the first segment the store lacks, holds otherwise,
+    /// or does not answer for in
     /// [`STORED_SEGMENT_HEAD_TIMEOUT`].
     pub(crate) async fn stored_front(
         &self,
@@ -992,6 +994,11 @@ impl RemoteSegments {
                 }
                 "the store holds other objects than the record describes".to_owned()
             }
+            Some((Ok(log), Err(ObjectStoreError::NotFound { .. })))
+                if is_recorded_log(&log, record) =>
+            {
+                return true;
+            }
             Some((Err(error), _) | (_, Err(error))) => error.to_string(),
             None => "the store did not answer in time".to_owned(),
         };
@@ -1008,26 +1015,22 @@ impl RemoteSegments {
     /// Fetch the `.index` object next to the `.log` in `log` and put it at
     /// `index_path`, whole or not at all.
     ///
-    /// The object's own size says how long the index is. Every entry has to
-    /// sit inside the segment and none may step back, so an index that would
-    /// send a walk outside the segment's bytes is refused and nothing is
-    /// written.
+    /// For keys that can be reused at the same start, a missing or unbound
+    /// index is rebuilt from the canonical log. A bound index is fetched at
+    /// the etag checked with its binding and its entries must ascend inside
+    /// the segment.
     ///
     /// Nothing is kept either once `fetch` no longer stands for the segment
     /// the plan saw: the path then belongs to another segment or to nothing.
     pub(crate) async fn fetch_index(
         &self,
         log: &RemoteRange,
-        start_offset: u64,
         partition_dir: &str,
         index_path: &str,
         fetch: &IndexFetchTask,
     ) -> Result<(), DiskFault> {
-        let key = self.object_key(log, SegmentObject::Index);
         let staging = format!("{index_path}.fetch{STAGING_SUFFIX}");
-        let written = self
-            .stage_index(&key, log.len(), start_offset, &staging)
-            .await;
+        let written = self.stage_segment_index(log, fetch, &staging).await;
         let files = self.index_files();
         if written.is_err() {
             // Best effort: the staging sweeps remove what this leaves behind.
@@ -1064,45 +1067,93 @@ impl RemoteSegments {
         })
     }
 
+    async fn stage_segment_index(
+        &self,
+        log: &RemoteRange,
+        fetch: &IndexFetchTask,
+        staging: &str,
+    ) -> Result<(), DiskFault> {
+        if !fetch.may_publish() {
+            return Err(DiskFault::Retryable);
+        }
+        let index_key = self.object_key(log, SegmentObject::Index);
+        // Long-term keys already include both bounds and are retired separately.
+        if log.keyed_end_offset.is_some() {
+            return self
+                .stage_index(&index_key, log.len(), fetch, staging, None)
+                .await;
+        }
+
+        let log_key = self.object_key(log, SegmentObject::Log);
+        let heads = future::join(self.objects.head(&log_key), self.objects.head(&index_key));
+        let (object, hint) = self
+            .runtime()
+            .timeout(self.index_get_timeout, heads)
+            .await
+            .ok_or(DiskFault::Retryable)?;
+        if !fetch.may_publish() {
+            return Err(DiskFault::Retryable);
+        }
+        // Range-only readers can still recover an index from the log.
+        let object = match object {
+            Ok(object) if object.size == log.len() => object,
+            Ok(_) => return Err(DiskFault::Tiered),
+            Err(ObjectStoreError::Unsupported(_)) => {
+                return self.rebuild_index(log, fetch, staging, None).await;
+            }
+            Err(error) => return Err(fault(&log_key, &error)),
+        };
+        match hint {
+            Ok(hint) => {
+                // An old uploader may finish its index PUT after this start
+                // has been reused. Length and index etag do not identify its log.
+                if let Ok(segment) = SegmentMetadata::try_from(&object.metadata)
+                    && hint.size <= MAX_SPARSE_INDEX_BYTES
+                    && segment.size == object.size
+                    && segment.start_offset == fetch.start_offset
+                    && SegmentMetadata::try_from(&hint.metadata) == Ok(segment)
+                {
+                    let result = self
+                        .stage_index(
+                            &index_key,
+                            log.len(),
+                            fetch,
+                            staging,
+                            Some((hint.etag, hint.size)),
+                        )
+                        .await;
+                    if result != Err(DiskFault::TieredMissing) {
+                        return result;
+                    }
+                }
+            }
+            Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::Unsupported(_)) => {}
+            Err(error) => return Err(fault(&index_key, &error)),
+        }
+        self.rebuild_index(log, fetch, staging, Some((object.etag, object.size)))
+            .await
+    }
+
     async fn stage_index(
         &self,
         key: &str,
         segment_size: u64,
-        start_offset: u64,
+        fetch: &IndexFetchTask,
         staging: &str,
+        mut whole: Option<(String, u64)>,
     ) -> Result<(), DiskFault> {
         let mut file = self
             .index_files()
             .create(staging)
             .await
             .map_err(|error| local_fault(staging, &error))?;
-        let mut check = IndexCheck::new(start_offset, segment_size);
+        let mut check = IndexCheck::new(fetch.start_offset, segment_size);
         let mut at = 0;
-        let mut whole: Option<(String, u64)> = None;
         loop {
-            let get = self.objects.get_range(key, at..at + INDEX_FETCH_CHUNK);
             let object = self
-                .runtime()
-                .timeout(self.index_get_timeout, get)
-                .await
-                .ok_or_else(|| {
-                    warn!(
-                        target: "iggy.partitions.diag",
-                        plane = "partitions",
-                        key,
-                        at,
-                        "remote poll: the store did not answer a read of an index in time"
-                    );
-                    DiskFault::Retryable
-                })?
-                .map_err(|error| fault(key, &error))?;
-            let (etag, size) = whole.get_or_insert_with(|| (object.etag.clone(), object.size));
-            if *etag != object.etag || *size != object.size {
-                // Another uploader replaced the object between two GETs. The
-                // next poll fetches the new one whole.
-                return Err(DiskFault::Retryable);
-            }
-            let size = *size;
+                .index_range(fetch, key, at..at + INDEX_FETCH_CHUNK, &mut whole)
+                .await?;
+            let size = object.size;
             let expected = (size - at).min(INDEX_FETCH_CHUNK);
             if object.bytes.len() as u64 != expected || !check.accept(&object.bytes) {
                 error!(
@@ -1126,6 +1177,53 @@ impl RemoteSegments {
         file.sync()
             .await
             .map_err(|error| local_fault(staging, &error))
+    }
+
+    /// Read the next piece of an index fetch or rebuild from the same object version.
+    async fn index_range(
+        &self,
+        fetch: &IndexFetchTask,
+        key: &str,
+        range: Range<u64>,
+        whole: &mut Option<(String, u64)>,
+    ) -> Result<ObjectRange, DiskFault> {
+        if !fetch.may_publish() {
+            return Err(DiskFault::Retryable);
+        }
+        let start = range.start;
+        let result = self
+            .runtime()
+            .timeout(self.index_get_timeout, self.objects.get_range(key, range))
+            .await;
+        if !fetch.may_publish() {
+            return Err(DiskFault::Retryable);
+        }
+        let object = result
+            .ok_or_else(|| {
+                warn!(
+                    target: "iggy.partitions.diag",
+                    plane = "partitions",
+                    key,
+                    start,
+                    "remote poll: the store did not answer an index fetch in time"
+                );
+                DiskFault::Retryable
+            })?
+            .map_err(|error| {
+                // A HEAD or earlier GET covered this position. The object has since shrunk.
+                if matches!(error, ObjectStoreError::InvalidRange { .. })
+                    && whole.as_ref().is_some_and(|(_, size)| start < *size)
+                {
+                    DiskFault::Retryable
+                } else {
+                    fault(key, &error)
+                }
+            })?;
+        let (etag, size) = whole.get_or_insert_with(|| (object.etag.clone(), object.size));
+        if *etag != object.etag || *size != object.size {
+            return Err(DiskFault::Retryable);
+        }
+        Ok(object)
     }
 }
 
@@ -1289,6 +1387,9 @@ impl IndexFetches {
     pub(crate) fn retire_through(&self, end_offset: u64) {
         self.retired_through
             .set(self.retired_through.get().max(Some(end_offset)));
+        self.joinable
+            .borrow_mut()
+            .retain(|(start, _, _)| *start > end_offset);
     }
 
     /// Only a publisher can still touch the retired log's canonical index.
@@ -1535,7 +1636,7 @@ impl IndexFetch {
         runtime.spawn(
             async move {
                 let result = remote
-                    .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
+                    .fetch_index(&log, &partition_dir, &index_path, &task)
                     .await;
                 task.state.succeeded.set(result.is_ok());
                 // Teardown may go on as soon as the waiters hear of the end.
@@ -1646,7 +1747,7 @@ mod tests {
                 start_offset: START_OFFSET,
                 object: SegmentObject::Log,
             },
-            keyed_end_offset: None,
+            keyed_end_offset: Some(START_OFFSET + ENTRIES - 1),
             range: 0..SEGMENT_SIZE,
         }
     }
@@ -1666,7 +1767,7 @@ mod tests {
         let fence = IndexFetchFence::detached();
         let fetch = fence.begin(START_OFFSET).unwrap();
         let fetched = remote
-            .fetch_index(&log(), START_OFFSET, &partition_dir, &index_path, &fetch)
+            .fetch_index(&log(), &partition_dir, &index_path, &fetch)
             .await;
         let left = std::fs::read_dir(directory.path()).unwrap().count();
         let written = std::fs::read(&index_path).ok();
@@ -1709,8 +1810,7 @@ mod tests {
         let fence = fetches.fence();
         let fetch = fence.begin(START_OFFSET).unwrap();
         let log = log();
-        let mut fetching =
-            Box::pin(remote.fetch_index(&log, START_OFFSET, &partition_dir, &index_path, &fetch));
+        let mut fetching = Box::pin(remote.fetch_index(&log, &partition_dir, &index_path, &fetch));
 
         // The file is in place before the fetch learns that its rename ended,
         // which is where retention can find nothing to unlink and move on.
@@ -1998,7 +2098,7 @@ mod tests {
         let fence = IndexFetchFence::detached();
         let fetch = fence.begin(START_OFFSET).unwrap();
         let fetched = remote
-            .fetch_index(&log(), START_OFFSET, &partition_dir, &index_path, &fetch)
+            .fetch_index(&log(), &partition_dir, &index_path, &fetch)
             .await;
 
         assert_eq!(fetched, Err(DiskFault::Retryable));

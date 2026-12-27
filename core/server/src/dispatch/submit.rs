@@ -903,6 +903,7 @@ fn retention_truncate_request(
         topic_id: WireIdentifier::numeric(namespace.topic_id() as u32),
         partition_id: namespace.partition_id() as u32,
         up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(created_revision),
     })
 }

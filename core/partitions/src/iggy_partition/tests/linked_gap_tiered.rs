@@ -445,6 +445,7 @@ async fn given_a_removed_segment_below_a_gap_when_deletes_run_should_delete_its_
         pass(&mut partition, &deleter, later, committed).await,
         Some(ObjectDeleteWork::Delete {
             start_offsets: vec![100],
+            bound: committed,
         })
     );
 

@@ -129,7 +129,7 @@ pub(super) async fn truncated_owner(
         super::segment_uploads::seal_segments(&owner).await;
         owner.request_upload_segments(namespace());
         until(&owner, |owner| floor(owner) == Some(SEALED_SEGMENTS - 1)).await;
-        owner.request_truncate_partition(namespace(), TRUNCATED_UP_TO);
+        owner.request_truncate_partition(namespace(), staged_revision(&owner), TRUNCATED_UP_TO);
         until(&owner, |owner| {
             let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
             partition.log.segments()[0].start_offset == TRUNCATED_UP_TO + 1
@@ -212,6 +212,7 @@ pub(super) fn sweep() -> ObjectDeleteWork {
 fn delete_of(start_offsets: &[u64]) -> ObjectDeleteWork {
     ObjectDeleteWork::Delete {
         start_offsets: start_offsets.to_vec(),
+        bound: TRUNCATED_UP_TO,
     }
 }
 

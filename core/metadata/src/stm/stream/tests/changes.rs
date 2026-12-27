@@ -198,6 +198,7 @@ fn given_partition_commits_when_reading_changes_should_list_each_partition_at_it
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: 10,
+        delete_first_offset: false,
         expected_history: Some(created),
     };
     // The second truncate leaves the watermark where it is and records too.
@@ -290,6 +291,7 @@ fn given_a_geo_and_a_normal_topic_when_their_partitions_change_should_mark_only_
             topic_id: WireIdentifier::numeric(topic_id),
             partition_id: 0,
             up_to_offset: 10,
+            delete_first_offset: false,
             expected_history: None,
         };
         let apply = StateHandler::apply(&truncate, &mut inner, IggyTimestamp::now());

@@ -39,6 +39,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 #[cfg(unix)]
+mod cancelled_retention;
+#[cfg(unix)]
 mod install_retry_frontier;
 #[cfg(unix)]
 mod retention_sidecars;
@@ -1538,7 +1540,7 @@ async fn given_a_cancelled_destructive_install_when_retry_staging_fails_should_c
 #[derive(Clone, Copy)]
 enum HeldUnlinkPhase {
     LiveInstall { reject_retry: bool },
-    InstallConvergence,
+    InstallConvergence { keep_obstruction: bool },
     RetentionLog,
     RetentionSidecarRetry,
     RetentionTrim,
@@ -1907,9 +1909,9 @@ async fn given_failed_convergence_when_a_retry_erases_an_acked_op_should_refuse_
         "{result:?}"
     );
     assert!(receiver.transition.is_none());
-    assert!(!receiver.log.journal().inner.holds_op(2));
+    assert!(receiver.log.journal().inner.repair_entry(2).is_some());
     assert_eq!(receiver.consensus.commit_min(), 1);
-    assert_eq!(receiver.discarded_install_op_floor(), 2);
+    assert_eq!(receiver.discarded_install_op_floor(), 0);
     std::fs::remove_dir(&log).unwrap();
 
     let bytes = offered_segment_bytes(&older);
@@ -2057,37 +2059,6 @@ async fn cancel_after_offset_unlink(
 }
 
 #[cfg(unix)]
-#[compio::test]
-async fn given_an_in_flight_convergence_unlink_when_install_is_cancelled_should_wait_before_restaging()
- {
-    Box::pin(reinstall_after_held_unlink(
-        HeldUnlinkPhase::InstallConvergence,
-    ))
-    .await;
-}
-
-#[cfg(unix)]
-#[compio::test]
-async fn given_a_cancelled_inline_retention_log_unlink_when_install_reuses_its_name_should_wait() {
-    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::RetentionLog)).await;
-}
-
-#[cfg(unix)]
-#[compio::test]
-async fn given_a_cancelled_inline_sidecar_unlink_when_install_reuses_its_name_should_wait() {
-    Box::pin(reinstall_after_held_unlink(
-        HeldUnlinkPhase::RetentionSidecarRetry,
-    ))
-    .await;
-}
-
-#[cfg(unix)]
-#[compio::test]
-async fn given_a_cancelled_inline_trim_settlement_when_install_reuses_its_name_should_wait() {
-    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::RetentionTrim)).await;
-}
-
-#[cfg(unix)]
 async fn stage_held_unlink_offer<B: MessageBus>(
     receiver: &mut IggyPartition<B>,
     offer: &crate::state_transfer::PartitionStateTransferOffer,
@@ -2142,7 +2113,7 @@ async fn reach_held_unlink(
     through: u64,
 ) {
     match phase {
-        HeldUnlinkPhase::LiveInstall { .. } | HeldUnlinkPhase::InstallConvergence => {
+        HeldUnlinkPhase::LiveInstall { .. } | HeldUnlinkPhase::InstallConvergence { .. } => {
             receiver
                 .install_state_transfer(config, offer.commit_op, staged, &offer.offsets.1)
                 .await
@@ -2222,12 +2193,11 @@ async fn reject_invalid_retry(
 }
 
 #[cfg(unix)]
-async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
-    let converging = matches!(phase, HeldUnlinkPhase::InstallConvergence);
-    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
-    let (_origin, offer) = Box::pin(offer_of(&batches)).await;
-    let root = tempfile::tempdir().unwrap();
-    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+async fn held_unlink_receiver(
+    root: &Path,
+    phase: HeldUnlinkPhase,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root)).await;
     if matches!(phase, HeldUnlinkPhase::RetentionTrim) {
         Box::pin(receiver.open_segment_chain(super::segment_chain::PREFIX))
             .await
@@ -2240,6 +2210,29 @@ async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
     ))
     .await;
     receiver.io_notifier.borrow_mut().take();
+    (config, receiver)
+}
+
+#[cfg(unix)]
+async fn assert_failed_convergence(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) {
+    let result = Box::pin(receiver.install_state_transfer(config, 0, Vec::new(), &[])).await;
+    assert!(
+        matches!(result, Err(PartitionInstallError::ConvergeFailed { .. })),
+        "{result:?}"
+    );
+    assert!(!receiver.log.has_segments());
+}
+
+#[cfg(unix)]
+async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
+    let converging = matches!(phase, HeldUnlinkPhase::InstallConvergence { .. });
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let (_origin, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(held_unlink_receiver(root.path(), phase)).await;
     let expected = offered_segment_bytes(&offer);
     let staged = stage_held_unlink_offer(&mut receiver, &offer, &expected).await;
     if matches!(phase, HeldUnlinkPhase::LiveInstall { .. }) {
@@ -2289,6 +2282,18 @@ async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
         rejected,
         Err(PartitionInstallError::SwapIo { .. })
     ));
+
+    if matches!(
+        phase,
+        HeldUnlinkPhase::InstallConvergence {
+            keep_obstruction: true
+        }
+    ) {
+        release.send(()).unwrap();
+        finished.await.unwrap();
+        Box::pin(assert_failed_convergence(&mut receiver, &config)).await;
+        return;
+    }
 
     if converging {
         std::fs::remove_dir(&log).unwrap();

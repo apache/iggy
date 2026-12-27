@@ -296,7 +296,10 @@ fn given_failed_puts_when_reading_directory_should_find_no_scratch_files() {
         ));
     });
 
-    assert_eq!(names(&directory.path().join("a")), ["kept"]);
+    assert_eq!(
+        names(&directory.path().join("a")),
+        [".iggy-mutations.lock", "kept"]
+    );
 }
 
 #[test]
@@ -367,7 +370,7 @@ fn given_runtime_dropped_with_put_in_flight_when_calling_again_should_remove_scr
 }
 
 #[test]
-fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
+fn given_overwrites_and_deletes_when_done_should_leave_only_the_directory_lock() {
     let (directory, store) = store();
     shard_runtime().block_on(async {
         put(&store, "a/object", b"first").await;
@@ -377,7 +380,7 @@ fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
         assert!(deleted.is_ok(), "{deleted:?}");
     });
 
-    assert_eq!(names(&directory.path().join("a")), Vec::<String>::new());
+    assert_eq!(names(&directory.path().join("a")), [".iggy-mutations.lock"]);
 }
 
 #[test]
@@ -435,7 +438,10 @@ fn given_file_without_header_when_calling_should_refuse_it_and_list_it() {
         assert!(deleted.expect("delete").is_complete());
     });
 
-    assert_eq!(names(&directory.path().join("a")), ["object"]);
+    assert_eq!(
+        names(&directory.path().join("a")),
+        [".iggy-mutations.lock", "object"]
+    );
 }
 
 #[test]
@@ -696,8 +702,11 @@ fn given_key_clashing_with_another_when_calling_should_refuse_or_find_nothing() 
         assert_eq!(list_keys(&store, "", 1000).await, ["a", "c/d"]);
     });
 
-    assert_eq!(names(directory.path()), ["a", "c"]);
-    assert_eq!(names(&directory.path().join("c")), ["d"]);
+    assert_eq!(names(directory.path()), [".iggy-mutations.lock", "a", "c"]);
+    assert_eq!(
+        names(&directory.path().join("c")),
+        [".iggy-mutations.lock", "d"]
+    );
 }
 
 /// A continuation inside one directory must skip the directories before it
@@ -799,6 +808,7 @@ fn given_stale_scratch_file_when_listing_should_remove_only_it() {
         [
             format!(".fresh.{etag}"),
             ".hidden".to_owned(),
+            ".iggy-mutations.lock".to_owned(),
             "object".to_owned()
         ]
     );
@@ -818,7 +828,14 @@ fn given_stale_scratch_file_when_a_foreign_store_lists_should_keep_it() {
     let listed = shard_runtime().block_on(list_keys(&foreign, "a/", 1000));
 
     assert_eq!(listed, ["a/object"]);
-    assert_eq!(names(&parent), [scratch, "object".to_owned()]);
+    assert_eq!(
+        names(&parent),
+        [
+            ".iggy-mutations.lock".to_owned(),
+            scratch,
+            "object".to_owned()
+        ]
+    );
 }
 
 #[cfg(unix)]

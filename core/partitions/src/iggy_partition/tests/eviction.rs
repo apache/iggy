@@ -160,9 +160,12 @@ async fn given_a_trimmed_log_still_on_disk_when_evicting_the_next_segment_should
     let _recovered = Box::pin(reboot(&config)).await;
     let clock = partition.consensus.tick_clock();
     let deadline = partition.retention_retry_deadline().unwrap();
+    assert!(deadline > clock.now());
     while clock.now() < deadline {
+        assert!(!partition.needs_io_retry());
         clock.advance();
     }
+    assert!(partition.needs_io_retry());
     Box::pin(settle_partition_io(&mut partition, &config)).await;
     assert!(!Path::new(&first).exists());
     assert!(!Path::new(&next).exists());

@@ -3412,6 +3412,7 @@ pub fn build_truncate_partition_client_message_with_identifiers(
             topic_id,
             partition_id,
             up_to_offset,
+            delete_first_offset: false,
             expected_history: None,
         },
     )

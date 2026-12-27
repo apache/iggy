@@ -19,14 +19,17 @@
 use super::SegmentEviction;
 use super::link_hold::held_retention;
 use super::{
-    CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, InlineRetentionIo,
-    InlineRetentionKind, LinkHoldCap, LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup,
-    PendingTiering, RETENTION_SIDECAR_OVERFLOW_MAX, RETENTION_SIDECAR_RETRIES_MAX,
-    SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval, SidecarCleanupTarget, leading_expired_end,
-    leading_oversized_end, peek_operation, retention_end, settle_cleaned_segment,
+    CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
+    LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup, PendingTiering,
+    RETENTION_SIDECAR_OVERFLOW_MAX, RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS,
+    SegmentRemoval, SidecarCleanupTarget, leading_expired_end, leading_oversized_end,
+    peek_operation, retention_end, settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
-use crate::io::{PartitionIoContinuation, PartitionIoJob, RetentionIoJob, RetentionIoResult};
+use crate::io::{
+    InlineIoKind, InlineRetentionKind, PartitionIoContinuation, PartitionIoJob, PartitionIoResult,
+    RetentionIoJob, RetentionIoResult,
+};
 use crate::segment::{Segment, SegmentLocation};
 use crate::state_transfer::InstallSidecarSweep;
 use iggy_binary_protocol::{Operation, PrepareHeader};
@@ -808,6 +811,9 @@ where
         let mut sidecar_turn = true;
         let mut log_blocked = false;
         for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
+            if self.io_active.is_retiring() {
+                break;
+            }
             if !self.inline_retention_io_pending() {
                 let (job, kind) = if sidecar_turn
                     && self.retention_sidecars_due()
@@ -835,12 +841,8 @@ where
                 };
                 self.start_inline_retention_io(job, kind);
             }
-            let sidecar_retry = self
-                .maintenance
-                .0
-                .as_ref()
-                .and_then(|active| active.inline_retention.as_ref())
-                .is_some_and(|job| matches!(job.kind, InlineRetentionKind::Sidecars));
+            let sidecar_retry = self.io_active.inline_kind()
+                == Some(InlineIoKind::Retention(InlineRetentionKind::Sidecars));
             sidecar_turn &= !sidecar_retry;
             match self.settle_inline_retention_io().await {
                 Ok(Some(cleanup)) => {
@@ -1124,6 +1126,9 @@ where
         // An inline cleanup can still own a name after its caller is
         // cancelled. Await it before a writer can plant a new segment.
         let _: Option<SegmentRemoval> = self.settle_inline_retention_io().await?;
+        if self.io_active.is_retiring() {
+            return Err(IggyError::TransientNotAccepted);
+        }
         if self.retention_trim_pending() {
             let job = self
                 .capture_segment_removal()
@@ -1140,34 +1145,34 @@ where
     }
 
     pub(crate) fn inline_retention_io_pending(&self) -> bool {
-        self.maintenance
-            .0
-            .as_deref()
-            .is_some_and(|active| active.inline_retention.is_some())
+        matches!(
+            self.io_active.inline_kind(),
+            Some(InlineIoKind::Retention(_))
+        )
     }
 
-    fn start_inline_retention_io(&mut self, job: RetentionIoJob, kind: InlineRetentionKind) {
-        debug_assert!(!self.inline_retention_io_pending());
-        self.maintenance.active().inline_retention = Some(InlineRetentionIo {
-            job: Box::pin(job.execute()),
-            kind,
-        });
+    fn start_inline_retention_io(&self, job: RetentionIoJob, kind: InlineRetentionKind) {
+        self.io_active.start_inline(
+            InlineIoKind::Retention(kind),
+            Box::pin(async move { PartitionIoResult::Retention(job.execute().await) }),
+        );
     }
 
     pub(crate) async fn settle_inline_retention_io(
         &mut self,
     ) -> Result<Option<SegmentRemoval>, IggyError> {
-        let Some(active) = self.maintenance.0.as_deref_mut() else {
+        let Some(InlineIoKind::Retention(kind)) = self.io_active.inline_kind() else {
             return Ok(None);
         };
-        let Some(inline) = active.inline_retention.as_mut() else {
+        let Some(result) = self.io_active.settle_inline().await else {
             return Ok(None);
         };
-        // Keep the submitted syscall on the partition until acceptance. A
-        // cancelled waiter must not leave it racing a replacement of its paths.
-        let result = inline.job.as_mut().await;
-        let kind = inline.kind;
-        active.inline_retention = None;
+        if self.io_active.is_retiring() {
+            return Ok(None);
+        }
+        let PartitionIoResult::Retention(result) = result else {
+            unreachable!("a retention job returns its trim and cleanup result");
+        };
         let outcome = match kind {
             InlineRetentionKind::Log {
                 invalidates_transfer,
@@ -1331,12 +1336,11 @@ where
                 });
             }
         }
-        if let Some(active) = self.maintenance.0.as_deref_mut() {
-            for cleanup in active
-                .pending
+        if let Some(pending) = self.maintenance.0.as_deref_mut() {
+            for cleanup in pending
                 .removing_sidecars
                 .iter_mut()
-                .chain(&mut active.pending.deferred_sidecars)
+                .chain(&mut pending.deferred_sidecars)
             {
                 if let SidecarCleanupTarget::Retired(segment) = &cleanup.target {
                     cleanup.target = SidecarCleanupTarget::Replaced(segment.start_offset);
@@ -1363,10 +1367,9 @@ where
     }
 
     pub(crate) fn accept_install_sidecar_sweep(&mut self, swept: &InstallSidecarSweep) {
-        let Some(active) = self.maintenance.0.as_deref_mut() else {
+        let Some(pending) = self.maintenance.0.as_deref_mut() else {
             return;
         };
-        let pending = &mut active.pending;
         let keep = |cleanup: &PendingSidecarCleanup| match cleanup.target {
             SidecarCleanupTarget::Retired(_) => true,
             SidecarCleanupTarget::Replaced(start) => swept.needs_retry(start),
@@ -1542,14 +1545,9 @@ where
         floor: u64,
         envelope: LocalEnvelope,
     ) -> SegmentEviction {
-        let Some(through) = self.eviction_end(now, floor, envelope) else {
+        let Some(through) = self.queue_eviction(now, floor, envelope) else {
             return SegmentEviction::default();
         };
-        self.maintenance.eviction = Some(
-            self.maintenance
-                .eviction
-                .map_or(through, |previous| previous.max(through)),
-        );
         if self.has_io_dispatcher() || self.history_is_busy() {
             self.notify_io();
             return SegmentEviction::default();
@@ -1576,14 +1574,24 @@ where
         eviction
     }
 
-    /// The end offset of the last segment the pass may evict, judged by the
-    /// rules that do not move while it runs.
-    pub(super) fn eviction_end(
-        &self,
+    /// Replace the queued cutoff: a wider envelope may now keep previously eligible logs.
+    pub(super) fn queue_eviction(
+        &mut self,
         now: IggyTimestamp,
         floor: u64,
         envelope: LocalEnvelope,
     ) -> Option<u64> {
+        let through = self.eviction_end(now, floor, envelope);
+        if self.maintenance.eviction != through {
+            self.maintenance.eviction = through;
+            self.maintenance.release_if_idle();
+        }
+        through
+    }
+
+    /// The end offset of the last segment the pass may evict, judged by the
+    /// rules that do not move while it runs.
+    fn eviction_end(&self, now: IggyTimestamp, floor: u64, envelope: LocalEnvelope) -> Option<u64> {
         let chain = self.segment_chain.as_ref()?;
         let sealed = self.log.segments().split_last()?.1;
         let mut local: u64 = sealed

@@ -285,13 +285,12 @@ where
         self.reads.get_range_if(key, range, wanted)
     }
 
-    /// No poll asks for it, so the node sends it only while it runs jobs on
-    /// the peer.
+    /// A poll checks the binding of a cold index under the same gate as its GETs.
     fn head<'a>(
         &'a self,
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
-        if let Some(unread) = unread(&self.origin, &self.status, false) {
+        if let Some(unread) = unread(&self.origin, &self.status, self.polls) {
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.head(key)
@@ -1930,7 +1929,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(polled.bytes.as_ref(), b"bytes");
-        assert_eq!(calls.all().len(), 1);
+        let head = peer
+            .objects(TierJobClass::DemandFetch)
+            .head(&key)
+            .await
+            .unwrap();
+        assert_eq!(head.etag, polled.etag);
+        assert_eq!(calls.all().len(), 2);
     }
 
     #[test]

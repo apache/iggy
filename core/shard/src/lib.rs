@@ -476,7 +476,7 @@ pub enum MetadataSubmit {
         /// resolves the query.
         minimum_metadata_op: u64,
         /// Gets the offset below which sealed segments go, or the refusal.
-        reply: Sender<Result<u64, IggyError>>,
+        reply: Sender<Result<Option<u64>, IggyError>>,
     },
     /// A `SegmentDelete` query that another node sent. Shard 0 resolves it and
     /// answers that node.
@@ -1744,6 +1744,8 @@ pub enum LifecycleFrame {
     TruncatePartition {
         /// The partition to truncate.
         namespace: IggyNamespace,
+        /// The incarnation whose metadata committed the watermark.
+        created_revision: u64,
         /// The committed watermark.
         up_to_offset: u64,
     },

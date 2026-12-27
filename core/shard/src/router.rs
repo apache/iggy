@@ -1626,8 +1626,12 @@ where
             }
             LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
-            } => self.on_truncate_partition(namespace, up_to_offset).await,
+            } => {
+                self.on_truncate_partition(namespace, created_revision, up_to_offset)
+                    .await;
+            }
         }
     }
 
@@ -1957,8 +1961,12 @@ where
         self.on_verify_segments(namespace, created_revision, now);
     }
 
-    async fn on_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64)
-    where
+    async fn on_truncate_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        up_to_offset: u64,
+    ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
@@ -1968,7 +1976,9 @@ where
         // Pump-side enforcement of a committed delete watermark. The
         // committed offset is identical on every replica, so the local
         // deletion converges; idempotent if already trimmed past it.
-        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
+            && partition.created_revision() == created_revision
+        {
             let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
             if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
