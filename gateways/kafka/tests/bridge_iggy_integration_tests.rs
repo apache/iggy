@@ -40,6 +40,7 @@ use std::time::Duration;
 use iggy::prelude::{
     ClusterMetadata, ClusterNode, ClusterNodeRole, ClusterNodeStatus, Identifier, IggyError,
     IggyMessage, MessageClient, Partitioning, StreamClient, TopicClient, TransportEndpoints,
+    UserClient, UserCreateOptions, UserStatus,
 };
 use secrecy::SecretString;
 use serial_test::serial;
@@ -49,7 +50,9 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use iggy_gateway_kafka::auth::{IggyAuthenticator, SaslAuthenticator};
+use iggy_gateway_kafka::auth::{
+    AuthError, AuthenticatedPrincipal, IggyAuthenticator, SaslAuthenticator,
+};
 use iggy_gateway_kafka::bridge::{
     BridgeError, DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridge,
     IggyBridgeConfig, IggyTls, KnownNodes, OffsetCalls, OffsetWrite, PartitionBatch,
@@ -1220,19 +1223,27 @@ async fn list_kafka_topics_lists_an_override_target_in_a_non_default_stream_alon
 
 /// A roster of one node: the server at `address`.
 fn roster_at(address: &str) -> ClusterMetadata {
-    let socket: SocketAddr = address
-        .parse()
-        .expect("the test server listens on an IP address");
-    ClusterMetadata {
-        name: "iggy-cluster".to_string(),
-        nodes: vec![ClusterNode {
-            replica_id: 0,
-            name: "iggy-node-0".to_string(),
+    roster_of(&[(address, ClusterNodeRole::Leader)])
+}
+
+/// A roster of the servers at the addresses in `nodes`, each with its role.
+fn roster_of(nodes: &[(&str, ClusterNodeRole)]) -> ClusterMetadata {
+    let nodes = (0..).zip(nodes).map(|(replica_id, (address, role))| {
+        let socket: SocketAddr = address
+            .parse()
+            .expect("the test server listens on an IP address");
+        ClusterNode {
+            replica_id,
+            name: format!("iggy-node-{replica_id}"),
             ip: socket.ip().to_string(),
             endpoints: TransportEndpoints::new(socket.port(), 0, 0, 0),
-            role: ClusterNodeRole::Leader,
+            role: *role,
             status: ClusterNodeStatus::Healthy,
-        }],
+        }
+    });
+    ClusterMetadata {
+        name: "iggy-cluster".to_string(),
+        nodes: nodes.collect(),
     }
 }
 
@@ -1327,4 +1338,139 @@ async fn given_a_stopped_configured_node_when_checking_a_login_should_verify_it_
         .await
         .expect("the login is verified on the next known node");
     assert_eq!(principal.username, root.username);
+}
+
+/// What the credential check says about a login of `alice` with `password`. It dials the first of
+/// `nodes` first, and knows them all from the last roster.
+async fn check_alice(
+    nodes: &[(&str, ClusterNodeRole)],
+    password: &str,
+) -> Result<AuthenticatedPrincipal, AuthError> {
+    let known = KnownNodes::default();
+    known.learn(&roster_of(nodes));
+    let slots = Semaphore::new(1);
+    IggyAuthenticator::new(nodes[0].0.to_string())
+        .with_nodes(known)
+        .authenticate(
+            &PlainCredentials {
+                username: "alice".to_string(),
+                password: SecretString::from(password.to_string()),
+            },
+            slots.acquire().await.expect("an open semaphore"),
+        )
+        .await
+}
+
+/// The roles of two nodes. The first node is a backup, or it was the metadata primary when the
+/// bridge read the roster.
+const ROLES: [(ClusterNodeRole, ClusterNodeRole); 2] = [
+    (ClusterNodeRole::Follower, ClusterNodeRole::Leader),
+    (ClusterNodeRole::Leader, ClusterNodeRole::Follower),
+];
+
+/// A node that is behind the others refuses the login of a user that it does not know yet. The
+/// next node knows the user, so the login succeeds there. Both refuse a wrong password.
+#[tokio::test]
+#[serial]
+async fn given_a_node_that_is_behind_when_it_refuses_a_login_should_ask_another_node() {
+    let behind_dir = tempfile::tempdir().expect("tempdir");
+    let behind = TestServer::spawn(behind_dir.path()).await;
+    let ahead_dir = tempfile::tempdir().expect("tempdir");
+    let ahead = TestServer::spawn(ahead_dir.path()).await;
+    raw_client(&ahead)
+        .await
+        .create_user(
+            "alice",
+            "alice-password",
+            UserStatus::Active,
+            None,
+            &UserCreateOptions::default(),
+        )
+        .await
+        .expect("create the user on one node only");
+    let behind_at = behind.test_config().address;
+    let ahead_at = ahead.test_config().address;
+
+    for (behind_role, ahead_role) in ROLES {
+        let nodes = [
+            (behind_at.as_str(), behind_role),
+            (ahead_at.as_str(), ahead_role),
+        ];
+        let principal = check_alice(&nodes, "alice-password")
+            .await
+            .unwrap_or_else(|error| panic!("{behind_role:?} is behind: {error:?}"));
+        assert_eq!(principal.username, "alice");
+        assert!(principal.permissions_known);
+
+        let refused = check_alice(&nodes, "wrong-password").await;
+        assert!(
+            matches!(refused, Err(AuthError::Rejected)),
+            "both nodes refuse a wrong password: {refused:?}"
+        );
+    }
+}
+
+/// While no second node answers, the first one can be behind, so the client must try again.
+#[tokio::test]
+#[serial]
+async fn given_no_second_node_in_reach_when_a_node_refuses_a_login_should_not_reject_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let live_at = server.test_config().address;
+    let stopped = PortGuard::acquire();
+    let stopped_at = format!("127.0.0.1:{}", stopped.port);
+
+    for (live_role, stopped_role) in ROLES {
+        let nodes = [
+            (live_at.as_str(), live_role),
+            (stopped_at.as_str(), stopped_role),
+        ];
+        let checked = check_alice(&nodes, "alice-password").await;
+        assert!(
+            matches!(checked, Err(AuthError::Unconfirmed)),
+            "{live_role:?} refused, and no other node answers: {checked:?}"
+        );
+    }
+}
+
+/// With an external authentication service, only the metadata primary checks a user that Iggy does
+/// not know. Every other node asks the client to try again, so the refusal of the primary counts.
+#[tokio::test]
+#[serial]
+async fn given_a_second_node_that_cannot_tell_when_the_primary_refuses_a_login_should_reject_it() {
+    let refusing_dir = tempfile::tempdir().expect("tempdir");
+    let refusing = TestServer::spawn(refusing_dir.path()).await;
+    let refusing_at = refusing.test_config().address;
+    // A node whose service is down asks the client to try again too.
+    let service = PortGuard::acquire();
+    let service_url = format!("http://127.0.0.1:{}/verify", service.port);
+    let unsure_dir = tempfile::tempdir().expect("tempdir");
+    let unsure = TestServer::spawn_with_env(
+        unsure_dir.path(),
+        &[
+            ("IGGY_EXTERNAL_AUTH_ENABLED", "true"),
+            ("IGGY_EXTERNAL_AUTH_URL", &service_url),
+        ],
+    )
+    .await;
+    let unsure_at = unsure.test_config().address;
+
+    for (refusing_role, unsure_role) in ROLES {
+        let nodes = [
+            (refusing_at.as_str(), refusing_role),
+            (unsure_at.as_str(), unsure_role),
+        ];
+        let checked = check_alice(&nodes, "alice-password").await;
+        if refusing_role == ClusterNodeRole::Leader {
+            assert!(
+                matches!(checked, Err(AuthError::Rejected)),
+                "the primary refused: {checked:?}"
+            );
+        } else {
+            assert!(
+                matches!(checked, Err(AuthError::Unconfirmed)),
+                "a backup refused, and the primary cannot tell: {checked:?}"
+            );
+        }
+    }
 }

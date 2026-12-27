@@ -1864,6 +1864,7 @@ async fn resolve_certificate_principal(
             ));
         }
         Ok(Err(AuthError::Unavailable)) => Unchecked::IggyUnreachable,
+        Ok(Err(AuthError::Unconfirmed)) => Unchecked::Unconfirmed,
         Err(unchecked) => unchecked,
     };
     Err(Disconnect::with_detail(
@@ -1920,7 +1921,7 @@ enum TokenCheck {
     Accepted(AuthenticatedPrincipal),
     /// The token is malformed, or Iggy rejected its credentials.
     Rejected,
-    /// Nothing says that the credentials are wrong.
+    /// Nothing proves that the credentials are wrong.
     Dropped(Unchecked),
 }
 
@@ -1933,6 +1934,8 @@ enum Unchecked {
     NoSlot,
     /// The check did not end within `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS`.
     TimedOut,
+    /// One node rejected the credentials, and no second node confirmed it.
+    Unconfirmed,
     IggyUnreachable,
     Shutdown,
 }
@@ -1946,6 +1949,9 @@ impl Unchecked {
                  IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS"
             }
             Self::TimedOut => "the check did not end within IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS",
+            Self::Unconfirmed => {
+                "one Iggy node rejected the credentials, and no second node confirmed it"
+            }
             Self::IggyUnreachable => "Iggy is unreachable",
             Self::Shutdown => "the gateway shuts down",
         }
@@ -1958,7 +1964,11 @@ impl Unchecked {
                 cause: CloseCause::Shutdown,
                 reason: None,
             },
-            Self::Throttled | Self::NoSlot | Self::TimedOut | Self::IggyUnreachable => Closing {
+            Self::Throttled
+            | Self::NoSlot
+            | Self::TimedOut
+            | Self::Unconfirmed
+            | Self::IggyUnreachable => Closing {
                 cause: CloseCause::AuthenticationDropped,
                 reason: Some(self.reason()),
             },
@@ -2012,6 +2022,11 @@ async fn verify_plain(ctx: &ConnectionContext<'_>, auth_bytes: &[u8]) -> TokenCh
             debug!(%peer, "SASL authentication rejected");
             ctx.failed_logins.record_rejection(peer.ip());
             TokenCheck::Rejected
+        }
+        Err(AuthError::Unconfirmed) => {
+            debug!(%peer, "one Iggy node rejected SASL authentication, and no other confirmed it");
+            ctx.failed_logins.record_rejection(peer.ip());
+            TokenCheck::Dropped(Unchecked::Unconfirmed)
         }
         Err(AuthError::Unavailable) => TokenCheck::Dropped(Unchecked::IggyUnreachable),
     }
@@ -2606,6 +2621,7 @@ mod tests {
             Unchecked::Throttled,
             Unchecked::NoSlot,
             Unchecked::TimedOut,
+            Unchecked::Unconfirmed,
             Unchecked::IggyUnreachable,
         ] {
             let disconnect = Disconnect::from(unchecked.closing());

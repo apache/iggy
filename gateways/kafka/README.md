@@ -706,7 +706,9 @@ Four things to know before switching it on:
 - **The first connection of a user costs a login**, meaning one password hash on an Iggy shard
   thread and one replicated registration. The check then signs out, so its Iggy session ends at
   once. Without the sign out, Iggy keeps the session for 36 s, and a full session table refuses new
-  logins. A later connection with the same username and password reuses that login, for
+  logins. In a cluster, a wrong password costs a hash on two nodes: a node that is behind can refuse
+  a new user or password, so the gateway asks a second node before it refuses the login. A later
+  connection with the same username and password reuses that login, for
   `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` at most. It does so only while the bridge reads Iggy's
   metadata change log and the log shows no change of the user. The presented password must match the
   Argon2id hash that the cache keeps, so a different password goes to Iggy. Without the log, every

@@ -86,7 +86,8 @@ That is a larger security surface than the one it removes.
 A Kafka principal is the SASL `authcid`. The gateway verifies the presented credentials by logging into
 Iggy with them. The gateway reaches Iggy over the binary TCP transport only, so there is no way to check a
 password without a full session. One verification costs one Argon2 verify on an Iggy shard thread, one
-replicated `Register` and one replicated `Logout`.
+replicated `Register` and one replicated `Logout`. A login that Iggy refuses costs a second Argon2 verify,
+on another node of the cluster, see [Error mapping](#error-mapping).
 
 With a verification on every connection, the login rate follows the connection rate. A Kafka client opens
 several connections to each broker, and it opens new ones after a timeout. In one deployment, about 100
@@ -164,7 +165,8 @@ gateway, at most 4 dials run at once. Each dial keeps its place for 50 ms at lea
 stops waiting. So at most 80 dials start in a second. The bridge's clients sign in at their first call. At
 the start of the traffic, those calls come together. Iggy can see more sign-ins than the gate starts:
 
-- One dial can try several nodes, one after the other, until one answers.
+- One dial can try several nodes, one after the other, until one answers. The credential check asks a second
+  node when the first one refuses.
 - The SDK sends a sign-in again inside its dial when Iggy refused it for a transient reason, such as a full
   prepare queue. Before each attempt, it waits a random time between zero and a ceiling. The ceiling starts
   at 50 ms and doubles with each attempt, up to 1 s. So an attempt can follow the one before at once. Each
@@ -267,6 +269,24 @@ condition turns a blip into a permanent failure for credentials that were always
 a transport failure, which is retriable, and still says nothing about whether the account exists. Iggy's login path already runs a dummy hash for unknown users to avoid a user-enumeration oracle,
 so the gateway must not reintroduce one by distinguishing unknown user from wrong password in the message
 or by returning early.
+
+In a cluster, one refusal is not enough for a 58. A node that is behind the others does not know a new user
+or a new password yet, and it refuses that login like a wrong password. So the credential check asks a second
+node, which has 2 s to answer. The second node is the metadata primary, which knows every user. If the
+primary itself refused, the second node is another one: the bridge reads the roster once a minute, so the
+primary of the last roster can be a node that lost this role and is now behind.
+
+| The second node | Answer to the client |
+| --------------- | -------------------- |
+| accepts the login | the login succeeds |
+| refuses the login too | 58 |
+| does not answer | the connection closes without a body |
+| cannot tell | 58 if the metadata primary refused the login, or else the connection closes without a body |
+
+A node cannot tell when Iggy uses an external authentication service, because only the metadata primary asks
+that service about a user that Iggy does not know. In a cluster of one node, the first refusal decides. The
+limit for failed logins of an address comes before both checks. A refusal that no second node confirms counts
+against this limit too. If it did not, a client could guess passwords without a delay while a node is down.
 
 ### Planned: authorization errors
 

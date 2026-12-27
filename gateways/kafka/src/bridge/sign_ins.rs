@@ -42,7 +42,8 @@ const SIGN_IN_SPACING: Duration = Duration::from_millis(50);
 ///
 /// The gate counts dials, so Iggy can see more sign-ins than 80 in a second from one gateway:
 ///
-/// - One dial can try several nodes, one after the other, until one answers.
+/// - One dial can try several nodes, one after the other, until one answers. The credential check
+///   asks a second node when the first one refuses.
 /// - The SDK sends a sign-in again inside its dial when Iggy refused it for a transient reason,
 ///   such as a full prepare queue. It waits a random time below a ceiling that starts at 50 ms
 ///   and doubles up to 1 s, so an attempt can follow the one before at once. Each attempt costs

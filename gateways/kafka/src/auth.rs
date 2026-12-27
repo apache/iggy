@@ -32,6 +32,7 @@ use iggy::prelude::{
     AutoLogin, Client, Credentials, Identifier, IggyError, Permissions, TcpClient,
     TcpClientConfigBuilder, UserClient, UserInfoDetails, UserStatus,
 };
+use iggy_common::with_binary_deadline;
 use tokio::sync::SemaphorePermit;
 use tokio::time::error::Elapsed;
 use tracing::{debug, warn};
@@ -63,6 +64,14 @@ pub use credential_cache::{CachedAuthenticator, DEFAULT_CREDENTIAL_CACHE_LIFETIM
 /// verification can cost two logins against a clustered deployment. The measurements in
 /// `docs/MANUAL_TESTING.md` were taken against one node and therefore never exercise that path.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a second node gets to confirm that the credentials are wrong.
+///
+/// Much shorter than [`VERIFY_TIMEOUT`], because a wrong password can use all of it. With an
+/// external authentication service, only the metadata primary checks a user that Iggy does not
+/// know. Every other node then answers that the client has to try again, and the SDK does so until
+/// this time is up.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Retries the dial makes before giving up, not the SDK's unlimited default.
 ///
@@ -190,13 +199,17 @@ fn throttle_key(peer: IpAddr) -> IpAddr {
 
 /// Why a SASL exchange did not produce a verified identity.
 ///
-/// Both variants reach the client as the same `SASL_AUTHENTICATION_FAILED` with the same generic
-/// message. They are distinct here only so the gateway's own log can tell an operator whether
-/// their Iggy server is unreachable or their user typed the wrong password.
+/// Only [`Self::Rejected`] reaches the client as `SASL_AUTHENTICATION_FAILED`, which is final for a
+/// Kafka client. The others close the connection, so that the client tries again, and the
+/// gateway's own log tells an operator which one it was.
 #[derive(Debug)]
 pub enum AuthError {
     /// Iggy rejected the credentials.
     Rejected,
+    /// One node rejected the credentials and no second node confirmed it, so that node can be
+    /// behind the others. It counts as a failed login of the peer all the same: without that, a
+    /// peer could guess passwords with no delay while a node is down.
+    Unconfirmed,
     /// Iggy could not be reached, or did not answer inside the verification timeout.
     Unavailable,
 }
@@ -300,8 +313,9 @@ pub trait SaslAuthenticator: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::Rejected`] when Iggy refuses the credentials and
-    /// [`AuthError::Unavailable`] when it cannot be asked.
+    /// Returns [`AuthError::Rejected`] when Iggy refuses the credentials,
+    /// [`AuthError::Unconfirmed`] when only one node of a cluster could say so, and
+    /// [`AuthError::Unavailable`] when Iggy cannot be asked.
     async fn authenticate(
         &self,
         credentials: &PlainCredentials,
@@ -330,8 +344,9 @@ pub trait PrincipalResolver: Send + Sync + std::fmt::Debug {
 ///
 /// Every verification opens its own connection, logs in, and shuts down again. That is one Argon2
 /// verify, one replicated `Register` and one replicated `Logout` per verification, which is the
-/// cost `docs/AUTHENTICATION.md` describes and does not hide. [`CachedAuthenticator`] in front of
-/// it keeps that to one verification per user while the change log shows no change of the user.
+/// cost `docs/AUTHENTICATION.md` describes and does not hide. A refused login costs a second verify
+/// on another node instead. [`CachedAuthenticator`] in front of it keeps that to one verification
+/// per user while the change log shows no change of the user.
 #[derive(Debug)]
 pub struct IggyAuthenticator {
     address: String,
@@ -342,8 +357,33 @@ pub struct IggyAuthenticator {
     sign_ins: SignIns,
 }
 
-/// The verification client of the node that ended the dial, and what its sign-in gave.
-type Attempt = (TcpClient, Result<Result<(), IggyError>, Elapsed>);
+/// The sign-in of one verification client, and what it gave.
+struct Attempt {
+    address: String,
+    client: TcpClient,
+    signed_in: Result<Result<(), IggyError>, Elapsed>,
+}
+
+impl Attempt {
+    /// Whether the node answered, whatever it said about the credentials.
+    fn is_answered(&self) -> bool {
+        matches!(&self.signed_in, Ok(result) if !result.as_ref().is_err_and(is_unreachable))
+    }
+
+    const fn is_accepted(&self) -> bool {
+        matches!(&self.signed_in, Ok(Ok(())))
+    }
+
+    /// Whether the node said that the credentials are wrong.
+    const fn is_refused(&self) -> bool {
+        matches!(&self.signed_in, Ok(Err(error)) if is_refusal(error))
+    }
+
+    /// Whether the node said that it cannot tell, and that the client has to try again.
+    const fn is_undecided(&self) -> bool {
+        matches!(&self.signed_in, Ok(Err(IggyError::TransientNotAccepted)))
+    }
+}
 
 impl IggyAuthenticator {
     /// The complete set of `IGGY_KAFKA_*` vars this type reads, for `main`'s unknown-var guard.
@@ -454,29 +494,87 @@ impl IggyAuthenticator {
             .and_then(|config| TcpClient::create(Arc::new(config)))
     }
 
-    /// Signs in to the configured node first, then the others, with `credentials`. A node that
-    /// answers ends the dial, whatever it says about the credentials, since every node would say
-    /// the same. [`AuthError::Unavailable`] when no node was tried.
+    /// Checks `credentials` at the first node that answers. Its refusal counts only once a second
+    /// node confirms it: a node that is behind does not know a new user or password yet, and a
+    /// Kafka client gives up on a refusal.
+    ///
+    /// The second node is the metadata primary, which knows every user. It is another node if the
+    /// primary itself refused, since the roster can be a minute old, and a primary that lost its
+    /// role can be behind too.
+    async fn check(&self, credentials: &PlainCredentials) -> Result<Attempt, AuthError> {
+        let first = self.dial(credentials).await?;
+        if !first.is_refused() {
+            return Ok(first);
+        }
+        let Some(other) = self.nodes.second_opinion(&self.address, &first.address) else {
+            return Ok(first);
+        };
+        // The deadline makes the SDK hand over the last answer of a node that cannot tell.
+        let second = with_binary_deadline(
+            tokio::time::Instant::now() + CONFIRM_TIMEOUT,
+            self.sign_in_at(other, credentials, CONFIRM_TIMEOUT),
+        )
+        .await?;
+        if second.is_refused() {
+            return Ok(second);
+        }
+        if second.is_undecided() && self.nodes.is_primary(&first.address) {
+            return Ok(first);
+        }
+        let accepted = second.is_accepted();
+        warn!(
+            refused_by = %first.address,
+            asked_next = %second.address,
+            accepted,
+            "one Iggy node refused a login and the next one did not: the first one can be behind \
+             the others"
+        );
+        if accepted {
+            Ok(second)
+        } else {
+            Err(AuthError::Unconfirmed)
+        }
+    }
+
+    /// Signs in to the configured node first, then the others, with `credentials`, until one
+    /// answers. [`AuthError::Unavailable`] when no node was tried.
     async fn dial(&self, credentials: &PlainCredentials) -> Result<Attempt, AuthError> {
-        let mut attempt = None;
+        let mut last = None;
         for address in self.nodes.dial_order(&self.address) {
-            let client = self
-                .verifier(&address, credentials)
-                .map_err(|error| classify(&error))?;
-            let connected = tokio::time::timeout(VERIFY_TIMEOUT, client.connect()).await;
-            let answered =
-                matches!(&connected, Ok(result) if !result.as_ref().is_err_and(is_unreachable));
-            if answered {
-                self.nodes.mark_reachable(&address);
-            } else {
-                self.nodes.mark_unreachable(&address);
-            }
-            attempt = Some((client, connected));
+            let attempt = self
+                .sign_in_at(address, credentials, VERIFY_TIMEOUT)
+                .await?;
+            let answered = attempt.is_answered();
+            last = Some(attempt);
             if answered {
                 break;
             }
         }
-        attempt.ok_or(AuthError::Unavailable)
+        last.ok_or(AuthError::Unavailable)
+    }
+
+    /// Signs in to the node at `address` within `limit`, and notes whether it answered.
+    async fn sign_in_at(
+        &self,
+        address: String,
+        credentials: &PlainCredentials,
+        limit: Duration,
+    ) -> Result<Attempt, AuthError> {
+        let client = self
+            .verifier(&address, credentials)
+            .map_err(|error| classify(&error))?;
+        let signed_in = tokio::time::timeout(limit, client.connect()).await;
+        let attempt = Attempt {
+            address,
+            client,
+            signed_in,
+        };
+        if attempt.is_answered() {
+            self.nodes.mark_reachable(&attempt.address);
+        } else {
+            self.nodes.mark_unreachable(&attempt.address);
+        }
+        Ok(attempt)
     }
 }
 
@@ -497,12 +595,13 @@ impl SaslAuthenticator for IggyAuthenticator {
         credentials: &PlainCredentials,
         slot: SemaphorePermit<'_>,
     ) -> Result<AuthenticatedPrincipal, AuthError> {
-        let (client, connected) = self.sign_ins.run(self.dial(credentials)).await?;
+        let attempt = self.sign_ins.run(self.check(credentials)).await?;
         // The password verify the slot bounds is done. Holding it across the permission read and
         // teardown would keep a slot busy for two more round trips per login.
         drop(slot);
-        let signed_in = matches!(connected, Ok(Ok(())));
-        let outcome = match connected {
+        let signed_in = attempt.is_accepted();
+        let client = attempt.client;
+        let outcome = match attempt.signed_in {
             Err(_elapsed) => Err(AuthError::Unavailable),
             Ok(Err(error)) => Err(classify(&error)),
             // The login already proved the credentials. Reading the principal's own record on the
@@ -763,26 +862,26 @@ pub(crate) const fn principal_permissions(permissions: &Permissions) -> Principa
 /// Everything unrecognised is treated as unavailable rather than rejected. A gateway that reports
 /// an unfamiliar server-side failure as a bad password sends the user to change a password that
 /// was never the problem, and it hides a real outage behind what looks like user error.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "`IggyError` is `#[non_exhaustive]` with about 300 variants, and every one that is \
-              not a credential rejection means the check could not run"
-)]
 fn classify(error: &IggyError) -> AuthError {
-    match error {
-        IggyError::InvalidCredentials
-        | IggyError::InvalidUsername
-        | IggyError::InvalidPassword
-        | IggyError::UserInactive
-        | IggyError::Unauthorized => {
-            debug!("Iggy rejected the presented credentials");
-            AuthError::Rejected
-        }
-        other => {
-            warn!(%other, "could not verify credentials against Iggy");
-            AuthError::Unavailable
-        }
+    if is_refusal(error) {
+        debug!("Iggy rejected the presented credentials");
+        AuthError::Rejected
+    } else {
+        warn!(%error, "could not verify credentials against Iggy");
+        AuthError::Unavailable
     }
+}
+
+/// Whether `error` says that the credentials are wrong.
+const fn is_refusal(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::InvalidCredentials
+            | IggyError::InvalidUsername
+            | IggyError::InvalidPassword
+            | IggyError::UserInactive
+            | IggyError::Unauthorized
+    )
 }
 
 #[cfg(test)]
