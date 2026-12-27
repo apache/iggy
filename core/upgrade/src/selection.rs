@@ -369,18 +369,14 @@ pub fn reconcile(
         }
     }
     let digest = selection.digest()?;
-    let mut reconciliation = Reconciliation::default();
+    let mut actions = Vec::with_capacity(selection.slots.len());
     for (slot, choice) in &selection.slots {
         let path = selector_path(&choice.data_directory);
-        let temporary = temporary_path(&path);
-        if io.read(&temporary).map_err(io_at(&temporary))?.is_some() {
-            io.remove(&temporary).map_err(io_at(&temporary))?;
-        }
         let wanted = selection
             .selector(*slot, digest)
             .ok_or(Contradiction::UnselectedSlot(*slot))?;
-        match read_selector(&path, io)? {
-            Some(found) if found == wanted => reconciliation.matched.push(*slot),
+        let frame = match read_selector(&path, io)? {
+            Some(found) if found == wanted => None,
             Some(found) if found.epoch > selection.epoch => {
                 return Err(Contradiction::NewerSelector {
                     slot: *slot,
@@ -396,14 +392,26 @@ pub fn reconcile(
                 }
                 .into());
             }
-            Some(_) | None => {
-                let frame = encode_frame(&serde_json::to_vec(&wanted)?)
-                    .map_err(|error| io_at(&path)(io::Error::other(error.to_string())))?;
-                io.write_synced(&temporary, &frame)
-                    .map_err(io_at(&temporary))?;
-                io.rename(&temporary, &path).map_err(io_at(&path))?;
-                reconciliation.rewritten.push(*slot);
-            }
+            Some(_) | None => Some(
+                encode_frame(&serde_json::to_vec(&wanted)?)
+                    .map_err(|error| io_at(&path)(io::Error::other(error.to_string())))?,
+            ),
+        };
+        actions.push((*slot, path, frame));
+    }
+    let mut reconciliation = Reconciliation::default();
+    for (slot, path, frame) in actions {
+        let temporary = temporary_path(&path);
+        if io.read(&temporary).map_err(io_at(&temporary))?.is_some() {
+            io.remove(&temporary).map_err(io_at(&temporary))?;
+        }
+        if let Some(frame) = frame {
+            io.write_synced(&temporary, &frame)
+                .map_err(io_at(&temporary))?;
+            io.rename(&temporary, &path).map_err(io_at(&path))?;
+            reconciliation.rewritten.push(slot);
+        } else {
+            reconciliation.matched.push(slot);
         }
         let parent = parent_of(&path);
         io.sync_directory(parent).map_err(io_at(parent))?;

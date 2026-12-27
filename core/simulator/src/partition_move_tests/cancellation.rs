@@ -204,6 +204,67 @@ fn given_a_child_move_under_a_cancelled_evacuation_when_cancelled_should_abandon
 }
 
 #[test]
+fn given_a_cancelling_move_when_its_incoming_node_restarts_should_remount_the_learner_copy() {
+    let mut moving = joining(CANCEL_SEED);
+    let movement = stage(&mut moving);
+    let record = moving.record(movement);
+    let primary = moving
+        .source_primary(&record)
+        .expect("the source serves while the learner stages");
+    // Without acknowledgements the source commits no abandonment, so the
+    // move stays cancelling and its cut could still win.
+    let backups: Vec<u8> = moving
+        .source
+        .iter()
+        .copied()
+        .filter(|node| *node != primary)
+        .collect();
+    for backup in backups {
+        set_link_drops(&mut moving.sim, backup, primary, Some(is_moved_prepare_ok));
+    }
+    cancel_move(&mut moving, movement);
+    let incoming = moving.incoming()[0];
+    moving.persist_applied_metadata(&[incoming]);
+    moving.sim.replica_crash(incoming);
+    moving.sim.replica_restart(incoming);
+    assert_eq!(
+        moving
+            .applied_record(incoming, movement)
+            .map(|record| record.phase),
+        Some(MovePhase::Cancelling),
+        "node {incoming} remounts from metadata that holds the cancel"
+    );
+    let remounted = (0..SETUP_STEPS).any(|_| {
+        moving.sim.step();
+        assert_eq!(moving.record(movement).phase, MovePhase::Cancelling);
+        moving.with_copy(incoming, |copy| copy.consensus().is_learner()) == Some(true)
+    });
+    assert!(
+        remounted,
+        "node {incoming} lost its learner copy while the move was cancelling: {:?}",
+        moving.states()
+    );
+    heal(&mut moving);
+    let decided = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(movement).phase == MovePhase::Abandoned
+    });
+    assert!(decided, "{:?}", moving.record(movement));
+    let dropped = (0..REBUILD_STEPS).any(|_| {
+        moving.sim.step();
+        moving.with_copy(incoming, |_| ()).is_none()
+    });
+    assert!(dropped, "node {incoming} keeps its abandoned learner copy");
+    assert!(
+        !moving.sim.replicas[usize::from(incoming)]
+            .partition_superblocks
+            .borrow()
+            .contains_key(&moving.namespace),
+        "a later move would mount the abandoned stores of node {incoming}"
+    );
+}
+
+#[test]
 fn given_a_prepared_abandonment_when_the_source_primary_stops_before_its_commit_should_decide_it_once()
  {
     for every_backup in [true, false] {
@@ -427,6 +488,26 @@ fn cancel_then_stop_source_primary(fault: Fault) -> (Moving, u64, u8) {
         if armed && let Some(held) = moving.trigger(fault, &record) {
             let victim = held.crashed[0];
             cancel_move(&mut moving, movement);
+            // A successor still seeing Staging can propose a new cut. This
+            // test isolates the fate of the one prepared in the old view.
+            assert!(
+                (0..SETUP_STEPS).any(|_| {
+                    moving.sim.step();
+                    moving.source.iter().all(|node| {
+                        moving
+                            .applied_record(*node, movement)
+                            .is_some_and(|record| record.phase == MovePhase::Cancelling)
+                    })
+                }),
+                "the source voters did not observe cancellation"
+            );
+            for &node in moving.source.iter().filter(|node| **node != victim) {
+                assert_eq!(
+                    moving.with_copy(node, |copy| copy.open_cut().is_some()),
+                    Some(fault == Fault::CutCommitUnknown),
+                    "{fault:?} on node {node} before stopping {victim}"
+                );
+            }
             moving.sim.replica_crash(victim);
             heal(&mut moving);
             return (moving, movement, victim);
@@ -634,7 +715,7 @@ fn membership_state(moving: &Moving, placement: u64, leaving: u8) -> String {
                     .collect::<Vec<_>>(),
                 shard.live_metadata_nodes_mask(),
                 available,
-                record.map(|record| placement_status(inner, record, context.as_ref()).1),
+                record.map(|record| placement_status(inner, record, context.as_ref(), &[]).1),
                 observations,
             )
         });

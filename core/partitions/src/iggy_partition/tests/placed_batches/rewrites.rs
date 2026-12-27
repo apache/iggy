@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::LongTermWriter;
+use iggy_object_store::{ObjectStore, PutBody, PutOptions, SegmentObject};
 
 /// A store over a [`SharedStore`] that keeps the key and the options of each
 /// put it takes.
@@ -334,4 +336,108 @@ async fn given_a_segment_another_primary_stored_with_the_same_offsets_when_rewri
     assert_eq!((segment.start_offset, segment.end_offset), (0, 1));
     assert_eq!(store.keys(), keys);
     assert_eq!(long_term_logs(&store), 1);
+}
+
+/// Another object under the offsets that the first rewrite of `placed`
+/// plans, as the bucket of a retired cluster holds one whose batches the
+/// recovery adopted under new timestamps.
+async fn store_with_another_segment_up_to(
+    object: bytes::Bytes,
+    end_offset: u64,
+) -> Rc<iggy_object_store::MemoryStore> {
+    let store = Box::pin(store_with(object)).await;
+    store
+        .put(
+            &long_term_key(0, end_offset, SegmentObject::Log),
+            PutBody::from_bytes(bytes::Bytes::from_static(b"other bytes")),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    store
+}
+
+/// The primary finds another object under the key it planned. Batches that
+/// commit later end the segment elsewhere, so the floor follows them in the
+/// same view.
+#[compio::test]
+async fn given_another_object_under_the_planned_offsets_when_later_batches_commit_should_move_the_floor()
+ {
+    let (_whole, placed, object) = whole_and_placed(3);
+    let store = Box::pin(store_with_another_segment_up_to(object, 1)).await;
+    let (_directory, mut partition) = Box::pin(placing_primary_with(&placed[..2], &store)).await;
+    let (id, rewrite, scope) = Box::pin(begin_registered_rewrite(
+        &mut partition,
+        Registering::AsOp(100),
+    ))
+    .await
+    .unwrap();
+    let outcome = writer(&store).write(rewrite, scope).await;
+    assert!(matches!(
+        outcome,
+        Ok(Err(crate::RewriteError::Upload(
+            crate::UploadError::Diverged { .. }
+        )))
+    ));
+    assert_eq!(partition.finish_segment_rewrite(id, outcome), None);
+
+    Box::pin(commit_records(&mut partition, 3, &placed[2..])).await;
+    for op in [200, 300, 400] {
+        let _: Option<iggy_object_store::ManifestSegment> =
+            Box::pin(rewrite_pass(&mut partition, &writer(&store), op)).await;
+    }
+
+    assert_eq!(partition.long_term_floor(), Some(2));
+}
+
+/// Nothing commits after the primary found another object under the key it
+/// planned. The floor reaches the last committed offset all the same.
+#[compio::test]
+async fn given_another_object_under_the_planned_offsets_when_nothing_else_commits_should_move_the_floor()
+ {
+    let (_whole, placed, object) = whole_and_placed(2);
+    let store = Box::pin(store_with_another_segment_up_to(object, 1)).await;
+    let (_directory, mut partition) = Box::pin(placing_primary_with(&placed, &store)).await;
+
+    for op in [100, 200, 300] {
+        let _: Option<iggy_object_store::ManifestSegment> =
+            Box::pin(rewrite_pass(&mut partition, &writer(&store), op)).await;
+    }
+
+    assert_eq!(partition.long_term_floor(), Some(1));
+}
+
+/// One batch makes one segment, and the store holds other bytes under its
+/// key. A plan that named it again would commit a registration per pass.
+#[compio::test]
+async fn given_another_object_under_the_only_key_when_planning_again_should_register_nothing_until_a_batch_commits()
+ {
+    let (_whole, placed, object) = whole_and_placed(2);
+    let store = Box::pin(store_with_another_segment_up_to(object, 0)).await;
+    let (_directory, mut partition) = Box::pin(placing_primary_with(&placed[..1], &store)).await;
+    assert_eq!(
+        Box::pin(rewrite_pass(&mut partition, &writer(&store), 100)).await,
+        None
+    );
+
+    let Some(crate::RewriteStart::Plan(id, plan)) = partition.begin_segment_rewrite() else {
+        panic!("the pass after the refused put plans again");
+    };
+    let outcome = plan.run().await;
+    assert!(matches!(
+        outcome,
+        Err(crate::RewriteError::KeysTaken {
+            start_offset: 0,
+            up_to: 0
+        })
+    ));
+    assert_eq!(
+        partition.finish_segment_plan(id, outcome, IggyTimestamp::now()),
+        None
+    );
+
+    Box::pin(commit_records(&mut partition, 2, &placed[1..])).await;
+    let _: Option<iggy_object_store::ManifestSegment> =
+        Box::pin(rewrite_pass(&mut partition, &writer(&store), 200)).await;
+    assert_eq!(partition.long_term_floor(), Some(1));
 }

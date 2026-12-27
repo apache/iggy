@@ -154,6 +154,10 @@ pub const DEFAULT_NODE_ID: u16 = 1;
 /// take, since `IGGY_KAFKA_NODE_ID` is a `u16`.
 pub const FIRST_STAND_IN_REPLICA: i32 = 1 << 16;
 
+/// The controller that Metadata and `DescribeCluster` name while none is known, as in Kafka. A
+/// Kafka admin client then asks again.
+pub const NO_CONTROLLER_ID: i32 = -1;
+
 /// The gateways that one listener lists in Metadata. A gateway alone lists itself, as node 1.
 #[derive(Debug, Clone)]
 pub struct Brokers {
@@ -240,16 +244,17 @@ impl Brokers {
             .collect()
     }
 
-    /// `node_id` when this listener lists it, else this gateway, so an answer never names a
-    /// broker it does not list.
+    /// The controller of `placement`, or `None` while none is known, or when this listener does
+    /// not list it: an answer never names a broker that it does not list. This gateway, when it
+    /// lists no other.
     #[must_use]
-    pub fn listed_or_own(&self, node_id: u16) -> i32 {
-        let node_id = i32::from(node_id);
-        if self.peers.iter().any(|(node, _)| *node == node_id) {
-            node_id
-        } else {
-            self.node_id
+    pub fn controller(&self, placement: &Placement) -> Option<i32> {
+        if self.peers.is_empty() {
+            return Some(self.node_id);
         }
+        placement.controller().map(i32::from).filter(|controller| {
+            *controller == self.node_id || self.peers.iter().any(|(node, _)| node == controller)
+        })
     }
 
     /// The endpoint this listener lists for `node_id`, with `own` as this gateway's.
@@ -1067,6 +1072,40 @@ mod tests {
                 guarded.min_version,
                 guarded.max_version
             );
+        }
+    }
+
+    #[test]
+    fn given_the_owners_of_the_log_when_naming_the_controller_should_name_only_a_listed_one() {
+        let endpoint = BrokerAdvertise {
+            host: "gateway-1.example".to_string(),
+            port: 9092,
+        };
+        let listing = Brokers {
+            node_id: 2,
+            peers: vec![(1, endpoint)],
+        };
+        let owned_by = |owner| Placement::with_owners(2, owner, vec![owner]);
+        assert_eq!(listing.controller(&owned_by(Some(1))), Some(1));
+        assert_eq!(listing.controller(&owned_by(Some(2))), Some(2));
+        assert_eq!(listing.controller(&owned_by(None)), None);
+        assert_eq!(
+            listing.controller(&owned_by(Some(3))),
+            None,
+            "the list lacks it"
+        );
+        assert_eq!(
+            listing.controller(&Placement::alone(2)),
+            Some(2),
+            "without the coordinator log"
+        );
+
+        let alone = Brokers {
+            node_id: 2,
+            peers: Vec::new(),
+        };
+        for owner in [None, Some(1), Some(2)] {
+            assert_eq!(alone.controller(&owned_by(owner)), Some(2), "{owner:?}");
         }
     }
 

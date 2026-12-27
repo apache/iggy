@@ -324,7 +324,7 @@ system_stats = { path = "core/system_stats" }
 tempfile = "3.27.0"
 terminal_size = { version = "0.4.4" }
 test-case = "3.4.1"
-testcontainers = { version = "0.28.0", default-features = false, features = [
+testcontainers = { version = "0.29.2", default-features = false, features = [
     "aws-lc-rs",
     "http_wait_plain",
     "reusable-containers",
@@ -368,7 +368,7 @@ web-sys = { version = "0.3", features = [
     "DomRect",
 ] }
 webpki-roots = "1.0.11"
-whichever = { version = "0.9.1", default-features = false }
+whichever = { version = "0.10.2", default-features = false }
 windows-native-keyring-store = "1.1.0"
 wiremock = "0.6"
 x509-parser = "0.18.1"

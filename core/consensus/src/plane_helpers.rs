@@ -248,6 +248,8 @@ where
     Ok(consensus.is_acting_primary()
         && !consensus.has_observed_newer_view()
         && !consensus.is_transferring()
+        // A prepare names the view, and a crash before the write lands would lose it.
+        && !consensus.needs_superblock_persist()
         && header.view == consensus.view())
 }
 
@@ -862,20 +864,7 @@ where
 {
     assert_eq!(header.command, Command::Prepare);
 
-    if consensus.status() != Status::Normal {
-        return false;
-    }
-
-    if consensus.is_learner()
-        || consensus.is_transferring()
-        || consensus.view_log_unproven()
-        || !consensus.history_certified()
-        || !consensus.may_acknowledge()
-    {
-        return false;
-    }
-
-    if !is_persisted {
+    if !consensus.sends_prepare_ok() || !is_persisted {
         return false;
     }
 
