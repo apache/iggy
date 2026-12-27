@@ -785,7 +785,7 @@ impl Grants {
 /// `get_topic` in `core/metadata/src/permissioner/permissioner_rules/`. A global grant covers
 /// every topic, and [`PrincipalPermissions::read_topics`] holds it. A stream grant covers the
 /// topics of its stream, and a topic grant its topic. Kafka has no resource above a topic, so only
-/// `OffsetCommit` reads these.
+/// `OffsetCommit` and the requests of consumer groups read these.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopicReads {
     /// Streams whose every topic the principal may read.
