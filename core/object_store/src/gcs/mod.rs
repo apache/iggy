@@ -120,7 +120,7 @@ pub struct GcsConfig {
 ///   that one source into the object with the put's condition. A compose
 ///   checks no CRC32C of its own, so no unchecked byte ever sits under the
 ///   key. Only an `https` endpoint of Google takes uploads in parts by
-///   default: an emulator such as fake-gcs-server composes over an object
+///   default: older fake-gcs-server releases compose over an object
 ///   whatever `ifGenerationMatch` says, so a create-only compose there could
 ///   replace one, see [`GcsStore::with_uploads_in_parts`].
 /// - The client follows no redirect, and lookups of the store's host never
