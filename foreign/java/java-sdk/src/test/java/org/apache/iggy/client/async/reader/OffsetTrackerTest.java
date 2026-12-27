@@ -121,13 +121,6 @@ class OffsetTrackerTest {
     }
 
     @Test
-    void shouldRecordTheOffsetOfALostRead() {
-        tracker.recordLostRead(1L, BigInteger.valueOf(5));
-
-        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
-    }
-
-    @Test
     void shouldForgetOnlyTheOffsetOfTheGivenPartition() throws Exception {
         store(1L, 7);
         store(2L, 3);

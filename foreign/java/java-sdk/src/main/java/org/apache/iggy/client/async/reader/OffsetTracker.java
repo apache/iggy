@@ -69,14 +69,6 @@ final class OffsetTracker {
     }
 
     /**
-     * Records {@code offset} once a committing read without messages shows that a lost read stored up to it. The
-     * reader records it before it reads the messages of that gap again, and no seek starts until then.
-     */
-    void recordLostRead(long partitionId, BigInteger offset) {
-        storedOffsets.put(partitionId, offset);
-    }
-
-    /**
      * Forgets the offset of {@code partition} if it equals the offset before its next read. A lost read or a seek write
      * with an unknown outcome can have stored past it, so that value is no longer known. The next read starts after the
      * last delivered message, or after the offset that a seek stored, since a seek clears the delivered message. A seek
