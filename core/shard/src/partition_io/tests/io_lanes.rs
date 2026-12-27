@@ -881,7 +881,9 @@ async fn given_held_writer_when_view_frames_arrive_should_defer_only_current_wor
         (Command::DoViewChange, CURRENT_VIEW - 1, 1, false),
         (Command::StartView, CURRENT_VIEW - 1, 2, false),
         (Command::StartViewChange, CURRENT_VIEW, 1, false),
-        (Command::StartViewChange, CURRENT_VIEW + 1, 1, true),
+        // A lone vote for the next view, which the primary refuses.
+        (Command::StartViewChange, CURRENT_VIEW + 1, 1, false),
+        (Command::StartViewChange, CURRENT_VIEW + 2, 1, true),
         (Command::DoViewChange, CURRENT_VIEW * 2, 1, true),
         (Command::StartView, CURRENT_VIEW + 1, 1, true),
     ] {
@@ -1073,6 +1075,7 @@ async fn repair_replies_during_held_io_do_not_discard_live_prepares() {
             primary.set_view(1);
             primary.set_log_view(1);
             primary.init();
+            primary.mark_superblock_durable(1, 1);
             let mut origin: IggyPartition<_, HeldSuperblock> =
                 IggyPartition::with_in_memory_storage(
                     Arc::new(PartitionStats::default()),

@@ -69,7 +69,8 @@ use iggy::prelude::{Identifier, TopicClient};
 use iggy_gateway_kafka::bridge::{
     CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC, IggyBridge, IggyBridgeConfig,
 };
-use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
+use iggy_gateway_kafka::coordinator::{Coordination, CoordinationConfig};
+use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig, GroupHome};
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_CREATE_PARTITIONS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS,
     API_KEY_FETCH, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_LIST_OFFSETS, API_KEY_METADATA,
@@ -527,6 +528,54 @@ async fn given_a_deleted_group_should_append_its_offset_and_group_deletions() {
     assert_eq!(string(&mut group_key), GROUP);
     assert!(group_key.is_empty());
     assert_eq!(records[3].value, None, "a deletion has no value");
+}
+
+/// The coordinator log marks one offset of the group as deleted, and a check deletes it in Iggy. The
+/// group keeps the other one there, so a tool that reads the topic must not drop the group.
+#[tokio::test]
+#[serial]
+async fn given_a_group_with_another_offset_when_a_deletion_expires_should_append_only_that() {
+    const SESSION: Duration = Duration::from_secs(6);
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (state, _seed) = gateway(&server, true).await;
+    commit(&state, &[(0, 3, ""), (1, 4, "")]).await;
+    let groups = GroupCoordinator::new(
+        GroupCoordinatorConfig {
+            max_session_timeout: SESSION,
+            ..GroupCoordinatorConfig::default()
+        },
+        CancellationToken::new(),
+    );
+    let bridge = state.bridge.as_ref().expect("the bridge");
+    let config = CoordinationConfig::default();
+    let coordination = Coordination::start(bridge, groups, 1, config, CancellationToken::new())
+        .await
+        .expect("coordinate the groups");
+    let give_up = Instant::now() + Duration::from_secs(30);
+    while coordination.serves(GROUP).is_err() {
+        assert!(Instant::now() < give_up, "no coordinator for the group");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let deleted = coordination
+        .delete_offsets(GROUP, vec![(TOPIC.to_string(), 0)])
+        .await;
+    assert_eq!(deleted, Ok(()));
+    // A check deletes nothing for the longest session after a takeover.
+    tokio::time::sleep(SESSION + Duration::from_millis(200)).await;
+    assert!(coordination.expire_now().await);
+
+    let records = read_offsets_topic(&state).await;
+    assert_eq!(
+        records.len(),
+        3,
+        "two commits, one deletion and no deletion of the group"
+    );
+    assert_eq!(key(&records[2]), (GROUP.to_string(), TOPIC.to_string(), 0));
+    assert_eq!(value(&records[2]), None, "a deletion has no value");
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    coordination.shutdown(until).await;
 }
 
 /// An Iggy that holds the sends to the topic for 35 s, past two request timeouts, delays no

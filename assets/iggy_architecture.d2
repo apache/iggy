@@ -1,0 +1,505 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# High-level architecture of the Iggy streaming layer.
+#
+# Render with D2 0.11.0 or newer (https://d2lang.com), from the repository root:
+#   d2 --target '' assets/iggy_architecture.d2 assets/iggy_architecture_light.png
+#   d2 --target dark --theme 201 assets/iggy_architecture.d2 assets/iggy_architecture.png
+#
+# The dark picture is the scenario at the end of this file. It replaces the
+# colors and the logo, and nothing else.
+#
+# D2 does not wrap or center a paragraph, so every line of text is a shape of
+# its own, which D2 centers in its column. These lines carry no style: D2
+# limits the work that one file can cost, and a class on every line exceeds
+# the limit as soon as the file has a scenario. So the lines take the size and
+# the color of the theme. The "text" color of each palette is the text color
+# of its theme: 0 for the light picture and 201 for the dark one.
+# Keep a line of a column under 256 pixels: about 38 characters.
+#
+# D2 does not center a narrow cell either, so every row fills its parent. A
+# grid is as wide as its cells, plus one gap between cells and one gap on each
+# side. Keep these sums when you change a width or a gap:
+#   column panel   296 = 256 + 2 * 20
+#   row of panels 1284 = 4 * 296 + 5 * 20
+#   wide panel    1244 = 1204 + 2 * 20
+#   journal       1204 = 2 * 126 + 5 * 168 + 4 * 28
+#   storage panel  928 = 3 * 296 + 2 * 20, centered under the partitions panel
+#   segment        888 = 2 * 148 + 5 * 96 + 4 * 28
+
+vars: {
+  d2-config: {
+    pad: 0
+  }
+  sheet: "#ffffff"
+  panel: "#f6f8fa"
+  line: "#d5d9de"
+  box: "#ffffff"
+  box-line: "#aab2bd"
+  text: "#0A0F25"
+  muted: "#57606a"
+  accent: "#ff9103"
+  accent-line: "#b35600"
+  accent-text: "#b35600"
+  on-accent: "#0b1220"
+  logo: ./logo/SVG/iggy-apache-color-lightbg.svg
+}
+
+classes: {
+  row: {
+    label: ""
+    grid-gap: 0
+    style: {
+      fill: transparent
+      stroke: transparent
+    }
+  }
+  panel: {
+    label: ""
+    grid-columns: 1
+    grid-gap: 20
+    style: {
+      fill: ${panel}
+      stroke: ${line}
+      border-radius: 12
+    }
+  }
+  title: {
+    height: 28
+    style: {
+      fill: transparent
+      stroke: transparent
+      font-color: ${text}
+      font-size: 22
+      bold: true
+    }
+  }
+  subtitle: {
+    height: 18
+    style: {
+      fill: transparent
+      stroke: transparent
+      font-color: ${muted}
+      font-size: 13
+      bold: false
+    }
+  }
+  box: {
+    width: 256
+    height: 64
+    style: {
+      fill: ${box}
+      stroke: ${box-line}
+      font-color: ${text}
+      font-size: 18
+      bold: true
+      border-radius: 6
+    }
+  }
+  cell: {
+    height: 40
+    style: {
+      fill: ${box}
+      stroke: ${box-line}
+      font-color: ${text}
+      font-size: 13
+      bold: true
+      border-radius: 0
+    }
+  }
+  newest: {
+    height: 40
+    style: {
+      fill: ${accent}
+      stroke: ${accent-line}
+      font-color: ${on-accent}
+      font-size: 13
+      bold: true
+      border-radius: 0
+    }
+  }
+  name: {
+    height: 40
+    style: {
+      fill: transparent
+      stroke: transparent
+      font-color: ${text}
+      font-size: 14
+      bold: true
+    }
+  }
+  tag: {
+    height: 40
+    style: {
+      fill: transparent
+      stroke: transparent
+      font-color: ${accent-text}
+      font-size: 13
+      bold: true
+    }
+  }
+  flow: {
+    style: {
+      stroke: ${text}
+      stroke-width: 2
+    }
+  }
+  pointer: {
+    style: {
+      stroke: ${accent-line}
+      stroke-width: 2
+    }
+  }
+}
+
+style.fill: ${sheet}
+
+sheet: "" {
+  grid-columns: 1
+  horizontal-gap: 0
+  vertical-gap: 20
+  style: {
+    fill: ${sheet}
+    stroke: transparent
+    border-radius: 0
+  }
+
+  head: {
+    class: row
+    grid-rows: 1
+    horizontal-gap: 20
+
+    metadata: {
+      class: panel
+      header: {
+        class: row
+        grid-columns: 1
+        title: Metadata {class: title; width: 1204}
+        subtitle: One VSR consensus group, on shard 0 {class: subtitle; width: 1204}
+      }
+      journal: {
+        class: row
+        grid-rows: 1
+        horizontal-gap: 28
+        snapshot: Snapshot {class: cell; width: 126}
+        entries: {
+          class: row
+          grid-rows: 1
+          *: {class: cell; width: 168}
+          1: Create Stream
+          2: Create Topic
+          3: Create User
+          4: Update Permissions
+          5: Create Consumer Group {class: newest}
+        }
+        latest: Latest entry {class: tag; width: 126; label.near: center-left}
+      }
+      text: {
+        class: row
+        grid-columns: 1
+        width: 1204
+        1: |md Metadata operations, such as creating streams, deleting topics or changing user permissions, are appended |
+        2: |md to the metadata journal. In a cluster, Viewstamped Replication (VSR) replicates each entry. When the server |
+        3: |md starts, it loads the last snapshot, if any, and applies the newer journal entries to recreate the metadata state. |
+      }
+    }
+  }
+
+  model: {
+    class: row
+    grid-rows: 1
+    horizontal-gap: 20
+
+    streams: {
+      class: panel
+      header: {
+        class: row
+        grid-columns: 1
+        title: Streams {class: title; width: 256}
+        subtitle: Root level namespace {class: subtitle; width: 256}
+      }
+      stream-0: Stream 0 {class: box}
+      stream-1: Stream 1 {class: box}
+      stream-2: Stream 2 {class: box}
+      stream-n: Stream N {class: box}
+      text: {
+        class: row
+        grid-columns: 1
+        width: 256
+        1: |md A stream is the root level namespace. |
+        2: |md It separates its topics physically |
+        3: |md and logically: the data of each stream |
+        4: |md has its own directory on disk. |
+        5: |md With one stream per tenant, |
+        6: |md a multi-tenant solution keeps |
+        7: |md the data of each tenant separate. |
+      }
+    }
+
+    topics: {
+      class: panel
+      header: {
+        class: row
+        grid-columns: 1
+        title: Topics {class: title; width: 256}
+        subtitle: Groups of partitions {class: subtitle; width: 256}
+      }
+      topic-0: Topic 0 {class: box}
+      topic-1: Topic 1 {class: box}
+      topic-n: Topic N {class: box}
+      consumer-groups: Consumer Groups {class: box; style.stroke-dash: 4}
+      text: {
+        class: row
+        grid-columns: 1
+        width: 256
+        1: |md A stream consists of independent |
+        2: |md topics. A topic groups its partitions, |
+        3: |md which are the "unit of work". |
+        4: |md Permissions are granted per stream |
+        5: |md and per topic. Each topic has its own |
+        6: |md options: max size, message expiry, |
+        7: |md segment size, durability etc. |
+      }
+    }
+
+    partitions: {
+      class: panel
+      header: {
+        class: row
+        grid-columns: 1
+        title: Partitions {class: title; width: 256}
+        subtitle: One VSR consensus group per partition {class: subtitle; width: 256}
+      }
+      partition-0: Partition 0 {class: box}
+      partition-1: Partition 1 {class: box}
+      partition-2: Partition 2 {class: box}
+      partition-n: Partition N {class: box}
+      text: {
+        class: row
+        grid-columns: 1
+        width: 256
+        1: |md A topic is split into partitions, |
+        2: |md which spread the workload across |
+        3: |md parallel producers and consumers. |
+        4: |md The producer picks the partitioning: |
+        5: |md round-robin (balanced), a hash |
+        6: |md of the messages key, or an explicit |
+        7: |md partition ID. In a consumer group, |
+        8: |md each partition has at most one |
+        9: |md owning member, so the members |
+        10: |md consume the topic in parallel. |
+      }
+    }
+
+    shards: {
+      class: panel
+      header: {
+        class: row
+        grid-columns: 1
+        title: Shards {class: title; width: 256}
+        subtitle: One thread per core, pinned by default {class: subtitle; width: 256}
+      }
+      shard-0: Shard 0 {class: box}
+      shard-1: Shard 1 {class: box}
+      shard-2: Shard 2 {class: box}
+      shard-n: Shard N {class: box}
+      text: {
+        class: row
+        grid-columns: 1
+        width: 256
+        1: |md The partitions are spread across |
+        2: |md shards. Each partition has one |
+        3: |md owning shard, and a shard owns |
+        4: |md many partitions. Only the owning |
+        5: |md shard thread reads and writes |
+        6: |md a partition, so threads do not |
+        7: |md contend for its state. The shards talk |
+        8: |md to each other by message passing |
+        9: |md over bounded channels. A hash |
+        10: |md picks the first shard of a topic, and |
+        11: |md its partitions rotate over the shards. |
+      }
+    }
+  }
+
+  bottom: {
+    class: row
+    grid-rows: 1
+    horizontal-gap: 20
+
+    summary: {
+      class: row
+      grid-columns: 1
+      grid-gap: 20
+      logo: "" {
+        shape: image
+        icon: ${logo}
+        width: 256
+        height: 86
+      }
+      caption: {
+        class: row
+        grid-columns: 1
+        width: 256
+        1: |md High-level architecture of the |
+        2: |md streaming layer for Iggy Server. |
+        3: |md Extremely high throughput and low |
+        4: |md tail latencies are achieved with: |
+      }
+      reasons: {
+        class: row
+        grid-columns: 1
+        *: {class: cell; width: 256}
+        1: Shared-nothing architecture
+        2: Zero-copy (de)serialization
+        3: io_uring
+      }
+      design: {
+        class: row
+        grid-columns: 1
+        width: 256
+        1: |md The shared-nothing design increases |
+        2: |md the performance and reliability |
+        3: |md of the overall system (especially |
+        4: |md tail latencies), due to much more |
+        5: |md predictable usage of computing |
+        6: |md resources under heavy load. |
+      }
+    }
+
+    storage: {
+      class: panel
+      header: {
+        class: row
+        grid-columns: 1
+        title: Partition storage {class: title; width: 888}
+        subtitle: Segment files and a prepare WAL {class: subtitle; width: 888}
+      }
+      segment-1: {
+        class: row
+        grid-rows: 1
+        horizontal-gap: 28
+        name: Segment 1 (sealed) {class: name; width: 148; label.near: center-right}
+        offsets: {
+          class: row
+          grid-rows: 1
+          *: {class: cell; width: 96}
+          1: 0
+          2: 1
+          3: ...
+          4: 9998
+          5: 9999
+        }
+        tail: "" {class: tag; width: 148}
+      }
+      segment-2: {
+        class: row
+        grid-rows: 1
+        horizontal-gap: 28
+        name: Segment 2 (sealed) {class: name; width: 148; label.near: center-right}
+        offsets: {
+          class: row
+          grid-rows: 1
+          *: {class: cell; width: 96}
+          1: 10000
+          2: 10001
+          3: ...
+          4: 19998
+          5: 19999
+        }
+        tail: "" {class: tag; width: 148}
+      }
+      segment-3: {
+        class: row
+        grid-rows: 1
+        horizontal-gap: 28
+        name: Segment 3 (active) {class: name; width: 148; label.near: center-right}
+        offsets: {
+          class: row
+          grid-rows: 1
+          *: {class: cell; width: 96}
+          1: 20000
+          2: 20001
+          3: ...
+          4: N - 1
+          5: N {class: newest}
+        }
+        latest: Latest message {class: tag; width: 148; label.near: center-left}
+      }
+      segments-text: {
+        class: row
+        grid-columns: 1
+        width: 888
+        1: |md Segments are the actual files on disk storing the stream data as the append-only log. A partition has one |
+        2: |md or more segments (split at 1 GiB by default), and only the last one is active. For each segment, there's |
+        3: |md an additional index file, allowing to quickly access the records by offset or timestamp. The topic retention |
+        4: |md (message expiry or max size) deletes only sealed segments. Sealed segments are opened on demand. |
+      }
+      wal: {
+        class: row
+        grid-rows: 1
+        horizontal-gap: 28
+        name: Partition WAL {class: name; width: 148; label.near: center-right}
+        prepares: VSR prepares {class: cell; width: 480}
+        tail: "" {class: tag; width: 148}
+      }
+      wal-text: {
+        class: row
+        grid-columns: 1
+        width: 888
+        1: |md The prepare WAL holds the VSR prepares since its last checkpoint, and a frontier file records how much of it |
+        2: |md is durable. The message bodies are stored once, in the segment files, and the WAL keeps a reference to them. |
+      }
+      io-text: {
+        class: row
+        grid-columns: 1
+        width: 888
+        1: |md The files (and network sockets) are read and written to using the io_uring (batching N calls |
+        2: |md into the single one, via the shared memory between the user space and kernel space). Moreover, |
+        3: |md the zero-copy deserialization greatly improves the throughput and tail latencies due to avoiding the |
+        4: |md unnecessary memcpy of the data. Overall, the usage of computing resources is also significantly lower. |
+      }
+    }
+  }
+
+  model.streams.header.title -> model.topics.header.title: {class: flow}
+  model.topics.header.title -> model.partitions.header.title: {class: flow}
+  model.partitions.header.title -> model.shards.header.title: {class: flow}
+  model.partitions -> bottom.storage: {class: flow}
+  head.metadata.journal.latest -> head.metadata.journal.entries.5: {class: pointer}
+  bottom.storage.segment-3.latest -> bottom.storage.segment-3.offsets.5: {class: pointer}
+}
+
+scenarios: {
+  dark: {
+    vars: {
+      sheet: "#070c18"
+      panel: "#0e1424"
+      line: "#2c323a"
+      box: "#161d2f"
+      box-line: "#465064"
+      text: "#F4F6FA"
+      muted: "#9ca3af"
+      accent: "#ff9103"
+      accent-line: "#ff9103"
+      accent-text: "#ff9103"
+      on-accent: "#0b1220"
+      logo: ./logo/SVG/iggy-apache-color-darkbg.svg
+    }
+  }
+}

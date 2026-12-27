@@ -16,6 +16,7 @@
 // under the License.
 
 use super::{JournalError, MAX_ENTRY_SIZE, PrepareJournal, find_complete_entry, truncate_or_fail};
+use crate::durable_storage::DurableStorage;
 use crate::file_storage::FileStorage;
 use std::io;
 use std::path::Path;
@@ -57,12 +58,16 @@ pub(super) enum TailHandling<'a> {
 }
 
 impl TailHandling<'_> {
-    pub(super) async fn damaged(
+    pub(super) async fn damaged<S>(
         &mut self,
-        storage: &FileStorage,
+        storage: &FileStorage<S>,
         pos: u64,
         reason: &'static str,
-    ) -> Result<(), JournalError> {
+    ) -> Result<(), JournalError>
+    where
+        S: DurableStorage,
+        S::File: Clone,
+    {
         match self {
             Self::Repair => truncate_or_fail(storage, pos, reason).await,
             Self::Inspect(report) => {
@@ -87,11 +92,15 @@ impl TailHandling<'_> {
     }
 }
 
-pub(super) async fn repairable_tail_len(
-    storage: &FileStorage,
+pub(super) async fn repairable_tail_len<S>(
+    storage: &FileStorage<S>,
     pos: u64,
     reason: &'static str,
-) -> Result<u64, JournalError> {
+) -> Result<u64, JournalError>
+where
+    S: DurableStorage,
+    S::File: Clone,
+{
     let file_len = storage.file_len();
     let trailing = file_len.saturating_sub(pos);
     if let Some(entry_pos) = find_complete_entry(storage, pos, file_len).await? {

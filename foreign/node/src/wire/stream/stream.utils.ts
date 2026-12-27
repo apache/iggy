@@ -41,7 +41,10 @@ export type Stream = {
   options: ParsedOptions,
   /** Options the server filled or computes, such as the encryption key source */
   derivedOptions: ParsedOptions,
-  /** Who chose the stream's at-rest key, `null` when the server reported none */
+  /**
+   * Who chose the stream's at-rest key. `None` for a plaintext stream, `null` when
+   * the server sent no value the enum recognizes
+   */
   encryptionKeySource: EncryptionKeySource | null,
   /** Fingerprint of the stream's data key, `null` for a plaintext stream */
   encryptionKeyFingerprint: string | null,
@@ -110,7 +113,7 @@ export const deserializeToStream = (r: Buffer, pos = 0): StreamDeserialized => {
   const explicit = deserializePrefixedOptions(r, pos + named);
   const derived = deserializePrefixedOptions(r, pos + named + explicit.bytesRead);
   const text = (key: string) => {
-    const value = derived.options[key] ?? explicit.options[key];
+    const value = explicit.options[key] ?? derived.options[key];
     return typeof value === 'string' ? value : null;
   };
   const source = text('encryption_key_source');

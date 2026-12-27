@@ -32,7 +32,7 @@ name: PR Triage Apply
 # pr-triage-reconcile.yml also starts it through workflow_dispatch for a PR
 # whose opening it never saw, and a maintainer can do the same by hand.
 #
-# Two jobs:
+# PR triage jobs:
 #   resolve  reads the numeric ids out of the artifact, checks the collect
 #            run really belongs to the claimed PR, and outputs the PR number
 #            and the trigger ids. A comment or review with no command and no
@@ -366,16 +366,14 @@ jobs:
               pr="$cpr"
               ;;
             pull_request)
-              # PR lifecycle. The action comes from the artifact, which a fork
-              # can forge, so it is checked against a fixed list and only
-              # selects whether the welcome comment is considered; the apply
-              # job acts on the PR's live state from the API, not on the
-              # action.
+              # A fork can forge the action. Only pass known actions to the
+              # jobs below, which read live PR and issue state from the API.
               cpr="$(jq -r '.pull_request.number // ""' "$f")"
               lifecycle="$(jq -r '.action // ""' "$f")"
               require_num "$cpr" pr_number
               case "$lifecycle" in
                 opened|ready_for_review|converted_to_draft|closed) ;;
+                reopened) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
                 *)
                   # Never print the action: it is fork-controlled, and the runner
                   # runs workflow commands from any line a step prints.
@@ -410,6 +408,17 @@ jobs:
             echo "review_id=${rid}"
           } >> "$GITHUB_OUTPUT"
 
+  # Opening triage can close the PR. Refresh issue ownership after it settles,
+  # including on reopen, which does not repeat the PR acceptance checks.
+  assignment-label:
+    needs: [resolve, apply]
+    if: ${{ !cancelled() && needs.resolve.outputs.lifecycle_action != '' }}
+    uses: $/.github/workflows/issue-labeler-assigner.yml
+    permissions:
+      issues: write
+      pull-requests: read
+      contents: read
+
   apply:
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
@@ -438,6 +447,7 @@ jobs:
           script: |
             const LABEL_REVIEW = 'S-waiting-on-review';
             const LABEL_AUTHOR = 'S-waiting-on-author';
+            const isStateLabel = name => name === LABEL_REVIEW || name === LABEL_AUTHOR;
             // Orthogonal to the S-* pair rather than a third state: `pinned`
             // is the only label stale-prs.yml exempts, so it is added and
             // removed on its own and never goes through replaceStateLabel.
@@ -589,8 +599,7 @@ jobs:
                   per_page: 100,
                 },
               ), 'listLabelsOnIssue (replaceStateLabel)')).map(l => l.name);
-              const next = names
-                .filter(n => n !== LABEL_REVIEW && n !== LABEL_AUTHOR);
+              const next = names.filter(name => !isStateLabel(name));
               if (add) next.push(add);
               await withRetry(() => github.rest.issues.setLabels({
                 owner: context.repo.owner,
@@ -912,8 +921,7 @@ jobs:
               },
             ), 'listLabelsOnIssue');
             const liveNames = liveLabels.map(l => l.name);
-            const hasState = liveNames.includes(LABEL_REVIEW)
-                          || liveNames.includes(LABEL_AUTHOR);
+            const hasState = liveNames.some(isStateLabel);
             core.info(`event=${eventName} state=${pr.state} draft=${pr.draft} has_state=${hasState}`);
 
             // pr.user can be null for deleted GitHub accounts; treat the
@@ -956,8 +964,7 @@ jobs:
             // pr-triage-reconcile.yml.
             const openingUnchecked = async () => {
               const events = await listIssueEvents();
-              return !events.some(e => (e.event === 'labeled'
-                  && e.label && (e.label.name === LABEL_REVIEW || e.label.name === LABEL_AUTHOR))
+              return !events.some(e => (e.event === 'labeled' && isStateLabel(e.label?.name))
                 || isBotClose(e));
             };
             const missedOpening = lifecycleAction !== 'opened'
@@ -1135,7 +1142,8 @@ jobs:
               const READY_RE = /^[ \t]*\/ready(?:\s|$)/m;
               const AUTHOR_RE = /^[ \t]*\/author(?:\s|$)/m;
               const PIN_RE = /^[ \t]*\/(unpin|pin)(?:\s|$)/m;
-              const [reviews, comments] = await Promise.all([
+              const changesState = reviewWantsAuthor || READY_RE.test(body) || AUTHOR_RE.test(body);
+              const [reviews, comments, events] = await Promise.all([
                 withRetry(() => github.paginate(github.rest.pulls.listReviews, {
                   owner: context.repo.owner,
                   repo: context.repo.repo,
@@ -1149,6 +1157,7 @@ jobs:
                   since: trigger.submitted_at,
                   per_page: 100,
                 }), 'listComments'),
+                changesState ? listIssueEvents() : [],
               ]);
               const later = [
                 ...reviews.filter(r => r.id !== reviewId && Date.parse(r.submitted_at) > submitted),
@@ -1188,9 +1197,16 @@ jobs:
               }
               const stateBy = later.find(cmd => admits(cmd, writers.has(cmd.login)).state);
               const pinBy = later.find(cmd => admits(cmd, writers.has(cmd.login)).pin);
-              if (stateBy) {
+              // GitHub already authorized the manual edit. A bot can apply an
+              // older event late, so its label timestamps cannot order reviews.
+              const manual = events.find(e => e.actor?.type === 'User'
+                && (e.event === 'labeled' || e.event === 'unlabeled')
+                && isStateLabel(e.label?.name)
+                && Date.parse(e.created_at) > submitted);
+              if (stateBy || manual) {
                 stateSuperseded = true;
-                core.info(`review ${reviewId}: state change superseded by a later command from ${stateBy.login}`);
+                const source = stateBy ? `command from ${stateBy.login}` : `manual label edit by ${manual.actor.login}`;
+                core.info(`review ${reviewId}: state change superseded by a later ${source}`);
               }
               if (pinBy) {
                 pinSuperseded = true;
@@ -1279,7 +1295,7 @@ jobs:
               if (!sawReady && /^\/ready(?:\s|$)/.test(line)) {
                 sawReady = true;
                 if (stateSuperseded) {
-                  core.info('/ready: skipped, superseded by a later state command');
+                  core.info('/ready: skipped, superseded by a later state change');
                 } else if (!(isCommitter || isPrAuthor)) {
                   core.info(`/ready: ignored, ${commentAuthor} lacks permission`);
                   denied = true;
@@ -1297,7 +1313,7 @@ jobs:
                 // author queue. Same gate as the implicit /author from a
                 // changes_requested review.
                 if (stateSuperseded) {
-                  core.info('/author: skipped, superseded by a later state command');
+                  core.info('/author: skipped, superseded by a later state change');
                 } else if (!isReviewFlipper) {
                   core.info(`/author: ignored, ${commentAuthor} not a committer or returning contributor`);
                   denied = true;
@@ -1380,7 +1396,7 @@ jobs:
             // REVIEW_AUTHOR_ASSOCS).
             if (reviewWantsAuthor && !sawReady && !sawAuthor) {
               if (stateSuperseded) {
-                core.info('review changes_requested: skipped, superseded by a later state command');
+                core.info('review changes_requested: skipped, superseded by a later state change');
               } else if (!isReviewFlipper) {
                 core.info(`review changes_requested: ignored, ` +
                           `${commentAuthor} (${commentAssoc}) not permitted`);

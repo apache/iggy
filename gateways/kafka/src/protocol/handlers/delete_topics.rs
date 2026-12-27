@@ -48,8 +48,8 @@ use crate::protocol::api::{
 };
 use crate::protocol::bounds_guard::validate_delete_topics_shape;
 use crate::protocol::handlers::{
-    another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
+    clamp_request_timeout, decode_guarded, encode_message, handle_versioned_request, is_controller,
+    is_supported_version, log_undecoded_admin_request, respond_or_close,
     unsupported_version_response,
 };
 
@@ -112,7 +112,8 @@ pub async fn handle(
             );
         }
     };
-    if another_controller(state, &connection.brokers) {
+    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
+    if !is_controller(state, &connection.brokers, deadline).await {
         return respond_or_close(
             encode_inner(api_version, &req.topic_names, ERROR_NOT_CONTROLLER),
             "DeleteTopics",
@@ -160,7 +161,6 @@ pub async fn handle(
     // `CreateTopics` already makes for a repeated topic name.
     let duplicate_names = find_duplicate_names(&req.topic_names);
 
-    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
     let results = delete_all_topics(
         bridge,
         &state.partition_growth,

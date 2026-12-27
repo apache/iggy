@@ -144,6 +144,78 @@ fn given_a_selector_update_without_its_file_sync_when_power_is_lost_should_repor
     );
 }
 
+#[test]
+fn given_a_torn_lower_slot_selector_when_reconciling_an_older_epoch_should_refuse_without_writing()
+{
+    let fixture = Fixture::new();
+    let traces = fixture.clean_update_traces();
+    for torn_volume in [0usize, 2usize] {
+        let write_cut = traces[torn_volume]
+            .iter()
+            .position(|operation| *operation == StorageOperation::Write)
+            .expect("selector write");
+        let volumes = fixture.reconciled_older();
+        volumes.storages[torn_volume].fail_at(write_cut, FaultMode::SilentTornWrite);
+        reconcile(
+            Some(&fixture.newer),
+            &fixture.directories(),
+            &mut Volumes::view(&volumes),
+        )
+        .expect("silent tear succeeds during epoch 2 reconcile");
+
+        let before: Vec<Option<Vec<u8>>> = (0..SLOTS)
+            .map(|slot| {
+                let path = selector_path(&fixture.directories()[&NodeSlot(slot)]);
+                Volumes::view(&volumes)
+                    .read(&path)
+                    .expect("read selector before")
+            })
+            .collect();
+        volumes.clear_traces();
+
+        let refused = reconcile(
+            Some(&fixture.older),
+            &fixture.directories(),
+            &mut Volumes::view(&volumes),
+        );
+
+        assert!(
+            matches!(
+                refused,
+                Err(SelectionError::Contradiction(
+                    upgrade::selection::Contradiction::NewerSelector {
+                        found: 2,
+                        recorded: 1,
+                        ..
+                    }
+                ))
+            ),
+            "torn volume {torn_volume}: {refused:?}"
+        );
+        for slot in 0..SLOTS {
+            let path = selector_path(&fixture.directories()[&NodeSlot(slot)]);
+            let after = Volumes::view(&volumes)
+                .read(&path)
+                .expect("read selector after");
+            assert_eq!(
+                after,
+                before[usize::from(slot)],
+                "torn volume {torn_volume}, slot {slot} was modified on refusal"
+            );
+            assert!(
+                check(
+                    Some(&fixture.older),
+                    NodeSlot(slot),
+                    fixture.older.build,
+                    &mut Volumes::view(&volumes),
+                )
+                .is_err(),
+                "torn volume {torn_volume}, slot {slot} admitted the older build"
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Failure {
     volume: usize,
@@ -316,18 +388,25 @@ impl Fixture {
         for (second_cut, second_operation) in recovery.iter().enumerate() {
             for mode in [FaultMode::Before, FaultMode::TornWrite] {
                 let retry = image.fork();
-                let mut after_failure = expected;
+                retry.clear_traces();
                 retry.storages[first.volume].fail_at(second_cut, mode.clone());
                 let retried = reconcile(
                     Some(&self.newer),
                     &self.directories(),
                     &mut Volumes::view(&retry),
                 );
+                let retry_wrote = retry.any_mutation_attempted();
                 retry.crash(Crash::PowerLoss);
-                after_failure[first.volume] = if retried.is_ok() {
-                    Expected::Newer
+                let after_failure = if retried.is_ok() {
+                    [Expected::Newer; 3]
+                } else if !retry_wrote {
+                    expected
                 } else {
-                    Expected::Either
+                    std::array::from_fn(|index| match index.cmp(&first.volume) {
+                        std::cmp::Ordering::Less => Expected::Newer,
+                        std::cmp::Ordering::Equal => Expected::Either,
+                        std::cmp::Ordering::Greater => expected[index],
+                    })
                 };
                 self.assert_whole_selectors(&retry, after_failure, torn)
                     .unwrap_or_else(|violation| {
@@ -381,19 +460,30 @@ impl Fixture {
             &self.directories(),
             &mut Volumes::view(&volumes),
         );
+        let wrote = volumes.any_mutation_attempted();
         volumes.crash(first.crash);
         let slot = NodeSlot(u8::try_from(first.volume).expect("slot fits"));
         let torn = (first.mode == FaultMode::SilentTornWrite
             && first.operation == StorageOperation::Write
             && outcome.is_ok())
         .then_some(slot);
-        let expected = std::array::from_fn(|index| match index.cmp(&first.volume) {
-            std::cmp::Ordering::Less => Expected::Newer,
-            std::cmp::Ordering::Equal if outcome.is_ok() && torn.is_none() => Expected::Newer,
-            std::cmp::Ordering::Equal => Expected::Either,
-            std::cmp::Ordering::Greater if outcome.is_ok() => Expected::Newer,
-            std::cmp::Ordering::Greater => Expected::Older,
-        });
+        let expected = if outcome.is_ok() {
+            std::array::from_fn(|index| {
+                if index == first.volume && torn.is_some() {
+                    Expected::Either
+                } else {
+                    Expected::Newer
+                }
+            })
+        } else if !wrote {
+            [Expected::Older; 3]
+        } else {
+            std::array::from_fn(|index| match index.cmp(&first.volume) {
+                std::cmp::Ordering::Less => Expected::Newer,
+                std::cmp::Ordering::Equal => Expected::Either,
+                std::cmp::Ordering::Greater => Expected::Older,
+            })
+        };
         (volumes, torn, expected)
     }
 
@@ -529,6 +619,21 @@ impl Volumes {
         for storage in &self.storages {
             storage.clear_trace();
         }
+    }
+
+    fn any_mutation_attempted(&self) -> bool {
+        self.storages.iter().any(|storage| {
+            storage.trace().iter().any(|operation| {
+                matches!(
+                    operation,
+                    StorageOperation::Write
+                        | StorageOperation::FileSync
+                        | StorageOperation::Rename
+                        | StorageOperation::DirectorySync
+                        | StorageOperation::Unlink
+                )
+            })
+        })
     }
 
     fn crash(&self, crash: Crash) {

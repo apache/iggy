@@ -99,7 +99,7 @@ const MESSAGE_LESS_GROUP_ID: u64 = 7;
 const MESSAGE_LESS_EXTERNAL_GROUP_ID: u32 = 5;
 const MESSAGE_LESS_EXTERNAL_OFFSET: u64 = 9;
 
-pub(super) fn checksummed_segment_prepare(
+pub fn checksummed_segment_prepare(
     op: u64,
     parent: u128,
     offset: u64,
@@ -541,6 +541,7 @@ pub fn poll_read_result<B: MessageBus>(
         truncated: false,
         read_error: None,
         first_batch_over_limit: false,
+        missing_remote_segment: None,
     }
 }
 
@@ -755,6 +756,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
+        origin: crate::PrimaryTransferOrigin::Coordinator,
     }
 }
 

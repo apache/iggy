@@ -20,11 +20,16 @@ use crate::iggy_partition::tests::{
     build_segment_record, checksumless_send_request, poll_read_result,
     test_partition_with_pipeline, test_partition_with_replicas,
 };
+use crate::release_activation::{
+    INITIALIZED_BYTES, InitializedReleaseFloor, RELEASE_ACTIVATION_MACHINE, ReleaseActivation,
+};
 use crate::state_machine::tests::{commit_all, head, refusal};
+use crate::state_machine::{RegistrationError, StateMachineSnapshot};
 use crate::{Partition, PollingConsumer};
 use consensus::LocalPipeline;
 use iggy_common::IggyError;
 use message_bus::IggyMessageBus;
+use std::time::Instant;
 
 const OPERATION: u64 = 40;
 
@@ -158,6 +163,62 @@ fn given_a_snapshot_when_restored_should_replay_the_seal_and_the_floor() {
     assert!(restored.restore(&snapshot[1..]).is_err());
     let mut empty = MigrationSeal::default();
     assert!(empty.restore(&[0; STATE_BYTES]).is_err(), "no flags");
+}
+
+#[compio::test]
+async fn given_a_committed_send_when_retried_during_coordination_should_replay_its_receipt() {
+    let mut partition = Box::new(test_partition_with_replicas(1));
+    partition
+        .register_builtin_state_machines()
+        .expect("register");
+    let send = send_request(&partition, 0, 1);
+    assert!(
+        partition
+            .migration_receipt(send.deep_copy())
+            .await
+            .is_none()
+    );
+    assert_eq!(head(&partition), 0);
+    let (sender, receiver) = consensus::oneshot_channel();
+    Box::pin(partition.on_request(send.deep_copy(), Some(sender))).await;
+    commit_all(&mut partition).await;
+    let receipt = receiver.await.expect("original reply");
+    assert_eq!(receipt.header().status, 0);
+    assert!(receipt.header().has_committed_result());
+    let cached = partition
+        .migration_receipt(send.deep_copy())
+        .await
+        .expect("receipt before the local seal");
+    assert_eq!(cached.as_slice(), receipt.as_slice());
+
+    let replay = async |primary: &mut IggyPartition<IggyMessageBus>| {
+        let before = head(primary);
+        let (retry, result) = consensus::oneshot_channel();
+        Box::pin(primary.on_request(send.deep_copy(), Some(retry))).await;
+        let reply = result.await.expect("replayed reply");
+        assert_eq!(reply.header().status, 0);
+        assert_eq!(reply.as_slice(), receipt.as_slice());
+        assert_eq!(head(primary), before);
+    };
+    partition.begin_handover_drain(Instant::now());
+    replay(&mut partition).await;
+    let fresh = send_request(&partition, 1, 2);
+    assert_eq!(
+        refusal(&mut partition, fresh).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    partition.end_handover_drain();
+
+    let target = partition_target(&partition);
+    let seal = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 1)
+        .expect("seal request");
+    Box::pin(partition.on_request(seal, None)).await;
+    assert!(partition.command_in_flight(MIGRATION_SEAL));
+    replay(&mut partition).await;
+    commit_all(&mut partition).await;
+    assert!(partition.migration_seal().is_some());
+    replay(&mut partition).await;
 }
 
 #[compio::test]
@@ -337,7 +398,7 @@ async fn given_a_queued_seal_when_a_send_arrives_should_refuse_before_a_prepare_
     );
 }
 
-struct FullCheckpoint;
+struct FullCheckpoint(usize);
 
 impl PartitionStateMachine for FullCheckpoint {
     fn id(&self) -> MachineId {
@@ -350,7 +411,7 @@ impl PartitionStateMachine for FullCheckpoint {
         Applied::Refused
     }
     fn snapshot_size(&self) -> usize {
-        SNAPSHOT_BYTES_MAX - 32
+        self.0
     }
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         out.resize(out.len() + self.snapshot_size(), 0);
@@ -364,35 +425,95 @@ impl PartitionStateMachine for FullCheckpoint {
     fn reset(&mut self) {}
 }
 
-#[compio::test]
-async fn given_no_space_for_a_seal_when_aborting_should_acknowledge_without_enlarging_the_checkpoint()
- {
+#[test]
+fn given_no_room_for_an_unseal_when_registering_machines_should_refuse_either_order() {
+    let full = || Box::new(FullCheckpoint(SNAPSHOT_BYTES_MAX - 32));
     let mut partition = sealable_partition(1);
+    assert!(matches!(
+        partition.register_state_machine(full()),
+        Err(RegistrationError::SnapshotTooLarge { .. })
+    ));
+    assert!(partition.migration_seal_checkpoint_fits());
+
+    let mut reverse = Box::new(test_partition_with_replicas(1));
+    reverse.register_state_machine(full()).expect("register");
+    assert!(matches!(
+        reverse.register_state_machine(Box::new(MigrationSeal::default())),
+        Err(RegistrationError::SnapshotTooLarge { .. })
+    ));
+}
+
+#[test]
+fn given_room_for_one_barrier_when_admitting_another_should_reserve_the_unseal() {
+    let mut partition = Box::new(test_partition_with_replicas(1));
     partition
-        .register_state_machine(Box::new(FullCheckpoint))
+        .register_builtin_state_machines()
+        .expect("builtins");
+    partition
+        .register_state_machine(Box::new(FullCheckpoint(SNAPSHOT_BYTES_MAX - 160)))
         .expect("register");
-    let before = partition.state_machines.snapshot_size();
-    assert!(before <= SNAPSHOT_BYTES_MAX);
-    assert!(!partition.migration_seal_checkpoint_fits());
+    assert!(partition.migration_seal_checkpoint_fits());
+    assert!(!partition.release_activation_checkpoint_fits());
+    assert!(!partition.import_fence_checkpoint_fits());
+}
+
+#[compio::test]
+async fn given_a_full_checkpoint_when_restored_should_keep_the_unseal_and_its_floor() {
+    let mut partition = sealable_partition(1);
+    let framing = StateMachineSnapshot::from_parts(
+        0,
+        &[
+            (MIGRATION_SEAL_MACHINE, &[0; STATE_BYTES]),
+            (MachineId(90), &[]),
+        ],
+    )
+    .encoded_size();
+    let full = || Box::new(FullCheckpoint(SNAPSHOT_BYTES_MAX - framing));
+    partition.register_state_machine(full()).expect("register");
+    assert!(partition.migration_seal_checkpoint_fits());
+    assert!(!partition.import_fence_checkpoint_fits());
     let target = partition_target(&partition);
-    let seal = partition
-        .command_request(MIGRATION_SEAL, &target.encode(), 1)
-        .expect("seal");
-    assert_eq!(
-        refusal(&mut partition, seal).await,
-        IggyError::InvalidCommand.as_code()
-    );
     let unseal = partition
-        .command_request(MIGRATION_UNSEAL, &target.encode(), 2)
+        .command_request(MIGRATION_UNSEAL, &target.encode(), 1)
         .expect("unseal");
     Box::pin(partition.on_request(unseal, None)).await;
     commit_all(&mut partition).await;
+    let record = partition.migration_unsealed().expect("unseal");
     assert_eq!(
-        partition.migration_unsealed().expect("unseal").operation_id,
-        OPERATION
+        record,
+        MigrationUnsealRecord {
+            operation_id: OPERATION,
+            op: 1
+        }
     );
-    assert_eq!(partition.state_machines.snapshot_size(), before);
-    assert!(partition.migration_seal().is_none());
+    assert!(partition.migration_seal_checkpoint_fits());
+    let snapshot = partition
+        .machines_snapshot_at(record.op)
+        .expect("checkpoint")
+        .expect("state");
+    assert_eq!(snapshot.encoded_size(), SNAPSHOT_BYTES_MAX);
+    let mut bytes = Vec::new();
+    snapshot.encode_into(&mut bytes);
+    let decoded = StateMachineSnapshot::decode(&bytes).expect("bounded snapshot");
+    let mut restarted = sealable_partition(1);
+    restarted.register_state_machine(full()).expect("register");
+    restarted
+        .restore_machines(Some(&decoded), record.op)
+        .expect("restore");
+    assert_eq!(restarted.migration_unsealed(), Some(record));
+    let payload = &target.encode();
+    for (op, kind) in [(2, MIGRATION_UNSEAL), (3, MIGRATION_SEAL)] {
+        let command = MachineCommand { kind, payload };
+        assert_eq!(
+            restarted
+                .state_machines
+                .apply_prepared(&prepare(&target, op, 99), command)
+                .expect("apply"),
+            Applied::Refused
+        );
+    }
+    assert_eq!(restarted.migration_unsealed(), Some(record));
+    assert!(restarted.migration_seal().is_none());
 }
 
 #[compio::test]
@@ -417,4 +538,165 @@ async fn given_a_pending_or_applied_seal_when_a_poll_finishes_should_refuse_auto
         Err(IggyError::ClusterOperationActive)
     ));
     assert_eq!(partition.get_consumer_offset(consumer), None);
+}
+
+#[test]
+fn given_both_seal_and_release_builtins_when_registering_should_reserve_both() {
+    let framing = StateMachineSnapshot::from_parts(
+        0,
+        &[
+            (RELEASE_ACTIVATION_MACHINE, &[0; INITIALIZED_BYTES]),
+            (MIGRATION_SEAL_MACHINE, &[0; STATE_BYTES]),
+            (MachineId(90), &[]),
+        ],
+    )
+    .encoded_size();
+    let too_large = SNAPSHOT_BYTES_MAX - framing + 1;
+
+    // Builtins first, then full machine.
+    let mut builtins_first = Box::new(test_partition_with_replicas(1));
+    builtins_first
+        .register_builtin_state_machines()
+        .expect("builtins");
+    assert!(matches!(
+        builtins_first.register_state_machine(Box::new(FullCheckpoint(too_large))),
+        Err(RegistrationError::SnapshotTooLarge { .. })
+    ));
+
+    // Full machine -> ReleaseActivation -> MigrationSeal.
+    let mut release_before_seal = Box::new(test_partition_with_replicas(1));
+    release_before_seal
+        .register_state_machine(Box::new(FullCheckpoint(too_large)))
+        .expect("full");
+    release_before_seal
+        .register_state_machine(Box::new(ReleaseActivation::default()))
+        .expect("release");
+    assert!(matches!(
+        release_before_seal.register_state_machine(Box::new(MigrationSeal::default())),
+        Err(RegistrationError::SnapshotTooLarge { .. })
+    ));
+
+    // Full machine -> MigrationSeal -> ReleaseActivation.
+    let mut seal_before_release = Box::new(test_partition_with_replicas(1));
+    seal_before_release
+        .register_state_machine(Box::new(FullCheckpoint(too_large)))
+        .expect("full");
+    seal_before_release
+        .register_state_machine(Box::new(MigrationSeal::default()))
+        .expect("seal fits alone");
+    assert!(matches!(
+        seal_before_release.register_state_machine(Box::new(ReleaseActivation::default())),
+        Err(RegistrationError::SnapshotTooLarge { .. })
+    ));
+
+    // At the exact boundary, both an inherited release floor and the first unseal fit.
+    let mut exact = Box::new(test_partition_with_replicas(1));
+    exact.register_builtin_state_machines().expect("builtins");
+    exact
+        .register_state_machine(Box::new(FullCheckpoint(SNAPSHOT_BYTES_MAX - framing)))
+        .expect("exact boundary fits");
+    let init = InitializedReleaseFloor {
+        generation: 10,
+        published_op: 20,
+        namespace: exact.consensus().group(),
+        incarnation: exact.created_revision(),
+        level: 2,
+    };
+    let mut bytes = Vec::with_capacity(INITIALIZED_BYTES);
+    bytes.extend_from_slice(&init.generation.to_le_bytes());
+    bytes.extend_from_slice(&init.published_op.to_le_bytes());
+    bytes.extend_from_slice(&init.namespace.to_le_bytes());
+    bytes.extend_from_slice(&init.incarnation.to_le_bytes());
+    bytes.extend_from_slice(&init.level.to_le_bytes());
+    exact
+        .state_machines
+        .machine_mut::<ReleaseActivation>(RELEASE_ACTIVATION_MACHINE)
+        .expect("release machine")
+        .restore(&bytes)
+        .expect("install inherited floor");
+    let target = partition_target(&exact);
+    assert_eq!(
+        exact
+            .state_machines
+            .apply_prepared(&prepare(&target, 1, 77), unseal_command(&target))
+            .expect("apply unseal"),
+        Applied::Changed
+    );
+    let snapshot = exact
+        .machines_snapshot_at(1)
+        .expect("checkpoint fits")
+        .expect("snapshot");
+    assert_eq!(snapshot.encoded_size(), SNAPSHOT_BYTES_MAX);
+}
+
+#[compio::test]
+async fn given_a_full_retry_table_when_sealed_should_return_cluster_operation_active() {
+    let mut partition = sealable_partition(1);
+    partition.set_dedup_clients_max(1);
+    let existing = send_request(&partition, 0, 1);
+    let (sender, receiver) = consensus::oneshot_channel();
+    Box::pin(partition.on_request(existing.deep_copy(), Some(sender))).await;
+    commit_all(&mut partition).await;
+    let receipt = receiver.await.expect("committed receipt");
+    assert_eq!(receipt.header().status, 0);
+    assert!(
+        !partition
+            .consensus()
+            .has_retry_capacity(partition.dedup(), 2)
+    );
+
+    let target = partition_target(&partition);
+    let seal = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 1)
+        .expect("seal");
+    Box::pin(partition.on_request(seal, None)).await;
+    commit_all(&mut partition).await;
+
+    let fresh = send_request(&partition, 1, 2);
+    assert_eq!(
+        refusal(&mut partition, fresh.deep_copy()).await,
+        IggyError::ClusterOperationActive.as_code()
+    );
+    assert!(partition.migration_receipt(fresh).await.is_none());
+
+    let cached = partition
+        .migration_receipt(existing)
+        .await
+        .expect("existing client keeps its receipt");
+    assert_eq!(cached.as_slice(), receipt.as_slice());
+}
+
+#[compio::test]
+async fn given_an_in_flight_request_when_retrying_a_committed_receipt_should_return_the_receipt() {
+    let mut partition = sealable_partition(3);
+    let first = send_request(&partition, 0, 1);
+    let (sender, receiver) = consensus::oneshot_channel();
+    Box::pin(partition.on_request(first.deep_copy(), Some(sender))).await;
+    commit_all(&mut partition).await;
+    let receipt = receiver.await.expect("first committed receipt");
+    assert_eq!(receipt.header().status, 0);
+
+    // Put request 2 from the same client in flight (3 replicas, no peers -> stays uncommitted).
+    let second = send_request(&partition, 1, 1).transmute_header(
+        |mut header, next: &mut RoutedRequestHeader| {
+            header.request = 2;
+            *next = header;
+        },
+    );
+    Box::pin(partition.on_request(second, None)).await;
+    assert_eq!(
+        partition.consensus().pending_request(1),
+        Some((1, 2, Operation::SendMessages))
+    );
+
+    let cached = partition
+        .migration_receipt(first.deep_copy())
+        .await
+        .expect("receipt is not hidden by request 2");
+    assert_eq!(cached.as_slice(), receipt.as_slice());
+
+    let (retry_sender, retry_receiver) = consensus::oneshot_channel();
+    Box::pin(partition.on_request(first, Some(retry_sender))).await;
+    let replayed = retry_receiver.await.expect("on_request replays receipt");
+    assert_eq!(replayed.as_slice(), receipt.as_slice());
 }

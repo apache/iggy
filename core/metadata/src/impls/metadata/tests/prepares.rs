@@ -1268,7 +1268,10 @@ fn given_begin_migration_without_verifier_or_root_when_projecting_should_refuse_
 
 #[test]
 fn given_removed_voter_admission_refusal_when_checking_classification_should_reply_not_evict() {
-    assert!(super::super::is_admission_refusal(
-        &IggyError::ClusterMetadataVoterRemoved
-    ));
+    for refusal in [
+        IggyError::ClusterMetadataVoterRemoved,
+        IggyError::ClusterStoreObjectsHeld,
+    ] {
+        assert!(super::super::is_admission_refusal(&refusal), "{refusal}");
+    }
 }

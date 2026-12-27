@@ -366,6 +366,48 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         Ok(doomed.len())
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal drops the entries from its in-memory maps at once"
+    )]
+    async fn remove_ops(&self, ops: &[u64]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if self.fail_next_truncate.replace(false) {
+            return Err(std::io::Error::other("injected journal truncation failure"));
+        }
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted = ops.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted[0] == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "journal removal requires 1-based operations",
+            ));
+        }
+        #[cfg(debug_assertions)]
+        let _guard = JournalAccessGuard::new(&self.accessing);
+        let headers = unsafe { &mut *self.headers.get() };
+        let offsets = unsafe { &mut *self.offsets.get() };
+        let doomed: Vec<u64> = headers
+            .keys()
+            .copied()
+            .filter(|op| sorted.binary_search(op).is_ok())
+            .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        self.rewrite_from_index();
+        for op in &doomed {
+            headers.remove(op);
+            offsets.remove(op);
+        }
+        self.last_op.set(headers.keys().copied().max());
+        Ok(doomed.len())
+    }
+
     /// The snapshot watermark: entries at or below it are evictable.
     ///
     /// Load-bearing even though this journal retains every entry. The repair server
@@ -866,11 +908,23 @@ impl SimSuperblock {
         self.latest.borrow().clone()
     }
 
+    /// Replace the latest payload off the executor, as the harness does for a write
+    /// of the server's recovery.
+    pub fn write_sync(&self, payload: Vec<u8>) {
+        *self.latest.borrow_mut() = Some(payload);
+    }
+
     /// Make every subsequent write fail, a persistent write fault, so the durability
     /// gate withholds view-scoped sends. See `Self::fail_writes`.
     #[cfg(test)]
     pub fn set_fail_writes(&self) {
         self.fail_writes.set(true);
+    }
+
+    /// End the fault of [`Self::set_fail_writes`].
+    #[cfg(test)]
+    pub fn clear_fail_writes(&self) {
+        self.fail_writes.set(false);
     }
 
     /// Make every subsequent write suspend once before completing, so tasks that

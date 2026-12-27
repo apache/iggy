@@ -292,6 +292,7 @@ async fn given_a_primary_behind_its_view_start_when_a_command_arrives_should_ref
         }
     });
     assert!(partition.consensus.is_primary() && partition.consensus.is_normal());
+    assert!(partition.persist_superblock_if_needed().await);
     assert_eq!(partition.consensus.commit_min(), 0);
     assert_eq!(partition.consensus.commit_max(), 0);
     assert!(!partition.state_machines_current());

@@ -201,7 +201,7 @@ impl History {
             Step::Pass => Box::pin(self.pass()).await,
             Step::RefusedPublish => {
                 if let Some((id, _, _, _)) = self.partition.begin_manifest_publish(self.now) {
-                    let refused = Ok(Err(ObjectStoreError::Unavailable("503".to_owned())));
+                    let refused = Ok(Err(ObjectStoreError::Unavailable("503".to_owned()).into()));
                     self.partition
                         .finish_manifest_publish(id, &refused, self.now);
                 }
@@ -340,7 +340,7 @@ impl History {
             started_at.as_micros() + u64::try_from(MANIFEST_REPEAT_AFTER.as_micros()).unwrap();
         let outcome = if self.now.as_micros() <= deadline {
             Ok(put_manifest(
-                self.store(),
+                (self.store(), &layout()),
                 &layout().manifest_key(&manifest.prefix),
                 Bytes::from(manifest.encode()),
                 manifest.writer,
@@ -348,7 +348,9 @@ impl History {
             )
             .await)
         } else {
-            Ok(Err(ObjectStoreError::Transport("timed out".to_owned())))
+            Ok(Err(
+                ObjectStoreError::Transport("timed out".to_owned()).into()
+            ))
         };
         self.partition
             .finish_manifest_publish(id, &outcome, self.now);

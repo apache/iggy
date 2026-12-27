@@ -108,8 +108,10 @@ use std::time::Duration;
 mod commit_batches;
 mod control_frames;
 mod io_lanes;
+mod metadata_fences;
 mod metadata_repair;
 mod migration_seals;
+mod poisoned_journal;
 mod released_bodies;
 mod repair_donors;
 mod repair_rings;
@@ -537,7 +539,9 @@ fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
     stream.topics.insert(topic);
     inner.items.insert(Arc::new(stream), WITHOUT_OP);
     shape(&mut inner);
-    let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
+    let users = Users::default();
+    users.ensure_root_user("iggy", "password-hash");
+    let metadata = IoTestMetadata::new((users, (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
     let (sender, inbox, replies) = shard_channel(0, 2, 1);
     let owner = IoTestShard::<B>::new(
@@ -665,7 +669,9 @@ async fn journaling_primary(
     );
     consensus.set_view(REPAIR_VIEW);
     consensus.set_log_view(REPAIR_VIEW);
+    consensus.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     consensus.init();
+    consensus.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,

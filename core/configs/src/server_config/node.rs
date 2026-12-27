@@ -35,8 +35,10 @@ pub struct NodeConfig {
     /// the server deriving one from its bind address.
     #[serde(default)]
     pub advertised_address: Option<String>,
-    /// Free space the node keeps on its data disk. While less is free, the
-    /// node refuses new messages for the partitions it leads. `0` disables it.
+    /// Free space the node keeps on its data disk. The node refuses a batch of
+    /// new messages for a partition it leads with `FreeSpaceReserveReached`
+    /// (4109) when less would be free once the batch is written. `0` disables
+    /// it.
     /// While the data disk reports no size, as ramfs does, it refuses nothing.
     #[serde(default = "default_free_space_reserve")]
     #[config_env(leaf)]

@@ -18,8 +18,9 @@
 //! Settings the hosting environment supplies when the UI starts.
 //!
 //! The bundle ships a `config.json` with an empty `api_url`, so the UI that
-//! `iggy-server` embeds calls its own origin. The standalone image serves a
-//! copy written from `PUBLIC_IGGY_API_URL` when the container starts.
+//! `iggy-server` embeds calls its own origin. The server answers that path
+//! with its own settings instead of the file, and the standalone image serves
+//! a copy written from its `PUBLIC_IGGY_*` variables when the container starts.
 
 use gloo_net::http::Request;
 use serde::Deserialize;
@@ -29,10 +30,27 @@ use serde::Deserialize;
 /// port without editing the committed file.
 const BUILD_API_URL: Option<&str> = option_env!("IGGY_WEB_UI_API_URL");
 
-#[derive(Debug, Default, Deserialize)]
+/// The scrape path that `[http.metrics]` sets by default.
+const DEFAULT_METRICS_PATH: &str = "/metrics";
+
+/// Defaults that match a server with default settings, for a file from before
+/// these fields.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
 pub struct RuntimeConfig {
-    #[serde(default)]
     api_url: String,
+    metrics_enabled: bool,
+    metrics_path: String,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            api_url: String::new(),
+            metrics_enabled: true,
+            metrics_path: DEFAULT_METRICS_PATH.to_owned(),
+        }
+    }
 }
 
 /// Any failure other than a missing file. Falling back to the serving origin
@@ -67,6 +85,11 @@ impl RuntimeConfig {
             }),
             status => Err(ConfigError::Status { url, status }),
         }
+    }
+
+    /// The scrape path, `None` when the server has metrics off.
+    pub fn metrics_path(&self) -> Option<&str> {
+        self.metrics_enabled.then_some(self.metrics_path.as_str())
     }
 
     /// Empty means the origin that served the UI.
@@ -104,6 +127,20 @@ mod tests {
         let committed: RuntimeConfig =
             serde_json::from_str(include_str!("../public/config.json")).unwrap();
         assert_eq!(committed.api_url, "");
+    }
+
+    #[test]
+    fn given_metrics_settings_when_reading_should_use_the_path_only_when_enabled() {
+        let parse = |text| serde_json::from_str::<RuntimeConfig>(text).unwrap();
+        assert_eq!(parse("{}").metrics_path(), Some("/metrics"));
+        assert_eq!(
+            parse(r#"{"metrics_enabled":true,"metrics_path":"/custom"}"#).metrics_path(),
+            Some("/custom")
+        );
+        assert_eq!(
+            parse(r#"{"metrics_enabled":false,"metrics_path":""}"#).metrics_path(),
+            None
+        );
     }
 
     #[test]

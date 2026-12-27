@@ -203,7 +203,7 @@ fn plan(
     scan: &FreshScan,
     adopt_unproven: bool,
 ) -> PartitionRecovery {
-    plan_partition(RETIRED, prefix(), manifest, scan, adopt_unproven).unwrap()
+    plan_partition(RETIRED, prefix(), manifest.into(), scan, adopt_unproven).unwrap()
 }
 
 /// `(base_offset, message_count)` of each batch the plan takes.
@@ -506,11 +506,23 @@ fn given_a_manifest_of_another_partition_when_planning_should_refuse_it() {
     tiered.segments_keyed_by_both_offsets = false;
 
     assert!(matches!(
-        plan_partition(RETIRED, prefix(), Some(other), &FreshScan::default(), true),
+        plan_partition(
+            RETIRED,
+            prefix(),
+            Some(other).into(),
+            &FreshScan::default(),
+            true
+        ),
         Err(RecoveryPlanError::ManifestOfAnotherPartition { .. })
     ));
     assert_eq!(
-        plan_partition(RETIRED, prefix(), Some(tiered), &FreshScan::default(), true),
+        plan_partition(
+            RETIRED,
+            prefix(),
+            Some(tiered).into(),
+            &FreshScan::default(),
+            true
+        ),
         Err(RecoveryPlanError::NotLongTermSegments(prefix()))
     );
 }
