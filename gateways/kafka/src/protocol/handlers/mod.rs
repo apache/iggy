@@ -264,12 +264,12 @@ pub(crate) fn may_manage_topics(principal: Option<&AuthenticatedPrincipal>, api:
 pub(crate) use may_manage_topics as may_delete_groups;
 
 /// The topics a principal may commit offsets to. See [`commit_access`].
-#[derive(Debug, Clone)]
-pub(crate) enum CommitAccess {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CommitAccess<'a> {
     /// Every topic.
     Any,
     /// The topics that these stream and topic grants cover.
-    Scoped(Arc<TopicReads>),
+    Scoped(&'a TopicReads),
     /// No topic.
     Never,
 }
@@ -282,7 +282,7 @@ pub(crate) enum CommitAccess {
 /// `DescribeAcls` shows as that `READ`), on the topic's stream, or on the topic. Every commit asks
 /// for the same, so whether it may store does not depend on whether the group exists yet. A
 /// principal whose permissions were never read commits nowhere.
-fn commit_access(principal: Option<&AuthenticatedPrincipal>) -> CommitAccess {
+fn commit_access(principal: Option<&AuthenticatedPrincipal>) -> CommitAccess<'_> {
     let Some(principal) = principal.filter(|principal| !principal.is_anonymous()) else {
         return CommitAccess::Any;
     };
@@ -293,7 +293,7 @@ fn commit_access(principal: Option<&AuthenticatedPrincipal>) -> CommitAccess {
     } else if principal.topic_reads.is_empty() {
         CommitAccess::Never
     } else {
-        CommitAccess::Scoped(Arc::clone(&principal.topic_reads))
+        CommitAccess::Scoped(&principal.topic_reads)
     }
 }
 
@@ -343,14 +343,17 @@ pub(crate) fn group_refusal(
 }
 
 /// [`group_refusal`] for a request that only describes groups. A principal with Iggy's
-/// `read_servers`, the cluster `DESCRIBE` of `DescribeAcls`, may do that too.
+/// `read_servers`, the cluster `DESCRIBE` of `DescribeAcls`, may do that too, once its permissions
+/// were read.
 pub(crate) fn group_view_refusal(
     state: &GatewayState,
     principal: Option<&AuthenticatedPrincipal>,
     api: &str,
     group: &str,
 ) -> Option<i16> {
-    if principal.is_some_and(|principal| principal.permissions.read_servers) {
+    if principal
+        .is_some_and(|principal| principal.permissions_known && principal.permissions.read_servers)
+    {
         return None;
     }
     group_refusal(state, principal, api, group)
@@ -640,6 +643,27 @@ mod tests {
             Some(ERROR_GROUP_AUTHORIZATION_FAILED),
             "permissions that were read"
         );
+    }
+
+    /// Permissions count only once they were read, also the one that shows groups.
+    #[test]
+    fn given_permissions_that_were_not_read_should_not_show_groups_for_read_servers() {
+        let state = GatewayState::stub(1024);
+        let read = alice(PrincipalPermissions {
+            read_servers: true,
+            ..PrincipalPermissions::default()
+        });
+        let unread = AuthenticatedPrincipal {
+            permissions_known: false,
+            ..read.clone()
+        };
+
+        let [shown, refused] = [read, unread].map(|principal| {
+            group_view_refusal(&state, Some(&principal), "DescribeGroups", "orders-app")
+        });
+
+        assert_eq!(shown, None);
+        assert_eq!(refused, Some(ERROR_GROUP_AUTHORIZATION_FAILED));
     }
 
     #[test]

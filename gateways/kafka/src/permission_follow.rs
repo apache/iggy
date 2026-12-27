@@ -31,7 +31,7 @@ pub struct PermissionFollow<'a> {
     /// When the principal signed in. `None` before that, and for `ANONYMOUS`: it names no Iggy
     /// user, so no change applies to it.
     signed_in_at: Option<Instant>,
-    /// Whether a lookup read the principal, and the board did not show its user since. A node
+    /// Whether a lookup read the principal, and no read of the log since showed its user. A node
     /// that is behind the board can have answered it. A login is an entry of the log itself, so
     /// what was read after one is never behind.
     unconfirmed: bool,
@@ -78,10 +78,15 @@ impl<'a> PermissionFollow<'a> {
                 format!("user {}", principal.username),
             ));
         }
+        // Asked first, so the board holds each user of that read.
+        let read_since_lookup = !self.unconfirmed || board.read_since(signed_in_at);
         let change = board
             .changed_since(principal.user, &principal.username, &mut self.seen)
-            .or_else(|| self.confirm(board, principal.user, signed_in_at));
+            .or_else(|| self.confirm(board, principal.user, read_since_lookup));
         match change {
+            // The board can hold older permissions than the lookup read. They wait for the next
+            // read of the log, and a call after it takes what the board holds then.
+            Some(UserAccess::Active(_)) if !read_since_lookup => {}
             Some(UserAccess::Active(grants)) => {
                 principal.permissions = grants.permissions;
                 principal.topic_reads = grants.topic_reads;
@@ -112,23 +117,21 @@ impl<'a> PermissionFollow<'a> {
         Ok(revision)
     }
 
-    /// What `board` says of `user`, which a lookup read at `looked_up_at`, until it said something
-    /// once. A user that it does not hold after a read since the lookup is deleted. While the
-    /// board does not follow the log, the lookup can be the newer one, so it stands.
+    /// What `board` says of `user`, which a lookup read, until a read of the log since the lookup
+    /// showed it once. A user that the board does not hold after such a read is deleted. While
+    /// the board does not follow the log, the lookup can be the newer one, so it stands.
     fn confirm(
         &self,
         board: &PermissionBoard,
         user: Option<UserKey>,
-        looked_up_at: Instant,
+        read_since_lookup: bool,
     ) -> Option<UserAccess> {
         if !self.unconfirmed || !board.follows() {
             return None;
         }
-        // Asked first, so the board holds each user of that read.
-        let read_since = board.read_since(looked_up_at);
         board
             .access_of(user?)
-            .or_else(|| read_since.then_some(UserAccess::Revoked))
+            .or_else(|| read_since_lookup.then_some(UserAccess::Revoked))
     }
 
     /// The principal just signed in. Changes after `revision`, from before the sign-in, apply to
@@ -400,6 +403,56 @@ mod tests {
         assert!(not_following.is_ok() && following.is_ok());
         assert!(from_the_lookup.manage_topics);
         assert_eq!(principal.permissions, PrincipalPermissions::default());
+    }
+
+    /// The user lost the permission right before the lookup, and the last read of the log started
+    /// before that. What the board holds is then the older one, also when it took it only after
+    /// the connection opened. The next read has the change.
+    #[test]
+    fn given_a_lookup_newer_than_the_board_should_keep_it_until_the_next_read_of_the_log() {
+        let managed_topics = UserAccess::Active(Grants {
+            permissions: alice_from_a_node_behind().permissions,
+            ..Grants::default()
+        });
+        for taken_after_the_connection_opened in [false, true] {
+            let board = PermissionBoard::default();
+            let opened_at = board.revision();
+            board.show_user(ALICE, "alice", managed_topics.clone());
+            // Its last read started a second ago.
+            board.show_following_for(Duration::from_secs(1));
+            let mut principal = alice(None);
+            let mut follow = follow_lookup(&board);
+            if taken_after_the_connection_opened {
+                follow.seen = opened_at;
+            }
+
+            let before_the_read = follow.apply(Some(&mut principal));
+            let from_the_lookup = principal.permissions;
+            board.show_following_for(TEST_RUN);
+            let after_the_read = follow.apply(Some(&mut principal));
+
+            assert!(before_the_read.is_ok() && after_the_read.is_ok());
+            assert!(!from_the_lookup.manage_topics, "as the lookup read it");
+            assert!(principal.permissions.manage_topics, "as the log shows it");
+        }
+    }
+
+    /// A user that the board shows deleted never comes back, so its connection does not wait for a
+    /// read since the lookup.
+    #[test]
+    fn given_a_looked_up_user_that_the_board_shows_revoked_should_close_at_once() {
+        let board = PermissionBoard::default();
+        board.show_user(ALICE, "alice", UserAccess::Revoked);
+        // Its last read started a second ago.
+        board.show_following_for(Duration::from_secs(1));
+        let mut principal = alice_from_a_node_behind();
+
+        let next_request = follow_lookup(&board).apply(Some(&mut principal));
+
+        assert_eq!(
+            next_request.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::UserRevoked)
+        );
     }
 
     /// The board can get a new user later than the lookup. One that it still does not hold after a

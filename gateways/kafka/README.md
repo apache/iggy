@@ -723,8 +723,9 @@ Four things to know before switching it on:
   whose login was rejected is refused for a delay that doubles per rejection, from 0.5s up to 30s.
 - **Produce and Fetch do not check the grants of the user.** They act as the bridge's Iggy user for
   every client, so any client that signs in reads and writes what that user can. The gateway checks
-  what Iggy grants the principal before admin requests, the requests of a consumer group and
-  `OffsetCommit`. [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#permission-checks) lists them.
+  what Iggy grants the principal before admin requests, `JoinGroup`, `SyncGroup`, `Heartbeat`,
+  `LeaveGroup` and `OffsetCommit`.
+  [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#permission-checks) lists them.
 
 ### ACLs
 

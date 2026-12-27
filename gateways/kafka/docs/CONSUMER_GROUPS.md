@@ -271,9 +271,11 @@ alone is not enough. For the same principal, `DescribeGroups` answers 30 for eac
 `OffsetCommit` asks for the same before it looks at the group, and then for a permission on each
 topic ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md)). `ANONYMOUS` can use every group, as it can commit.
 
-If the gateway did not read the permissions at the login, it answers `COORDINATOR_LOAD_IN_PROGRESS`
-(14), and the client tries again. The change log shows the permissions within about a second. If the
-gateway does not follow the change log, it answers 30.
+If the gateway did not read the permissions at the login, these requests answer
+`COORDINATOR_LOAD_IN_PROGRESS` (14), and the client tries again. The change log shows the
+permissions within about a second. `SyncGroup` answers `REBALANCE_IN_PROGRESS` (27) instead, and the
+member joins again. If the gateway does not follow the change log, the requests answer 30.
+`ListGroups` then answers an empty list with code 0.
 
 ## Assignment is the client's job
 
