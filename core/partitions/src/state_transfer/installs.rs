@@ -119,7 +119,7 @@ where
                 source: std::io::Error::other("a state transfer install is already active"),
             });
         }
-        if self.inline_install_io_pending() || self.inline_retention_io_pending() {
+        if self.io_active.inline_kind().is_some() {
             return Err(PartitionInstallError::SwapIo {
                 path: self.partition_dir.clone().unwrap_or_default(),
                 source: std::io::Error::other("an isolated file job is still in flight"),
