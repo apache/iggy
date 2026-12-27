@@ -24,6 +24,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::stream::{self, StreamExt};
 use iggy::prelude::{
     DEFAULT_POLL_MAX_BYTES, IGGY_MESSAGE_HEADER_SIZE, IggyError, IggyMessage, PollOptions,
     PolledMessages, PollingStrategy,
@@ -1107,6 +1108,9 @@ enum Read {
     Done(PartitionData),
     /// The first poll found no records. A probe taken after it decides. See [`Reader::decide`].
     Empty(EmptyRead),
+    /// The first poll, at offset 1, found the counters of an empty partition. So its only record
+    /// expired, or the consumer is past the end. See [`Reader::written_ends`].
+    MaybeExpired(EmptyRead),
 }
 
 /// A partition whose first poll found no records.
@@ -1178,7 +1182,7 @@ impl<'a> Reader<'a> {
             let _: Option<FetchClient> = self.client().await;
         }
         let mut answers = Vec::with_capacity(fetch.wanted.len());
-        let mut empty = Vec::new();
+        let (mut empty, mut maybe_expired) = (Vec::new(), Vec::new());
         for (index, (want, position)) in fetch.wanted.iter().zip(positions).enumerate() {
             self.start_ahead(&mut ahead, index);
             let run = kept.get(index).copied().flatten();
@@ -1211,8 +1215,15 @@ impl<'a> Reader<'a> {
                     empty.push((answers.len(), read));
                     read.unproven(want.partition, None)
                 }
+                Read::MaybeExpired(read) => {
+                    maybe_expired.push((answers.len(), read));
+                    read.unproven(want.partition, None)
+                }
             };
             answers.push(answer);
+        }
+        if !maybe_expired.is_empty() {
+            empty.extend(self.written_ends(&mut answers, maybe_expired).await);
         }
         if !empty.is_empty() {
             // The probes can wait behind other probes, and every Fetch needs a slot to poll. The
@@ -1455,7 +1466,8 @@ impl<'a> Reader<'a> {
     /// Reads a partition the probe cannot place, with a poll at `offset`.
     ///
     /// - Records: serve them. The probe missed them.
-    /// - Nothing, and Iggy's commit ends just before `offset`: caught up.
+    /// - Nothing, and Iggy's commit ends just before `offset`: caught up. A commit that ends at 0
+    ///   needs one more read. See [`Self::written_ends`].
     /// - Nothing else: a probe taken after the poll decides. See [`Self::decide`].
     ///
     /// No poll when nothing that fits could come back and no record is owed. `first` stands in
@@ -1507,13 +1519,61 @@ impl<'a> Reader<'a> {
                 self.placed(want, at);
                 Read::Done(served(want.partition, offset, Bytes::new()))
             }
-            Page::Polled(Ok(_)) => Read::Empty(EmptyRead {
-                at,
-                offset,
-                before: probe,
-                asked,
-            }),
+            Page::Polled(Ok(page)) => {
+                let read = EmptyRead {
+                    at,
+                    offset,
+                    before: probe,
+                    asked,
+                };
+                if offset == 1 && page.current_offset == 0 {
+                    Read::MaybeExpired(read)
+                } else {
+                    Read::Empty(read)
+                }
+            }
         }
+    }
+
+    /// Answers each of `reads` whose partition held a record, and returns the others, which
+    /// [`Self::decide`] answers. Up to [`POLLS_AT_ONCE`] of their reads of Iggy run at once.
+    ///
+    /// The counters of a partition read as those of an empty one once its only record expired. The
+    /// consumer that read the record is at the end then, not past it. A partition with no answer in
+    /// the time of the read's polls keeps its own, no records, so the consumer asks again.
+    async fn written_ends(
+        &mut self,
+        answers: &mut [PartitionData],
+        reads: Vec<(usize, EmptyRead)>,
+    ) -> Vec<(usize, EmptyRead)> {
+        let Some(client) = self.client().await else {
+            return Vec::new();
+        };
+        let (fetch, client) = (self.fetch, &client);
+        let deadline = self.polls_until.min(fetch.give_up_at);
+        let lookups: Vec<_> = reads
+            .into_iter()
+            .map(|(answer, read)| async move {
+                let (topic, partition) = (fetch.wanted[answer].topic, read.at.index);
+                let end = fetch.bridge.written_end(client, topic, partition, deadline);
+                (answer, read, end.await)
+            })
+            .collect();
+        let mut lookups = stream::iter(lookups).buffer_unordered(POLLS_AT_ONCE);
+        let mut empty = Vec::new();
+        while let Some((answer, read, end)) = lookups.next().await {
+            let want = &fetch.wanted[answer];
+            match end {
+                Ok(Some(end)) if !other_history(end.incarnation, read.before) => {
+                    self.placed(want, read.at);
+                    answers[answer] = served(want.partition, end.offset, Bytes::new());
+                }
+                Ok(_) => empty.push((answer, read)),
+                Err(BridgeError::Timeout) => {}
+                Err(error) => answers[answer] = self.refuse(want, read.at, read.offset, &error),
+            }
+        }
+        empty
     }
 
     /// Answers each empty poll in `empty` from a probe of its topic taken after it: one probe per
