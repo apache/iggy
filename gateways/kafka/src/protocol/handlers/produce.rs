@@ -17,7 +17,7 @@
 
 //! Produce (API key 0).
 
-use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -90,6 +90,9 @@ const REFUSAL_KEPT: Duration = Duration::from_mins(2);
 
 /// Such batches that the gateway remembers at most.
 const REFUSALS_KEPT: usize = 10_000;
+
+/// First Produce version whose answer holds a log start offset.
+const LOG_START_OFFSET_MIN_VERSION: i16 = 5;
 
 const RESPONSE_BASE_BYTES: usize = 512;
 
@@ -383,9 +386,16 @@ impl From<RecordCodecError> for Refusal {
 /// So the first refusal of a batch names no log start. The second one does, because the earlier
 /// batches ended by then, and the partition still does not hold the producer.
 #[derive(Default)]
-pub(crate) struct RefusedBatches(Mutex<HashMap<RefusedBatch, Instant>>);
+pub(crate) struct RefusedBatches(Mutex<Refusals>);
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Default)]
+struct Refusals {
+    batches: HashSet<Arc<RefusedBatch>>,
+    /// Each batch of `batches` with the time of its refusal, the oldest first.
+    order: VecDeque<(Instant, Arc<RefusedBatch>)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct RefusedBatch {
     kafka_topic: String,
     partition: u32,
@@ -393,6 +403,12 @@ struct RefusedBatch {
 }
 
 impl RefusedBatches {
+    /// These batches when the answer to a request can name a log start: from Produce v5, and with
+    /// an answer at all. No other client learns that it must wait, so its batches take no place.
+    fn of_request(&self, api_version: i16, acks: i16) -> Option<&Self> {
+        (api_version >= LOG_START_OFFSET_MIN_VERSION && acks != ACKS_NONE).then_some(self)
+    }
+
     /// The answer for a batch of `producer` that Iggy refused with `code`.
     fn refusal(
         &self,
@@ -412,24 +428,41 @@ impl RefusedBatches {
         refusal
     }
 
-    /// The log start offset to answer now that Iggy refused `batch`. Without room for one more
-    /// batch, it answers as for a second refusal: a producer that Iggy forgot must not wait until
-    /// it gives the batch up.
+    /// The log start offset to answer now that Iggy refused `batch`. Past [`REFUSALS_KEPT`]
+    /// batches, the oldest one goes. Its next refusal then names no log start once more, which
+    /// costs its producer one more retry and stores nothing twice.
     fn log_start_offset(&self, batch: RefusedBatch) -> i64 {
+        let mut refusals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let lately = |refused: &Instant| now.duration_since(*refused) < REFUSAL_KEPT;
-        let mut batches = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if batches.get(&batch).is_some_and(lately) {
+        refusals.forget_expired(now);
+        if refusals.batches.contains(&batch) {
             return 0;
         }
-        if batches.len() >= REFUSALS_KEPT {
-            batches.retain(|_, refused| lately(refused));
+        if refusals.order.len() >= REFUSALS_KEPT {
+            refusals.forget_oldest();
         }
-        if batches.len() >= REFUSALS_KEPT {
-            return 0;
-        }
-        let _: Option<Instant> = batches.insert(batch, now);
+        let batch = Arc::new(batch);
+        refusals.order.push_back((now, Arc::clone(&batch)));
+        let _: bool = refusals.batches.insert(batch);
         UNKNOWN_OFFSET
+    }
+}
+
+impl Refusals {
+    fn forget_expired(&mut self, now: Instant) {
+        while self
+            .order
+            .front()
+            .is_some_and(|(refused, _)| now.duration_since(*refused) >= REFUSAL_KEPT)
+        {
+            self.forget_oldest();
+        }
+    }
+
+    fn forget_oldest(&mut self) {
+        if let Some((_, batch)) = self.order.pop_front() {
+            let _: bool = self.batches.remove(&batch);
+        }
     }
 }
 
@@ -457,6 +490,7 @@ async fn write_request(
     };
     let max_send = bridge.max_send_bytes();
     let writes_producers = bridge.writes_producers();
+    let refused_batches = state.refused_batches.of_request(api_version, request.acks);
     let mut held = Some(held);
     let mut topics = Vec::with_capacity(request.topic_data.len());
     let mut first = true;
@@ -484,9 +518,12 @@ async fn write_request(
                             let (partition_id, producer) = (batch.partition, batch.producer);
                             let (sent, kept) =
                                 send_by(bridge, kept, target, name, batch, deadline).await;
-                            let refused = &state.refused_batches;
-                            let refusal =
-                                |code| refused.refusal(code, name, partition_id, producer);
+                            let refusal = |code| {
+                                refused_batches.map_or_else(
+                                    || Refusal::from(code),
+                                    |refused| refused.refusal(code, name, partition_id, producer),
+                                )
+                            };
                             (sent.map_err(refusal), kept)
                         }
                         Err(refusal) => (Err(refusal), Some(kept)),
@@ -1032,23 +1069,51 @@ mod tests {
         );
     }
 
+    /// One producer can fill the memory with refused batches. The others still get their first
+    /// answer without a log start, so the partition stores none of their batches twice.
     #[tokio::test(start_paused = true)]
-    async fn given_too_many_refused_batches_when_one_more_comes_should_name_a_log_start() {
+    async fn given_too_many_refused_batches_when_one_more_comes_should_forget_the_oldest() {
         let batches = RefusedBatches::default();
-        for sequence in 0..u32::try_from(REFUSALS_KEPT).unwrap() {
+        let kept = u32::try_from(REFUSALS_KEPT).unwrap();
+        for sequence in 0..kept {
             assert_eq!(
                 batches.log_start_offset(refused(0, 1, sequence)),
                 UNKNOWN_OFFSET
             );
         }
-        assert_eq!(batches.log_start_offset(refused(1, 1, 0)), 0);
 
-        tokio::time::advance(REFUSAL_KEPT).await;
-        assert_eq!(
-            batches.log_start_offset(refused(1, 1, 0)),
-            UNKNOWN_OFFSET,
-            "the old ones made room"
-        );
+        assert_eq!(batches.log_start_offset(refused(1, 1, 0)), UNKNOWN_OFFSET);
+
+        for (batch, expected) in [
+            (refused(1, 1, 0), 0),
+            (refused(0, 1, 1), 0),
+            (refused(0, 1, kept - 1), 0),
+            (refused(0, 1, 0), UNKNOWN_OFFSET),
+        ] {
+            let name = format!("{batch:?}");
+            assert_eq!(batches.log_start_offset(batch), expected, "{name}");
+        }
+        let refusals = batches.0.lock().unwrap();
+        assert_eq!(refusals.batches.len(), REFUSALS_KEPT);
+        assert_eq!(refusals.order.len(), REFUSALS_KEPT);
+        drop(refusals);
+    }
+
+    #[test]
+    fn given_an_answer_without_a_log_start_should_remember_none_of_its_batches() {
+        let batches = RefusedBatches::default();
+        for (api_version, acks, remembers) in [
+            (4, ACKS_ALL, false),
+            (5, ACKS_NONE, false),
+            (5, ACKS_LEADER, true),
+            (RANGE.max_version, ACKS_ALL, true),
+        ] {
+            assert_eq!(
+                batches.of_request(api_version, acks).is_some(),
+                remembers,
+                "Produce v{api_version} with acks={acks}"
+            );
+        }
     }
 
     fn planned(entry: &PartitionProduceData) -> std::result::Result<(u32, Vec<IggyMessage>), i16> {
