@@ -644,7 +644,7 @@ impl WaitGuard {
     /// in its history. See [`TopicWatch::cover`].
     #[must_use]
     pub fn covered(&self) -> bool {
-        self.covering(self.partitions.iter())
+        self.uncovered().is_empty()
     }
 
     /// [`Self::covered`] for `partition` alone. `false` for a partition that this wait does not
@@ -655,11 +655,18 @@ impl WaitGuard {
             .partitions
             .iter()
             .find(|from| from.partition == partition);
-        from.is_some() && self.covering(from.into_iter())
+        from.is_some() && self.uncovered_of(from.into_iter()).is_empty()
     }
 
-    /// Whether the Fetch learns of the next record of each partition of `waits` with no probe.
-    fn covering<'w>(&self, mut waits: impl Iterator<Item = &'w WaitFrom>) -> bool {
+    /// The partitions of this wait whose next record the Fetch learns of only from a probe. See
+    /// [`Self::covered`].
+    #[must_use]
+    pub fn uncovered(&self) -> Vec<u32> {
+        self.uncovered_of(self.partitions.iter())
+    }
+
+    /// [`Self::uncovered`] for `waits` alone.
+    fn uncovered_of<'w>(&self, waits: impl Iterator<Item = &'w WaitFrom>) -> Vec<u32> {
         let now = Instant::now();
         let covers = self
             .topic
@@ -671,16 +678,20 @@ impl WaitGuard {
             .seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let covered = waits.all(|from| {
-            let waited = covers
-                .get(&from.partition)
-                .is_some_and(|&(start, _)| start <= from.offset);
-            waited
-                || fresh_end(&seen, from.partition, now).is_some_and(|(end, _)| from.behind(&end))
-        });
+        let uncovered = waits
+            .filter(|from| {
+                let waited = covers
+                    .get(&from.partition)
+                    .is_some_and(|&(start, _)| start <= from.offset);
+                let seen_past =
+                    fresh_end(&seen, from.partition, now).is_some_and(|(end, _)| from.behind(&end));
+                !waited && !seen_past
+            })
+            .map(|from| from.partition)
+            .collect();
         drop(seen);
         drop(covers);
-        covered
+        uncovered
     }
 
     /// Whether a record wait saw records of `partition` past the offset of this wait there, in its
