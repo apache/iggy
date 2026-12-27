@@ -774,8 +774,8 @@ fn given_a_poll_that_went_out_before_an_answer_when_it_misses_should_not_stall_t
     report(&records, PollKind::Read, old, None, old + POLL_DEADLINE);
     assert_eq!(
         admit(&records, "a", 0, old + POLL_DEADLINE),
-        Admit::Poll(POLL_DEADLINE),
-        "a poll that went out later answered, so the partition answers"
+        Admit::Poll(2 * POLL_DEADLINE),
+        "a poll that went out later answered, so the partition answers, and the page gets more time"
     );
 }
 
@@ -887,6 +887,54 @@ fn given_pages_that_miss_while_iggy_answers_when_re_checked_should_double_their_
     assert_eq!(
         admit(&records, "a", 0, now),
         Admit::Poll(MAX_POLL_ALLOWANCE)
+    );
+}
+
+/// A consumer that looks the end of a partition up over and over, as a lag monitor does, gets its
+/// answers while a page of another consumer takes too long.
+#[test]
+fn given_ends_that_are_looked_up_during_slow_pages_when_the_pages_miss_should_double_their_time() {
+    let records = Mutex::default();
+    let mut now = Instant::now();
+    let mut allowances = Vec::new();
+    for _ in 0..4 {
+        let Admit::Poll(allowance) = admit(&records, "a", 0, now) else {
+            panic!("the partition stalls, though Iggy answers");
+        };
+        allowances.push(allowance);
+        let looked_up = now + 2 * MILLI;
+        let end = PollKind::End;
+        report(&records, end, looked_up, Some(MILLI), looked_up + MILLI);
+        // Two pages went out before the lookup and miss together, so they count once.
+        for asked in [now, now + MILLI] {
+            report(&records, PollKind::Read, asked, None, asked + allowance);
+        }
+        now += allowance + MILLI;
+    }
+    let seconds = Duration::from_secs;
+    assert_eq!(
+        allowances,
+        [POLL_DEADLINE, seconds(4), seconds(8), MAX_POLL_ALLOWANCE]
+    );
+}
+
+#[test]
+fn given_a_page_that_missed_when_small_pages_answer_should_keep_its_time_for_a_while() {
+    let records = Mutex::default();
+    let start = Instant::now();
+    let missed = start + POLL_DEADLINE;
+    report(&records, PollKind::Read, start, None, missed);
+    let small_page = |asked: Instant| {
+        report(&records, PollKind::Read, asked, Some(MILLI), asked + MILLI);
+        admit(&records, "a", 0, asked + MILLI)
+    };
+    let raised = Admit::Poll(2 * POLL_DEADLINE);
+    assert_eq!(small_page(missed), raised);
+    assert_eq!(small_page(missed + MAX_POLL_ALLOWANCE - 2 * MILLI), raised);
+    assert_eq!(
+        small_page(missed + MAX_POLL_ALLOWANCE),
+        Admit::Poll(POLL_DEADLINE),
+        "the consumer of the slow page asked for it long ago"
     );
 }
 

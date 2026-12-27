@@ -2176,14 +2176,19 @@ pub(crate) type PollRecords = PartitionMap<PollRecord>;
 /// Gateway-wide, since the node behind a partition answers no consumer once it stops.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PollRecord {
-    /// When the last report that changed this record came in. A miss of a poll that went out
-    /// before it tells nothing new: a poll that went out later answered, or missed first.
+    /// When the last poll answered, or the last miss counted. A miss of a poll that went out
+    /// before it tells nothing new of the stall: a poll that went out later answered, or missed
+    /// first.
     changed: Option<Instant>,
     /// Polls in a row that got no answer in their time. Above 0, the partition stalls.
     misses: u32,
     /// How long its next poll may take: [`POLL_DEADLINE`], or more for a partition whose pages
     /// took long, up to [`MAX_POLL_ALLOWANCE`].
     allowance: Duration,
+    /// When a page last missed its time, which doubled `allowance`. Pages that went out before it
+    /// missed together with it. Apart from `changed`, because Iggy can answer a lookup of the end
+    /// or a small page while a large one takes too long.
+    page_missed: Option<Instant>,
     /// While it stalls, when its next re-check may start. `None` while one runs.
     recheck_at: Option<Instant>,
     /// When the stall began, and when the log last warned of it.
@@ -2378,6 +2383,7 @@ impl PollRecord {
             changed: None,
             misses: 0,
             allowance: POLL_DEADLINE,
+            page_missed: None,
             recheck_at: None,
             stalled_at: now,
             warned_at: now,
@@ -2405,16 +2411,25 @@ impl PollRecord {
 
     /// Takes an answer that came `took` after its `poll` went out.
     fn answered(&mut self, poll: PollKind, took: Duration, now: Instant) -> Option<StallNews> {
+        if poll == PollKind::Read {
+            // Room for a page as slow as this one, so a slow link does not stall the partition.
+            let room = took
+                .saturating_mul(2)
+                .clamp(POLL_DEADLINE, MAX_POLL_ALLOWANCE);
+            // The consumer of a page that missed lately asks for it again, and that page needs the
+            // time that its miss raised.
+            let missed_lately = self
+                .page_missed
+                .is_some_and(|missed| now.saturating_duration_since(missed) < MAX_POLL_ALLOWANCE);
+            self.allowance = if missed_lately {
+                self.allowance.max(room)
+            } else {
+                room
+            };
+        }
         let news = (self.misses > 0).then(|| StallNews::Ended {
             stalled: now.saturating_duration_since(self.stalled_at),
         });
-        if news.is_none() && poll == PollKind::Read {
-            // Room for a page as slow as this one, so a slow link does not stall the partition.
-            // An answer that ends a stall keeps the time that its miss raised for the next page.
-            self.allowance = took
-                .saturating_mul(2)
-                .clamp(POLL_DEADLINE, MAX_POLL_ALLOWANCE);
-        }
         self.changed = Some(now);
         self.misses = 0;
         self.recheck_at = None;
@@ -2423,6 +2438,12 @@ impl PollRecord {
 
     /// Takes a `poll` that went out at `asked` and got no answer in its time.
     fn missed(&mut self, poll: PollKind, asked: Instant, now: Instant) -> Option<StallNews> {
+        // The page may need longer than it had, also while Iggy answers other polls of the
+        // partition. So the next one gets twice the time, up to the SDK's limit.
+        if poll == PollKind::Read && self.page_missed.is_none_or(|missed| asked >= missed) {
+            self.page_missed = Some(now);
+            self.allowance = self.allowance.saturating_mul(2).min(MAX_POLL_ALLOWANCE);
+        }
         // Every change since leaves no claim of this poll behind: an answer ends the stall, and a
         // miss sets the time of the next re-check.
         if self.changed.is_some_and(|changed| asked < changed) {
@@ -2430,11 +2451,6 @@ impl PollRecord {
         }
         self.changed = Some(now);
         self.misses = self.misses.saturating_add(1);
-        if poll == PollKind::Read {
-            // The page may need longer than it had. The re-check tells whether Iggy answers at
-            // all, and if it does, the next page gets twice the time, up to the SDK's limit.
-            self.allowance = self.allowance.saturating_mul(2).min(MAX_POLL_ALLOWANCE);
-        }
         self.recheck_at = Some(now + recheck_pause(self.misses));
         if self.misses == 1 {
             (self.stalled_at, self.warned_at) = (now, now);

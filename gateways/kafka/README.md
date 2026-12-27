@@ -864,8 +864,9 @@ Limits:
   over, the next re-check finds the new one.
 - A partition whose last page took more than 1 s gets twice that time for its next poll, up to
   10 s, the SDK's own limit for a poll. A page with no answer in its time gets twice that time
-  too, after a re-check shows that Iggy answers. The read waits past its 2 s for such a partition.
-  So a record that needs more than 2 s on a slow link still comes.
+  too, once Iggy answers a re-check or another poll of the partition. No fast page shortens that
+  time in the next 10 s. The read waits past its 2 s for such a partition. So a record that needs
+  more than 2 s on a slow link still comes, also while other consumers read the partition.
 - A poll asks Iggy for at most 1000 messages, and for the bytes left in the partition's budget,
   but never less than 1 MiB. A read keeps each page that it polls ahead until it reaches that
   partition, so it holds at most 8 such pages. Each holds at most the larger of that budget and
@@ -1135,8 +1136,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
 - `IGGY_KAFKA_PRODUCE_SESSIONS=0`: all producers share one client, one request at a time.
 - Metadata, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs and
   IncrementalAlterConfigs share 1 more client, one Iggy request at a time. Fetch polls use
-  `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot. A `ListOffsets` request with lookups by
-  time, or in a cluster for `LATEST`, borrows one of those slots. The re-checks of stalled
+  `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot. A `ListOffsets` request for `LATEST`, or
+  with lookups by time, borrows one of those slots. The re-checks of stalled
   partitions run on the same clients, at most 32 at once on each, with no slot. Topic probes use 1
   more. Record waits use 1 more for each 32 waits in use, each opened at its first wait. With auto
   topic creation on, creations use 1 more, opened at the first one. Offset calls use 8 more: a

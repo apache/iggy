@@ -323,13 +323,12 @@ struct PendingLookup {
 
 /// Resolves every requested topic entry via [`group_requested_topics`] +
 /// [`resolve_topic_lookups`], then stamps each requested partition with its topic's
-/// [`TopicLookup`] outcome. `EARLIEST` is answered here, and so is `LATEST` where the probe shows
-/// the newest end. Everything else is left [`PartitionAnswer::Pending`] for
-/// [`Lookups::answer_pending`].
+/// [`TopicLookup`] outcome. `EARLIEST` is answered here. Everything else is left
+/// [`PartitionAnswer::Pending`] for [`Lookups::answer_pending`].
 ///
-/// The node of an Iggy without a cluster serves the probe from the counters that its writes update.
-/// In a cluster, also one of a single node, or before the bridge knows the nodes, the probe can be
-/// old. See [`IggyBridge::partition_end`].
+/// `LATEST` is too, because the probe can be old in a cluster (see [`IggyBridge::partition_end`]).
+/// The roster does not tell a server without a cluster from a cluster of one node, which can grow
+/// before the bridge reads the next roster.
 async fn resolve_all_topics(
     bridge: &IggyBridge,
     loading: &Mutex<Spells>,
@@ -339,7 +338,6 @@ async fn resolve_all_topics(
     let (order, partitions_by_name) = group_requested_topics(requested_topics);
     let lookups =
         resolve_topic_lookups(bridge, loading, &order, &partitions_by_name, deadline).await;
-    let newest_ends = bridge.iggy_is_unclustered();
 
     requested_topics
         .iter()
@@ -358,7 +356,7 @@ async fn resolve_all_topics(
             let partitions = topic
                 .partitions
                 .iter()
-                .map(|requested| resolve_one_partition(requested, lookup, newest_ends))
+                .map(|requested| resolve_one_partition(requested, lookup))
                 .collect();
             ResolvedTopic {
                 name: topic.name.clone(),
@@ -372,12 +370,9 @@ async fn resolve_all_topics(
 /// call-level failure (e.g. the mapped stream doesn't exist) applying to every partition alike;
 /// the inner per-partition `Result` inside its `Ok` is [`BridgeError::PartitionOutOfRange`] for one
 /// bad index among otherwise resolvable ones.
-///
-/// `newest_ends` when the probe shows the newest end of each partition, so it answers `LATEST`.
 fn resolve_one_partition(
     requested: &ListOffsetsPartition,
     topic_lookup: &TopicLookup,
-    newest_ends: bool,
 ) -> PartitionAnswer {
     let index = requested.partition_index;
     let Ok(partition_index) = u32::try_from(index) else {
@@ -408,7 +403,6 @@ fn resolve_one_partition(
     };
 
     let answer = match requested.timestamp {
-        LATEST_TIMESTAMP if newest_ends => end_response(index, probe.high_watermark),
         LATEST_TIMESTAMP => {
             return PartitionAnswer::Pending(Pending::End(PendingEnd {
                 partition_index: index,
@@ -909,12 +903,12 @@ mod tests {
 
     use super::*;
 
-    /// The answer [`resolve_one_partition`] gives without a lookup, on a single-node Iggy.
+    /// The answer [`resolve_one_partition`] gives without a lookup.
     fn resolved(
         requested: &ListOffsetsPartition,
         lookup: &TopicLookup,
     ) -> ListOffsetsPartitionResponse {
-        match resolve_one_partition(requested, lookup, true) {
+        match resolve_one_partition(requested, lookup) {
             PartitionAnswer::Answered(answer) => answer,
             PartitionAnswer::Pending(pending) => panic!("left for a lookup: {pending:?}"),
         }
@@ -967,15 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_resolves_to_the_watermark() {
-        let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(0, 42)])));
-        let resp = resolved(&partition(0, LATEST_TIMESTAMP), &lookup);
-        assert_eq!(resp.error_code, ERROR_NONE);
-        assert_eq!(resp.offset, 42);
-    }
-
-    #[test]
-    fn latest_is_left_for_a_poll_where_the_probe_can_be_old() {
+    fn latest_is_left_for_a_poll_of_the_node_that_takes_the_writes() {
         let lookup = TopicLookup::Probed(Ok(vec![(
             3,
             Ok(PartitionProbe {
@@ -985,7 +971,7 @@ mod tests {
                 incarnation: 7,
             }),
         )]));
-        let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &lookup, false);
+        let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &lookup);
         let PartitionAnswer::Pending(pending) = answer else {
             panic!("answered from the probe: {answer:?}");
         };
@@ -999,7 +985,7 @@ mod tests {
                 ERROR_UNKNOWN_TOPIC_OR_PARTITION,
             ),
         ] {
-            let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &missing, false);
+            let answer = resolve_one_partition(&partition(3, LATEST_TIMESTAMP), &missing);
             let PartitionAnswer::Answered(resp) = answer else {
                 panic!("left for a poll: {answer:?}");
             };
@@ -1028,7 +1014,7 @@ mod tests {
             (-7, RecordLookup::AppendedAtOrAfter(-7)),
         ];
         for (requested, record_lookup) in expected {
-            let answer = resolve_one_partition(&partition(0, requested), &lookup, true);
+            let answer = resolve_one_partition(&partition(0, requested), &lookup);
             let PartitionAnswer::Pending(Pending::Record(pending)) = answer else {
                 panic!("timestamp {requested} answered without a lookup: {answer:?}");
             };
@@ -1055,7 +1041,7 @@ mod tests {
         };
         let lookup = TopicLookup::Probed(Ok(vec![(0, Ok(uncounted))]));
         for requested in [1_700_000_000_000, MAX_TIMESTAMP] {
-            let answer = resolve_one_partition(&partition(0, requested), &lookup, true);
+            let answer = resolve_one_partition(&partition(0, requested), &lookup);
             assert!(
                 matches!(
                     answer,
@@ -1112,7 +1098,7 @@ mod tests {
     fn a_timestamp_on_a_partition_with_a_high_watermark_of_zero_is_looked_up() {
         let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(0, 0)])));
         for requested in [1_700_000_000_000, MAX_TIMESTAMP] {
-            let answer = resolve_one_partition(&partition(0, requested), &lookup, true);
+            let answer = resolve_one_partition(&partition(0, requested), &lookup);
             assert!(
                 matches!(
                     answer,
@@ -1130,12 +1116,13 @@ mod tests {
     #[test]
     fn earliest_and_latest_never_answer_no_error_with_offset_minus_one() {
         // The async Java consumer dereferences a null for that entry and throws.
-        for watermark in [0, 42] {
-            let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(0, watermark)])));
-            for requested in [EARLIEST_TIMESTAMP, LATEST_TIMESTAMP] {
-                let resp = resolved(&partition(0, requested), &lookup);
+        for end in [0, 42] {
+            let lookup = TopicLookup::Probed(Ok(ok_watermarks(&[(0, end)])));
+            let earliest = resolved(&partition(0, EARLIEST_TIMESTAMP), &lookup);
+            let latest = end_response(0, end);
+            for (name, resp) in [("EARLIEST", earliest), ("LATEST", latest)] {
                 assert_eq!(resp.error_code, ERROR_NONE);
-                assert!(resp.offset >= 0, "{requested} on watermark {watermark}");
+                assert!(resp.offset >= 0, "{name} of a partition that ends at {end}");
             }
         }
     }
@@ -1162,7 +1149,11 @@ mod tests {
         ];
         for lookup in &lookups {
             for requested in [EARLIEST_TIMESTAMP, LATEST_TIMESTAMP] {
-                let resp = resolved(&partition(0, requested), lookup);
+                let resp = match resolve_one_partition(&partition(0, requested), lookup) {
+                    PartitionAnswer::Answered(resp) => resp,
+                    // A poll finds the end, or its failure answers a retriable code.
+                    PartitionAnswer::Pending(_) => continue,
+                };
                 assert_ne!(resp.error_code, UNSUPPORTED_FOR_MESSAGE_FORMAT);
                 assert!(
                     !(resp.error_code == ERROR_NONE && resp.offset == UNKNOWN_OFFSET),
