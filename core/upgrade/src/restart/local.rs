@@ -1805,6 +1805,7 @@ fn check_transports(
     config: &toml::Table,
     endpoint: Option<&ClusterEndpoint>,
 ) -> Result<(), ExecutorError> {
+    check_client_auth(launch, config)?;
     for (transport, variable) in [
         ("http", "IGGY_HTTP_TLS_ENABLED"),
         ("tcp", "IGGY_TCP_TLS_ENABLED"),
@@ -1842,6 +1843,65 @@ fn check_transports(
         }
     }
     Ok(())
+}
+
+/// The server refuses to boot with a checked client auth mode that has no TCP
+/// TLS listener or no readable CA bundle. Rehearsal would only find out after
+/// every voter has stopped, so the same conditions are checked up front.
+fn check_client_auth(launch: &SlotLaunch, config: &toml::Table) -> Result<(), ExecutorError> {
+    let Some(mode) = client_auth_mode(launch, config) else {
+        return Ok(());
+    };
+    match mode {
+        "disabled" => return Ok(()),
+        "optional" | "required" => {}
+        other => {
+            return Err(unavailable(format!(
+                "{} has tcp.tls.client_auth.mode = \"{other}\", which is not disabled, optional or required",
+                launch.slot
+            )));
+        }
+    }
+    let tcp_enabled = environment_override(launch, "IGGY_TCP_ENABLED").map_or_else(
+        || {
+            config
+                .get("tcp")
+                .and_then(|tcp| tcp.get("enabled"))
+                .is_none_or(|value| value.as_bool() != Some(false))
+        },
+        |value| !value.eq_ignore_ascii_case("false"),
+    );
+    if !tcp_enabled || !tls_enabled(launch, config, "tcp", "IGGY_TCP_TLS_ENABLED") {
+        return Err(unavailable(format!(
+            "{} has tcp.tls.client_auth.mode = \"{mode}\", which needs TCP and TCP TLS to be enabled",
+            launch.slot
+        )));
+    }
+    let ca_file = client_auth_ca_file(launch, config)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            unavailable(format!(
+                "{} has tcp.tls.client_auth.mode = \"{mode}\" without a tcp.tls.client_auth.ca_file",
+                launch.slot
+            ))
+        })?;
+    let path = launch.working_directory.join(ca_file);
+    if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        || fs::File::open(&path).is_err()
+    {
+        return Err(unavailable(format!(
+            "{} cannot read the client CA file {}",
+            launch.slot,
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn client_auth_ca_file<'a>(launch: &'a SlotLaunch, config: &'a toml::Table) -> Option<&'a str> {
+    environment_override(launch, CLIENT_AUTH_CA_FILE_VARIABLE)
+        .or_else(|| client_auth_setting(config, "ca_file"))
 }
 
 /// The value the server will see for `name`. It skips an empty variable, so
@@ -1897,8 +1957,7 @@ fn absolutize_client_auth_ca_file(launch: &mut SlotLaunch) -> Result<(), Executo
     if !checks_client_certificates {
         return Ok(());
     }
-    let absolute = environment_override(launch, CLIENT_AUTH_CA_FILE_VARIABLE)
-        .or_else(|| client_auth_setting(&config, "ca_file"))
+    let absolute = client_auth_ca_file(launch, &config)
         .map(str::trim)
         .filter(|path| !path.is_empty() && Path::new(path).is_relative())
         .map(|path| launch.working_directory.join(path).display().to_string());

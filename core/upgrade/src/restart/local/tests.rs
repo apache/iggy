@@ -350,6 +350,7 @@ fn tcp_tls_launch(root: &TempDir, name: &str, client_auth_mode: Option<&str>) ->
         format!("[tcp.tls.client_auth]\nmode='{mode}'\nca_file='ca.pem'\n")
     });
     fs::write(&config, format!("[tcp.tls]\nenabled=true\n{client_auth}")).unwrap();
+    fs::write(root.path().join("ca.pem"), "").unwrap();
     SlotLaunch {
         slot: NodeSlot(0),
         executable: root.path().join("server"),
@@ -418,6 +419,92 @@ fn given_a_client_auth_mode_in_the_environment_when_checking_transports_should_p
         "disabled".to_owned(),
     );
     assert!(transports_pass(&disabled_by_environment));
+}
+
+fn transports_refusal(launch: &SlotLaunch, endpoint: Option<&ClusterEndpoint>) -> String {
+    let config = launch_config(launch).unwrap();
+    check_transports(launch, &config, endpoint)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn given_a_checked_client_auth_mode_without_a_usable_ca_file_when_checking_transports_should_refuse()
+ {
+    let root = TempDir::new().unwrap();
+    let endpoint = tcp_tls_endpoint();
+
+    let mut blank = tcp_tls_launch(&root, "blank", Some("optional"));
+    blank.environment.extend([(
+        "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE".to_owned(),
+        "  ".to_owned(),
+    )]);
+    assert!(
+        transports_refusal(&blank, Some(&endpoint))
+            .contains("without a tcp.tls.client_auth.ca_file")
+    );
+
+    let mut missing = tcp_tls_launch(&root, "missing", Some("optional"));
+    missing.environment.extend([(
+        "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE".to_owned(),
+        "absent.pem".to_owned(),
+    )]);
+    assert!(
+        transports_refusal(&missing, Some(&endpoint)).contains("cannot read the client CA file")
+    );
+
+    fs::create_dir(root.path().join("directory.pem")).unwrap();
+    let mut directory = tcp_tls_launch(&root, "directory", Some("optional"));
+    directory.environment.extend([(
+        "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE".to_owned(),
+        "directory.pem".to_owned(),
+    )]);
+    assert!(
+        transports_refusal(&directory, Some(&endpoint)).contains("cannot read the client CA file")
+    );
+
+    let mut elsewhere = tcp_tls_launch(&root, "elsewhere", Some("optional"));
+    let other = TempDir::new().unwrap();
+    elsewhere.working_directory = other.path().to_owned();
+    assert!(
+        transports_refusal(&elsewhere, Some(&endpoint)).contains("cannot read the client CA file"),
+        "a relative file is read from the slot's own working directory"
+    );
+}
+
+#[test]
+fn given_a_checked_client_auth_mode_without_tcp_tls_when_checking_transports_should_refuse() {
+    let root = TempDir::new().unwrap();
+
+    let plain = root.path().join("plain.toml");
+    fs::write(
+        &plain,
+        "[tcp.tls]\nenabled=false\n[tcp.tls.client_auth]\nmode='optional'\nca_file='ca.pem'\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("ca.pem"), "").unwrap();
+    let mut without_tls = tcp_tls_launch(&root, "unused", None);
+    without_tls.configuration = Some(plain);
+    assert!(
+        transports_refusal(&without_tls, None).contains("needs TCP and TCP TLS to be enabled"),
+        "plain TCP is the cluster's own shape here, so only the server's boot rule can refuse"
+    );
+
+    let mut without_tcp = tcp_tls_launch(&root, "without-tcp", Some("optional"));
+    without_tcp
+        .environment
+        .extend([("IGGY_TCP_ENABLED".to_owned(), "false".to_owned())]);
+    assert!(
+        transports_refusal(&without_tcp, Some(&tcp_tls_endpoint()))
+            .contains("needs TCP and TCP TLS to be enabled")
+    );
+
+    let mut unknown = tcp_tls_launch(&root, "unknown", Some("sometimes"));
+    unknown.environment.clear();
+    assert!(
+        transports_refusal(&unknown, Some(&tcp_tls_endpoint()))
+            .contains("not disabled, optional or required")
+    );
 }
 
 #[test]
