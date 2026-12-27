@@ -74,6 +74,13 @@ where
         match query {
             MessageLookup::Offset { offset, .. } => {
                 let segment_index = segment_holding(segments, *offset);
+                if let [previous, next, ..] = &segments[segment_index..]
+                    && *offset > previous.end_offset
+                    && next.starts_after_gap
+                {
+                    // The marked gap contains no messages. Its predecessor may be offline.
+                    return (segment_index + 1, 0, None);
+                }
                 let entry = self
                     .log
                     .segment_indexes(segment_index)

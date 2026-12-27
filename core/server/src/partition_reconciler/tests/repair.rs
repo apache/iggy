@@ -1227,6 +1227,7 @@ async fn given_a_truncate_of_another_partition_when_the_repair_runs_should_remov
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: 10,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
     ))
