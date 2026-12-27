@@ -38,7 +38,13 @@ enabled = false
 self_signed = true
 cert_file = "core/certs/iggy_cert.pem"
 key_file = "core/certs/iggy_key.pem"
+
+[tcp.tls.client_auth]
+mode = "disabled"
+ca_file = ""
 ```
+
+`[tcp.tls.client_auth]` makes the listener verify client certificates. See [Configuration](/docs/server/configuration) and [Client certificates](/docs/server/security#client-certificates).
 
 ## QUIC
 

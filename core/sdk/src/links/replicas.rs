@@ -91,7 +91,7 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest pause before a slot or a sweep tries again.
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
-/// How long a sweep waits for the sign-in on one endpoint while another endpoint follows it in
+/// The longest a sweep waits for the sign-in on one endpoint while another endpoint follows it in
 /// the pass. A starved node accepts the connection but can leave a sign-in unanswered until its
 /// deadline, while a healthy node answers in milliseconds.
 const ENDPOINT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -377,7 +377,9 @@ impl ReplicaLinks {
 
     /// Sweeps the known endpoints until one of them signs in. Concurrent
     /// callers share one result. On a connected client, every slot without a
-    /// link restarts with its initial reconnect jitter.
+    /// link restarts with its initial reconnect jitter. Once an endpoint
+    /// accepts the connection, the sign-in has until the operation deadline,
+    /// and the sweep then fails with `TransientNotAccepted`.
     pub(crate) async fn connect(&self) -> Result<(), IggyError> {
         let shared = &self.shared;
         let disconnected = shared.table().state == ClientState::Disconnected;
@@ -843,13 +845,23 @@ impl LinksShared {
         }
 
         let mut pass = 0;
+        // Dials that fail follow the reconnection policy, but the first
+        // endpoint that accepts the connection starts one sign-in deadline
+        // for the rest of the sweep. A server that accepts and never answers
+        // the sign-in then ends the sweep instead of holding it forever.
+        let mut sign_in_deadline = None;
         loop {
             let mut config_fault = None;
             let mut sign_in_failure = None;
             for (index, endpoint) in candidates.iter().enumerate() {
-                let followed = index + 1 < unpassed;
+                let followers = unpassed.saturating_sub(index + 1);
                 match self
-                    .try_endpoint(endpoint, automatic_sign_in, followed)
+                    .try_endpoint(
+                        endpoint,
+                        automatic_sign_in,
+                        followers,
+                        &mut sign_in_deadline,
+                    )
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -862,6 +874,7 @@ impl LinksShared {
             pass += 1;
             let failure = match config_fault {
                 Some(error) => Some(error),
+                None if passed(sign_in_deadline) => Some(IggyError::TransientNotAccepted),
                 None if !self.policy.allows(pass) => {
                     Some(sign_in_failure.unwrap_or(IggyError::CannotEstablishConnection))
                 }
@@ -871,20 +884,28 @@ impl LinksShared {
                 self.fail_sweep();
                 return Err(error);
             }
-            self.pause_before_pass(pass).await?;
+            self.pause_before_pass(pass, sign_in_deadline).await?;
         }
     }
 
     /// Waits out the pause before the next pass, or less when a disconnect or
-    /// a shutdown stops the sweep. Returns `Err` at once when the sweep is
-    /// already stopped. A stop during the pause leaves the next check, at the
-    /// start of `try_endpoint`, to end the sweep.
-    async fn pause_before_pass(&self, pass: u32) -> Result<(), IggyError> {
+    /// a shutdown stops the sweep or the sign-in deadline comes first.
+    /// Returns `Err` at once when the sweep is already stopped. A stop during
+    /// the pause leaves the next check, at the start of `try_endpoint`, to
+    /// end the sweep.
+    async fn pause_before_pass(
+        &self,
+        pass: u32,
+        sign_in_deadline: Option<Instant>,
+    ) -> Result<(), IggyError> {
         // notify_waiters also reaches an unpolled future created here, which
         // closes the gap between the state read and the start of the wait.
         let stop = self.sweep_stop.notified();
         sweeping(self.table().state)?;
         let pause = self.policy.pause(pass);
+        let pause = sign_in_deadline.map_or(pause, |deadline| {
+            pause.min(deadline.saturating_duration_since(Instant::now()))
+        });
         info!("No endpoint signed in. Pass {pass} starts in {pause:?}.");
         tokio::select! {
             () = sleep(pause) => {}
@@ -921,20 +942,39 @@ impl LinksShared {
         (candidates, unpassed)
     }
 
-    /// Dials `endpoint` and signs in there. When another endpoint `followed` it in the pass, a
-    /// sign-in without an answer after [`ENDPOINT_SIGN_IN_TIMEOUT`], or with only a transient
-    /// refusal, gives that endpoint its turn.
+    /// Dials `endpoint` and signs in there. The first endpoint that accepts the connection
+    /// starts `sign_in_deadline`, which bounds every later dial, sign-in and roster read of the
+    /// sweep. While `followers` endpoints that no sign-in passed come after this one in the
+    /// pass, the turn of this endpoint ends at [`endpoint_deadline`], and a sign-in without an
+    /// answer by then, or with only a transient refusal, gives the next endpoint its turn.
     async fn try_endpoint(
         self: &Arc<Self>,
         endpoint: &str,
         automatic_sign_in: bool,
-        followed: bool,
+        followers: usize,
+        sign_in_deadline: &mut Option<Instant>,
     ) -> Result<(), Attempt> {
+        let followed = followers > 0;
         sweeping(self.table().state).map_err(Attempt::Failed)?;
+        if passed(*sign_in_deadline) {
+            return Err(Attempt::SignInLost(IggyError::TransientNotAccepted));
+        }
+        // Once a sign-in started, the permit wait and the dial also count
+        // toward the turn of this endpoint, so stalled dials cannot use up
+        // the time of a healthy endpoint later in the pass.
+        let turn_deadline = sign_in_deadline.map(|deadline| endpoint_deadline(deadline, followers));
         info!("Connecting to {endpoint}...");
-        let dialed = match self.dial_permits.acquire().await {
-            Ok(_permit) => self.dialer.dial(endpoint).await,
-            Err(_) => Err(IggyError::CannotEstablishConnection),
+        let dial = async {
+            match self.dial_permits.acquire().await {
+                Ok(_permit) => self.dialer.dial(endpoint).await,
+                Err(_) => Err(IggyError::CannotEstablishConnection),
+            }
+        };
+        let dialed = match turn_deadline {
+            Some(deadline) => timeout_at(deadline, dial)
+                .await
+                .map_err(|_| Attempt::SignInLost(IggyError::TransientNotAccepted))?,
+            None => dial.await,
         };
         let link = match dialed {
             Ok(link) => Arc::new(link),
@@ -951,12 +991,13 @@ impl LinksShared {
         if !self.session.epoch().bound {
             self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
         }
-        let sign_in_deadline = followed.then(|| Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT);
-        let signed_in = within(
-            sign_in_deadline,
-            self.resume_or_sign_in(&link, automatic_sign_in),
-        )
-        .await;
+        // An earlier deadline of the caller, such as the one of an explicit
+        // login, still applies.
+        let sweep_deadline = *sign_in_deadline.get_or_insert_with(binary_operation_deadline);
+        let deadline =
+            turn_deadline.unwrap_or_else(|| endpoint_deadline(sweep_deadline, followers));
+        let signed_in =
+            with_binary_deadline(deadline, self.resume_or_sign_in(&link, automatic_sign_in)).await;
         if let Err(failure) = signed_in {
             if failure.link_lost
                 || (followed
@@ -978,7 +1019,7 @@ impl LinksShared {
             return Err(Attempt::Failed(failure.error));
         }
         if self.session.epoch().bound
-            && let Err(error) = within(sign_in_deadline, self.refresh_roster(&link)).await
+            && let Err(error) = with_binary_deadline(deadline, self.refresh_roster(&link)).await
         {
             warn!("Failed to read the roster from {endpoint}: {error}");
             self.lose_bootstrap(&link);
@@ -1394,7 +1435,7 @@ impl LinksShared {
             .find(|node| node.role == ClusterNodeRole::Leader)
             .map(|node| node.replica_id)
             .filter(|id| wanted.contains_key(id));
-        let adopt = self.bootstrap_replica(&wanted, clustered).await;
+        let adopt = self.bootstrap_replica(&wanted, clustered).await?;
 
         let mut retired = Vec::new();
         let mut table = self.table();
@@ -1459,25 +1500,37 @@ impl LinksShared {
 
     /// The replica that the bootstrap link reaches, told by the address of
     /// its socket. A single replica matches automatically only before the client has seen a cluster. After a shrink its advertised endpoint must match the socket.
+    /// The name lookups end at the deadline of the roster read, and a read that
+    /// runs out of time fails with `TransientNotAccepted`.
     async fn bootstrap_replica(
         &self,
         wanted: &BTreeMap<u8, String>,
         clustered: bool,
-    ) -> Option<(Arc<Link>, u8)> {
-        let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
+    ) -> Result<Option<(Arc<Link>, u8)>, IggyError> {
+        let Some(link) = self
+            .table()
+            .bootstrap
+            .as_ref()
+            .map(|bootstrap| Arc::clone(&bootstrap.link.link))
+        else {
+            return Ok(None);
+        };
         if !clustered && wanted.len() == 1 {
-            return wanted.keys().next().map(|id| (link, *id));
+            return Ok(wanted.keys().next().map(|id| (link, *id)));
         }
         let peer = link.peer();
-        let Some(id) = replica_at(peer, wanted).await else {
+        let matched = timeout_at(binary_operation_deadline(), replica_at(peer, wanted))
+            .await
+            .map_err(|_| IggyError::TransientNotAccepted)?;
+        let Some(id) = matched else {
             info!(
                 "The bootstrap link reached {peer}, which the client could not match to a \
                  single replica of the roster."
             );
-            return None;
+            return Ok(None);
         };
         info!("The bootstrap link reached replica {id} at {peer}.");
-        Some((link, id))
+        Ok(Some((link, id)))
     }
 
     fn spawn_slot(self: &Arc<Self>, id: u8, endpoint: String, start: SlotStart) -> AbortHandle {
@@ -2143,12 +2196,23 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
     !epoch.bound || ready.bound_fence == Some(epoch.fence)
 }
 
-/// Runs `future` with every request of it bound by `deadline`, if any.
-async fn within<F: Future>(deadline: Option<Instant>, future: F) -> F::Output {
-    match deadline {
-        Some(deadline) => with_binary_deadline(deadline, future).await,
-        None => future.await,
+/// Whether a sweep used up its sign-in deadline.
+fn passed(sign_in_deadline: Option<Instant>) -> bool {
+    sign_in_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// The end of the turn of an endpoint in a sweep that `sweep_deadline` bounds. While `followers`
+/// endpoints come after it in the pass, the turn gets an even share of the time left, at most
+/// [`ENDPOINT_SIGN_IN_TIMEOUT`]. Endpoints that accept and never answer then cannot use up the
+/// time of a healthy endpoint later in the pass.
+fn endpoint_deadline(sweep_deadline: Instant, followers: usize) -> Instant {
+    if followers == 0 {
+        return sweep_deadline;
     }
+    let now = Instant::now();
+    let share = sweep_deadline.saturating_duration_since(now)
+        / u32::try_from(followers + 1).unwrap_or(u32::MAX);
+    now + share.min(ENDPOINT_SIGN_IN_TIMEOUT)
 }
 
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
@@ -2187,6 +2251,13 @@ const fn rejects_credentials(error: &IggyError) -> bool {
             | IggyError::InvalidFormat
     )
 }
+
+#[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+mod sign_in_deadline_tests;
 
 #[cfg(test)]
 mod sweep_failover_tests;
