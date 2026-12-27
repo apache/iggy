@@ -185,8 +185,15 @@ them again.
 
 A change follows the Iggy user, by its id and creation time, not its name. So a connection keeps
 following its user after a rename, and never takes the permissions of a new user of the same name.
-A connection whose login could not read its user takes no change, and closes when a user of its
-name is revoked or renamed.
+
+If a login did not read its user, the connection knows only the name. It has no permissions until
+the bridge read the log past the login. Then it takes the active user of that name. When a user of
+that name is revoked or renamed before that, the connection closes.
+
+The bridge reads all users at its start, and again after a gap in the log. If that read does not list
+the user of a connection, the connection closes. A connection that still knows only the name closes
+too. The client then signs in again. So a user that Iggy creates during such a read can lose its
+connection once.
 
 Say so in the README rather than leaving an operator to discover that an ACL view can lag.
 

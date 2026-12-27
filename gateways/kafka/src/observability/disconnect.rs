@@ -51,7 +51,8 @@ pub enum CloseCause {
     IdleTimeout,
     /// The gateway shut down.
     Shutdown,
-    /// The Iggy user of the connection was deleted, deactivated or renamed.
+    /// The Iggy user of the connection was deleted, deactivated or renamed, or its password
+    /// changed. Or the gateway read all users again and did not find it.
     UserRevoked,
     /// The SASL credential cache admitted the connection, and the gateway then did not follow
     /// Iggy's metadata change log: no read reached the end of the log for 2 s, or the gateway
@@ -157,7 +158,8 @@ impl CloseCause {
             Self::IdleTimeout => "Kafka connection closed: no request within the idle timeout",
             Self::Shutdown => "Kafka connection closed by the gateway's shutdown",
             Self::UserRevoked => {
-                "Kafka connection closed: its Iggy user was deleted, deactivated or renamed"
+                "Kafka connection closed: its Iggy user was deleted, deactivated or renamed, or \
+                 its password changed, or the gateway read all users again and did not find it"
             }
             Self::ReauthenticationRequired => {
                 "Kafka connection closed: the credential cache admitted it, and the gateway did \
