@@ -473,6 +473,33 @@ fn given_a_checked_client_auth_mode_without_a_usable_ca_file_when_checking_trans
 }
 
 #[test]
+fn given_a_flag_the_server_cannot_read_when_checking_transports_should_refuse() {
+    let root = TempDir::new().unwrap();
+
+    for (name, value) in [
+        ("IGGY_TCP_TLS_ENABLED", "1"),
+        ("IGGY_HTTP_TLS_ENABLED", "yes"),
+        ("IGGY_TCP_ENABLED", " true"),
+    ] {
+        let mut launch = tcp_tls_launch(&root, "optional", Some("optional"));
+        launch
+            .environment
+            .extend([(name.to_owned(), value.to_owned())]);
+        assert!(
+            transports_refusal(&launch, Some(&tcp_tls_endpoint()))
+                .contains("must be true or false"),
+            "{name} = {value:?} stops the server from booting"
+        );
+    }
+
+    let mut upper = tcp_tls_launch(&root, "optional", Some("optional"));
+    upper
+        .environment
+        .extend([("IGGY_TCP_TLS_ENABLED".to_owned(), "TRUE".to_owned())]);
+    assert!(transports_pass(&upper), "the server reads true in any case");
+}
+
+#[test]
 fn given_a_checked_client_auth_mode_without_tcp_tls_when_checking_transports_should_refuse() {
     let root = TempDir::new().unwrap();
 

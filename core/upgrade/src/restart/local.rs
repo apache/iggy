@@ -1810,7 +1810,7 @@ fn check_transports(
         ("http", "IGGY_HTTP_TLS_ENABLED"),
         ("tcp", "IGGY_TCP_TLS_ENABLED"),
     ] {
-        let tls = tls_enabled(launch, config, transport, variable);
+        let tls = tls_enabled(launch, config, transport, variable)?;
         let required = endpoint.is_some_and(|endpoint| {
             if transport == "http" {
                 endpoint
@@ -1862,16 +1862,13 @@ fn check_client_auth(launch: &SlotLaunch, config: &toml::Table) -> Result<(), Ex
             )));
         }
     }
-    let tcp_enabled = environment_override(launch, "IGGY_TCP_ENABLED").map_or_else(
-        || {
-            config
-                .get("tcp")
-                .and_then(|tcp| tcp.get("enabled"))
-                .is_none_or(|value| value.as_bool() != Some(false))
-        },
-        |value| !value.eq_ignore_ascii_case("false"),
-    );
-    if !tcp_enabled || !tls_enabled(launch, config, "tcp", "IGGY_TCP_TLS_ENABLED") {
+    let tcp_enabled = environment_flag(launch, "IGGY_TCP_ENABLED")?.unwrap_or_else(|| {
+        config
+            .get("tcp")
+            .and_then(|tcp| tcp.get("enabled"))
+            .is_none_or(|value| value.as_bool() != Some(false))
+    });
+    if !tcp_enabled || !tls_enabled(launch, config, "tcp", "IGGY_TCP_TLS_ENABLED")? {
         return Err(unavailable(format!(
             "{} has tcp.tls.client_auth.mode = \"{mode}\", which needs TCP and TCP TLS to be enabled",
             launch.slot
@@ -1914,17 +1911,33 @@ fn environment_override<'a>(launch: &'a SlotLaunch, name: &str) -> Option<&'a st
         .filter(|value| !value.is_empty())
 }
 
-fn tls_enabled(launch: &SlotLaunch, config: &toml::Table, transport: &str, variable: &str) -> bool {
-    environment_override(launch, variable).map_or_else(
-        || {
-            config
-                .get(transport)
-                .and_then(|section| section.get("tls"))
-                .and_then(|tls| tls.get("enabled"))
-                .is_some_and(|value| value.as_bool() != Some(false))
-        },
-        |value| !value.eq_ignore_ascii_case("false"),
-    )
+fn tls_enabled(
+    launch: &SlotLaunch,
+    config: &toml::Table,
+    transport: &str,
+    variable: &str,
+) -> Result<bool, ExecutorError> {
+    Ok(environment_flag(launch, variable)?.unwrap_or_else(|| {
+        config
+            .get(transport)
+            .and_then(|section| section.get("tls"))
+            .and_then(|tls| tls.get("enabled"))
+            .is_some_and(|value| value.as_bool() != Some(false))
+    }))
+}
+
+/// The server reads a flag only as `true` or `false` and refuses to boot on
+/// anything else, so the supervisor must not guess a meaning for it.
+fn environment_flag(launch: &SlotLaunch, name: &str) -> Result<Option<bool>, ExecutorError> {
+    match environment_override(launch, name) {
+        None => Ok(None),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        Some(value) => Err(unavailable(format!(
+            "{name} = \"{value}\" for {} must be true or false",
+            launch.slot
+        ))),
+    }
 }
 
 fn client_auth_mode<'a>(launch: &'a SlotLaunch, config: &'a toml::Table) -> Option<&'a str> {
@@ -1951,7 +1964,7 @@ fn absolutize_client_auth_ca_file(launch: &mut SlotLaunch) -> Result<(), Executo
     let config = launch_config(launch)?;
     // A server that does not check client certificates never reads the file,
     // and a build that predates the setting rejects the unknown variable.
-    let checks_client_certificates = tls_enabled(launch, &config, "tcp", "IGGY_TCP_TLS_ENABLED")
+    let checks_client_certificates = tls_enabled(launch, &config, "tcp", "IGGY_TCP_TLS_ENABLED")?
         && client_auth_mode(launch, &config)
             .is_some_and(|mode| !mode.eq_ignore_ascii_case("disabled"));
     if !checks_client_certificates {
