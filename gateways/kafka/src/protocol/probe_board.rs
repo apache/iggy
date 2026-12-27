@@ -329,12 +329,12 @@ struct Topics {
 }
 
 impl Topics {
-    /// Forgets each topic that no Fetch and no refresh holds, that no waiting Fetch watches for
-    /// writes, and whose probe is too old to share. Any client can name topics, so the board must
-    /// not keep them all.
+    /// Forgets each topic that no Fetch and no refresh holds, that no Fetch watches for writes, and
+    /// whose probe is too old to share. Any client can name topics, so the board must not keep
+    /// them all.
     ///
-    /// A waiting Fetch holds only its write receiver. Dropping its topic would drop the sender under
-    /// it, and the next write would wake nothing. `since` is the oldest start of a new probe.
+    /// A Fetch holds only its write receiver. Dropping its topic would drop the sender under it,
+    /// and the next write would wake nothing. `since` is the oldest start of a new probe.
     fn sweep(&mut self, since: Instant) {
         self.by_name.retain(|_, topic| {
             Arc::strong_count(topic) > 1
@@ -352,7 +352,7 @@ struct Topic {
     /// Held by the refresh that runs.
     refresh: Arc<AsyncMutex<()>>,
     /// When the last write through this gateway ended, so a Fetch that waits can probe at once.
-    /// Each waiting Fetch holds a receiver.
+    /// Each Fetch of the topic holds a receiver.
     written: watch::Sender<Option<Instant>>,
     /// The Fetches that wait on each partition. See [`ProbeBoard::wait_on`].
     waits: Mutex<HashMap<u32, PartitionWaits>>,
