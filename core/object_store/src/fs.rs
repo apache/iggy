@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::mem;
-use std::ops::{Deref, Range};
+use std::ops::{ControlFlow, Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
@@ -756,31 +756,38 @@ fn coalesced(
     }))
 }
 
-/// Waiters leave the worker pool when dropped. Once dispatched, only the
-/// worker can release its slot, after the locked operation has returned.
+/// Only the worker releases its slot, even if the caller drops an in-flight
+/// mutation. A contended lock returns the unstarted work to the caller.
 async fn locked<T: Send + 'static>(
     target: &Path,
-    work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+    mut work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let (mut slot, _, _) = select_all(MUTATION_WORKERS.iter().map(Mutex::lock)).await;
-    let worker = match slot.take() {
-        Some(worker) => worker,
-        None => start_mutation_worker()?,
-    };
-    let dispatch = worker.clone();
-    let path = target.to_owned();
-    let (sender, receiver) = oneshot::channel();
-    dispatch
-        .try_send(Box::new(move || {
-            let result = mutate(&path, || sender.is_canceled(), work);
-            *slot = Some(worker);
-            drop(slot);
-            drop(sender.send(result));
-        }))
-        .map_err(|_| io::Error::other("mutation worker stopped"))?;
-    receiver
-        .await
-        .map_err(|_| io::Error::other("mutation worker stopped"))?
+    let mut path = target.to_owned();
+    loop {
+        let (mut slot, _, _) = select_all(MUTATION_WORKERS.iter().map(Mutex::lock)).await;
+        let worker = match slot.take() {
+            Some(worker) => worker,
+            None => start_mutation_worker()?,
+        };
+        let dispatch = worker.clone();
+        let (sender, receiver) = oneshot::channel();
+        dispatch
+            .try_send(Box::new(move || {
+                let result = try_mutate(path, || sender.is_canceled(), work);
+                *slot = Some(worker);
+                drop(slot);
+                drop(sender.send(result));
+            }))
+            .map_err(|_| io::Error::other("mutation worker stopped"))?;
+        match receiver
+            .await
+            .map_err(|_| io::Error::other("mutation worker stopped"))??
+        {
+            ControlFlow::Break(value) => return Ok(value),
+            ControlFlow::Continue(retry) => (path, work) = retry,
+        }
+        compio::time::sleep(LOCK_RETRY_INTERVAL).await;
+    }
 }
 
 fn start_mutation_worker() -> io::Result<mpsc::SyncSender<Mutation>> {
@@ -797,11 +804,14 @@ fn start_mutation_worker() -> io::Result<mpsc::SyncSender<Mutation>> {
     Ok(sender)
 }
 
-fn mutate<T>(
-    path: &Path,
+fn try_mutate<T, F>(
+    path: PathBuf,
     canceled: impl Fn() -> bool,
-    work: impl FnOnce(&Path) -> io::Result<T>,
-) -> io::Result<T> {
+    work: F,
+) -> io::Result<ControlFlow<T, (PathBuf, F)>>
+where
+    F: FnOnce(&Path) -> io::Result<T>,
+{
     let canceled_error = || io::Error::new(io::ErrorKind::Interrupted, "mutation canceled");
     if canceled() {
         return Err(canceled_error());
@@ -815,21 +825,15 @@ fn mutate<T>(
         .create(true)
         .truncate(false)
         .open(directory.join(".iggy-mutations.lock"))?;
-    // A blocking lock could occupy a worker long after its caller timed out.
-    loop {
-        if canceled() {
-            return Err(canceled_error());
+    match lock.try_lock() {
+        Ok(()) if canceled() => Err(canceled_error()),
+        Ok(()) => work(&path).map(ControlFlow::Break),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            tests::note_lock_wait(&path);
+            Ok(ControlFlow::Continue((path, work)))
         }
-        match lock.try_lock() {
-            Ok(()) if canceled() => return Err(canceled_error()),
-            Ok(()) => return work(path),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                tests::note_lock_wait(path);
-                std::thread::sleep(LOCK_RETRY_INTERVAL);
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
 }
 

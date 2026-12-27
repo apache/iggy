@@ -1073,8 +1073,8 @@ meets another write of the probe key, such as a late put of a check that timed
 out, does not fail it, and the check runs again. The rule is the same for
 tiered and geo topics, because both publish their manifests the same way. At
 boot the probe runs the same checks when the identity object is already there,
-and a store that does otherwise stops the boot. The `fs` backend keeps one
-lock file next to each probe key, so a root holds at most one per node.
+and a store that does otherwise stops the boot. The `fs` backend uses
+`<prefix>/meta/probes/.iggy-mutations.lock` for all probe keys.
 
 The store identity object claims the prefix for one cluster. Before the first claim, the lowest numbered metadata voter that stays after any pending voter change is responsible for the claim. After that, metadata names the owner. The designated voter writes the object only while it is the caught-up metadata primary and no topic keeps data in the store. Tiered topics and topics whose partitions place batches both keep data in the store.
 

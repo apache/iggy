@@ -25,11 +25,12 @@
 
 use std::fmt::Debug;
 use std::future;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use futures::future::{Either, select};
+use futures::future::{Either, join_all, select};
 use futures::stream;
 use tempfile::TempDir;
 
@@ -43,12 +44,18 @@ thread_local! {
     pub(super) static NOTED_STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-type LockWait = (PathBuf, oneshot::Sender<()>);
-static LOCK_WAIT: std::sync::Mutex<Option<LockWait>> = std::sync::Mutex::new(None);
+static LOCK_WAITS: std::sync::Mutex<BTreeMap<PathBuf, oneshot::Sender<()>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn wait_for_contention(path: PathBuf) -> oneshot::Receiver<()> {
+    let (sender, receiver) = oneshot::channel();
+    assert!(LOCK_WAITS.lock().unwrap().insert(path, sender).is_none());
+    receiver
+}
 
 pub(super) fn note_lock_wait(path: &Path) {
-    let mut waiting = LOCK_WAIT.lock().unwrap();
-    if let Some((_, ready)) = waiting.take_if(|(target, _)| target == path) {
+    let waiting = LOCK_WAITS.lock().unwrap().remove(path);
+    if let Some(ready) = waiting {
         let _ = ready.send(());
     }
 }
@@ -454,6 +461,84 @@ fn given_busy_mutation_workers_when_callers_cancel_should_hold_slots_until_work_
 }
 
 #[test]
+fn given_a_locked_directory_when_deleting_should_let_another_store_progress() {
+    const TEST_NAME: &str =
+        "fs::tests::given_a_locked_directory_when_deleting_should_let_another_store_progress";
+    const CHILD_ROOT: &str = "IGGY_FS_LOCK_TEST_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let lock = std::fs::File::create(root.join(".iggy-mutations.lock")).unwrap();
+        lock.lock().unwrap();
+        std::fs::write(root.join("ready"), b"").unwrap();
+        // The parent closes the pipe to release the lock, even on panic.
+        assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
+        return;
+    }
+
+    let (directory, busy) = store();
+    let (elsewhere, other) = store();
+    let root = directory.path();
+    let targets: Vec<_> = (0..MUTATION_WORKERS.len())
+        .map(|index| [index.to_string()])
+        .collect();
+    for [key] in &targets {
+        std::fs::write(root.join(key), b"original").unwrap();
+    }
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST_NAME])
+        .env(CHILD_ROOT, root)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    shard_runtime().block_on(async {
+        compio::time::timeout(Duration::from_secs(5), async {
+            while !root.join("ready").exists() {
+                assert!(holder.try_wait().unwrap().is_none(), "lock holder exited");
+                compio::time::sleep(LOCK_RETRY_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("child did not acquire the directory lock");
+        let waiting = join_all(
+            targets
+                .iter()
+                .map(|[key]| wait_for_contention(root.join(key))),
+        );
+        let mut deletes = Box::pin(join_all(targets.iter().map(|keys| busy.delete(keys))));
+        let reached = compio::time::timeout(Duration::from_secs(5), select(waiting, &mut deletes))
+            .await
+            .expect("deletes did not reach the shared lock");
+        let Either::Left((attempts, _)) = reached else {
+            panic!("deletes completed while the other process held the lock");
+        };
+        assert!(attempts.into_iter().all(|attempt| attempt.is_ok()));
+        let replace_elsewhere = async {
+            put(&other, "free", b"other store").await;
+            assert!(elsewhere.path().join("free").is_file());
+            for [key] in &targets {
+                assert_eq!(std::fs::read(root.join(key)).unwrap(), b"original");
+            }
+            // Closing stdin lets the lock holder exit and the deletes retry.
+            drop(holder.stdin.take());
+        };
+        let (results, ()) = compio::time::timeout(
+            Duration::from_secs(5),
+            futures::future::join(deletes, replace_elsewhere),
+        )
+        .await
+        .expect("contended directory prevented progress");
+        assert!(holder.wait().unwrap().success());
+        for result in results {
+            assert!(result.unwrap().is_complete());
+        }
+        for [key] in &targets {
+            assert!(!root.join(key).exists());
+        }
+    });
+}
+
+#[test]
 fn given_a_delete_timed_out_waiting_for_a_directory_lock_should_spare_the_replacement() {
     let (directory, store) = store();
     let target = directory.path().join("object");
@@ -463,14 +548,7 @@ fn given_a_delete_timed_out_waiting_for_a_directory_lock_should_spare_the_replac
 
     shard_runtime().block_on(async {
         let keys = keys(&["object"]);
-        let (ready, waiting) = oneshot::channel();
-        assert!(
-            LOCK_WAIT
-                .lock()
-                .unwrap()
-                .replace((target.clone(), ready))
-                .is_none()
-        );
+        let waiting = wait_for_contention(target.clone());
         let mut deleting = Box::pin(store.delete(&keys));
         let reached_lock =
             compio::time::timeout(Duration::from_secs(5), select(waiting, &mut deleting)).await;
