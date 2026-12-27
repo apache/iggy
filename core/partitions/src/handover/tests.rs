@@ -60,6 +60,13 @@ const OUTGOING_MEMBER: u8 = 2;
 const RETRY_CHECKPOINT_IDENTITY_LEN: usize = 4 + 3 * size_of::<u64>();
 
 #[test]
+fn given_a_large_evicted_prefix_when_cutting_should_budget_for_a_single_metadata_slot() {
+    // The verification lane may have only one slot available at 40 ms per pair.
+    let elapsed = Duration::from_millis(40) * 2_000;
+    assert!(super::HandoverStoreProbe::version_budget(2_000) > elapsed);
+}
+
+#[test]
 fn given_a_cut_and_its_confirmation_when_encoded_and_decoded_should_round_trip() {
     let cut = cut(0, 1, &[0, 1, 3], 2);
 

@@ -347,6 +347,16 @@ impl Handovers {
         if previous.is_some_and(|check| check.result.borrow().is_none()) {
             return None;
         }
+        let readiness_finished = self
+            .store_checks
+            .get(&operation)
+            .is_some_and(|check| check.result.borrow().is_some());
+        // A refresh can take several passes. Do not snapshot its whole
+        // evicted prefix on each pass while waiting to start the cut check.
+        if previous.is_none() && !readiness_finished && partition.handover_scans_evicted_files() {
+            let _stale = self.cut_checks.remove(&operation);
+            return None;
+        }
         let current = partition.handover_store_probe();
         let mut versions = HandoverVersions::default();
         if let Some(check) = previous
@@ -397,10 +407,6 @@ impl Handovers {
         }
         // Do not queue a fresh checksum pass behind this move's readiness
         // probe. Nor hold writes while a checksum pass can take seconds.
-        let readiness_finished = self
-            .store_checks
-            .get(&operation)
-            .is_some_and(|check| check.result.borrow().is_some());
         if !readiness_finished {
             return None;
         }
@@ -849,7 +855,7 @@ where
     fn handover_action(&self, record: &MoveRecord, now: Instant) -> HandoverAction {
         let namespace = IggyNamespace::from_raw(record.namespace);
         let mut handovers = self.handovers.borrow_mut();
-        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+        let Some(partition) = self.plane.partitions().get_mut_with_remote(&namespace) else {
             handovers.drop_store_checks(record.operation_id);
             return HandoverAction::Idle;
         };
@@ -1819,6 +1825,29 @@ mod tests {
     use std::sync::Arc;
 
     const OPERATION: u64 = 41;
+
+    #[test]
+    fn given_a_store_attached_after_mount_when_handover_starts_should_probe_that_store() {
+        let (shard, _inbox) = owner(0);
+        let namespace = insert(&shard, 0, 1, 0);
+        let partitions = shard.plane.partitions();
+        let probe = || {
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .handover_store_probe()
+        };
+        let initial = probe();
+        partitions.set_remote_segments(Rc::new(partitions::RemoteSegments::new(
+            Rc::new(iggy_object_store::MemoryStore::new()),
+            iggy_object_store::KeyLayout::new("handover").unwrap(),
+        )));
+        let mut record = move_record(&[0, 1, 2], &[0, 1, 3], 0);
+        record.namespace = namespace.inner();
+        record.partition_incarnation = 1;
+        let _action = shard.handover_action(&record, shard.bus.monotonic_now());
+        assert!(!initial.same_history(&probe()));
+    }
 
     #[test]
     fn given_a_cut_proof_when_admitting_should_spend_only_its_remaining_freshness() {

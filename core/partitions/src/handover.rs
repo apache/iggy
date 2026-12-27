@@ -25,6 +25,7 @@
 //! target configuration.
 
 pub use crate::remote_segments::HandoverVersions;
+use crate::remote_segments::version_pass_budget;
 use crate::segment_chain::SegmentRecord;
 use crate::state_machine::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
@@ -110,6 +111,10 @@ impl HandoverStoreProbe {
         }
     }
 
+    fn version_budget(records: usize) -> Duration {
+        version_pass_budget(Duration::from_secs(5), records)
+    }
+
     /// A check for a different source or record set cannot authorize the cut.
     #[must_use]
     pub fn same_history(&self, current: &Self) -> bool {
@@ -179,8 +184,7 @@ impl HandoverStoreProbe {
         }
         // A large history needs more metadata I/O. The write drain still
         // gets at most its own one second, after this pass finishes.
-        let budget = Duration::from_secs(5)
-            + Duration::from_millis(10) * u32::try_from(records.len()).unwrap_or(u32::MAX);
+        let budget = Self::version_budget(records.len());
         remote
             .recheck_handover(prefix, records, versions, budget)
             .await?;
@@ -941,6 +945,18 @@ where
     ) -> impl Future<Output = Result<(), PartitionStoreBlocker>> + 'static + use<B, SB> {
         let probe = self.handover_store_probe();
         async move { probe.check(&mut HandoverVersions::default()).await }
+    }
+
+    /// A filesystem cut must wait for the readiness scan of its evicted prefix.
+    #[must_use]
+    pub fn handover_scans_evicted_files(&self) -> bool {
+        self.log
+            .segments()
+            .first()
+            .is_some_and(|segment| segment.location == SegmentLocation::Remote)
+            && self
+                .remote_segments()
+                .is_some_and(|remote| remote.verifies_segment_bodies())
     }
 
     /// Capture the evicted history for a background store probe.

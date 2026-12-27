@@ -91,6 +91,12 @@ const STORED_SEGMENT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// time.
 const STORED_SEGMENT_CHECKS: usize = 4;
 
+/// Allow a healthy metadata lane to finish even if it admits one log/index
+/// pair at a time. Each pair still has its own stall timeout.
+pub fn version_pass_budget(base: Duration, pairs: usize) -> Duration {
+    base + Duration::from_millis(100) * u32::try_from(pairs).unwrap_or(u32::MAX)
+}
+
 #[derive(Clone, Copy)]
 enum SegmentVerification {
     Transfer,
@@ -1251,11 +1257,7 @@ impl RemoteSegments {
         first_offset: u64,
         versions: Vec<ReplacementVersion>,
     ) -> Result<Instant, u64> {
-        // At 40 ms per pair this covers even a one-slot read queue. The
-        // chain's record cap bounds the count, and each pair has its own
-        // shorter deadline: this allowance is for progress, not stalls.
-        let count = u32::try_from(versions.len()).unwrap_or(u32::MAX);
-        let budget = Duration::from_secs(30) + Duration::from_millis(100) * count;
+        let budget = version_pass_budget(Duration::from_secs(30), versions.len());
         let started = self.runtime().now();
         let recheck = stream::iter(versions)
             .map(|version| async move {

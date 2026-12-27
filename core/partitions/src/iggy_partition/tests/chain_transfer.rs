@@ -1864,6 +1864,13 @@ async fn given_no_store_to_ask_when_offering_should_send_the_bytes_on_the_sender
 #[compio::test]
 async fn given_an_evicted_prefix_when_checking_a_move_should_hold_until_every_object_is_readable() {
     let (_directory, mut copy, store) = Box::pin(tiered_origin_with_store()).await;
+    assert!(!copy.handover_scans_evicted_files());
+    let fs_root = tempfile::tempdir().unwrap();
+    attach(
+        &mut copy,
+        Rc::new(copy_store_to_filesystem(&store, fs_root.path()).await),
+    );
+    assert!(copy.handover_scans_evicted_files());
     assert_eq!(copy.handover_store_check().await, Ok(()));
     attach(&mut copy, Rc::new(Unreachable));
     assert_eq!(
