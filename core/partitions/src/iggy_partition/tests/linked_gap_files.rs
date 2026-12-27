@@ -791,6 +791,43 @@ async fn given_an_offer_without_the_segment_between_two_gaps_when_installing_sho
         ),
         "{queued:?}"
     );
+    // Even a well-formed anchor naming these staged bounds cannot override
+    // the first batch at 100, whose gap starts after the missing segment.
+    let anchor = crate::segment_anchor::SegmentAnchor {
+        planted_start: 100,
+        sealed_start: 0,
+        sealed_end: 2,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    let bytes = Rc::new(offsets.encode_with_anchors(&[anchor]));
+    let mut manifest = Rc::try_unwrap(offer).unwrap();
+    manifest.offsets = (
+        consensus::StateArtifact::for_bytes(
+            consensus::artifact_kind::CONSUMER_OFFSETS,
+            manifest.commit_op,
+            &bytes,
+        ),
+        bytes,
+    );
+    let refused = Box::pin(queued_install(
+        &mut receiver,
+        &[(&manifest, 0), (&manifest, 2)],
+        &manifest,
+    ))
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(
+                crate::state_transfer::PartitionInstallError::SegmentSetHole {
+                    previous_end: 2,
+                    next_start: 100,
+                }
+            )
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(receiver.offset_frontier(), 0);
 }
 
 /// A donor whose segment below a gap lost its last batch offers a segment

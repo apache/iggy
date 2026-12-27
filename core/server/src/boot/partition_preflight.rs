@@ -20,7 +20,7 @@ use super::topology::TcpTopology;
 use crate::partition_helpers::{
     GroupPlacement, StorageDates, committed_checkpoint_frontier, decode_partition_superblock,
     history_record_pending, keeps_chain, partition_initialization_path, partition_retirement_fence,
-    prepare_history_missing, read_anchors, validate_recorded_group,
+    prepare_history_missing, read_anchors, recovered_peer_end, validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -41,6 +41,7 @@ use partitions::inspection::{
     builtin_state_machines, inspect_offsets, install_backup_path, prepared_data_end,
     recovered_import_end, recovered_tiered_floor, unowned_commands, verify_remote_segments,
 };
+use partitions::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
 use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
 use partitions::state_machine::StateMachines;
@@ -150,8 +151,18 @@ struct OwnedCopy {
     metadata: Partition,
     runtime: PartitionRuntimeOptions,
     linked: bool,
+    peer_prefix: Option<iggy_object_store::ObjectPrefix>,
     movement: Option<MoveRecord>,
     release_floor: Option<PartitionReleaseFloor>,
+}
+
+impl OwnedCopy {
+    const fn reanchors_empty_log(&self, replicas: u8, data_end: Option<u64>) -> bool {
+        self.peer_prefix.is_none()
+            && replicas == 1
+            && !self.runtime.topic.durability.is_persisted()
+            && data_end.is_none()
+    }
 }
 
 /// What the inspection of every copy shares.
@@ -506,19 +517,29 @@ impl Preflight<'_> {
         let tiered_floor =
             recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit);
         let import_end = recovered_import_end(machines, &prepares, checkpoint_op, proven_commit);
-        let empty_reanchor =
-            if replicas == 1 && !runtime.topic.durability.is_persisted() && data_end.is_none() {
-                let mint = projected_singleton_mint(
-                    &persistence,
-                    recovered,
-                    receipt_frontier,
-                    runtime.topic.geo_link_shadow,
-                )
-                .map_err(RefusalReason::PrepareWal)?;
-                Some((mint, tiered_floor))
-            } else {
-                None
-            };
+        let checkpoint_manifest = machines
+            .machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
+            .and_then(PeerManifests::applied);
+        let peer_end = recovered_peer_end(
+            copy.peer_prefix,
+            checkpoint_manifest,
+            &persistence,
+            &prepares,
+            replicas,
+        )
+        .map_err(RefusalReason::PrepareWal)?;
+        let empty_reanchor = if copy.reanchors_empty_log(replicas, data_end) {
+            let mint = projected_singleton_mint(
+                &persistence,
+                recovered,
+                receipt_frontier,
+                runtime.topic.geo_link_shadow,
+            )
+            .map_err(RefusalReason::PrepareWal)?;
+            Some((mint, tiered_floor))
+        } else {
+            None
+        };
         let segments = inspect_wal_segments(
             &self.partitions_config(&runtime.topic),
             namespace,
@@ -540,6 +561,7 @@ impl Preflight<'_> {
             receipt_frontier,
             &prepares,
             segments.next_offset,
+            copy.peer_prefix,
         )
         .map_err(RefusalReason::PrepareWal)?;
         let wal = WalFacts {
@@ -550,7 +572,7 @@ impl Preflight<'_> {
             checkpoint_start: persistence
                 .segment_checkpoint()
                 .map(|checkpoint| checkpoint.start_offset),
-            committed_checkpoint_next_offset,
+            committed_checkpoint_next_offset: peer_end.or(committed_checkpoint_next_offset),
             data_end,
         };
         Ok((wal, segments))
@@ -577,7 +599,7 @@ impl Preflight<'_> {
             .await
             .map_err(RefusalReason::Offsets)?;
         let frontier = [
-            state.map(|state| {
+            state.filter(|_| copy.peer_prefix.is_none()).map(|state| {
                 if runtime.durability.is_persisted() {
                     state.offset_frontier
                 } else if copy.metadata.replica_set(self.topology.replica_count).len() > 1 {
@@ -921,6 +943,10 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
                             ),
                             metadata: partition.clone(),
                             runtime: inner.partition_runtime(topic, partition),
+                            peer_prefix: crate::shadow_topics::peer_log_of(
+                                stream, topic, namespace,
+                            )
+                            .map(|(_, prefix)| prefix),
                             linked: topic.shadow.is_some_and(|shadow| shadow.is_linked()),
                             movement: partition
                                 .transition
@@ -1158,6 +1184,7 @@ pub async fn inspect_fixture_wal(
         metadata: load.partition_metadata.clone(),
         runtime: load.topic_runtime,
         linked,
+        peer_prefix: load.peer_prefix,
         movement: None,
         release_floor: None,
     };
@@ -1238,6 +1265,7 @@ mod tests {
             metadata,
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };
@@ -1281,6 +1309,7 @@ mod tests {
             metadata: Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0),
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };
@@ -1377,6 +1406,7 @@ mod tests {
             metadata,
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };
@@ -1433,6 +1463,7 @@ mod tests {
             metadata,
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };
@@ -1522,6 +1553,7 @@ mod tests {
             metadata,
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };
@@ -1602,6 +1634,7 @@ mod tests {
             }
             .into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };
@@ -1684,6 +1717,7 @@ mod tests {
             }
             .into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };
@@ -1778,6 +1812,7 @@ mod tests {
             metadata,
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
+            peer_prefix: None,
             movement: None,
             release_floor: None,
         };

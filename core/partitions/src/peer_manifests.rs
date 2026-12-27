@@ -35,7 +35,7 @@
 //! log follows it after every change, and again whenever the partition
 //! starts to follow its peer.
 
-use iggy_binary_protocol::RoutedRequestHeader;
+use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{ManifestSegment, ManifestWriter, ObjectPrefix, PartitionManifest};
 use journal::superblock::SuperblockStore;
@@ -312,6 +312,54 @@ impl PeerManifests {
         self.applied.as_ref()
     }
 
+    /// The peer frontier after the proven WAL prefix is applied. Boot uses it
+    /// to check stored consumer positions before the shard runs its commit walk.
+    ///
+    /// # Errors
+    /// The committed machine holds a manifest on a local partition or for
+    /// a different peer incarnation.
+    pub fn recovered_end(
+        checkpoint: Option<&PartitionManifest>,
+        prefix: Option<ObjectPrefix>,
+        prepares: &[Message<PrepareHeader>],
+        checkpoint_op: u64,
+        commit: u64,
+    ) -> std::io::Result<Option<u64>> {
+        let mut replay = None;
+        for prepare in prepares {
+            let header = prepare.header();
+            if header.op > checkpoint_op
+                && header.op <= commit
+                && header.operation == Operation::StateMachineCommand
+                && let Ok(command) = MachineCommand::decode(prepare.body())
+                && command.kind == FOLLOW_PEER_MANIFEST
+            {
+                let machine = replay.get_or_insert_with(|| Self {
+                    applied: checkpoint.cloned(),
+                });
+                let _: Applied = machine.apply_prepared(header, command);
+            }
+        }
+        let manifest = replay.as_ref().and_then(Self::applied).or(checkpoint);
+        if let Some(manifest) = manifest
+            && Some(manifest.prefix) != prefix
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                if prefix.is_none() {
+                    "local partition history contains a committed peer manifest"
+                } else {
+                    "committed WAL names a different peer incarnation"
+                },
+            ));
+        }
+        Ok(prefix.map(|_| {
+            manifest
+                .and_then(|manifest| manifest.floor)
+                .map_or(0, |floor| floor.saturating_add(1))
+        }))
+    }
+
     /// The manifest of `delta` over the applied one, when the peer log takes
     /// it: of the incarnation the applied one names, not older, and in line
     /// with its segments.
@@ -380,6 +428,9 @@ impl PartitionStateMachine for PeerManifests {
                 reason: "a peer manifest snapshot lists more segments than the machine holds",
             });
         }
+        crate::peer_log::check_shape(&manifest).map_err(|_| MachineRestoreError {
+            reason: "a peer manifest snapshot must describe a valid peer log",
+        })?;
         self.applied = Some(manifest);
         Ok(())
     }

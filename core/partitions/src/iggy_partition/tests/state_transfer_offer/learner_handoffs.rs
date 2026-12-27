@@ -1,0 +1,414 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::segment_anchor::{SegmentAnchor, anchor_path, read_anchor, write_anchor};
+use crate::state_transfer::{
+    ConsumerOffsetsWire, PartitionInstallError, PartitionStateTransferOffer,
+};
+use consensus::{
+    ConfigurationEpoch, ConsensusClock, GroupConfiguration, Learner, LearnerSet, ReplicaSet,
+};
+use iggy_common::StorageIncarnation;
+use std::time::Duration;
+
+const ANCHOR: SegmentAnchor = SegmentAnchor {
+    sealed_start: 0,
+    sealed_end: 0,
+    planted_start: 100,
+};
+// Each kind carries an offset in the gap, the last plausible position,
+// and positions at and above the exclusive end of the reservation.
+const STORED: [(u32, u64); 4] = [(7, 5), (8, 99), (9, 100), (10, 101)];
+const EXPECTED: [(u32, u64); 4] = [(7, 5), (8, 99), (9, 0), (10, 0)];
+
+#[compio::test]
+async fn given_a_reserved_tail_when_two_learners_install_should_preserve_offsets_and_the_gap() {
+    let origin_root = tempfile::tempdir().unwrap();
+    let origin_config = offsets_config(&origin_root);
+    let mut origin = Box::pin(reserved_origin(&origin_config)).await;
+    let offer = Box::pin(origin.state_transfer_offer(&origin_config))
+        .await
+        .unwrap();
+    assert_eq!(offer.commit_op, 1);
+    assert_eq!(offer.segments.len(), 1);
+    assert_eq!(offer.segments[0].entry.frontier, 0);
+
+    let first_root = tempfile::tempdir().unwrap();
+    let first_config = offsets_config(&first_root);
+    // The offer and local boot start with the same unchecked offset files.
+    let offered = ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    assert_eq!(offered.consumers, STORED);
+    assert_eq!(offered.groups, STORED);
+    crate::clamp_consumer_offsets(&origin, origin.namespace())
+        .await
+        .unwrap();
+    assert_positions(&origin, 1, 100);
+    let mut first = learner_of(&origin, 1);
+    Box::pin(open_disk_partition(&mut first, &first_config)).await;
+    Box::pin(install_offer(
+        &mut first,
+        &first_config,
+        &offer,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    assert_positions(&first, 1, 100);
+    assert_eq!(first.handover_append_reservation(), Some(100));
+    let first_dir = first_config.get_partition_path(1, 1, 0);
+    assert_eq!(read_anchor(&first_dir, 100).await.unwrap(), Some(ANCHOR));
+    drop(origin);
+    drop(origin_root);
+
+    // Enter the new singleton at the installed checkpoint. The next request
+    // must be stamped by the learner that received the reservation.
+    let next = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::new(&[1]).unwrap(),
+        &[StorageIncarnation::from(1_u128)],
+    )
+    .unwrap();
+    first
+        .consensus()
+        .enter_configuration_in_place(next, 1)
+        .unwrap();
+    assert!(first.consensus().is_acting_primary());
+    Box::pin(append_one(&mut first, &first_config, 2)).await;
+    assert_positions(&first, 101, 101);
+    let second_root = tempfile::tempdir().unwrap();
+    let second_config = offsets_config(&second_root);
+    let mut second = learner_of(&first, 2);
+    Box::pin(open_disk_partition(&mut second, &second_config)).await;
+
+    let offer = Box::pin(first.state_transfer_offer(&first_config))
+        .await
+        .unwrap();
+    assert_eq!(offer.commit_op, 2);
+    let logs = offered_segment_bytes(&offer);
+    assert_eq!(logs.len(), 2);
+    for (bytes, offset) in logs.iter().zip([0, 100]) {
+        let header = decode_batch_slice(bytes).unwrap().header;
+        assert_eq!(
+            (header.base_offset, header.message_count, header.linked),
+            (offset, 1, None)
+        );
+    }
+
+    Box::pin(assert_unproven_installs_refused(
+        &mut second,
+        &second_config,
+        &offer,
+    ))
+    .await;
+
+    Box::pin(install_offer(
+        &mut second,
+        &second_config,
+        &offer,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    assert_positions(&second, 101, 101);
+    let namespace = second.namespace();
+    drop(second);
+    Box::pin(assert_installed_gap_reopens(
+        &second_config,
+        namespace,
+        &logs,
+    ))
+    .await;
+    Box::pin(assert_unproven_offers_refused(&mut first, &first_config)).await;
+}
+
+async fn assert_unproven_installs_refused(
+    receiver: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &PartitionsConfig,
+    offer: &PartitionStateTransferOffer,
+) {
+    // A peer using the previous offsets format can send the same segments
+    // and checkpoint without a gap proof. Check refusal before publication.
+    let offsets = ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    let wrong_predecessor = SegmentAnchor {
+        sealed_end: 1,
+        ..ANCHOR
+    };
+    for unproven in [
+        offsets.encode(),
+        offsets.encode_with_anchors(&[wrong_predecessor]),
+    ] {
+        let refused = Box::pin(install_offer(receiver, config, offer, &unproven)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(PartitionInstallError::SegmentSetHole {
+                    previous_end: 0,
+                    next_start: 100
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        (
+            receiver.consensus().commit_min(),
+            receiver.offset_frontier()
+        ),
+        (0, 0)
+    );
+    let dir = config.get_partition_path(1, 1, 0);
+    assert_eq!(read_anchor(&dir, 100).await.unwrap(), None);
+}
+
+async fn assert_installed_gap_reopens(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    logs: &[Vec<u8>],
+) {
+    let dir = config.get_partition_path(1, 1, 0);
+    assert_eq!(segment_file_bytes(Path::new(&dir)), logs);
+    assert_eq!(read_anchor(&dir, 100).await.unwrap(), Some(ANCHOR));
+    let (wal, _) =
+        PartitionPersistence::open(&Path::new(&dir).join("prepares-0"), namespace.inner(), 0)
+            .await
+            .unwrap();
+    assert_eq!(wal.checkpoint_op(), 2);
+    let cursor = wal.segment_checkpoint().unwrap();
+    assert_eq!((cursor.start_offset, cursor.next_offset), (100, 101));
+    let reopened = Box::pin(crate::load_persisted_segments_with_checkpoint(
+        config,
+        namespace,
+        config.segment_size,
+        false,
+        &PartitionStats::default(),
+        Some(cursor),
+    ))
+    .await
+    .unwrap();
+    let bounds: Vec<_> = reopened
+        .segments
+        .iter()
+        .map(|entry| (entry.segment.start_offset, entry.segment.end_offset))
+        .collect();
+    assert_eq!(bounds, [(0, 0), (100, 100)]);
+}
+
+async fn reserved_origin(config: &PartitionsConfig) -> Box<IggyPartition<Rc<IggyMessageBus>>> {
+    let mut origin = Box::new(test_partition_on_shared_bus(1));
+    Box::pin(open_disk_partition(&mut origin, config)).await;
+    origin.set_offset_reservation_lease(test_lease(99));
+    Box::pin(append_one(&mut origin, config, 1)).await;
+
+    // Resume the lease recorded for the first send, as boot does after losing
+    // an acknowledged tail. Consumer files from before the loss survive it.
+    let dir = config.get_partition_path(1, 1, 0);
+    let journal::superblock::SuperblockContents::Present(bytes) =
+        PingPongSuperblock::inspect(Path::new(&dir)).await.unwrap()
+    else {
+        panic!("the first send must have reserved its offsets");
+    };
+    let state = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
+    assert_eq!(state.offset_reserved, 100);
+    origin.restore_offset_frontier(Some(&state));
+    Box::pin(origin.reanchor_to_offset_frontier(config))
+        .await
+        .unwrap();
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        for (id, value) in STORED {
+            persist_offset(
+                &origin.persisted_offset_path(kind, id).unwrap(),
+                value,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let namespace = origin.namespace();
+    crate::partition_storage::recover_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut origin,
+        config,
+        namespace,
+    )
+    .await
+    .unwrap();
+    origin
+}
+
+async fn assert_unproven_offers_refused(
+    donor: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &PartitionsConfig,
+) {
+    let dir = config.get_partition_path(1, 1, 0);
+    std::fs::remove_file(anchor_path(&dir, 100)).unwrap();
+    for evidence in [
+        None,
+        Some(SegmentAnchor {
+            sealed_end: 1,
+            ..ANCHOR
+        }),
+    ] {
+        if let Some(anchor) = evidence {
+            write_anchor(&dir, anchor).await.unwrap();
+        }
+        let refused = Box::pin(donor.state_transfer_offer(config)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(PartitionTransferUnavailable::UnprovenAppendReservation { offset: 100 })
+            ),
+            "gap evidence {evidence:?}: {refused:?}"
+        );
+    }
+}
+
+fn learner_of(
+    donor: &IggyPartition<Rc<IggyMessageBus>>,
+    node: u8,
+) -> Box<IggyPartition<Rc<IggyMessageBus>>> {
+    let configuration = donor.consensus().configuration();
+    let learner = Learner {
+        node,
+        incarnation: StorageIncarnation::from(u128::from(node)),
+    };
+    let mut consensus = VsrConsensus::learner(
+        TEST_CLUSTER,
+        node,
+        configuration,
+        LearnerSet::new(&configuration.members(), &[learner]).unwrap(),
+        donor.namespace().inner(),
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .unwrap();
+    consensus.set_view(donor.consensus().view());
+    consensus.set_log_view(donor.consensus().log_view());
+    consensus.init();
+    assert!(consensus.is_learner());
+    Box::new(IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        donor.effective_segment_size(),
+    ))
+}
+
+async fn open_disk_partition(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &PartitionsConfig,
+) {
+    let dir = config.get_partition_path(1, 1, 0);
+    set_offset_dirs_under(partition, Path::new(&dir));
+    partition.set_partition_dir(dir.clone());
+    partition.set_runtime_options(iggy_common::TopicRuntimeOptions {
+        segment_size: Some(config.segment_size),
+        preallocate_segments: Some(false),
+        ..Default::default()
+    });
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(config, 0).await.unwrap();
+    partition.set_superblock(Rc::new(PingPongSuperblock::open(&dir).await.unwrap()), None);
+    partition.open_persistence().await.unwrap();
+}
+
+async fn append_one(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &PartitionsConfig,
+    op: u64,
+) {
+    compio::time::timeout(Duration::from_secs(5), async {
+        while !partition.persist_superblock_if_needed().await {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let request = history_send_request(partition, op, 0);
+        Box::pin(partition.on_request(request, None)).await;
+        assert_eq!(partition.consensus().sequencer().current_sequence(), op);
+        while partition.consensus().commit_min() < op {
+            Box::pin(partition.drive_persistence()).await;
+            let mut loopback = Vec::new();
+            partition.consensus().drain_loopback_into(&mut loopback);
+            for ack in loopback {
+                Box::pin(
+                    partition.on_ack(ack.try_into_typed::<PrepareOkHeader>().unwrap(), config),
+                )
+                .await;
+            }
+            Box::pin(partition.commit_journal(config)).await;
+            assert!(partition.fatal().is_none(), "{:?}", partition.fatal());
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("singleton must commit the client send");
+    assert!(
+        Box::pin(partition.flush_committed_messages(config))
+            .await
+            .unwrap()
+    );
+}
+
+async fn install_offer(
+    receiver: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &PartitionsConfig,
+    offer: &PartitionStateTransferOffer,
+    offsets: &[u8],
+) -> Result<(), PartitionInstallError> {
+    assert!(receiver.consensus().is_learner());
+    let mut staged = Vec::with_capacity(offer.segments.len());
+    for (segment, bytes) in offer.segments.iter().zip(offered_segment_bytes(offer)) {
+        staged.push(
+            receiver
+                .spill_transfer_segment(&segment.entry, bytes, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let outcome = Box::pin(receiver.install_state_transfer_with_chain(
+        config,
+        offer.commit_op,
+        staged,
+        offsets,
+        offer.chain.as_ref().map(|chain| chain.1.as_slice()),
+    ))
+    .await?;
+    assert_eq!(outcome.applied_commit_op, offer.commit_op);
+    Ok(())
+}
+
+fn assert_positions(partition: &IggyPartition<Rc<IggyMessageBus>>, committed: u64, append: u64) {
+    assert_eq!(
+        (partition.offset_frontier(), partition.mint_frontier()),
+        (committed, append)
+    );
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        let mut retained = partition.retained_consumer_offsets(kind);
+        retained.sort_unstable();
+        assert_eq!(retained, EXPECTED);
+        for (id, offset) in EXPECTED {
+            let file = partition.persisted_offset_path(kind, id).unwrap();
+            assert_eq!(
+                decode_offset_record(&std::fs::read(file).unwrap()),
+                OffsetRecord::Value {
+                    offset,
+                    checksummed: true
+                }
+            );
+        }
+    }
+}

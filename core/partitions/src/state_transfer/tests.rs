@@ -120,10 +120,22 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_ACTIVATED_VERSION,
             CONSUMER_OFFSETS_RESERVATION_VERSION,
             CONSUMER_OFFSETS_ANCHORED_VERSION,
+            CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
-        (25, *b"ICO1", 8, 9, 12, 13, 14, b"IGGYSMS1".as_slice(), 2)
+        (
+            27,
+            *b"ICO1",
+            8,
+            9,
+            12,
+            13,
+            14,
+            15,
+            b"IGGYSMS1".as_slice(),
+            2
+        )
     );
 }
 
@@ -576,11 +588,213 @@ fn given_a_reservation_after_history_when_decoded_should_bind_its_predecessor() 
     }
 }
 
+#[compio::test]
+async fn given_many_pinned_gap_anchors_when_building_should_resume_the_disk_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path().to_str().unwrap();
+    let mut partition = crate::iggy_partition::tests::test_partition_on_shared_bus(1);
+    partition.set_partition_dir(directory.to_owned());
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    let gaps: Vec<_> = (0..9).map(|i| gap(i * 2, i * 2, i * 2 + 2)).collect();
+    for anchor in &gaps[..8] {
+        crate::segment_anchor::write_anchor(directory, *anchor)
+            .await
+            .unwrap();
+    }
+    let plan = TransferPlan {
+        commit_op: 0,
+        segments: Vec::new(),
+        chain: None,
+        offsets: ConsumerOffsetsWire::default(),
+        gaps,
+        checked_anchors: Cell::new(0),
+    };
+    assert!(matches!(
+        partition.verify_transfer_anchors(&plan).await,
+        Err(PartitionTransferUnavailable::AnchorCheckPending)
+    ));
+    assert_eq!(plan.checked_anchors.get(), 8);
+    assert!(matches!(
+        partition.verify_transfer_anchors(&plan).await,
+        Err(PartitionTransferUnavailable::UnprovenAppendReservation { offset: 18 })
+    ));
+}
+
+fn gap(sealed_start: u64, sealed_end: u64, planted_start: u64) -> SegmentAnchor {
+    SegmentAnchor {
+        planted_start,
+        sealed_start,
+        sealed_end,
+    }
+}
+
+fn v15_offsets(layout: u8, count: u32, records: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut bytes = b"ICO1\x0f".to_vec();
+    bytes.push(layout);
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(records);
+    bytes.extend_from_slice(body);
+    let checksum = state_artifact_checksum(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn given_segment_anchors_when_encoded_should_prefix_the_selected_offsets_layout() {
+    let anchors = [gap(0, 0, 12), gap(12, 29, 40)];
+    let records = anchors.map(|anchor| anchor.to_bytes()).concat();
+    let mut floor_bytes = [1_u64, 2, 3, 4].map(u64::to_le_bytes).concat();
+    floor_bytes.extend_from_slice(&2_u32.to_le_bytes());
+    let activated = StateMachineSnapshot::from_parts(
+        2,
+        &[(
+            crate::release_activation::RELEASE_ACTIVATION_MACHINE,
+            &floor_bytes,
+        )],
+    );
+    let handover = StateMachineSnapshot::from_parts(2, &[(crate::handover::HANDOVER_MACHINE, &[])]);
+    for (layout, machines, reservation) in [
+        (9, None, None),
+        (11, Some(handover), None),
+        (12, Some(activated), None),
+        (
+            13,
+            None,
+            Some(AppendReservation {
+                offset: 100,
+                sealed_start: None,
+            }),
+        ),
+        (
+            14,
+            None,
+            Some(AppendReservation {
+                offset: 100,
+                sealed_start: Some(40),
+            }),
+        ),
+    ] {
+        let wire = ConsumerOffsetsWire {
+            machines,
+            required_metadata_frontier: 2,
+            reserved_append_offset: reservation,
+            ..table()
+        };
+        let legacy = wire.encode();
+        assert_eq!(legacy[4], layout);
+        let checkpoint = ConsumerOffsetsWire {
+            reserved_append_offset: None,
+            ..wire.clone()
+        };
+        assert_eq!(wire.encode_for_checkpoint(), checkpoint.encode());
+        assert_eq!(wire.encode_with_anchors(&[]), legacy);
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_anchors(&legacy),
+            Ok((wire.clone(), vec![]))
+        );
+        let body = &legacy[5..legacy.len() - size_of::<u64>()];
+        let expected = v15_offsets(layout, 2, &records, body);
+        assert_eq!(wire.encode_with_anchors(&anchors), expected);
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_anchors(&expected),
+            Ok((wire.clone(), anchors.to_vec()))
+        );
+        assert_eq!(ConsumerOffsetsWire::decode(&expected), Ok(wire));
+    }
+}
+
+#[test]
+fn given_invalid_segment_anchor_counts_when_decoded_should_reject_before_allocating() {
+    let too_many = CONSUMER_OFFSETS_ENTRIES_MAX + 1;
+    for (count, records, error) in [
+        (0, &[][..], ConsumerOffsetsWireError::InvalidSegmentAnchor),
+        (
+            too_many,
+            &[],
+            ConsumerOffsetsWireError::TooManyEntries {
+                section: "segment anchors",
+                count: too_many,
+                max: CONSUMER_OFFSETS_ENTRIES_MAX,
+            },
+        ),
+        (
+            CONSUMER_OFFSETS_ENTRIES_MAX,
+            &[],
+            ConsumerOffsetsWireError::Truncated,
+        ),
+        (
+            1,
+            &gap(0, 0, 2).to_bytes()[..39],
+            ConsumerOffsetsWireError::Truncated,
+        ),
+    ] {
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(9, count, records, &[])),
+            Err(error)
+        );
+    }
+}
+
+#[test]
+fn given_invalid_segment_anchors_when_decoded_should_reject_the_proof() {
+    let first = gap(0, 0, 12);
+    let legacy = table().encode();
+    let body = &legacy[5..legacy.len() - size_of::<u64>()];
+    for invalid in [
+        first,           // Duplicate plant.
+        gap(0, 0, 10),   // Descending plants.
+        gap(18, 17, 25), // Inverted predecessor bounds.
+        gap(12, 24, 25), // No missing offset.
+        gap(12, 26, 25), // Overlapping segments.
+        gap(12, u64::MAX, u64::MAX),
+    ] {
+        let records = [first.to_bytes(), invalid.to_bytes()].concat();
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(9, 2, &records, body)),
+            Err(ConsumerOffsetsWireError::InvalidSegmentAnchor),
+            "{invalid:?}"
+        );
+    }
+
+    let mut corrupt_trailer = v15_offsets(9, 1, &first.to_bytes(), body);
+    *corrupt_trailer.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        ConsumerOffsetsWire::decode_with_anchors(&corrupt_trailer),
+        Err(ConsumerOffsetsWireError::ChecksumMismatch { .. })
+    ));
+    let mut damaged = first.to_bytes();
+    damaged[8] ^= 1;
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(9, 1, &damaged, body)),
+        Err(ConsumerOffsetsWireError::InvalidSegmentAnchor)
+    );
+}
+
+#[test]
+fn given_segment_anchors_when_the_layout_selector_is_invalid_should_reject() {
+    let legacy = table().encode();
+    let body = &legacy[5..legacy.len() - size_of::<u64>()];
+    let record = gap(0, 0, 12).to_bytes();
+    for layout in [0, 8, 10, 15, u8::MAX] {
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(layout, 1, &record, body)),
+            Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout })
+        );
+    }
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_anchors(&v15_offsets(12, 1, &record, body)),
+        Err(ConsumerOffsetsWireError::InvalidActivationFloor)
+    );
+}
+
 #[test]
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_ANCHORED_VERSION + 1,
+        CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;

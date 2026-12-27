@@ -127,7 +127,7 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
-Revision 24 adds transfer of an empty reserved tail. Revision 25 transfers its sealed predecessor and verifies the learner's gap before a singleton cut. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-24-to-25).
+Revision 24 adds transfer of an empty reserved tail. Revision 25 transfers its sealed predecessor and verifies the learner's gap before a singleton cut. Revision 27 carries the verified anchor across later transfers after the reserved segment receives data. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-25-to-27).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1698,7 +1698,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 25 when connecting to peers. When moving from revision 23 or 24, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-24-to-25) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 27 when connecting to peers. When moving from revision 23, 24 or 25, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-25-to-27) for all voters and learners.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 

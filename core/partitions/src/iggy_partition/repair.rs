@@ -35,7 +35,7 @@ use message_bus::MessageBus;
 use server_common::Message;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::{
-    BatchHeader, decode_prepare_batch, decode_prepare_slice_trusted,
+    BatchHeader, decode_prepare_batch, decode_prepare_batch_trusted, decode_prepare_slice_trusted,
 };
 use server_common::sharding::IggyNamespace;
 use std::collections::{HashMap, HashSet};
@@ -697,20 +697,18 @@ where
         {
             return None;
         }
-        let tail = self.log.segments().last()?;
-        let append = self.mint_frontier();
-        if tail.size.as_bytes_u64() != 0 || tail.start_offset != append {
-            return None;
-        }
-        let batch = self.decode_received_batch(message).ok()?;
+        // The append path validates the batch. Only verify it here as well
+        // when its offset could trigger a snapshot instead of an append.
+        let batch = decode_prepare_batch_trusted(message.as_slice()).ok()?;
         if batch.linked.is_some()
             || batch.header.message_count == 0
-            || batch.header.base_offset <= append
+            || batch.header.base_offset <= self.mint_frontier()
+            || self.decode_received_batch(message).is_err()
         {
             return None;
         }
-        // An out-of-order body may need a preceding data op, not a new
-        // cursor. Neither case can be appended to this empty tail as is.
+        // An out-of-order body may still need a preceding data op. Only the
+        // immediate proven successor establishes a gap in the learner's log.
         let peer = consensus.primary_index(header.view);
         if self.transfer_rearm.is_some()
             || self.history_is_busy()

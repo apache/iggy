@@ -29,6 +29,7 @@ use crate::iggy_partition::{
 };
 use crate::repair_memory::InstallFloor;
 use crate::segment::SegmentLocation;
+use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, LiveChain, SegmentHashes, SegmentRecord, decode_chain};
 use crate::state_transfer::TransferSlot;
 use crate::types::PartitionsConfig;
@@ -221,12 +222,14 @@ where
             | InstallPhase::DiscardOffsets(_)
             | InstallPhase::CommitOffsets(_) => base.checked_mul(OFFSET_PERSIST_CONCURRENCY),
             InstallPhase::Sweep => pending.staged.iter().try_fold(
-                base.checked_add(SEGMENT_SWEEP_STACK_BYTES)?.checked_add(
-                    pending
-                        .chain
-                        .as_ref()
-                        .map_or(0, |transferred| transferred.chain.encoded_len()),
-                )?,
+                base.checked_add(SEGMENT_SWEEP_STACK_BYTES)?
+                    .checked_add(std::mem::size_of_val(pending.anchors.as_slice()))?
+                    .checked_add(
+                        pending
+                            .chain
+                            .as_ref()
+                            .map_or(0, |transferred| transferred.chain.encoded_len()),
+                    )?,
                 |charge, segment| {
                     charge
                         .checked_add(segment.log_staging.capacity())?
@@ -326,7 +329,11 @@ where
             }
             InstallPhase::Drain => step = self.drive_install_drain(&mut install),
             InstallPhase::Preflight(_) => step = self.preflight(&mut install),
-            InstallPhase::RemoveSegments if self.log.segments().is_empty() => {
+            // A shadow's log and its PeerLog describe the same remote segments.
+            // Keep both until the committed manifest applies its delta at Publish.
+            InstallPhase::RemoveSegments
+                if self.peer_log().is_some() || self.log.segments().is_empty() =>
+            {
                 install.phase = InstallPhase::Sweep;
             }
             InstallPhase::RenameIndexes(cursor) if cursor == install.staged.len() => {
@@ -438,9 +445,23 @@ where
         }
     }
 
+    /// Once the drain owns the old log, only Publish may advance its mirror.
+    pub(crate) fn install_owns_peer_log(&self) -> bool {
+        matches!(&self.transition, Some(PendingPartitionTransition::Install(install))
+            if !matches!(install.disposition, InstallDisposition::Prepared))
+    }
+
     fn drive_install_drain(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
         if install.drain.is_none() {
             if let Err(error) = self.check_held_ops(install.commit_op) {
+                self.fail_install(install, error);
+                return crate::PartitionIoStep::Progress;
+            }
+            // A selected commit or a read-side update could have advanced the
+            // mirror since the offer was queued. No live files have changed yet.
+            if self.peer_log().is_some()
+                && let Err(error) = self.check_transferred_peer_log(&install.offsets_wire, false)
+            {
                 self.fail_install(install, error);
                 return crate::PartitionIoStep::Progress;
             }
@@ -475,7 +496,8 @@ where
                     },
                 ),
             }
-        } else if !install.remote_replacements.is_empty() {
+        } else if !install.remote_replacements.is_empty() || self.peer_log().is_some() {
+            // A shadow cannot converge to a local empty segment after a failed swap.
             install.disposition = InstallDisposition::Backup;
             install.phase = InstallPhase::Backup;
         } else {
@@ -1141,10 +1163,7 @@ where
                     .flat_map(|meta| [meta.log_staging.clone(), meta.index_staging.clone()])
                     .collect(),
                 bodies: self.persistence.is_some(),
-                anchor: install
-                    .offsets_wire
-                    .reserved_append_offset
-                    .and_then(|reserved| reserved.anchor(install.next_offset)),
+                anchors: install.anchors.clone(),
                 chain: install
                     .chain
                     .as_ref()
@@ -1724,8 +1743,6 @@ where
                 operation: None,
             });
         }
-        // A transfer can carry a newer peer manifest than the log follows.
-        self.follow_committed_peer_manifest();
         self.restore_producers(std::mem::take(&mut install.offsets_wire.producers));
         self.required_metadata_frontier = self
             .required_metadata_frontier
@@ -1787,7 +1804,11 @@ where
             );
         }
         *self.segment_checksum_cache.borrow_mut() = memos;
-        self.publish_installed_segments(install);
+        if self.peer_log().is_some() {
+            self.follow_committed_peer_manifest();
+        } else {
+            self.publish_installed_segments(install);
+        }
         self.stats.set_current_offset(end);
         self.forget_whole_end();
     }
@@ -2025,7 +2046,7 @@ where
             });
         }
         self.check_held_ops(commit_op)?;
-        let offsets_wire = ConsumerOffsetsWire::decode(offsets_bytes)?;
+        let (offsets_wire, mut anchors) = ConsumerOffsetsWire::decode_with_anchors(offsets_bytes)?;
         offsets_wire.validate_owners(self.created_revision(), commit_op)?;
         self.check_machines_snapshot(offsets_wire.machines.as_ref(), commit_op)
             .map_err(PartitionInstallError::StateMachines)?;
@@ -2034,38 +2055,35 @@ where
         }
         let retry_table = checked_retry_table(&offsets_wire, commit_op, self.dedup().capacity())
             .map_err(PartitionInstallError::RetryProtection)?;
-        if self.persistence.is_some()
-            && (offsets_wire.prepare_checksum.is_none()
-                || (self.consensus().replica_count() > 1
-                    && commit_op > 0
-                    && offsets_wire.checkpoint_prepare.is_empty()))
-        {
-            return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
-        }
         let floor = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
         // A restart or an empty install can reset commit_min while the disk
         // still owns offsets. Check the committed frontier and the reservation.
         self.check_transfer_frontiers(&offsets_wire)?;
+        self.check_transferred_peer_log(
+            &offsets_wire,
+            !staged.is_empty()
+                || chain_bytes.is_some()
+                || !anchors.is_empty()
+                || offsets_wire.reserved_append_offset.is_some(),
+        )?;
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
-        Self::check_staged_segments(&mut staged)?;
-
         let next_offset = offsets_wire.next_offset;
-        if let Some(tail) = staged.last()
-            && tail.end_offset.checked_add(1) != Some(next_offset)
-        {
-            return Err(PartitionInstallError::TailOffsetMismatch {
-                end_offset: tail.end_offset,
-                next_offset,
-            });
-        }
+        Self::order_staged_segments(&mut staged, next_offset)?;
         let mut chain = chain_bytes
             .map(|bytes| self.check_transferred_chain(bytes, &staged, next_offset))
             .transpose()?;
+        Self::check_segment_gaps(chain.as_ref(), &staged, &anchors)?;
         self.reserve_transferred_tail(&offsets_wire, &staged, chain.as_mut())?;
+        anchors.extend(
+            offsets_wire
+                .reserved_append_offset
+                .and_then(|reserved| reserved.anchor(next_offset)),
+        );
         let sealed_tail = Self::check_transferred_seals(&staged, chain.as_ref())?;
-        let plant_empty_tail = sealed_tail || offsets_wire.reserved_append_offset.is_some();
+        let plant_empty_tail = self.peer_log().is_none()
+            && (sealed_tail || offsets_wire.reserved_append_offset.is_some());
         let size_bytes = Self::checked_install_size(&staged, chain.as_ref())?;
-        let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
+        let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire)?;
         let retry_checkpoint = if self.persistence.is_some() {
             retry_checkpoint_bytes(
                 self.consensus().group(),
@@ -2087,6 +2105,7 @@ where
             peer,
             partition_dir,
             staged,
+            anchors,
             size_bytes,
             chain,
             remote_replacements: Vec::new(),
@@ -2114,6 +2133,22 @@ where
         })
     }
 
+    fn order_staged_segments(
+        staged: &mut [StagedSegmentMeta],
+        next_offset: u64,
+    ) -> Result<(), PartitionInstallError> {
+        staged.sort_unstable_by_key(|meta| meta.start_offset);
+        if let Some(tail) = staged.last()
+            && tail.end_offset.checked_add(1) != Some(next_offset)
+        {
+            return Err(PartitionInstallError::TailOffsetMismatch {
+                end_offset: tail.end_offset,
+                next_offset,
+            });
+        }
+        Ok(())
+    }
+
     fn check_transfer_frontiers(
         &self,
         offsets: &ConsumerOffsetsWire,
@@ -2132,10 +2167,7 @@ where
         }
         if self.consensus().is_learner()
             && let Some(local_append) = self.checkpoint_append_reservation()
-            && offsets
-                .reserved_append_offset
-                .map_or(offsets.next_offset, |reservation| reservation.offset)
-                < local_append
+            && offsets.append_start() < local_append
         {
             return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
         }
@@ -2190,12 +2222,23 @@ where
         offsets_wire: &ConsumerOffsetsWire,
         commit_op: u64,
     ) -> Result<Option<InstallFloor>, PartitionInstallError> {
+        if self.persistence.is_some()
+            && (offsets_wire.prepare_checksum.is_none()
+                || (self.consensus().replica_count() > 1
+                    && commit_op > 0
+                    && offsets_wire.checkpoint_prepare.is_empty()))
+        {
+            return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
+        }
         if !offsets_wire.checkpoint_prepare.is_empty() {
             let prepare = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(
                 &offsets_wire.checkpoint_prepare,
             ))
             .map_err(|_| ConsumerOffsetsWireError::InvalidPrepareChecksum)?;
             let header = prepare.header();
+            if self.peer_log().is_some() && header.operation == Operation::SendMessages {
+                return Err(PartitionInstallError::LocalSegmentsOnShadow);
+            }
             if header.op != commit_op
                 || header.group != self.consensus().group()
                 || Some(header.checksum) != offsets_wire.prepare_checksum
@@ -2259,31 +2302,56 @@ where
         Ok(emptied_at)
     }
 
-    /// Sort the staged segments by base offset and refuse a duplicate or a
-    /// hole between them.
-    fn check_staged_segments(
-        staged: &mut [StagedSegmentMeta],
+    /// Consume every transferred anchor against exactly one forward gap. A
+    /// linked batch or remote seal can still prove a gap with its own mark.
+    fn check_segment_gaps(
+        chain: Option<&TransferredChain>,
+        staged: &[StagedSegmentMeta],
+        anchors: &[SegmentAnchor],
     ) -> Result<(), PartitionInstallError> {
-        staged.sort_unstable_by_key(|meta| meta.start_offset);
-        for pair in staged.windows(2) {
-            if pair[1].start_offset == pair[0].start_offset {
+        let remote = chain
+            .into_iter()
+            .flat_map(|chain| chain.remote.iter())
+            .map(|segment| {
+                (
+                    segment.start_offset,
+                    segment.end_offset,
+                    segment.starts_after_gap,
+                    None,
+                )
+            });
+        let local = staged
+            .iter()
+            .map(|meta| (meta.start_offset, meta.end_offset, false, meta.gap_start));
+        let mut previous = None;
+        let mut anchors = anchors.iter().peekable();
+        for (start, end, remote_mark, gap_start) in remote.chain(local) {
+            let Some((previous_start, previous_end)) = previous.replace((start, end)) else {
+                continue;
+            };
+            if start == previous_start {
                 return Err(PartitionInstallError::DuplicateSegment {
-                    start_offset: pair[1].start_offset,
+                    start_offset: start,
                 });
             }
-            // A segment whose first batch is marked to continue the log above
-            // a gap starts above the end of the one before it, and that end is
-            // just below where the mark says the gap starts. The mark is in the
-            // bytes the walk verified, so the donor cannot lose a segment
-            // between two others, or cut the tail of one, and still pass.
-            let after_gap = pair[1].gap_start == Some(pair[0].end_offset + 1)
-                && pair[1].start_offset > pair[0].end_offset + 1;
-            if pair[1].start_offset != pair[0].end_offset + 1 && !after_gap {
-                return Err(PartitionInstallError::SegmentSetHole {
-                    previous_end: pair[0].end_offset,
-                    next_start: pair[1].start_offset,
-                });
+            let successor = previous_end.checked_add(1);
+            if successor != Some(start) {
+                let anchored = anchors
+                    .next_if(|anchor| anchor.covers(start, previous_start, previous_end))
+                    .is_some();
+                if !successor.is_some_and(|offset| {
+                    offset < start
+                        && gap_start.map_or(anchored || remote_mark, |marked| marked == offset)
+                }) {
+                    return Err(PartitionInstallError::SegmentSetHole {
+                        previous_end,
+                        next_start: start,
+                    });
+                }
             }
+        }
+        if anchors.next().is_some() {
+            return Err(ConsumerOffsetsWireError::InvalidSegmentAnchor.into());
         }
         Ok(())
     }
@@ -2388,7 +2456,7 @@ where
         let first_staged = staged.first();
         let first_local = first_staged.map_or(next_offset, |meta| meta.start_offset);
         let remote = live.remote_segments();
-        let mut next_start = remote
+        let first_start = remote
             .first()
             .map_or(first_local, |first| first.start_offset);
         if let Some(trim_point) = live.trim_point() {
@@ -2414,30 +2482,20 @@ where
                     trim_point,
                 });
             }
-            if next_start > first_live {
+            if first_start > first_live {
                 return Err(PartitionInstallError::ChainFrontAboveTrimPoint {
-                    first_start: next_start,
+                    first_start,
                     trim_point,
                 });
             }
         }
-        for segment in &remote {
-            let after_gap = segment.starts_after_gap && segment.start_offset > next_start;
-            if segment.start_offset != next_start && !after_gap {
-                return Err(PartitionInstallError::SegmentSetHole {
-                    previous_end: next_start.saturating_sub(1),
-                    next_start: segment.start_offset,
-                });
-            }
-            next_start = Self::checked_remote_successor(segment)?;
-        }
-        let local_after_gap = first_staged.and_then(|segment| segment.gap_start)
-            == Some(next_start)
-            && first_local > next_start;
-        if remote.last().is_some() && next_start != first_local && !local_after_gap {
+        if staged.is_empty()
+            && let Some(tail) = remote.last()
+            && tail.end_offset.checked_add(1) != Some(next_offset)
+        {
             return Err(PartitionInstallError::SegmentSetHole {
-                previous_end: next_start.saturating_sub(1),
-                next_start: first_local,
+                previous_end: tail.end_offset,
+                next_start: next_offset,
             });
         }
         Ok(TransferredChain {

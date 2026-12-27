@@ -623,7 +623,8 @@ where
     pub(crate) transfer_plan: RefCell<Option<TransferPlanSlot>>,
     /// What the store answered for the offer build in progress. Released
     /// when the build ends and with the offer cache.
-    pub(crate) stored_front_check: RefCell<Option<crate::state_transfer::StoredFrontCheck>>,
+    /// Boxed so partitions without an active offer pay only for the pointer.
+    pub(crate) stored_front_check: RefCell<Option<Box<crate::state_transfer::StoredFrontCheck>>>,
 }
 
 // Cold state stays behind one pointer per field. Inline, one of these fields

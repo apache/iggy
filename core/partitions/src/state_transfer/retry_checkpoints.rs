@@ -21,10 +21,12 @@ use super::{
     write_staging_file,
 };
 use crate::IggyPartition;
+use crate::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
 use crate::release_activation::{PartitionReleaseFloor, release_part};
 use crate::state_machine::StateMachines;
 use compio::io::AsyncReadAtExt;
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
+use iggy_object_store::{ObjectPrefix, PartitionManifest};
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -39,14 +41,22 @@ const RETRY_CHECKPOINT_TEMP_SUFFIX: &str = ".checkpoint.tmp";
 pub struct ReceiptFrontier {
     next_offset: u64,
     prepare_checksum: Option<u128>,
+    peer_manifest: Option<(ObjectPrefix, u64)>,
 }
 
 impl ReceiptFrontier {
-    const fn from_wire(wire: &ConsumerOffsetsWire) -> Self {
+    fn from_wire(wire: &ConsumerOffsetsWire, manifest: Option<&PartitionManifest>) -> Self {
         Self {
             next_offset: wire.next_offset,
             prepare_checksum: wire.prepare_checksum,
+            peer_manifest: manifest.map(|manifest| (manifest.prefix, peer_next_offset(manifest))),
         }
+    }
+
+    /// Frontier of the peer manifest restored from this same receipt snapshot.
+    #[must_use]
+    pub const fn peer_manifest(&self) -> Option<(ObjectPrefix, u64)> {
+        self.peer_manifest
     }
 
     /// A bound receipt proves an intentional zero. Older transfers could also
@@ -68,11 +78,25 @@ impl ReceiptFrontier {
     }
 }
 
+fn peer_next_offset(manifest: &PartitionManifest) -> u64 {
+    manifest.floor.map_or(0, |floor| floor.saturating_add(1))
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// The applied message frontier for both a receipt and a state transfer.
+    /// A shadow can poll a newer peer manifest before this group commits it.
+    pub(super) fn snapshot_message_frontier(&self) -> u64 {
+        if self.peer_log().is_some() {
+            self.committed_peer_manifest().map_or(0, peer_next_offset)
+        } else {
+            self.offset_frontier()
+        }
+    }
+
     pub(crate) fn retry_checkpoint_path(&self, through_op: u64) -> std::io::Result<PathBuf> {
         let directory = self.partition_dir.as_ref().ok_or_else(|| {
             std::io::Error::new(
@@ -107,7 +131,7 @@ where
             ));
         }
         let wire = ConsumerOffsetsWire {
-            next_offset: self.offset_frontier(),
+            next_offset: self.snapshot_message_frontier(),
             prepare_checksum: self.committed_prepare_checksum(through_op),
             dedup_capacity: self.dedup().capacity(),
             required_metadata_frontier: self.required_metadata_frontier,
@@ -198,7 +222,7 @@ where
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         self.follow_committed_peer_manifest();
         *self.dedup_mut() = table;
-        let frontier = ReceiptFrontier::from_wire(&wire);
+        let frontier = ReceiptFrontier::from_wire(&wire, self.committed_peer_manifest());
         self.restore_producers(wire.producers);
         self.history_transition = wire.history_transition;
         self.owner_retirement = wire.owner_retirement;
@@ -306,7 +330,7 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
         ],
     )
     .map_err(|error| invalid(error.to_string()))?;
-    if let Some(snapshot) = &wire.machines {
+    let manifest = if let Some(snapshot) = &wire.machines {
         if snapshot.op() != through_op {
             return Err(invalid(format!(
                 "receipt checkpoint carries machine state of op {} for op {through_op}",
@@ -316,8 +340,13 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
         machines
             .restore(snapshot)
             .map_err(|error| invalid(error.to_string()))?;
-    }
-    Ok(Some(ReceiptFrontier::from_wire(&wire)))
+        machines
+            .machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
+            .and_then(PeerManifests::applied)
+    } else {
+        None
+    };
+    Ok(Some(ReceiptFrontier::from_wire(&wire, manifest)))
 }
 
 fn decode_retry_checkpoint(
@@ -433,13 +462,13 @@ mod tests {
     fn only_a_receipt_bound_to_the_same_prepare_can_prove_a_zero_frontier() {
         let mut wire = ConsumerOffsetsWire::default();
         assert_eq!(
-            ReceiptFrontier::from_wire(&wire)
+            ReceiptFrontier::from_wire(&wire, None)
                 .confirmed(Some(7))
                 .unwrap(),
             None
         );
         wire.prepare_checksum = Some(7);
-        let frontier = ReceiptFrontier::from_wire(&wire);
+        let frontier = ReceiptFrontier::from_wire(&wire, None);
         assert_eq!(frontier.confirmed(Some(7)).unwrap(), Some(0));
         assert_eq!(
             frontier.confirmed(Some(8)).unwrap_err().kind(),

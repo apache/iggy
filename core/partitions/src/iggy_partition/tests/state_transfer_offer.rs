@@ -16,6 +16,11 @@
 // under the License.
 
 use super::*;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+
+mod learner_handoffs;
+mod shadow_installs;
 
 /// An offer whose frontier sits below this replica's own offset counter is
 /// refused: installing it would rewind the counter, and the next replicated
@@ -992,8 +997,10 @@ async fn given_an_unsyncable_messages_writer_when_installing_should_refuse_the_b
     let directory = tempfile::tempdir().unwrap();
     let wal = directory.path().join("wal");
     let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let pipe_path = format!("/proc/self/fd/{}", writer.as_raw_fd());
     let messages_writer =
-        MessagesWriter::new("/dev/null", Rc::new(AtomicU64::new(0)), false, false, None)
+        MessagesWriter::new(&pipe_path, Rc::new(AtomicU64::new(0)), false, false, None)
             .await
             .unwrap();
     let index_path = directory.path().join("segment.index");

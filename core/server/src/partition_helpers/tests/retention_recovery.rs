@@ -246,6 +246,7 @@ async fn trimmed_empty_load<'a>(
         namespace,
         partition_stats: Arc::new(PartitionStats::default()),
         partition_metadata: metadata,
+        peer_prefix: None,
         topic_runtime: trimmed_empty_runtime(config).into(),
         cluster_id: CLUSTER,
         self_replica_id: 0,
@@ -296,6 +297,11 @@ async fn assert_empty_partition_reopens_at_reservation(config: &ServerConfig) {
             .await
             .unwrap_or_else(|error| panic!("boot {boot} must load the empty partition: {error:?}"));
         assert_eq!(partition.offset_frontier(), OLD_EMPTY_START, "boot {boot}");
+        assert_eq!(
+            partition.recovered_durable_offset,
+            OLD_EMPTY_START.checked_sub(1),
+            "boot {boot}"
+        );
         assert_eq!(partition.mint_frontier(), RESERVED_START, "boot {boot}");
         assert_eq!(partition.log.segments().len(), 1);
         assert_eq!(partition.log.active_segment().start_offset, RESERVED_START);
@@ -611,7 +617,7 @@ async fn install_reserved_offer(
     consensus.settle_view_log_proof();
 }
 
-async fn apply_through(
+pub(super) async fn apply_through(
     partition: &mut IggyPartition<Rc<IggyMessageBus>>,
     config: &ServerConfig,
     op: u64,
@@ -1354,6 +1360,7 @@ async fn loading_after_retention_plants_the_empty_chain_at_the_checkpoint_when_t
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
             topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -1474,6 +1481,7 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
             topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -1506,6 +1514,7 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
             topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -1588,6 +1597,7 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
             topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,

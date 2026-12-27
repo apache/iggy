@@ -21,7 +21,8 @@
 
 use super::{
     AppendReservation, CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ANCHORED_VERSION,
-    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_MAGIC, CONSUMER_OFFSETS_RESERVATION_VERSION,
+    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_HANDOVER_VERSION, CONSUMER_OFFSETS_MAGIC,
+    CONSUMER_OFFSETS_RESERVATION_VERSION, CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
     CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire,
     ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX,
     PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN,
@@ -30,6 +31,7 @@ use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHisto
 use crate::producer_state::{
     PRODUCER_BATCHES_RETAINED, PRODUCERS_MAX, ProducerBatch, ProducerEntry,
 };
+use crate::segment_anchor::{ANCHOR_ENCODED_LEN, SegmentAnchor};
 use crate::state_machine::{SNAPSHOT_BYTES_MAX, SnapshotDecodeError, StateMachineSnapshot};
 use consensus::client_table::CLIENTS_TABLE_SLOT_MAX;
 use consensus::le_cursor::{LeCursor, split_verified_trailer};
@@ -62,19 +64,53 @@ impl ConsumerOffsetsWire {
     /// Little-endian throughout.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        self.encode_with_reservation(self.reserved_append_offset)
+        self.encode_with_reservation(self.reserved_append_offset, &[])
+    }
+
+    /// Include the verified gaps between populated segments in a transfer.
+    /// Version 15 prefixes the original layout with its version selector,
+    /// a little-endian count and the ordered, checksummed anchor records.
+    ///
+    /// # Panics
+    /// If the anchor count exceeds the per-section transfer limit.
+    #[must_use]
+    pub fn encode_with_anchors(&self, anchors: &[SegmentAnchor]) -> Vec<u8> {
+        if anchors.is_empty() {
+            return self.encode();
+        }
+        self.encode_with_reservation(self.reserved_append_offset, anchors)
     }
 
     pub(super) fn encode_for_checkpoint(&self) -> Vec<u8> {
         // The superblock and WAL cursor carry the reservation on disk.
-        self.encode_with_reservation(None)
+        self.encode_with_reservation(None, &[])
     }
 
-    fn encode_with_reservation(&self, reservation: Option<AppendReservation>) -> Vec<u8> {
-        let reserved = self.encoded_size(reservation);
+    fn encode_with_reservation(
+        &self,
+        reservation: Option<AppendReservation>,
+        anchors: &[SegmentAnchor],
+    ) -> Vec<u8> {
+        let count = u32::try_from(anchors.len()).unwrap_or(u32::MAX);
+        assert!(
+            count <= CONSUMER_OFFSETS_ENTRIES_MAX,
+            "too many segment anchors"
+        );
+        let reserved = self.encoded_size(reservation)
+            + usize::from(!anchors.is_empty()) * (size_of::<u8>() + size_of::<u32>())
+            + anchors.len() * ANCHOR_ENCODED_LEN;
         let mut out = Vec::with_capacity(reserved);
         out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
-        out.push(self.release_version(reservation));
+        let layout = self.release_version(reservation);
+        if anchors.is_empty() {
+            out.push(layout);
+        } else {
+            out.extend_from_slice(&[CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION, layout]);
+            out.extend_from_slice(&count.to_le_bytes());
+            for anchor in anchors {
+                out.extend_from_slice(&anchor.to_bytes());
+            }
+        }
         out.extend_from_slice(&self.next_offset.to_le_bytes());
         if let Some(reservation) = reservation {
             out.extend_from_slice(&reservation.offset.to_le_bytes());
@@ -175,7 +211,7 @@ impl ConsumerOffsetsWire {
                 .machines()
                 .any(|(id, _)| id == crate::handover::HANDOVER_MACHINE)
         }) {
-            super::CONSUMER_OFFSETS_HANDOVER_VERSION
+            CONSUMER_OFFSETS_HANDOVER_VERSION
         } else {
             CONSUMER_OFFSETS_VERSION
         }
@@ -284,6 +320,16 @@ impl ConsumerOffsetsWire {
     /// Any [`ConsumerOffsetsWireError`]; the input is never partially
     /// trusted.
     pub fn decode(bytes: &[u8]) -> Result<Self, ConsumerOffsetsWireError> {
+        Self::decode_with_anchors(bytes).map(|(offsets, _)| offsets)
+    }
+
+    /// Decode the offsets and any proofs of gaps between populated segments.
+    ///
+    /// # Errors
+    /// Returns an error if the artifact or any of its anchor records is invalid.
+    pub fn decode_with_anchors(
+        bytes: &[u8],
+    ) -> Result<(Self, Vec<SegmentAnchor>), ConsumerOffsetsWireError> {
         let content = split_verified_trailer(bytes).map_err(|mismatch| match mismatch {
             None => ConsumerOffsetsWireError::Truncated,
             Some((expected, actual)) => {
@@ -296,9 +342,65 @@ impl ConsumerOffsetsWire {
         if magic != CONSUMER_OFFSETS_MAGIC {
             return Err(ConsumerOffsetsWireError::BadMagic);
         }
-        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ANCHORED_VERSION).contains(&version) {
-            return Err(ConsumerOffsetsWireError::UnsupportedVersion { version });
+        let (layout, anchors) = match version {
+            CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION => {
+                let layout = cursor.u8()?;
+                if !matches!(
+                    layout,
+                    CONSUMER_OFFSETS_VERSION
+                        | CONSUMER_OFFSETS_HANDOVER_VERSION
+                        | CONSUMER_OFFSETS_ACTIVATED_VERSION
+                        | CONSUMER_OFFSETS_RESERVATION_VERSION
+                        | CONSUMER_OFFSETS_ANCHORED_VERSION
+                ) {
+                    return Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout });
+                }
+                (layout, Self::decode_segment_anchors(&mut cursor)?)
+            }
+            CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ANCHORED_VERSION => {
+                (version, Vec::new())
+            }
+            _ => return Err(ConsumerOffsetsWireError::UnsupportedVersion { version }),
+        };
+        Ok((Self::decode_layout(cursor, layout)?, anchors))
+    }
+
+    fn decode_segment_anchors(
+        cursor: &mut LeCursor<'_>,
+    ) -> Result<Vec<SegmentAnchor>, ConsumerOffsetsWireError> {
+        let count = cursor.u32()?;
+        if count == 0 {
+            return Err(ConsumerOffsetsWireError::InvalidSegmentAnchor);
         }
+        if count > CONSUMER_OFFSETS_ENTRIES_MAX {
+            return Err(ConsumerOffsetsWireError::TooManyEntries {
+                section: "segment anchors",
+                count,
+                max: CONSUMER_OFFSETS_ENTRIES_MAX,
+            });
+        }
+        let records = cursor.take(count as usize * ANCHOR_ENCODED_LEN)?;
+        let mut anchors = Vec::with_capacity(count as usize);
+        let mut previous_start = None;
+        for record in records.as_chunks::<ANCHOR_ENCODED_LEN>().0 {
+            let anchor = SegmentAnchor::from_bytes(record)
+                .ok_or(ConsumerOffsetsWireError::InvalidSegmentAnchor)?;
+            if anchor.sealed_start > anchor.sealed_end
+                || anchor.planted_start <= anchor.sealed_end.saturating_add(1)
+                || previous_start.is_some_and(|start| start >= anchor.planted_start)
+            {
+                return Err(ConsumerOffsetsWireError::InvalidSegmentAnchor);
+            }
+            previous_start = Some(anchor.planted_start);
+            anchors.push(anchor);
+        }
+        Ok(anchors)
+    }
+
+    fn decode_layout(
+        mut cursor: LeCursor<'_>,
+        version: u8,
+    ) -> Result<Self, ConsumerOffsetsWireError> {
         let next_offset = cursor.u64()?;
         let reserved_append_offset =
             Self::decode_append_reservation(&mut cursor, version, next_offset)?;

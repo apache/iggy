@@ -261,7 +261,7 @@ A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk kno
 
 A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags`, `incarnation` and `retired_nodes` are zero in kinds 0 and 1. In a recovery frame `retired_nodes` is a bitmask of node ids: in a metadata probe the nodes it asks the receiver to retire as lost, in a reply the nodes its sender retired.
 
-Starting with revision 24, kinds 4 and 5 check a singleton partition learner before cut. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. Revision 25 also puts the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`. Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
+In revisions 24, 25 and 27, kinds 4 and 5 check a singleton partition learner before cut. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. Revisions 25 and 27 also put the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`. Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
 
 ### StartViewChangeHeader
 
@@ -432,16 +432,16 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 25. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 25 and revision 27. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 25 uses the formats below.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 27 uses the formats below. Revision 26 belongs to a separate development line.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
 | 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, 30 with a migration record, and 31 with a released disk. Readers accept 21 through 31 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, 13 for a reserved tail without retained history, and 14 for a reserved tail after a sealed predecessor. Readers accept 8 through 14 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, 13 for a reserved tail without retained history, 14 for a reserved tail after a sealed predecessor, and 15 when populated segments span a proved gap. Readers accept 8 through 15 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the records needed for the offered history. A local seal is included only if its end offset is below the offered `next_offset`. The artifact frontier is the offer's `commit_op` |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
@@ -450,6 +450,8 @@ Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic
 Revision 24 adds offsets artifact version 13. Its reserved append position follows the committed `next_offset` as a little-endian u64. When it is present, the transfer carries no segment data and its trim covers only the committed frontier.
 
 Revision 25 adds offsets artifact version 14. It appends the little-endian u64 start of the sealed predecessor immediately after the reserved position. Its end is `next_offset - 1`. When building the offer, the source checks both bounds and the reserved position against the on-disk anchor. The receiver checks the last staged log or verified remote record and persists the anchor before publishing the empty tail. A restarted singleton at op zero can offer version 13 when its marked WAL proves empty genesis and its superblock covers that cursor. Partition checkpoints retain their previous formats.
+
+Revision 27 uses offsets artifact version 15 when a transfer carries anchors between populated segments. After `ICO1` and the version byte comes one byte selecting the inner layout (9, 11, 12, 13 or 14), followed by a nonzero little-endian u32 anchor count. Each 40-byte record stores `IGGYANCH`, the planted start, the sealed start and end, and the record checksum. Records are ordered by planted start. The inner offsets body follows the last record. Offers without these gaps and on-disk receipt checkpoints keep their existing layouts.
 
 Revision 22 adds four `ReportClusterTransition` kinds that the metadata primary proposes. The body of kinds 35 and 36 is the kind followed by a u64 `operation_id`. Kind 35 releases the donors that an abandoned move retains for a partition that is gone. Kind 36 drops a closed metadata voter change from a full history. The body of kinds 37 and 38 is the kind followed by a u8 `node` and a u128 `incarnation`. Kind 37 records a disk that its slot released for good. Kind 38 drops the store duty release of a node whose evacuation was cancelled. The metadata snapshot lists the disks of kind 37 in a trailing field, which it writes only when there is one. A learner that restarted on its disk also sets bit 126 of the nonce in its `PrimaryRebalance` answer to a voter readiness probe. Revision 21 cannot decode the new kinds. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22).
 

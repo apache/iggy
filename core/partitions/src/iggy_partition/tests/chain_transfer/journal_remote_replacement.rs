@@ -21,6 +21,73 @@ use iggy_binary_protocol::{CommitEntry, HeartbeatState, StartViewHeader};
 
 use crate::PartitionIoStep;
 
+#[compio::test]
+async fn given_a_parked_offer_recheck_when_the_local_tail_changes_should_revalidate_after_it_finishes()
+ {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let (reached, waiting) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    attach(
+        &mut origin,
+        Rc::new(CancelledCheckStore {
+            store,
+            recheck: true,
+            reached: RefCell::new(Some(reached)),
+            release: RefCell::new(Some(gate)),
+        }),
+    );
+    let config = repair_config();
+    assert!(matches!(
+        Box::pin(after_store_check(&mut origin, &config)).await,
+        Err(PartitionTransferUnavailable::FlushPending)
+    ));
+    Box::pin(settle_partition_io(&mut origin, &config)).await;
+    assert!(matches!(
+        Box::pin(origin.state_transfer_offer(&config)).await,
+        Err(PartitionTransferUnavailable::StoreCheckPending)
+    ));
+    compio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(origin.log.active_segment().size.as_bytes_u64() > 0);
+    origin.log.active_segment_mut().size = IggyByteSize::from(0u64);
+    for _ in 0..2 {
+        assert!(matches!(
+            Box::pin(origin.state_transfer_offer(&config)).await,
+            Err(PartitionTransferUnavailable::StoreCheckPending)
+        ));
+    }
+    release.send(()).unwrap();
+    assert!(matches!(
+        Box::pin(after_store_check(&mut origin, &config)).await,
+        Err(PartitionTransferUnavailable::SegmentSetChanged)
+    ));
+}
+
+#[compio::test]
+async fn given_a_hole_in_a_later_store_batch_when_offering_should_send_the_entire_local_suffix() {
+    const SEALED: u64 = 68;
+    let active = SEALED * BATCHES_PER_SEGMENT;
+    let missing = active - 2 * BATCHES_PER_SEGMENT;
+    let (_directory, origin) = Box::pin(tiered_partition(&segment_records(active + 1), 0)).await;
+    let mut origin = Box::new(origin);
+    let sealed: Vec<_> = (0..SEALED).map(|slot| slot * BATCHES_PER_SEGMENT).collect();
+    confirm(&mut origin, &sealed);
+    let stored: Vec<_> = sealed
+        .into_iter()
+        .filter(|start| *start != missing)
+        .collect();
+    Box::pin(store_for_eviction(&mut origin, &stored)).await;
+
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(
+        offered(&offer),
+        [missing, missing + BATCHES_PER_SEGMENT, active]
+    );
+}
+
 async fn receiver_with_wal_prepares(
     root: &Path,
 ) -> (

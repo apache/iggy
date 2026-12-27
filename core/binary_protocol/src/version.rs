@@ -299,7 +299,11 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 ///
 /// Revision 25 binds a reserved append position to its preceding sealed segment
 /// in partition offsets artifact version 14 and in the learner's cut proof.
-pub const REPLICA_WIRE_REVISION: u32 = 25;
+///
+/// Revision 26 is allocated to a separate replica protocol change.
+/// Revision 27 transfers verified gaps between populated partition segments in
+/// offsets artifact version 15. Earlier receivers cannot install that artifact.
+pub const REPLICA_WIRE_REVISION: u32 = 27;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

@@ -726,8 +726,8 @@ pub enum TransferFileJob {
         directory: String,
         keep: Vec<std::path::PathBuf>,
         bodies: bool,
-        /// The validated final gap must be durable before the empty tail is planted.
-        anchor: Option<crate::segment_anchor::SegmentAnchor>,
+        /// Persist the proofs before publishing the segments on their far sides.
+        anchors: Vec<crate::segment_anchor::SegmentAnchor>,
         /// The transferred chain's bytes, which replace the chain; `None`
         /// removes it.
         chain: Option<Vec<u8>>,
@@ -1299,8 +1299,8 @@ impl TransferFileJob {
                 keep,
                 bodies,
                 chain,
-                anchor,
-            } => Self::sweep(directory, keep, bodies, chain, anchor).await,
+                anchors,
+            } => Self::sweep(directory, keep, bodies, chain, anchors).await,
             Self::Rename {
                 from,
                 to,
@@ -1408,14 +1408,14 @@ impl TransferFileJob {
         keep: Vec<std::path::PathBuf>,
         bodies: bool,
         chain: Option<Vec<u8>>,
-        anchor: Option<crate::segment_anchor::SegmentAnchor>,
+        anchors: Vec<crate::segment_anchor::SegmentAnchor>,
     ) -> TransferFileResult {
         crate::state_transfer::sweep_staging_except(&directory, keep.into_iter().collect()).await;
         let outcome = async {
             if bodies {
                 crate::state_transfer::remove_public_segment_files(&directory).await?;
             }
-            if let Some(anchor) = anchor {
+            for anchor in anchors {
                 crate::segment_anchor::write_anchor(&directory, anchor).await?;
             }
             // The chain describes the segments the install replaces.

@@ -118,6 +118,8 @@ pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
 pub const CONSUMER_OFFSETS_RESERVATION_VERSION: u8 = 13;
 /// A reservation whose gap follows a specific sealed segment.
 pub const CONSUMER_OFFSETS_ANCHORED_VERSION: u8 = 14;
+/// Transfer of verified predecessor anchors between populated segments.
+pub const CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION: u8 = 15;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -742,6 +744,13 @@ pub(crate) struct ConsumerOffsetsWire {
     pub machines: Option<StateMachineSnapshot>,
 }
 
+impl ConsumerOffsetsWire {
+    fn append_start(&self) -> u64 {
+        self.reserved_append_offset
+            .map_or(self.next_offset, |reservation| reservation.offset)
+    }
+}
+
 /// Failure decoding the consumer-offsets WIRE artifact (state transfer).
 /// Named for the format: the on-disk offset files are a different codec with
 /// different trust (this node's own bytes vs a peer's).
@@ -820,6 +829,8 @@ pub enum ConsumerOffsetsWireError {
     InvalidActivationFloor,
     /// The reservation does not name the next append of an empty history.
     InvalidAppendReservation,
+    /// A gap anchor is malformed or does not match the installed segment pair.
+    InvalidSegmentAnchor,
 }
 
 impl From<Truncated> for ConsumerOffsetsWireError {
@@ -857,7 +868,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
             Self::UnsupportedVersion { version } => write!(
                 f,
                 "consumer-offsets artifact version {version} is not understood \
-                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_ANCHORED_VERSION})"
+                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -902,6 +913,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
                     "consumer offset artifact release version differs from its activation floor"
                 )
             }
+            Self::InvalidSegmentAnchor => write!(f, "invalid transferred segment gap anchor"),
             Self::InvalidAppendReservation => {
                 write!(
                     f,
@@ -1321,6 +1333,9 @@ pub(crate) struct TransferPlan {
     commit_op: u64,
     /// Each non-empty segment after the stored front, in chain order.
     segments: Vec<PlannedSegment>,
+    /// Unmarked gaps in the retained logs. Each needs a matching on-disk anchor.
+    gaps: Vec<SegmentAnchor>,
+    checked_anchors: Cell<usize>,
     /// The chain as of `commit_op`, `None` for a partition without one.
     chain: Option<Chain>,
     offsets: ConsumerOffsetsWire,
@@ -1433,10 +1448,15 @@ pub enum PartitionTransferUnavailable {
     /// a group of two that holds nothing serves instead, because this refusal
     /// would never end there.
     NothingCommitted,
-    /// The source cannot establish the gap before its append position.
+    /// The source cannot prove a gap left by an append reservation.
     UnprovenAppendReservation {
-        /// The empty tail the source would have to transfer.
+        /// Start of the empty or populated segment above the gap.
         offset: u64,
+    },
+    /// More populated gap anchors than the offsets artifact can carry.
+    TooManySegmentAnchors {
+        /// The number of unmarked gaps between populated segments.
+        count: usize,
     },
     /// More retained segments than the manifest can carry entries for.
     ManifestTooLarge {
@@ -1465,6 +1485,8 @@ pub enum PartitionTransferUnavailable {
     /// The plan of the offer waits for a flush of the committed messages, or
     /// for a new pin after its repair tail went. The next request asks again.
     FlushPending,
+    /// A pinned plan still has on-disk gap proofs to check in a later turn.
+    AnchorCheckPending,
     /// The store has not answered yet whether it holds the stored segments
     /// that this replica still keeps on its disk.
     StoreCheckPending,
@@ -1497,6 +1519,7 @@ impl PartitionTransferUnavailable {
             | Self::SegmentSetChanged
             | Self::RepairTailExpired
             | Self::FlushPending
+            | Self::AnchorCheckPending
             | Self::StoreCheckPending
             | Self::OfferBuildInProgress { .. } => true,
             Self::NoPartitionDir
@@ -1504,6 +1527,7 @@ impl PartitionTransferUnavailable {
             | Self::MissingPrepareChecksum { .. }
             | Self::ConsumerOffsetsTooLarge { .. }
             | Self::ConsumerOffsetStateInconsistent { .. }
+            | Self::TooManySegmentAnchors { .. }
             | Self::ManifestTooLarge { .. }
             | Self::FlushFailed(_)
             | Self::SegmentUnreadable { .. }
@@ -1517,7 +1541,10 @@ impl PartitionTransferUnavailable {
     pub const fn resumable(&self) -> bool {
         matches!(
             self,
-            Self::FlushPending | Self::StoreCheckPending | Self::OfferBuildInProgress { .. }
+            Self::FlushPending
+                | Self::AnchorCheckPending
+                | Self::StoreCheckPending
+                | Self::OfferBuildInProgress { .. }
         )
     }
 }
@@ -1547,6 +1574,10 @@ impl fmt::Display for PartitionTransferUnavailable {
                 f,
                 "primary by index at view 0 with nothing committed; refusing to serve an empty offer"
             ),
+            Self::TooManySegmentAnchors { count } => write!(
+                f,
+                "offer needs {count} segment anchors, past the {CONSUMER_OFFSETS_ENTRIES_MAX} ceiling"
+            ),
             Self::ManifestTooLarge { entries, max } => write!(
                 f,
                 "offer needs {entries} manifest entries, past the {max} ceiling"
@@ -1560,6 +1591,7 @@ impl fmt::Display for PartitionTransferUnavailable {
                  resuming on the next request"
             ),
             Self::FlushPending => write!(f, "committed partition flush is pending"),
+            Self::AnchorCheckPending => write!(f, "checking segment anchors for the pinned offer"),
             Self::StoreCheckPending => write!(
                 f,
                 "the object store has not confirmed the stored segments still on this disk"
@@ -1671,6 +1703,19 @@ pub enum PartitionInstallError {
     /// The offer's state machines are not this replica's: its snapshot is at
     /// another op, or names a machine this replica does not register.
     StateMachines(StateMachineError),
+    /// The offered manifest cannot advance this receiver's peer log.
+    PeerManifest(crate::PeerManifestRefusal),
+    /// Installing the snapshot would erase the receiver's peer manifest.
+    MissingPeerManifest,
+    /// A shadow's log comes entirely from its manifest.
+    LocalSegmentsOnShadow,
+    /// The offer and its committed peer manifest name different frontiers.
+    PeerFrontierMismatch {
+        /// One past the message offset the offer claims.
+        offer_next_offset: u64,
+        /// One past the floor proven by the manifest, or zero without one.
+        manifest_next_offset: u64,
+    },
     /// The dedup table of the artifact does not rebuild into a client table
     /// at the offer's op.
     RetryProtection(consensus::ClientTableWireError),
@@ -1852,6 +1897,16 @@ impl fmt::Display for PartitionInstallError {
             Self::StateMachines(source) => {
                 write!(f, "transferred state machines rejected: {source}")
             }
+            Self::PeerManifest(source) => write!(f, "transferred peer manifest rejected: {source}"),
+            Self::MissingPeerManifest => write!(f, "snapshot omits the manifest of the peer log"),
+            Self::LocalSegmentsOnShadow => write!(f, "shadow offer carries local segment state"),
+            Self::PeerFrontierMismatch {
+                offer_next_offset,
+                manifest_next_offset,
+            } => write!(
+                f,
+                "offered frontier {offer_next_offset} differs from peer manifest frontier {manifest_next_offset}"
+            ),
             Self::RetryProtection(source) => write!(f, "retry protection rejected: {source}"),
             Self::DuplicateSegment { start_offset } => {
                 write!(f, "duplicate staged segment at base offset {start_offset}")
@@ -2271,6 +2326,7 @@ pub(crate) struct PendingInstall {
     peer: u8,
     partition_dir: String,
     staged: Vec<StagedSegmentMeta>,
+    anchors: Vec<SegmentAnchor>,
     size_bytes: u64,
     /// The sender's chain, which replaces this replica's.
     chain: Option<TransferredChain>,
@@ -2300,9 +2356,7 @@ pub(crate) struct PendingInstall {
 
 impl PendingInstall {
     fn append_start(&self) -> u64 {
-        self.offsets_wire
-            .reserved_append_offset
-            .map_or(self.next_offset, |reservation| reservation.offset)
+        self.offsets_wire.append_start()
     }
 }
 

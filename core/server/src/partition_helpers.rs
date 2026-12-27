@@ -50,7 +50,6 @@ use iggy_common::{
     TopicRuntimeOptions, calculate_checksum,
 };
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
-#[cfg(test)]
 use journal::partition_journal::SegmentPosition;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::IggyMessageBus;
@@ -347,6 +346,7 @@ impl StorageDates {
 /// The partition that a load recovers, and where: the config and storage dates
 /// of this node, the partition and its committed metadata, its stats and topic
 /// options, and the cluster and replica ids of this node.
+#[derive(Clone)]
 pub struct PartitionLoad<'a> {
     pub config: &'a ServerConfig,
     pub dates: StorageDates,
@@ -354,6 +354,8 @@ pub struct PartitionLoad<'a> {
     pub partition_stats: Arc<PartitionStats>,
     pub partition_metadata: &'a Partition,
     pub topic_runtime: PartitionRuntimeOptions,
+    /// Origin incarnation of a shadow whose messages live in the peer store.
+    pub peer_prefix: Option<ObjectPrefix>,
     pub cluster_id: u128,
     pub self_replica_id: u8,
 }
@@ -830,29 +832,10 @@ impl LoadScope<'_> {
         store_view: Option<&StoreView>,
         chain: &mut ChainRecovery,
     ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-        let PartitionLoad {
-            config,
-            dates,
-            namespace,
-            partition_metadata,
-            topic_runtime,
-            cluster_id,
-            self_replica_id,
-            ..
-        } = self.load;
         // Heap-pinned: the loader's and the rebuilder's futures side by side
         // outgrow clippy's `large_futures` cap, and this runs once per partition.
         match Box::pin(load_partition(
-            PartitionLoad {
-                config,
-                dates,
-                namespace,
-                partition_stats: Arc::clone(&self.load.partition_stats),
-                partition_metadata,
-                topic_runtime,
-                cluster_id,
-                self_replica_id,
-            },
+            self.load.clone(),
             self.partitions.config(),
             self.placement,
             Rc::clone(bus),
@@ -865,16 +848,7 @@ impl LoadScope<'_> {
             Err(ServerError::PartitionChainRebuilt { .. }) => {
                 *chain = ChainRecovery::Rebuilt;
                 Box::pin(load_partition(
-                    PartitionLoad {
-                        config,
-                        dates,
-                        namespace,
-                        partition_stats: Arc::clone(&self.load.partition_stats),
-                        partition_metadata,
-                        topic_runtime,
-                        cluster_id,
-                        self_replica_id,
-                    },
+                    self.load.clone(),
                     self.partitions.config(),
                     self.placement,
                     Rc::clone(bus),
@@ -1262,6 +1236,14 @@ async fn load_partition(
     )
     .await
     .map_err(|source| prepare_wal_error(&partition_dir, namespace, &wal_directory, source))?;
+    let peer_end = recovered_peer_end(
+        load.peer_prefix,
+        partition.committed_peer_manifest(),
+        &recovered.persistence.0,
+        &recovered.persistence.1,
+        replica_count,
+    )
+    .map_err(|source| prepare_wal_error(&partition_dir, namespace, &wal_directory, source))?;
     let (lost_chain, persistence) = recover_loaded_log(
         &mut partition,
         &load,
@@ -1282,7 +1264,7 @@ async fn load_partition(
     if let Some(lost) = lost_chain {
         settle_lost_chain(&partition, &partition_dir, &lost, store_view).await?;
     }
-    finish_loaded_copy(&load, &mut partition, partitions_config, replica_count).await?;
+    finish_loaded_copy(&load, &mut partition, partitions_config, peer_end).await?;
     partition.fence_restarted_copy(prior_life);
     trace!(
         target: "iggy.recovery",
@@ -1300,24 +1282,50 @@ async fn finish_loaded_copy(
     load: &PartitionLoad<'_>,
     partition: &mut IggyPartition<Rc<IggyMessageBus>>,
     partitions_config: &PartitionsConfig,
-    replica_count: u8,
+    peer_end: Option<u64>,
 ) -> Result<(), ServerError> {
     let namespace = load.namespace;
     ensure_initial_segment(partition, partitions_config, namespace, true, None).await?;
-    if replica_count == 1 && !partition.durability().is_persisted() {
+    if peer_end.is_none()
+        && partition.consensus().replica_count() == 1
+        && !partition.durability().is_persisted()
+    {
         partition
             .reanchor_to_offset_frontier(partitions_config)
             .await
             .map_err(reanchor_load_error)?;
     }
     // The ceiling must see replayed data and the re-anchored reservation.
-    clamp_consumer_offsets(partition, namespace)
-        .await
-        .inspect_err(|_| partition.stats.zero_out_all())?;
+    match peer_end {
+        Some(end) => partitions::clamp_peer_consumer_offsets(partition, namespace, end).await,
+        None => clamp_consumer_offsets(partition, namespace).await,
+    }
+    .inspect_err(|_| partition.stats.zero_out_all())?;
     let revision = load.partition_metadata.created_revision;
     record_partition_initialization(load.config, namespace, revision)
         .await
         .inspect_err(|_| partition.stats.zero_out_all())
+}
+
+/// The position limit for a shadow after the WAL's proven commit prefix.
+/// Local partitions have no peer position limit.
+///
+/// # Errors
+/// The committed manifest names a different incarnation than the metadata.
+pub fn recovered_peer_end<S: DurableStorage>(
+    prefix: Option<ObjectPrefix>,
+    checkpoint: Option<&iggy_object_store::PartitionManifest>,
+    wal: &PartitionPersistence<S>,
+    prepares: &[server_common::Message<iggy_binary_protocol::PrepareHeader>],
+    replicas: u8,
+) -> std::io::Result<Option<u64>> {
+    partitions::peer_manifests::PeerManifests::recovered_end(
+        checkpoint,
+        prefix,
+        prepares,
+        wal.checkpoint_op(),
+        wal.replay_commit(prepares, replicas),
+    )
 }
 
 fn reanchor_load_error(error: PartitionRecoveryError) -> ServerError {
@@ -1734,6 +1742,7 @@ async fn recover_loaded_log(
         receipt_frontier,
         &persistence.1,
         materialized_end,
+        load.peer_prefix,
     )
     .map_err(|source| {
         let wal = Path::new(partition_dir)
@@ -1751,8 +1760,18 @@ async fn recover_loaded_log(
     .await?;
 
     partition.created_at = partition_metadata.created_at;
-    restore_partition_offsets(partition, recovered_state, committed_checkpoint);
-    if let Some(cursor) = persistence.0.segment_checkpoint()
+    // A shadow mints no offsets. Attach starts it at the receipt manifest,
+    // then its commit walk applies the subsequent peer manifests in WAL order.
+    // A superblock ahead of the receipt must not seed a local append cursor.
+    if load.peer_prefix.is_none() {
+        restore_partition_offsets(partition, recovered_state, committed_checkpoint);
+    } else if let Some(end) = committed_checkpoint.and_then(|next| next.checked_sub(1)) {
+        partition.offset.store(end, Ordering::Release);
+        partition.dirty_offset.store(end, Ordering::Relaxed);
+        partition.set_offset_space_used(true);
+    }
+    if load.peer_prefix.is_none()
+        && let Some(cursor) = persistence.0.segment_checkpoint()
         && persistence.0.recovered_checkpoint_is_reserved()
         && cursor.length == 0
         && recovered_state.is_some_and(|state| {
@@ -1788,6 +1807,7 @@ pub fn committed_checkpoint_frontier<S: DurableStorage>(
     receipt_frontier: ReceiptFrontier,
     prepares: &[server_common::Message<iggy_binary_protocol::PrepareHeader>],
     materialized_end: Option<u64>,
+    peer_prefix: Option<ObjectPrefix>,
 ) -> std::io::Result<Option<u64>> {
     use iggy_binary_protocol::Operation;
 
@@ -1798,6 +1818,18 @@ pub fn committed_checkpoint_frontier<S: DurableStorage>(
         persistence.checksum(op)
     };
     let receipt = receipt_frontier.confirmed(wal_checksum)?;
+    if let Some(prefix) = peer_prefix {
+        return peer_checkpoint_frontier(
+            prefix,
+            receipt_frontier.peer_manifest(),
+            receipt,
+            persistence.segment_checkpoint(),
+            materialized_end,
+            prepares
+                .iter()
+                .any(|prepare| prepare.header().operation == Operation::SendMessages),
+        );
+    }
     let Some(cursor) = persistence.segment_checkpoint() else {
         return Ok(receipt.filter(|offset| *offset > 0));
     };
@@ -1857,6 +1889,45 @@ pub fn committed_checkpoint_frontier<S: DurableStorage>(
             cursor.next_offset, state.offset_frontier, state.offset_reserved,
         ),
     ))
+}
+
+/// The peer snapshot proves a pollable frontier even when no local WAL batch
+/// ever advanced the append cursor.
+fn peer_checkpoint_frontier(
+    prefix: ObjectPrefix,
+    manifest: Option<(ObjectPrefix, u64)>,
+    receipt: Option<u64>,
+    cursor: Option<SegmentPosition>,
+    materialized_end: Option<u64>,
+    has_sends: bool,
+) -> std::io::Result<Option<u64>> {
+    // Local message bodies and a peer log cannot coexist. A transfer may
+    // plant an empty local cursor at a prior frontier of the peer.
+    let end = manifest.map_or(0, |(_, end)| end);
+    if manifest.is_some_and(|(recorded, _)| recorded != prefix) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "receipt checkpoint names a different peer incarnation",
+        ));
+    }
+    if materialized_end.is_some()
+        || cursor.is_some_and(|cursor| cursor.length != 0 || cursor.next_offset > end)
+        || has_sends
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "local message history contradicts the shadow's peer log",
+        ));
+    }
+    // An unbound legacy zero omitted the offset. Its manifest at the
+    // checkpoint op still proves the peer frontier.
+    if receipt.is_some_and(|offset| offset != end) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "receipt checkpoint message frontier differs from its peer manifest",
+        ));
+    }
+    Ok((end > 0).then_some(end))
 }
 
 /// Refuse a loaded copy whose chain is lost, or rebuild the chain from the
