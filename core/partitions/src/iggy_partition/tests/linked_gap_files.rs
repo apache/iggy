@@ -447,11 +447,18 @@ async fn given_a_segment_below_a_gap_when_retention_removes_it_should_keep_the_l
 pub(super) async fn linked_primary_on_disk(
     root: &Path,
 ) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    let (config, partition) = Box::pin(boxed_linked_primary_on_disk(root)).await;
+    (config, *partition)
+}
+
+async fn boxed_linked_primary_on_disk(
+    root: &Path,
+) -> (PartitionsConfig, Box<IggyPartition<IggyMessageBus>>) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
     std::fs::create_dir_all(&directory).unwrap();
-    let mut partition = test_partition_with_replicas(3);
+    let mut partition = Box::new(test_partition_with_replicas(3));
     partition.set_linked(true);
     set_offset_dirs_under(&mut partition, Path::new(&directory));
     partition.set_partition_dir(directory);
@@ -654,9 +661,9 @@ async fn given_a_segment_that_lost_its_tail_below_a_marked_one_when_the_partitio
 async fn installed_receiver(
     origin: &mut IggyPartition<IggyMessageBus>,
     root: &Path,
-) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+) -> (PartitionsConfig, Box<IggyPartition<IggyMessageBus>>) {
     let offer = Box::pin(serve_offer(origin)).await;
-    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root)).await;
+    let (config, mut receiver) = Box::pin(boxed_linked_primary_on_disk(root)).await;
     Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
     let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
     assert_eq!(
@@ -671,7 +678,8 @@ async fn installed_receiver(
 async fn given_a_linked_log_with_a_gap_when_its_state_is_transferred_should_install_both_segments()
 {
     let origin_root = tempfile::tempdir().unwrap();
-    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    let (origin_config, mut origin) =
+        Box::pin(boxed_linked_primary_on_disk(origin_root.path())).await;
     let batches = [origin_batch(0, 3), origin_batch(40, 2), origin_batch(42, 1)];
     Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
     assert_eq!(segment_bounds(&origin), [(0, 2, true), (40, 42, false)]);
@@ -687,11 +695,12 @@ async fn given_a_linked_log_with_a_gap_when_its_state_is_transferred_should_inst
         [(0, 2), (40, 42)]
     );
     assert_eq!(receiver.linked_next_offset(), 43);
-    let (last, count, bytes) = polled(&mut receiver, PollingStrategy::offset(0), 100).await;
+    let (last, count, bytes) =
+        Box::pin(polled(&mut receiver, PollingStrategy::offset(0), 100)).await;
     assert_eq!((last, count), (Some(42), 6));
     assert_eq!(bytes, batches.concat());
     assert_eq!(
-        poll_from(&mut receiver, PollingStrategy::offset(20)).await,
+        Box::pin(poll_from(&mut receiver, PollingStrategy::offset(20))).await,
         (Some(42), 3)
     );
     drop(receiver);
@@ -706,7 +715,8 @@ async fn given_a_linked_log_with_a_gap_when_its_state_is_transferred_should_inst
 async fn given_a_linked_log_without_a_gap_when_its_state_is_transferred_should_install_it_as_stored()
  {
     let origin_root = tempfile::tempdir().unwrap();
-    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    let (origin_config, mut origin) =
+        Box::pin(boxed_linked_primary_on_disk(origin_root.path())).await;
     let batches = [origin_batch(0, 3), origin_batch(3, 2)];
     Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
     let root = tempfile::tempdir().unwrap();
@@ -714,7 +724,8 @@ async fn given_a_linked_log_without_a_gap_when_its_state_is_transferred_should_i
     let (config, mut receiver) = Box::pin(installed_receiver(&mut origin, root.path())).await;
 
     assert_eq!(receiver.linked_next_offset(), 5);
-    let (last, count, bytes) = polled(&mut receiver, PollingStrategy::offset(0), 100).await;
+    let (last, count, bytes) =
+        Box::pin(polled(&mut receiver, PollingStrategy::offset(0), 100)).await;
     assert_eq!((last, count), (Some(4), 5));
     assert_eq!(bytes, batches.concat());
     drop(receiver);
