@@ -964,7 +964,13 @@ impl Display for Release {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Candidate => formatter.write_str("candidate"),
-            _ => write!(formatter, "revision {}", self.wire()),
+            Self::Revision14
+            | Self::Revision15
+            | Self::Revision16
+            | Self::Revision17
+            | Self::Revision23 => {
+                write!(formatter, "revision {}", self.wire())
+            }
         }
     }
 }
