@@ -261,6 +261,19 @@ connection that proved no identity is `ANONYMOUS` and holds nothing, also on a `
 beside such a listener. When no listener names principals, any client that reaches the gateway can
 delete groups and offsets.
 
+The requests of a group member need a permission too: `JoinGroup`, `SyncGroup`, `Heartbeat` and
+`LeaveGroup`. Kafka asks for `READ` on the group. Iggy has no permission for a single group, so a
+principal needs what a commit needs, on at least one topic: a read or manage permission on topics or
+streams, on a stream, or on a topic. With it, the principal can use every group. Without it, the
+request answers `GROUP_AUTHORIZATION_FAILED` (30), and the group does not change. `poll_messages`
+alone is not enough. For the same principal, `DescribeGroups` answers 30 for each group, and
+`ListGroups` answers an empty list. Both answer in full for a principal with `read_servers`.
+`ANONYMOUS` can use every group, as it can commit.
+
+If the gateway did not read the permissions at the login, it answers `COORDINATOR_LOAD_IN_PROGRESS`
+(14), and the client tries again. The change log shows the permissions within about a second. If the
+gateway does not follow the change log, it answers 30.
+
 ## Assignment is the client's job
 
 The gateway elects a leader, hands it every member's subscription metadata, and fans the blobs the
