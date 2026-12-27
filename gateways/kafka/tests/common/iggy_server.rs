@@ -501,9 +501,14 @@ impl Drop for TestServer {
 /// `iggy://user:pass@host` string: `ConnectionString` splits on `@` then `:`, which breaks for
 /// any password containing either character.
 pub async fn raw_client(server: &TestServer) -> IggyClient {
+    raw_client_at(server.address.clone()).await
+}
+
+/// [`raw_client`] for the server at `address`, such as a node of a [`TestCluster`].
+pub async fn raw_client_at(address: String) -> IggyClient {
     let client = IggyClientBuilder::new()
         .with_tcp()
-        .with_server_address(server.address.clone())
+        .with_server_address(address)
         .with_auto_sign_in(AutoLogin::Enabled(Credentials::UsernamePassword(
             "iggy".to_string(),
             SecretString::from("iggy"),

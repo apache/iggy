@@ -69,6 +69,40 @@ impl From<&IggyMessage> for LocatedRecord {
     }
 }
 
+/// Where a partition ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PartitionEnd {
+    /// The offset after the last record, or 0 when the partition holds none.
+    pub offset: u64,
+    /// The history of the partition that ends there. See [`PartitionProbe::incarnation`].
+    pub incarnation: u64,
+}
+
+impl PartitionEnd {
+    /// Whether this end of a probe proves a record in the history `polled`, which a poll after the
+    /// probe read.
+    const fn proves_a_record(self, polled: u64) -> bool {
+        let made_again = self.incarnation != 0 && polled > self.incarnation;
+        self.offset > 0 && !made_again
+    }
+
+    /// The end to answer, from this one of a probe and `polled`, which a poll read after it.
+    /// `None` if the poll read an older history than the probe: its node still serves a topic that
+    /// was deleted and made again since.
+    ///
+    /// In one history the higher end counts. A node that just took the partition over can commit
+    /// the last records of the node before it only after it starts to answer.
+    pub fn newest(self, polled: Self) -> Option<u64> {
+        // A history of 0 is unknown.
+        let unknown = self.incarnation == 0 || polled.incarnation == 0;
+        if unknown || polled.incarnation == self.incarnation {
+            return Some(self.offset.max(polled.offset));
+        }
+        // Iggy numbers histories in the order it makes them.
+        (polled.incarnation > self.incarnation).then_some(polled.offset)
+    }
+}
+
 impl IggyBridge {
     /// The high watermark of each of `partitions`, in the same order, from one `probe` of the
     /// topic.
@@ -155,15 +189,54 @@ impl IggyBridge {
             }
             RecordLookup::Last => PollingStrategy::last(),
         };
-        let options = PollOptions {
-            count: 1,
-            max_bytes: ONE_MESSAGE_MAX_BYTES,
-            ..PollOptions::default()
-        };
+        let options = one_message();
         let polled = self
             .poll_in(client, kafka_topic, partition, strategy, options, deadline)
             .await?;
         Ok(polled.messages.first().map(LocatedRecord::from))
+    }
+
+    /// The end of `partition` from the node that takes its writes, with `client`, a Fetch read
+    /// slot's.
+    ///
+    /// The node that answers a probe knows the end of a partition that it does not store only from
+    /// reports, about one a second, and knows none before the first. So a probe can end below
+    /// records that Fetch already served.
+    ///
+    /// The poll starts past every offset, so it returns no record. Its reply names the last
+    /// committed offset. That is 0 for one record and for none. If the `probed` end does not prove
+    /// a record, a poll at 0 then tells them apart.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::locate_record`].
+    pub(crate) async fn partition_end(
+        &self,
+        client: &FetchClient,
+        kafka_topic: &str,
+        partition: u32,
+        probed: PartitionEnd,
+        deadline: Instant,
+    ) -> Result<PartitionEnd, BridgeError> {
+        let poll = |offset| {
+            let strategy = PollingStrategy::offset(offset);
+            let options = one_message();
+            self.poll_in(client, kafka_topic, partition, strategy, options, deadline)
+        };
+        let mut polled = poll(u64::MAX).await?;
+        if polled.current_offset == 0 && !probed.proves_a_record(polled.context().incarnation) {
+            polled = poll(0).await?;
+            if polled.current_offset == 0 && polled.messages.is_empty() {
+                return Ok(PartitionEnd {
+                    offset: 0,
+                    incarnation: polled.context().incarnation,
+                });
+            }
+        }
+        Ok(PartitionEnd {
+            offset: polled.current_offset.saturating_add(1),
+            incarnation: polled.context().incarnation,
+        })
     }
 
     /// [`Self::high_watermarks`] for one partition.
@@ -200,6 +273,15 @@ impl IggyBridge {
     }
 }
 
+/// The options of a poll for at most one message.
+fn one_message() -> PollOptions {
+    PollOptions {
+        count: 1,
+        max_bytes: ONE_MESSAGE_MAX_BYTES,
+        ..PollOptions::default()
+    }
+}
+
 /// A time before the epoch matches from the first record, as it does on a Kafka broker, and one
 /// past what Iggy's microseconds can hold matches nothing.
 fn kafka_millis_to_micros(millis: i64) -> u64 {
@@ -219,5 +301,50 @@ pub(super) const fn high_watermark(partition: &Partition) -> u64 {
         0
     } else {
         partition.current_offset.saturating_add(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn end(offset: u64, incarnation: u64) -> PartitionEnd {
+        PartitionEnd {
+            offset,
+            incarnation,
+        }
+    }
+
+    #[test]
+    fn given_a_probed_end_when_the_polled_history_is_not_newer_should_prove_a_record() {
+        assert!(end(1, 7).proves_a_record(7));
+        assert!(end(1, 0).proves_a_record(7), "the probe names no history");
+        assert!(end(1, 7).proves_a_record(0), "the poll names no history");
+        assert!(!end(1, 7).proves_a_record(9), "the topic was made again");
+        assert!(!end(0, 7).proves_a_record(7), "the probe saw no record");
+    }
+
+    #[test]
+    fn given_one_history_when_the_ends_differ_should_take_the_higher_one() {
+        // The probe can predate the last records, and a new primary can lag them.
+        assert_eq!(end(3, 7).newest(end(5, 7)), Some(5));
+        assert_eq!(end(5, 7).newest(end(3, 7)), Some(5));
+        assert_eq!(end(0, 7).newest(end(0, 7)), Some(0));
+    }
+
+    #[test]
+    fn given_an_unknown_history_when_the_ends_differ_should_take_the_higher_one() {
+        assert_eq!(end(3, 0).newest(end(5, 7)), Some(5));
+        assert_eq!(end(5, 7).newest(end(3, 0)), Some(5));
+    }
+
+    #[test]
+    fn given_a_topic_made_again_after_the_probe_should_take_the_end_of_the_new_one() {
+        assert_eq!(end(42, 7).newest(end(1, 9)), Some(1));
+    }
+
+    #[test]
+    fn given_a_node_that_still_serves_the_old_topic_should_take_no_end() {
+        assert_eq!(end(1, 9).newest(end(42, 7)), None);
     }
 }
