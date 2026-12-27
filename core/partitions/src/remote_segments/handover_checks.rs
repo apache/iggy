@@ -51,6 +51,11 @@ impl RemoteSegments {
             versions.segments.clear();
         }
         versions.source = Some(source);
+        let verification = if for_cut {
+            SegmentVerification::Offer
+        } else {
+            SegmentVerification::Transfer
+        };
         let mut verified = 0;
         for record in segments {
             if let Some((checked, version)) = versions.segments.get(&record.start_offset)
@@ -75,7 +80,7 @@ impl RemoteSegments {
             }
             let _invalidated = versions.segments.remove(&record.start_offset);
             let Some(version) = self
-                .checked_segment_objects(prefix, record, SegmentVerification::Transfer)
+                .checked_segment_objects(prefix, record, verification)
                 .await
             else {
                 // Keep successful checks even when a later segment is unreadable.

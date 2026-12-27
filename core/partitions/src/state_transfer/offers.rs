@@ -1192,14 +1192,13 @@ impl RemoteSegments {
         prefix: ObjectPrefix,
         mut records: Vec<SegmentRecord>,
     ) -> StoredFront {
-        // Keep the input as the final record vector. Only one batch of
-        // verified pairs is live alongside the versions for the recheck.
+        // Yield between batches while preserving the input as the final record vector.
         const BATCH: usize = 64;
         let mut versions = Vec::new();
         for batch in records.chunks(BATCH) {
-            let checked = self.stored_front(prefix, batch.to_vec()).await;
+            let checked = self.stored_front(prefix, batch).await;
             let complete = checked.len() == batch.len();
-            versions.extend(checked.into_iter().map(|(_, version)| version));
+            versions.extend(checked);
             if !complete {
                 break;
             }

@@ -1204,16 +1204,12 @@ impl RemoteSegments {
     pub(crate) async fn stored_front(
         &self,
         prefix: ObjectPrefix,
-        segments: Vec<SegmentRecord>,
-    ) -> Vec<(SegmentRecord, ReplacementVersion)> {
+        segments: &[SegmentRecord],
+    ) -> Vec<ReplacementVersion> {
         stream::iter(segments)
-            .map(|record| async move {
-                self.checked_segment_objects(prefix, &record, SegmentVerification::Offer)
-                    .await
-                    .map(|version| (record, version))
-            })
+            .map(|record| self.checked_segment_objects(prefix, record, SegmentVerification::Offer))
             .buffered(self.concurrent_segment_checks())
-            .take_while(|pair| future::ready(pair.is_some()))
+            .take_while(|version| future::ready(version.is_some()))
             .filter_map(future::ready)
             .collect()
             .await
@@ -1412,8 +1408,9 @@ impl RemoteSegments {
                             },
                         )
                         .await;
-                    if let Err(error) = verified {
-                        warn!(target: "iggy.partitions.diag", key = index_key, %error, "stored index could not be verified");
+                    if let Err((stage, error)) = verified {
+                        warn!(target: "iggy.partitions.diag", plane = "partitions",
+                            log_key, index_key, stage, %error, "stored segment could not be verified");
                         return None;
                     }
                 }

@@ -118,16 +118,14 @@ async fn with_damaged_filesystem_log(
 async fn given_a_damaged_filesystem_log_when_offering_should_end_the_stored_front_before_it() {
     let classes = Rc::default();
     let (_directory, remote, records) = with_damaged_filesystem_log(&classes).await;
-    let first = records[0];
-
     assert_eq!(
         remote
-            .stored_front(log().key.prefix, records)
+            .stored_front(log().key.prefix, &records)
             .await
             .into_iter()
-            .map(|(record, _)| record)
+            .map(|version| version.start_offset)
             .collect::<Vec<_>>(),
-        [first]
+        [records[0].start_offset]
     );
     assert_eq!(*classes.borrow(), [TierJobClass::SegmentVerification; 2]);
 }
@@ -497,18 +495,29 @@ async fn given_a_verified_remote_pair_when_probing_again_should_only_recheck_its
 
 #[compio::test]
 async fn given_either_remote_object_replaced_before_cut_should_require_a_new_proof() {
-    let store = Rc::new(MemoryStore::new());
+    let store = Rc::new(RecordingStore::new(MemoryStore::new()));
+    let calls = store.calls();
     let layout = KeyLayout::new("iggy").unwrap();
     let (record, keys) = store_segment(&*store, &layout, START_OFFSET).await;
     let remote = RemoteSegments::new(store.clone(), layout);
     let prefix = log().key.prefix;
+    let heads = keys.clone().map(|key| StoreCall::Head { key });
     for key in keys {
         let mut versions = HandoverVersions::default();
+        let before_cut = calls.all().len();
         assert_eq!(
             remote
                 .check_handover(prefix, &[record], &mut versions, true)
                 .await,
             None
+        );
+        assert_eq!(
+            calls.all()[before_cut..]
+                .iter()
+                .filter(|call| matches!(call, StoreCall::Head { .. }))
+                .cloned()
+                .collect::<Vec<_>>(),
+            heads
         );
         let object = ObjectStore::get_range(&*store, &key, 0..record.size)
             .await
@@ -521,12 +530,14 @@ async fn given_either_remote_object_replaced_before_cut_should_require_a_new_pro
             )
             .await
             .unwrap();
+        let before_recheck = calls.all().len();
         assert_eq!(
             remote
                 .recheck_handover(prefix, &[record], &mut versions, Duration::from_secs(5))
                 .await,
             Err(HandoverCutError::Retry)
         );
+        assert_eq!(&calls.all()[before_recheck..], &heads);
         assert!(versions.segments.is_empty());
         assert_eq!(
             remote
@@ -575,6 +586,63 @@ async fn given_several_pairs_replaced_before_cut_should_invalidate_them_in_one_p
 }
 
 #[compio::test]
+async fn given_a_failed_range_when_verifying_a_segment_should_identify_the_failed_check() {
+    let store = Rc::new(MemoryStore::new());
+    let layout = KeyLayout::new("iggy").unwrap();
+    let (record, [log_key, index_key]) = store_segment(&*store, &layout, START_OFFSET).await;
+    let log = ObjectStore::head(&*store, &log_key).await.unwrap();
+    let index = ObjectStore::head(&*store, &index_key).await.unwrap();
+    let local = tempfile::NamedTempFile::new().unwrap();
+    let body = ObjectStore::get_range(&*store, &log_key, 0..record.size)
+        .await
+        .unwrap();
+    std::fs::write(local.path(), &body.bytes).unwrap();
+    let eviction =
+        SegmentVerification::Eviction(Some((local.path().to_str().unwrap(), DiskIo::Buffered)));
+    let remote = RemoteSegments::new(store.clone(), layout);
+
+    for (verification, failed_key, expected_stage) in [
+        (eviction, &log_key, "reading the remote log sample"),
+        (
+            SegmentVerification::Offer,
+            &log_key,
+            "reading the remote log range",
+        ),
+        (
+            SegmentVerification::Offer,
+            &index_key,
+            "reading the remote index range",
+        ),
+    ] {
+        let index_read = Cell::new(false);
+        let (stage, error) = remote
+            .check_ranges(
+                verification,
+                (&log_key, &log),
+                (&index_key, &index),
+                &record,
+                async |key, range| {
+                    if key == failed_key {
+                        return Err(ObjectStoreError::Transport("connection reset".to_owned()));
+                    }
+                    let object = ObjectStore::get_range(&*store, key, range).await?;
+                    if key == index_key {
+                        index_read.set(true);
+                    }
+                    Ok(object)
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stage, expected_stage);
+        assert!(matches!(error, ObjectStoreError::Transport(_)));
+        if matches!(verification, SegmentVerification::Eviction(_)) {
+            assert!(index_read.get());
+        }
+    }
+}
+
+#[compio::test]
 async fn given_an_index_inside_a_payload_when_confirming_a_remote_pair_should_refuse_it() {
     let store = Rc::new(MemoryStore::new());
     let layout = KeyLayout::new("iggy").unwrap();
@@ -619,7 +687,7 @@ async fn given_an_index_inside_a_payload_when_confirming_a_remote_pair_should_re
                 )
                 .await
         );
-        assert!(remote.stored_front(prefix, vec![record]).await.is_empty());
+        assert!(remote.stored_front(prefix, &[record]).await.is_empty());
         assert_eq!(
             remote
                 .check_handover(prefix, &[record], &mut HandoverVersions::default(), true)

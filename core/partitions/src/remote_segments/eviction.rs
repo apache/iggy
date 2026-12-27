@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cell::Cell;
 use std::ops::Range;
 
 use iggy_object_store::{
@@ -35,7 +36,7 @@ impl RemoteSegments {
         index: (&str, &ObjectMeta),
         record: &SegmentRecord,
         read: impl AsyncFn(&str, Range<u64>) -> Result<ObjectRange, ObjectStoreError>,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<(), (&'static str, ObjectStoreError)> {
         let check = SegmentIndexCheck::from(record);
         if let SegmentVerification::Eviction(Some((path, disk_io))) = verification
             && log.crc32c == Some(record.crc32c)
@@ -44,18 +45,41 @@ impl RemoteSegments {
             if let Some(result) =
                 Box::pin(check_local_log(path, disk_io, record, index, &check, &read)).await
             {
-                result?;
+                result
+                    .map_err(|error| ("checking the remote index against the local log", error))?;
                 // An archived object can answer HEAD while its body is unreadable.
-                let sample = read(log_key, 0..1).await?;
+                let sample = read(log_key, 0..1)
+                    .await
+                    .map_err(|error| ("reading the remote log sample", error))?;
                 if sample.etag != log.etag || sample.size != log.size || sample.bytes.len() != 1 {
-                    return Err(ObjectStoreError::Contended {
-                        key: log_key.to_owned(),
-                    });
+                    return Err((
+                        "checking the remote log sample",
+                        ObjectStoreError::Contended {
+                            key: log_key.to_owned(),
+                        },
+                    ));
                 }
                 return Ok(());
             }
         }
-        verify_indexed_ranges((log_key, log), index, &check, record.crc32c, read).await
+        let stage = Cell::new("checking remote log and index contents");
+        verify_indexed_ranges(
+            (log_key, log),
+            index,
+            &check,
+            record.crc32c,
+            async |key, range| {
+                read(key, range).await.inspect_err(|_| {
+                    stage.set(if key == log_key {
+                        "reading the remote log range"
+                    } else {
+                        "reading the remote index range"
+                    });
+                })
+            },
+        )
+        .await
+        .map_err(|error| (stage.get(), error))
     }
 }
 
