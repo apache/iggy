@@ -26,13 +26,14 @@ use std::io::{self, Read};
 use std::mem;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use futures::channel::oneshot;
+use futures::future::select_all;
 use futures::lock::Mutex;
 use futures::{Stream, StreamExt};
 
@@ -57,6 +58,13 @@ const SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
 /// memory comes in small pieces, for the deadlines of a remote store, which
 /// would otherwise cost one write each.
 const WRITE_LEN: usize = 1024 * 1024;
+
+type Mutation = Box<dyn FnOnce() + Send>;
+type MutationWorker = Mutex<Option<mpsc::SyncSender<Mutation>>>;
+
+// Shared across stores and shards, including retries that reopen the store.
+static MUTATION_WORKERS: [MutationWorker; 4] = [const { Mutex::new(None) }; 4];
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 // A scratch name adds two dots and the 32 hex digits of an etag to the last
 // segment of a key, and a file name holds 255 bytes.
@@ -88,8 +96,9 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 /// - `root` must be the mounted store itself. A failed mount leaves an empty
 ///   mountpoint that looks like an empty bucket: puts land on the local
 ///   disk, and reads find nothing.
-/// - Calls go through `io_uring` and never block the shard. A listing reads
-///   directories on a thread of its own, one listing at a time.
+/// - Locked mutations share up to four worker threads across all stores.
+///   Listings read directories on their own threads, one listing per store
+///   at a time. Other file operations use `io_uring` on Linux.
 /// - Calls run on a compio runtime, and panic outside one.
 #[derive(Debug)]
 pub struct FsStore {
@@ -747,26 +756,81 @@ fn coalesced(
     }))
 }
 
-// Keep the key locked through the mutation even if the submitting task is cancelled.
+/// Waiters leave the worker pool when dropped. Once dispatched, only the
+/// worker can release its slot, after the locked operation has returned.
 async fn locked<T: Send + 'static>(
     target: &Path,
     work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    let (mut slot, _, _) = select_all(MUTATION_WORKERS.iter().map(Mutex::lock)).await;
+    let worker = match slot.take() {
+        Some(worker) => worker,
+        None => start_mutation_worker()?,
+    };
+    let dispatch = worker.clone();
     let path = target.to_owned();
-    on_thread(move || {
-        let directory = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing parent directory"))?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(".iggy-mutations.lock"))?;
-        lock.lock()?;
-        work(&path)
-    })
-    .await?
+    let (sender, receiver) = oneshot::channel();
+    dispatch
+        .try_send(Box::new(move || {
+            let result = mutate(&path, || sender.is_canceled(), work);
+            *slot = Some(worker);
+            drop(slot);
+            drop(sender.send(result));
+        }))
+        .map_err(|_| io::Error::other("mutation worker stopped"))?;
+    receiver
+        .await
+        .map_err(|_| io::Error::other("mutation worker stopped"))?
+}
+
+fn start_mutation_worker() -> io::Result<mpsc::SyncSender<Mutation>> {
+    let (sender, jobs) = mpsc::sync_channel::<Mutation>(1);
+    drop(
+        std::thread::Builder::new()
+            .name("iggy-fs-mutation".to_owned())
+            .spawn(move || {
+                for job in jobs {
+                    job();
+                }
+            })?,
+    );
+    Ok(sender)
+}
+
+fn mutate<T>(
+    path: &Path,
+    canceled: impl Fn() -> bool,
+    work: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    let canceled_error = || io::Error::new(io::ErrorKind::Interrupted, "mutation canceled");
+    if canceled() {
+        return Err(canceled_error());
+    }
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent directory"))?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".iggy-mutations.lock"))?;
+    // A blocking lock could occupy a worker long after its caller timed out.
+    loop {
+        if canceled() {
+            return Err(canceled_error());
+        }
+        match lock.try_lock() {
+            Ok(()) if canceled() => return Err(canceled_error()),
+            Ok(()) => return work(path),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                tests::note_lock_wait(path);
+                std::thread::sleep(LOCK_RETRY_INTERVAL);
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 async fn replace(

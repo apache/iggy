@@ -17,6 +17,7 @@
 
 //! Delete passes on a shard that hosts a tiered primary on disk.
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use super::segment_uploads::{
@@ -212,6 +213,7 @@ pub(super) fn sweep() -> ObjectDeleteWork {
 fn delete_of(start_offsets: &[u64]) -> ObjectDeleteWork {
     ObjectDeleteWork::Delete {
         start_offsets: start_offsets.to_vec(),
+        retry_etags: BTreeMap::new(),
         bound: TRUNCATED_UP_TO,
     }
 }

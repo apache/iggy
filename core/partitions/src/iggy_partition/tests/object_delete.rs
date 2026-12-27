@@ -38,7 +38,7 @@ use iggy_object_store::{
     ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, SEGMENT_HASH_LEN, SegmentKey,
     SegmentMetadata, SegmentObject, TierJobClass, UserMetadata,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
 /// `(start offset, end offset)`. The active segment starts at offset 4.
@@ -98,9 +98,13 @@ pub(super) struct Faulty {
     head_calls: RefCell<Vec<String>>,
     /// Replace both objects just after HEAD returned the old log identity.
     replace_after_log_head: Cell<Option<(u64, u64)>>,
+    /// A wider log that arrives just after HEAD reported it missing.
+    replace_missing_log: Cell<Option<(u64, u64)>>,
     index_put: IndexGate,
     index_delete: IndexGate,
     timeout_log_delete: Cell<bool>,
+    /// Report a directory sync failure after the conditional unlink.
+    fail_sync_for: Cell<Option<SegmentObject>>,
     conditional_deletes: RefCell<Vec<(String, String)>>,
     /// Expose content etags to the deleter even when identical index bytes are recreated.
     content_index_etags: bool,
@@ -140,7 +144,15 @@ impl ObjectStore for Faulty {
         if self.heads_fail.get() {
             return Err(ObjectStoreError::Unavailable("503".to_owned()));
         }
-        let mut held = self.inner.head(key).await?;
+        let result = self.inner.head(key).await;
+        if matches!(result, Err(ObjectStoreError::NotFound { .. }))
+            && let Some((start, end)) = self.replace_missing_log.get()
+            && key == key_of(PREFIX, start, SegmentObject::Log)
+        {
+            self.replace_missing_log.set(None);
+            put_log(self, start, recording(start, end)).await;
+        }
+        let mut held = result?;
         if let Some(etag) = self.index_content_etag(key, &held) {
             held.etag = etag;
         }
@@ -195,7 +207,16 @@ impl ObjectStore for Faulty {
             }
             return self.inner.delete_if_match(key, &held.etag).await;
         }
-        self.inner.delete_if_match(key, etag).await
+        self.inner.delete_if_match(key, etag).await?;
+        if layout()
+            .parse_segment_key(key)
+            .is_some_and(|segment| Some(segment.object) == self.fail_sync_for.get())
+        {
+            return Err(ObjectStoreError::Unavailable(
+                "directory sync failed".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -373,6 +394,7 @@ pub(super) async fn pass(
 fn delete_of(start_offsets: &[u64], bound: u64) -> ObjectDeleteWork {
     ObjectDeleteWork::Delete {
         start_offsets: start_offsets.to_vec(),
+        retry_etags: BTreeMap::new(),
         bound,
     }
 }
@@ -614,6 +636,7 @@ async fn given_a_wider_stored_log_when_its_local_segment_retires_should_wait_for
     let Some(ObjectDeleteWork::Delete {
         start_offsets,
         bound,
+        ..
     }) = pass(&mut partition, &deleter, due, wide_end).await
     else {
         panic!("the wider segment is already due");
@@ -867,7 +890,7 @@ async fn cold_read_after_old_delete(timeout: bool) {
     let outcome = pending.await;
     assert!(
         matches!(&outcome, Ok(ObjectDeleteDone::Deleted { failed, wider })
-        if failed.as_slice() == [start] && wider.is_empty())
+        if failed.len() == 1 && failed.contains_key(&start) && wider.is_empty())
     );
     old.finish_object_delete(id, outcome, due);
     assert_eq!(queued(&old), [start]);
@@ -996,20 +1019,107 @@ async fn given_a_delete_that_fails_when_it_finishes_should_keep_its_segments_que
     store(&deleter)
         .deletes
         .replace(Deletes::RefuseKey(refused.clone()));
-    assert_eq!(
+    assert!(matches!(
         pass(&mut partition, &deleter, later, committed).await,
-        Some(delete_of(&both, committed))
-    );
+        Some(ObjectDeleteWork::Delete { start_offsets, .. }) if start_offsets == both
+    ));
     assert_eq!(queued(&partition), [SEALED[1].0]);
     assert_eq!(store(&deleter).inner.keys(), [refused]);
 
     store(&deleter).deletes.replace(Deletes::Work);
-    assert_eq!(
+    assert!(matches!(
         pass(&mut partition, &deleter, later, committed).await,
-        Some(delete_of(&[SEALED[1].0], committed))
-    );
+        Some(ObjectDeleteWork::Delete { start_offsets, .. }) if start_offsets == [SEALED[1].0]
+    ));
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert!(store(&deleter).inner.is_empty());
+}
+
+#[compio::test]
+async fn given_an_unlink_with_failed_directory_sync_when_retrying_should_confirm_the_same_etag() {
+    for object in SegmentObject::ALL {
+        let (_directory, mut partition) =
+            Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+        let deleter = deleter();
+        let store = store(&deleter);
+        upload_sealed(&mut partition, store).await;
+        let (start, end) = SEALED[0];
+        let key = key_of(PREFIX, start, object);
+        let etag = store.inner.head(&key).await.unwrap().etag;
+        truncate(&mut partition, end).await;
+        pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+        let due = past_the_grace_period();
+
+        store.fail_sync_for.set(Some(object));
+        pass(&mut partition, &deleter, due, end).await;
+        assert!(matches!(
+            store.inner.head(&key).await,
+            Err(ObjectStoreError::NotFound { .. })
+        ));
+        assert_eq!(queued(&partition), [start]);
+        if object == SegmentObject::Index {
+            assert!(
+                store
+                    .inner
+                    .head(&key_of(PREFIX, start, SegmentObject::Log))
+                    .await
+                    .is_ok()
+            );
+        }
+        store.conditional_deletes.take();
+        pass(&mut partition, &deleter, due, end).await;
+        assert_eq!(
+            store.conditional_deletes.take(),
+            [(key.clone(), etag.clone())]
+        );
+        assert_eq!(queued(&partition), [start]);
+
+        store.fail_sync_for.set(None);
+        pass(&mut partition, &deleter, due, end).await;
+        assert_eq!(
+            store.conditional_deletes.borrow().first(),
+            Some(&(key, etag))
+        );
+        assert_eq!(queued(&partition), Vec::<u64>::new());
+        assert_eq!(store.inner.keys(), keys_of(SEALED[1].0));
+    }
+}
+
+#[compio::test]
+async fn given_a_replacement_after_missing_head_when_retrying_an_unlink_should_keep_the_new_log() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    let store = store(&deleter);
+    upload_sealed(&mut partition, store).await;
+    let (start, end) = SEALED[0];
+    let log = key_of(PREFIX, start, SegmentObject::Log);
+    let old = store.inner.head(&log).await.unwrap().etag;
+    truncate(&mut partition, end).await;
+    pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+    let due = past_the_grace_period();
+    store.fail_sync_for.set(Some(SegmentObject::Log));
+    pass(&mut partition, &deleter, due, end).await;
+    store.conditional_deletes.take();
+
+    store.fail_sync_for.set(None);
+    store.replace_missing_log.set(Some((start, SEALED[1].1)));
+    pass(&mut partition, &deleter, due, end).await;
+    assert_eq!(
+        store.conditional_deletes.take(),
+        [(log.clone(), old.clone())]
+    );
+    assert_eq!(queued(&partition), [start]);
+    let replacement = store.inner.head(&log).await.unwrap().etag;
+    assert_ne!(old, replacement);
+
+    pass(&mut partition, &deleter, due, end).await;
+    assert_eq!(pass(&mut partition, &deleter, due, end).await, None);
+    assert_eq!(
+        store.conditional_deletes.take(),
+        Vec::<(String, String)>::new()
+    );
+    assert_eq!(store.inner.head(&log).await.unwrap().etag, replacement);
 }
 
 /// The next primary starts without the queue and finds a segment only by its
@@ -2312,7 +2422,7 @@ async fn given_a_cancelled_or_foreign_result_when_an_incarnation_job_finishes_sh
     for outcome in [
         Err(iggy_object_store::TierJobCancelled),
         Ok(ObjectDeleteDone::Deleted {
-            failed: Vec::new(),
+            failed: BTreeMap::new(),
             wider: Vec::new(),
         }),
         Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),

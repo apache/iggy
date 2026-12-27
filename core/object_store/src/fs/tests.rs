@@ -28,6 +28,7 @@ use std::future;
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use futures::future::{Either, select};
 use futures::stream;
 use tempfile::TempDir;
@@ -40,6 +41,16 @@ use crate::store::UserMetadata;
 thread_local! {
     /// What `note` saw on this thread, see [`steps`].
     pub(super) static NOTED_STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+type LockWait = (PathBuf, oneshot::Sender<()>);
+static LOCK_WAIT: std::sync::Mutex<Option<LockWait>> = std::sync::Mutex::new(None);
+
+pub(super) fn note_lock_wait(path: &Path) {
+    let mut waiting = LOCK_WAIT.lock().unwrap();
+    if let Some((_, ready)) = waiting.take_if(|(target, _)| target == path) {
+        let _ = ready.send(());
+    }
 }
 
 fn store() -> (TempDir, FsStore) {
@@ -381,6 +392,105 @@ fn given_overwrites_and_deletes_when_done_should_leave_only_the_directory_lock()
     });
 
     assert_eq!(names(&directory.path().join("a")), [".iggy-mutations.lock"]);
+}
+
+#[test]
+fn given_busy_mutation_workers_when_callers_cancel_should_hold_slots_until_work_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let kept = directory.path().join("kept");
+    std::fs::write(&kept, b"kept").unwrap();
+    let targets: Vec<_> = (0..MUTATION_WORKERS.len())
+        .map(|index| {
+            let parent = directory.path().join(index.to_string());
+            std::fs::create_dir(&parent).unwrap();
+            parent.join("object")
+        })
+        .collect();
+
+    shard_runtime().block_on(async {
+        let mut threads = HashSet::new();
+        let mut releases = Vec::new();
+        for target in &targets {
+            let (release, held) = mpsc::channel::<()>();
+            let (started, running) = oneshot::channel();
+            let mut call = Box::pin(locked(target, move |_| {
+                started.send(std::thread::current().id()).unwrap();
+                held.recv_timeout(Duration::from_secs(10))
+                    .map_err(io::Error::other)
+            }));
+            let Either::Right((thread, _)) = select(&mut call, running).await else {
+                panic!("mutation ended before it was released");
+            };
+            threads.insert(thread.unwrap());
+            releases.push(release);
+            drop(call);
+        }
+        assert_eq!(threads.len(), MUTATION_WORKERS.len());
+        assert!(
+            MUTATION_WORKERS
+                .iter()
+                .all(|slot| slot.try_lock().is_none())
+        );
+
+        let waiting = Arc::new(());
+        for _ in 0..32 {
+            let captured = Arc::clone(&waiting);
+            let retry = locked(&kept, move |path| {
+                drop(captured);
+                std::fs::remove_file(path)
+            });
+            assert!(retry.now_or_never().is_none());
+        }
+        assert_eq!(Arc::strong_count(&waiting), 1, "canceled retries piled up");
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        let reused = locked(&kept, |_| Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert!(threads.contains(&reused));
+        assert_eq!(std::fs::read(kept).unwrap(), b"kept");
+    });
+}
+
+#[test]
+fn given_a_delete_timed_out_waiting_for_a_directory_lock_should_spare_the_replacement() {
+    let (directory, store) = store();
+    let target = directory.path().join("object");
+    std::fs::write(&target, b"original").unwrap();
+    let lock = std::fs::File::create(directory.path().join(".iggy-mutations.lock")).unwrap();
+    lock.lock().unwrap();
+
+    shard_runtime().block_on(async {
+        let keys = keys(&["object"]);
+        let (ready, waiting) = oneshot::channel();
+        assert!(
+            LOCK_WAIT
+                .lock()
+                .unwrap()
+                .replace((target.clone(), ready))
+                .is_none()
+        );
+        let mut deleting = Box::pin(store.delete(&keys));
+        let reached_lock =
+            compio::time::timeout(Duration::from_secs(5), select(waiting, &mut deleting)).await;
+        assert!(matches!(reached_lock, Ok(Either::Left((Ok(()), _)))));
+        let timed_out = compio::time::timeout(LOCK_RETRY_INTERVAL, deleting).await;
+        assert!(timed_out.is_err());
+        std::fs::write(&target, b"replacement").unwrap();
+        // All dispatched work must be able to finish even while this process holds the lock.
+        compio::time::timeout(Duration::from_secs(5), async {
+            for slot in &MUTATION_WORKERS {
+                drop(slot.lock().await);
+            }
+        })
+        .await
+        .expect("canceled lock wait kept a worker");
+        drop(lock);
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        assert!(store.delete(&keys).await.unwrap().is_complete());
+        assert!(!target.exists());
+    });
 }
 
 #[test]

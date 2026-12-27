@@ -82,6 +82,10 @@ pub const MAX_QUEUED_ORPHANS: usize = MAX_QUEUED_INCARNATIONS / 4;
 /// store.
 const SEGMENTS_PER_DELETE_CALL: usize = MAX_KEYS_PER_REQUEST;
 
+/// Intact retired segments each need two HEADs and two conditional deletes
+/// while holding a delete slot shared with other partitions.
+const RETIRED_SEGMENTS_PER_TURN: usize = 8;
+
 /// What one job does in the store for a partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectDeleteWork {
@@ -99,6 +103,8 @@ pub enum ObjectDeleteWork {
     Delete {
         /// The first offset of each segment to delete.
         start_offsets: Vec<u64>,
+        /// Conditional deletes that did not confirm durability on an earlier turn.
+        retry_etags: BTreeMap<u64, (SegmentObject, String)>,
         /// Lower of the committed and local trim watermarks at dispatch.
         bound: u64,
     },
@@ -141,8 +147,8 @@ pub enum ObjectDeleteDone {
     Swept(Result<SweptObjects, ObjectStoreError>),
     /// What a delete of retired segments must revisit.
     Deleted {
-        /// The first offset of each segment whose store operation failed.
-        failed: Vec<u64>,
+        /// Failed starts, with the last unconfirmed conditional delete, if any.
+        failed: BTreeMap<u64, Option<(SegmentObject, String)>>,
         /// Objects whose recorded ends require a later watermark.
         wider: Vec<(u64, u64)>,
     },
@@ -271,14 +277,22 @@ impl<E: TierExecutor> ObjectDeleter for ExecutorDeleter<E> {
                 .boxed_local(),
             ObjectDeleteWork::Delete {
                 start_offsets,
+                retry_etags,
                 bound,
             } => self
                 .executor
                 .submit(
                     TierJobRequest::new(TierJobClass::Delete, scope),
                     move |store| async move {
-                        delete_retired_segments(&*store, &layout, &prefix, &start_offsets, bound)
-                            .await
+                        delete_retired_segments(
+                            &*store,
+                            &layout,
+                            &prefix,
+                            &start_offsets,
+                            retry_etags,
+                            bound,
+                        )
+                        .await
                     },
                 )
                 .boxed_local(),
@@ -403,17 +417,19 @@ async fn delete_retired_segments<S: ObjectStore>(
     layout: &KeyLayout,
     prefix: &ObjectPrefix,
     starts: &[u64],
+    mut retry_etags: BTreeMap<u64, (SegmentObject, String)>,
     bound: u64,
 ) -> ObjectDeleteDone {
-    let mut failed = Vec::new();
+    let mut failed = BTreeMap::new();
     let mut wider = Vec::new();
     for &start in starts {
-        match delete_retired_segment(store, layout, prefix, start, bound).await {
+        let mut retry = retry_etags.remove(&start);
+        match delete_retired_segment(store, layout, prefix, start, bound, &mut retry).await {
             Ok(Some(end)) => wider.push((start, end)),
             Ok(None) => {}
             Err(error) => {
                 warn!(start, %error, "retired segment delete failed");
-                failed.push(start);
+                drop(failed.insert(start, retry));
             }
         }
     }
@@ -426,39 +442,53 @@ async fn delete_retired_segment<S: ObjectStore>(
     prefix: &ObjectPrefix,
     start_offset: u64,
     bound: u64,
+    retry: &mut Option<(SegmentObject, String)>,
 ) -> Result<Option<u64>, ObjectStoreError> {
-    let key = |object| {
+    let segment_key = |object| {
         layout.segment_key(&SegmentKey {
             prefix: *prefix,
             start_offset,
             object,
         })
     };
-    let index = key(SegmentObject::Index);
+    let index = segment_key(SegmentObject::Index);
+    let inspect = async |key: &str, object| match store.head(key).await {
+        Ok(held) => Ok(Some(held)),
+        Err(ObjectStoreError::NotFound { .. }) => {
+            // An unlink can be visible while its directory sync still needs a retry.
+            if let Some((pending, etag)) = retry.as_ref()
+                && *pending == object
+            {
+                store.delete_if_match(key, etag).await?;
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    };
     // Snapshot the hint before the log to avoid targeting a later upload.
     // A late put can still leave an orphan, and identical hints can reuse an
     // etag. Upload checks the hint's log binding and cold reads can rebuild it.
-    let hint = match store.head(&index).await {
-        Ok(held) => Some(held),
-        Err(ObjectStoreError::NotFound { .. }) => None,
-        Err(error) => return Err(error),
-    };
-    let log = key(SegmentObject::Log);
-    let held = match store.head(&log).await {
-        Ok(held) => held,
-        Err(ObjectStoreError::NotFound { .. }) => {
-            if let Some(hint) = hint
-                && let Ok(segment) = SegmentMetadata::try_from(&hint.metadata)
-                && segment.start_offset == start_offset
-            {
-                if segment.end_offset > bound {
-                    return Ok(Some(segment.end_offset));
-                }
-                store.delete_if_match(&index, &hint.etag).await?;
-            }
-            return Ok(None);
+    let hint = inspect(&index, SegmentObject::Index).await?;
+    let log = segment_key(SegmentObject::Log);
+    let held = inspect(&log, SegmentObject::Log).await?;
+    let mut remove = async |key: &str, object, etag: String| {
+        let result = store.delete_if_match(key, &etag).await;
+        if result.is_err() {
+            *retry = Some((object, etag));
         }
-        Err(error) => return Err(error),
+        result
+    };
+    let Some(held) = held else {
+        if let Some(hint) = hint
+            && let Ok(segment) = SegmentMetadata::try_from(&hint.metadata)
+            && segment.start_offset == start_offset
+        {
+            if segment.end_offset > bound {
+                return Ok(Some(segment.end_offset));
+            }
+            remove(&index, SegmentObject::Index, hint.etag).await?;
+        }
+        return Ok(None);
     };
     let Ok(metadata) = SegmentMetadata::try_from(&held.metadata) else {
         warn!(
@@ -478,9 +508,9 @@ async fn delete_retired_segment<S: ObjectStore>(
         return Ok(Some(metadata.end_offset));
     }
     if let Some(hint) = hint {
-        store.delete_if_match(&index, &hint.etag).await?;
+        remove(&index, SegmentObject::Index, hint.etag).await?;
     }
-    store.delete_if_match(&log, &held.etag).await?;
+    remove(&log, SegmentObject::Log, held.etag).await?;
     Ok(None)
 }
 
@@ -878,6 +908,10 @@ pub struct RetiredSegment {
 #[derive(Debug, Default)]
 pub struct RetiredSegments {
     by_start: BTreeMap<u64, RetiredSegment>,
+    /// Unlinks whose durability the store has not confirmed, by segment start.
+    retry_etags: BTreeMap<u64, (SegmentObject, String)>,
+    /// Resume past the last attempted segment, even when the whole turn failed.
+    next_start: u64,
 }
 
 impl RetiredSegments {
@@ -915,24 +949,46 @@ impl RetiredSegments {
     ) -> Vec<(u64, RetiredSegment)> {
         let grace = u64::try_from(RETIRED_OBJECT_GRACE.as_micros()).unwrap_or(u64::MAX);
         self.by_start
-            .iter()
+            .range(self.next_start..)
+            .chain(self.by_start.range(..self.next_start))
             .filter(|(start_offset, retired)| {
                 now.as_micros() >= retired.retired_at.saturating_add(grace)
                     && retired.end_offset <= bound
                     && !is_segment_start(**start_offset)
             })
+            .take(RETIRED_SEGMENTS_PER_TURN)
             .map(|(start_offset, retired)| (*start_offset, *retired))
             .collect()
+    }
+
+    /// The last unconfirmed conditional delete for this start.
+    pub fn retry_etag(&self, start: u64) -> Option<&(SegmentObject, String)> {
+        self.retry_etags.get(&start)
     }
 
     /// Forget the segments of `sent` that a delete removed. A segment in
     /// `failed` stays, and so does one that was queued again while the delete
     /// ran, since its objects may have been stored after it.
-    pub fn settle(&mut self, sent: &[(u64, RetiredSegment)], failed: &[u64]) {
-        let failed: HashSet<u64> = failed.iter().copied().collect();
+    pub fn settle(
+        &mut self,
+        sent: &[(u64, RetiredSegment)],
+        mut failed: BTreeMap<u64, Option<(SegmentObject, String)>>,
+    ) {
+        if let Some((last, _)) = sent.last() {
+            self.next_start = last.wrapping_add(1);
+        }
         for (start_offset, retired) in sent {
-            if !failed.contains(start_offset) && self.by_start.get(start_offset) == Some(retired) {
-                let _: Option<RetiredSegment> = self.by_start.remove(start_offset);
+            match failed.remove(start_offset) {
+                Some(Some(retry)) => {
+                    drop(self.retry_etags.insert(*start_offset, retry));
+                }
+                Some(None) => {}
+                None => {
+                    drop(self.retry_etags.remove(start_offset));
+                    if self.by_start.get(start_offset) == Some(retired) {
+                        let _: Option<RetiredSegment> = self.by_start.remove(start_offset);
+                    }
+                }
             }
         }
     }
@@ -1363,7 +1419,7 @@ mod tests {
                 0,
                 RetiredSegment {
                     end_offset: 9,
-                    retired_at: 1_000
+                    retired_at: 1_000,
                 }
             )]
         );
@@ -1390,6 +1446,30 @@ mod tests {
     }
 
     #[test]
+    fn given_a_failed_turn_when_more_segments_are_due_should_rotate_then_revisit_failures() {
+        let mut retired = RetiredSegments::default();
+        let limit = RETIRED_SEGMENTS_PER_TURN as u64;
+        for start in (0..limit).chain([u64::MAX]) {
+            retired.retire(start, start, at(0));
+        }
+        let first = retired.due(at(grace()), u64::MAX, |_| false);
+        assert_eq!(first.len(), RETIRED_SEGMENTS_PER_TURN);
+        assert_eq!(first.last().map(|(start, _)| *start), Some(limit - 1));
+        retired.settle(
+            &first,
+            first.iter().map(|(start, _)| (*start, None)).collect(),
+        );
+
+        let second = retired.due(at(grace()), u64::MAX, |_| false);
+        assert_eq!(second.len(), RETIRED_SEGMENTS_PER_TURN);
+        assert_eq!(second[0].0, u64::MAX);
+        assert_eq!(second[1].0, 0);
+        retired.settle(&second, BTreeMap::new());
+        let last = retired.due(at(grace()), u64::MAX, |_| false);
+        assert_eq!(last, [first[RETIRED_SEGMENTS_PER_TURN - 1]]);
+    }
+
+    #[test]
     fn given_a_delete_result_when_settling_should_keep_failed_and_requeued_segments() {
         let mut retired = RetiredSegments::default();
         for start_offset in [0, 10, 20] {
@@ -1400,7 +1480,7 @@ mod tests {
         // The segment at 20 was queued again while the delete ran.
         retired.retire(20, 29, at(9_000));
 
-        retired.settle(&sent, &[10]);
+        retired.settle(&sent, BTreeMap::from([(10, None)]));
 
         assert_eq!(retired.start_offsets(), [10, 20]);
     }

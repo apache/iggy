@@ -477,7 +477,8 @@ where
         let (work, running) = if self.object_deletes.swept {
             let segments = self.log.segments();
             let uploading = self.segment_upload.as_ref().map(|(_, _, start)| *start);
-            let due = self.object_deletes.retired.due(now, bound, |start_offset| {
+            let retired = &self.object_deletes.retired;
+            let due = retired.due(now, bound, |start_offset| {
                 uploading == Some(start_offset)
                     || segments
                         .binary_search_by_key(&start_offset, |segment| segment.start_offset)
@@ -487,9 +488,14 @@ where
                 return None;
             }
             let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
+            let retry_etags = due
+                .iter()
+                .filter_map(|(start, _)| Some((*start, retired.retry_etag(*start)?.clone())))
+                .collect();
             (
                 crate::ObjectDeleteWork::Delete {
                     start_offsets,
+                    retry_etags,
                     bound,
                 },
                 RunningObjectDelete::Delete(due),
@@ -599,12 +605,13 @@ where
                 for (start, end) in wider {
                     self.object_deletes.retired.observe_range(start, end, now);
                 }
-                self.object_deletes.retired.settle(&sent, &failed);
-                if !failed.is_empty() {
+                let failures = failed.len();
+                self.object_deletes.retired.settle(&sent, failed);
+                if failures > 0 {
                     warn!(
                         target: "partitions::iggy_partition",
                         namespace_raw,
-                        failed = failed.len(),
+                        failed = failures,
                         queued = self.object_deletes.retired.len(),
                         "some objects of removed segments were not deleted and are tried again"
                     );
