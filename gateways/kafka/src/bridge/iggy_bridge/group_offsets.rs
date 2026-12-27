@@ -710,10 +710,11 @@ impl IggyBridge {
     ///
     /// The SDK forgets a write once a replay proved it, or once a new session replaced the one that
     /// sent it. The latter can still land, when its partition took it before the old session ended.
-    /// Two rules of Iggy keep that harmless. A partition that learned that a session ended takes no
-    /// request until it is done with those of that session, so an offset deletion lands after the
-    /// write. And Iggy gives the id of a group to no other group of the topic, so after
-    /// `DeleteGroups` nothing reads what the write stores.
+    /// That does no harm. A partition runs its requests in order, and an offset deletion of the
+    /// next session waits there for each store of its group that is not committed yet, so it lands
+    /// after the write. Only a partition that owes the retirement of ended sessions takes no
+    /// request of any session until it retired them. And Iggy gives the id of a group to no other
+    /// group of the topic, so after `DeleteGroups` nothing reads what the write stores.
     async fn commit_in_slot<F>(
         &self,
         slot: usize,
