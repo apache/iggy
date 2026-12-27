@@ -133,7 +133,7 @@ pub async fn ranged_response(
             "a ranged GET expected {body_len} bytes, got Content-Length {len}"
         )));
     }
-    let body = bounded_body(response, body_len).await?;
+    let body = bounded_body(response.bytes_stream(), declared, body_len).await?;
     if body.len() as u64 != body_len {
         return Err(ObjectStoreError::Malformed(format!(
             "a ranged GET expected {body_len} bytes, received {}",
@@ -190,27 +190,42 @@ fn content_range_size(headers: &HeaderMap, range: &Range<u64>) -> Result<u64, Ob
 /// A failed range request is classified by its HTTP status if its diagnostic
 /// body cannot be read or exceeds the limit.
 pub async fn range_error_body(response: cyper::Response) -> Bytes {
-    bounded_body(response, MAX_RANGE_ERROR_BYTES)
+    let declared = response.content_length();
+    bounded_body(response.bytes_stream(), declared, MAX_RANGE_ERROR_BYTES)
         .await
         .unwrap_or_default()
 }
 
 /// Collect at most `limit` bytes, including when the peer omits `Content-Length`.
-async fn bounded_body(response: cyper::Response, limit: u64) -> Result<Bytes, ObjectStoreError> {
+async fn bounded_body(
+    mut stream: impl Stream<Item = cyper::Result<Bytes>> + Unpin,
+    declared: Option<u64>,
+    limit: u64,
+) -> Result<Bytes, ObjectStoreError> {
     let too_large = || ObjectStoreError::Malformed(format!("response body exceeds {limit} bytes"));
-    if response.content_length().is_some_and(|len| len > limit) {
+    if declared.is_some_and(|len| len > limit) {
         return Err(too_large());
     }
-    let mut body = BytesMut::new();
-    let mut stream = response.bytes_stream();
+    let mut remaining = limit;
+    let mut first = None;
+    let mut joined = BytesMut::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(transport)?;
-        if chunk.len() as u64 > limit - body.len() as u64 {
-            return Err(too_large());
+        if chunk.is_empty() {
+            continue;
         }
-        body.extend_from_slice(&chunk);
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(too_large)?;
+        if let Some(start) = first.take() {
+            joined = BytesMut::from(start);
+        } else if joined.is_empty() {
+            first = Some(chunk);
+            continue;
+        }
+        joined.extend_from_slice(&chunk);
     }
-    Ok(body.freeze())
+    Ok(first.unwrap_or_else(|| joined.freeze()))
 }
 
 /// `call`, which fails as [`ObjectStoreError::Transport`] when it gets no
@@ -535,6 +550,7 @@ pub mod test_endpoints {
 
 #[cfg(test)]
 mod range_tests {
+    use futures::{executor::block_on, stream};
     use http::HeaderValue;
 
     use super::*;
@@ -552,6 +568,33 @@ mod range_tests {
                 .unwrap();
             ranged_response(response, "a/b", range, "v1".to_owned()).await
         })
+    }
+
+    #[test]
+    fn given_one_nonempty_chunk_when_the_stream_ends_should_return_its_original_bytes() {
+        let chunk = Bytes::from_static(b"range");
+        let stream = stream::iter([Ok(Bytes::new()), Ok(chunk.clone()), Ok(Bytes::new())]);
+        let body = block_on(bounded_body(stream, None, 5)).unwrap();
+        assert_eq!(body, chunk);
+        assert_eq!(body.as_ptr(), chunk.as_ptr());
+    }
+
+    #[test]
+    fn given_a_full_chunk_when_the_stream_continues_should_reject_excess_bytes_or_errors() {
+        let chunk = Bytes::from_static(b"range");
+        let excess = stream::iter([Ok(chunk.clone()), Ok(Bytes::from_static(b"!"))]);
+        assert!(matches!(
+            block_on(bounded_body(excess, None, 5)),
+            Err(ObjectStoreError::Malformed(_))
+        ));
+        let broken = stream::iter([
+            Ok(chunk),
+            Err(cyper::Error::System(io::ErrorKind::UnexpectedEof.into())),
+        ]);
+        assert!(matches!(
+            block_on(bounded_body(broken, Some(5), 5)),
+            Err(ObjectStoreError::Transport(_))
+        ));
     }
 
     #[test]
