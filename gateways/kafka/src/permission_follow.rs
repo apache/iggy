@@ -19,7 +19,7 @@
 
 use tokio::time::Instant;
 
-use crate::auth::AuthenticatedPrincipal;
+use crate::auth::{AuthenticatedPrincipal, UserKey};
 use crate::bridge::{IggyBridge, PermissionBoard, UserAccess};
 use crate::observability::{CloseCause, Disconnect};
 
@@ -31,6 +31,10 @@ pub struct PermissionFollow<'a> {
     /// When the principal signed in. `None` before that, and for `ANONYMOUS`: it names no Iggy
     /// user, so no change applies to it.
     signed_in_at: Option<Instant>,
+    /// Whether a lookup read the principal, and the board did not show its user since. A node
+    /// that is behind the board can have answered it. A login is an entry of the log itself, so
+    /// what was read after one is never behind.
+    unconfirmed: bool,
 }
 
 impl<'a> PermissionFollow<'a> {
@@ -41,6 +45,7 @@ impl<'a> PermissionFollow<'a> {
             board,
             seen: board.map_or(0, PermissionBoard::revision),
             signed_in_at: None,
+            unconfirmed: false,
         }
     }
 
@@ -73,11 +78,15 @@ impl<'a> PermissionFollow<'a> {
                 format!("user {}", principal.username),
             ));
         }
-        match board.changed_since(principal.user, &principal.username, &mut self.seen) {
+        let change = board
+            .changed_since(principal.user, &principal.username, &mut self.seen)
+            .or_else(|| self.confirm(board, principal.user, signed_in_at));
+        match change {
             Some(UserAccess::Active(grants)) => {
                 principal.permissions = grants.permissions;
                 principal.topic_reads = grants.topic_reads;
                 principal.permissions_known = true;
+                self.unconfirmed = false;
             }
             Some(UserAccess::Revoked) => {
                 return Err(Disconnect::with_detail(
@@ -103,6 +112,25 @@ impl<'a> PermissionFollow<'a> {
         Ok(revision)
     }
 
+    /// What `board` says of `user`, which a lookup read at `looked_up_at`, until it said something
+    /// once. A user that it does not hold after a read since the lookup is deleted. While the
+    /// board does not follow the log, the lookup can be the newer one, so it stands.
+    fn confirm(
+        &self,
+        board: &PermissionBoard,
+        user: Option<UserKey>,
+        looked_up_at: Instant,
+    ) -> Option<UserAccess> {
+        if !self.unconfirmed || !board.follows() {
+            return None;
+        }
+        // Asked first, so the board holds each user of that read.
+        let read_since = board.read_since(looked_up_at);
+        board
+            .access_of(user?)
+            .or_else(|| read_since.then_some(UserAccess::Revoked))
+    }
+
     /// The principal just signed in. Changes after `revision`, from before the sign-in, apply to
     /// it, so a change while the sign-in ran does too.
     pub fn signed_in(&mut self, revision: u64) {
@@ -114,6 +142,7 @@ impl<'a> PermissionFollow<'a> {
     /// apply to it.
     pub fn looked_up(&mut self) {
         self.signed_in(self.seen);
+        self.unconfirmed = true;
     }
 }
 
@@ -126,7 +155,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::auth::{Grants, UserKey};
+    use crate::auth::Grants;
     use crate::protocol::acl::PrincipalPermissions;
 
     const ALICE: UserKey = UserKey {
@@ -170,6 +199,27 @@ mod tests {
             board: Some(board),
             seen,
             signed_in_at: Some(Instant::now()),
+            unconfirmed: false,
+        }
+    }
+
+    /// [`follow`] for a connection whose certificate's user a lookup read just now.
+    fn follow_lookup(board: &PermissionBoard) -> PermissionFollow<'_> {
+        PermissionFollow {
+            unconfirmed: true,
+            ..follow(board, board.revision())
+        }
+    }
+
+    /// Alice as an Iggy node shows her that is behind the change log: with a permission that she
+    /// lost since.
+    fn alice_from_a_node_behind() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            permissions: PrincipalPermissions {
+                manage_topics: true,
+                ..PrincipalPermissions::default()
+            },
+            ..alice(None)
         }
     }
 
@@ -332,5 +382,47 @@ mod tests {
         assert_eq!(user_before_the_read, None);
         assert_eq!(principal.user, Some(ALICE));
         assert!(principal.permissions_known);
+    }
+
+    /// The permission changed before the lookup, so no later change shows it. While the board does
+    /// not follow the log, the lookup can be the newer one.
+    #[test]
+    fn given_a_lookup_from_a_node_behind_the_log_should_take_what_a_following_board_shows() {
+        let board = board_following_for(Duration::ZERO);
+        let mut principal = alice_from_a_node_behind();
+        let mut follow = follow_lookup(&board);
+
+        let not_following = follow.apply(Some(&mut principal));
+        let from_the_lookup = principal.permissions;
+        board.show_following_for(TEST_RUN);
+        let following = follow.apply(Some(&mut principal));
+
+        assert!(not_following.is_ok() && following.is_ok());
+        assert!(from_the_lookup.manage_topics);
+        assert_eq!(principal.permissions, PrincipalPermissions::default());
+    }
+
+    /// The board can get a new user later than the lookup. One that it still does not hold after a
+    /// read since the lookup is deleted.
+    #[test]
+    fn given_a_looked_up_user_that_the_board_does_not_hold_should_close_after_a_read_since() {
+        let board = PermissionBoard::default();
+        // Its last read started a second ago.
+        board.show_following_for(Duration::from_secs(1));
+        let mut principal = alice_from_a_node_behind();
+        let mut follow = follow_lookup(&board);
+
+        let before_the_read = follow.apply(Some(&mut principal));
+        board.show_following_for(TEST_RUN);
+        let after_the_read = follow.apply(Some(&mut principal));
+
+        assert!(before_the_read.is_ok());
+        assert!(principal.permissions.manage_topics, "as the lookup read it");
+        assert_eq!(
+            after_the_read
+                .map_err(|disconnect| disconnect.cause())
+                .err(),
+            Some(CloseCause::UserRevoked)
+        );
     }
 }

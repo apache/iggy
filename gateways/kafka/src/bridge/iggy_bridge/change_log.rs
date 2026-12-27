@@ -246,6 +246,15 @@ impl PermissionBoard {
         changed
     }
 
+    /// What the change log last said of Iggy user `user`. `None` when the board does not hold it.
+    #[must_use]
+    pub fn access_of(&self, user: UserKey) -> Option<UserAccess> {
+        lock(&self.users)
+            .by_key
+            .get(&user)
+            .map(|entry| entry.access.clone())
+    }
+
     /// What the change log last said of the newest user named `username`. `None` before it said
     /// anything.
     #[must_use]
