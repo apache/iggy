@@ -250,12 +250,15 @@ client
   .on('error', onError)
   .on('end', () => console.log('Client destroyed'));
 
-await client.system.ping();
-
-// Stop reporting errors. Pass the same function that you registered.
-client.off('error', onError);
-
-await client.destroy();
+try {
+  await client.system.ping();
+} catch (error) {
+  console.error('Ping failed:', error);
+} finally {
+  // Stop reporting errors. Pass the same function that you registered.
+  client.off('error', onError);
+  await client.destroy();
+}
 ```
 
 `off` and `removeListener` remove one registration of the function per call. `end` fires once, after `destroy()` has closed every link, and no event follows it. `await client.destroy()` resolves after `end`.

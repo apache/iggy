@@ -15,30 +15,55 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { EventEmitter } from 'node:events';
 import type { RawClient, ClientConfig, ClientConfigOrString, ClientEventMap, ClientProvider } from './client.type.js';
 import { CommandResponseStream, getRawClient } from './client.socket.js';
 import { CommandAPI } from '../wire/command-set.js';
 import { normalizeClientConfig } from './client.config.js';
 
-/** Destroys a raw client and waits for its sockets to close, also when `destroy()` throws. */
-const destroyRawClient = async (client: RawClient): Promise<void> => {
-  try {
-    await client.destroy();
-  } finally {
-    await client.ended;
+const destroyingRawClients = new WeakMap<RawClient, Promise<void>>();
+const shutdownLookup = new AsyncLocalStorage<ProviderState>();
+
+/** Destroys a raw client once and waits for its sockets to close, also when `destroy()` throws. */
+const destroyRawClient = (client: RawClient): Promise<void> => {
+  let pending = destroyingRawClients.get(client);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        await client.destroy();
+      } finally {
+        await client.ended;
+      }
+    })();
+    destroyingRawClients.set(client, pending);
   }
+  return pending;
 };
 
 const LIFECYCLE_EVENTS = ['connecting', 'connected', 'connectionError'] as const;
+type LifecycleEvent = (typeof LIFECYCLE_EVENTS)[number];
+type Forwarder = (value?: unknown) => void;
+
+const toError = (value: unknown): Error =>
+  value instanceof Error ? value : new Error(
+    value === undefined ? 'Connection error' : `Connection error: ${String(value)}`,
+    { cause: value }
+  );
+
+const listenersOf = (client: RawClient, event: LifecycleEvent): unknown[] | undefined =>
+  (client as { listeners?: (name: string) => unknown[] }).listeners?.(event);
 
 /** The provider that calls resolve through, the replacements that it returned, and whether `destroy()` has started. */
 type ProviderState = {
   provider: ClientProvider,
   readonly replacements: Set<RawClient>,
   readonly closedReplacements: WeakSet<RawClient>,
+  readonly closedEnded: WeakSet<Promise<void>>,
   /** Holds the public listeners of the lifecycle events, fed by the client and its replacements. */
   readonly lifecycle: EventEmitter,
+  /** Shared per-event forwarders so distinct wrappers over one stream subscribe only once. */
+  readonly forwarders: Record<LifecycleEvent, Forwarder>,
   /** Calls that wait for a provider, which `destroy()` rejects. */
   readonly waiting: Set<(error: Error) => void>,
   destroyed: boolean
@@ -50,19 +75,20 @@ type ProviderState = {
  */
 const trackReplacement = (state: ProviderState, client: RawClient, own: CommandResponseStream): void => {
   if (client === own || state.replacements.has(client) || state.closedReplacements.has(client)) return;
+  if (client.ended && state.closedEnded.has(client.ended)) return;
   state.replacements.add(client);
   const forwarders = LIFECYCLE_EVENTS.flatMap((event) => {
-    const forward = (...args: [unknown?]) => { state.lifecycle.emit(event, ...args); };
+    const forward = state.forwarders[event];
+    // Wrappers that delegate to `own` or an already-tracked stream already carry this forwarder.
+    if (listenersOf(client, event)?.includes(forward)) return [];
     client.on(event, forward);
-    // A wrapper that delegates `on` to `own` registered the forwarder there, and `own` is already forwarded.
-    if (!own.listeners(event).includes(forward)) return [[event, forward] as const];
-    own.off(event, forward);
-    return [];
+    return [[event, forward] as const];
   });
   const release = () => {
     for (const [event, forward] of forwarders) client.off?.(event, forward);
     state.replacements.delete(client);
     state.closedReplacements.add(client);
+    if (client.ended) state.closedEnded.add(client.ended);
   };
   void client.ended?.then(release, release);
 };
@@ -102,7 +128,9 @@ const providerFence = (state: ProviderState, own: CommandResponseStream) => {
     fence: (provider: ClientProvider): ClientProvider => {
       let wrapper = fenced.get(provider);
       if (!wrapper) {
-        wrapper = () => provideLive(state, provider, own);
+        wrapper = () => shutdownLookup.getStore() === state
+          ? provider()
+          : provideLive(state, provider, own);
         fenced.set(provider, wrapper);
         original.set(wrapper, provider);
       }
@@ -125,20 +153,29 @@ export class Client extends CommandAPI {
   constructor(config: ClientConfigOrString) {
     const normalized = normalizeClientConfig(config);
     const client = new CommandResponseStream(normalized);
+    const lifecycle = new EventEmitter();
+    const forwarders: Record<LifecycleEvent, Forwarder> = {
+      connecting: () => { lifecycle.emit('connecting'); },
+      connected: () => { lifecycle.emit('connected'); },
+      connectionError: (value?: unknown) => { lifecycle.emit('connectionError', toError(value)); },
+    };
     const state: ProviderState = {
       provider: async () => client,
       replacements: new Set(),
       closedReplacements: new WeakSet(),
-      lifecycle: new EventEmitter(),
+      closedEnded: new WeakSet(),
+      lifecycle,
+      forwarders,
       waiting: new Set(),
       destroyed: false
     };
     const { fence, unfence } = providerFence(state, client);
-    super(fence(state.provider));
+    // Delegate through state so typed command APIs created by CommandAPI follow later provider swaps.
+    super(() => provideLive(state, state.provider, client));
     this._config = normalized;
     this.events = client;
     this.providerState = state;
-    for (const event of LIFECYCLE_EVENTS) client.on(event, (...args: unknown[]) => { state.lifecycle.emit(event, ...args); });
+    for (const event of LIFECYCLE_EVENTS) client.on(event, forwarders[event]);
     // A provider assigned later is fenced the same way.
     Object.defineProperty(this, 'clientProvider', {
       configurable: true,
@@ -216,7 +253,7 @@ export class Client extends CommandAPI {
 
   /** Closes a replacement that no call has received yet. */
   private async destroyProvidedClient(known: ReadonlySet<RawClient>): Promise<void> {
-    const client = await this.providerState.provider();
+    const client = await shutdownLookup.run(this.providerState, () => this.providerState.provider());
     if (!known.has(client)) await destroyRawClient(client);
   }
 

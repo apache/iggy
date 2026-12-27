@@ -17,13 +17,13 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { once, type EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createServer, Socket, type AddressInfo, type Server } from 'node:net';
 import { setImmediate as nextTick, setTimeout as sleep } from 'node:timers/promises';
 import { describe, it } from 'node:test';
 import { Client, SimpleClient, SingleClient } from './client.js';
 import { CommandResponseStream, getRawClient, NotConnectedError } from './client.socket.js';
-import type { ClientConfig } from './client.type.js';
+import type { ClientConfig, RawClient } from './client.type.js';
 import { ResponseFrameDecoder } from './client.frame.js';
 import { ResponseError } from '../wire/error.utils.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
@@ -429,6 +429,148 @@ describe('Client lifecycle events', () => {
     } finally {
       await client.destroy();
       await server.close();
+    }
+  });
+
+  it('routes typed commands through the current provider after switching providers', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const original = client['events'];
+    const replacement = new CommandResponseStream(config);
+    let originalSends = 0;
+    let replacementSends = 0;
+    const origSend = original.sendCommand.bind(original);
+    const replSend = replacement.sendCommand.bind(replacement);
+    original.sendCommand = (...args) => { originalSends += 1; return origSend(...args); };
+    replacement.sendCommand = (...args) => { replacementSends += 1; return replSend(...args); };
+    try {
+      client.clientProvider = async () => replacement;
+      await client.connect();
+      await client.system.ping();
+      assert.equal(originalSends, 0);
+      assert.equal(replacementSends, 1);
+    } finally {
+      await client.destroy();
+      await server.close();
+    }
+  });
+
+  it('allows a provider that delegates to the saved provider to resolve during destroy()', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const events = record(client);
+    try {
+      const saved = client.clientProvider;
+      client.clientProvider = () => saved();
+      await client.destroy();
+      await assert.rejects(client.system.ping(), /client destroyed/);
+      assert.deepEqual(events, ['end']);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('keeps other clients destroyed when a delegating provider calls another client saved provider during destroy()', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const other = new Client(config);
+    try {
+      const otherSaved = other.clientProvider;
+      await other.destroy();
+      client.clientProvider = () => otherSaved();
+      await assert.rejects(client.destroy(), /client destroyed/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('forwards lifecycle events once when successive provider calls return distinct Proxy wrappers', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const replacement = new CommandResponseStream(config);
+    const events = record(client);
+    try {
+      client.clientProvider = async () => new Proxy(replacement, {});
+      await client.getConnectionInfo();
+      await client.connect();
+      await client.destroy();
+      assert.deepEqual(events, ['connecting', 'connected', 'end']);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('destroys a custom raw client only once when connect() and destroy() start in the same turn', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    let destroys = 0;
+    let resolveEnded!: () => void;
+    const ended = new Promise<void>((resolve) => { resolveEnded = resolve; });
+    const emitter = new EventEmitter();
+    const custom: RawClient = {
+      sendCommand: async () => ({ status: 0, length: 0, data: Buffer.alloc(0) }),
+      isAuthenticated: true,
+      authenticate: async () => true,
+      connect: async () => undefined,
+      destroy: () => {
+        destroys += 1;
+        resolveEnded();
+      },
+      ended,
+      on: (ev, cb) => { emitter.on(ev, cb); },
+      once: (ev, cb) => { emitter.once(ev, cb); },
+      off: (ev, cb) => { emitter.off(ev, cb); },
+      getReadStream: () => { throw new Error('unused'); },
+    };
+    let resolveProvider!: (raw: RawClient) => void;
+    const pending = new Promise<RawClient>((resolve) => { resolveProvider = resolve; });
+    client.clientProvider = () => pending;
+    try {
+      const connecting = assert.rejects(client.connect(), /client destroyed/);
+      const destroying = client.destroy();
+      resolveProvider(custom);
+      await Promise.all([connecting, destroying]);
+      await nextTick();
+      assert.equal(destroys, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('wraps non-Error connectionError values as Errors with cause preserved', async () => {
+    const client = new Client('iggy://iggy:iggy@127.0.0.1:1');
+    const emitter = new EventEmitter();
+    let resolveEnded!: () => void;
+    const ended = new Promise<void>((resolve) => { resolveEnded = resolve; });
+    const custom: RawClient = {
+      sendCommand: async () => ({ status: 0, length: 0, data: Buffer.alloc(0) }),
+      isAuthenticated: true,
+      authenticate: async () => true,
+      connect: async () => undefined,
+      destroy: () => { resolveEnded(); },
+      ended,
+      on: (ev, cb) => { emitter.on(ev, cb); },
+      once: (ev, cb) => { emitter.once(ev, cb); },
+      off: (ev, cb) => { emitter.off(ev, cb); },
+      getReadStream: () => { throw new Error('unused'); },
+    };
+    const seen: Error[] = [];
+    client.on('error', (error) => seen.push(error));
+    try {
+      client.clientProvider = async () => custom;
+      await client.connect();
+      emitter.emit('connectionError', 'socket dropped');
+      emitter.emit('connectionError');
+      assert.equal(seen.length, 2);
+      assert.ok(seen[0] instanceof Error);
+      assert.equal(seen[0].cause, 'socket dropped');
+      assert.ok(seen[1] instanceof Error);
+      assert.equal(seen[1].cause, undefined);
+    } finally {
+      await client.destroy();
     }
   });
 
