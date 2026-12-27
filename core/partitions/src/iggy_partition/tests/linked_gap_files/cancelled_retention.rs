@@ -153,3 +153,63 @@ async fn given_a_cancelled_inline_sidecar_unlink_when_install_reuses_its_name_sh
 async fn given_a_cancelled_inline_trim_settlement_when_install_reuses_its_name_should_wait() {
     Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::RetentionTrim)).await;
 }
+
+#[compio::test]
+async fn given_a_failed_chain_trim_when_installing_should_preserve_a_fenced_history() {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    Box::pin(origin.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut origin, &origin_config)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offer.segments[0].entry.frontier, 40);
+
+    for accept_failure in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+        Box::pin(receiver.open_segment_chain(super::super::segment_chain::PREFIX))
+            .await
+            .unwrap();
+        Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+        let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+        let chain = crate::segment_chain::chain_path(&directory);
+        let saved_chain = root.path().join("saved-chain");
+        std::fs::rename(&chain, &saved_chain).unwrap();
+        std::fs::create_dir(&chain).unwrap();
+        let log = config.get_messages_path(1, 1, 0, 0);
+        let original = std::fs::read(&log).unwrap();
+        let job = receiver.capture_segment_removal().unwrap();
+        let result = job.execute().await;
+        assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
+        std::fs::remove_dir(&chain).unwrap();
+        std::fs::rename(saved_chain, &chain).unwrap();
+
+        if accept_failure {
+            assert!(receiver.accept_segment_removal(result).is_err());
+            assert!(receiver.fatal().is_some());
+            let result = Box::pin(queued_install(&mut receiver, &[(&offer, 0)], &offer)).await;
+            assert!(matches!(
+                result,
+                Err(crate::state_transfer::PartitionInstallError::SwapIo { .. })
+            ));
+            assert!(receiver.retention_trim_pending());
+            assert_eq!(std::fs::read(&log).unwrap(), original);
+            drop(receiver);
+            assert_eq!(
+                Box::pin(recovered_bounds(&config)).await,
+                [(0, 2), (40, 41)]
+            );
+        } else {
+            // Losing the completion leaves the cleanup pending, with no failure accepted.
+            assert!(receiver.retention_trim_pending());
+            assert!(receiver.fatal().is_none());
+            Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+            assert_eq!(segment_bounds(&receiver), [(40, 41, false)]);
+            assert_eq!(receiver.pending_retention_start(), None);
+            assert!(!Path::new(&log).exists());
+            drop(receiver);
+            assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
+        }
+    }
+}
