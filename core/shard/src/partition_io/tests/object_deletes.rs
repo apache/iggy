@@ -36,6 +36,8 @@ use partitions::{
     SweptObjects,
 };
 
+mod retired_turns;
+
 /// The last offset the fixture's truncation removes. Every segment holds one
 /// message, so the segments at 0 and 1 go and the one at 2 stays.
 pub(super) const TRUNCATED_UP_TO: u64 = 1;

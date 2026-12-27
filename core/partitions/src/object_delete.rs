@@ -84,14 +84,14 @@ const SEGMENTS_PER_DELETE_CALL: usize = MAX_KEYS_PER_REQUEST;
 
 /// Intact retired segments each need two HEADs and two conditional deletes
 /// while holding a delete slot shared with other partitions.
-const RETIRED_SEGMENTS_PER_TURN: usize = 8;
+pub const RETIRED_SEGMENTS_PER_TURN: usize = 8;
 
 /// What one job does in the store for a partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectDeleteWork {
-    /// List the first offset of every segment object of the incarnation, and
-    /// read the offsets that the `.log` object records for each segment that
-    /// [`sweepable`] takes for the partition's `segment_starts` and `bound`.
+    /// List segment starts and read the range of each candidate selected by
+    /// [`sweepable`]. If the `.log` is missing, the `.index` can supply its
+    /// bound log range when its recorded start matches the key.
     Sweep {
         /// The first offsets of the partition's own segments, ascending.
         segment_starts: Vec<u64>,
@@ -138,6 +138,15 @@ pub struct ObjectDeleteJob {
     pub prefix: ObjectPrefix,
     /// What the job deletes or lists.
     pub work: ObjectDeleteWork,
+}
+
+/// What the shard should account for or schedule after settling a job.
+#[derive(Default)]
+pub struct ObjectDeleteProgress {
+    /// Long-term objects removed by this job.
+    pub long_term_deleted: usize,
+    /// Bound of a full successful turn with more eligible retired segments.
+    pub continue_through: Option<u64>,
 }
 
 /// What a job that ran to its end found or left.
@@ -189,8 +198,9 @@ pub type ObjectDeleteStart = (ObjectDeleteJob, TierScopeToken);
 /// Runs the object deletes of a shard, behind a pointer, so the shard does
 /// not carry the executor's type.
 pub trait ObjectDeleter {
-    /// Run `job` under `scope`. The job stops when the scope is cancelled, as
-    /// when its partition loses primacy.
+    /// Submit `job` under `scope` and return its completion. Submitting on
+    /// this call preserves the pump's order across partitions. The job stops
+    /// when the scope is cancelled, as when its partition loses primacy.
     fn run(
         &self,
         job: ObjectDeleteJob,
@@ -519,9 +529,9 @@ async fn delete_retired_segment<S: ObjectStore>(
 /// range and etags in `delete_retired_segment` instead.
 ///
 /// Every `.index` is deleted before any `.log`, and a segment keeps its
-/// `.log` while its `.index` is not deleted. A sweep finds a segment by its
-/// `.log` object alone, so a segment that lost only that one would keep its
-/// `.index` for as long as the incarnation lives.
+/// `.log` if its `.index` delete fails. A live incarnation can remove a lone
+/// index only if its log-binding metadata records the start named by its key
+/// and an end at or below both the committed watermark and the trim point.
 pub async fn delete_segments<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -594,8 +604,9 @@ pub async fn list_segment_starts<S: ObjectStore>(
 /// that [`sweepable`] takes for `segment_starts` and `bound`.
 ///
 /// The end is the one in the user metadata of the segment's `.log` object,
-/// read with one HEAD per segment. When only the hint remains, its log
-/// binding supplies the range. An unbound legacy hint has no proven end.
+/// read with a HEAD. If the log is missing, a second HEAD reads the `.index`.
+/// Its log-binding metadata must record the start named by its key to supply
+/// the end. An unbound legacy index has no proven range.
 ///
 /// # Errors
 /// The store's error for the listing page or the HEAD that failed, unless
@@ -960,23 +971,23 @@ impl RetiredSegments {
         now: IggyTimestamp,
         bound: u64,
         is_segment_start: impl Fn(u64) -> bool,
-    ) -> Vec<(u64, RetiredSegment)> {
-        let Some(queue) = &self.queue else {
-            return Vec::new();
-        };
-        let grace = u64::try_from(RETIRED_OBJECT_GRACE.as_micros()).unwrap_or(u64::MAX);
-        queue
-            .by_start
-            .range(queue.next_start..)
-            .chain(queue.by_start.range(..queue.next_start))
-            .filter(|(start_offset, retired)| {
+    ) -> impl Iterator<Item = (u64, RetiredSegment)> {
+        let grace = micros(RETIRED_OBJECT_GRACE);
+        self.queue
+            .iter()
+            .flat_map(move |queue| {
+                queue
+                    .by_start
+                    .range(queue.next_start..)
+                    .chain(queue.by_start.range(..queue.next_start))
+            })
+            .filter(move |(start_offset, retired)| {
                 now.as_micros() >= retired.retired_at.saturating_add(grace)
                     && retired.end_offset <= bound
                     && !is_segment_start(**start_offset)
             })
             .take(RETIRED_SEGMENTS_PER_TURN)
             .map(|(start_offset, retired)| (*start_offset, *retired))
-            .collect()
     }
 
     /// The last unconfirmed conditional delete for this start.
@@ -1432,16 +1443,27 @@ mod tests {
         retired.retire(0, 9, at(1_000));
 
         assert_eq!(
-            retired.due(at(1_000 + grace() - 1), 9, |start| start == 10),
-            []
-        );
-        assert_eq!(retired.due(at(1_000 + grace()), 8, |start| start == 10), []);
-        assert_eq!(
-            retired.due(at(1_000 + grace()), 9, |start| [0, 10].contains(&start)),
+            retired
+                .due(at(1_000 + grace() - 1), 9, |start| start == 10)
+                .collect::<Vec<_>>(),
             []
         );
         assert_eq!(
-            retired.due(at(1_000 + grace()), 9, |start| start == 10),
+            retired
+                .due(at(1_000 + grace()), 8, |start| start == 10)
+                .collect::<Vec<_>>(),
+            []
+        );
+        assert_eq!(
+            retired
+                .due(at(1_000 + grace()), 9, |start| [0, 10].contains(&start))
+                .collect::<Vec<_>>(),
+            []
+        );
+        assert_eq!(
+            retired
+                .due(at(1_000 + grace()), 9, |start| start == 10)
+                .collect::<Vec<_>>(),
             [(
                 0,
                 RetiredSegment {
@@ -1459,8 +1481,13 @@ mod tests {
         retired.retire(0, 9, at(5_000));
         retired.retire(0, 9, at(2_000));
 
-        assert_eq!(retired.due(at(5_000 + grace() - 1), 9, |_| false), []);
-        assert_eq!(retired.due(at(5_000 + grace()), 9, |_| false).len(), 1);
+        assert_eq!(
+            retired
+                .due(at(5_000 + grace() - 1), 9, |_| false)
+                .collect::<Vec<_>>(),
+            []
+        );
+        assert_eq!(retired.due(at(5_000 + grace()), 9, |_| false).count(), 1);
     }
 
     #[test]
@@ -1469,7 +1496,7 @@ mod tests {
         retired.retire(0, 9, at(1_000));
         retired.observe_range(0, 9, at(5_000));
 
-        assert_eq!(retired.due(at(1_000 + grace()), 9, |_| false).len(), 1);
+        assert_eq!(retired.due(at(1_000 + grace()), 9, |_| false).count(), 1);
     }
 
     #[test]
@@ -1479,7 +1506,9 @@ mod tests {
         for start in (0..limit).chain([u64::MAX]) {
             retired.retire(start, start, at(0));
         }
-        let first = retired.due(at(grace()), u64::MAX, |_| false);
+        let first = retired
+            .due(at(grace()), u64::MAX, |_| false)
+            .collect::<Vec<_>>();
         assert_eq!(first.len(), RETIRED_SEGMENTS_PER_TURN);
         assert_eq!(first.last().map(|(start, _)| *start), Some(limit - 1));
         retired.settle(
@@ -1487,12 +1516,16 @@ mod tests {
             first.iter().map(|(start, _)| (*start, None)).collect(),
         );
 
-        let second = retired.due(at(grace()), u64::MAX, |_| false);
+        let second = retired
+            .due(at(grace()), u64::MAX, |_| false)
+            .collect::<Vec<_>>();
         assert_eq!(second.len(), RETIRED_SEGMENTS_PER_TURN);
         assert_eq!(second[0].0, u64::MAX);
         assert_eq!(second[1].0, 0);
         retired.settle(&second, BTreeMap::new());
-        let last = retired.due(at(grace()), u64::MAX, |_| false);
+        let last = retired
+            .due(at(grace()), u64::MAX, |_| false)
+            .collect::<Vec<_>>();
         assert_eq!(last, [first[RETIRED_SEGMENTS_PER_TURN - 1]]);
     }
 
@@ -1502,7 +1535,9 @@ mod tests {
         for start_offset in [0, 10, 20] {
             retired.retire(start_offset, start_offset + 9, at(1_000));
         }
-        let sent = retired.due(at(1_000 + grace()), u64::MAX, |_| false);
+        let sent = retired
+            .due(at(1_000 + grace()), u64::MAX, |_| false)
+            .collect::<Vec<_>>();
         assert_eq!(sent.len(), 3);
         // The segment at 20 was queued again while the delete ran.
         retired.retire(20, 29, at(9_000));

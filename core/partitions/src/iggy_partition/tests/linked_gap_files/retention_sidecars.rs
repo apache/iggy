@@ -16,7 +16,6 @@
 // under the License.
 
 use super::*;
-use crate::iggy_partition::RETENTION_SIDECAR_OVERFLOW_MAX;
 
 pub(super) async fn check_installed_sidecar_retries(
     partition: &mut IggyPartition<IggyMessageBus>,
@@ -58,21 +57,20 @@ pub(super) async fn check_installed_sidecar_retries(
 }
 
 #[compio::test]
-async fn given_more_failed_sidecars_than_retry_slots_when_access_returns_should_clean_without_restart()
- {
+async fn given_pending_sidecars_when_access_returns_should_clean_without_restart() {
     for dispatched in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
         Box::pin(commit_linked(
             &mut partition,
             &config,
-            &sidecar_overflow_batches(),
+            &blocked_sidecar_batches(),
         ))
         .await;
         if !dispatched {
             partition.io_notifier.borrow_mut().take();
         }
-        let blocked = Box::pin(retire_with_sidecar_overflow(&mut partition, &config)).await;
+        let blocked = Box::pin(retire_with_blocked_sidecars(&mut partition, &config)).await;
         let through = BLOCKED_SIDECAR_SEGMENTS as u64 * 40 + 1;
         let live_start = through + 39;
         let live_index = config.get_index_path(1, 1, 0, live_start);
@@ -113,15 +111,14 @@ async fn given_more_failed_sidecars_than_retry_slots_when_access_returns_should_
 }
 
 #[compio::test]
-async fn given_both_sidecar_batches_full_when_an_overflow_entry_recovers_should_resume_retirement()
-{
+async fn given_a_full_sidecar_queue_when_its_last_entry_recovers_should_resume_retirement() {
     for dispatched in [true, false] {
         Box::pin(resume_saturated_retention(dispatched)).await;
     }
 }
 
 async fn resume_saturated_retention(dispatched: bool) {
-    let limit = RETENTION_SIDECAR_RETRIES_MAX + RETENTION_SIDECAR_OVERFLOW_MAX;
+    let limit = 32_usize;
     let root = tempfile::tempdir().unwrap();
     let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
     let batches: Vec<_> = (0..=limit as u64 + 1)
@@ -149,17 +146,10 @@ async fn resume_saturated_retention(dispatched: bool) {
         partition.stats.segments_count_inconsistent(),
         u32::try_from(limit).unwrap() + 2
     );
-    assert_eq!(
-        partition.maintenance.removing_sidecars.len(),
-        RETENTION_SIDECAR_RETRIES_MAX
-    );
-    assert_eq!(
-        partition.maintenance.deferred_sidecars.len(),
-        RETENTION_SIDECAR_OVERFLOW_MAX
-    );
+    assert_eq!(partition.maintenance.removing_sidecars.len(), limit);
 
-    // The last overflow entry must get a turn even with every earlier
-    // unlink still blocked. Freeing its slot resumes the staged retirement.
+    // The last entry must get a turn even with every earlier unlink still
+    // blocked. Freeing its slot resumes the staged retirement.
     let restored = config.get_index_path(1, 1, 0, waiting_start - 40);
     std::fs::remove_dir(&restored).unwrap();
     std::fs::write(&restored, []).unwrap();

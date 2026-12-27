@@ -946,8 +946,6 @@ struct PendingPartitionMaintenance {
     removing: Option<PendingSegmentRemoval>,
     /// Outstanding sidecar cleanup, in retry order.
     removing_sidecars: VecDeque<PendingSidecarCleanup>,
-    /// Retired segments waiting for a slot in the sidecar retry queue.
-    deferred_sidecars: VecDeque<PendingSidecarCleanup>,
     sidecars_next: bool,
     sidecars_yielding: bool,
     install_removals: VecDeque<Arc<str>>,
@@ -994,7 +992,6 @@ impl PendingPartitionMaintenance {
         retention: None,
         removing: None,
         removing_sidecars: VecDeque::new(),
-        deferred_sidecars: VecDeque::new(),
         sidecars_next: false,
         sidecars_yielding: false,
         install_removals: VecDeque::new(),
@@ -1009,7 +1006,6 @@ impl PendingPartitionMaintenance {
             && self.eviction.is_none()
             && self.removing.is_none()
             && self.removing_sidecars.is_empty()
-            && self.deferred_sidecars.is_empty()
             && self.install_removals.is_empty()
             && self.discarded_install_op_floor == 0
             && self.is_idle_except_retention_and_eviction()
@@ -1029,7 +1025,6 @@ impl PendingPartitionMaintenance {
             retention: _,
             removing: _,
             removing_sidecars: _,
-            deferred_sidecars: _,
             sidecars_next: _,
             sidecars_yielding: _,
             install_removals: _,
@@ -1747,11 +1742,8 @@ fn accumulate_committed_info(
 /// it -- only a backlog does, and that one drains over several passes.
 const SEGMENT_REMOVAL_BUDGET_PER_PASS: usize = 16;
 
-/// Active sidecar retries per partition.
-const RETENTION_SIDECAR_RETRIES_MAX: usize = 16;
-/// Keep a second bounded batch for overflow. At saturation leave the next log
-/// live: after deleting it we would have nowhere to record its cleanup debt.
-const RETENTION_SIDECAR_OVERFLOW_MAX: usize = RETENTION_SIDECAR_RETRIES_MAX;
+/// At saturation the next log stays live until a slot opens for its sidecars.
+const RETENTION_SIDECAR_RETRIES_MAX: usize = 32;
 
 /// Consecutive denials that end one promotion drain. Denials free no slot, so
 /// without this bound a single commit turn could answer every queued request,
@@ -1809,7 +1801,10 @@ enum RunningObjectDelete {
     /// A sweep, with the truncation watermark its pass came with.
     Sweep { committed_up_to: Option<u64> },
     /// A delete of these segments, as they were queued when it started.
-    Delete(Vec<(u64, RetiredSegment)>),
+    Delete {
+        sent: Box<[(u64, RetiredSegment)]>,
+        bound: u64,
+    },
 }
 
 /// What one call to [`IggyPartition::remove_sealed_segments_up_to`] reclaimed.

@@ -1476,6 +1476,13 @@ where
                     committed_up_to,
                 );
             }
+            LifecycleFrame::ContinueObjectDelete {
+                namespace,
+                created_revision,
+                bound,
+            } => {
+                self.on_continue_object_delete(namespace, created_revision, bound);
+            }
             LifecycleFrame::ObjectDeleteFinished(finished) => {
                 self.on_object_delete_finished(*finished);
             }

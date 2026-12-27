@@ -1809,6 +1809,16 @@ pub enum LifecycleFrame {
         /// was trimmed.
         committed_up_to: Option<u64>,
     },
+    /// Another bounded delete after a full successful turn. The pass uses
+    /// its original incarnation and bound and leaves verification to the timer.
+    ContinueObjectDelete {
+        /// The tiered partition.
+        namespace: IggyNamespace,
+        /// The incarnation whose previous turn succeeded.
+        created_revision: u64,
+        /// The last offset the previous turn could delete.
+        bound: u64,
+    },
     /// The result of a job that a [`Self::DeleteObjects`] pass started, sent
     /// by the task that ran it.
     ObjectDeleteFinished(Box<FinishedObjectDelete>),

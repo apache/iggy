@@ -916,6 +916,7 @@ async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_
                 .object_deletes
                 .retired
                 .due(IggyTimestamp::from(u64::MAX), u64::MAX, |_| false)
+                .collect::<Vec<_>>()
         };
         let removal = Box::pin(partition.remove_sealed_segments_up_to(81)).await;
         if dispatched {
@@ -990,7 +991,7 @@ async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_
 const BLOCKED_SIDECAR_SEGMENTS: usize = 19;
 
 #[cfg(unix)]
-fn sidecar_overflow_batches() -> Vec<Vec<u8>> {
+fn blocked_sidecar_batches() -> Vec<Vec<u8>> {
     // One healthy sealed segment and an active tail follow the failed ones.
     (0..=BLOCKED_SIDECAR_SEGMENTS as u64 + 1)
         .map(|index| origin_batch(index * 40, 2))
@@ -998,7 +999,7 @@ fn sidecar_overflow_batches() -> Vec<Vec<u8>> {
 }
 
 #[cfg(unix)]
-async fn retire_with_sidecar_overflow(
+async fn retire_with_blocked_sidecars(
     receiver: &mut IggyPartition<IggyMessageBus>,
     config: &PartitionsConfig,
 ) -> Vec<String> {
@@ -1031,7 +1032,7 @@ async fn retire_with_sidecar_overflow(
     assert!(receiver.pending_retention_start().is_none());
     assert_eq!(
         receiver.maintenance.removing_sidecars.len(),
-        RETENTION_SIDECAR_RETRIES_MAX
+        BLOCKED_SIDECAR_SEGMENTS
     );
     for path in &blocked {
         std::fs::remove_dir(path).unwrap();
@@ -1042,7 +1043,7 @@ async fn retire_with_sidecar_overflow(
 
 #[cfg(unix)]
 #[compio::test]
-async fn given_sidecars_above_the_retry_cap_when_restarting_should_sweep_the_overflow() {
+async fn given_pending_sidecars_when_restarting_should_sweep_them() {
     for tiered in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
@@ -1054,13 +1055,13 @@ async fn given_sidecars_above_the_retry_cap_when_restarting_should_sweep_the_ove
         Box::pin(commit_linked(
             &mut receiver,
             &config,
-            &sidecar_overflow_batches(),
+            &blocked_sidecar_batches(),
         ))
         .await;
         if !tiered {
             receiver.io_notifier.borrow_mut().take();
         }
-        let blocked = Box::pin(retire_with_sidecar_overflow(&mut receiver, &config)).await;
+        let blocked = Box::pin(retire_with_blocked_sidecars(&mut receiver, &config)).await;
         drop(receiver);
 
         let tail = (BLOCKED_SIDECAR_SEGMENTS as u64 + 1) * 40;
@@ -1098,17 +1099,17 @@ async fn given_sidecars_above_the_retry_cap_when_restarting_should_sweep_the_ove
 #[compio::test]
 async fn given_a_deferred_retired_anchor_when_an_isolated_install_reuses_its_name_should_remove_it()
 {
-    let batches = sidecar_overflow_batches();
+    let batches = blocked_sidecar_batches();
     let (_origin, offer) = Box::pin(offer_of(&batches)).await;
     let root = tempfile::tempdir().unwrap();
     let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
     Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
     receiver.io_notifier.borrow_mut().take();
-    let blocked = Box::pin(retire_with_sidecar_overflow(&mut receiver, &config)).await;
+    let blocked = Box::pin(retire_with_blocked_sidecars(&mut receiver, &config)).await;
     let dir = config.get_partition_path(1, 1, 0);
-    let overflowed_start = (BLOCKED_SIDECAR_SEGMENTS as u64 - 1) * 40;
-    let anchor = crate::segment_anchor::anchor_path(&dir, overflowed_start);
-    let index = config.get_index_path(1, 1, 0, overflowed_start);
+    let last_blocked_start = (BLOCKED_SIDECAR_SEGMENTS as u64 - 1) * 40;
+    let anchor = crate::segment_anchor::anchor_path(&dir, last_blocked_start);
+    let index = config.get_index_path(1, 1, 0, last_blocked_start);
     assert!(Path::new(&anchor).exists());
     let deadline = receiver.retention_retry_deadline().unwrap();
 
@@ -1146,30 +1147,30 @@ async fn given_a_deferred_retired_anchor_when_an_isolated_install_reuses_its_nam
 #[cfg(unix)]
 #[compio::test]
 async fn given_blocked_old_sidecars_when_a_disjoint_install_succeeds_should_retry_them_online() {
-    Box::pin(install_with_blocked_overflow(false, false)).await;
+    Box::pin(install_with_blocked_sidecars(false, false)).await;
 }
 
 #[cfg(unix)]
 #[compio::test]
-async fn given_an_undeletable_matching_overflow_anchor_should_refuse_swap_but_converge() {
-    Box::pin(install_with_blocked_overflow(true, false)).await;
+async fn given_an_undeletable_matching_anchor_should_refuse_swap_but_converge() {
+    Box::pin(install_with_blocked_sidecars(true, false)).await;
 }
 
 #[cfg(unix)]
 #[compio::test]
 async fn given_an_undeletable_convergence_anchor_should_not_plant_at_its_name() {
-    Box::pin(install_with_blocked_overflow(true, true)).await;
+    Box::pin(install_with_blocked_sidecars(true, true)).await;
 }
 
 #[cfg(unix)]
-async fn install_with_blocked_overflow(matching: bool, block_fallback: bool) {
-    let batches = sidecar_overflow_batches();
+async fn install_with_blocked_sidecars(matching: bool, block_fallback: bool) {
+    let batches = blocked_sidecar_batches();
     let (_origin, offer) = Box::pin(offer_of(&batches)).await;
     let root = tempfile::tempdir().unwrap();
     let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
     Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
     receiver.io_notifier.borrow_mut().take();
-    Box::pin(retire_with_sidecar_overflow(&mut receiver, &config)).await;
+    Box::pin(retire_with_blocked_sidecars(&mut receiver, &config)).await;
 
     // Block a deferred anchor without relying on file permissions. The
     // successful install reuses the next segment's name, not this one.

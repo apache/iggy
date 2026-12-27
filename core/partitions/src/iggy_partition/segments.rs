@@ -21,9 +21,9 @@ use super::link_hold::held_retention;
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
     LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup, PendingTiering,
-    RETENTION_SIDECAR_OVERFLOW_MAX, RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS,
-    SegmentRemoval, SidecarCleanupTarget, leading_expired_end, leading_oversized_end,
-    peek_operation, retention_end, settle_cleaned_segment,
+    RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    SidecarCleanupTarget, leading_expired_end, leading_oversized_end, peek_operation,
+    retention_end, settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
 use crate::io::{
@@ -888,7 +888,7 @@ where
     }
 
     fn has_sidecar_retry_room(&self) -> bool {
-        self.maintenance.deferred_sidecars.len() < RETENTION_SIDECAR_OVERFLOW_MAX
+        self.maintenance.removing_sidecars.len() < RETENTION_SIDECAR_RETRIES_MAX
     }
 
     fn retention_sidecars_due(&self) -> bool {
@@ -1258,12 +1258,8 @@ where
     }
 
     fn queue_sidecar_cleanup(&mut self, cleanup: PendingSidecarCleanup) {
-        if self.maintenance.removing_sidecars.len() < RETENTION_SIDECAR_RETRIES_MAX {
-            self.maintenance.removing_sidecars.push_back(cleanup);
-        } else {
-            debug_assert!(self.has_sidecar_retry_room());
-            self.maintenance.deferred_sidecars.push_back(cleanup);
-        }
+        debug_assert!(self.has_sidecar_retry_room());
+        self.maintenance.removing_sidecars.push_back(cleanup);
     }
 
     fn settle_retention_cleanup(&mut self, segment: &Segment) -> u64 {
@@ -1295,11 +1291,6 @@ where
             .removing_sidecars
             .pop_front()
             .ok_or(IggyError::CannotDeleteFile)?;
-        // Give the oldest deferred cleanup the freed slot even if this unlink
-        // failed again. The failed entry goes behind every earlier deadline.
-        if let Some(deferred) = self.maintenance.deferred_sidecars.pop_front() {
-            self.maintenance.removing_sidecars.push_back(deferred);
-        }
         if retry {
             cleanup.retry_at = self
                 .consensus
@@ -1337,11 +1328,7 @@ where
             }
         }
         if let Some(pending) = self.maintenance.0.as_deref_mut() {
-            for cleanup in pending
-                .removing_sidecars
-                .iter_mut()
-                .chain(&mut pending.deferred_sidecars)
-            {
+            for cleanup in &mut pending.removing_sidecars {
                 if let SidecarCleanupTarget::Retired(segment) = &cleanup.target {
                     cleanup.target = SidecarCleanupTarget::Replaced(segment.start_offset);
                 }
@@ -1350,7 +1337,7 @@ where
     }
 
     pub(crate) const fn install_sidecar_sweep_charge() -> usize {
-        (RETENTION_SIDECAR_RETRIES_MAX + RETENTION_SIDECAR_OVERFLOW_MAX) * size_of::<(u64, bool)>()
+        RETENTION_SIDECAR_RETRIES_MAX * size_of::<(u64, bool)>()
     }
 
     pub(crate) fn install_sidecar_sweep(&self) -> InstallSidecarSweep {
@@ -1358,7 +1345,6 @@ where
             self.maintenance
                 .removing_sidecars
                 .iter()
-                .chain(&self.maintenance.deferred_sidecars)
                 .filter_map(|cleanup| match cleanup.target {
                     SidecarCleanupTarget::Retired(_) => None,
                     SidecarCleanupTarget::Replaced(start) => Some(start),
@@ -1370,18 +1356,12 @@ where
         let Some(pending) = self.maintenance.0.as_deref_mut() else {
             return;
         };
-        let keep = |cleanup: &PendingSidecarCleanup| match cleanup.target {
-            SidecarCleanupTarget::Retired(_) => true,
-            SidecarCleanupTarget::Replaced(start) => swept.needs_retry(start),
-        };
-        pending.removing_sidecars.retain(keep);
-        pending.deferred_sidecars.retain(keep);
-        while pending.removing_sidecars.len() < RETENTION_SIDECAR_RETRIES_MAX {
-            let Some(cleanup) = pending.deferred_sidecars.pop_front() else {
-                break;
-            };
-            pending.removing_sidecars.push_back(cleanup);
-        }
+        pending
+            .removing_sidecars
+            .retain(|cleanup| match cleanup.target {
+                SidecarCleanupTarget::Retired(_) => true,
+                SidecarCleanupTarget::Replaced(start) => swept.needs_retry(start),
+            });
     }
 
     pub(crate) fn has_install_removals(&self) -> bool {
