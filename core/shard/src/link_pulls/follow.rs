@@ -606,9 +606,10 @@ const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 
 /// When the link stores the shadow's committed offset on the origin: once
 /// per `interval` at most, one store at a time, and only when it moved or
-/// when [`POSITION_REFRESH`] passed since the last try. After a store that
-/// the origin refused for its link generation, the wait doubles with each
-/// refusal in a row, up to [`POSITION_REFRESH`].
+/// when [`POSITION_REFRESH`], or `interval` when that is longer, passed
+/// since the last try. After a store that the origin refused for its link
+/// generation, the wait doubles with each refusal in a row, up to the same
+/// limit.
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,

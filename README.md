@@ -162,7 +162,7 @@ We also publish edge releases (versions with an `-edge.N` suffix, and `apache/ig
 
 This checkout uses client protocol 0.12.8, replica wire revision 28 and storage marker `IGGY-METADATA-SEGMENTS-1`.
 Moving from revision 23 or 26 requires a [manual coordinated restart of all replicas](docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-28).
-Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, format 30 with a migration record, and format 31 with a released disk. Partition checkpoints use format 13 while a partition holds the link generation of a peer's position.
+Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, format 30 with a migration record, and format 31 with a released disk. Partition checkpoints that carry the link generation of a peer's position, such as the state transfer of a partition that holds one, use format 13.
 
 Revisions 17, 18 and 19 cannot read formats 28 through 30, and revisions 20 through 26 cannot read partition checkpoint format 13. To roll back, restore a consistent backup taken before the upgrade or migration. Never restart the source as a writer after granting the export.
 

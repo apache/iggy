@@ -107,9 +107,11 @@ pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
 pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 /// Version written once the release level has been activated.
 pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
-/// Version of a checkpoint that holds the link generation of an external
-/// group's offset, before or after activation. A partition whose offsets
-/// hold none keeps writing the versions above.
+/// Version of a checkpoint that carries the link generation of an external
+/// group's offset, before or after activation.
+///
+/// A checkpoint that carries none keeps the versions above, and a retry
+/// checkpoint never carries one.
 pub const CONSUMER_OFFSETS_LINKED_VERSION: u8 = 13;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.

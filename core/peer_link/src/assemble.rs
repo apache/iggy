@@ -63,8 +63,10 @@ pub enum AssembleError {
 /// holds such a record until the next reply shows whether the rest follows.
 /// That reply comes at once, because the messages after the cut exist. A read
 /// that reached the last committed message holds nothing back. An empty read
-/// that reaches the peer's end never releases the held record: the peer's
-/// end moved back to it or below, so the peer lost or replaced the batch.
+/// that reaches the peer's end never releases the held record. It proves
+/// neither that the record is the whole batch nor that the peer's end moved
+/// back: the peer may have lost or replaced the batch, or its retention may
+/// have moved the next offset past the record while its end stayed put.
 #[derive(Debug, Default)]
 pub struct BatchAssembler {
     held: Option<FetchedBatch>,

@@ -127,7 +127,7 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
-Revision 28 commits the trim point of a `geo_link` partition that a peer holds in the partition log and keeps the link generation of each stored link position, writing partition checkpoint format 13 while it holds one. Revision 26 refuses the trim command and that format. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-28).
+Revision 28 commits the trim point of a `geo_link` partition that a peer holds in the partition log and keeps the link generation of each stored link position, writing partition checkpoint format 13 for a checkpoint that carries one, such as the state transfer of the partition. Revision 26 refuses the trim command and that format. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-28).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 

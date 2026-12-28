@@ -439,7 +439,7 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, 30 with a migration record, and 31 with a released disk. Readers accept 21 through 31 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, and 13 while it holds the link generation of a peer's position. Readers accept 8 through 13 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, and 13 when it carries the link generation of a peer's position, which a retry checkpoint never does. Readers accept 8 through 13 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
