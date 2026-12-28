@@ -630,7 +630,7 @@ impl ShardMetrics {
         registry.register(
             "partition_consumer_offsets_stranded",
             "consumer offset keys whose file could not be loaded or unlinked, still counted \
-             against the limit",
+             against the limit; on a tiered partition they stop the object deletes of its primary",
             self.partition_consumer_offsets_stranded.clone(),
         );
         registry.register(
