@@ -604,7 +604,7 @@ impl<M> SnapshotCoordinator<M> {
                     | SnapshotError::Truncated { .. }
                     | SnapshotError::UnsupportedFormatVersion { .. }
                     | SnapshotError::IncoherentManifest { .. }
-                    | SnapshotError::HistoryBindingNotDurable { .. }
+                    | SnapshotError::TransferSuperblockNotDurable { .. }
                     | SnapshotError::TransferTailExceedsJournal { .. } => {
                         "a listed segment file is damaged, so the segment merge stopped"
                     }

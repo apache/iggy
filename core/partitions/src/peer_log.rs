@@ -590,7 +590,7 @@ fn remote_segment(listed: &ManifestSegment, max_size: IggyByteSize) -> Segment {
 impl PeerSegmentRun {
     /// The remote segments among `walked`, which a plan of a peer log reads
     /// from the store. `None` when it reads none.
-    pub(crate) fn of(walked: &[Segment]) -> Option<Self> {
+    pub(crate) fn of(walked: &[Segment], from_copy: bool) -> Option<Self> {
         let mut remote = walked
             .iter()
             .filter(|segment| segment.location == SegmentLocation::Remote);
@@ -600,6 +600,7 @@ impl PeerSegmentRun {
             start_offset: first.start_offset,
             end_offset: last.end_offset,
             segments: 1 + more,
+            from_copy,
         })
     }
 }

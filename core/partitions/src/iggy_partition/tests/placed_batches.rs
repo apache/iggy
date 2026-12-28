@@ -818,6 +818,7 @@ pub(super) fn regain_primacy(partition: &mut IggyPartition<IggyMessageBus>) {
     while !partition.consensus.is_primary() {
         let view = partition.consensus.view() + 1;
         partition.consensus.set_view(view);
+        partition.consensus.mark_superblock_durable(view, 0);
     }
 }
 

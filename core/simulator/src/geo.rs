@@ -45,6 +45,7 @@ use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_common::IggyError;
 use iggy_object_store::{KeyLayout, ReadOnlyStore};
+use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::{IggyIndexReader, IndexFile, IndexFiles};
 use server::{GeoPasses, NodePlace, ServedPeer, TierHandlers};
@@ -279,7 +280,7 @@ impl Simulator {
         let now = SimClock::new(self.executor.timer()).realtime();
         for (index, replica) in self.replicas.iter().enumerate() {
             let id = u8::try_from(index).expect("replica id fits u8");
-            if self.crashed.contains(&id) {
+            if self.crashed.contains(&id) || self.executor.replica_paused(id) {
                 continue;
             }
             let Some(wired) = geo.replicas.get_mut(index) else {
@@ -288,9 +289,10 @@ impl Simulator {
             let Some(first) = replica.shards.first() else {
                 continue;
             };
+            let monotonic_now = first.bus.monotonic_micros();
             let metadata = first.plane.metadata();
-            if self.static_disk_voters != 0 && now.as_micros() >= wired.next_store_report {
-                wired.next_store_report = now.as_micros().saturating_add(100_000);
+            if self.static_disk_voters != 0 && monotonic_now >= wired.next_store_report {
+                wired.next_store_report = monotonic_now.saturating_add(100_000);
                 let roster = 1u32
                     .checked_shl(u32::from(self.initial_voters))
                     .map_or(u32::MAX, |bit| bit - 1);
@@ -320,7 +322,7 @@ impl Simulator {
                 state
                     .handlers
                     .sync(shard, server::own_cluster_uid(shard.as_ref()));
-                state.passes.pass(shard, now, place);
+                state.passes.pass(shard, now, monotonic_now, place);
             }
         }
     }

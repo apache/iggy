@@ -28,7 +28,6 @@ import (
 	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
-	"github.com/klauspost/compress/s2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -202,7 +201,6 @@ func TestPartitionRouteRefreshReplacesTheCachedPartitionCount(t *testing.T) {
 
 func TestBalancedSendReselectsOnceAfterPartitionDisappears(t *testing.T) {
 	client, peer := newRosterPipeClient(t)
-	client.MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
 	stream, topic, _ := groupConsumer(t)
 	key := newTopicKey(stream, topic)
 	client.topics.setPartitionsCount(key, 4)
@@ -237,9 +235,8 @@ func TestBalancedSendReselectsOnceAfterPartitionDisappears(t *testing.T) {
 	firstBatch := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(sends[0].payload))
 	secondBatch := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(sends[1].payload))
 	require.Equal(t, sends[0].payload[firstBatch:], sends[1].payload[secondBatch:], "reselection preserves the encoded batch")
-	decoded, err := s2.Decode(nil, sends[1].payload[secondBatch+batch.HeaderSize+batch.MessageHeaderSize:])
-	require.NoError(t, err)
-	require.Equal(t, payload, decoded)
+	payloadStart := secondBatch + batch.HeaderSize + batch.MessageHeaderSize
+	require.Equal(t, payload, sends[1].payload[payloadStart:payloadStart+len(payload)])
 	require.Equal(t, uint32(0), client.topics.nextBalanced(key, 2), "reselection does not advance the producer cursor twice")
 	require.GreaterOrEqual(t, requestCount(server.recorded(), command.GetPartitionRouteCode), 2)
 }

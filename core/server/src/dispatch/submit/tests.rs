@@ -141,6 +141,23 @@ fn given_a_metadata_transition_report_when_relayed_should_stage_only_the_reporte
     };
     assert!(reports_for_itself(&cut, 0));
     assert!(reports_for_itself(&confirmed, 31));
+    for cleanup in [
+        ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 20 },
+        ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 20 },
+        ReportClusterTransitionRequest::ReleasedDiskRecorded {
+            node: 0,
+            incarnation: 0x10,
+        },
+        ReportClusterTransitionRequest::StoreReleaseDropped {
+            node: 0,
+            incarnation: 0x10,
+        },
+    ] {
+        assert!(
+            !reports_for_itself(&cleanup, 0),
+            "only the primary itself proposes a cleanup"
+        );
+    }
 }
 
 /// The whole classification in one table: only a successful commit hands
@@ -1222,6 +1239,7 @@ async fn given_a_retention_decision_when_this_node_leads_metadata_should_commit_
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: DECIDED + 2,
+        delete_first_offset: false,
         expected_history: Some(created_revision + 1),
     };
     assert_eq!(
@@ -1318,6 +1336,7 @@ fn retention_truncation(
         topic_id: WireIdentifier::numeric(u32::try_from(namespace.topic_id()).unwrap()),
         partition_id: u32::try_from(namespace.partition_id()).unwrap(),
         up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(created_revision),
     }
 }

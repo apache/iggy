@@ -18,7 +18,7 @@
 use dioxus::prelude::*;
 
 use crate::api::ApiError;
-use crate::components::{ErrorView, Loading, use_api};
+use crate::components::{Dropdown, ErrorView, Loading, use_api};
 use crate::models::{Stream, Topic};
 use crate::permissions::{
     Flag, GLOBAL_FLAGS, PermissionsDraft, Picked, STREAM_FLAGS, Scope, TOPIC_FLAGS,
@@ -126,20 +126,17 @@ pub fn PermissionsEditor(
             } else if stream_list.is_empty() {
                 p { class: "muted", "There are no streams to grant permissions on." }
             } else {
-                select {
+                Dropdown {
                     aria_label: "Stream",
-                    onchange: move |event| {
-                        chosen_stream.set(event.value().parse().ok());
+                    options: stream_list
+                        .iter()
+                        .map(|listed| (listed.id, listed.name.clone()))
+                        .collect::<Vec<_>>(),
+                    selected: stream().map(|stream| stream.id),
+                    on_select: move |id| {
+                        chosen_stream.set(Some(id));
                         chosen_topic.set(None);
                     },
-                    for listed in stream_list {
-                        option {
-                            key: "{listed.id}",
-                            value: "{listed.id}",
-                            selected: stream().is_some_and(|stream| stream.id == listed.id),
-                            "{listed.name}"
-                        }
-                    }
                 }
                 if let Some(stream) = stream() {
                     div { class: "flag-grid",
@@ -170,17 +167,14 @@ pub fn PermissionsEditor(
                         p { class: "muted", "This stream has no topics." }
                     },
                     Some(Ok(loaded)) => rsx! {
-                        select {
+                        Dropdown {
                             aria_label: "Topic",
-                            onchange: move |event| chosen_topic.set(event.value().parse().ok()),
-                            for listed in loaded {
-                                option {
-                                    key: "{listed.id}",
-                                    value: "{listed.id}",
-                                    selected: topic().is_some_and(|topic| topic.id == listed.id),
-                                    "{listed.name}"
-                                }
-                            }
+                            options: loaded
+                                .iter()
+                                .map(|listed| (listed.id, listed.name.clone()))
+                                .collect::<Vec<_>>(),
+                            selected: topic().map(|topic| topic.id),
+                            on_select: move |id| chosen_topic.set(Some(id)),
                         }
                         if let Some(topic) = topic() {
                             div { class: "flag-grid",

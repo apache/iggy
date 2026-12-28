@@ -117,6 +117,6 @@ pub use tier::{
     TierScope, TierScopeToken,
 };
 pub use topic::{
-    MAX_TOPIC_OBJECT_LEN, TopicCompression, TopicGeoMode, TopicObject, TopicObjectError, TopicRead,
-    TopicState,
+    MAX_TOPIC_OBJECT_LEN, TOPIC_METADATA_REVISION, TopicCompression, TopicGeoMode, TopicObject,
+    TopicObjectError, TopicRead, TopicState,
 };

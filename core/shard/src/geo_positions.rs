@@ -162,8 +162,9 @@ pub struct GeoPositionsReport {
     pub linked: Vec<PartitionPositions>,
     /// The logs of `geo_link` topics that the shard read every replica of:
     /// on verified storage, each replica that the shard owns of them is
-    /// built at the log's revision, and is the primary of a running view or
-    /// a backup in one, see [`LinkPositions::record`].
+    /// built at the current revision of its partition, and is the primary
+    /// of a running view or a backup in one, see [`LinkPositions::record`].
+    /// A replica that recovery refused at that revision does not count.
     pub(crate) read_links: BTreeSet<LinkLog>,
 }
 
@@ -257,7 +258,7 @@ struct ResumeGate {
 struct Publisher {
     rounds: u64,
     round: Option<Round>,
-    /// When rounds start, in microseconds since the Unix epoch.
+    /// When rounds start, on the bus's monotonic clock.
     pacing: RoundPacing,
     /// What the node's store holds of each log, as this node stored it.
     stored: BTreeMap<PositionsKey, LogPositions>,
@@ -271,7 +272,10 @@ struct Publisher {
 
 struct Round {
     id: u64,
+    /// Wall-clock timestamp stamped onto published bucket objects.
     now: IggyTimestamp,
+    /// Monotonic start timestamp used to detect a stuck round.
+    started_at: u64,
     /// The topics the round covers, by stream and topic id, `None` for
     /// every log.
     scope: Option<Vec<(usize, usize)>>,
@@ -818,9 +822,10 @@ where
         let Some(settings) = self.geo_settings() else {
             return;
         };
+        let monotonic_now = self.bus.monotonic_micros();
         let mut round_publisher = self.geo_positions.publisher.borrow_mut();
         if let Some(round) = &round_publisher.round {
-            if now.as_micros() < round.now.as_micros().saturating_add(micros(ROUND_TIMEOUT)) {
+            if monotonic_now < round.started_at.saturating_add(micros(ROUND_TIMEOUT)) {
                 return;
             }
             round_publisher.round = None;
@@ -828,12 +833,12 @@ where
         }
         // Read again before each round of every log, so a changed interval
         // applies within the node's publish interval.
-        if round_publisher.pacing.every_log_due(now.as_micros()) {
+        if round_publisher.pacing.every_log_due(monotonic_now) {
             let paces = self.topic_paces(&settings.origin);
-            round_publisher.pacing.set_paces(paces, now.as_micros());
+            round_publisher.pacing.set_paces(paces, monotonic_now);
         }
         let Some(RoundStart { scope, skipped }) = round_publisher.pacing.start(
-            now.as_micros(),
+            monotonic_now,
             micros(settings.publish_interval),
             settings.offset_upload_interval.map(micros),
         ) else {
@@ -848,6 +853,7 @@ where
         round_publisher.round = Some(Round {
             id,
             now,
+            started_at: monotonic_now,
             scope: scope.clone(),
             skipped,
             reports: vec![None; reporting.len()],
@@ -883,6 +889,7 @@ where
             return;
         }
         let now = IggyTimestamp::from(self.bus.realtime_micros());
+        let monotonic_now = self.bus.monotonic_micros();
         let paces: Vec<_> = topics
             .iter()
             .map(|&(stream_id, topic_id)| {
@@ -892,7 +899,7 @@ where
             .collect();
         let mut publisher = self.geo_positions.publisher.borrow_mut();
         for (topic, pace) in paces {
-            publisher.pacing.set_pace(topic, pace, now.as_micros());
+            publisher.pacing.set_pace(topic, pace, monotonic_now);
         }
         publisher.pacing.wait(topics);
         drop(publisher);
@@ -1059,7 +1066,8 @@ where
                 else {
                     // Boot builds the replicas once the storage is verified,
                     // and a replica of another revision is replaced later.
-                    read = read && (link.is_none() || !self.mounts_replica(*namespace));
+                    read = read
+                        && (link.is_none() || !self.awaits_replica(*namespace, *created_revision));
                     continue;
                 };
                 let Some(positions) = partition.geo_positions() else {
@@ -1100,14 +1108,18 @@ where
         (led, proposals)
     }
 
-    /// Whether this shard mounts a replica of the partition of `namespace`:
-    /// the partition hashes here and this node stores it.
-    fn mounts_replica(&self, namespace: IggyNamespace) -> bool
+    /// Whether this shard builds a replica of the partition of `namespace`
+    /// at its current revision `created_revision`: the partition hashes
+    /// here, this node stores it, and recovery did not refuse that replica.
+    /// A refused replica stays down until a repair, and the partition's
+    /// primary on another node answers for it.
+    fn awaits_replica(&self, namespace: IggyNamespace, created_revision: u64) -> bool
     where
         M: StreamsFrontend,
     {
         self.partition_shards.shard_for(&namespace) == self.id
             && self.stored_partition_revision(namespace).is_some()
+            && self.plane.partitions().failed_revision(&namespace) != Some(created_revision)
     }
 
     /// Fold what the groups of the partition of `namespace` committed, now:
@@ -1522,11 +1534,12 @@ where
             .map(|(log, _)| log.clone())
             .collect();
         let now = IggyTimestamp::from(self.bus.realtime_micros());
+        let monotonic_now = self.bus.monotonic_micros();
         let offset_upload_interval = self
             .geo_settings()
             .and_then(|settings| settings.offset_upload_interval.map(micros));
         publisher.pacing.finished(
-            now.as_micros(),
+            monotonic_now,
             !finished.failed.is_empty(),
             offset_upload_interval,
         );

@@ -498,9 +498,11 @@ only after the next prepare or commit broadcast. When no other write follows,
 this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
 See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
 
-Every error that the Rust SDK reports reaches Python as `IggyError`, a `RuntimeError` subclass. Its `code` is the numeric Iggy error code, the same code that the other SDKs report, and its message is the SDK's error text, so branch on `code` rather than on the message. Three codes tell what happened to a request that did not complete:
+Every error that the Rust SDK reports reaches Python as `IggyError`, a `RuntimeError` subclass. Its `code` is the numeric Iggy error code, the same code that the other SDKs report, and its message is the SDK's error text, so branch on `code` rather than on the message. These codes tell what happened to a request that did not complete:
 
 - 58 (`TransientNotAccepted`): the server did not admit the request, so a retry is safe.
+- 4109 (`FreeSpaceReserveReached`): the free space on the data disk of the partition primary would fall below `[node] free_space_reserve` once the batch is written, and the partition committed nothing of it. Before it returns 4109, the TCP, QUIC and WebSocket clients send the request again until the request deadline, and the HTTP client until its 30-second retry budget ends. The HTTP `retries` setting does not limit these resends. A retry is safe, and it succeeds once the space returns.
+  A topic in the `geo` mode stores the batch in the object store before the reserve check, so an origin recovery with `[geo] recover_unproven` can take back the refused batch and its retry.
 - 57 (`TransientNotCommitted`): the outcome is unknown, and the server possibly applied the write. Read the state before you write it again.
 - 40 (`Unauthenticated`): the request needs a session. Sign in, then retry.
 
@@ -614,8 +616,15 @@ all shards. The default zero sets no bound, so a partition that answers late
 holds up only its own sends; one writes a single request at a time.
 
 Binary driver retries and transport reconnection happen inside background workers.
-The Python API does not currently expose a background error callback, so a write
-that fails at its operation deadline is logged by the Rust SDK and its messages
+A write that the server refused without committing it, with code 58 or 4109,
+goes out again after a pause until the partition accepts it or `shutdown()`
+starts. A 4109 refusal repeats until the batch fits on the data disk of the
+partition primary above `[node] free_space_reserve`. A write whose outcome stays
+unknown is replayed until a replay proves its commit. The write keeps its
+partition and its buffer space meanwhile, so the later sends of that partition
+wait, and a `BackpressureMode.block()` send can wait as long. The Python API
+does not currently expose a background error callback, so a write that fails for
+good, or fails once shutdown starts, is logged by the Rust SDK and its messages
 are dropped from the worker queue. An uncertain chunk remains retained by the
 client for recovery; it may already have committed.
 

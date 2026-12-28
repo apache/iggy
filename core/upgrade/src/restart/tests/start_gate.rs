@@ -170,14 +170,18 @@ async fn given_an_open_restart_before_target_selection_when_checking_start_gate_
 }
 
 fn same_build_restart(world: &World) -> (Digest, CoordinatedPlan) {
+    let build = PinnedBuild {
+        identity: crate::catalog::candidate_identity().expect("candidate"),
+        ..target()
+    };
     for process in world.state().running.values_mut() {
-        process.executable = target().digest;
+        process.executable = build.digest;
     }
     let mut inputs = restart_inputs();
-    inputs.request.target = target().identity.key;
+    inputs.request.target = build.identity.key.clone();
     for slot in &mut inputs.observation.slots {
-        slot.release = Some(target().identity.key);
-        slot.executable = target().digest;
+        slot.release = Some(build.identity.key.clone());
+        slot.executable = build.digest;
     }
     let digest = assess(
         &compiled_matrix().expect("matrix"),
@@ -188,8 +192,8 @@ fn same_build_restart(world: &World) -> (Digest, CoordinatedPlan) {
     .expect("same-build assessment")
     .digest;
     let mut same_build = restart_plan(world);
-    same_build.source = target();
-    same_build.target = target();
+    same_build.source = build.clone();
+    same_build.target = build;
     same_build.assessment = Some(Arc::new(inputs));
     (digest, same_build)
 }

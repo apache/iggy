@@ -65,17 +65,20 @@ use kafka_protocol::records::{
 use serial_test::serial;
 use tokio_util::sync::CancellationToken;
 
-use iggy::prelude::{Identifier, TopicClient};
+use iggy::prelude::{ConsumerGroupClient, Identifier, TopicClient};
+use iggy_binary_protocol::consensus::Operation;
 use iggy_gateway_kafka::bridge::{
-    CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC, IggyBridge, IggyBridgeConfig,
+    CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC, IggyBridge, IggyBridgeConfig, OffsetCalls,
+    OffsetGroupListing, OffsetWrite,
 };
 use iggy_gateway_kafka::coordinator::{Coordination, CoordinationConfig};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig, GroupHome};
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_CREATE_PARTITIONS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS,
     API_KEY_FETCH, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_LIST_OFFSETS, API_KEY_METADATA,
-    API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE, API_KEY_PRODUCE, ERROR_INVALID_TOPIC_EXCEPTION,
-    ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, handle_request_bounded,
+    API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE, API_KEY_PRODUCE,
+    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE,
+    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, handle_request_bounded,
 };
 
 #[path = "common/iggy_server.rs"]
@@ -83,7 +86,7 @@ mod iggy_server;
 #[path = "common/poll_relay.rs"]
 mod poll_relay;
 
-use iggy_server::TestServer;
+use iggy_server::{TestServer, raw_client};
 use poll_relay::PollRelay;
 
 const TEST_MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -184,8 +187,9 @@ async fn commit(state: &GatewayState, offsets: &[(i32, i64, &str)]) {
     }
 }
 
-/// Every record of partition 0 of `__consumer_offsets`, read as a consumer does from offset 0.
-async fn read_offsets_topic(state: &GatewayState) -> Vec<Record> {
+/// Every record of partition 0 of `__consumer_offsets`, read as a consumer does from offset 0, once
+/// it holds `count` of them. The gateway answers a request before it writes the records.
+async fn read_offsets_topic(state: &GatewayState, count: usize) -> Vec<Record> {
     let request = FetchRequest::default()
         .with_max_wait_ms(0)
         .with_min_bytes(1)
@@ -200,16 +204,23 @@ async fn read_offsets_topic(state: &GatewayState) -> Vec<Record> {
                         .with_partition_max_bytes(1_048_576),
                 ]),
         ]);
-    let response: FetchResponse = call(state, API_KEY_FETCH, 12, &request).await;
-    assert_eq!(response.error_code, ERROR_NONE);
-    let partition = &response.responses[0].partitions[0];
-    assert_eq!(partition.error_code, ERROR_NONE);
-    let mut bytes = partition.records.clone().unwrap_or_default();
-    RecordBatchDecoder::decode_all(&mut bytes)
-        .expect("complete batches")
-        .into_iter()
-        .flat_map(|set| set.records)
-        .collect()
+    let give_up = Instant::now() + Duration::from_secs(30);
+    loop {
+        let response: FetchResponse = call(state, API_KEY_FETCH, 12, &request).await;
+        assert_eq!(response.error_code, ERROR_NONE);
+        let partition = &response.responses[0].partitions[0];
+        assert_eq!(partition.error_code, ERROR_NONE);
+        let mut bytes = partition.records.clone().unwrap_or_default();
+        let records: Vec<Record> = RecordBatchDecoder::decode_all(&mut bytes)
+            .expect("complete batches")
+            .into_iter()
+            .flat_map(|set| set.records)
+            .collect();
+        if records.len() >= count || Instant::now() > give_up {
+            return records;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// An `OffsetCommitKey` v1: group, topic, partition.
@@ -266,7 +277,7 @@ async fn given_commits_when_reading_consumer_offsets_should_find_kafkas_offset_r
     let before = now_ms();
     commit(&state, &[(0, 5, "first"), (1, 9, "")]).await;
 
-    let records = read_offsets_topic(&state).await;
+    let records = read_offsets_topic(&state, 2).await;
     assert_eq!(records.len(), 2, "one record per committed partition");
     assert_eq!(
         records
@@ -458,7 +469,7 @@ async fn given_consumer_offsets_when_a_client_writes_it_should_refuse_with_inval
         "a refusal, not a failure: {message}"
     );
 
-    let records = read_offsets_topic(&state).await;
+    let records = read_offsets_topic(&state, 1).await;
     assert_eq!(records.len(), 1, "only the commit, nothing a client wrote");
     assert_eq!(key(&records[0]).0, GROUP);
 }
@@ -487,7 +498,7 @@ async fn given_an_offset_delete_should_append_a_deletion() {
     // A negative commit deletes too.
     commit(&state, &[(0, -1, "")]).await;
 
-    let records = read_offsets_topic(&state).await;
+    let records = read_offsets_topic(&state, 4).await;
     assert_eq!(records.len(), 4);
     assert_eq!(key(&records[2]), (GROUP.to_string(), TOPIC.to_string(), 1));
     assert_eq!(value(&records[2]), None, "a deletion has no value");
@@ -505,29 +516,141 @@ async fn given_a_deleted_group_should_append_its_offset_and_group_deletions() {
     let (state, _seed) = gateway(&server, true).await;
     commit(&state, &[(0, 3, "")]).await;
 
+    assert_eq!(delete_group(&state).await, ERROR_NONE);
+
+    let records = read_offsets_topic(&state, 4).await;
+    assert_eq!(value(&records[0]).map(|(offset, ..)| offset), Some(3));
+    assert_group_deletion(&records[1..]);
+}
+
+/// A deletion that ends after its request answered 14 leaves the client's retry no topic to find.
+/// The topic still gets the deletion of each offset, before that of the group.
+#[tokio::test]
+#[serial]
+async fn given_a_group_deletion_that_ended_late_should_append_its_offset_deletions() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let (state, seed) = gateway_on(&server, relay.config(&server), true).await;
+    let groups = GroupCoordinatorConfig {
+        deletion_hold: Duration::from_millis(500),
+        ..GroupCoordinatorConfig::default()
+    };
+    let state = GatewayState::new(
+        state.bridge,
+        TEST_MAX_FRAME_SIZE,
+        0,
+        GroupCoordinator::new(groups, CancellationToken::new()),
+    );
+    // Not through the gateway that deletes, which then knows the topic only from its listing.
+    store(&seed, 3).await;
+
+    relay.stall_writes(Some(Operation::DeleteConsumerGroup));
+    assert_eq!(
+        delete_group(&state).await,
+        ERROR_COORDINATOR_LOAD_IN_PROGRESS
+    );
+    relay.stall_writes(None);
+    // Before the retry, which could find the group still there and append them itself.
+    let late = read_offsets_topic(&state, 2).await;
+    assert_eq!(late.len(), 2, "the late deletion appends them");
+    let give_up = Instant::now() + Duration::from_secs(30);
+    while delete_group(&state).await != ERROR_NONE {
+        assert!(Instant::now() < give_up, "the deletion ends");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_group_deletion(&read_offsets_topic(&state, 3).await);
+}
+
+/// The listing of a deletion can read a replica that has not seen a new topic yet. A recent commit
+/// through this gateway names the topic then, and its offsets get their deletions too.
+#[tokio::test]
+#[serial]
+async fn given_a_listing_that_missed_a_topic_should_append_the_offset_deletions_there() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (state, _seed) = gateway(&server, true).await;
+    let bridge = state.bridge.as_ref().expect("the bridge");
+    store(bridge, 3).await;
+
+    let calls = OffsetCalls::new(tokio::time::Instant::now() + Duration::from_secs(10));
+    let deleted = bridge
+        .delete_listed_offset_groups(&[GROUP], &OffsetGroupListing::default(), &calls)
+        .await;
+    assert!(matches!(deleted[..], [Ok(true)]), "{deleted:?}");
+    bridge.append_group_deletions([GROUP]);
+
+    assert_group_deletion(&read_offsets_topic(&state, 3).await);
+}
+
+/// Another client can delete the Iggy group after the listing of a deletion found it. The offsets
+/// are gone then too, and nothing else tells the topic.
+#[tokio::test]
+#[serial]
+async fn given_a_group_that_went_after_the_listing_should_append_its_offset_deletions() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (state, seed) = gateway(&server, true).await;
+    store(&seed, 3).await;
+    let bridge = state.bridge.as_ref().expect("the bridge");
+    let listing = bridge.list_offset_groups(&[GROUP]).await.expect("listed");
+    let iggy_id = |name: &str| Identifier::named(name).expect("valid Iggy name");
+    raw_client(&server)
+        .await
+        .delete_consumer_group(
+            &iggy_id("kafka"),
+            &iggy_id(TOPIC),
+            &iggy_id("kafka.cg.billing"),
+        )
+        .await
+        .expect("the group is deleted");
+
+    let calls = OffsetCalls::new(tokio::time::Instant::now() + Duration::from_secs(10));
+    let deleted = bridge
+        .delete_listed_offset_groups(&[GROUP], &listing, &calls)
+        .await;
+    assert!(matches!(deleted[..], [Ok(true)]), "{deleted:?}");
+    bridge.append_group_deletions([GROUP]);
+
+    assert_group_deletion(&read_offsets_topic(&state, 3).await);
+}
+
+/// Stores `offset` for [`GROUP`] on partition 0 of [`TOPIC`] through `bridge`, with no record in
+/// `__consumer_offsets`.
+async fn store(bridge: &IggyBridge, offset: i64) {
+    let topic = bridge.topic_target(TOPIC).expect("a valid topic");
+    let calls = OffsetCalls::new(tokio::time::Instant::now() + Duration::from_secs(10));
+    let stored = bridge
+        .commit_group_offsets(GROUP, &[OffsetWrite::new(&topic, 0, offset)], &calls)
+        .await;
+    assert!(matches!(stored[..], [Ok(())]), "{stored:?}");
+}
+
+/// The code of a `DeleteGroups` of [`GROUP`].
+async fn delete_group(state: &GatewayState) -> i16 {
     let request = DeleteGroupsRequest::default()
         .with_groups_names(vec![GroupId(StrBytes::from_static_str(GROUP))]);
-    let deleted: DeleteGroupsResponse = call(&state, API_KEY_DELETE_GROUPS, 2, &request).await;
-    assert_eq!(deleted.results[0].error_code, ERROR_NONE);
+    let deleted: DeleteGroupsResponse = call(state, API_KEY_DELETE_GROUPS, 2, &request).await;
+    deleted.results[0].error_code
+}
 
-    let records = read_offsets_topic(&state).await;
-    assert_eq!(
-        records.len(),
-        4,
-        "the commit, two offset deletions and the group deletion"
-    );
-    for (record, partition) in records[1..3].iter().zip([0, 1]) {
+/// Checks that `records` delete the offset of [`GROUP`] on both partitions of [`TOPIC`], and then
+/// the group.
+fn assert_group_deletion(records: &[Record]) {
+    assert_eq!(records.len(), 3, "two offset deletions and the group");
+    for (record, partition) in records[..2].iter().zip([0, 1]) {
         assert_eq!(
             key(record),
             (GROUP.to_string(), TOPIC.to_string(), partition)
         );
         assert_eq!(value(record), None, "a deletion has no value");
     }
-    let mut group_key = records[3].key.clone().expect("a key");
+    let mut group_key = records[2].key.clone().expect("a key");
     assert_eq!(group_key.get_i16(), 2, "a GroupMetadataKey");
     assert_eq!(string(&mut group_key), GROUP);
     assert!(group_key.is_empty());
-    assert_eq!(records[3].value, None, "a deletion has no value");
+    assert_eq!(records[2].value, None, "a deletion has no value");
 }
 
 /// The coordinator log marks one offset of the group as deleted, and a check deletes it in Iggy. The
@@ -566,7 +689,7 @@ async fn given_a_group_with_another_offset_when_a_deletion_expires_should_append
     tokio::time::sleep(SESSION + Duration::from_millis(200)).await;
     assert!(coordination.expire_now().await);
 
-    let records = read_offsets_topic(&state).await;
+    let records = read_offsets_topic(&state, 3).await;
     assert_eq!(
         records.len(),
         3,
@@ -613,7 +736,7 @@ async fn given_iggy_holding_the_feed_sends_should_answer_commits_and_resume_in_o
     );
     let give_up = Instant::now() + Duration::from_secs(30);
     let offsets = loop {
-        let offsets: Vec<i64> = read_offsets_topic(&state)
+        let offsets: Vec<i64> = read_offsets_topic(&state, 0)
             .await
             .iter()
             .filter_map(|record| value(record).map(|(offset, ..)| offset))

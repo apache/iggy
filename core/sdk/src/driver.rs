@@ -1441,9 +1441,10 @@ impl OperationDriver {
             }
             // The caller chose the replica, so its refusal is the answer.
             IggyError::NotPrimary if call.replica.is_some() => Err(Next::Fail(error)),
-            IggyError::DeferredPollCapacityExceeded => {
+            // The replica is the right one and can take the request later, so
+            // the route stays.
+            IggyError::DeferredPollCapacityExceeded | IggyError::FreeSpaceReserveReached => {
                 call.refusal = error;
-                call.settle_sent();
                 Err(Next::Pause)
             }
             // The refusal does not name the moved target, so the caller regroups.
@@ -2016,7 +2017,9 @@ pub struct CallFailure {
 }
 
 impl CallFailure {
-    /// The refusal that a later replay of the same request meets again.
+    /// The refusal that a later replay of the same request meets again. One of a batch out of the
+    /// sequence of its producer, `ProducerSequenceOutOfOrder` or `ProducerUnknown`, can end once
+    /// the batch before it arrived.
     pub(crate) fn refusal(&self) -> Option<&IggyError> {
         self.cause.as_deref().filter(|cause| {
             !matches!(

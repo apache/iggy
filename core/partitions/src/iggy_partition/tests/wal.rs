@@ -270,26 +270,7 @@ async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should
         .await
         .unwrap();
     receiver.consensus().sequencer().set_sequence(2);
-    let missing = crate::state_transfer::StagedSegmentMeta {
-        start_offset: 0,
-        end_offset: 0,
-        index_size: 0,
-        size: 8,
-        start_timestamp: 0,
-        end_timestamp: 0,
-        max_timestamp: 0,
-        log_staging: directory.path().join("00000000000000000000.log.staging"),
-        index_staging: directory.path().join("00000000000000000000.index.staging"),
-        checksum: 0,
-        linked: false,
-        gap_start: None,
-        holds_placed: false,
-    };
-    let offsets = crate::state_transfer::ConsumerOffsetsWire {
-        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
-        next_offset: 1,
-        ..Default::default()
-    };
+    let (missing, offsets) = missing_install_segment(directory.path());
     let error = receiver
         .install_state_transfer(&repair_config(), 2, vec![missing], &offsets.encode())
         .await
@@ -312,6 +293,119 @@ async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should
             .iter()
             .any(|action| matches!(action, VsrAction::SendRequestStartView { .. }))
     }));
+}
+
+fn missing_install_segment(
+    directory: &std::path::Path,
+) -> (
+    crate::state_transfer::StagedSegmentMeta,
+    crate::state_transfer::ConsumerOffsetsWire,
+) {
+    let missing = crate::state_transfer::StagedSegmentMeta {
+        start_offset: 0,
+        end_offset: 0,
+        index_size: 0,
+        size: 8,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        log_staging: directory.join("00000000000000000000.log.staging"),
+        index_staging: directory.join("00000000000000000000.index.staging"),
+        checksum: 0,
+        linked: false,
+        gap_start: None,
+        holds_placed: false,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+        next_offset: 1,
+        ..Default::default()
+    };
+    (missing, offsets)
+}
+
+#[compio::test]
+async fn given_a_commit_during_failed_install_cleanup_when_converging_should_keep_the_prepare() {
+    for cleanup_fails in [false, true] {
+        let (directory, mut receiver) = transfer_receiver();
+        let config = repair_config();
+        let held = checksummed_segment_prepare(2, 0, 1, b"still held");
+        let expected = held.as_slice().to_vec();
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(held.into_frozen())
+            .await
+            .unwrap();
+        receiver.consensus().sequencer().set_sequence(2);
+        let (missing, offsets) = missing_install_segment(directory.path());
+        receiver
+            .queue_state_transfer_install(2, vec![missing], &offsets.encode(), 0)
+            .unwrap();
+        let mut converged = false;
+        for _ in 0..64 {
+            let step = Box::pin(receiver.resume_io(&config)).await;
+            if matches!(step, crate::PartitionIoStep::Progress) {
+                continue;
+            }
+            let crate::PartitionIoStep::Ready(plan) = step else {
+                panic!("install stopped before convergence");
+            };
+            let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+            let mut result = Box::pin(captured.job.execute()).await;
+            if let crate::PartitionIoResult::Transfer(crate::io::TransferFileResult::Converged {
+                segment,
+                ..
+            }) = &mut result
+            {
+                assert!(segment.is_ok());
+                receiver.consensus().advance_commit_max(2);
+                if cleanup_fails {
+                    *segment = Err(iggy_common::IggyError::CannotSyncFile);
+                }
+                converged = true;
+            }
+            receiver.accept_io(captured.identity, result).unwrap();
+            if let Some(gate) = captured.gate {
+                gate.release();
+            }
+            if converged {
+                break;
+            }
+        }
+        assert!(converged);
+        let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+        let error = outcome.unwrap_err();
+        if cleanup_fails {
+            assert!(
+                matches!(
+                    error,
+                    crate::state_transfer::PartitionInstallError::ConvergeFailed { .. }
+                ),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    crate::state_transfer::PartitionInstallError::SwapIo { .. }
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            receiver
+                .log
+                .journal()
+                .inner
+                .repair_entry(2)
+                .unwrap()
+                .as_slice(),
+            expected
+        );
+        assert!(receiver.consensus().is_storage_recovering());
+    }
 }
 
 /// An install below the head keeps the head, and an offer at or below the
@@ -1286,6 +1380,13 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     );
     let writer = hold_wal_writer(&persistence);
     assert!(!persistence.is_quiescent());
+    #[cfg(unix)]
+    let index = {
+        let index = directory.join("00000000000000000000.index");
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        index
+    };
     partition
         .remove_sealed_segments_up_to(RECORDS_PER_SEGMENT - 1)
         .await;
@@ -1295,6 +1396,25 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     assert_eq!(plan.continuation, crate::PartitionIoContinuation::Retention);
     execute_partition_io_plan(&mut partition, &config, plan).await;
     assert_eq!(layout(&partition), vec![(2, 2, false)]);
+    #[cfg(unix)]
+    {
+        assert!(index.is_dir());
+        std::fs::remove_dir(&index).unwrap();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus().tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+            panic!("a busy writer must not block cleanup of an already retired segment");
+        };
+        assert_eq!(
+            plan.continuation,
+            crate::PartitionIoContinuation::RetentionSidecars
+        );
+        execute_partition_io_plan(&mut partition, &config, plan).await;
+        assert!(partition.retention_retry_deadline().is_none());
+    }
     writer.await;
 }
 

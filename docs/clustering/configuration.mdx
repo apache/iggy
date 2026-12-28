@@ -65,7 +65,7 @@ A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, ca
 
 Each shard therefore measures how late the 10ms consensus ticks of its message pump run, and judges them once per `window`. A shard is overloaded when every window of `entry_interval` was late. While any shard of a node is overloaded:
 
-- The node hands off its partition primaries to in-sync replicas at the pace of a failover. It keeps leading a partition unless enough eligible backups answer its heartbeats to form a view-change quorum with it. In a four-voter group the primary needs two such backups. The node repeats the pass every 5 seconds.
+- The node hands off its partition primaries to in-sync replicas at the pace of a failover. It keeps leading a partition unless enough eligible backups answer its heartbeats to form a view-change quorum with it. In a four-voter group the primary needs two such backups. It also keeps leading a partition whose replicas move until the move ends. The node repeats the pass every 5 seconds.
   Each handoff refuses new requests for its partition until it ends. It waits half a second at most for accepted writes that are not committed yet, and the next primary commits the rest. It first applies every write it knows is committed and finishes the disk writes it started, which can take longer.
 - It refuses new partition primaries: from the rebalancer, from the handoff of a node that leaves and as the first primary of a new partition.
 - It stays a backup of every partition it stores, so durability does not change.
@@ -95,7 +95,7 @@ A node whose network is slow while its CPU keeps up runs its ticks on time, so t
 A node can also lose its partition primaries in a view change it did not ask for, for example when its backups stop hearing its heartbeats while it still answers the metadata primary. Such a node is on probation for 4 minutes:
 
 - The rebalancer moves no primary to the node for 4 minutes after its next answer, if that answer says it is ready. Then it moves one first and about twice as many every 30 seconds while the node holds them all. Each time the node loses a moved primary, the rebalancer waits from 30 seconds, doubling up to 4 minutes, and starts with one again.
-  A move that holds for 4 minutes ends the waits. A node that hands its primaries off because it is overloaded answers as not ready. Once it is ready again, primaries move back to it the same way, but without the first 4 minutes. The waits do not apply to a node that was down or cut off when it lost its primaries.
+  A move that holds for 4 minutes ends the waits. A node that hands its primaries off because it is overloaded answers as not ready. Once it is ready again, primaries move back to it the same way, but without the first 4 minutes. The same holds for a node that loses a primary to a planned move while its last answer before the move said it was not ready for another reason. A node that loses a primary without a planned move gets the same while it answers as not ready or shortly after such an answer, because the report of a handoff can arrive after the node is ready again. The waits do not apply to a node that was down or cut off when it lost its primaries.
 - The node itself accepts a primary only for a partition whose commits it applied for the last 5 seconds without a gap of more than 1 second. A partition without traffic proves nothing about how the node copes under load, so the node takes no idle partition until 4 minutes after it saw the loss. A restart ends this probation.
 
 The `partition_primaries_lost_total` counter counts the primaries each shard lost this way.
@@ -212,7 +212,7 @@ secret = ""
 | Key | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Ask a seed for admission when `--replica-id` names a slot no roster entry lists. Requires `cluster.auth.enabled = true`. |
-| `seeds` | `[]` | Replica addresses (`host:port` or `[IPv6]:port`) of running members, tried in order. At least one, at most 32, no duplicates. |
+| `seeds` | `[]` | Replica addresses (`host:port` or `[IPv6]:port`) of running members, tried in order. At least one, at most 32, no duplicates. An admitted node that reaches no voter it knows asks them for the current voters. |
 | `operation_id` | `0` | Id of the admission operation created for this node. Must be nonzero. |
 | `endpoint` | `""` | This node's replica address (`host:port` or `[IPv6]:port`). It must match the endpoint the operation names and must differ from every seed and active replica endpoint. |
 | `secret` | `""` | The admission secret, 64 hex characters. Set it through `IGGY_CLUSTER_JOIN_SECRET`. It is masked in logs and never written to `runtime/current_config.toml`. |
@@ -232,7 +232,7 @@ A disk with a different storage identity cannot use the operation. If the storag
 
 An admitted node cannot change its replica endpoint in this release. When `cluster.join.endpoint` differs from the endpoint in `join.record`, startup fails without contacting a seed.
 
-A caught-up metadata primary refuses a request for an unknown, cancelled or expired operation, a wrong secret, another disk, another slot or another endpoint than the operation names. The node stops with the reason. A backup can confirm an existing binding. When it cannot confirm the binding, the joiner tries its other seeds.
+A caught-up metadata primary refuses a request for an unknown, cancelled or expired operation, a wrong secret, another disk, another slot or another endpoint than the operation names. It also refuses a disk that the slot released before, with the reason `disk_released`, and the operation stays pending for a new disk. The node stops with the reason. A backup can confirm an existing binding. When it cannot confirm the binding, the joiner tries its other seeds.
 
 A slot refusal comes before any binding. The error names the reserved slot and the storage identity file created for the wrong one. While the operation is pending, that file is safe to remove before the node starts again with `--replica-id` set to the reserved slot.
 
@@ -246,9 +246,15 @@ The node cannot tell a broken seed from its own wrong setting, so it never gives
 
 A node that logs this for every seed is the misconfigured one. Check that `cluster.auth.shared_secret` matches the seeds, that `cluster.name` names their cluster, and that `commit_heartbeat_grid` and the `commit_busy_heartbeat_*` and `commit_idle_heartbeat_*` settings of `[cluster]` match theirs, then restart the node.
 
-An admitted node outside `cluster.nodes` starts as a metadata learner. It follows the primary's committed metadata and catches up after a restart. Voters continue to elect and commit while the learner is offline. The learner holds no vote and contributes no acknowledgements or evidence that an operation is absent.
+An admitted node outside `cluster.nodes` starts as a metadata learner. It follows the primary's committed metadata and catches up after a restart. Voters continue to elect and commit while the learner is offline. The learner holds no vote and contributes no acknowledgements or evidence that an operation is absent. It keeps following the metadata when a voter change does not name it.
 
-Evacuation or replacement releases the named disk. A fresh admission can reuse its slot if no inherited store namespace still reserves it. Its replica endpoint must pass the join checks above. To reuse an original roster slot, start the new disk with an empty discovery list, the fresh grant and the replica addresses of the current seeds. The authenticated join answer supplies the original formation and current voters.
+A learner that was offline while voters changed catches up from the voters that still run. If every voter that it knows left and nodes that it never met took over, its links refuse them. After a second without any voter it asks its seeds for the current ones, over the authenticated join connection and with no new grant. It asks the addresses in `cluster.join.seeds` first, then the voters that it knows. If none of these addresses is a current member, the learner logs that it is still unsettled. Put the replica address of a running voter in `cluster.join.seeds` and restart the learner.
+
+A learner that restarted since it joined becomes a voter that recovers first, because its disk can be an old copy. It votes once every other new voter answered it. The primary counts the restarted learner only once every target voter confirms readiness or enough current voters that stay confirm they can commit and elect a primary in the new group without it. Until then the learner logs `Fenced learner <id> needs voters [...] to answer before it can vote in the target group`. Fenced means that the learner cannot vote yet.
+
+Evacuation or replacement releases the named disk. A fresh admission can reuse its slot if no inherited store namespace still reserves it, but only with a new disk and an empty data directory. The replica endpoint of the new disk must pass the join checks above. To reuse an original roster slot, start the new disk with an empty discovery list, the fresh grant and the replica addresses of the current seeds. The authenticated join answer supplies the original formation and current voters.
+
+The cluster recognizes a released disk by its storage identity and refuses it at its old slot. The refusal does not expire: before the removal receipt and the released admission leave the bounded operation history, the metadata primary records the slot and the disk identity in a list that the cluster keeps. A copy of the disk carries the same identity and is refused too. An erased disk gets a new identity, so the cluster treats it as a new disk. Releases that a build before replica wire revision 22 already dropped from its history are not on the list. Keep such disks offline.
 
 ## Authentication and TLS
 
