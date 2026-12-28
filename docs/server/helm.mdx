@@ -556,15 +556,19 @@ Check reachability on the metadata primary and verify that a test write and read
 
 ## Upgrade a cluster to replica wire revision 22
 
-[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with a revision 22 image.
+[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. With a revision 22 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
 
 ## Upgrade a cluster to replica wire revision 23
 
-[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 23 image. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+
+## Upgrade a cluster to replica wire revision 27
+
+[Revision 27](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27) requires a coordinated restart. Verify that the 0.10.1-edge.17 image reports revision 27. Follow the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup. Earlier images cannot replay the new sealed message batches.
 
 ## Upgrade a cluster to replica wire revision 29
 
-[Revision 29](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-29) refuses replica links from revisions 17 through 26. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 29 image.
+[Revision 29](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-29) refuses replica links from revisions 17 through 27. With the revision 29 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
 
 ## Kafka gateway
 

@@ -1227,14 +1227,6 @@ async fn load_partition(
     .await?;
     let opened = Instant::now();
 
-    // No prepare-timestamp floor is restored here: the partition consensus
-    // journal is non-durable today, so there is no persisted head to observe
-    // (unlike `restore_metadata_consensus`, which observes its restored head).
-    // When PartitionJournal becomes durable (the milestone named in the
-    // multi-shard wiring commit body), observe the restored head and the max
-    // recovered message timestamp here, or an NTP rewind across a restart could
-    // regress persisted `base_timestamp`.
-
     let segment_checkpoint = recovered_persistence.0.segment_checkpoint();
     let history_published = !first_initialization
         && recovered_persistence.0.recovered_frontier()

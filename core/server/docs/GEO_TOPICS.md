@@ -2177,7 +2177,7 @@ For each partition of each `geo_link` topic that the lost cluster held:
   settled, and do not stop taking the lost cluster's segments from its bucket once asked, so a
   recovery can restart a partition below what their shadows hold. An origin on such a build
   records no peer that pulls its topics either, see
-  [Upgrade from replica wire revision 26 to 29](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-29).
+  [Upgrade from replica wire revision 27 to 29](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already
@@ -2364,7 +2364,8 @@ rebuilt cluster's manifests. The peer logs a warning that names the partition an
 segments it dropped. A consumer of the shadow that read the dropped messages does not see them
 again, and one whose offset passed them skips the rebuilt cluster's messages up to that offset.
 A replica of the shadow partition that missed the rewind takes the shorter log, and the offsets
-its consumers committed past its end, from a state transfer.
+its consumers committed past its end, from a state transfer. A replica that restarts keeps those
+offsets as well.
 
 The trim point of a shadow partition never goes down, since its consumers moved past the offsets
 it trims. The lost cluster can also have trimmed segments after the rebuilt cluster read the

@@ -127,7 +127,9 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
-Revision 29 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 26 refuses both commands. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-29).
+Revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revisions 13 through 23 and revision 26 reject partition write-ahead logs (WALs) that contain these sealed batches. To roll back, [restore the coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27).
+
+Revision 29 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 27 refuses both commands. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -455,8 +457,9 @@ receipt still replays its original result, but a lost receipt cannot prevent
 another execution. NoAck and internal auto-commit polls retain their weaker
 completion contracts.
 
-Auto-commit polls are at-most-once: the owner can advance an offset before the
-gateway's final authorization check. If the session ends or permissions are
+An auto-commit poll can return messages before the offset replicates.
+After failover, the next primary can return those messages again.
+The owner can also advance an offset before the gateway's final authorization check. If the session ends or permissions are
 revoked during that return hop, the response is denied and the batch can be lost.
 
 Topics have an immutable `partition_resize_policy` creation option. The default,
@@ -1698,7 +1701,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 29 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from revision 23 or 26, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-29).
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 29 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from revision 23, 26 or 27, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 
@@ -1710,7 +1713,7 @@ Registration, password changes and client-table receipts use the new replicated 
 
 A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
 
-Those clusters and revision 23 and 26 clusters can also reuse them in a coordinated restart to revision 29. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26 or 29.
+Those clusters and revision 23, 26 and 27 clusters can also reuse them in a coordinated restart to revision 29. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26, 27 or 29.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

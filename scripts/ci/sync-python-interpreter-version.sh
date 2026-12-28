@@ -245,12 +245,12 @@ ensure_lock_python_requirement() {
         return
     fi
 
-    if sed -n "1,${top_level_end}p" "$file" | grep -Eq "$expected_pattern"; then
+    if grep -Eq "$expected_pattern" < <(sed -n "1,${top_level_end}p" "$file"); then
         echo -e "${GREEN}✓${NC} $file: lock file Python requirement"
         return
     fi
 
-    if ! sed -n "1,${top_level_end}p" "$file" | grep -Eq "$current_pattern"; then
+    if ! grep -Eq "$current_pattern" < <(sed -n "1,${top_level_end}p" "$file"); then
         echo -e "${RED}✗${NC} $file: could not find lock file Python requirement"
         FAILED=1
         return

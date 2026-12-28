@@ -468,7 +468,9 @@ fn seed_recovered_offset<B: MessageBus>(
 ///
 /// A partition that awaits a state transfer keeps every offset. Its boot skipped the WAL
 /// replay, so its counters read below the data it holds. The install replaces the offset
-/// table, and until then a stored offset refuses an offer that holds nothing.
+/// table, and until then a stored offset refuses an offer that holds nothing. A shadow
+/// partition that committed a peer manifest keeps every offset too, since a rewind of its
+/// peer log lowers its counters below offsets that its consumers committed.
 ///
 /// # Errors
 /// Returns [`PartitionRecoveryError::ConsumerOffsetClamp`] if an offset file cannot be
@@ -489,7 +491,15 @@ async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
     // install. See `clamp_consumer_offsets`.
     // A closed import can already hold positions from an empty retained log.
     // The durable fence establishes their exclusive end before clients resume.
-    if partition.requires_state_transfer() || partition.imports_open() {
+    // A shadow partition's offset space is its committed peer manifest's. A
+    // rewind of that manifest to an origin recovery's successor lowers it on
+    // every replica, and the offsets its consumers committed above the new end
+    // stay there on each, so lowering them here would replay on this replica
+    // what the others skip.
+    if partition.requires_state_transfer()
+        || partition.imports_open()
+        || partition.committed_peer_manifest().is_some()
+    {
         return Ok(());
     }
     // The bound is the offset space this replica could have MINTED, not the data

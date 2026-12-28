@@ -1114,6 +1114,14 @@ async fn given_edge_16_wire_22_when_restarting_on_edge_19_wire_29_should_reopen_
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 22 edge.16 and wire 27 edge.17 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 27))).await;
+}
+
+#[cfg(target_os = "linux")]
 struct RestartBuild {
     wire: u32,
     executable: blake3::Hash,
@@ -1152,7 +1160,7 @@ impl RestartBuild {
                 match edge {
                     11 => 0x3005,
                     12 | 13 => 0x3006,
-                    14..=16 | 19 => 0x3007,
+                    14..=17 | 19 => 0x3007,
                     _ => panic!("unexpected server release {release}"),
                 }
             );
@@ -1210,18 +1218,16 @@ fn pin_restart_builds(
         16 => 22,
         _ => panic!("unexpected source edge {edge}"),
     };
+    let destination_edge = match wire {
+        18 => 12,
+        23 => 16,
+        27 => 17,
+        29 => 19,
+        _ => panic!("unexpected destination wire revision {wire}"),
+    };
     (
         RestartBuild::pin("OLD", old_build, edge, source_wire),
-        RestartBuild::pin(
-            "NEW",
-            new_build,
-            match wire {
-                23 => 16,
-                29 => 19,
-                _ => 12,
-            },
-            wire,
-        ),
+        RestartBuild::pin("NEW", new_build, destination_edge, wire),
     )
 }
 
