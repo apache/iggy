@@ -346,7 +346,7 @@ impl GeoConfig {
                 ));
             }
             if let Some(fault) = entry.link.fault() {
-                return Some(format!("recover_links[{index}].link.{fault}"));
+                return Some(format!("recover_links[{index}].{fault}"));
             }
             for address in &entry.link.addresses {
                 if dialled.contains(&address.as_str()) {
@@ -1812,7 +1812,17 @@ mod tests {
                     },
                     ..recover_link("dc-puller")
                 }],
-                "recover_links[0].link.",
+                "recover_links[0].link needs credentials",
+            ),
+            (
+                vec![GeoRecoverLinkConfig {
+                    link: GeoPeerLinkConfig {
+                        addresses: vec!["not-a-host-port".to_owned()],
+                        ..link_to("dc-puller-1")
+                    },
+                    ..recover_link("dc-puller")
+                }],
+                "recover_links[0].link.addresses[0]",
             ),
             (
                 vec![recover_link("Dc-Puller")],
@@ -1823,6 +1833,7 @@ mod tests {
             let config = recovering(recover_links);
             let fault = config.recover_links_fault().unwrap_or_default();
             assert!(fault.contains(reason), "{reason}: {fault:?} of {config}");
+            assert!(!fault.contains("link.link"), "doubled prefix: {fault:?}");
             assert!(config.validate().is_err(), "{reason}");
         }
         let without_origin = GeoConfig {

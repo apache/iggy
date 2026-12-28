@@ -123,6 +123,7 @@ async fn given_a_peer_that_pulls_a_geo_link_topic_the_origin_has_no_link_setting
     pair.b().link_relay().expect("a link of dc-b").cut();
     let puller = started_puller(pair.a()).await;
     let client_c = puller.tcp_root_client().await.expect("a client of dc-c");
+    create_puller_own_topic(&client_c).await;
     let topic_id = create_topic(pair.a(), &small_segments()).await;
     let linked = Linked {
         shadow_stream_id: puller_shadow_stream(&client_c, topic_id).await,
@@ -172,6 +173,7 @@ async fn given_a_peer_that_pulls_a_geo_link_topic_the_origin_has_no_link_setting
     lose_disks(&mut pair);
     recover_on_empty_disk(&mut pair, retired, &[]);
     let client_a = booted_client(pair.a()).await;
+    wait_for_unlinked_puller_log(pair.a()).await;
     // dc-c's shadow holds offsets past the bucket's end, and the recovering
     // cluster has no link settings for dc-c, so it must not restart there.
     assert_refuses_sends(&client_a, linked, pair.a().bucket(), retired).await;
@@ -200,6 +202,66 @@ async fn given_a_peer_that_pulls_a_geo_link_topic_the_origin_has_no_link_setting
         &after,
         SENT..SENT + SENT_AFTER,
         "the sends after the recovery go on past dc-c's shadow",
+    );
+    assert_no_puller_shadows(&client_a).await;
+}
+
+/// Create a `geo_link` topic on `dc-c` so recovery can prove `[[geo.recover_links]]`
+/// probes `dc-c` without pulling topics from it.
+async fn create_puller_own_topic(client_c: &IggyClient) {
+    let puller_stream = client_c
+        .create_stream("puller-own", &iggy::prelude::StreamCreateOptions::default())
+        .await
+        .expect("create dc-c's own stream");
+    let _: iggy::prelude::TopicDetails = client_c
+        .create_topic(
+            &Identifier::numeric(puller_stream.id).expect("numeric stream"),
+            "puller-linked",
+            &TopicCreateOptions {
+                tiered_storage: Some(false),
+                ..geo_link_options(1)
+            },
+        )
+        .await
+        .expect("create dc-c's own geo_link topic");
+}
+
+/// Wait until replica 0 of `cluster` logs `UnlinkedPullers` naming `dc-c`'s
+/// puller record.
+async fn wait_for_unlinked_puller_log(cluster: &GeoCluster) {
+    let node = cluster.harness().node(0);
+    wait_for(
+        || async {
+            let (stdout, stderr) = node.collect_logs();
+            stdout
+                .lines()
+                .chain(stderr.lines())
+                .any(|line| line.contains("meta/pullers/") && line.contains(PULLER_ORIGIN))
+        },
+        |logged| *logged,
+        "dc-a refusing recovery while dc-c has no link settings",
+    )
+    .await;
+}
+
+/// Verify after `QUIET_WAIT` that `dc-a` adopted no shadow stream from `dc-c`.
+async fn assert_no_puller_shadows(client_a: &IggyClient) {
+    sleep(QUIET_WAIT).await;
+    let puller_shadows: Vec<String> = client_a
+        .get_streams()
+        .await
+        .expect("list streams of recovered dc-a")
+        .into_iter()
+        .filter(|stream| {
+            stream
+                .name
+                .starts_with(&format!("__shadow_{PULLER_ORIGIN}_"))
+        })
+        .map(|stream| stream.name)
+        .collect();
+    assert!(
+        puller_shadows.is_empty(),
+        "a [[geo.recover_links]] peer must not be pulled from: {puller_shadows:?}"
     );
 }
 
@@ -714,23 +776,22 @@ async fn started_puller(origin: &GeoCluster) -> TestHarness {
     harness
 }
 
-/// The settings of a second `[[geo.peers]]` entry that give the recovering
-/// cluster a link to `puller`.
+/// The settings of a `[[geo.recover_links]]` entry that give the recovering
+/// cluster a recovery-only link to `puller`.
 fn puller_link_envs(puller: &TestHarness) -> Vec<(&'static str, String)> {
     let address = puller.node(0).tcp_addr().expect("dc-c listens");
     vec![
-        ("IGGY_GEO_PEERS_1_ORIGIN", PULLER_ORIGIN.to_owned()),
-        ("IGGY_GEO_PEERS_1_BACKEND", "none".to_owned()),
+        ("IGGY_GEO_RECOVER_LINKS_0_ORIGIN", PULLER_ORIGIN.to_owned()),
         (
-            "IGGY_GEO_PEERS_1_LINK_ADDRESSES",
+            "IGGY_GEO_RECOVER_LINKS_0_LINK_ADDRESSES",
             format!("[\"{address}\"]"),
         ),
         (
-            "IGGY_GEO_PEERS_1_LINK_USERNAME",
+            "IGGY_GEO_RECOVER_LINKS_0_LINK_USERNAME",
             DEFAULT_ROOT_USERNAME.to_owned(),
         ),
         (
-            "IGGY_GEO_PEERS_1_LINK_PASSWORD",
+            "IGGY_GEO_RECOVER_LINKS_0_LINK_PASSWORD",
             DEFAULT_ROOT_PASSWORD.to_owned(),
         ),
     ]

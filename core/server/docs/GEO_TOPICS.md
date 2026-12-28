@@ -2125,7 +2125,8 @@ For each partition of each `geo_link` topic that the lost cluster held:
   ends highest. A recorded peer that the rebuilt cluster has no link settings for gives no
   answer. It names the partition by the lost cluster, its stream and topic ids and the revision
   that created the topic, not by its names, so the shadow of an earlier topic of the same name
-  never gives a tail. Of two that end at the same offset it takes the first in `[[geo.peers]]`.
+  never gives a tail. Of two that end at the same offset it takes the first in `[[geo.peers]]`,
+  then in `[[geo.recover_links]]`.
   A shadow serves the origin's own batches, so the tail comes back byte for byte, at the
   origin's offsets and with its timestamps and producers. A peer that answers without a shadow,
   or with one that ends at the segments' end, holds nothing more. The recovery takes the whole
@@ -2148,17 +2149,23 @@ For each partition of each `geo_link` topic that the lost cluster held:
   as at the first question and reports the loss with that answer. A peer that gives no answer
   now, whose loss the first question accepted already, keeps its first answer in the report, which
   tells where its shadow ends. The recovery stores its record, restores the topics and claims the
-  bucket after the second round, so a second round that takes longer than 7 minutes stops the
-  attempt too, as soon as its time is up. The second round asks 16 partitions at once, and all the
-  peers of each at once. The first question of the round to a peer goes alone and the others wait
-  for its outcome, and once a peer gives no answer in the round, it asks that peer no more about
-  the partitions that it gave no answer for at the first question.
-- **A read of a shadow tells only what it committed.** The primary of the shadow partition names
-  the partition as unsettled while it holds a batch of messages that it prepared and did not commit
-  yet, or one that waits for room in its pipeline, or while it has not applied what its group
-  committed before it took over. A node whose copy of the partition is not built yet does not name
-  it at all. The other operations that the primary prepares, such as the stores of consumer
-  offsets, hold nothing back. The end of a read at a node that did not name the shadow settled is
+  bucket after the second round, renewing each peer's fence through the restore and across any
+  retry that resumes an already-won record. Once a peer whose shadows were asked about sees the
+  recovery record in the lost cluster's bucket, its bucket catch-up for that cluster stays
+  stopped until the bucket changes hands. A second round that takes longer than 7 minutes stops
+  the attempt too, as soon as its time is up. The second round asks 16 partitions at once, and
+  all the peers of each at once. The first question of the round to a peer goes alone and the
+  others wait for its outcome, and once a peer's link fails in the round, the recovery asks that
+  peer no more in that round while partition-local refusals keep asking the rest.
+- **A read of a shadow tells only what it committed.** Only a settled acting primary of the
+  shadow partition names the partition as settled. It names the partition as unsettled while it
+  holds a batch of messages that it prepared and did not commit yet, one parked or waiting for
+  its pipeline, a view change or state transfer, or operations that its group committed before
+  it took over and that it has not applied yet. Backups, replicas in view change or recovery,
+  and nodes that store no copy also name it as unsettled, so a failover or voter move before
+  the follow-up read cannot mistake them for settled. A node whose stored copy of the partition
+  is not built yet does not name it at all. The other operations that the primary prepares,
+  such as the stores of consumer offsets, hold nothing back. The end of a read at a node that did not name the shadow settled is
   only where the shadow ends at least: such batches can commit past it, until they commit or its
   group drops them, as when its backups answer heartbeats and withhold their acknowledgements. The
   recovery waits meanwhile as for a peer it cannot reach, so unless `recover_accept_link_loss` is
@@ -2173,10 +2180,10 @@ For each partition of each `geo_link` topic that the lost cluster held:
 - **The origin and its peers need 0.10.1-edge.19 on replica wire revision 29 or later** before
   the origin loses its disks. Earlier development builds of 0.10.1-edge.19 report revision 26
   and lack these safeguards, so check both values with `iggy-server --build-identity`. Peers on
-  0.10.1-edge.16 or earlier name a shadow whose primary holds batches it did not commit as
-  settled, and do not stop taking the lost cluster's segments from its bucket once asked, so a
-  recovery can restart a partition below what their shadows hold. An origin on such a build
-  records no peer that pulls its topics either, see
+  0.10.1-edge.17 (revision 27) or earlier name a shadow whose primary holds batches it did not
+  commit as settled, and do not stop taking the lost cluster's segments from its bucket once
+  asked, so a recovery can restart a partition below what their shadows hold. An origin on such
+  a build records no peer that pulls its topics either, see
   [Upgrade from replica wire revision 27 to 29](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
@@ -2290,8 +2297,9 @@ one starts from the position its peers hold.
    first, whatever its own configuration says. The partitions then serve their messages and
    take new sends after the cutover.
 6. Read the report, `<prefix>/meta/recovery/<cluster_uid>/report.json`.
-7. Remove `recover_cluster_uid` from replica 0. It does nothing once the bucket names the
-   rebuilt cluster.
+7. Remove `recover_cluster_uid` and any `[[geo.recover_links]]` entries from replica 0. Once the
+   bucket names the rebuilt cluster, replica 0 closes its recovery-only links and stops resolving
+   their host names; removing the entries keeps them from running on a future recovery.
 8. On every node of each peer that pulls this cluster's `geo_link` topics over a link and does
    not read its bucket, name the rebuilt cluster in that peer's `[[geo.peers]]` entry for this
    origin, and restart the node:
