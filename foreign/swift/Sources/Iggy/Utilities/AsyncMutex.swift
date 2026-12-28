@@ -36,6 +36,10 @@ final class AsyncMutex: Sendable {
     /// Waits for the lock. A caller cancelled while it waits leaves the queue
     /// with `CancellationError` and does not hold the lock.
     func lock() async throws {
+        try Task.checkCancellation()
+        if tryLock() {
+            return
+        }
         _ = try await wait(deadline: nil)
     }
 

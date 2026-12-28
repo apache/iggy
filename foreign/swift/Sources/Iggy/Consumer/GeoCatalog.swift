@@ -23,7 +23,16 @@ protocol GeoLogConsumer: Sendable {
     func commit(_ checkpoint: Checkpoint) async throws
     func mark(_ checkpoint: Checkpoint) async throws
     func seek(partitionID: UInt32, to start: PollingStrategy) async throws
+    func stopWaitingForShutdown() async
+    func shutdown(deadline: ContinuousClock.Instant) async
     func shutdown() async
+}
+
+extension GeoLogConsumer {
+    func stopWaitingForShutdown() async {}
+    func shutdown(deadline: ContinuousClock.Instant) async {
+        await shutdown()
+    }
 }
 
 extension IggyConsumer: GeoLogConsumer {}

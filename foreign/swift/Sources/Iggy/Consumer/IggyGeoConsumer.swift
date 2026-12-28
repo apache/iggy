@@ -258,8 +258,10 @@ public actor IggyGeoConsumer: AsyncSequence {
     }
 
     /// Shuts down the consumer of each topic, as ``IggyConsumer/shutdown()``
-    /// does, also of the shadow topics that still join or leave. Every caller
-    /// waits for the same shutdown. Failures are logged.
+    /// does, also of the shadow topics that still join or leave. Waits for an
+    /// in-flight ``next()`` hand-over and log consumer drains within a shared
+    /// ``ConsumerConfiguration/offsetDrainTimeout`` bound. Every caller waits
+    /// for the same shutdown. Failures are logged.
     public func shutdown() async {
         if let shutdownTask {
             await shutdownTask.value
@@ -279,6 +281,16 @@ public actor IggyGeoConsumer: AsyncSequence {
         }
         discovery?.cancel()
         let deadline = ContinuousClock.now + offsetDrainTimeout
+        // Interrupt any log reader waiting for sign-in or ownership retries
+        // inside an in-flight `next()` -> `takeHeld()` without shutting down
+        // the log consumer before a ready hand-over completes.
+        var openBeforeWait = logs
+        if let lastHanded, lastHanded.isDropped {
+            openBeforeWait.append(lastHanded)
+        }
+        for log in openBeforeWait {
+            await log.consumer.stopWaitingForShutdown()
+        }
         let locked = (try? await reading.lock(deadline: deadline)) == true
         var open = logs
         if let lastHanded, lastHanded.isDropped {
@@ -293,7 +305,7 @@ public actor IggyGeoConsumer: AsyncSequence {
             log.demand?.cancel()
             log.resume?.yield()
             let consumer = log.consumer
-            track { await consumer.shutdown() }
+            track { await consumer.shutdown(deadline: deadline) }
         }
         while let task = work.values.first {
             await task.value

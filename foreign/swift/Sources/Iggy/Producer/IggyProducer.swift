@@ -365,11 +365,23 @@ actor ProducerCore: ProducerCoreBackend {
         // Clamped so a `UInt32` length cannot trap where `Int` is 32 bits.
         let chunkLength = directOptions.batchLength == 0 ? Self.maxBatchLength : min(Int(clamping: directOptions.batchLength), Self.maxBatchLength)
         let requestBudget = Self.requestBudget(streamID: streamID, topicID: topicID)
+        let firstEnd = Self.chunkEnd(messages, from: 0, length: chunkLength, budget: requestBudget)
+        if firstEnd == messages.count {
+            do {
+                let response = try await trySend(streamID: streamID, topicID: topicID, partitioning: resolved, messages: &messages, lineage: lineage)
+                if directOptions.lingerTime > .zero {
+                    await markSent()
+                }
+                return response
+            } catch {
+                throw Self.failure(error, failed: messages, committed: [], streamID: streamID, topicID: topicID)
+            }
+        }
         var confirmations: [SendConfirmation] = []
         confirmations.reserveCapacity((messages.count - 1) / chunkLength + 1)
         var index = 0
         while index < messages.count {
-            let end = Self.chunkEnd(messages, from: index, length: chunkLength, budget: requestBudget)
+            let end = index == 0 ? firstEnd : Self.chunkEnd(messages, from: index, length: chunkLength, budget: requestBudget)
             var chunk = Array(messages[index..<end])
             do {
                 let response = try await trySend(streamID: streamID, topicID: topicID, partitioning: resolved, messages: &chunk, lineage: lineage)

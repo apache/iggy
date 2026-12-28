@@ -97,8 +97,10 @@ One client can serve many tasks. While the server holds a deferred poll or fetch
 With automatic reconnection disabled, a closed data connection stays closed until the next `connect()`. Calling `disconnect()` cancels outstanding polls and fetches and closes the connections until the next `connect()`. Calling `shutdown()` closes the client for good.
 
 A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
-A logout is the exception. The server can end the session before it answers. So the client
-closes the connection, and the next request binds the session again or signs in. If the server
+A logout is the exception. Once a logout frame may have been written, the server may already have
+ended the session before answering, so a failed logout withdraws automatic sign-in and resets the
+session locally: the next request fails with `disconnected` or `unauthenticated` and never signs
+back in automatically. If the server
 goes silent, the client closes the connection, and the next request dials again. A deferred poll
 or fetch that lost its connection, also to an eviction, goes again with the rest of its wait.
 One that reads from `.next` and every request with `.onRead` fail instead.
@@ -317,8 +319,7 @@ place until a resolution, an abandon, or a new session takes it.
 
 If a timeout or an outage leaves the client disconnected, the next call or heartbeat
 reconnects it. The reconnect needs credentials to sign in with. It signs in as the caller
-last signed in. Before the caller signs in, it uses the configured `autoLogin`. After
-`logout()`, the client does not sign in by itself. Only the next `login`, or the first
+last signed in. Before the caller signs in, it uses the configured `autoLogin`. After `logout()` (including a failed logout whose frame may have been written), the client signs out locally and does not sign in by itself. Only the next `login`, or the first
 `connect()` after `disconnect()`, ends this. In a cluster, the client signs in, reads the
 roster, and moves to the leader. If a node answers that it is not the primary, the client
 moves to the next node.

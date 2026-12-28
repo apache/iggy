@@ -39,6 +39,13 @@ import NIOCore
 /// request waits for the new one.
 actor ClientCore {
     typealias ExchangeReply = (body: [UInt8], commit: UInt64, version: ProtocolVersion)
+    typealias ExchangeBufferReply = (body: ByteBuffer, commit: UInt64, version: ProtocolVersion)
+
+    @inline(__always)
+    static func copyBytes(_ buffer: ByteBuffer) -> [UInt8] {
+        guard buffer.readableBytes > 0 else { return [] }
+        return buffer.getBytes(at: buffer.readerIndex, length: buffer.readableBytes) ?? []
+    }
 
     /// Backoff before replaying a request the server answered with an explicit
     /// transient frame. The reply arrives promptly, so a short pause keeps the
@@ -146,6 +153,9 @@ actor ClientCore {
     /// unknown. Each of those blocks its lane until the caller resolves or
     /// abandons it.
     nonisolated let retainedWrites: RetainedWrites
+    /// Bounded pool of reusable send frame buffers to avoid repeated large
+    /// allocations and page faults on batches above the malloc mmap threshold.
+    nonisolated let sendBufferPool = SendBufferPool()
 
     init(configuration: ClientConfiguration, connector: any IggyConnector, logger: Logger) {
         self.configuration = configuration
@@ -243,22 +253,31 @@ actor ClientCore {
     ) async throws -> ExchangeReply {
         let lineage = captured ?? lineage
         let deadline = requestDeadline(within: limit)
-        guard let lane = RetainedWrites.lane(of: code, partition: partition) else {
-            return try await exchangeInLane(
-                code: code, payload: payload, context: context, deadline: deadline, lineage: lineage, admission: .none,
+        let reply: ExchangeBufferReply
+        if let lane = RetainedWrites.lane(of: code, partition: partition) {
+            reply = try await exchangeAdmitted(code: code, body: .encoded(payload), context: context, deadline: deadline, lineage: lineage, lane: lane)
+        } else {
+            reply = try await exchangeInLane(
+                code: code, encoded: .bytes(payload), context: context, deadline: deadline, lineage: lineage, admission: .none,
                 mayHaveWritten: mayHaveWritten)
         }
-        return try await exchangeAdmitted(code: code, body: .encoded(payload), context: context, deadline: deadline, lineage: lineage, lane: lane)
+        return (body: Self.copyBytes(reply.body), commit: reply.commit, version: reply.version)
     }
 
     /// A write of `lane` that the call started under `lineage`, as
     /// ``exchange(code:payload:context:deadline:lineage:lane:)`` sends it.
-    /// A ``WriteBody/deferred(size:encode:)`` body is encoded only once the
-    /// lane admits the write and its place among the pending writes is
-    /// reserved, and outside the actor.
+    /// A ``WriteBody/deferred(size:encode:)`` or ``WriteBody/preframed(size:beforeWrite:encode:)``
+    /// body is encoded only once the lane admits the write and its place among
+    /// the pending writes is reserved, and outside the actor.
     nonisolated func exchangeWrite(
         code: UInt32, body: WriteBody, context: PartitionContext, deadline limit: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
     ) async throws -> [UInt8] {
+        Self.copyBytes(try await exchangeWriteBuffer(code: code, body: body, context: context, deadline: limit, lineage: lineage, lane: lane))
+    }
+
+    nonisolated func exchangeWriteBuffer(
+        code: UInt32, body: WriteBody, context: PartitionContext, deadline limit: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
+    ) async throws -> ByteBuffer {
         try await exchangeAdmitted(code: code, body: body, context: context, deadline: requestDeadline(within: limit), lineage: lineage, lane: lane).body
     }
 
@@ -267,20 +286,20 @@ actor ClientCore {
     /// its lane refuses, or that waits, costs no encoding.
     private nonisolated func exchangeAdmitted(
         code: UInt32, body: WriteBody, context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
-    ) async throws -> ExchangeReply {
+    ) async throws -> ExchangeBufferReply {
         try await checkCallGoesOn(lineage, code: code)
         try await retainedWrites.enter(lane, deadline: deadline)
         defer { retainedWrites.leave(lane) }
         let reservation = try await retainedWrites.reserve(bytes: VSRFrame.headerSize + body.size, deadline: deadline)
-        let payload: [UInt8]
+        let encoded: EncodedPayload
         do {
-            payload = try body.bytes()
+            encoded = try body.preparePayload()
         } catch {
             retainedWrites.free(reservation)
             throw error
         }
         return try await exchangeInLane(
-            code: code, payload: payload, context: context, deadline: deadline, lineage: lineage, admission: .write(lane, reservation),
+            code: code, encoded: encoded, context: context, deadline: deadline, lineage: lineage, admission: .write(lane, reservation),
             beforeWrite: body.beforeWrite)
     }
 
@@ -304,7 +323,8 @@ actor ClientCore {
                 try await pollRouter.resolveSend(write, route: route, deadline: deadline, lineage: lineage, coordinator: self)
             } else {
                 _ = try await exchangeInLane(
-                    code: write.code, payload: write.payload, context: write.context, deadline: deadline, lineage: lineage, admission: .resolution(write))
+                    code: write.code, encoded: .bytes(write.payload), context: write.context, deadline: deadline, lineage: lineage,
+                    admission: .resolution(write))
             }
         } catch let error as IggyError {
             switch error.code {
@@ -374,9 +394,9 @@ actor ClientCore {
     /// kept with its frame and its place before its lane takes the next
     /// write, as in the Rust SDK. Any other write gives its place back.
     private func exchangeInLane(
-        code: UInt32, payload: [UInt8], context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, admission: Admission,
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, admission: Admission,
         beforeWrite: PreWriteFence? = nil, mayHaveWritten: NIOLockedValueBox<Bool>? = nil
-    ) async throws -> ExchangeReply {
+    ) async throws -> ExchangeBufferReply {
         var outcome = RetryOutcome(beforeWrite: beforeWrite)
         var backoff = PollRouter.Backoff()
         let reads = context == .empty && ConsensusOperation.forCode(code) == .nonReplicated
@@ -390,10 +410,14 @@ actor ClientCore {
         do {
             try checkCallGoesOn(lineage, code: code)
             let reply = try await exchangeLoop(
-                code: code, payload: payload, context: context, lineage: lineage, deadline: deadline, request: &request, failedEpoch: &failedEpoch,
+                code: code, encoded: encoded, context: context, lineage: lineage, deadline: deadline, request: &request, failedEpoch: &failedEpoch,
                 outcome: &outcome, backoff: &backoff, mayHaveWritten: mayHaveWritten)
             if case .write(_, let reservation) = admission {
                 retainedWrites.free(reservation)
+            }
+            if case .preframed = encoded, let buffer = request?.buffer {
+                request = nil
+                sendBufferPool.release(buffer)
             }
             return reply
         } catch {
@@ -453,17 +477,17 @@ actor ClientCore {
 
     /// Sends a request, and reconnects and replays it while the deadline lasts.
     private func exchangeLoop(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
         request: inout VSRFrame.EncodedRequest?, failedEpoch: inout UInt64, outcome: inout RetryOutcome, backoff: inout PollRouter.Backoff,
         mayHaveWritten: NIOLockedValueBox<Bool>? = nil
-    ) async throws -> ExchangeReply {
+    ) async throws -> ExchangeBufferReply {
         // As in the Rust SDK, every lost connection is reconnected until the
         // deadline, so a write whose outcome is unknown keeps going under its
         // own session and request id.
         while true {
             do {
                 return try await sendRaw(
-                    code: code, payload: payload, context: context, lineage: lineage, deadline: deadline, request: &request, epoch: &failedEpoch,
+                    code: code, encoded: encoded, context: context, lineage: lineage, deadline: deadline, request: &request, epoch: &failedEpoch,
                     outcome: &outcome, mayHaveWritten: mayHaveWritten)
             } catch let error as IggyError {
                 // A cancelled caller cannot use a new connection: every exchange
@@ -565,6 +589,9 @@ actor ClientCore {
                     // stamped, and the server answers it from its reply cache if
                     // it committed.
                 } else if replay {
+                    if let frame = request {
+                        encoded.recycle(frame.buffer)
+                    }
                     request = nil
                 } else {
                     logger.warning("Reconnected under a new session, but the outcome of command \(code) is unknown: replaying it could apply it twice")
@@ -581,6 +608,12 @@ actor ClientCore {
     func exchangeOnce(
         code: UInt32, payload: [UInt8], context: PartitionContext, deadline limit: ContinuousClock.Instant? = nil, lineage captured: UInt64? = nil
     ) async throws -> [UInt8] {
+        Self.copyBytes(try await exchangeOnceBuffer(code: code, payload: payload, context: context, deadline: limit, lineage: captured))
+    }
+
+    func exchangeOnceBuffer(
+        code: UInt32, payload: [UInt8], context: PartitionContext, deadline limit: ContinuousClock.Instant? = nil, lineage captured: UInt64? = nil
+    ) async throws -> ByteBuffer {
         if state == .shutdown { throw IggyError(.clientShutdown) }
         if let refusal = lineageRefusal(captured ?? lineage, code: code) { throw refusal }
         if disconnectedByCaller { throw IggyError(.notConnected) }
@@ -589,7 +622,7 @@ actor ClientCore {
         var outcome = RetryOutcome()
         let now = ContinuousClock.now
         let attempted = try await attempt(
-            code: code, payload: payload, context: context, lineage: captured ?? lineage, request: &request, epoch: &epoch, outcome: &outcome,
+            code: code, encoded: .bytes(payload), context: context, lineage: captured ?? lineage, request: &request, epoch: &epoch, outcome: &outcome,
             transientDeadline: now, readDeadline: requestDeadline(within: limit), replaysUncommitted: false)
         switch attempted {
         case .success(let reply):
@@ -599,6 +632,20 @@ actor ClientCore {
             try Task.checkCancellation()
             throw Self.graded(error)
         }
+    }
+
+    func exchangeBuffer(
+        code: UInt32, payload: [UInt8], context: PartitionContext = .empty, deadline limit: ContinuousClock.Instant? = nil,
+        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil
+    ) async throws -> ByteBuffer {
+        let lineage = captured ?? lineage
+        let deadline = requestDeadline(within: limit)
+        if let lane = RetainedWrites.lane(of: code, partition: partition) {
+            return try await exchangeAdmitted(code: code, body: .encoded(payload), context: context, deadline: deadline, lineage: lineage, lane: lane).body
+        }
+        return try await exchangeInLane(
+            code: code, encoded: .bytes(payload), context: context, deadline: deadline, lineage: lineage, admission: .none
+        ).body
     }
 
     private nonisolated func requestDeadline(within limit: ContinuousClock.Instant?) -> ContinuousClock.Instant {
@@ -639,6 +686,10 @@ actor ClientCore {
     /// `exchangeLock` while still keeping teardown from closing the socket
     /// under an active write. Every non-nil return must pair with
     /// ``endCoordinatorReuseWrite()``.
+    var isCoordinatorReuseDraining: Bool {
+        coordinatorReuseDraining
+    }
+
     func beginCoordinatorReuseWrite(
         for identity: Responses.SessionIdentity, at endpoint: String, socket: SocketAddress? = nil
     ) -> (connection: any IggyConnection, epoch: UInt64)? {
@@ -650,6 +701,17 @@ actor ClientCore {
         }
         coordinatorReuseWrites += 1
         return signedIn
+    }
+
+    func reacquireCoordinatorReuseWrite(for identity: Responses.SessionIdentity, epoch: UInt64) -> Bool {
+        guard !coordinatorReuseDraining,
+            connectionEpoch == epoch,
+            signedInConnection(for: identity) != nil
+        else {
+            return false
+        }
+        coordinatorReuseWrites += 1
+        return true
     }
 
     func endCoordinatorReuseWrite() {
@@ -729,6 +791,12 @@ actor ClientCore {
     func stampRequest(
         code: UInt32, payload: [UInt8], context: PartitionContext, for identity: Responses.SessionIdentity, lineage captured: UInt64
     ) throws -> VSRFrame.EncodedRequest {
+        try stampRequest(code: code, encoded: .bytes(payload), context: context, for: identity, lineage: captured)
+    }
+
+    func stampRequest(
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, for identity: Responses.SessionIdentity, lineage captured: UInt64
+    ) throws -> VSRFrame.EncodedRequest {
         guard isBound(to: identity) else {
             throw IggyError(.transientNotAccepted, context: "the route belongs to a replaced session")
         }
@@ -738,7 +806,22 @@ actor ClientCore {
         if let refusal = lineageRefusal(captured, code: code) {
             throw refusal
         }
-        return try stamp(code: code, payload: payload, context: context)
+        return try stamp(code: code, encoded: encoded, context: context)
+    }
+
+    func stampFrameBuffer(
+        code: UInt32, frame: ByteBuffer, context: PartitionContext, for identity: Responses.SessionIdentity, lineage captured: UInt64
+    ) throws -> VSRFrame.EncodedRequest {
+        guard isBound(to: identity) else {
+            throw IggyError(.transientNotAccepted, context: "the route belongs to a replaced session")
+        }
+        guard identity.metadataWatermark >= metadataWatermark else {
+            throw IggyError(.transientNotAccepted, context: "the route predates metadata commit \(metadataWatermark)")
+        }
+        if let refusal = lineageRefusal(captured, code: code) {
+            throw refusal
+        }
+        return try VSRFrame.stampFrame(session: &session, code: code, frame: frame, partitionContext: sentContext(context, code: code, payload: nil))
     }
 
     /// The context of a read without a partition context, as `read_context`
@@ -748,8 +831,21 @@ actor ClientCore {
         PartitionContext(incarnation: 0, ownerGeneration: 0, metadataOp: watermark)
     }
 
-    private func stamp(code: UInt32, payload: [UInt8], context: PartitionContext) throws -> VSRFrame.EncodedRequest {
-        try VSRFrame.encodeRequest(session: &session, code: code, payload: payload, partitionContext: sentContext(context, code: code, payload: payload))
+    private func stamp(code: UInt32, encoded: EncodedPayload, context: PartitionContext) throws -> VSRFrame.EncodedRequest {
+        switch encoded {
+        case .bytes(let payload):
+            return try VSRFrame.encodeRequest(
+                session: &session, code: code, payload: payload, partitionContext: sentContext(context, code: code, payload: payload))
+        case .preframed(let slot):
+            let frame = try slot.take()
+            do {
+                return try VSRFrame.stampFrame(
+                    session: &session, code: code, frame: frame, partitionContext: sentContext(context, code: code, payload: nil))
+            } catch {
+                slot.put(frame)
+                throw error
+            }
+        }
     }
 
     /// The context that `code` goes out with. The server binds a group offset
@@ -762,12 +858,12 @@ actor ClientCore {
     ///
     /// A fetch names only the watermark, read at each stamp, so every attempt
     /// names the commits the session saw before it.
-    private func sentContext(_ context: PartitionContext, code: UInt32, payload: [UInt8]) -> PartitionContext {
+    private func sentContext(_ context: PartitionContext, code: UInt32, payload: [UInt8]?) -> PartitionContext {
         if code == CommandCode.fetchMessages.rawValue {
             return Self.readContext(metadataWatermark)
         }
         let writesOffset = code == CommandCode.storeConsumerOffset.rawValue || code == CommandCode.deleteConsumerOffset.rawValue
-        guard writesOffset, context.ownerGeneration == 0,
+        guard writesOffset, context.ownerGeneration == 0, let payload,
             (try? RawRequest.consumerTarget(payload))?.consumerKind == Consumer.Kind.consumerGroup.rawValue
         else {
             return context
@@ -960,10 +1056,10 @@ actor ClientCore {
     /// across every same-connection replay and every leader failover. `epoch`
     /// reports the connection the last attempt ran on.
     private func sendRaw(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
         request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64, outcome: inout RetryOutcome,
         mayHaveWritten: NIOLockedValueBox<Bool>? = nil
-    ) async throws -> ExchangeReply {
+    ) async throws -> ExchangeBufferReply {
         switch state {
         case .shutdown:
             throw IggyError(.clientShutdown)
@@ -985,12 +1081,16 @@ actor ClientCore {
             }
             let transientDeadline = isLogin ? deadline : min(deadline, clock.now + Self.transientFailoverCheckInterval)
             let attempted = try await attempt(
-                code: code, payload: payload, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
+                code: code, encoded: encoded, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
                 transientDeadline: transientDeadline,
                 readDeadline: deadline, replaysUncommitted: true, refused: refused, mayHaveWritten: mayHaveWritten)
             switch attempted {
             case .success(let reply):
-                refreshCredentials(afterCommitting: code, payload: payload)
+                if (code == CommandCode.changePassword.rawValue || code == CommandCode.updateResource.rawValue),
+                    case .bytes(let payload) = encoded
+                {
+                    refreshCredentials(afterCommitting: code, payload: payload)
+                }
                 refreshTopicDiscovery(afterChanging: code)
                 return reply
             case .failure(let failure):
@@ -1046,6 +1146,9 @@ actor ClientCore {
                 } else {
                     // A queued caller may have spent a later id during failover.
                     // Only a request proved unaccepted can be stamped afresh.
+                    if let frame = request {
+                        encoded.recycle(frame.buffer)
+                    }
                     request = nil
                 }
                 if !step.moved {
@@ -1153,10 +1256,10 @@ actor ClientCore {
     /// request that waits for the lock until `readDeadline` is refused as not
     /// accepted.
     private func attempt(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool,
         refused: IggyError? = nil, mayHaveWritten: NIOLockedValueBox<Bool>? = nil
-    ) async throws -> Result<ExchangeReply, IggyError> {
+    ) async throws -> Result<ExchangeBufferReply, IggyError> {
         guard try await exchangeLock.lock(deadline: readDeadline) else {
             // Nothing went out, so the last refusal of the request still holds.
             return .failure(
@@ -1165,7 +1268,7 @@ actor ClientCore {
         }
         defer { exchangeLock.unlock() }
         return try await exchangeLocked(
-            code: code, payload: payload, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
+            code: code, encoded: encoded, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
             transientDeadline: transientDeadline, readDeadline: readDeadline, replaysUncommitted: replaysUncommitted,
             mayHaveWritten: mayHaveWritten)
     }
@@ -1179,10 +1282,10 @@ actor ClientCore {
     /// out after `lineage`. A request marked with `needsRestamp` gets new ids
     /// and keeps its encoded body.
     private func exchangeLocked(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool,
         mayHaveWritten: NIOLockedValueBox<Bool>? = nil
-    ) async throws -> Result<ExchangeReply, IggyError> {
+    ) async throws -> Result<ExchangeBufferReply, IggyError> {
         if let refusal = lineageRefusal(lineage, code: code) {
             return .failure(refusal)
         }
@@ -1195,6 +1298,7 @@ actor ClientCore {
                 return .failure(Self.sessionEnded(frame, code: code))
             }
             // The request provably never committed, so it goes again as a new one.
+            encoded.recycle(frame.buffer)
             request = nil
         }
         let stamped: VSRFrame.EncodedRequest
@@ -1205,7 +1309,7 @@ actor ClientCore {
             if let request {
                 stamped = request
             } else {
-                stamped = try stamp(code: code, payload: payload, context: context)
+                stamped = try stamp(code: code, encoded: encoded, context: context)
                 request = stamped
             }
         } catch let error as IggyError {
@@ -1235,7 +1339,9 @@ actor ClientCore {
             let raw: RawFrame
             let version = negotiatedProtocol
             do {
-                raw = try await connection.exchange(stamped.bytes, timeout: remaining, cancellation: nil, beforeWrite: outcome.preWriteFence)
+                raw = try await connection.exchange(
+                    stamped.buffer, requestID: stamped.requestID, hasSession: stamped.session != 0,
+                    isLogout: stamped.operation == .logout, timeout: remaining, cancellation: nil, beforeWrite: outcome.preWriteFence)
             } catch is CancelledBeforeWriteError {
                 throw CancellationError()
             } catch let refusal as PreWriteRefusalError {
@@ -1264,23 +1370,28 @@ actor ClientCore {
                 mayHaveWritten?.withLockedValue { $0 = true }
                 return .failure(IggyError(.disconnected, context: "\(error)"))
             }
-            let header = raw.header[...]
-            observeMetadataReply(header)
+            let frameBuf = raw.buffer
+            observeMetadataReply(frameBuf)
             do {
-                let body = try VSRFrame.decodeReply(header: header, body: raw.body[...])
+                let body = try VSRFrame.decodeReply(raw)
                 mayHaveWritten?.withLockedValue { $0 = true }
                 if outcome.isUncertain && stamped.operation != .nonReplicated && stamped.operation != .register && stamped.operation != .logout
-                    && !VSRFrame.hasCommittedResult(header)
+                    && !VSRFrame.hasCommittedResult(frameBuf)
                 {
                     throw IggyError(.transientNotCommitted, context: "the reply does not prove the earlier attempt committed")
                 }
-                return .success((body: Array(body), commit: VSRFrame.readReplyCommit(header) ?? 0, version: version))
+                return .success((body: body, commit: VSRFrame.readReplyCommit(frameBuf) ?? 0, version: version))
             } catch let answer as IggyError {
-                let evicted = VSRFrame.peekCommand(header) == .eviction
-                if evicted || !CommitErrorScope.request.provesNothingStored(answer.code) {
+                let evicted = VSRFrame.peekCommand(frameBuf) == .eviction
+                let decodedRefusal = !evicted && VSRFrame.peekCommand(frameBuf) == .reply && VSRFrame.readReplyStatus(frameBuf) == answer.rawCode
+                if stamped.operation == .logout {
+                    if !decodedRefusal {
+                        mayHaveWritten?.withLockedValue { $0 = true }
+                    }
+                } else if evicted || !CommitErrorScope.request.provesNothingStored(answer.code) {
                     mayHaveWritten?.withLockedValue { $0 = true }
                 }
-                if evicted, stamped.operation == .register, let eviction = VSRFrame.readEviction(header),
+                if evicted, stamped.operation == .register, let eviction = VSRFrame.readEviction(frameBuf),
                     eviction.error.code == .unauthenticated, eviction.reason != .userInactive
                 {
                     // Session-level eviction (such as SessionError on a lagging
@@ -1307,7 +1418,7 @@ actor ClientCore {
                     || answer.code == .freeSpaceReserveReached
                 // Once one attempt left the outcome unknown, a later refusal
                 // of the same request no longer proves it never committed.
-                let error = outcome.observe(answer, committed: VSRFrame.hasCommittedResult(header))
+                let error = outcome.observe(answer, committed: VSRFrame.hasCommittedResult(frameBuf))
                 refusal = error
                 logger.debug(
                     "The server refused the request",
@@ -1315,7 +1426,7 @@ actor ClientCore {
                         "code": "\(code)", "request_id": "\(stamped.requestID)", "error": "\(answer)", "server_address": "\(currentAddress)",
                         "metadata_watermark": "\(metadataWatermark)",
                     ])
-                if answer.code == .notPrimary, !VSRFrame.hasCommittedResult(header) {
+                if answer.code == .notPrimary, !VSRFrame.hasCommittedResult(frameBuf) {
                     return .failure(answer)
                 }
                 switch error.code {
@@ -1363,9 +1474,9 @@ actor ClientCore {
     /// `observe_metadata_reply` in the Rust SDK. A read reply names the commit
     /// of the node that answered it, which only a changed group assignment
     /// takes, in ``applyGroupSync(_:member:scope:commit:)``.
-    private func observeMetadataReply(_ header: ArraySlice<UInt8>) {
-        guard VSRFrame.peekCommand(header) == .reply, let operation = VSRFrame.readReplyOperation(header),
-            operation != .nonReplicated, !operation.isPartition, let commit = VSRFrame.readReplyCommit(header)
+    private func observeMetadataReply(_ buffer: ByteBuffer) {
+        guard VSRFrame.peekCommand(buffer) == .reply, let operation = VSRFrame.readReplyOperation(buffer),
+            operation != .nonReplicated, !operation.isPartition, let commit = VSRFrame.readReplyCommit(buffer)
         else {
             return
         }
@@ -2237,6 +2348,7 @@ actor ClientCore {
                         }
                     }
                 }
+                publish(.signedOut)
             }
             throw error
         }
@@ -2291,6 +2403,7 @@ actor ClientCore {
         session.reset()
         negotiatedProtocol = .minimum
         retainedWrites.releaseAll()
+        sendBufferPool.clear()
         endSessionScope()
     }
 

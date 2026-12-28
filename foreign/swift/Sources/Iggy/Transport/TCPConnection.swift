@@ -27,10 +27,30 @@ import NIOTLS
 /// retain the write.
 struct CancelledBeforeWriteError: Error {}
 
-/// One complete consensus frame as read off the wire.
+/// One complete consensus frame as read off the wire, backed by a zero-copy
+/// `ByteBuffer` slice of the network read buffer.
 struct RawFrame: Sendable {
-    let header: [UInt8]
-    let body: [UInt8]
+    let buffer: ByteBuffer
+
+    init(buffer: ByteBuffer) {
+        self.buffer = buffer
+    }
+
+    init(header: [UInt8], body: [UInt8]) {
+        var buf = ByteBufferAllocator().buffer(capacity: header.count + body.count)
+        buf.writeBytes(header)
+        buf.writeBytes(body)
+        self.buffer = buf
+    }
+
+    var header: [UInt8] {
+        buffer.getBytes(at: buffer.readerIndex, length: min(VSRFrame.headerSize, buffer.readableBytes)) ?? []
+    }
+
+    var body: [UInt8] {
+        let headerLen = min(VSRFrame.headerSize, buffer.readableBytes)
+        return buffer.getBytes(at: buffer.readerIndex + headerLen, length: buffer.readableBytes - headerLen) ?? []
+    }
 }
 
 /// Checked on the connection's event loop right before a frame is written.
@@ -85,6 +105,10 @@ protocol IggyConnection: AnyObject, Sendable {
     /// peer went silent, see ``ExchangeHandler``.
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame
+    func exchange(
+        _ frame: ByteBuffer, requestID: UInt64, hasSession: Bool, isLogout: Bool, timeout: Duration,
+        cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
+    ) async throws -> RawFrame
     /// Ends the deferred requests in flight as lost, because the session that
     /// they read for ended. The committing ones go on unless `committing` is
     /// set, as the server answers them once, and so do all other requests.
@@ -98,11 +122,23 @@ protocol IggyConnection: AnyObject, Sendable {
 
 /// The command 108 frame that cancels a deferred request.
 struct DeferredCancellation: Sendable {
-    let frame: [UInt8]
+    let frame: ByteBuffer
     /// A committing request answers its cancellation once: with
     /// `transientNotAccepted` when nothing was stored, or with its messages
     /// when its read committed first. Any other request is not answered.
     let isAnswered: Bool
+
+    init(frame: ByteBuffer, isAnswered: Bool) {
+        self.frame = frame
+        self.isAnswered = isAnswered
+    }
+
+    init(frame: [UInt8], isAnswered: Bool) {
+        var buf = ByteBufferAllocator().buffer(capacity: frame.count)
+        buf.writeBytes(frame)
+        self.frame = buf
+        self.isAnswered = isAnswered
+    }
 }
 
 extension IggyConnection {
@@ -113,6 +149,14 @@ extension IggyConnection {
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame {
         if let refusal = beforeWrite?() { throw PreWriteRefusalError(error: refusal) }
         return try await exchange(frame, timeout: timeout, cancellation: cancellation)
+    }
+
+    func exchange(
+        _ frame: ByteBuffer, requestID: UInt64, hasSession: Bool, isLogout: Bool, timeout: Duration,
+        cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
+    ) async throws -> RawFrame {
+        let bytes = frame.getBytes(at: frame.readerIndex, length: frame.readableBytes) ?? []
+        return try await exchange(bytes, timeout: timeout, cancellation: cancellation, beforeWrite: beforeWrite)
     }
 }
 
@@ -188,6 +232,8 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
 
         let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .channelOption(.tcpOption(.tcp_nodelay), value: noDelayValue)
+            .channelOption(.recvAllocator, value: AdaptiveRecvByteBufferAllocator(minimum: 2048, initial: 65536, maximum: 2 * 1024 * 1024))
+            .channelOption(.writeBufferWaterMark, value: ChannelOptions.Types.WriteBufferWaterMark(low: 512 * 1024, high: 2 * 1024 * 1024))
             .connectTimeout(.nanoseconds(timeout.nanosecondsClamped))
             .channelInitializer { channel in
                 let alreadyCancelled = dialState.withLockedValue { state -> Bool in
@@ -294,6 +340,19 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
     func exchange(
         _ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
     ) async throws -> RawFrame {
+        var buf = channel.allocator.buffer(capacity: frame.count)
+        buf.writeBytes(frame)
+        let id = VSRFrame.readRequestID(frame[...]) ?? 0
+        let hasSession = VSRFrame.readRequestSession(frame[...]).map { $0 != 0 } ?? false
+        let isLogout = VSRFrame.readRequestOperation(frame[...]) == .logout
+        return try await exchange(
+            buf, requestID: id, hasSession: hasSession, isLogout: isLogout, timeout: timeout, cancellation: cancellation, beforeWrite: beforeWrite)
+    }
+
+    func exchange(
+        _ frame: ByteBuffer, requestID: UInt64, hasSession: Bool, isLogout: Bool, timeout: Duration,
+        cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
+    ) async throws -> RawFrame {
         if Task.isCancelled {
             throw CancelledBeforeWriteError()
         }
@@ -303,7 +362,7 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
         // The place goes back once the frame is written, not when its caller
         // leaves: a frame cannot be taken back from the socket.
         try await Self.take(queuedWrites, until: deadline) { "\(Self.maxQueuedWrites) frames waited to be written for \(timeout)" }
-        let request = PendingRequest(frame, cancellation: cancellation)
+        let request = PendingRequest(id: requestID, hasSession: hasSession, isLogout: isLogout, cancellation: cancellation)
         let channel = self.channel
         let handler = self.handler
         let queuedWrites = self.queuedWrites
@@ -356,24 +415,39 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
 }
 
 /// Splits the byte stream into frames: a fixed 256-byte header whose size
-/// field says how many body bytes follow.
+/// field says how many body bytes follow. Caches the validated frame length
+/// across partial reads and pre-sizes the cumulation buffer once per frame so
+/// multi-MiB replies avoid repeated reallocations and copies.
 final class FrameDecoder: ByteToMessageDecoder {
     typealias InboundOut = RawFrame
 
+    private var expectedFrameSize = 0
+
     func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
-        guard let header = buffer.getBytes(at: buffer.readerIndex, length: VSRFrame.headerSize) else {
+        if expectedFrameSize == 0 {
+            guard buffer.readableBytes >= VSRFrame.headerSize else {
+                return .needMoreData
+            }
+            // Compared as `UInt32` so a hostile size never traps a 32-bit `Int`.
+            guard let size = buffer.getInteger(at: buffer.readerIndex + VSRFrame.ReplyOffset.size, endianness: .little, as: UInt32.self),
+                size >= UInt32(VSRFrame.headerSize), size <= UInt32(VSRFrame.maxFrameSize)
+            else {
+                throw IggyError(.invalidCommand, context: "reply declares an invalid frame size")
+            }
+            expectedFrameSize = Int(size)
+        }
+        if buffer.readableBytes < expectedFrameSize {
+            let needed = expectedFrameSize - buffer.readableBytes
+            if buffer.writableBytes < needed {
+                buffer.reserveCapacity(minimumWritableBytes: needed)
+            }
             return .needMoreData
         }
-        // Compared as `UInt32` so a hostile size never traps a 32-bit `Int`.
-        guard let size = VSRFrame.readSize(header[...]), size >= UInt32(VSRFrame.headerSize), size <= UInt32(VSRFrame.maxFrameSize) else {
-            throw IggyError(.invalidCommand, context: "reply declares an invalid frame size")
-        }
-        guard var frame = buffer.readSlice(length: Int(size)) else {
+        guard let slice = buffer.readSlice(length: expectedFrameSize) else {
             return .needMoreData
         }
-        frame.moveReaderIndex(forwardBy: VSRFrame.headerSize)
-        let body = frame.readBytes(length: frame.readableBytes) ?? []
-        context.fireChannelRead(wrapInboundOut(RawFrame(header: header, body: body)))
+        expectedFrameSize = 0
+        context.fireChannelRead(wrapInboundOut(RawFrame(buffer: slice)))
         return .continue
     }
 
@@ -399,6 +473,13 @@ final class PendingRequest: @unchecked Sendable {
     fileprivate var readsBefore: UInt64 = 0
     fileprivate var isCancelled = false
     fileprivate var isCancelledOnServer = false
+
+    init(id: UInt64, hasSession: Bool, isLogout: Bool, cancellation: DeferredCancellation?) {
+        self.id = id
+        self.hasSession = hasSession
+        self.isLogout = isLogout
+        self.cancellation = cancellation
+    }
 
     init(_ frame: [UInt8], cancellation: DeferredCancellation?) {
         id = VSRFrame.readRequestID(frame[...]) ?? 0
@@ -452,7 +533,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
     /// Writes a request and arms the deadline of its reply. `written` runs
     /// once the frame left for the socket, or once it never will.
     func send(
-        _ request: PendingRequest, _ frame: [UInt8], timeout: Duration, on channel: Channel, beforeWrite: PreWriteFence? = nil,
+        _ request: PendingRequest, _ frame: ByteBuffer, timeout: Duration, on channel: Channel, beforeWrite: PreWriteFence? = nil,
         replyTo caller: CheckedContinuation<RawFrame, Error>,
         written: @escaping @Sendable () -> Void
     ) {
@@ -565,11 +646,10 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
         }
     }
 
-    /// Writes `frame`. `written` runs once it left for the socket or failed to.
-    private func write(_ frame: [UInt8], on channel: Channel, then written: (@Sendable () -> Void)? = nil) {
-        var buffer = channel.allocator.buffer(capacity: frame.count)
-        buffer.writeBytes(frame)
-        channel.writeAndFlush(buffer).whenComplete { [self] result in
+    /// Writes `frame` directly without copying into a second `ByteBuffer`.
+    /// `written` runs once it left for the socket or failed to.
+    private func write(_ frame: ByteBuffer, on channel: Channel, then written: (@Sendable () -> Void)? = nil) {
+        channel.writeAndFlush(frame).whenComplete { [self] result in
             written?()
             if case .failure(let error) = result {
                 abort(with: IggyError(.disconnected, context: "write failed: \(error)"), on: channel)
@@ -638,10 +718,10 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let frame = unwrapInboundIn(data)
-        let header = frame.header[...]
-        switch VSRFrame.peekCommand(header) {
+        let buffer = frame.buffer
+        switch VSRFrame.peekCommand(buffer) {
         case .reply:
-            let requestID = VSRFrame.readReplyRequestID(header) ?? .max
+            let requestID = VSRFrame.readReplyRequestID(buffer) ?? .max
             if let request = waiting.removeValue(forKey: requestID) {
                 request.end(with: .success(frame))
             } else if requestID > highestRequestID {
@@ -650,7 +730,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
             }
         case .eviction:
             // The server attaches the connection to no session any more.
-            let eviction = VSRFrame.readEviction(header)
+            let eviction = VSRFrame.readEviction(buffer)
             let reason = eviction.map { "\($0.error)" } ?? "no reason"
             let error = IggyError(.disconnected, context: "the server evicted the connection: \(reason)")
             let detaches = eviction.map { $0.error.code == .unauthenticated || $0.error.code == .staleClient } ?? false

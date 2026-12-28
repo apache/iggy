@@ -806,4 +806,62 @@ struct ClientSessionTests {
         #expect(await client.state == .authenticated)
         #expect(await server.connectionCount == 1, "superseded auto sign-in closed the live socket and forced a second dial")
     }
+
+    /// A failed logout that withdraws sign-in while keeping the connection open
+    /// must publish `.signedOut` so subscribers and readers observe the sign-out.
+    @Test func failedLogoutWithOpenConnectionPublishesSignedOut() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let dropFirstLogout = Locked(true)
+        await server.respond { request in
+            if request.operation == .logout {
+                if dropFirstLogout.exchange(false) {
+                    return .close
+                }
+                // After reconnecting and resuming the session on an open socket,
+                // keep answering transiently until the logout deadline expires.
+                return .status(IggyErrorCode.transientNotAccepted.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeSessionClient(server, reconnection: true, maxRetries: nil, retryInterval: .milliseconds(10), requestTimeout: .milliseconds(150))
+        defer { Task { await client.shutdown() } }
+        let events = Locked<[DiagnosticEvent]>([])
+        let collector = Task {
+            for await event in await client.events {
+                events.withLock { $0.append(event) }
+            }
+        }
+        defer { collector.cancel() }
+        try await client.connect()
+
+        await expectCode(.transientNotAccepted) {
+            try await client.logout()
+        }
+        #expect(await client.state == .connected)
+        #expect(await eventually { events.withLock { $0.contains(.signedOut) } }, "failed logout did not publish .signedOut")
+    }
+
+    /// A decoded refusal reply to logout (such as `invalidCommand` or
+    /// `requestTooOld`) proves the server never ended the session, so the
+    /// client must keep its local session and credentials intact.
+    @Test func decodedLogoutRefusalKeepsLocalSession() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            if request.operation == .logout {
+                return .status(IggyErrorCode.invalidCommand.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeSessionClient(server, reconnection: true, requestTimeout: .seconds(1))
+        defer { Task { await client.shutdown() } }
+        try await client.connect()
+
+        await expectCode(.invalidCommand) {
+            try await client.logout()
+        }
+        #expect(await client.state == .authenticated, "decoded logout refusal wrongly signed the client out locally")
+        try await client.ping()
+    }
 }

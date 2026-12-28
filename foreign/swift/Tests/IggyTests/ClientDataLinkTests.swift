@@ -347,4 +347,117 @@ struct ClientDataLinkTests {
             #expect(await client.state == .authenticated)
         }
     }
+
+    /// A coordinator-reuse clustered send replaying `transientNotCommitted` must
+    /// release its reuse slot between replay attempts so `disconnect()` and
+    /// pings do not stall behind `exchangeLock` until `requestTimeout`.
+    @Test func coordinatorReuseSendReleasesSlotBetweenReplaysSoDisconnectDoesNotStall() async throws {
+        let node0 = try await FakeVSRServer.started()
+        let node1 = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await node0.stop()
+                await node1.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([node0.address, node1.address], leaderIndex: 0)
+        let route = FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, partitionsCount: 1, primaryReplica: 0)
+        let sendSawFirstAttempt = AsyncSemaphore(permits: 0)
+        await node0.respond { request in
+            switch request.code {
+            case CommandCode.getClusterMetadata.rawValue:
+                return .ok(roster)
+            case CommandCode.getPartitionRoute.rawValue:
+                return .ok(route)
+            case CommandCode.sendMessages.rawValue:
+                sendSawFirstAttempt.release(1)
+                return .status(IggyErrorCode.transientNotCommitted.rawValue)
+            default:
+                return FakeVSRServer.defaultReply(request, address: node0.address)
+            }
+        }
+        await node1.respond { request in
+            if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+            return FakeVSRServer.defaultReply(request, address: node1.address)
+        }
+        let client = makeLinkClient(node0.address, requestTimeout: .seconds(5))
+        defer { Task { await client.shutdown() } }
+        try await client.connect()
+
+        let sendTask = Task {
+            var batch: [IggyMessage] = ["payload"]
+            _ = try await client.sendMessages(streamID: 1, topicID: 2, partitioning: .partition(0), messages: &batch)
+        }
+        try #require(await sendSawFirstAttempt.acquire(1, deadline: .now + .seconds(2)))
+
+        let started = ContinuousClock.now
+        await client.disconnect()
+        let elapsed = ContinuousClock.now - started
+        _ = try? await sendTask.value
+
+        #expect(elapsed < .seconds(1), "disconnect() stalled \(elapsed) waiting for coordinator reuse send replay loop")
+    }
+
+    /// When coordinator teardown drains while a coordinator-reuse send is
+    /// replaying `transientNotCommitted` (with the session still alive), the
+    /// send must yield its reuse slot and replay the same request ID on a data
+    /// connection so the server deduplicates it.
+    @Test func coordinatorReuseSendYieldsToTeardownAndReplaysSameRequestIDOnDataConnection() async throws {
+        let node0 = try await FakeVSRServer.started()
+        let node1 = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await node0.stop()
+                await node1.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([node0.address, node1.address], leaderIndex: 0)
+        let route = FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, partitionsCount: 1, primaryReplica: 0)
+        let seenRequestIDs = Locked<[UInt64]>([])
+        let sendSawFirstAttempt = AsyncSemaphore(permits: 0)
+        let allowSuccess = Locked(false)
+        await node0.respond { request in
+            switch request.code {
+            case CommandCode.getClusterMetadata.rawValue:
+                return .ok(roster)
+            case CommandCode.getPartitionRoute.rawValue:
+                return .ok(route)
+            case CommandCode.sendMessages.rawValue:
+                seenRequestIDs.withLock { $0.append(request.requestID) }
+                sendSawFirstAttempt.release(1)
+                if allowSuccess.withLock({ $0 }) {
+                    return .ok([])
+                }
+                return .status(IggyErrorCode.transientNotCommitted.rawValue)
+            default:
+                return FakeVSRServer.defaultReply(request, address: node0.address)
+            }
+        }
+        await node1.respond { request in
+            if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+            return FakeVSRServer.defaultReply(request, address: node1.address)
+        }
+        let client = makeLinkClient(node0.address, requestTimeout: .seconds(5))
+        defer { Task { await client.shutdown() } }
+        try await client.connect()
+
+        let sendTask = Task {
+            var batch: [IggyMessage] = ["payload"]
+            try await client.sendMessages(streamID: 1, topicID: 2, partitioning: .partition(0), messages: &batch)
+        }
+        try #require(await sendSawFirstAttempt.acquire(1, deadline: .now + .seconds(2)))
+
+        // Tear down the coordinator transport without resetting the session.
+        let started = ContinuousClock.now
+        await client.core.disconnectTransport(resettingSession: false)
+        let teardownElapsed = ContinuousClock.now - started
+        #expect(teardownElapsed < .seconds(1), "disconnectTransport stalled \(teardownElapsed) on coordinator reuse replay")
+
+        allowSuccess.withLock { $0 = true }
+        try await sendTask.value
+
+        let ids = seenRequestIDs.withLock { $0 }
+        #expect(ids.count >= 2)
+        #expect(Set(ids).count == 1, "replay after yielding coordinator reuse slot minted a new request ID: \(ids)")
+    }
 }

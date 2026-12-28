@@ -205,7 +205,10 @@ public final class IggyClient: Sendable {
     /// until the next ``login(username:password:)``, or the first
     /// ``connect()`` after a ``disconnect()``. A logout while the client is
     /// not signed in, such as after a lost connection, fails with
-    /// ``IggyErrorCode/unauthenticated`` and still signs out.
+    /// ``IggyErrorCode/unauthenticated`` and still signs out. A logout that
+    /// fails after its frame may have been written (for example on a lost
+    /// reply or timeout) also withdraws automatic sign-in and resets the
+    /// session locally, publishing ``DiagnosticEvent/signedOut``.
     public func logout() async throws {
         try await core.logout()
     }

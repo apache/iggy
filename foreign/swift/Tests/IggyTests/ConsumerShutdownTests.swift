@@ -28,11 +28,16 @@ private actor GatedGeoLog: GeoLogConsumer {
     let takeEntered = AsyncSemaphore(permits: 0)
     let allowTakeFinish = AsyncSemaphore(permits: 0)
     private let stopped = AsyncSemaphore(permits: 0)
+    private let inner: IggyConsumer?
     private var hasMessage = true
     private(set) var shutdownCalled = false
     private(set) var shutdownBeforeTakeFinished = false
     private(set) var handed = 0
     private(set) var storedAtShutdown = 0
+
+    init(inner: IggyConsumer? = nil) {
+        self.inner = inner
+    }
 
     func hold() async throws -> Bool {
         if hasMessage { return true }
@@ -64,14 +69,21 @@ private actor GatedGeoLog: GeoLogConsumer {
     func seek(partitionID: UInt32, to start: PollingStrategy) async throws {}
 
     func shutdown() async {
+        await shutdown(deadline: .now + .seconds(5))
+    }
+
+    func shutdown(deadline: ContinuousClock.Instant) async {
         shutdownCalled = true
         stopped.release(1)
         storedAtShutdown = handed
+        if let inner {
+            await inner.shutdown(deadline: deadline)
+        }
     }
 }
 
 private struct SingleLogGeoCatalog: GeoCatalog {
-    let log: GatedGeoLog
+    let log: any GeoLogConsumer
 
     func findLocal() async throws -> LocalGeoTopic {
         LocalGeoTopic(names: GeoTopicNames(stream: "orders", topic: "payments"), shadowOrigin: nil, isGeo: true)
@@ -424,21 +436,38 @@ struct ConsumerShutdownTests {
         _ = try? await reading.value
     }
 
-    /// `IggyConsumer.takeHeld()` must surface errors thrown by `reader.holds()`
-    /// as a `GeoReadError` instead of dropping them with `try?`, and must not
-    /// swallow another partition's queued failure.
+    /// `IggyGeoConsumer.next()` must surface errors thrown by `reader.holds()`
+    /// inside `takeHeld()` as a `GeoReadError` instead of dropping them with
+    /// `try?`, and must preserve another partition's queued failure.
     @Test func geoConsumerSurfacesTakeHeldVerificationErrorAndPreservesOtherPartitionErrors() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
         let topic = FakeTopic(ends: [1: 4, 2: 4], assignment: [1, 2])
         topic.installOwner(1)
-        let failLookup = Locked(false)
+        let failLookupForPartition = Locked<UInt32?>(nil)
+        let failOtherPartition = Locked<UInt32?>(nil)
+        let fetchFailedOnce = Locked(false)
         await serve(server, topic: topic) { request in
-            if request.code == CommandCode.getConsumerOffset.rawValue, failLookup.withLock({ $0 }) {
+            if request.code == CommandCode.getConsumerOffset.rawValue,
+                let target = try? RawRequest.consumerTarget(request.payload),
+                let failPart = failLookupForPartition.withLock({ $0 }),
+                target.partitionID == failPart
+            {
                 return .status(IggyErrorCode.cannotReadMessage.rawValue)
             }
-            if let fetch = try? request.fetch, fetch.targets.count == 1, fetch.targets[0].partitionID == 1 {
-                return .ok(FakeVSRServer.fetchedBody([FakeVSRServer.FetchedSection(partitionID: 1, status: IggyErrorCode.tieredReadFailed.rawValue)]))
+            if let fetch = try? request.fetch,
+                let otherPart = failOtherPartition.withLock({ $0 }),
+                fetch.targets.contains(where: { $0.partitionID == otherPart }),
+                !fetchFailedOnce.exchange(true)
+            {
+                let sections = fetch.targets.map { target -> FakeVSRServer.FetchedSection in
+                    if target.partitionID == otherPart {
+                        return FakeVSRServer.FetchedSection(partitionID: otherPart, status: IggyErrorCode.tieredReadFailed.rawValue)
+                    }
+                    return FakeVSRServer.FetchedSection(
+                        partitionID: target.partitionID, offsets: [], nextOffset: 4, currentOffset: 3, context: FakeVSRServer.routeContext)
+                }
+                return .ok(FakeVSRServer.fetchedBody(sections))
             }
             return nil
         }
@@ -451,15 +480,165 @@ struct ConsumerShutdownTests {
                 pollOptions: PollOptions(count: 2, maxWait: .milliseconds(50), commit: .manual),
                 pollingRetryInterval: .milliseconds(20)))
         try await local.initialize()
-        // Hold a batch of partition 1 or 2.
-        #expect(try await local.hold() == true)
-        failLookup.withLock { $0 = true }
+        let geo = IggyGeoConsumer(
+            name: "group", sources: .localOnly, discoveryInterval: .seconds(60),
+            catalog: SingleLogGeoCatalog(log: local), commitsOnRead: false, countsAfterProcessing: false,
+            offsetDrainTimeout: .seconds(1), logger: testLogger)
+        try await geo.initialize()
+
+        // Take one message so we know which partition is currently held in the
+        // buffer (the second message of the 2-message batch stays buffered).
+        let first = try #require(try await geo.next())
+        let heldPart = first.partitionID
+        let otherPart: UInt32 = heldPart == 1 ? 2 : 1
+
+        failLookupForPartition.withLock { $0 = heldPart }
+        failOtherPartition.withLock { $0 = otherPart }
         try await changeSession(of: client, topic, owner: 3)
 
-        let thrown = await #expect(throws: ReadError.self) {
-            _ = try await local.takeHeld()
+        let thrown = await #expect(throws: GeoReadError.self) {
+            _ = try await geo.next()
         }
-        #expect(thrown?.error.code == .cannotReadMessage)
-        await local.shutdown()
+        #expect(thrown?.origin == .local)
+        let readError = thrown?.error as? ReadError
+        #expect(readError?.error.code == .cannotReadMessage)
+
+        // Allow lookups to succeed and verify the other partition's tieredReadFailed
+        // error is still preserved and surfaced as a GeoReadError.
+        failLookupForPartition.withLock { $0 = nil }
+        var sawTiered = false
+        for _ in 0..<10 {
+            do {
+                _ = try await geo.next()
+            } catch let geoErr as GeoReadError {
+                if let re = geoErr.error as? ReadError, re.partitionID == otherPart, re.error.code == .tieredReadFailed {
+                    sawTiered = true
+                    break
+                }
+            }
+        }
+        #expect(sawTiered, "other partition's tieredReadFailed error was lost")
+        await geo.shutdown()
+    }
+
+    /// Geo shutdown must share a single `offsetDrainTimeout` deadline across
+    /// waiting on `reading` and shutting down log consumers, and must wake a
+    /// stuck `next()` inside `holds()` / `waitForSignIn()` immediately rather
+    /// than waiting up to `requestTimeout`.
+    @Test func geoConsumerShutdownSharesSingleDeadlineAndWakesWaitForSignIn() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 4], assignment: [1])
+        topic.installOwner(1)
+        let stallRegister = Locked(false)
+        let releaseRegister = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            if request.operation == .register, stallRegister.withLock({ $0 }) {
+                _ = try? await releaseRegister.acquire(1, deadline: .now + .seconds(10))
+                return .close
+            }
+            return nil
+        }
+        var config = ClientConfiguration(address: server.address)
+        config.autoLogin = .usernamePassword(username: "iggy", password: "iggy")
+        config.requestTimeout = .seconds(5)
+        config.reconnection = ReconnectionOptions(enabled: true, maxRetries: nil, interval: .milliseconds(50), reestablishAfter: .zero)
+        config.heartbeatInterval = .zero
+        let client = IggyClient(configuration: config, logger: testLogger)
+        defer { Task { await client.shutdown() } }
+        try await client.connect()
+
+        let local = try client.consumerGroup(
+            name: "group", streamID: 1, topicID: 2,
+            configuration: ConsumerConfiguration(
+                pollingStrategy: .first,
+                pollOptions: PollOptions(count: 2, maxWait: .milliseconds(50), commit: .manual),
+                pollingRetryInterval: .milliseconds(20),
+                offsetDrainTimeout: .milliseconds(150)))
+        try await local.initialize()
+        let geo = IggyGeoConsumer(
+            name: "group", sources: .localOnly, discoveryInterval: .seconds(60),
+            catalog: SingleLogGeoCatalog(log: local), commitsOnRead: false, countsAfterProcessing: false,
+            offsetDrainTimeout: .milliseconds(150), logger: testLogger)
+        try await geo.initialize()
+
+        // Take offset 0 so offset 1 stays buffered inside `local`.
+        let first = try #require(try await geo.next())
+        #expect(first.message.offset == 0)
+
+        // Disconnect and stall re-authentication so geo.next() blocks in holds() -> waitForSignIn().
+        stallRegister.withLock { $0 = true }
+        await client.core.disconnectTransport(resettingSession: true)
+        let stuckNext = Task { try await geo.next() }
+        try await Task.sleep(for: .milliseconds(60))
+
+        let started = ContinuousClock.now
+        let shuttingDown = Task { await geo.shutdown() }
+        // stuckNext must exit promptly when geo.shutdown() signals the reader
+        // to stop waiting, without waiting for the 5s requestTimeout.
+        _ = try? await stuckNext.value
+        let nextElapsed = ContinuousClock.now - started
+        // Allow leaveGroup() to complete once stuckNext has already returned.
+        stallRegister.withLock { $0 = false }
+        releaseRegister.release(10)
+        await shuttingDown.value
+        let shutdownElapsed = ContinuousClock.now - started
+
+        #expect(nextElapsed < .milliseconds(500), "stuck geo.next() stayed pending \(nextElapsed) after shutdown")
+        #expect(shutdownElapsed < .milliseconds(500), "geo shutdown took \(shutdownElapsed) with 150ms offsetDrainTimeout and 5s requestTimeout")
+    }
+
+    /// When `takeHeld()` holds `reading` for the full `offsetDrainTimeout` and
+    /// the log consumer's own drain would also block up to `offsetDrainTimeout`,
+    /// `IggyGeoConsumer.shutdown()` must share a single deadline so shutdown
+    /// takes ~1x `offsetDrainTimeout` rather than ~2x.
+    @Test func geoConsumerShutdownDoesNotDoubleOffsetDrainTimeout() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 4])
+        let releaseStore = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.storeConsumerOffset.rawValue {
+                _ = try? await releaseStore.acquire(1, deadline: .now + .seconds(2))
+                return .status(IggyErrorCode.consumerGroupPartitionNotOwned.rawValue)
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let local = try client.consumer(
+            name: "reader", streamID: 1, topicID: 2, partitions: [1],
+            configuration: ConsumerConfiguration(
+                pollingStrategy: .first,
+                pollOptions: PollOptions(count: 4, maxWait: .milliseconds(50), commit: .onRead),
+                offsetDrainTimeout: .milliseconds(150)))
+        try await local.initialize()
+        // Deliver offset 0 so local.shutdown() needs a storeConsumerOffset rewind.
+        #expect(try await read(local, 1) == [0])
+
+        let log = GatedGeoLog(inner: local)
+        let geo = IggyGeoConsumer(
+            name: "billing", sources: .localOnly, discoveryInterval: .seconds(60),
+            catalog: SingleLogGeoCatalog(log: log), commitsOnRead: false, countsAfterProcessing: false,
+            offsetDrainTimeout: .milliseconds(150), logger: testLogger)
+        try await geo.initialize()
+
+        let reading = Task { try await geo.next() }
+        try #require(await log.takeEntered.acquire(1, deadline: .now + .seconds(2)))
+
+        let started = ContinuousClock.now
+        let shuttingDown = Task { await geo.shutdown() }
+        // Release the blocked store once closeCancel fires after the shared deadline expires.
+        let reader = try #require(await local.reader)
+        #expect(await eventually { reader.closeCancel.availablePermits > 0 })
+        releaseStore.release(1)
+        await shuttingDown.value
+        let elapsed = ContinuousClock.now - started
+
+        log.allowTakeFinish.release(1)
+        _ = try? await reading.value
+
+        // With a shared 150ms deadline, shutdown must finish well before 2x (300ms).
+        #expect(elapsed < .milliseconds(260), "geo shutdown took \(elapsed), indicating double offsetDrainTimeout")
     }
 }

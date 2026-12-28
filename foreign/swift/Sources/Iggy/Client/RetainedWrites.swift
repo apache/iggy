@@ -16,6 +16,7 @@
 // under the License.
 
 import NIOConcurrencyHelpers
+import NIOCore
 
 /// The lanes of the replicated writes, as the operation lanes of the Rust
 /// SDK. A lane admits one write at a time, in arrival order. A write whose
@@ -59,7 +60,9 @@ final class RetainedWrites: Sendable {
         /// Extracts the request payload from the retained frame without holding
         /// a second copy of the batch bytes in memory.
         var payload: [UInt8] {
-            request.bytes.count > VSRFrame.headerSize ? Array(request.bytes[VSRFrame.headerSize...]) : []
+            let length = request.buffer.readableBytes - VSRFrame.headerSize
+            guard length > 0 else { return [] }
+            return request.buffer.getBytes(at: request.buffer.readerIndex + VSRFrame.headerSize, length: length) ?? []
         }
     }
 
@@ -369,11 +372,56 @@ final class RetainedWrites: Sendable {
     }
 }
 
+/// Transfers ownership of a pre-framed `ByteBuffer` (with a leading 256-byte
+/// VSR header slot) so `VSRFrame.stampFrame` sees a uniquely referenced buffer
+/// and stamps the header in place without copy-on-write payload duplication.
+final class PreframedBuffer: @unchecked Sendable {
+    private let box: NIOLockedValueBox<ByteBuffer?>
+    private let encode: @Sendable () throws -> ByteBuffer
+
+    init(buffer: ByteBuffer? = nil, encode: @escaping @Sendable () throws -> ByteBuffer) {
+        self.box = NIOLockedValueBox(buffer)
+        self.encode = encode
+    }
+
+    func take() throws -> ByteBuffer {
+        let existing = box.withLockedValue { slot -> ByteBuffer? in
+            let value = slot
+            slot = nil
+            return value
+        }
+        if let existing {
+            return existing
+        }
+        return try encode()
+    }
+
+    func put(_ buffer: ByteBuffer) {
+        box.withLockedValue { slot in
+            slot = buffer
+        }
+    }
+}
+
+/// Request payload ready for VSR framing: either raw payload bytes or a
+/// pre-framed `ByteBuffer` whose leading 256 bytes will be stamped in place.
+enum EncodedPayload: Sendable {
+    case bytes([UInt8])
+    case preframed(PreframedBuffer)
+
+    func recycle(_ buffer: ByteBuffer) {
+        if case .preframed(let slot) = self {
+            slot.put(buffer)
+        }
+    }
+}
+
 /// The body of a replicated write and its size. Encoding a batch copies and
 /// hashes every message, so a send encodes it only once its lane admits it.
 enum WriteBody: Sendable {
     case encoded([UInt8], beforeWrite: PreWriteFence? = nil)
     case deferred(size: Int, beforeWrite: PreWriteFence? = nil, encode: @Sendable () throws -> [UInt8])
+    case preframed(size: Int, beforeWrite: PreWriteFence? = nil, encode: @Sendable () throws -> ByteBuffer)
 
     /// A body that `encode` makes when a lane first admits it. A send that
     /// starts over in another lane sends the same bytes.
@@ -392,20 +440,39 @@ enum WriteBody: Sendable {
     var size: Int {
         switch self {
         case .encoded(let bytes, _): bytes.count
-        case .deferred(let size, _, _): size
+        case .deferred(let size, _, _), .preframed(let size, _, _): size
         }
     }
 
     var beforeWrite: PreWriteFence? {
         switch self {
-        case .encoded(_, let fence), .deferred(_, let fence, _): fence
+        case .encoded(_, let fence), .deferred(_, let fence, _), .preframed(_, let fence, _): fence
         }
     }
 
     func bytes() throws -> [UInt8] {
         switch self {
-        case .encoded(let bytes, _): bytes
-        case .deferred(_, _, let encode): try encode()
+        case .encoded(let bytes, _):
+            return bytes
+        case .deferred(_, _, let encode):
+            return try encode()
+        case .preframed(_, _, let encode):
+            let frame = try encode()
+            let length = frame.readableBytes - VSRFrame.headerSize
+            guard length > 0 else { return [] }
+            return frame.getBytes(at: frame.readerIndex + VSRFrame.headerSize, length: length) ?? []
+        }
+    }
+
+    func preparePayload() throws -> EncodedPayload {
+        switch self {
+        case .encoded(let bytes, _):
+            return .bytes(bytes)
+        case .deferred(_, _, let encode):
+            return .bytes(try encode())
+        case .preframed(_, _, let encode):
+            let frame = try encode()
+            return .preframed(PreframedBuffer(buffer: frame, encode: encode))
         }
     }
 }

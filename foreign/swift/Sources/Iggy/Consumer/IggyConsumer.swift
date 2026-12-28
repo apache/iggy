@@ -218,6 +218,14 @@ public actor IggyConsumer: AsyncSequence {
     /// under ``CommitAfter/processing`` if the final store precedes its return.
     /// Other callers wait for the same shutdown. Failures are logged.
     public func shutdown() async {
+        await shutdown(deadline: ContinuousClock.now + configuration.offsetDrainTimeout)
+    }
+
+    func stopWaitingForShutdown() async {
+        await reader?.stopWaitingForShutdown()
+    }
+
+    func shutdown(deadline: ContinuousClock.Instant) async {
         let waitForHandlers = Self.currentHandler.map { $0.consumer != id || !runningHandlers.contains($0.sequence) } ?? true
         if let shutdownTask {
             if waitForHandlers { await shutdownTask.value }
@@ -225,17 +233,17 @@ public actor IggyConsumer: AsyncSequence {
         }
         isShutDown = true
         cancelInitWait()
-        let task = Task { await self.drain(waitForHandlers: waitForHandlers) }
+        let effectiveDeadline = Swift.min(ContinuousClock.now + configuration.offsetDrainTimeout, deadline)
+        let task = Task { await self.drain(waitForHandlers: waitForHandlers, deadline: effectiveDeadline) }
         shutdownTask = task
         await task.value
     }
 
-    private func drain(waitForHandlers: Bool) async {
+    private func drain(waitForHandlers: Bool, deadline: ContinuousClock.Instant) async {
         logger.info("Shutting down the consumer", metadata: metadata)
         if let initialization {
             _ = try? await initialization.value
         }
-        let deadline = ContinuousClock.now + configuration.offsetDrainTimeout
         let targetHandlers = waitForHandlers ? 0 : 1
         if activeHandlers > targetHandlers {
             let drained = try? await withDeadline(deadline) {
@@ -403,6 +411,9 @@ public actor IggyConsumer: AsyncSequence {
 
     /// Stores the offset of a checkpoint the consumer handed over, now. A
     /// checkpoint of an older generation of its partition stores nothing.
+    /// For a consumer group, throws ``IggyErrorCode/consumerGroupPartitionNotOwned``
+    /// under both ``CommitPolicy/manual`` and ``CommitPolicy/auto(_:)`` if
+    /// another group member already advanced the partition's stored offset.
     /// Throws ``IggyErrorCode/invalidCommand`` under ``CommitPolicy/onRead``
     /// and once ``shutdown()`` has drained running handlers.
     public func commit(_ checkpoint: Checkpoint) async throws {
@@ -467,27 +478,42 @@ public actor IggyConsumer: AsyncSequence {
     private func take(counting: PartitionReader.HandOverCounting) async throws -> ReceivedMessage? {
         try await reading.lock()
         defer { reading.unlock() }
-        while try await fill() {
-            // A seek can have dropped the batch while `fill` looked at it.
-            guard let buffered = buffer, bufferIndex < buffered.messages.count else {
+        while !isShutDown {
+            if let buffered = buffer, bufferIndex < buffered.messages.count, let reader {
+                let index = bufferIndex
+                if counting == .onConsume {
+                    activeHandlers += 1
+                }
+                let checkpoint: Checkpoint?
+                do {
+                    checkpoint = try await reader.takeFromHeldBatch(buffered, at: index, counting: counting)
+                } catch {
+                    if counting == .onConsume {
+                        finishHandler()
+                    }
+                    throw error
+                }
+                if let checkpoint {
+                    if buffer != nil {
+                        bufferIndex = index + 1
+                    }
+                    currentPartitionID = buffered.partitionID
+                    lastConsumed[buffered.partitionID] = checkpoint
+                    return ReceivedMessage(
+                        message: buffered.messages[index], currentOffset: buffered.currentOffset, partitionID: buffered.partitionID, checkpoint: checkpoint)
+                }
+                if counting == .onConsume {
+                    finishHandler()
+                }
+                if isShutDown {
+                    return nil
+                }
+                buffer = nil
                 continue
             }
-            guard !isShutDown else {
+            guard try await fill() else {
                 return nil
             }
-            if counting == .onConsume {
-                activeHandlers += 1
-            }
-            if let received = await handOver(buffered, counting: counting) {
-                return received
-            }
-            if counting == .onConsume {
-                finishHandler()
-            }
-            if isShutDown {
-                return nil
-            }
-            buffer = nil
         }
         return nil
     }
