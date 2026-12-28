@@ -1374,3 +1374,33 @@ fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_
         step.to != target || step.from == target || step.qualification == Qualification::Unqualified
     }));
 }
+
+#[test]
+fn given_wire_27_when_upgrading_should_only_offer_a_restart_from_published_edge_16() {
+    let matrix = compiled_matrix().unwrap();
+    let source = ReleaseKey::parse("0.10.1-edge.16", 22).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.17", 27).unwrap();
+    let mut upgrades = matrix
+        .steps()
+        .iter()
+        .filter(|step| step.to == target && step.from != target);
+    let step = upgrades.next().expect("edge.16 to edge.17");
+    assert_eq!(step.from, source);
+    assert_eq!(step.mode, StepMode::CoordinatedRestart);
+    assert_eq!(step.conditions.max_source_level, ActivationLevel(1));
+    let Qualification::Qualified { evidence } = &step.qualification else {
+        panic!("missing evidence for {source}");
+    };
+    assert_eq!(
+        evidence,
+        &[
+            "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks"
+        ]
+    );
+    assert!(upgrades.next().is_none());
+    let mut profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
+    assert_eq!(matrix.routes(&source, &target, &profile).feasible.len(), 1);
+    assert_eq!(matrix.routes(&target, &source, &profile).feasible, []);
+    profile.activation_level = ActivationLevel(2);
+    assert_eq!(matrix.routes(&source, &target, &profile).feasible, []);
+}

@@ -1060,6 +1060,14 @@ async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
+#[ignore = "requires wire 22 edge.16 and wire 27 edge.17 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 27))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
 #[ignore = "requires wire 17 edge.4 and wire 28 edge.18 server builds"]
 async fn given_edge_4_wire_17_when_restarting_on_edge_18_wire_28_should_reopen_all_three_disks() {
     restart_three_voter_cluster(true, Some((4, 28))).await;
@@ -1152,7 +1160,7 @@ impl RestartBuild {
                 match edge {
                     11 => 0x3005,
                     12 | 13 => 0x3006,
-                    14..=16 => 0x3007,
+                    14..=17 => 0x3007,
                     18 => 0x3008,
                     _ => panic!("unexpected server release {release}"),
                 }
@@ -1211,18 +1219,16 @@ fn pin_restart_builds(
         16 => 22,
         _ => panic!("unexpected source edge {edge}"),
     };
+    let destination_edge = match wire {
+        18 => 12,
+        23 => 16,
+        27 => 17,
+        28 => 18,
+        _ => panic!("unexpected destination wire revision {wire}"),
+    };
     (
         RestartBuild::pin("OLD", old_build, edge, source_wire),
-        RestartBuild::pin(
-            "NEW",
-            new_build,
-            match wire {
-                23 => 16,
-                28 => 18,
-                _ => 12,
-            },
-            wire,
-        ),
+        RestartBuild::pin("NEW", new_build, destination_edge, wire),
     )
 }
 

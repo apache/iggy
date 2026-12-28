@@ -548,7 +548,7 @@ where
         self.invalidate_poll_history();
         let crate::RetainedPartitionState {
             log,
-            head_op: _,
+            head_op,
             applied_op: _,
             prepare_checksum: _,
             retry_capacity,
@@ -587,6 +587,7 @@ where
             });
         }
         self.log = log;
+        self.observe_restored_timestamp(head_op);
         self.consumer_group_owners = consumer_group_owners;
         self.history_transition = history_transition;
         self.owner_retirement = owner_retirement;

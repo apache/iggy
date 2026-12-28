@@ -377,7 +377,12 @@ where
     /// request for this partition that holds exactly one batch.
     fn linked_request_batch(&self, message: &Message<RoutedRequestHeader>) -> Option<BatchHeader> {
         let header = message.header();
-        if header.operation != Operation::SendMessages || header.group != self.namespace().inner() {
+        // The prepare checksum uses the shared id to distinguish imports
+        // from client sends that resume a log above a gap.
+        if header.operation != Operation::SendMessages
+            || header.client != AUTO_COMMIT_CLIENT_ID
+            || header.group != self.namespace().inner()
+        {
             return None;
         }
         let body = message

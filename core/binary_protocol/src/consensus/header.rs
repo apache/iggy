@@ -66,6 +66,10 @@ use std::mem::offset_of;
 /// body bytes.
 pub const HEADER_SIZE: usize = 256;
 
+/// Shared client id for server requests, including auto-commits and linked imports.
+/// The high 16 bits cannot name a real shard, and the id satisfies request validation.
+pub const AUTO_COMMIT_CLIENT_ID: u128 = u128::MAX;
+
 /// Length of [`GenericHeader::reserved_command`], the per-command scratch area
 /// the replica-auth handshake writes its nonce / MAC / reject-reason into.
 pub const RESERVED_COMMAND_LEN: usize = 128;
@@ -1214,7 +1218,8 @@ pub struct PrepareHeader {
     /// does not seal. The next prepare names it as its `parent`.
     pub checksum: u128,
     /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`. The identity covers it.
-    /// Zero for `SendMessages`, whose batches carry their own checksums.
+    /// A `SendMessages` body leaves out the batch bytes that its primary stamps after projection,
+    /// see [`crate::prepare_body_checksum`]. Zero in an entry that an older build wrote.
     pub checksum_body: u128,
     /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
@@ -1379,7 +1384,8 @@ impl ConsensusHeader for PrepareHeader {
 /// not grant storage-format compatibility; boot validates that separately.
 pub const CHECKSUM_UNSEALED: u128 = 0;
 
-/// The frame's body, bounded by `size`. What `checksum_body` covers.
+/// The frame's body, bounded by `size`. What `checksum_body` covers, except in a
+/// `SendMessages` prepare, see [`super::prepare_body_checksum`].
 ///
 /// Not `&frame[HEADER_SIZE..]`: `Message::try_from` accepts a buffer longer than
 /// `size` without trimming, while the WAL scan reads exactly `size`, so slicing to
