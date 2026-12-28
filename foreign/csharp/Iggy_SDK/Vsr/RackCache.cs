@@ -61,6 +61,12 @@ internal sealed class RackCache
     private readonly Dictionary<TopicKey, TopicRacks> _topics = [];
     private readonly Dictionary<byte, long> _pausedNodes = [];
 
+    /// <summary>Counts the changes of the read destinations of every topic, so each takes a new value.</summary>
+    private ulong _destinations;
+
+    /// <summary>The value of the last change of the node racks, which moves the destinations of every topic.</summary>
+    private ulong _nodesDestinations;
+
     /// <summary>
     ///     Whether the racks of the nodes need a lookup, which the caller then owes. The claim lasts
     ///     <see cref="RACKS_TTL_MS" />, so concurrent callers do not all ask.
@@ -77,6 +83,11 @@ internal sealed class RackCache
     {
         lock (_gate)
         {
+            if (nodes.Count != _nodes.Count || nodes.Any(node =>
+                    !_nodes.TryGetValue(node.Key, out var rack) || rack != node.Value))
+            {
+                _nodesDestinations = ++_destinations;
+            }
             _nodes = nodes;
             foreach (var topic in _topics.Values)
             {
@@ -131,7 +142,30 @@ internal sealed class RackCache
     {
         lock (_gate)
         {
-            Topic(key).InSync = inSync;
+            var topic = Topic(key);
+            if (inSync.Count != topic.InSync.Count || inSync.Any(partition =>
+                    !topic.InSync.TryGetValue(partition.Key, out var members)
+                    || !members.SequenceEqual(partition.Value)))
+            {
+                topic.Destinations = ++_destinations;
+            }
+            topic.InSync = inSync;
+        }
+    }
+
+    /// <summary>
+    ///     A value that changes whenever the node that reads a partition of the topic may have changed: when a lookup
+    ///     stores other node racks or other in-sync replicas of the topic, and when the targets of one fetch no longer
+    ///     share the node that reads them. A reader that grouped its partitions by that node groups them again once
+    ///     it changed.
+    /// </summary>
+    internal ulong DestinationsGeneration(TopicKey key)
+    {
+        lock (_gate)
+        {
+            return _topics.TryGetValue(key, out var topic)
+                ? Math.Max(_nodesDestinations, topic.Destinations)
+                : _nodesDestinations;
         }
     }
 
@@ -172,6 +206,36 @@ internal sealed class RackCache
         }
     }
 
+    /// <summary>
+    ///     The node that reads every one of <paramref name="partitions" />, whose primaries are
+    ///     <paramref name="primaries" />, or null when they read on their primaries or on more than one node. Targets
+    ///     that no longer share one node, such as a group of a reader after one of its partitions lost its replica in
+    ///     the rack or a pause started or ended, move the <see cref="DestinationsGeneration" /> of the topic, so the
+    ///     reader groups them again.
+    /// </summary>
+    internal byte? SharedReadNode(string rack, TopicKey key, IReadOnlyList<uint> partitions, byte[] primaries,
+        long now)
+    {
+        lock (_gate)
+        {
+            _topics.TryGetValue(key, out var topic);
+            byte? shared = null;
+            var offPrimary = false;
+            for (var index = 0; index < partitions.Count; index++)
+            {
+                var node = ReadNode(rack, topic, partitions[index], primaries[index], now);
+                if (shared is { } reader && reader != node)
+                {
+                    Topic(key).Destinations = ++_destinations;
+                    return null;
+                }
+                shared = node;
+                offPrimary |= node != primaries[index];
+            }
+            return offPrimary ? shared : null;
+        }
+    }
+
     internal void PauseNode(byte node, long now)
     {
         lock (_gate)
@@ -208,10 +272,10 @@ internal sealed class RackCache
 
     /// <summary>
     ///     The partitions of a topic of <paramref name="count" /> that a balanced send prefers, as
-    ///     <see cref="PreferredPartitions" /> picks them from the cached primaries that <paramref name="routeOf" />
-    ///     names, with the time its primary was last confirmed. A primary confirmed longer than
-    ///     <see cref="RACKS_TTL_MS" /> ago counts as unknown, so a send learns it again, also when its partition moved
-    ///     into the rack. Recomputed at most every second once every primary is known.
+    ///     <see cref="PreferredPartitions" /> picks them from the usable cached primaries that
+    ///     <paramref name="routeOf" /> names, with the time its primary was last confirmed. A primary confirmed
+    ///     longer than <see cref="RACKS_TTL_MS" /> ago counts as unknown, so a send learns it again, also when its
+    ///     partition moved into the rack. Recomputed at most every second once every primary is known.
     /// </summary>
     internal uint[] BalancedPartitions(string rack, TopicKey key, uint count, long now,
         Func<uint, (byte Primary, long ConfirmedAt)?> routeOf)
@@ -338,6 +402,7 @@ internal sealed class RackCache
         internal long? InSyncDue;
         internal readonly Dictionary<uint, long> Paused = [];
         internal BalancedSet? Balanced;
+        internal ulong Destinations;
     }
 
     private sealed record BalancedSet(uint Count, long Due, uint[] Partitions);

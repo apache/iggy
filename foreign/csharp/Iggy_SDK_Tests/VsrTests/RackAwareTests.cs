@@ -17,6 +17,7 @@
 
 using System.Buffers.Binary;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
@@ -25,6 +26,7 @@ using Apache.Iggy.Contracts;
 using Apache.Iggy.Contracts.Tcp;
 using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
+using Apache.Iggy.Extensions;
 using Apache.Iggy.IggyClient.Implementations;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Tests.Utils;
@@ -50,6 +52,9 @@ public sealed class RackAwareTests
     private static readonly Identifier Topic = Identifier.Numeric(2);
     private static readonly TopicKey Key = new(Stream, Topic);
     private static readonly PartitionContext Route = new(17, 0, 1);
+
+    /// <summary>How long a replica of a reader test holds an empty read before its reply.</summary>
+    private static readonly TimeSpan EmptyReadPause = TimeSpan.FromMilliseconds(20);
 
     private static readonly DeferredPollOptions NoWait = new()
     {
@@ -783,13 +788,117 @@ public sealed class RackAwareTests
         Assert.Equal(new uint[] { 0, 1, 3, 2, 0, 2, 0, 2 }, cluster.SentPartitions);
     }
 
+    /// <summary>
+    ///     A route that a fetch refused as not primary marked stale counts as unknown within the racks TTL, as a route
+    ///     of an earlier session does, so a balanced send goes to its partition again and learns where its primary
+    ///     went, also into the rack.
+    /// </summary>
+    [Fact]
+    public async Task given_a_route_refused_as_not_primary_when_sending_balanced_should_count_its_primary_unknown()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)),
+            partition => partition is 0 or 2 ? (byte)1 : (byte)2, partitionsCount: 4);
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1, 2, 3], token);
+        RefuseAsNotPrimary(client, 1);
+
+        for (var send = 0; send < 4; send++)
+        {
+            await client.SendMessagesAsync(Stream, Topic, Kinds.Partitioning.None(),
+                [new Messages.Message(Guid.NewGuid(), "rack"u8.ToArray())], token);
+        }
+
+        Assert.Equal(new uint[] { 0, 1, 0, 2 }, cluster.SentPartitions);
+    }
+
+    /// <summary>
+    ///     The destinations of a topic move when a lookup stores other node racks or other in-sync replicas of the
+    ///     topic, and when the targets of one fetch no longer share the node that reads them. A refresh that finds the
+    ///     same racks leaves them, so a reader groups its partitions again only after a change.
+    /// </summary>
+    [Fact]
+    public void given_rack_lookups_and_fetches_when_their_read_nodes_change_should_move_the_destinations_only_then()
+    {
+        var racks = Racks();
+        var initial = racks.DestinationsGeneration(Key);
+
+        racks.SetNodes(new Dictionary<byte, string> { [0] = "zone-b", [1] = Rack, [2] = Rack, [3] = "zone-c" });
+        racks.SetTopic(Key, InSync(_ => [0, 1, 2, 3]));
+        Assert.Equal((byte)1, racks.SharedReadNode(Rack, Key, [0, 2], [Primary, Primary], 0));
+        Assert.Equal(initial, racks.DestinationsGeneration(Key));
+
+        racks.SetTopic(Key, InSync(partition => partition == 2 ? [0, 3] : [0, 1, 2, 3]));
+        var outOfSync = racks.DestinationsGeneration(Key);
+        Assert.NotEqual(initial, outOfSync);
+
+        Assert.Null(racks.SharedReadNode(Rack, Key, [0, 2], [Primary, Primary], 0));
+        var split = racks.DestinationsGeneration(Key);
+        Assert.NotEqual(outOfSync, split);
+
+        racks.SetNodes(new Dictionary<byte, string> { [0] = "zone-b", [1] = Rack, [2] = "zone-c", [3] = "zone-c" });
+        Assert.NotEqual(split, racks.DestinationsGeneration(Key));
+    }
+
+    /// <summary>
+    ///     A reader groups the partitions of one primary that its replica in the rack reads. Once one of them leaves
+    ///     the in-sync replicas there, a fetch of the whole group would read from the primary, so the reader groups
+    ///     them again, and the other partitions read from the replica.
+    /// </summary>
+    [Fact]
+    public async Task given_a_partition_that_loses_its_replica_in_the_rack_when_reading_should_regroup_the_others_on_it()
+    {
+        var replicaReads = new ConcurrentQueue<uint[]>();
+        MockNode? replica = null;
+        using var cluster = new RackCluster(request =>
+        {
+            replicaReads.Enqueue([.. ReadFetch(request).Targets.Select(target => target.PartitionId).Order()]);
+            // An empty read answered at once has the reader read again at once, which would load the other tests.
+            var reply = Reply(request.Operation, Sections(request));
+            _ = Task.Delay(EmptyReadPause).ContinueWith(_ => replica!.AnswerParkedAsync(request, reply),
+                TaskScheduler.Default);
+            return null;
+        });
+        replica = cluster.Local;
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await using var reader = await client.Reader(Stream, Topic, Consumer.New(1))
+            .WithPartitions(0, 1, 2).WithStart(PollingStrategy.Offset(0))
+            .WithOptions(new PollOptions { Count = 2, MaxWait = TimeSpan.FromMilliseconds(100) })
+            .BuildAsync(token);
+        await UntilAsync(() => replicaReads.Any(read => read.SequenceEqual(new uint[] { 0, 1, 2 })));
+
+        RacksOf(client).SetTopic(Key, InSync(partition => partition == 1 ? [2, 0] : [2, 1, 0]));
+        replicaReads.Clear();
+
+        await UntilAsync(() => replicaReads.Any(read => read.SequenceEqual(new uint[] { 0, 2 })));
+    }
+
     private static RackCache Racks()
     {
         var racks = new RackCache();
         racks.SetNodes(new Dictionary<byte, string> { [0] = "zone-b", [1] = Rack, [2] = Rack, [3] = "zone-c" });
-        racks.SetTopic(Key, Enumerable.Range(0, 4)
-            .ToDictionary(partition => (uint)partition, IReadOnlyList<byte> (_) => [0, 1, 2, 3]));
+        racks.SetTopic(Key, InSync(_ => [0, 1, 2, 3]));
         return racks;
+    }
+
+    /// <summary>The in-sync replicas of partitions 0 to 3 that <paramref name="membersOf" /> names.</summary>
+    private static Dictionary<uint, IReadOnlyList<byte>> InSync(Func<uint, IReadOnlyList<byte>> membersOf) =>
+        Enumerable.Range(0, 4).ToDictionary(partition => (uint)partition, partition => membersOf((uint)partition));
+
+    /// <summary>Marks the route of <paramref name="partition" /> stale, as a fetch section refused as not primary does.</summary>
+    private static void RefuseAsNotPrimary(TcpMessageStream client, uint partition) => typeof(TcpMessageStream)
+        .GetMethod("RemoveFetchRoutes", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .Invoke(client, [Stream, Topic, new[] { partition }]);
+
+    private static async Task UntilAsync(Func<bool> predicate)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        while (!predicate())
+        {
+            await Task.Delay(5, timeout.Token);
+        }
     }
 
     private static byte[] ReadNodes(RackCache racks, string rack, uint[] partitions, byte primary, long now)

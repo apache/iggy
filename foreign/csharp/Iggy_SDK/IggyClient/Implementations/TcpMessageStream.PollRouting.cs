@@ -1136,8 +1136,7 @@ public sealed partial class TcpMessageStream
         CachedRoute? previous;
         lock (_pollRoutingGate)
         {
-            if (_partitionRoutes.TryGetValue(key, out previous) && !previous.Stale
-                && previous.Route.MetadataOp >= _metadataWatermark && previous.Generation == _consensusSession.Generation)
+            if (_partitionRoutes.TryGetValue(key, out previous) && IsUsable(previous))
             {
                 return previous;
             }
@@ -1415,6 +1414,13 @@ public sealed partial class TcpMessageStream
             }
         }
     }
+
+    /// <summary>
+    ///     Whether a cached route was looked up in the current session and is neither stale nor older than the metadata
+    ///     that the session saw. The caller holds <see cref="_pollRoutingGate" />.
+    /// </summary>
+    private bool IsUsable(CachedRoute route) => !route.Stale && route.Route.MetadataOp >= _metadataWatermark
+        && route.Generation == _consensusSession.Generation;
 
     private void RemovePartitionRoute(PartitionRouteKey key, CachedRoute? refusedRoute = null)
     {

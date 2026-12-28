@@ -148,8 +148,17 @@ public sealed class PartitionReader : IAsyncDisposable
     private readonly HashSet<uint> _grouped = [];
     private Task _regrouping = Task.CompletedTask;
 
-    /// <summary>The assignment or a route changed since the last lookup of the groups started.</summary>
+    /// <summary>
+    ///     The assignment, a route or the node that reads a partition changed since the last lookup of the groups
+    ///     started.
+    /// </summary>
     private bool _regroupDue = true;
+
+    /// <summary>
+    ///     The <see cref="IPartitionFetchClient.DestinationsGeneration" /> of the topic when the last lookup of the
+    ///     groups started.
+    /// </summary>
+    private ulong _groupedDestinations;
 
     /// <summary>When the next lookup of the groups may start after a failed one.</summary>
     private long _regroupAt;
@@ -1374,12 +1383,21 @@ public sealed class PartitionReader : IAsyncDisposable
                 }
             }
 
+            // A fetch whose partitions no longer read on one node reads them all from their primary, also those that
+            // still have a replica in the rack of the client, until a lookup groups them again.
+            if (_fetcher is not null && _regrouping.IsCompleted
+                && _fetcher.DestinationsGeneration(_settings.StreamId, _settings.TopicId) != _groupedDestinations)
+            {
+                _regroupDue = true;
+            }
+
             if (confirmed && _fetcher is not null && _regroupDue && _regrouping.IsCompleted)
             {
                 if (_regroupAt <= now)
                 {
                     regroup = [.. _states.Keys];
                     _regroupDue = false;
+                    _groupedDestinations = _fetcher.DestinationsGeneration(_settings.StreamId, _settings.TopicId);
                 }
                 else
                 {

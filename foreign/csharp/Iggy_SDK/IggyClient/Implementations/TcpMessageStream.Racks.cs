@@ -55,7 +55,7 @@ public sealed partial class TcpMessageStream
 
         await RefreshRacksAsync(rack, streamId, topicId, deadline, token);
         var partitions = targets.Select(target => target.PartitionId).ToArray();
-        var nodes = new byte[partitions.Length];
+        var primaries = new byte[partitions.Length];
         lock (_pollRoutingGate)
         {
             for (var index = 0; index < partitions.Length; index++)
@@ -65,17 +65,12 @@ public sealed partial class TcpMessageStream
                 {
                     return null;
                 }
-                nodes[index] = route.Route.PrimaryReplica;
+                primaries[index] = route.Route.PrimaryReplica;
             }
         }
 
-        var primaries = (byte[])nodes.Clone();
-        _racks.ReadNodes(rack, new TopicKey(streamId, topicId), partitions, nodes, Environment.TickCount64);
-        if (nodes.Any(node => node != nodes[0]))
-        {
-            return null;
-        }
-        return nodes.Where((node, index) => node != primaries[index]).Any() ? nodes[0] : null;
+        return _racks.SharedReadNode(rack, new TopicKey(streamId, topicId), partitions, primaries,
+            Environment.TickCount64);
     }
 
     /// <summary>
@@ -243,7 +238,9 @@ public sealed partial class TcpMessageStream
     ///     The partitions of a topic of <paramref name="count" /> that a balanced send to <paramref name="rack" />
     ///     prefers: those whose primary, as the client last saw it, is in the rack of the client, and those whose
     ///     primary it has not seen yet. Empty when no primary it saw is in the rack, so the sends spread over every
-    ///     partition. The caller skips the call for a client without a rack.
+    ///     partition. A route that a fetch or a send would look up again, such as one that a refusal as not primary
+    ///     marked stale or one of an earlier session, counts as unseen, so a send learns where its primary went. The
+    ///     caller skips the call for a client without a rack.
     /// </summary>
     private async ValueTask<IReadOnlyList<uint>> BalancedPartitionsAsync(string rack, Identifier streamId,
         Identifier topicId, uint count, long deadline, CancellationToken token)
@@ -255,7 +252,7 @@ public sealed partial class TcpMessageStream
                 lock (_pollRoutingGate)
                 {
                     return _partitionRoutes.TryGetValue(new PartitionRouteKey(streamId, topicId, partition),
-                        out var route)
+                        out var route) && IsUsable(route)
                         ? (route.Route.PrimaryReplica, Volatile.Read(ref route.ConfirmedAt))
                         : null;
                 }

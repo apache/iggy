@@ -470,6 +470,11 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         return ReadinessGroupsAsync(streamId, topicId, partitions, token);
     }
 
+    ulong IPartitionFetchClient.DestinationsGeneration(Identifier streamId, Identifier topicId)
+    {
+        return _configuration.ClientRack is null ? 0 : _racks.DestinationsGeneration(new TopicKey(streamId, topicId));
+    }
+
     private Task<PolledMessagesRental> PollRentedAsync(Identifier streamId, Identifier topicId, uint? partitionId,
         Consumer consumer, Func<uint, PollingStrategy> pollingStrategyFor, uint count, bool autoCommit,
         DeferredPollOptions? options, CancellationToken token)
