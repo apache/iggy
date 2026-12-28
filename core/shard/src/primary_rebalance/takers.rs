@@ -38,6 +38,28 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+/// The reply flags by which a node turns down a partition that a pass of its
+/// primary gives away. Nothing probed the node, so its answer alone tells
+/// whether it votes in the view change and leads the next view.
+pub(super) const PASS_REFUSALS: u8 = CommitReplyEntry::STORAGE_RECOVERING
+    | CommitReplyEntry::ACKS_FENCED
+    | CommitReplyEntry::LEAVING
+    | CommitReplyEntry::COPY_UNAVAILABLE;
+
+/// The reply flags by which the target of a grant of the coordinator turns it
+/// down. Its probe judged its vote by the view it will lead, and
+/// `ACKS_FENCED` judges by the current view, so that flag is not read here.
+const GRANT_TARGET_REFUSALS: u8 = CommitReplyEntry::STORAGE_RECOVERING
+    | CommitReplyEntry::LEAVING
+    | CommitReplyEntry::COPY_UNAVAILABLE;
+
+/// The reply flags by which a witness of a grant of the coordinator no longer
+/// votes in the view change that elects the target. A witness that declines
+/// to lead, by `LEAVING` alone, still votes, and its probe judged its vote by
+/// the view of that change.
+const GRANT_WITNESS_REFUSALS: u8 =
+    CommitReplyEntry::STORAGE_RECOVERING | CommitReplyEntry::COPY_UNAVAILABLE;
+
 /// How long after the capture of its commit point a partition waits for the
 /// grant of the coordinator. Each phase of a move lasts up to a probe timeout,
 /// and the probe of the target follows the capture.
@@ -125,21 +147,17 @@ where
             return;
         };
         let namespace = IggyNamespace::from_raw(entry.group);
-        let takes_handoff = !entry.storage_recovering()
-            && !entry.leaving()
-            && !entry.copy_unavailable()
-            && !entry.acks_fenced();
         let heartbeat = entry.timestamp_monotonic;
         if let PrimaryHandoff::Walking { answers, .. } =
             &mut *self.primary_handoff.pass.borrow_mut()
         {
-            answers.note_answer(namespace, node, entry.view, heartbeat, link, takes_handoff);
+            answers.note_answer(namespace, node, entry.view, heartbeat, link, entry.flags);
         }
         self.primary_handoff
             .granted
             .borrow_mut()
             .answers
-            .note_answer(namespace, node, entry.view, heartbeat, link, takes_handoff);
+            .note_answer(namespace, node, entry.view, heartbeat, link, entry.flags);
     }
 
     /// The partition `namespace` registered another life of `node`.
@@ -170,8 +188,9 @@ where
     /// `namespace` by `request` now, one bit per node: the members that
     /// [`Self::handoff_candidates`] names whose latest answer to a heartbeat
     /// sent over their current link takes this partition. A shedding pass
-    /// reads the answers of its heartbeats, and a grant of the coordinator
-    /// those since it arrived.
+    /// reads the answers of its heartbeats by [`PASS_REFUSALS`], and a grant
+    /// of the coordinator those since the capture of its move, or since it
+    /// arrived without one, as [`Self::grant_takers`] does.
     ///
     /// `None` once the handoff that made `request` ended: the node recovered,
     /// or the shedding pass that made it ended, or the grant expired. Another
@@ -183,7 +202,6 @@ where
         namespace: IggyNamespace,
         request: &PreparedPrimaryTransfer,
     ) -> Option<u32> {
-        let link = |node| self.bus.replica_link_epoch(node);
         match request.origin {
             PrimaryTransferOrigin::Overload => {
                 let PrimaryHandoff::Walking {
@@ -197,15 +215,16 @@ where
                     return None;
                 };
                 (self.node_overloaded() && handed_off.contains(&(namespace, *request))).then(|| {
-                    self.handoff_candidates(consensus, *leaving) & answers.takers(namespace, link)
+                    let link = |node| self.bus.replica_link_epoch(node);
+                    self.handoff_candidates(consensus, *leaving)
+                        & answers.takers(namespace, link, PASS_REFUSALS)
                 })
             }
             PrimaryTransferOrigin::Coordinator => {
                 let granted = self.primary_handoff.granted.borrow();
                 match granted.grants.get(&namespace) {
                     Some(Grant::Arrived { request: grant, .. }) if grant == request => Some(
-                        self.handoff_candidates(consensus, 0)
-                            & granted.answers.takers(namespace, link),
+                        self.grant_takers(consensus, namespace, request.target, &granted.answers),
                     ),
                     _ => None,
                 }
@@ -336,8 +355,7 @@ where
                 if self.replicas_move(namespace, request.created_revision) {
                     return false;
                 }
-                let takers = self.handoff_candidates(consensus, 0)
-                    & answers.takers(namespace, |node| self.bus.replica_link_epoch(node));
+                let takers = self.grant_takers(consensus, namespace, request.target, answers);
                 // The coordinator grants the moves of a round at once, and
                 // refusing all but a few would hold each of them until
                 // `TRANSFER_TIMEOUT`, so a grant over the limits waits for a
@@ -354,6 +372,26 @@ where
                 *deferred
             }
         }
+    }
+
+    /// The voters other than this node that `answers` show taking the grant
+    /// of the coordinator to hand the partition of `namespace` to `target`,
+    /// one bit per node. The probes of the move judged the votes of the
+    /// target and the witnesses, so an answer turns the grant down only by
+    /// what changed since: the target declines to lead, or a voter recovers
+    /// its storage or cannot confirm its copy.
+    fn grant_takers(
+        &self,
+        consensus: &VsrConsensus<B>,
+        namespace: IggyNamespace,
+        target: u8,
+        answers: &HeartbeatAnswers,
+    ) -> u32 {
+        let link = |node| self.bus.replica_link_epoch(node);
+        let target = 1_u32.checked_shl(u32::from(target)).unwrap_or(0);
+        let takers = (answers.takers(namespace, link, GRANT_TARGET_REFUSALS) & target)
+            | (answers.takers(namespace, link, GRANT_WITNESS_REFUSALS) & !target);
+        self.handoff_candidates(consensus, 0) & takers
     }
 }
 

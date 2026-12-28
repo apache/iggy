@@ -18,6 +18,7 @@
 //! An overloaded node gives up the partition primaries it leads, with the
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
+use super::takers::PASS_REFUSALS;
 use super::{
     GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, PrimaryHandoff, STATUS_ENTRIES_PER_FRAME,
     partition_kept_up, partition_log_ready,
@@ -324,7 +325,7 @@ where
             let consensus = partition.consensus();
             let candidates = self.handoff_candidates(consensus, *leaving);
             let link = |node| self.bus.replica_link_epoch(node);
-            let takers = answers.takers(namespace, link);
+            let takers = answers.takers(namespace, link, PASS_REFUSALS);
             // A member that declines answered, but one may still take the
             // partition while none does.
             if waiting_for_answers

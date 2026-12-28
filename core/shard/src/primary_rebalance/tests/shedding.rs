@@ -537,6 +537,103 @@ fn given_a_grant_of_the_coordinator_when_fresh_answers_confirm_it_should_start_t
     }
 }
 
+/// The probes of a move judged that its target can lead, and that its
+/// witnesses can vote, in the view that elects the target. A heartbeat answer
+/// judges a vote by the current view, so for a grant of the coordinator a
+/// vote in a later view turns nobody down, and a witness that declines to
+/// lead still votes. A target that declines to lead, or a voter that recovers
+/// its storage or cannot confirm its copy, still turns the grant down, both
+/// before the drain and when the source rechecks after it.
+#[compio::test]
+async fn given_a_grant_of_the_coordinator_when_a_voter_declines_to_lead_or_voted_later_should_judge_it_as_its_probe_did()
+ {
+    for (target_flags, witness_flags, takes, case) in [
+        (0, 0, true, "both take the partition"),
+        (
+            0,
+            CommitReplyEntry::LEAVING,
+            true,
+            "the witness declines to lead",
+        ),
+        (
+            0,
+            CommitReplyEntry::ACKS_FENCED,
+            true,
+            "the witness voted in a later view",
+        ),
+        (
+            CommitReplyEntry::ACKS_FENCED,
+            0,
+            true,
+            "the target voted in a later view",
+        ),
+        (
+            CommitReplyEntry::LEAVING,
+            0,
+            false,
+            "the target declines to lead",
+        ),
+        (
+            0,
+            CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING,
+            false,
+            "the witness cannot confirm its copy",
+        ),
+        (
+            0,
+            CommitReplyEntry::STORAGE_RECOVERING,
+            false,
+            "the witness recovers its storage",
+        ),
+    ] {
+        let (shard, _inbox, namespace, _request) = answered_grant(target_flags, witness_flags);
+        shard.tick_granted_transfers();
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            usize::from(takes),
+            "the drain: {case}"
+        );
+
+        let (shard, _inbox, namespace, request) = answered_grant(target_flags, witness_flags);
+        let expected = if takes {
+            Status::ViewChange
+        } else {
+            Status::Normal
+        };
+        assert_eq!(
+            apply(&shard, namespace, request).await,
+            expected,
+            "the recheck: {case}"
+        );
+    }
+}
+
+/// A shard, and its inbox, of a node that leads a partition of four voters
+/// while the last one is down, with a grant of the coordinator to hand it to
+/// `SOURCE`. `SOURCE` answered a heartbeat since with `target_flags`, and
+/// `TARGET`, the one witness that a view change quorum needs, with
+/// `witness_flags`.
+fn answered_grant(
+    target_flags: u8,
+    witness_flags: u8,
+) -> (
+    TestShard,
+    Receiver<ShardFrame>,
+    IggyNamespace,
+    PreparedPrimaryTransfer,
+) {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    let (shard, inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.bus.links_down.set(1 << LAST);
+    let request = grant(&shard, namespace, SOURCE, false);
+    answer_heartbeats(&shard, &[SOURCE], target_flags);
+    answer_heartbeats(&shard, &[TARGET], witness_flags);
+    (shard, inbox, namespace, request)
+}
+
 /// The capture of a move comes before its grant, so the answers to the
 /// heartbeats sent since then let the grant start its drain on arrival. A
 /// voter that restarted after its answer counts only by a newer one.
