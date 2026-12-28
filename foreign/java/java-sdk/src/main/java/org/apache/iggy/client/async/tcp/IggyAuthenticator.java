@@ -32,6 +32,7 @@ import org.apache.iggy.serde.CommandCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -39,8 +40,6 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 final class IggyAuthenticator {
-    private static final int STALE_CLIENT = 30;
-    private static final int UNAUTHENTICATED = 40;
     private static final Logger log = LoggerFactory.getLogger(IggyAuthenticator.class);
     private static final AttributeKey<Long> AUTH_GENERATION_KEY = AttributeKey.valueOf("AUTH_GENERATION");
 
@@ -98,7 +97,7 @@ final class IggyAuthenticator {
             payload.release();
             call.fail(state.lineageEnded(null));
         } else if (connection.isAuthenticated()
-                || AsyncTcpConnection.isLoginCode(call.commandCode())
+                || TcpConnectionSupport.isLoginCode(call.commandCode())
                 || connection.isAllowedBeforeAuthentication(call.commandCode())) {
             connection.acquireForCall(call, payload, requiredSessionGeneration);
         } else {
@@ -209,18 +208,18 @@ final class IggyAuthenticator {
                             payload.release();
                             return CompletableFuture.completedFuture(response);
                         }
-                        IggyServerException serverError = AsyncTcpConnection.findServerError(error);
+                        IggyServerException serverError = TcpConnectionSupport.findServerError(error);
                         if (serverError != null) {
                             // A stale client eviction drops the link and keeps the session, so the request
                             // binds it again on a new link.
-                            if (serverError.getRawErrorCode() == STALE_CLIENT
+                            if (serverError.getRawErrorCode() == IggyErrorCode.STALE_CLIENT.getCode()
                                     && AsyncTcpConnection.lostLink(bindState, serverError)) {
                                 payload.release();
                                 return CompletableFuture.<ByteBuf>failedFuture(new IggyConnectionException(
                                         "The server dropped the link during BindSession", serverError));
                             }
-                            if (serverError.getRawErrorCode() == UNAUTHENTICATED
-                                    || serverError.getRawErrorCode() == STALE_CLIENT) {
+                            if (serverError.getRawErrorCode() == IggyErrorCode.UNAUTHENTICATED.getCode()
+                                    || serverError.getRawErrorCode() == IggyErrorCode.STALE_CLIENT.getCode()) {
                                 payload.release();
                                 if (callerState.signedOut() || bindState.signedOut()) {
                                     return CompletableFuture.<ByteBuf>failedFuture(
@@ -251,6 +250,7 @@ final class IggyAuthenticator {
             return CompletableFuture.failedFuture(notSignedIn(connection));
         }
         long generation = consensusSession.owner().generation();
+        OptionalLong expectedUserId = connection.sessionLogin().expectedUserId();
         CompletableFuture<ByteBuf> loginFuture = new CompletableFuture<>();
         AsyncTcpConnection.TransientFailoverState signInState = new AsyncTcpConnection.TransientFailoverState();
         signInState.startIn(consensusSession);
@@ -262,8 +262,30 @@ final class IggyAuthenticator {
                 loginFuture,
                 requestDeadlineNanos,
                 signInState);
-        return loginFuture.whenComplete((response, error) ->
-                connection.forgetRefusedSignIn(generation, authentication.version(), signInState, callerState, error));
+        return loginFuture
+                .handle((response, error) -> {
+                    if (error == null && expectedUserId.isPresent() && response.readableBytes() >= Integer.BYTES) {
+                        long returnedUserId = response.getUnsignedIntLE(response.readerIndex());
+                        if (returnedUserId != expectedUserId.getAsLong()) {
+                            response.release();
+                            IggyServerException mismatch =
+                                    new IggyServerException(IggyErrorCode.UNAUTHENTICATED.getCode());
+                            long currentGeneration = consensusSession.owner().generation();
+                            connection.forgetRefusedSignIn(
+                                    currentGeneration, authentication.version(), signInState, callerState, mismatch);
+                            connection.discardAuthentication();
+                            consensusSession.reset();
+                            return CompletableFuture.<ByteBuf>failedFuture(mismatch);
+                        }
+                    }
+                    if (error != null) {
+                        connection.forgetRefusedSignIn(
+                                generation, authentication.version(), signInState, callerState, error);
+                        return CompletableFuture.<ByteBuf>failedFuture(error);
+                    }
+                    return CompletableFuture.completedFuture(response);
+                })
+                .thenCompose(Function.identity());
     }
 
     /** Uses credentials after any change that committed while the refused bind awaited its reply. */

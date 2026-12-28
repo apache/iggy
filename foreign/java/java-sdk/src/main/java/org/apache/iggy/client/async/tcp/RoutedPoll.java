@@ -213,7 +213,7 @@ final class RoutedPoll {
             attemptDeadline = deadline - DeferredPollOptions.REPLY_MARGIN.toNanos();
         }
         // A later refusal of another kind supersedes it, so the call reports the last one.
-        capacityRefusal = PollRouter.isCapacityRefusal(refusal) ? refusal : null;
+        capacityRefusal = PollPayloads.isCapacityRefusal(refusal) ? refusal : null;
         if (attemptDeadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(delayMillis)) {
             fail(deadlineRefusal());
             return false;
@@ -279,7 +279,7 @@ final class RoutedPoll {
         if (error != null
                 && !state.committed()
                 && (state.wasUncertain()
-                        || PollRouter.unwrap(error) instanceof IggyOperationException operationError
+                        || PollPayloads.unwrap(error) instanceof IggyOperationException operationError
                                 && operationError.getErrorCode() == IggyErrorCode.OPERATION_UNCERTAIN)) {
             state.retainTicket();
         } else {
@@ -291,7 +291,7 @@ final class RoutedPoll {
         result.completeExceptionally(
                 state.ticket() != null && state.wasUncertain() && !state.committed()
                         ? state.retainTicket()
-                        : PollRouter.unwrap(error));
+                        : PollPayloads.unwrap(error));
     }
 
     /** Ends a poll between attempts, preserving uncertainty once its frame may have been sent. */

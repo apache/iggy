@@ -83,6 +83,9 @@ final class Partition {
     CompletableFuture<Void> seeking;
     // The offset store or commit in flight on this partition. Later commits and auto stores serialize behind it.
     CompletableFuture<Void> storing;
+    boolean drainScheduled;
+    final Deque<PartitionOffsetStore.PendingCommit> pendingCommits = new ArrayDeque<>();
+    PartitionOffsetStore.PendingAutoStore pendingAutoStore;
     // The server refused a read with NotPrimary, so the partition reads nothing until the next lookup of the groups
     // ends.
     boolean misrouted;
@@ -159,18 +162,23 @@ final class Partition {
         if (readGeneration > deliveredGeneration) {
             deliveredGeneration = readGeneration;
             firstDelivered = null;
+            delivered = null;
             committed = null;
             counted = null;
             deliveredAtLoss = null;
             sinceStore = 0;
         }
-        if (firstDelivered == null) {
+        if (firstDelivered == null || first.compareTo(firstDelivered) < 0) {
             firstDelivered = first;
         }
-        delivered = last;
+        if (delivered == null || last.offset().compareTo(delivered.offset()) > 0) {
+            delivered = last;
+        }
         if (readGeneration < generation) {
             // The membership was lost before this record.
-            deliveredAtLoss = last.offset();
+            if (deliveredAtLoss == null || delivered.offset().compareTo(deliveredAtLoss) > 0) {
+                deliveredAtLoss = delivered.offset();
+            }
         }
     }
 }

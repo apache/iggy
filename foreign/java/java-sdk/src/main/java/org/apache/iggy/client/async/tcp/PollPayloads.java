@@ -22,12 +22,24 @@ package org.apache.iggy.client.async.tcp;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import org.apache.iggy.client.ConnectionInfo;
+import org.apache.iggy.exception.IggyConnectionException;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyNotConnectedException;
+import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyTimeoutException;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.serde.CommandCode;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletionException;
 
 /** Binary layout helpers for routed poll, deferred poll, fetch and offset payloads. */
 final class PollPayloads {
@@ -138,5 +150,60 @@ final class PollPayloads {
         skipIdentifier(fields);
         skipIdentifier(fields);
         return fields.readerIndex();
+    }
+
+    /** The routing target of {@code partition}, which follows the encoded stream and topic identifiers. */
+    static byte[] target(byte[] topic, long partition) {
+        return takeBytes(
+                Unpooled.buffer(topic.length + Integer.BYTES).writeBytes(topic).writeIntLE((int) partition));
+    }
+
+    static List<List<Long>> groupByPrimary(List<Long> partitions, Map<Long, PollRouter.Route> routes) {
+        Map<ConnectionInfo, List<Long>> byPrimary = new LinkedHashMap<>();
+        for (long partition : partitions) {
+            byPrimary
+                    .computeIfAbsent(routes.get(partition).endpoint(), primary -> new ArrayList<>())
+                    .add(partition);
+        }
+        List<List<Long>> groups = new ArrayList<>();
+        for (List<Long> group : byPrimary.values()) {
+            for (int start = 0; start < group.size(); start += FetchMessages.MAX_PARTITIONS_PER_REQUEST) {
+                int end = Math.min(group.size(), start + FetchMessages.MAX_PARTITIONS_PER_REQUEST);
+                groups.add(List.copyOf(group.subList(start, end)));
+            }
+        }
+        return List.copyOf(groups);
+    }
+
+    static Throwable unwrap(Throwable error) {
+        return error instanceof CompletionException && error.getCause() != null ? unwrap(error.getCause()) : error;
+    }
+
+    static boolean isNotAccepted(Throwable error) {
+        return unwrap(error) instanceof IggyServerException server
+                && server.getRawErrorCode() == AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED;
+    }
+
+    static boolean connectionFailed(Throwable error) {
+        if (error instanceof AsyncTcpConnection.LinkFailure) {
+            return true;
+        }
+        if (error instanceof CompletionException && error.getCause() != null) {
+            return connectionFailed(error.getCause());
+        }
+        return error instanceof IggyConnectionException
+                || error instanceof IggyNotConnectedException
+                || error instanceof IggyTimeoutException
+                || error instanceof IOException;
+    }
+
+    /**
+     * Whether the primary refused for lack of room, deferred poll capacity or the free-space reserve of its data disk.
+     * It committed nothing and is still the primary, so the route stays and the same primary is asked again.
+     */
+    static boolean isCapacityRefusal(IggyServerException refusal) {
+        return refusal != null
+                && (refusal.getErrorCode() == IggyErrorCode.DEFERRED_POLL_CAPACITY_EXCEEDED
+                        || refusal.getErrorCode() == IggyErrorCode.FREE_SPACE_RESERVE_REACHED);
     }
 }

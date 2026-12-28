@@ -99,7 +99,7 @@ final class FetchMessages {
         List<Long> partitions = List.copyOf(targets.keySet());
         ByteBuf payload = payload(consumer, topic, targets, count, autoCommit, options);
         CompletableFuture<ByteBuf> reply = send(router, payload, topic, partitions, deadline, state);
-        return AsyncTcpConnection.mapResponse(reply, body -> {
+        return TcpConnectionSupport.mapResponse(reply, body -> {
             try {
                 List<FetchedMessages> sections = attachRecovery(BytesDeserializer.readFetchedMessages(body), state);
                 markMoved(router, topic, sections);
@@ -201,7 +201,7 @@ final class FetchMessages {
         if (state.ticket() == null || !state.ticket().commitsOnRead()) {
             return null;
         }
-        IggyServerException refusal = AsyncTcpConnection.findServerError(error);
+        IggyServerException refusal = TcpConnectionSupport.findServerError(error);
         if (error != null) {
             if (unsentWriteFailure
                     || (!failedByLink
@@ -312,7 +312,7 @@ final class FetchMessages {
             List<Long> partitions,
             long deadline,
             AsyncTcpConnection.TransientFailoverState state) {
-        int first = PollRouter.waitParameters(payload, payload.readerIndex()) + LIMITS_BYTES;
+        int first = PollPayloads.waitParameters(payload, payload.readerIndex()) + LIMITS_BYTES;
         List<Long> unfenced = unfencedPartitions(payload, first);
         if (unfenced.isEmpty()) {
             return sendResolved(router, payload, topic, partitions, deadline, state);
@@ -329,7 +329,7 @@ final class FetchMessages {
             if (error != null || result.isDone()) {
                 payload.release();
                 if (error != null) {
-                    result.completeExceptionally(PollRouter.unwrap(error));
+                    result.completeExceptionally(PollPayloads.unwrap(error));
                 }
                 return;
             }
@@ -341,7 +341,7 @@ final class FetchMessages {
             }
             reply.whenComplete((body, failed) -> {
                 if (failed != null) {
-                    result.completeExceptionally(PollRouter.unwrap(failed));
+                    result.completeExceptionally(PollPayloads.unwrap(failed));
                 } else if (!result.complete(body)) {
                     body.release();
                 }
@@ -396,7 +396,7 @@ final class FetchMessages {
                 }
                 return;
             }
-            var refusal = AsyncTcpConnection.findServerError(error);
+            var refusal = TcpConnectionSupport.findServerError(error);
             if (refusal != null && refusal.getRawErrorCode() == AsyncTcpConnection.NOT_PRIMARY) {
                 router.mayHaveMoved(topic, partitions);
             }
@@ -452,7 +452,7 @@ final class FetchMessages {
      * polls of those partitions. Any other fetch only reads, and takes no lane.
      */
     static List<ConsensusSession.LaneKey> progressLanes(ByteBuf payload) {
-        int limits = PollRouter.waitParameters(payload, payload.readerIndex());
+        int limits = PollPayloads.waitParameters(payload, payload.readerIndex());
         long targetsCount = payload.getUnsignedIntLE(limits + TARGETS_COUNT_OFFSET);
         int first = limits + LIMITS_BYTES;
         boolean progress = commits(payload);
@@ -467,7 +467,7 @@ final class FetchMessages {
 
     /** Whether the fetch whose body is {@code payload} commits the consumer offset of each partition that it reads. */
     static boolean commits(ByteBuf payload) {
-        return payload.getUnsignedByte(PollRouter.waitParameters(payload, payload.readerIndex()) + AUTO_COMMIT_OFFSET)
+        return payload.getUnsignedByte(PollPayloads.waitParameters(payload, payload.readerIndex()) + AUTO_COMMIT_OFFSET)
                 != 0;
     }
 
@@ -503,7 +503,7 @@ final class FetchMessages {
      * the byte limit of the request, or one record of the largest size, which the server returns alone above it.
      */
     static long replyLimit(ByteBuf frame) {
-        int limits = PollRouter.waitParameters(frame, frame.readerIndex() + VsrHeaders.HEADER_SIZE);
+        int limits = PollPayloads.waitParameters(frame, frame.readerIndex() + VsrHeaders.HEADER_SIZE);
         return BytesDeserializer.FETCH_SECTIONS_COUNT_BYTES
                 + frame.getUnsignedIntLE(limits + TARGETS_COUNT_OFFSET) * BytesDeserializer.FETCH_SECTION_BYTES
                 + Math.max(frame.getUnsignedIntLE(limits + MAX_BYTES_OFFSET), DeferredPollOptions.MAX_RECORD_SIZE);
@@ -511,7 +511,7 @@ final class FetchMessages {
 
     /** The largest reply body of the deferred poll in {@code frame}: its byte limit, or one record of the largest size. */
     static long pollReplyLimit(ByteBuf frame) {
-        return Math.max(PollRouter.deferredMaxBytes(frame), DeferredPollOptions.MAX_RECORD_POLL_REPLY_SIZE);
+        return Math.max(PollPayloads.deferredMaxBytes(frame), DeferredPollOptions.MAX_RECORD_POLL_REPLY_SIZE);
     }
 
     static void configureResponse(VsrResponseHandler.PendingRequest pending, ByteBuf frame) {

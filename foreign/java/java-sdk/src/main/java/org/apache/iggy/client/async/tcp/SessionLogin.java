@@ -41,15 +41,28 @@ final class SessionLogin {
     private int commandCode;
     private byte[] payload;
     private long version;
+    private Long expectedUserId;
 
     synchronized void set(int commandCode, byte[] payload) {
         this.commandCode = commandCode;
         this.payload = payload;
+        this.expectedUserId = null;
         version++;
+    }
+
+    synchronized void recordUserId(long userId) {
+        if (payload != null) {
+            this.expectedUserId = userId;
+        }
+    }
+
+    synchronized OptionalLong expectedUserId() {
+        return expectedUserId == null ? OptionalLong.empty() : OptionalLong.of(expectedUserId);
     }
 
     synchronized void clear() {
         payload = null;
+        expectedUserId = null;
         version++;
     }
 

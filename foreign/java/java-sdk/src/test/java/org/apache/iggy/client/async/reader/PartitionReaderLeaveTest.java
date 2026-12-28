@@ -468,6 +468,33 @@ class PartitionReaderLeaveTest {
         assertThat(transport.membership).containsExactly("join", "leave");
     }
 
+    @Test
+    void shouldWaitForInFlightManualCommitGateBeforeSendingLeaveOnClose() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, MANUAL);
+        try {
+            Checkpoint delivered = deliver(transport, reader);
+            transport.storeReply = new CompletableFuture<>();
+            CompletableFuture<Void> commit = reader.commit(delivered);
+            await(() -> !transport.sent.isEmpty());
+
+            CompletableFuture<Void> closing = reader.closeAsync();
+            TimeUnit.MILLISECONDS.sleep(50);
+            assertThat(transport.membership)
+                    .as("leave must wait until in-flight commit gate settles")
+                    .containsExactly("join");
+
+            transport.storeReply.complete(null);
+            commit.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            closing.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.membership).containsExactly("join", "leave");
+            assertThat(transport.stores).containsExactly(new Store(1, 1));
+        } finally {
+            transport.storeReply.complete(null);
+            closeGroupReader(reader, transport);
+        }
+    }
+
     private static PollOptions auto(CommitEvery every, CommitAfter after) {
         return MANUAL.withCommit(CommitPolicy.auto(new AutoCommit(Optional.empty(), Optional.of(every), after)));
     }

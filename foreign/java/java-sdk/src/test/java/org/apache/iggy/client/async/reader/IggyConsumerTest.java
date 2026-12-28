@@ -634,6 +634,40 @@ class IggyConsumerTest {
         }
     }
 
+    @Test
+    void shouldKeepConsumingAcrossSignInUnauthenticatedReadErrors() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = IggyConsumer.build(PartitionReader.builder(transport)
+                        .partitions(List.of(1L))
+                        .options(WAIT)
+                        .retryInterval(Duration.ofMillis(10)))
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            List<Long> received = new CopyOnWriteArrayList<>();
+            CompletableFuture<Void> resumed = new CompletableFuture<>();
+            CompletableFuture<Void> running = consumer.consume(message -> {
+                long offset = message.checkpoint().offset().longValue();
+                received.add(offset);
+                if (offset == 7) {
+                    resumed.complete(null);
+                }
+                return CompletableFuture.completedFuture(null);
+            });
+            // Trigger more than six consecutive UNAUTHENTICATED (40) refusals so PartitionReader emits
+            // ReadException(40).
+            for (int refusal = 0; refusal < 7; refusal++) {
+                transport.nextRead().answer(FakeTransport.refused(1, IggyErrorCode.UNAUTHENTICATED.getCode()));
+            }
+            // Simulate re-login succeeding: next read delivers offset 7 and consume() must still be alive.
+            transport.nextRead().answer(section(1, 7));
+            resumed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(running).isNotDone();
+            assertThat(received).containsExactly(7L);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
     /** Leaves a batch queued in the reader: its read answers a {@code next()} that the caller cancelled. */
     private static void queue(IggyConsumer consumer, FakeTransport transport, FetchedMessages section)
             throws InterruptedException {

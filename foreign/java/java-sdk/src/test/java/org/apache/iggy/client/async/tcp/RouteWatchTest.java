@@ -32,10 +32,13 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.math.BigInteger;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.iggy.client.async.tcp.PartitionRoutesTest.route;
@@ -119,6 +122,9 @@ class RouteWatchTest {
         assertThat(channel.runScheduledPendingTasks()).isPositive();
         next.activeExchange.cancel(false);
         watch.watch(router, next, current, next.activeExchange, channel::eventLoop);
+        // The timer stays armed without cross-thread cancellation and stops once tick() observes an empty set.
+        clock.set(INTERVAL.toNanos());
+        channel.advanceTimeBy(INTERVAL.toNanos(), TimeUnit.NANOSECONDS);
         assertThat(channel.runScheduledPendingTasks()).isNegative();
     }
 
@@ -129,6 +135,44 @@ class RouteWatchTest {
         watch.stop();
         assertThat(channel.runScheduledPendingTasks()).isNegative();
         assertThat(write.activeExchange).isNotDone();
+    }
+
+    @Test
+    void shouldCapProbesPerTickAndSpreadOverflowToNextTick() {
+        AtomicInteger probed = new AtomicInteger();
+        RouteWatch.ProbeAction prober = (poll, sentRoute, exchange) -> {
+            probed.incrementAndGet();
+            return CompletableFuture.completedFuture(false);
+        };
+        List<RoutedPoll> writes = new ArrayList<>();
+        int total = RouteWatch.MAX_PROBES_PER_TICK + 5;
+        for (int i = 0; i < total; i++) {
+            RoutedPoll poll = write();
+            writes.add(poll);
+            watch.watch(prober, poll, current, poll.activeExchange, channel::eventLoop);
+        }
+        clock.set(INTERVAL.toNanos());
+        channel.advanceTimeBy(INTERVAL.toNanos(), TimeUnit.NANOSECONDS);
+        long nextDelay = channel.runScheduledPendingTasks();
+        assertThat(probed).hasValue(RouteWatch.MAX_PROBES_PER_TICK);
+        assertThat(nextDelay).isPositive().isLessThan(INTERVAL.toNanos());
+
+        clock.addAndGet(nextDelay);
+        channel.advanceTimeBy(nextDelay, TimeUnit.NANOSECONDS);
+        channel.runScheduledPendingTasks();
+        assertThat(probed).hasValue(total);
+        writes.forEach(poll -> poll.activeExchange.cancel(false));
+    }
+
+    @Test
+    void shouldApplyJitterWithinConfiguredBound() {
+        Duration maxJitter = Duration.ofMillis(400);
+        watch.configure(Duration.ofSeconds(5), INTERVAL, maxJitter, clock::get);
+        RoutedPoll poll = write();
+        watch.watch(router, poll, current, poll.activeExchange, channel::eventLoop);
+        long delay = channel.runScheduledPendingTasks();
+        assertThat(delay).isBetween(INTERVAL.toNanos(), INTERVAL.plus(maxJitter).toNanos());
+        poll.activeExchange.cancel(false);
     }
 
     private static RoutedPoll write() {

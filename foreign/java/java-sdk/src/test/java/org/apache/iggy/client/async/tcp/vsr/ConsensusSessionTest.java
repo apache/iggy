@@ -864,6 +864,38 @@ class ConsensusSessionTest {
         }
     }
 
+    @Test
+    void shouldCompleteLineageChangedOnResetIfCurrentAndIgnoreTicketCompletions() {
+        ConsensusSession session = new ConsensusSession();
+        session.bind(42);
+        long[] identity = session.identity();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        var lane = new ConsensusSession.LaneKey(1, 1);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        try {
+            long lineage = session.lineage();
+            CompletableFuture<Void> signal = session.lineageChanged(lineage);
+            assertThat(signal).isNotDone();
+
+            var ticket = session.acquire(List.of(lane), true, VsrHeaders.HEADER_SIZE, deadline, channel.eventLoop())
+                    .join();
+            freezeAndSend(ticket, 1);
+            ticket.complete();
+            assertThat(signal)
+                    .as("ticket finishWrite/complete must not wake lineage waiters")
+                    .isNotDone();
+
+            assertThat(session.resetIfCurrent(identity[0], identity[1])).isTrue();
+            assertThat(signal)
+                    .as("resetIfCurrent must complete lineageChanged immediately")
+                    .isDone();
+            assertThat(session.lineageChanged(lineage)).isDone();
+        } finally {
+            session.reset();
+            channel.finishAndReleaseAll();
+        }
+    }
+
     private static void freezeAndSend(ConsensusSession.Ticket ticket, long requestId) {
         ByteBuf frame = Unpooled.buffer(VsrHeaders.HEADER_SIZE).writeZero(VsrHeaders.HEADER_SIZE);
         frame.setLongLE(VsrHeaders.REQUEST_ID_OFFSET, requestId);

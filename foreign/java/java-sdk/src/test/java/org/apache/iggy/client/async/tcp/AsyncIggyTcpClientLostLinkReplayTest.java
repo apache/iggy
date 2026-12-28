@@ -37,11 +37,14 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -49,6 +52,7 @@ import java.util.function.Supplier;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.BIND_SESSION_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.CREATE_STREAM_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_CLUSTER_METADATA_CODE;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_PARTITION_ROUTE_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_CREATE_STREAM;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_NON_REPLICATED;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_REGISTER;
@@ -339,6 +343,130 @@ class AsyncIggyTcpClientLostLinkReplayTest {
                 serverDone.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             } finally {
                 client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    /**
+     * When a peer stops reading and TCP/Netty outbound buffers fill, requests and close() with a committing read
+     * must still settle within their request timeout instead of hanging on writeFinished.
+     */
+    @Test
+    void shouldSettleRequestsAndCloseWithinTimeoutWhenPeerFreezesWithFullOutboundBuffer() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        CompletableFuture<Void> freezePeer = new CompletableFuture<>();
+        CompletableFuture<Void> releasePeer = new CompletableFuture<>();
+        try (ServerSocket socket = new ServerSocket(0, BACKLOG, loopback)) {
+            int port = socket.getLocalPort();
+            CompletableFuture<Void> serverDone = CompletableFuture.runAsync(() -> {
+                try (Socket clientSocket = socket.accept()) {
+                    clientSocket.setReceiveBufferSize(4096);
+                    InputStream in = clientSocket.getInputStream();
+                    OutputStream out = clientSocket.getOutputStream();
+                    while (!freezePeer.isDone()) {
+                        byte[] header = in.readNBytes(256);
+                        if (header.length < 256) {
+                            return;
+                        }
+                        ByteBuffer hdr = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                        int size = hdr.getInt(48);
+                        long reqId = hdr.getLong(168);
+                        int op = hdr.getInt(176);
+                        int code = hdr.getInt(196);
+                        int bodyLen = size - 256;
+                        if (bodyLen > 0) {
+                            in.readNBytes(bodyLen);
+                        }
+                        ByteBuf replyBody;
+                        if (op == OPERATION_REGISTER) {
+                            replyBody = registerBody(1);
+                        } else if (code == GET_CLUSTER_METADATA_CODE) {
+                            replyBody = AsyncIggyTcpClientTransientFailoverTest.singleNodeMetadata(port);
+                        } else if (code == GET_PARTITION_ROUTE_CODE) {
+                            replyBody = Unpooled.buffer(25)
+                                    .writeLongLE(1L)
+                                    .writeLongLE(1L)
+                                    .writeIntLE(1)
+                                    .writeIntLE(1)
+                                    .writeByte(0);
+                        } else {
+                            replyBody = Unpooled.EMPTY_BUFFER;
+                        }
+                        byte[] replyBytes = new byte[replyBody.readableBytes()];
+                        replyBody.readBytes(replyBytes);
+                        replyBody.release();
+                        byte[] replyHeader = new byte[256];
+                        ByteBuffer reply = ByteBuffer.wrap(replyHeader).order(ByteOrder.LITTLE_ENDIAN);
+                        reply.putInt(48, 256 + replyBytes.length);
+                        reply.put(60, (byte) 8);
+                        reply.putLong(200, reqId);
+                        reply.putInt(208, op);
+                        reply.putInt(216, 0);
+                        out.write(replyHeader);
+                        out.write(replyBytes);
+                        out.flush();
+                        if (code == GET_PARTITION_ROUTE_CODE) {
+                            freezePeer.complete(null);
+                            break;
+                        }
+                    }
+                    releasePeer.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } catch (IOException | InterruptedException | ExecutionException | TimeoutException ignored) {
+                    // Expected on socket shutdown.
+                }
+            });
+            AsyncIggyTcpClient client = AsyncIggyTcpClient.builder()
+                    .host(loopback.getHostAddress())
+                    .port(port)
+                    .credentials("iggy", "iggy")
+                    .requestTimeout(Duration.ofMillis(400))
+                    .heartbeatInterval(Duration.ofHours(1))
+                    .shutdownQuietPeriod(Duration.ZERO)
+                    .build();
+            try {
+                client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.login().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                // Warm route cache, then peer freezes and stops reading from socket.
+                client.messages()
+                        .pollMessages(
+                                org.apache.iggy.identifier.StreamId.of(1L),
+                                org.apache.iggy.identifier.TopicId.of(1L),
+                                Optional.of(0L),
+                                org.apache.iggy.consumergroup.Consumer.of(1L),
+                                org.apache.iggy.message.PollingStrategy.offset(java.math.BigInteger.ZERO),
+                                1L,
+                                false)
+                        .exceptionally(ignored -> null);
+                freezePeer.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                // Flood enough large pings to saturate socket + Netty outbound buffer, then issue a committing poll.
+                byte[] chunk = new byte[64 * 1024];
+                List<CompletableFuture<?>> calls = new ArrayList<>();
+                for (int i = 0; i < 200; i++) {
+                    calls.add(client.sendBinaryRequest(PING_CODE, chunk));
+                }
+                CompletableFuture<?> committingPoll = client.messages()
+                        .pollMessages(
+                                org.apache.iggy.identifier.StreamId.of(1L),
+                                org.apache.iggy.identifier.TopicId.of(1L),
+                                Optional.of(0L),
+                                org.apache.iggy.consumergroup.Consumer.of(1L),
+                                org.apache.iggy.message.PollingStrategy.offset(java.math.BigInteger.ZERO),
+                                1L,
+                                true);
+                calls.add(committingPoll);
+
+                CompletableFuture<Void> closing = client.close();
+                closing.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                CompletableFuture.allOf(calls.toArray(CompletableFuture[]::new))
+                        .handle((ignored, error) -> null)
+                        .get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                long undone = calls.stream().filter(call -> !call.isDone()).count();
+                assertThat(undone).as("every call must settle within timeout").isZero();
+            } finally {
+                releasePeer.complete(null);
+                client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                serverDone.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             }
         }
     }

@@ -361,7 +361,7 @@ class AsyncIggyTcpClientEventLoopGroupTest {
                 client.login().get(5, TimeUnit.SECONDS);
 
                 CompletableFuture<byte[]> create = client.sendBinaryRequest(CREATE_STREAM_CODE, new byte[0]);
-                Throwable failure = PollRouter.unwrap(
+                Throwable failure = PollPayloads.unwrap(
                         create.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS));
                 assertThat(failure).isInstanceOf(IggyOperationException.class);
                 long operationId = ((IggyOperationException) failure).getOperationId();

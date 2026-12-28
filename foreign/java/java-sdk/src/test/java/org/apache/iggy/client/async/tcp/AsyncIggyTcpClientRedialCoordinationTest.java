@@ -57,7 +57,7 @@ import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailov
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class AsyncIggyTcpClientRedialRegressionTest {
+class AsyncIggyTcpClientRedialCoordinationTest {
     private static final int PING_CODE = CommandCode.System.PING.getValue();
     private static final int BIND_SESSION_CODE = CommandCode.System.BIND_SESSION.getValue();
     private static final int GET_STATS_CODE = CommandCode.System.GET_STATS.getValue();
@@ -468,6 +468,65 @@ class AsyncIggyTcpClientRedialRegressionTest {
                 client.sendBinaryRequest(GET_STATS_CODE, new byte[0]).get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
             } finally {
                 releaseBinding.complete(null);
+                client.close().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+                node.close();
+            }
+        }
+    }
+
+    @Test
+    void shouldRejectAutoSignInReplayWhenReturnedUserIdDiffersFromOriginalLogin() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket socket = new ServerSocket(0, 4, loopback)) {
+            int port = socket.getLocalPort();
+            AtomicInteger registers = new AtomicInteger();
+            MockNode node = MockNode.serve(socket, request -> {
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(port));
+                }
+                if (request.operation() == OPERATION_REGISTER) {
+                    int attempt = registers.incrementAndGet();
+                    int returnedUserId = attempt == 1 ? 1 : 99;
+                    ByteBuf body = Unpooled.buffer()
+                            .writeIntLE(0)
+                            .writeIntLE(returnedUserId)
+                            .writeLongLE(attempt)
+                            .writeIntLE(12 << 10)
+                            .writeByte(0);
+                    return Response.success(OPERATION_REGISTER, body);
+                }
+                return Response.success(request.operation(), Unpooled.EMPTY_BUFFER);
+            });
+            AsyncIggyTcpClient client = AsyncIggyTcpClient.builder()
+                    .host(loopback.getHostAddress())
+                    .port(port)
+                    .credentials("alice", "alice-password")
+                    .requestTimeout(Duration.ofSeconds(3))
+                    .heartbeatInterval(Duration.ofHours(1))
+                    .shutdownQuietPeriod(Duration.ZERO)
+                    .build();
+            try {
+                client.connect().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+                client.login().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+                assertThat(client.hasRememberedLogin()).isTrue();
+
+                // Drop connection and reject BindSession so automatic sign-in replays Register and gets userId 99.
+                node.rejectBindings = true;
+                node.dropConnections();
+
+                assertThatThrownBy(
+                                () -> client.system().getClusterMetadata().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS))
+                        .cause()
+                        .isInstanceOfSatisfying(
+                                IggyServerException.class,
+                                err -> assertThat(err.getRawErrorCode())
+                                        .isEqualTo(IggyErrorCode.UNAUTHENTICATED.getCode()));
+                AsyncIggyTcpClientEventLoopGroupTest.await(
+                        () -> !client.hasRememberedLogin(),
+                        "remembered login forgotten after userId mismatch",
+                        TIMEOUT);
+                assertThat(registers.get()).isGreaterThanOrEqualTo(2);
+            } finally {
                 client.close().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
                 node.close();
             }

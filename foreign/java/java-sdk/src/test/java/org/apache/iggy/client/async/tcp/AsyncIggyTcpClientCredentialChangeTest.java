@@ -45,6 +45,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientEndpointFailoverTest.FIRST_PASSWORD;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientEndpointFailoverTest.RECOVERY;
@@ -222,6 +223,66 @@ class AsyncIggyTcpClientCredentialChangeTest {
                         .contains("configured-password")
                         .doesNotContain("other-new-password");
             } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            server.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldNotDelayPasswordChangeReplyForTokenSessionGetUserAndCacheUnknownUserId() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        CompletableFuture<Void> getUserArrived = new CompletableFuture<>();
+        CompletableFuture<Void> releaseGetUser = new CompletableFuture<>();
+        AtomicInteger getUserCalls = new AtomicInteger();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            CompletableFuture<Void> server = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(1));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(serverSocket.getLocalPort()));
+                }
+                if (request.is(CommandCode.User.GET.getValue(), OPERATION_NON_REPLICATED)) {
+                    getUserCalls.incrementAndGet();
+                    getUserArrived.complete(null);
+                    releaseGetUser.join();
+                    return Response.success(OPERATION_NON_REPLICATED, userDetailsBody(OTHER_USER_ID, "other-user"));
+                }
+                if (request.operation() == CHANGE_PASSWORD_OPERATION) {
+                    return Response.committed(
+                            committedOperation(request.operation()),
+                            11,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                throw new IllegalStateException("Unexpected request: " + request);
+            });
+            AsyncIggyTcpClient client = client(serverSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.personalAccessTokens()
+                        .loginWithPersonalAccessToken("iggy-pat-token")
+                        .get(5, TimeUnit.SECONDS);
+
+                // changePassword must complete immediately without waiting on the held getUser lookup.
+                client.users()
+                        .changePassword(UserId.of(OTHER_USER_ID), "old", "new")
+                        .get(1, TimeUnit.SECONDS);
+                getUserArrived.get(5, TimeUnit.SECONDS);
+                releaseGetUser.complete(null);
+
+                // Wait for the background getUser cache entry, then verify a second changePassword sends no getUser.
+                client.users().getUser(UserId.of(OTHER_USER_ID)).get(5, TimeUnit.SECONDS);
+                int callsAfterExplicitGet = getUserCalls.get();
+                client.users()
+                        .changePassword(UserId.of(OTHER_USER_ID), "new", "newer")
+                        .get(5, TimeUnit.SECONDS);
+                client.system().getClusterMetadata().get(5, TimeUnit.SECONDS);
+                assertThat(getUserCalls)
+                        .as("non-matching user id lookup must be cached")
+                        .hasValue(callsAfterExplicitGet);
+            } finally {
+                releaseGetUser.complete(null);
                 client.close().get(5, TimeUnit.SECONDS);
             }
             server.get(5, TimeUnit.SECONDS);

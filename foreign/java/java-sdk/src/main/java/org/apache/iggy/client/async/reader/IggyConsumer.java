@@ -20,6 +20,8 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.exception.IggyClientException;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.AutoCommit;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitAfter;
@@ -96,7 +98,9 @@ public final class IggyConsumer {
      * <p>Cancelling, timing out (for example with {@link CompletableFuture#orTimeout}), or completing the returned
      * future externally before a result is claimed leaves any unread message or read error in the consumer for the
      * next call and stops an idle read. Once the consumer claims a result, a timeout leaves it intact and
-     * {@link CompletableFuture#cancel} returns {@code false}.
+     * {@link CompletableFuture#cancel} returns {@code false}. In the narrow window between that claim and the handover
+     * completion, {@code cancel()} and external completion return {@code false} while {@code isDone()} is still
+     * {@code false}.
      */
     public CompletableFuture<ReceivedMessage> next() {
         Handover handover;
@@ -114,7 +118,8 @@ public final class IggyConsumer {
 
     /**
      * Runs {@code handler} on each message, one after another, until {@link #shutdown()} or the first failure of a
-     * handler or a read.
+     * handler or a read. A sign-in {@link ReadException} caused by {@link IggyErrorCode#UNAUTHENTICATED} (40) is
+     * non-fatal: the loop keeps running so the reader resumes reading by itself after the next login.
      *
      * @return a future that ends with the shutdown, or fails with the first error
      */
@@ -287,17 +292,31 @@ public final class IggyConsumer {
             handover = resumeTakeLocked();
         }
         handover.run();
-        return taken.thenCompose(message -> {
-            CompletableFuture<Void> handled;
-            try {
-                handled = handler.apply(message);
-            } catch (RuntimeException failure) {
-                handled = CompletableFuture.failedFuture(failure);
-            }
-            return handled.thenCompose(ignored -> after == CommitAfter.PROCESSING
-                    ? reader.countDelivered(message.checkpoint(), 1, message.endsBatch())
-                    : CompletableFuture.completedFuture(null));
-        });
+        return taken.handle((message, readError) -> {
+                    if (readError != null) {
+                        Throwable cause = unwrap(readError);
+                        if (isSignInReadError(cause)) {
+                            return CompletableFuture.<Void>completedFuture(null);
+                        }
+                        return CompletableFuture.<Void>failedFuture(cause);
+                    }
+                    CompletableFuture<Void> handled;
+                    try {
+                        handled = handler.apply(message);
+                    } catch (RuntimeException failure) {
+                        handled = CompletableFuture.failedFuture(failure);
+                    }
+                    return handled.thenCompose(ignored -> after == CommitAfter.PROCESSING
+                            ? reader.countDelivered(message.checkpoint(), 1, message.endsBatch())
+                            : CompletableFuture.completedFuture(null));
+                })
+                .thenCompose(Function.identity());
+    }
+
+    private static boolean isSignInReadError(Throwable error) {
+        return error instanceof ReadException readError
+                && readError.getCause() instanceof IggyServerException server
+                && server.getRawErrorCode() == IggyErrorCode.UNAUTHENTICATED.getCode();
     }
 
     private static Throwable unwrap(Throwable error) {
@@ -471,8 +490,14 @@ public final class IggyConsumer {
         int at = next.index;
         PolledMessages batch = next.batch;
         Checkpoint checkpoint = batch.checkpointAt(at).orElseThrow();
-        if (!reader.claimDelivery(batch.partitionId(), next.generation, checkpoint.offset(), checkpoint)) {
-            return null;
+        if (!reader.commitsOnRead()) {
+            if (!next.deliveryResolved) {
+                next.delivery = reader.deliveryFor(batch.partitionId(), next.generation);
+                next.deliveryResolved = true;
+            }
+            if (next.delivery == null || !next.delivery.claim(checkpoint.offset(), checkpoint)) {
+                return null;
+            }
         }
         next.index = at + 1;
         ReceivedMessage message = new ReceivedMessage(
@@ -602,6 +627,8 @@ public final class IggyConsumer {
     private static final class Held {
         private final PolledMessages batch;
         private final long generation;
+        private PartitionReader.PartitionDelivery delivery;
+        private boolean deliveryResolved;
         private int index;
 
         private Held(PartitionReader.Entry entry) {

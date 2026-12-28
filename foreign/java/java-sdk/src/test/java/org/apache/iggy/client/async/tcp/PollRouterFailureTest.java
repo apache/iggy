@@ -24,11 +24,12 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.IoEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.apache.iggy.client.ConnectionInfo;
-import org.apache.iggy.client.async.tcp.PollRouterRegressionTest.CountingDataLink;
-import org.apache.iggy.client.async.tcp.PollRouterRegressionTest.ManualTimers;
-import org.apache.iggy.client.async.tcp.PollRouterRegressionTest.OfflineCoordinator;
+import org.apache.iggy.client.async.tcp.PollRouterRerouteAndFreshnessTest.CountingDataLink;
+import org.apache.iggy.client.async.tcp.PollRouterRerouteAndFreshnessTest.ManualTimers;
+import org.apache.iggy.client.async.tcp.PollRouterRerouteAndFreshnessTest.OfflineCoordinator;
 import org.apache.iggy.client.async.tcp.vsr.VsrRequestEncoder;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.CommandCode;
@@ -52,7 +53,7 @@ import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailov
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.assertServerError;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.clusterMetadata;
 import static org.apache.iggy.client.async.tcp.PartitionRoutesTest.route;
-import static org.apache.iggy.client.async.tcp.PollRouterRegressionTest.routeBody;
+import static org.apache.iggy.client.async.tcp.PollRouterRerouteAndFreshnessTest.routeBody;
 import static org.apache.iggy.client.async.tcp.PollRouterTest.pollPayload;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -163,7 +164,8 @@ class PollRouterFailureTest {
         router.poll(pollPayload(), Optional.empty()).join().release();
         router.markClosed();
         ByteBuf ordinary = pollPayload();
-        assertServerError(router.poll(ordinary, Optional.empty()), NOT_ACCEPTED);
+        assertThatThrownBy(() -> router.poll(ordinary, Optional.empty()).join())
+                .hasCauseInstanceOf(IggyNotConnectedException.class);
         assertThat(ordinary.refCnt()).isZero();
         assertThat(writes).hasValue(1);
     }
@@ -238,6 +240,9 @@ class PollRouterFailureTest {
             assertThat(probes).hasValue(1);
             poll.activeExchange.complete(Unpooled.EMPTY_BUFFER);
             response.complete(routeBody(1, 1, 0, 0));
+            // The timer stays armed without cross-thread cancellation and stops on the next tick when idle.
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            channel.advanceTimeBy(1, TimeUnit.SECONDS);
             assertThat(channel.runScheduledPendingTasks()).isNegative();
             assertThat(poll.consumeMovedExchange()).isFalse();
         } finally {

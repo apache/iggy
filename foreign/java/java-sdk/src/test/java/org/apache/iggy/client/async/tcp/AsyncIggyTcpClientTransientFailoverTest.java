@@ -1205,7 +1205,7 @@ class AsyncIggyTcpClientTransientFailoverTest {
 
     /** The operation that a failed call names. */
     static long operationOf(CompletableFuture<?> call) {
-        return call.handle((ignored, error) -> ((IggyOperationException) PollRouter.unwrap(error)).getOperationId())
+        return call.handle((ignored, error) -> ((IggyOperationException) PollPayloads.unwrap(error)).getOperationId())
                 .join();
     }
 

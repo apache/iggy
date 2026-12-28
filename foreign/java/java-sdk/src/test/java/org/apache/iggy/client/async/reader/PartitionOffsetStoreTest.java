@@ -31,7 +31,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigInteger;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
@@ -112,7 +115,7 @@ class PartitionOffsetStoreTest {
     }
 
     @Test
-    void shouldIgnoreInFlightAndQueuedCommitsAfterThePartitionIsReplaced() throws Exception {
+    void shouldFailQueuedCommitAndIgnoreInFlightStoreAfterThePartitionIsReplaced() throws Exception {
         PartitionOffsetStore store = offsets(MANUAL);
         transport.storeReply = new CompletableFuture<>();
         var first = store.commit(partition, checkpoint, new CompletableFuture<>());
@@ -121,7 +124,13 @@ class PartitionOffsetStoreTest {
         assigned.put(partition.id, replacement);
 
         transport.storeReply.complete(null);
-        CompletableFuture.allOf(first, queued).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThatThrownBy(() -> queued.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .cause()
+                .isInstanceOfSatisfying(
+                        org.apache.iggy.exception.IggyServerException.class,
+                        err -> assertThat(err.getRawErrorCode())
+                                .isEqualTo(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode()));
         assertThat(transport.sent).containsExactly(new Store(1, 5));
         assertThat(partition.committed).isNull();
         assertThat(replacement.committed).isNull();
@@ -185,6 +194,128 @@ class PartitionOffsetStoreTest {
         partition.counted = earlier;
         assertThat(partition.committed).isEqualTo(checkpoint.offset());
         assertThat(partition.hasPendingStore()).isFalse();
+    }
+
+    @Test
+    void shouldMergePipelinedCommitsIntoOneHighestStoreAndPropagateFailureToAllMergedCallers() throws Exception {
+        PartitionOffsetStore store = offsets(MANUAL);
+        Checkpoint highest = section(1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+                .decode()
+                .checkpoint()
+                .orElseThrow();
+        partition.deliver(BigInteger.ZERO, highest, partition.generation);
+
+        transport.storeReply = new CompletableFuture<>();
+        CompletableFuture<Void> first =
+                store.commit(partition, section(1, 1).decode().checkpoint().orElseThrow(), new CompletableFuture<>());
+        List<CompletableFuture<Void>> queued = new ArrayList<>();
+        for (int offset = 2; offset <= 10; offset++) {
+            Checkpoint cp = section(1, offset).decode().checkpoint().orElseThrow();
+            queued.add(store.commit(partition, cp, new CompletableFuture<>()));
+        }
+        assertThat(transport.sent).containsExactly(new Store(1, 1));
+
+        transport.storeReply.complete(null);
+        first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        CompletableFuture.allOf(queued.toArray(CompletableFuture[]::new))
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(transport.sent).containsExactly(new Store(1, 1), new Store(1, 10));
+
+        // Now verify a merged failure fails every caller in the merged batch.
+        Checkpoint higher = section(1, 12).decode().checkpoint().orElseThrow();
+        partition.deliver(BigInteger.ZERO, higher, partition.generation);
+        CompletableFuture<Void> gateReply = new CompletableFuture<>();
+        transport.storeReply = gateReply;
+        CompletableFuture<Void> gate =
+                store.commit(partition, section(1, 11).decode().checkpoint().orElseThrow(), new CompletableFuture<>());
+        CompletableFuture<Void> mergedA =
+                store.commit(partition, section(1, 12).decode().checkpoint().orElseThrow(), new CompletableFuture<>());
+        Checkpoint thirteen = section(1, 13).decode().checkpoint().orElseThrow();
+        partition.deliver(BigInteger.ZERO, thirteen, partition.generation);
+        CompletableFuture<Void> mergedB = store.commit(partition, thirteen, new CompletableFuture<>());
+
+        CompletableFuture<Void> mergedReply = new CompletableFuture<>();
+        transport.storeReply = mergedReply;
+        gateReply.complete(null);
+        gate.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        IggyClientException storeError = new IggyClientException("store failed");
+        transport.storeFailures.add(storeError);
+        mergedReply.complete(null);
+        assertThatThrownBy(() -> mergedA.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCause(storeError);
+        assertThatThrownBy(() -> mergedB.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCause(storeError);
+    }
+
+    @Test
+    void shouldBoundCommitOwnerReReadByDeadlineAndUnblockAutoStoresBehindIt() throws Exception {
+        PartitionOffsetStore store = new PartitionOffsetStore(
+                transport,
+                IggyConsumerTest.auto(CommitAfter.DELIVERY),
+                IggyConsumerTest.auto(CommitAfter.DELIVERY).autoCommit(),
+                loop,
+                Duration.ofMillis(10).toNanos(),
+                assigned,
+                left,
+                () -> open,
+                () -> true,
+                ignored -> {});
+        store.commitOwnerReadBudget(Duration.ofMillis(40));
+        var refusal = serverError(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED);
+        transport.storeFailures.add(refusal);
+
+        CompletableFuture<Void> commit = store.commit(partition, checkpoint, new CompletableFuture<>());
+        // Answer owner re-read polls with transient refusals until the commit budget expires.
+        while (!commit.isDone()) {
+            FakeTransport.Read poll = transport.reads.poll(20, TimeUnit.MILLISECONDS);
+            if (poll != null) {
+                poll.answer(FakeTransport.refused(1, IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode()));
+            }
+        }
+        assertThatThrownBy(() -> commit.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCause(refusal);
+
+        // Auto store queued after the bounded commit succeeds without being blocked forever.
+        partition.counted = checkpoint;
+        store.flushThen().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(partition.committed).isEqualTo(checkpoint.offset());
+    }
+
+    @Test
+    void shouldFanOutAutoStoresAcrossPartitionsWithoutBlockingOtherPartitions() throws Exception {
+        Partition second = new Partition(2);
+        Checkpoint secondCp = section(2, 7).decode().checkpoint().orElseThrow();
+        second.context = second.owners.take(CONTEXT);
+        second.deliver(BigInteger.ZERO, secondCp, second.generation);
+        assigned.put(second.id, second);
+
+        CompletableFuture<Void> holdPartition1 = new CompletableFuture<>();
+        transport.storeReplies.put(1L, holdPartition1);
+        PartitionOffsetStore store = offsets(IggyConsumerTest.auto(CommitAfter.DELIVERY));
+        partition.counted = checkpoint;
+        second.counted = secondCp;
+
+        CompletableFuture<Void> flush = store.flushThen();
+        PartitionReaderStoredOffsetTest.await(() -> secondCp.offset().equals(second.committed));
+        assertThat(second.committed)
+                .as("partition 2 must store while partition 1 is still in flight")
+                .isEqualTo(secondCp.offset());
+        assertThat(flush).isNotDone();
+
+        holdPartition1.complete(null);
+        flush.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(partition.committed).isEqualTo(checkpoint.offset());
+    }
+
+    @Test
+    void shouldKeepMaxDeliveredOffsetWithinGeneration() {
+        Partition fresh = new Partition(2);
+        Checkpoint offset5 = section(2, 5).decode().checkpoint().orElseThrow();
+        Checkpoint offset4 = section(2, 4).decode().checkpoint().orElseThrow();
+        fresh.deliver(BigInteger.valueOf(5), offset5, fresh.generation);
+        fresh.deliver(BigInteger.valueOf(4), offset4, fresh.generation);
+        assertThat(fresh.delivered.offset()).isEqualTo(BigInteger.valueOf(5));
+        assertThat(fresh.firstDelivered).isEqualTo(BigInteger.valueOf(4));
     }
 
     private PartitionOffsetStore offsets(PollOptions options) {

@@ -48,15 +48,15 @@ record VsrExchange(
         int wait;
         int timeout;
         if (commandCode == CommandCode.Messages.POLL_DEFERRED.getValue()) {
-            wait = PollRouter.deferredWait(retainedFrame);
-            timeout = PollRouter.deferredTimeout(retainedFrame);
+            wait = PollPayloads.deferredWait(retainedFrame);
+            timeout = PollPayloads.deferredTimeout(retainedFrame);
         } else if (commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()) {
-            wait = PollRouter.waitParameters(retainedFrame, retainedFrame.readerIndex() + VsrHeaders.HEADER_SIZE);
+            wait = PollPayloads.waitParameters(retainedFrame, retainedFrame.readerIndex() + VsrHeaders.HEADER_SIZE);
             timeout = wait + Long.BYTES;
         } else {
             return retainedFrame;
         }
-        var options = PollRouter.deferredBudget(retainedFrame.getLongLE(wait), retainedFrame.getLongLE(timeout));
+        var options = PollPayloads.deferredBudget(retainedFrame.getLongLE(wait), retainedFrame.getLongLE(timeout));
         var remaining =
                 options.remaining(options.requestTimeout().minusNanos(requestDeadlineNanos - System.nanoTime()));
         if (remaining.isEmpty()

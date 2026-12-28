@@ -123,20 +123,21 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  *       a rebalance takes a partition away, and in {@link #closeAsync()}.
  *   <li>The reader stays usable after a {@link ReadException} and retries by itself. {@code HistoryUnavailable} stops
  *       its partition until a {@link #seek} when the position came from an earlier read of a history that is gone.
- *       {@code TieredReadFailed} stops its partition until a {@link #seek} at the first refusal. A
- *       refusal that a quick retry does not change, such as {@code Unauthorized}, is retried after a wait that doubles
- *       each time, and after six in a row it stops its partition until a {@link #seek} with one error.
- *       {@code Unauthenticated} (40) is an exception: while signed out, the partition retries at the flat retry
- *       interval, reports once after six refusals in a row without stopping, and resumes after the next login. A
- *       refusal because another member owns a partition is not a leave: the partition keeps its state, names owner
- *       generation 0, and asks for its assignment. It reads again after a wait that doubles each time, and six such refusals in
- *       a row are reported once. After such a refusal of an offset write of a partition that stays assigned, the
- *       reader reads the partition once for the owner that the server installed. If that read serves the incarnation
- *       of the write, the write goes once more for that owner. The start of {@link #closeAsync()} ends that read for a
- *       seek write, for an automatic store and for a {@link #commit}, and their refusal stands. A cancel of a
- *       {@link #commit} ends that read for its write too. The writes of {@link #closeAsync()} read their owner until a
- *       cancel of the first call, and at most until 10 s after the close started. A read in flight at that end can
- *       still get an answer, but that answer leads to no write.
+ *       {@code TieredReadFailed} stops its partition until a {@link #seek} at the first refusal. A refusal that a
+ *       quick retry does not change, such as {@code Unauthorized}, is retried after a wait that doubles each time, and
+ *       after six in a row it stops its partition until a {@link #seek} with one error. {@code Unauthenticated} (40)
+ *       is an exception: while signed out, the partition retries at the flat retry interval, reports an error after
+ *       every six refusals in a row without stopping (keeping at most one unread sign-in error per partition and
+ *       generation), and resumes after the next login. A refusal because another member owns a partition is not a
+ *       leave: the partition keeps its state, names owner generation 0, and asks for its assignment. It reads again
+ *       after a wait that doubles each time, and six such refusals in a row are reported once. After such a refusal of
+ *       an offset write of a partition that stays assigned, the reader reads the partition once for the owner that the
+ *       server installed. If that read serves the incarnation of the write, the write goes once more for that owner.
+ *       The start of {@link #closeAsync()} ends that read for a seek write, for an automatic store and for a
+ *       {@link #commit}, and their refusal stands. A cancel of a {@link #commit}, or the 10 s owner-read budget of the
+ *       commit, ends that read for its write too. The writes of {@link #closeAsync()} read their owner until a cancel
+ *       of the first call, and at most until 10 s after the close started. A read in flight at that end can still get
+ *       an answer, but that answer leads to no write.
  * </ul>
  *
  * <p>The futures of a reader complete on its own thread, so a callback must not block.
@@ -301,24 +302,15 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     /**
-     * Atomically checks that {@code partitionId} is still assigned in {@code generation} and records {@code checkpoint}
-     * as handed over so a concurrent revocation or membership loss applies the delivery before checking whether the
-     * partition is unsettled.
+     * Resolves the delivery record for {@code partitionId} in {@code generation} once per held batch, or null if the
+     * partition is not assigned in that generation.
      */
-    boolean claimDelivery(long partitionId, long generation, BigInteger offset, Checkpoint checkpoint) {
+    PartitionDelivery deliveryFor(long partitionId, long generation) {
         if (onRead) {
-            return true;
+            return null;
         }
-        PartitionDelivery claimed = assignedGenerations.computeIfPresent(partitionId, (id, delivery) -> {
-            if (delivery.generation == generation) {
-                if (delivery.firstOffset == null) {
-                    delivery.firstOffset = offset;
-                }
-                delivery.lastDelivered = checkpoint;
-            }
-            return delivery;
-        });
-        return claimed != null && claimed.generation == generation;
+        PartitionDelivery delivery = assignedGenerations.get(partitionId);
+        return delivery != null && delivery.generation == generation ? delivery : null;
     }
 
     /**
@@ -343,10 +335,12 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * Stores the offset of a checkpoint that this reader delivered. A checkpoint that it did not deliver in the current
      * generation of its partition, as one of an older generation, stores nothing, and so does a checkpoint at or below
-     * the last commit of the generation. After its partition left, a checkpoint still stores until the server
-     * hands the partition over. A store whose outcome stays unknown fails the commit, and the reader releases it in the
-     * client, so a retry can store. After a refusal as not the owner, the commit reads the owner until its caller
-     * cancels the returned future or {@link #closeAsync()} starts. Then the refusal stands: the commit fails with it
+     * the highest offset stored in the generation, by commit or automatic store. After its partition left, a
+     * checkpoint still stores until the server hands the partition over. If a commit waits behind an earlier store and
+     * the generation or assignment changes before launch, it fails instead of succeeding silently. A store whose
+     * outcome stays unknown fails the commit, and the reader releases it in the client, so a retry can store. After a
+     * refusal as not the owner, the commit reads the owner until its caller cancels the returned future, the 10 s
+     * owner-read budget expires, or {@link #closeAsync()} starts. Then the refusal stands: the commit fails with it
      * and sends no further store.
      *
      * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} under {@code OnRead}, and for a
@@ -1700,10 +1694,20 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     private static void applyRecordedDelivery(Partition partition, PartitionDelivery recorded) {
-        if (recorded != null
-                && recorded.lastDelivered != null
-                && partition.owners.named(recorded.lastDelivered.context())) {
-            partition.deliver(recorded.firstOffset, recorded.lastDelivered, recorded.generation);
+        if (recorded == null) {
+            return;
+        }
+        BigInteger first;
+        Checkpoint last;
+        long gen;
+        synchronized (recorded) {
+            recorded.revoked = true;
+            first = recorded.firstOffset;
+            last = recorded.lastDelivered;
+            gen = recorded.generation;
+        }
+        if (last != null && partition.owners.named(last.context())) {
+            partition.deliver(first, last, gen);
         }
     }
 
@@ -1938,14 +1942,26 @@ public final class PartitionReader implements AutoCloseable {
 
     record Lost(BigInteger from, PartitionContext context) {}
 
-    /** Per-partition generation and latest consumer handover, updated atomically inside {@link #assignedGenerations}. */
-    private static final class PartitionDelivery {
+    /** Per-partition generation and latest consumer handover, synchronized against revocation on its own monitor. */
+    static final class PartitionDelivery {
         private final long generation;
+        private boolean revoked;
         private BigInteger firstOffset;
         private Checkpoint lastDelivered;
 
         PartitionDelivery(long generation) {
             this.generation = generation;
+        }
+
+        synchronized boolean claim(BigInteger offset, Checkpoint checkpoint) {
+            if (revoked) {
+                return false;
+            }
+            if (firstOffset == null) {
+                firstOffset = offset;
+            }
+            lastDelivered = checkpoint;
+            return true;
         }
     }
 }

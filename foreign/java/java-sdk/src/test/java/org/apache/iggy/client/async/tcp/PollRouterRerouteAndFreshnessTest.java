@@ -35,6 +35,7 @@ import org.apache.iggy.client.async.tcp.vsr.VsrFrameDecoder;
 import org.apache.iggy.client.async.tcp.vsr.VsrOperation;
 import org.apache.iggy.cluster.ClusterNodeStatus;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.StreamId;
@@ -55,6 +56,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -80,7 +82,7 @@ import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailov
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class PollRouterRegressionTest {
+class PollRouterRerouteAndFreshnessTest {
     private static final int OPERATION_SEND_MESSAGES = 160;
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
@@ -217,7 +219,7 @@ class PollRouterRegressionTest {
                     try {
                         next.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
                     } catch (ExecutionException blocked) {
-                        Throwable cause = PollRouter.unwrap(blocked.getCause());
+                        Throwable cause = PollPayloads.unwrap(blocked.getCause());
                         assertThat(cause).isInstanceOfSatisfying(IggyOperationException.class, opError -> {
                             assertThat(opError.getErrorCode()).isEqualTo(IggyErrorCode.LANE_BLOCKED);
                             coordinator.sessionOwner().abandon(opError.getOperationId());
@@ -284,14 +286,17 @@ class PollRouterRegressionTest {
                     .as("open connections left behind after clearSession")
                     .isZero();
 
-            // A closed router must also refuse new slots instead of opening links after disconnect/close.
+            // A closed or disconnected router must refuse new slots with a terminal error, not transient 58.
+            router.markDisconnected();
+            assertThatThrownBy(() -> router.connectionFor(
+                            new ConnectionInfo(host, peerPort), System.nanoTime() + TIMEOUT.toNanos()))
+                    .isInstanceOf(IggyNotConnectedException.class)
+                    .hasMessageContaining("disconnected");
             router.markClosed();
             assertThatThrownBy(() -> router.connectionFor(
                             new ConnectionInfo(host, peerPort), System.nanoTime() + TIMEOUT.toNanos()))
-                    .isInstanceOf(org.apache.iggy.exception.IggyServerException.class)
-                    .satisfies(error -> assertThat(
-                                    ((org.apache.iggy.exception.IggyServerException) error).getRawErrorCode())
-                            .isEqualTo(AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED));
+                    .isInstanceOf(IggyNotConnectedException.class)
+                    .hasMessageContaining("closed");
             assertThat(opened.get() - closed.get()).isZero();
         } finally {
             allowPrepare.complete(null);
@@ -706,6 +711,145 @@ class PollRouterRegressionTest {
     private static CompletableFuture<SendMessagesResponse> send(MessagesTcpClient messages) {
         return messages.sendMessages(
                 StreamId.of(1L), TopicId.of(1L), Partitioning.partitionId(0L), List.of(Message.of("m")));
+    }
+
+    @Test
+    void shouldCoalesceConcurrentIdleRouteLookupsIntoASingleLookup() throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        AtomicLong clock = new AtomicLong();
+        AtomicInteger routeLookups = new AtomicInteger();
+        CompletableFuture<Void> holdSecondLookup = new CompletableFuture<>();
+        int coordinatorPort = 8091;
+        int peerPort = 8090;
+        String host = InetAddress.getLoopbackAddress().getHostAddress();
+
+        AsyncTcpConnection coordinator = new OfflineCoordinator(group, timers, () -> {}) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int commandCode,
+                    ByteBuf payload,
+                    long sessionGeneration,
+                    long deadline,
+                    TransientFailoverState state) {
+                payload.release();
+                if (commandCode == GET_PARTITION_ROUTE_CODE) {
+                    int n = routeLookups.incrementAndGet();
+                    if (n == 1) {
+                        return CompletableFuture.completedFuture(routeBody(1, 1, 1, 0));
+                    }
+                    return holdSecondLookup.thenApply(ignored -> routeBody(1, 1, 1, 0));
+                }
+                return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+            }
+        };
+        PollRouter router =
+                new PollRouter(() -> coordinator, endpoint -> new CountingDataLink(group, new AtomicInteger()));
+        router.coordinatorEndpoint(() -> new ConnectionInfo(host, coordinatorPort));
+        router.configureRouteWatch(Duration.ofSeconds(5), Duration.ofSeconds(2), clock::get);
+        ByteBuf metadata = clusterMetadata(coordinatorPort, peerPort, coordinatorPort);
+        try {
+            router.observeTopology(BytesDeserializer.readClusterMetadata(metadata));
+        } finally {
+            metadata.release();
+        }
+        try {
+            MessagesTcpClient messages = new MessagesTcpClient(() -> coordinator, new ClientRoutingState(), router);
+            send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(routeLookups).hasValue(1);
+
+            // Advance past the 5 s idle limit, then fire 50 concurrent sends to the same partition.
+            clock.addAndGet(Duration.ofSeconds(6).toNanos());
+            List<CompletableFuture<SendMessagesResponse>> concurrent = new ArrayList<>();
+            for (int i = 0; i < 50; i++) {
+                concurrent.add(send(messages));
+            }
+            holdSecondLookup.complete(null);
+            for (CompletableFuture<SendMessagesResponse> call : concurrent) {
+                call.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            assertThat(routeLookups)
+                    .as("50 concurrent sends after idle gap must share one route lookup")
+                    .hasValue(2);
+
+            // Also verify routed calls fail with terminal IggyNotConnectedException after disconnect/close.
+            router.markDisconnected();
+            assertThatThrownBy(() -> send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .cause()
+                    .isInstanceOf(IggyNotConnectedException.class)
+                    .hasMessageContaining("disconnected");
+            router.markClosed();
+            assertThatThrownBy(() -> send(messages).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .cause()
+                    .isInstanceOf(IggyNotConnectedException.class)
+                    .hasMessageContaining("closed");
+        } finally {
+            holdSecondLookup.complete(null);
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldSkipNonHealthyReplicasWhenProbingMovedRoute() throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        int coordinatorPort = 8091;
+        int unhealthyPort = 8092;
+        String host = InetAddress.getLoopbackAddress().getHostAddress();
+        List<ConnectionInfo> dialed = new CopyOnWriteArrayList<>();
+
+        AsyncTcpConnection coordinator = new OfflineCoordinator(group, timers, () -> {}) {
+            @Override
+            CompletableFuture<ByteBuf> sendRouted(
+                    int commandCode,
+                    ByteBuf payload,
+                    long sessionGeneration,
+                    long deadline,
+                    TransientFailoverState state) {
+                payload.release();
+                if (commandCode == GET_PARTITION_ROUTE_CODE) {
+                    return CompletableFuture.completedFuture(routeBody(1, 1, 1, 0));
+                }
+                return CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
+            }
+        };
+        PollRouter router = new PollRouter(() -> coordinator, endpoint -> {
+            dialed.add(endpoint);
+            return new CountingDataLink(group, new AtomicInteger());
+        });
+        router.coordinatorEndpoint(() -> new ConnectionInfo(host, coordinatorPort));
+        ByteBuf metadata =
+                metadataWithLeaderStatus(unhealthyPort, coordinatorPort, ClusterNodeStatus.Starting.asCode());
+        try {
+            router.observeTopology(BytesDeserializer.readClusterMetadata(metadata));
+        } finally {
+            metadata.release();
+        }
+        try {
+            byte[] target = PollPayloads.takeBytes(Unpooled.buffer().writeIntLE(1));
+            RoutedPoll poll = new RoutedPoll(
+                    target,
+                    OPERATION_SEND_MESSAGES,
+                    Unpooled.EMPTY_BUFFER,
+                    System.nanoTime() + TIMEOUT.toNanos(),
+                    Optional.empty(),
+                    new AsyncTcpConnection.TransientFailoverState());
+            poll.activeExchange = new CompletableFuture<>();
+            PollRouter.Route sent = PartitionRoutesTest.route(1, 0, 0);
+            dialed.clear();
+            Boolean moved = router.probeMovedRoute(poll, sent, poll.activeExchange)
+                    .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(moved).isFalse();
+            assertThat(dialed)
+                    .as("probeMovedRoute must skip non-Healthy replicas")
+                    .noneMatch(ep -> ep.port() == unhealthyPort);
+        } finally {
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
     }
 
     private static final class PausingConnection extends AsyncTcpConnection {

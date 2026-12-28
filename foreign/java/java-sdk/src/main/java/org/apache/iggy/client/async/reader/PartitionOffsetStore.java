@@ -20,6 +20,8 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.exception.IggyClientException;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.AutoCommit;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.PollOptions;
@@ -28,18 +30,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigInteger;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -47,6 +50,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.cancel;
 import static org.apache.iggy.client.async.reader.ReaderSupport.closedError;
 import static org.apache.iggy.client.async.reader.ReaderSupport.complete;
 import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext;
+import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.notOwned;
 import static org.apache.iggy.client.async.reader.ReaderSupport.outcome;
 import static org.apache.iggy.client.async.reader.ReaderSupport.releaseUnknown;
@@ -55,10 +59,13 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
 
 /**
- * Serializes manual commits and automatic offset stores per partition on the reader loop, keeping a single forward-only
- * highest-stored offset per generation and re-verifying partition ownership after every owner poll.
+ * Serializes manual commits and automatic offset stores per partition on the reader loop, merging pipelined commits
+ * of the same generation, keeping a single forward-only highest-stored offset per generation, and re-verifying
+ * partition ownership after every owner poll.
  */
 final class PartitionOffsetStore {
+    static final int MAX_CONCURRENT_AUTO_STORES = 16;
+
     private static final Logger log = LoggerFactory.getLogger(PartitionReader.class);
 
     private final ReaderTransport transport;
@@ -71,7 +78,7 @@ final class PartitionOffsetStore {
     private final BooleanSupplier untilClose;
     private final BooleanSupplier untilCloseBudget;
     private final OwnerLossHandler onOwnerLost;
-    private final Set<CompletableFuture<Void>> queuedCommits = new HashSet<>();
+    private volatile long commitOwnerReadBudgetNanos = PartitionReader.CLOSE_BUDGET.toNanos();
 
     private CompletableFuture<Void> flushing;
     private boolean flushAgain;
@@ -101,10 +108,29 @@ final class PartitionOffsetStore {
         this.onOwnerLost = onOwnerLost;
     }
 
+    void commitOwnerReadBudget(Duration budget) {
+        this.commitOwnerReadBudgetNanos = budget.toNanos();
+    }
+
     void beginClose() {
         cancelPendingRetry();
-        queuedCommits.forEach(commit -> commit.completeExceptionally(closedError()));
-        queuedCommits.clear();
+        IggyClientException closing = closedError();
+        failPendingCommits(partitions.values(), closing);
+        failPendingCommits(left.values(), closing);
+    }
+
+    private static void failPendingCommits(Iterable<Partition> targets, IggyClientException closing) {
+        for (Partition partition : targets) {
+            failQueuedCommits(partition, closing);
+        }
+    }
+
+    private static void failQueuedCommits(Partition partition, Throwable error) {
+        while (!partition.pendingCommits.isEmpty()) {
+            PendingCommit pending = partition.pendingCommits.pollFirst();
+            pending.result.completeExceptionally(error);
+            pending.callerFuture.completeExceptionally(error);
+        }
     }
 
     private void cancelPendingRetry() {
@@ -116,44 +142,12 @@ final class PartitionOffsetStore {
         if (!partition.delivered(checkpoint) || partition.isAtOrBelowCommitted(checkpoint.offset())) {
             return CompletableFuture.completedFuture(null);
         }
-        long generation = partition.generation;
-        BooleanSupplier retries = () -> !callerFuture.isCancelled() && untilClose.getAsBoolean();
-        if (partition.storing != null && !partition.storing.isDone()) {
-            queuedCommits.add(callerFuture);
-        }
-        return enqueueWrite(
-                partition,
-                () -> {
-                    queuedCommits.remove(callerFuture);
-                    return retries.getAsBoolean();
-                },
-                () -> {
-                    if (assignedOrLeft(partition.id) != partition
-                            || partition.generation != generation
-                            || !partition.delivered(checkpoint)
-                            || partition.isAtOrBelowCommitted(checkpoint.offset())) {
-                        return CompletableFuture.completedFuture(null);
-                    }
-                    PartitionContext context = storeContext(partition, checkpoint);
-                    return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
-                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
-                            .thenCompose(ignored -> recordCommit(partition, checkpoint, generation));
-                });
-    }
-
-    private CompletableFuture<Void> recordCommit(Partition partition, Checkpoint checkpoint, long generation) {
-        try {
-            return CompletableFuture.runAsync(
-                    () -> {
-                        if (assignedOrLeft(partition.id) == partition) {
-                            partition.recordStored(checkpoint, generation);
-                            settle(left, partition);
-                        }
-                    },
-                    loop);
-        } catch (RejectedExecutionException stopped) {
-            return CompletableFuture.completedFuture(null);
-        }
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        long deadlineNanos = System.nanoTime() + commitOwnerReadBudgetNanos;
+        partition.pendingCommits.addLast(
+                new PendingCommit(checkpoint, partition.generation, callerFuture, result, deadlineNanos));
+        scheduleOrDrain(partition);
+        return result;
     }
 
     void count(Partition partition, Checkpoint checkpoint, long messages, boolean endsBatch) {
@@ -227,33 +221,86 @@ final class PartitionOffsetStore {
                 loop);
     }
 
-    /** With {@code Auto}, waits for any active flush and sends the final store of each partition. */
+    /**
+     * With {@code Auto}, waits for any active flush and sends the final store of each partition. For a group reader,
+     * also waits for any in-flight manual commit gates to settle before the caller sends {@code LeaveGroup}.
+     */
     CompletableFuture<Void> flushThen() {
         if (autoCommit.isEmpty()) {
-            return CompletableFuture.completedFuture(null);
+            return transport.group() ? storingSettled() : CompletableFuture.completedFuture(null);
         }
         CompletableFuture<Void> pending = flushing == null ? CompletableFuture.completedFuture(null) : flushing;
-        return pending.handle((ignored, error) -> null)
+        CompletableFuture<Void> stored = pending.handle((ignored, error) -> null)
                 .thenComposeAsync(ignored -> storeCounted(untilCloseBudget), loop);
+        if (!transport.group()) {
+            return stored;
+        }
+        return stored.handle((ignored, error) -> error)
+                .thenComposeAsync(storeError -> storingSettled().thenCompose(ignored -> outcome(storeError)), loop);
     }
 
-    /** Stores the counted positions of the partitions that left, then of the assigned ones, one at a time. */
+    /** Completes once every currently active per-partition store gate has settled, ignoring individual errors. */
+    CompletableFuture<Void> storingSettled() {
+        List<CompletableFuture<Void>> active = new ArrayList<>();
+        collectActiveGates(partitions.values(), active);
+        collectActiveGates(left.values(), active);
+        return active.isEmpty()
+                ? CompletableFuture.completedFuture(null)
+                : CompletableFuture.allOf(active.toArray(CompletableFuture[]::new));
+    }
+
+    private static void collectActiveGates(Iterable<Partition> source, List<CompletableFuture<Void>> active) {
+        for (Partition partition : source) {
+            CompletableFuture<Void> gate = partition.storing;
+            if (gate != null && !gate.isDone()) {
+                active.add(gate.handle((ignored, error) -> null));
+            }
+        }
+    }
+
+    /** Stores the counted positions of the partitions that left, then of the assigned ones, with bounded fan-out. */
     private CompletableFuture<Void> storeCounted(BooleanSupplier retries) {
         List<Partition> targets = new ArrayList<>();
         left.values().stream().filter(ReaderSupport::storable).forEach(targets::add);
         partitions.values().stream().filter(Partition::hasPendingStore).forEach(targets::add);
-        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
-        List<Throwable> failures = new ArrayList<>();
-        for (Partition partition : targets) {
-            chain = chain.thenCompose(ignored -> storePartitionCounted(partition, retries)
-                    .handle((stored, error) -> {
-                        if (error != null) {
-                            failures.add(unwrap(error));
-                        }
-                        return null;
-                    }));
+        if (targets.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
         }
-        return chain.thenCompose(ignored -> outcome(failures.isEmpty() ? null : failures.get(0)));
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        AtomicInteger nextIndex = new AtomicInteger();
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        Runnable launchMore = new Runnable() {
+            @Override
+            public void run() {
+                while (inFlight.get() < MAX_CONCURRENT_AUTO_STORES) {
+                    int index = nextIndex.getAndIncrement();
+                    if (index >= targets.size()) {
+                        if (inFlight.get() == 0) {
+                            complete(done, firstFailure.get());
+                        }
+                        return;
+                    }
+                    inFlight.incrementAndGet();
+                    Partition partition = targets.get(index);
+                    storePartitionCounted(partition, retries).whenComplete((ignored, error) -> {
+                        if (error != null) {
+                            firstFailure.compareAndSet(null, unwrap(error));
+                        }
+                        inFlight.decrementAndGet();
+                        try {
+                            loop.execute(this);
+                        } catch (RejectedExecutionException closedReader) {
+                            if (inFlight.get() == 0) {
+                                complete(done, firstFailure.get());
+                            }
+                        }
+                    });
+                }
+            }
+        };
+        launchMore.run();
+        return done;
     }
 
     private boolean canStore(Partition partition) {
@@ -264,98 +311,269 @@ final class PartitionOffsetStore {
     }
 
     private CompletableFuture<Void> storePartitionCounted(Partition partition, BooleanSupplier retries) {
-        return enqueueWrite(partition, () -> true, () -> {
-            if (!canStore(partition)) {
-                return CompletableFuture.completedFuture(null);
-            }
-            Checkpoint checkpoint = partition.counted;
-            long generation = partition.generation;
-            PartitionContext context = storeContext(partition, checkpoint);
-            long sinceStore = Optional.ofNullable(partitions.get(partition.id))
-                    .map(assigned -> assigned.sinceStore)
-                    .orElse(0L);
-            return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
-                    .exceptionallyCompose(error -> releaseUnknown(transport, error))
-                    .handleAsync(
-                            (stored, error) -> {
-                                if (error != null) {
-                                    if (notOwned(error)) {
-                                        // The server handed the partition over, so no later store of it can succeed.
-                                        left.remove(partition.id, partition);
-                                    }
-                                    return CompletableFuture.<Void>failedFuture(unwrap(error));
-                                }
-                                if (assignedOrLeft(partition.id) == partition
-                                        && partition.generation == generation
-                                        && partition.delivered(checkpoint)) {
-                                    partition.recordStored(checkpoint, generation);
-                                    partition.sinceStore = Math.max(0, partition.sinceStore - sinceStore);
-                                    settle(left, partition);
-                                }
-                                return CompletableFuture.<Void>completedFuture(null);
-                            },
-                            loop)
-                    .thenCompose(done -> done);
-        });
-    }
-
-    private CompletableFuture<Void> enqueueWrite(
-            Partition partition, BooleanSupplier allowStart, Supplier<CompletableFuture<Void>> writeAction) {
-        CompletableFuture<Void> previous = partition.storing;
-        CompletableFuture<Void> gate = new CompletableFuture<>();
-        partition.storing = gate;
         CompletableFuture<Void> result = new CompletableFuture<>();
-        Runnable launch = () -> {
-            if (!allowStart.getAsBoolean()) {
-                releaseGate(partition, gate);
-                IggyClientException closed = untilClose.getAsBoolean() ? null : closedError();
-                result.completeExceptionally(closed != null ? closed : new CancellationException());
-                return;
-            }
-            CompletableFuture<Void> write;
-            try {
-                write = writeAction.get();
-            } catch (RuntimeException error) {
-                releaseGate(partition, gate);
-                result.completeExceptionally(error);
-                return;
-            }
-            write.whenComplete((ignored, error) -> finishWrite(partition, gate, result, error));
-        };
-        if (previous == null || previous.isDone()) {
-            launch.run();
+        if (partition.pendingAutoStore == null) {
+            partition.pendingAutoStore = new PendingAutoStore(retries);
         } else {
-            previous.whenComplete((ignored, error) -> {
-                try {
-                    loop.execute(launch);
-                } catch (RejectedExecutionException closedReader) {
-                    gate.complete(null);
-                    result.completeExceptionally(closedError());
-                }
-            });
+            partition.pendingAutoStore.setRetries(retries);
         }
+        partition.pendingAutoStore.addWaiter(result);
+        scheduleOrDrain(partition);
         return result;
     }
 
-    private void finishWrite(
-            Partition partition, CompletableFuture<Void> gate, CompletableFuture<Void> result, Throwable error) {
+    private void scheduleOrDrain(Partition partition) {
+        CompletableFuture<Void> active = partition.storing;
+        if (active == null || active.isDone()) {
+            if (active != null) {
+                partition.storing = null;
+            }
+            drainPartition(partition);
+            return;
+        }
+        if (partition.drainScheduled) {
+            return;
+        }
+        partition.drainScheduled = true;
+        active.whenComplete((ignored, error) -> {
+            try {
+                loop.execute(() -> {
+                    partition.drainScheduled = false;
+                    if (partition.storing == active) {
+                        partition.storing = null;
+                    }
+                    drainPartition(partition);
+                });
+            } catch (RejectedExecutionException closedReader) {
+                partition.drainScheduled = false;
+                failQueuedCommits(partition, closedError());
+                failPendingAutoStore(partition, closedError());
+            }
+        });
+    }
+
+    private static void failPendingAutoStore(Partition partition, Throwable error) {
+        PendingAutoStore autoStore = partition.pendingAutoStore;
+        if (autoStore != null) {
+            partition.pendingAutoStore = null;
+            autoStore.waiters().forEach(waiter -> waiter.completeExceptionally(error));
+        }
+    }
+
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    private void drainPartition(Partition partition) {
+        if (partition.storing != null && !partition.storing.isDone()) {
+            scheduleOrDrain(partition);
+            return;
+        }
+        partition.storing = null;
+        if (!untilClose.getAsBoolean()) {
+            failQueuedCommits(partition, closedError());
+        } else if (launchMergedCommits(partition)) {
+            return;
+        }
+        PendingAutoStore autoStore = partition.pendingAutoStore;
+        if (autoStore == null) {
+            return;
+        }
+        partition.pendingAutoStore = null;
+        if (!canStore(partition)) {
+            autoStore.waiters().forEach(waiter -> waiter.complete(null));
+            return;
+        }
+        launchAutoStore(partition, autoStore);
+    }
+
+    /**
+     * Evaluates queued manual commits in order, failing stale/unassigned ones and merging all valid commits of the
+     * current generation into a single store RPC for the highest offset. Returns true if a store was launched.
+     */
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    private boolean launchMergedCommits(Partition partition) {
+        List<PendingCommit> batch = null;
+        PendingCommit highest = null;
+        long batchDeadlineNanos = 0;
+        long targetGeneration = 0;
+        while (!partition.pendingCommits.isEmpty()) {
+            PendingCommit next = partition.pendingCommits.peekFirst();
+            if (next.callerFuture.isCancelled()) {
+                partition.pendingCommits.pollFirst();
+                next.result.completeExceptionally(new CancellationException());
+                continue;
+            }
+            if (batch != null && next.generation != targetGeneration) {
+                break;
+            }
+            partition.pendingCommits.pollFirst();
+            Throwable invalidReason = validateQueuedCommit(partition, next);
+            if (invalidReason != null) {
+                next.result.completeExceptionally(invalidReason);
+                continue;
+            }
+            if (partition.isAtOrBelowCommitted(next.checkpoint.offset())) {
+                next.result.complete(null);
+                continue;
+            }
+            if (batch == null) {
+                batch = new ArrayList<>();
+                targetGeneration = next.generation;
+                highest = next;
+                batchDeadlineNanos = next.deadlineNanos;
+            } else {
+                if (next.checkpoint.offset().compareTo(highest.checkpoint.offset()) > 0) {
+                    highest = next;
+                }
+                if (next.deadlineNanos - batchDeadlineNanos > 0) {
+                    batchDeadlineNanos = next.deadlineNanos;
+                }
+            }
+            batch.add(next);
+        }
+        if (batch == null) {
+            return false;
+        }
+        List<PendingCommit> merged = batch;
+        Checkpoint target = highest.checkpoint;
+        long generation = targetGeneration;
+        long deadline = batchDeadlineNanos;
+        BooleanSupplier retries =
+                () -> anyUncancelled(merged) && untilClose.getAsBoolean() && System.nanoTime() - deadline < 0;
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        partition.storing = gate;
+        CompletableFuture<Void> write;
+        try {
+            PartitionContext context = storeContext(partition, target);
+            write = owned(partition, target.offset(), context, ReaderTransport::store, retries)
+                    .exceptionallyCompose(error -> releaseUnknown(transport, error));
+        } catch (RuntimeException error) {
+            finishCommitBatch(partition, gate, merged, target, generation, error);
+            return true;
+        }
+        write.whenComplete((ignored, error) -> finishCommitBatch(partition, gate, merged, target, generation, error));
+        return true;
+    }
+
+    private Throwable validateQueuedCommit(Partition partition, PendingCommit commit) {
+        if (assignedOrLeft(partition.id) != partition) {
+            return transport.group()
+                    ? new IggyServerException(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode())
+                    : invalid("This reader does not read partition " + partition.id);
+        }
+        if (partition.generation != commit.generation) {
+            return partition.ungranted
+                    ? new IggyServerException(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode())
+                    : invalid("Partition " + partition.id + " moved to a new generation before commit");
+        }
+        if (!partition.delivered(commit.checkpoint)) {
+            return invalid(
+                    "This reader did not deliver " + commit.checkpoint + " in the current generation of its partition");
+        }
+        return null;
+    }
+
+    private static boolean anyUncancelled(List<PendingCommit> batch) {
+        for (PendingCommit commit : batch) {
+            if (!commit.callerFuture.isCancelled()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void finishCommitBatch(
+            Partition partition,
+            CompletableFuture<Void> gate,
+            List<PendingCommit> batch,
+            Checkpoint target,
+            long generation,
+            Throwable error) {
         Runnable done = () -> {
-            releaseGate(partition, gate);
-            complete(result, error);
+            if (error == null && assignedOrLeft(partition.id) == partition) {
+                partition.recordStored(target, generation);
+                settle(left, partition);
+            }
+            if (partition.storing == gate) {
+                partition.storing = null;
+            }
+            gate.complete(null);
+            for (PendingCommit commit : batch) {
+                complete(commit.result, error);
+            }
+            drainPartition(partition);
         };
         try {
             loop.execute(done);
         } catch (RejectedExecutionException closedReader) {
             gate.complete(null);
-            complete(result, error);
+            for (PendingCommit commit : batch) {
+                complete(commit.result, error);
+            }
         }
     }
 
-    private static void releaseGate(Partition partition, CompletableFuture<Void> gate) {
-        if (partition.storing == gate) {
-            partition.storing = null;
+    private void launchAutoStore(Partition partition, PendingAutoStore autoStore) {
+        Checkpoint checkpoint = partition.counted;
+        long generation = partition.generation;
+        PartitionContext context = storeContext(partition, checkpoint);
+        long sinceStore = Optional.ofNullable(partitions.get(partition.id))
+                .map(assigned -> assigned.sinceStore)
+                .orElse(0L);
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        partition.storing = gate;
+        CompletableFuture<Void> write;
+        try {
+            write = owned(partition, checkpoint.offset(), context, ReaderTransport::store, autoStore.retries())
+                    .exceptionallyCompose(error -> releaseUnknown(transport, error));
+        } catch (RuntimeException error) {
+            finishAutoStore(partition, gate, autoStore.waiters(), checkpoint, generation, sinceStore, error);
+            return;
         }
-        gate.complete(null);
+        write.whenComplete((ignored, error) ->
+                finishAutoStore(partition, gate, autoStore.waiters(), checkpoint, generation, sinceStore, error));
+    }
+
+    private void finishAutoStore(
+            Partition partition,
+            CompletableFuture<Void> gate,
+            List<CompletableFuture<Void>> waiters,
+            Checkpoint checkpoint,
+            long generation,
+            long sinceStore,
+            Throwable error) {
+        Throwable failure = error == null ? null : unwrap(error);
+        Runnable done = () -> {
+            applyAutoStoreOutcome(partition, checkpoint, generation, sinceStore, failure);
+            if (partition.storing == gate) {
+                partition.storing = null;
+            }
+            gate.complete(null);
+            waiters.forEach(waiter -> complete(waiter, failure));
+            drainPartition(partition);
+        };
+        try {
+            loop.execute(done);
+        } catch (RejectedExecutionException closedReader) {
+            gate.complete(null);
+            waiters.forEach(waiter -> complete(waiter, failure));
+        }
+    }
+
+    private void applyAutoStoreOutcome(
+            Partition partition, Checkpoint checkpoint, long generation, long sinceStore, Throwable failure) {
+        if (failure != null) {
+            if (notOwned(failure)) {
+                // The server handed the partition over, so no later store of it can succeed.
+                left.remove(partition.id, partition);
+            }
+            return;
+        }
+        if (assignedOrLeft(partition.id) == partition
+                && partition.generation == generation
+                && partition.delivered(checkpoint)) {
+            partition.recordStored(checkpoint, generation);
+            partition.sinceStore = Math.max(0, partition.sinceStore - sinceStore);
+            settle(left, partition);
+        }
     }
 
     /** The context of an offset write of {@code partition} from {@code source}, as {@link PartitionOwners#write}. */
@@ -425,6 +643,38 @@ final class PartitionOffsetStore {
             return CompletableFuture.supplyAsync(action, loop).thenCompose(result -> result);
         } catch (RejectedExecutionException stopped) {
             return CompletableFuture.failedFuture(refusal);
+        }
+    }
+
+    record PendingCommit(
+            Checkpoint checkpoint,
+            long generation,
+            CompletableFuture<Void> callerFuture,
+            CompletableFuture<Void> result,
+            long deadlineNanos) {}
+
+    static final class PendingAutoStore {
+        private BooleanSupplier retries;
+        private final List<CompletableFuture<Void>> waiters = new ArrayList<>();
+
+        PendingAutoStore(BooleanSupplier retries) {
+            this.retries = retries;
+        }
+
+        BooleanSupplier retries() {
+            return retries;
+        }
+
+        void setRetries(BooleanSupplier nextRetries) {
+            this.retries = nextRetries;
+        }
+
+        List<CompletableFuture<Void>> waiters() {
+            return waiters;
+        }
+
+        void addWaiter(CompletableFuture<Void> waiter) {
+            waiters.add(waiter);
         }
     }
 

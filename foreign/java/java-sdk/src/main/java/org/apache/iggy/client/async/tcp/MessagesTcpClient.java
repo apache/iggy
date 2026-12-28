@@ -306,7 +306,7 @@ public class MessagesTcpClient implements MessagesClient {
                 strategy.context(),
                 deadline,
                 state.nextHistory());
-        return AsyncTcpConnection.mapResponse(sent, response -> {
+        return TcpConnectionSupport.mapResponse(sent, response -> {
             try {
                 return decode.apply(response);
             } finally {
@@ -336,7 +336,7 @@ public class MessagesTcpClient implements MessagesClient {
         payload.writeByte(autoCommit ? 1 : 0);
         // Each write sends what the deadline of the call leaves of these budgets.
         if (options != null) {
-            PollRouter.writeDeferredOptions(payload, options);
+            PollPayloads.writeDeferredOptions(payload, options);
         }
         return payload;
     }
@@ -354,7 +354,7 @@ public class MessagesTcpClient implements MessagesClient {
         ByteBuf topic = toBytes(streamId);
         writeAndRelease(topic, toBytes(topicId));
         return pollRouter.onClientLoop(pollRouter.readinessGroups(
-                PollRouter.takeBytes(topic),
+                PollPayloads.takeBytes(topic),
                 List.copyOf(partitions),
                 pollRouter.operationDeadline(),
                 pollRouter.startCall()));
@@ -400,8 +400,8 @@ public class MessagesTcpClient implements MessagesClient {
         writeAndRelease(topic, toBytes(topicId));
         return pollRouter.onClientLoop(FetchMessages.start(
                 pollRouter,
-                PollRouter.takeBytes(toBytes(consumer)),
-                PollRouter.takeBytes(topic),
+                PollPayloads.takeBytes(toBytes(consumer)),
+                PollPayloads.takeBytes(topic),
                 new LinkedHashMap<>(targets),
                 count,
                 autoCommit,
@@ -430,8 +430,8 @@ public class MessagesTcpClient implements MessagesClient {
         writeAndRelease(topic, toBytes(topicId));
         return FetchMessages.startDecoded(
                 pollRouter,
-                PollRouter.takeBytes(toBytes(consumer)),
-                PollRouter.takeBytes(topic),
+                PollPayloads.takeBytes(toBytes(consumer)),
+                PollPayloads.takeBytes(topic),
                 new LinkedHashMap<>(targets),
                 count,
                 autoCommit,
@@ -582,7 +582,7 @@ public class MessagesTcpClient implements MessagesClient {
     }
 
     private static CompletableFuture<SendMessagesResponse> mapSendResponse(CompletableFuture<ByteBuf> sent) {
-        return AsyncTcpConnection.mapResponse(sent, response -> {
+        return TcpConnectionSupport.mapResponse(sent, response -> {
             try {
                 return BytesDeserializer.readSendMessagesResponse(response);
             } catch (RuntimeException e) {

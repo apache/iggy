@@ -21,6 +21,8 @@ package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Store;
 import org.apache.iggy.exception.IggyClientException;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.AutoCommit;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitAfter;
@@ -43,6 +45,7 @@ import static org.apache.iggy.client.async.reader.PartitionReaderStoredOffsetTes
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.MANUAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PartitionReaderCommitOrderTest {
 
@@ -69,7 +72,7 @@ class PartitionReaderCommitOrderTest {
     }
 
     @Test
-    void shouldDiscardQueuedWritesAndIgnoreALateStoreAfterSeek() throws Exception {
+    void shouldFailQueuedCommitsAndIgnoreALateStoreAfterSeek() throws Exception {
         FakeTransport transport = new FakeTransport(false);
         try (PartitionReader reader = standalone(transport, MANUAL, 1L)) {
             transport.nextRead().answer(section(1, 8, 9));
@@ -88,7 +91,13 @@ class PartitionReaderCommitOrderTest {
                     .checkpointAt(0)
                     .orElseThrow();
             transport.storeReply.complete(null);
-            CompletableFuture.allOf(first, queued).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThatThrownBy(() -> queued.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .cause()
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            err -> assertThat(err.getRawErrorCode())
+                                    .isEqualTo(IggyErrorCode.INVALID_COMMAND.getCode()));
             assertThat(transport.sent).containsExactly(new Store(1, 8));
 
             reader.commit(restarted).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);

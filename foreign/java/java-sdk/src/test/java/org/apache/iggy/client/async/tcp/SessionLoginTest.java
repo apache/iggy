@@ -60,19 +60,18 @@ class SessionLoginTest {
             body.release();
         }
 
-        credentials
-                .refreshFromTokenSession(rename(byName ? UserId.of("bob") : UserId.of(7L)), null)
-                .join();
+        credentials.refreshFromTokenSession(rename(byName ? UserId.of("bob") : UserId.of(7L)), null);
+        credentials.awaitPendingRefresh().join();
         assertThat(credentials.username()).isEqualTo("alice");
-        credentials
-                .refreshFromTokenSession(rename(byName ? UserId.of("alice") : UserId.of(42L)), null)
-                .join();
+        credentials.refreshFromTokenSession(rename(byName ? UserId.of("alice") : UserId.of(42L)), null);
+        credentials.awaitPendingRefresh().join();
         assertThat(credentials.username()).isEqualTo("renamed");
         assertThat(credentials.password()).isEqualTo("original");
 
         var password = new SessionLogin.ParsedChange(
                 OptionalLong.of(42), Optional.empty(), Optional.empty(), Optional.of("changed"));
-        credentials.refreshFromTokenSession(password, null).join();
+        credentials.refreshFromTokenSession(password, null);
+        credentials.awaitPendingRefresh().join();
         assertThat(credentials.password()).isEqualTo("changed");
     }
 
@@ -84,7 +83,8 @@ class SessionLoginTest {
         token.set(CommandCode.PersonalAccessToken.LOGIN.getValue(), new byte[] {3, 'b', 'o', 'b'});
         assertThat(token.username()).isEmpty();
         credentials.recordPasswordLogin(token, 42);
-        credentials.refreshFromTokenSession(rename(UserId.of(42L)), null).join();
+        credentials.refreshFromTokenSession(rename(UserId.of(42L)), null);
+        credentials.awaitPendingRefresh().join();
         assertThat(credentials.username()).isEqualTo("alice");
         assertThat(credentials.password()).isEqualTo("original");
     }
@@ -155,8 +155,10 @@ class SessionLoginTest {
                 };
         var password = new SessionLogin.ParsedChange(
                 OptionalLong.of(42), Optional.empty(), Optional.empty(), Optional.of("changed"));
-        credentials.refreshFromTokenSession(password, users).join();
-        credentials.refreshFromTokenSession(rename(UserId.of(42L)), users).join();
+        credentials.refreshFromTokenSession(password, users);
+        credentials.awaitPendingRefresh().join();
+        credentials.refreshFromTokenSession(rename(UserId.of(42L)), users);
+        credentials.awaitPendingRefresh().join();
         assertThat(credentials.username()).isEqualTo("alice");
         assertThat(credentials.password()).isEqualTo("original");
     }
@@ -164,10 +166,12 @@ class SessionLoginTest {
     @Test
     void shouldNeverCreateBuilderCredentialsFromAnUnrelatedSessionChange() {
         ConfiguredCredentials absent = new ConfiguredCredentials(null, null);
-        absent.refreshFromTokenSession(rename(UserId.of("alice")), null).join();
+        absent.refreshFromTokenSession(rename(UserId.of("alice")), null);
+        absent.awaitPendingRefresh().join();
         assertThat(absent.isPresent()).isFalse();
         ConfiguredCredentials incomplete = new ConfiguredCredentials("alice", null);
-        incomplete.refreshFromTokenSession(rename(UserId.of("bob")), null).join();
+        incomplete.refreshFromTokenSession(rename(UserId.of("bob")), null);
+        incomplete.awaitPendingRefresh().join();
         assertThat(incomplete.username()).isEqualTo("alice");
         assertThat(incomplete.isPresent()).isFalse();
     }

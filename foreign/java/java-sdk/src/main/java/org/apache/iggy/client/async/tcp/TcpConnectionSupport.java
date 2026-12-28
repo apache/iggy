@@ -25,6 +25,7 @@ import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoop;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.pool.ChannelHealthChecker;
 import io.netty.channel.pool.FixedChannelPool;
 import io.netty.channel.socket.nio.NioSocketChannel;
@@ -52,6 +53,9 @@ import java.util.function.IntConsumer;
 
 /** Channel-pool bootstrap and pure command/error helpers for {@link AsyncTcpConnection}. */
 final class TcpConnectionSupport {
+    private static final int WRITE_BUFFER_LOW_WATER_MARK = 1024 * 1024;
+    private static final int WRITE_BUFFER_HIGH_WATER_MARK = 4 * 1024 * 1024;
+
     private TcpConnectionSupport() {}
 
     @SuppressWarnings("checkstyle:ParameterNumber")
@@ -87,6 +91,9 @@ final class TcpConnectionSupport {
                 .option(ChannelOption.TCP_NODELAY, true)
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) dialTimeoutMillis)
                 .option(ChannelOption.SO_KEEPALIVE, true)
+                .option(
+                        ChannelOption.WRITE_BUFFER_WATER_MARK,
+                        new WriteBufferWaterMark(WRITE_BUFFER_LOW_WATER_MARK, WRITE_BUFFER_HIGH_WATER_MARK))
                 .option(ChannelOption.RECVBUF_ALLOCATOR, new AdaptiveRecvByteBufAllocator(2048, 65536, 2 * 1024 * 1024))
                 .remoteAddress(host, port);
         // A replica link owns one multiplexed channel. The session supplies request IDs across all links.
