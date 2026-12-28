@@ -298,7 +298,9 @@ impl ClusterState {
         self.leaving_nodes() | self.departing_voters()
     }
 
-    pub(crate) fn departing_voters(&self) -> u32 {
+    /// Bit `n` for each metadata voter that the open voter change removes.
+    #[must_use]
+    pub fn departing_voters(&self) -> u32 {
         self.metadata_transition().map_or(0, |transition| {
             node_mask(&transition.source.members) & !node_mask(&transition.target.members)
         })

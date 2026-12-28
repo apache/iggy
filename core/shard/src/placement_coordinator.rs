@@ -404,17 +404,14 @@ where
             return;
         }
         let own = consensus.node_id();
-        let (away, draining) = metadata.mux_stm.streams().read(|inner| {
-            (
-                inner.cluster.maintained_nodes() | inner.cluster.leaving_nodes(),
-                inner.cluster.draining_nodes(),
-            )
-        });
         let is_in =
             |nodes: u32, node: u8| nodes & 1_u32.checked_shl(u32::from(node)).unwrap_or(0) != 0;
-        if !is_in(away, own) {
+        let Some(draining) = metadata.mux_stm.streams().read(|inner| {
+            let away = inner.cluster.maintained_nodes() | inner.cluster.leaving_nodes();
+            is_in(away, own).then(|| away | inner.cluster.departing_voters())
+        }) else {
             return;
-        }
+        };
         let view = consensus.view();
         let now = self.bus.monotonic_now();
         let asked = self.placement_coordinator.borrow().handoff;
