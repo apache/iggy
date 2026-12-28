@@ -348,11 +348,9 @@ where
             // A fenced backup refuses prepares while the primary keeps
             // committing, so its drain stalls until the grant expires.
             && self.consensus.is_primary()
-            && self
-                .consensus
-                .members()
-                .member(request.target)
-                .is_some_and(|target| target != self.consensus.primary_index(self.consensus.view()))
+            // The target must be a member that does not lead now, and the
+            // view it would lead must not overflow the view counter.
+            && self.consensus.primary_transfer_view(request.target).is_some()
             && self.consensus.is_normal()
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()
@@ -368,21 +366,6 @@ where
             && !self.io_active.is_retiring()
             && !self.is_shutting_down();
         if !current {
-            return Some(TransferCancel::NotCurrent);
-        }
-        // The view the transfer would enter must not overflow the view counter.
-        let view = self.consensus.view();
-        let primary = self.consensus.primary_index(view);
-        let view_overflows =
-            self.consensus
-                .members()
-                .member(request.target)
-                .is_some_and(|target| {
-                    let replicas = u32::from(self.consensus.replica_count());
-                    let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
-                    view.checked_add(distance).is_none()
-                });
-        if view_overflows {
             return Some(TransferCancel::NotCurrent);
         }
         // A view change aimed at a node that went away holds the group until
