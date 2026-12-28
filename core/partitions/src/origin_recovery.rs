@@ -420,6 +420,18 @@ pub async fn read_own_positions<S: ObjectStore>(
                         .or_insert(position);
                 }
             }
+            for (partition_id, forgotten) in object.forgotten {
+                let Some(partition) = log.get_mut(&partition_id) else {
+                    continue;
+                };
+                for (holder, position) in forgotten {
+                    if let Some(held) = partition.get_mut(&holder)
+                        && position > *held
+                    {
+                        *held = position;
+                    }
+                }
+            }
         }
         continuation = page.next;
         if continuation.is_none() {

@@ -717,11 +717,11 @@ fn given_encoded_snapshot_when_peeking_sequence_number_should_read_only_the_lead
 #[test]
 fn given_unreadable_layout_when_peeking_sequence_number_should_refuse_it() {
     let mut foreign = MetadataSnapshot::new(3);
-    foreign.version = MIGRATION_SNAPSHOT_FORMAT_VERSION + 1;
+    foreign.version = RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1;
     assert!(matches!(
         peek_sequence_number(&foreign.encode().unwrap()),
         Err(SnapshotError::UnsupportedFormatVersion { found, .. })
-            if found == MIGRATION_SNAPSHOT_FORMAT_VERSION + 1
+            if found == RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1
     ));
 
     // Two elements, then a value that a reader ignoring the length would take
@@ -804,7 +804,7 @@ fn given_independent_owner_generation_format_when_decoding_should_refuse_before_
     assert!(matches!(
         MetadataSnapshot::decode(&encoded),
         Err(SnapshotError::UnsupportedFormatVersion { found, expected })
-            if found == INDEPENDENT_OWNER_GENERATION_FORMAT && expected == MIGRATION_SNAPSHOT_FORMAT_VERSION
+            if found == INDEPENDENT_OWNER_GENERATION_FORMAT && expected == RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION
     ));
 }
 
@@ -990,6 +990,106 @@ fn given_cluster_records_when_round_tripping_a_snapshot_should_keep_them() {
     let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
     assert_eq!(decoded.version, SNAPSHOT_FORMAT_VERSION);
     assert_eq!(decoded.streams.unwrap().cluster, cluster);
+}
+
+/// The list is the last field, so a snapshot that has one writes the empty
+/// fields before it and stamps format 31 so an earlier build reports
+/// `UnsupportedFormatVersion` instead of a msgpack length mismatch.
+#[test]
+fn given_a_released_disk_when_round_tripping_a_snapshot_should_keep_it_behind_the_empty_fields() {
+    const FIELDS_WITH_RELEASED_DISKS: u32 = 12;
+    const PINNED_RELEASED_DISKS_VERSION: u32 = 31;
+    const READ_BY_REVISION_21: std::ops::RangeInclusive<u32> = 21..=30;
+    assert_eq!(
+        RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION,
+        PINNED_RELEASED_DISKS_VERSION
+    );
+
+    let mut cluster = admitted_cluster();
+    cluster.released_disks = std::collections::BTreeSet::from([
+        (3, StorageIncarnation::from(0x13)),
+        (4, StorageIncarnation::from(u128::MAX - 7)),
+    ]);
+    assert!(cluster.activation.is_empty());
+    assert!(cluster.migration.is_empty());
+    let encoded_cluster = rmp_serde::to_vec(&cluster).unwrap();
+    assert_eq!(
+        rmp::decode::read_array_len(&mut encoded_cluster.as_slice()).unwrap(),
+        FIELDS_WITH_RELEASED_DISKS,
+    );
+
+    let mut inner = StreamsInner::new();
+    inner.cluster = cluster.clone();
+    let streams: Streams = inner.into();
+    let capture = MetadataCapture::create(&streams, 50, 0, None).unwrap();
+    assert_eq!(capture.version, PINNED_RELEASED_DISKS_VERSION);
+    let snapshot = IggySnapshot::create(&streams, 50, 0).unwrap();
+    assert_eq!(snapshot.snapshot().version, PINNED_RELEASED_DISKS_VERSION);
+    let encoded = snapshot.encode().unwrap();
+    assert_eq!(
+        peek_format_version(&encoded),
+        Some(PINNED_RELEASED_DISKS_VERSION)
+    );
+    assert!(!READ_BY_REVISION_21.contains(&PINNED_RELEASED_DISKS_VERSION));
+
+    let decoded = MetadataSnapshot::decode(&encoded).unwrap();
+    assert_eq!(decoded.version, PINNED_RELEASED_DISKS_VERSION);
+    assert_eq!(decoded.streams.as_ref().unwrap().cluster, cluster);
+
+    let mut unstamped = decoded.clone();
+    unstamped.version = SNAPSHOT_FORMAT_VERSION;
+    assert!(matches!(
+        MetadataSnapshot::decode(&unstamped.encode().unwrap()),
+        Err(SnapshotError::InvalidState(_))
+    ));
+    let mut missing = decoded;
+    missing
+        .streams
+        .as_mut()
+        .unwrap()
+        .cluster
+        .released_disks
+        .clear();
+    assert!(matches!(
+        MetadataSnapshot::decode(&missing.encode().unwrap()),
+        Err(SnapshotError::InvalidState(_))
+    ));
+
+    let (mut activated_inner, activated_op) = activated();
+    let (mut migrating_inner, migrating_op) = migrating();
+    for (name, inner, op) in [
+        (
+            "released disk after activation",
+            &mut activated_inner,
+            activated_op,
+        ),
+        (
+            "released disk during migration",
+            &mut migrating_inner,
+            migrating_op,
+        ),
+    ] {
+        let _inserted = inner
+            .cluster
+            .released_disks
+            .insert((4, StorageIncarnation::from(u128::MAX - 7)));
+        let expected_cluster = inner.cluster.clone();
+        let streams: Streams = inner.clone().into();
+        let capture = MetadataCapture::create(&streams, op, 0, None).expect("captured");
+        assert_eq!(capture.version, PINNED_RELEASED_DISKS_VERSION, "{name}");
+        let mut snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+        if !expected_cluster.migration.is_empty() {
+            snapshot.snapshot_mut().change_log.log_id = Some(LOCAL_CLUSTER);
+        }
+        assert_eq!(
+            snapshot.snapshot().version,
+            PINNED_RELEASED_DISKS_VERSION,
+            "{name}"
+        );
+        let decoded =
+            MetadataSnapshot::decode(&snapshot.encode().expect("encodes")).expect("decodes");
+        assert_eq!(decoded.streams.unwrap().cluster, expected_cluster, "{name}");
+    }
 }
 
 #[test]
@@ -1656,9 +1756,9 @@ fn given_a_snapshot_of_an_earlier_format_when_decoding_should_read_its_streams_i
 fn decode_refuses_any_format_version_outside_the_readable_window() {
     // The stamps that this build reads, as literals: a change of either
     // bound must be a decision, not a side effect.
-    const READABLE: std::ops::RangeInclusive<u32> = 21..=30;
+    const READABLE: std::ops::RangeInclusive<u32> = 21..=31;
     // Version 0 is what a zeroed or absent stamp reads as.
-    for stamp in [0, 20, 21, 22, 23, 24, 25, 28, 31] {
+    for stamp in [0, 20, 21, 22, 23, 24, 25, 28, 32] {
         let mut snapshot = MetadataSnapshot::new(9);
         snapshot.version = stamp;
         let encoded = snapshot.encode().unwrap();
@@ -1674,7 +1774,7 @@ fn decode_refuses_any_format_version_outside_the_readable_window() {
                     "refused a snapshot stamped {stamp}"
                 );
                 assert_eq!(found, stamp);
-                assert_eq!(expected, MIGRATION_SNAPSHOT_FORMAT_VERSION);
+                assert_eq!(expected, RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION);
             }
             other => panic!("stamped {stamp}: {other:?}"),
         }
@@ -1689,7 +1789,7 @@ fn decode_refuses_a_shape_change_by_version_not_by_msgpack() {
     // misparse. Emulated by appending an element, which is what a field append
     // looks like on the wire.
     let mut snapshot = MetadataSnapshot::new(4);
-    snapshot.version = MIGRATION_SNAPSHOT_FORMAT_VERSION + 1;
+    snapshot.version = RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1;
     let current = snapshot.encode().unwrap();
     assert_eq!(current[0] & 0xf0, 0x90, "expected a msgpack fixarray");
     let mut future = vec![0x90 | ((current[0] & 0x0f) + 1)];
@@ -1698,7 +1798,7 @@ fn decode_refuses_a_shape_change_by_version_not_by_msgpack() {
 
     match MetadataSnapshot::decode(&future) {
         Err(SnapshotError::UnsupportedFormatVersion { found, .. }) => {
-            assert_eq!(found, MIGRATION_SNAPSHOT_FORMAT_VERSION + 1);
+            assert_eq!(found, RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION + 1);
         }
         other => panic!("expected an unsupported-version refusal, got {other:?}"),
     }

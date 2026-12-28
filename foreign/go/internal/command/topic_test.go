@@ -801,3 +801,91 @@ func TestCreateTopic_OutOfByteOptionValueKindIsRejected(t *testing.T) {
 		t.Fatalf("got %v, want invalid option value", err)
 	}
 }
+
+func TestTopicIdentifierCommandsMarshalBinary(t *testing.T) {
+	streamID, err := iggcon.NewIdentifier(uint32(0x01020304))
+	if err != nil {
+		t.Fatal(err)
+	}
+	topicID, err := iggcon.NewIdentifier(uint32(0x05060708))
+	if err != nil {
+		t.Fatal(err)
+	}
+	namedStreamID, err := iggcon.NewIdentifier("stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	namedTopicID, err := iggcon.NewIdentifier("topic")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name    string
+		request Command
+		code    Code
+		want    []byte
+	}{
+		{
+			name:    "GetTopic numeric stream and numeric topic",
+			request: &GetTopic{StreamId: streamID, TopicId: topicID},
+			code:    300,
+			want:    []byte{1, 4, 4, 3, 2, 1, 1, 4, 8, 7, 6, 5},
+		},
+		{
+			name:    "GetTopic named stream and named topic",
+			request: &GetTopic{StreamId: namedStreamID, TopicId: namedTopicID},
+			code:    300,
+			want:    []byte{2, 6, 's', 't', 'r', 'e', 'a', 'm', 2, 5, 't', 'o', 'p', 'i', 'c'},
+		},
+		{
+			name:    "GetTopic numeric stream and named topic",
+			request: &GetTopic{StreamId: streamID, TopicId: namedTopicID},
+			code:    300,
+			want:    []byte{1, 4, 4, 3, 2, 1, 2, 5, 't', 'o', 'p', 'i', 'c'},
+		},
+		{
+			name:    "GetTopic named stream and numeric topic",
+			request: &GetTopic{StreamId: namedStreamID, TopicId: topicID},
+			code:    300,
+			want:    []byte{2, 6, 's', 't', 'r', 'e', 'a', 'm', 1, 4, 8, 7, 6, 5},
+		},
+		{
+			name:    "DeleteTopic numeric stream and numeric topic",
+			request: &DeleteTopic{StreamId: streamID, TopicId: topicID},
+			code:    303,
+			want:    []byte{1, 4, 4, 3, 2, 1, 1, 4, 8, 7, 6, 5},
+		},
+		{
+			name:    "DeleteTopic named stream and named topic",
+			request: &DeleteTopic{StreamId: namedStreamID, TopicId: namedTopicID},
+			code:    303,
+			want:    []byte{2, 6, 's', 't', 'r', 'e', 'a', 'm', 2, 5, 't', 'o', 'p', 'i', 'c'},
+		},
+		{
+			name:    "DeleteTopic numeric stream and named topic",
+			request: &DeleteTopic{StreamId: streamID, TopicId: namedTopicID},
+			code:    303,
+			want:    []byte{1, 4, 4, 3, 2, 1, 2, 5, 't', 'o', 'p', 'i', 'c'},
+		},
+		{
+			name:    "DeleteTopic named stream and numeric topic",
+			request: &DeleteTopic{StreamId: namedStreamID, TopicId: topicID},
+			code:    303,
+			want:    []byte{2, 6, 's', 't', 'r', 'e', 'a', 'm', 1, 4, 8, 7, 6, 5},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := test.request.Code(); got != test.code {
+				t.Fatalf("command code = %d, want %d", got, test.code)
+			}
+			got, err := test.request.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, test.want) {
+				t.Fatalf("command body = % x, want % x", got, test.want)
+			}
+		})
+	}
+}

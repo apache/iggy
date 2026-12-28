@@ -699,6 +699,7 @@ pub struct ShardMetrics {
     fresh_objects_unnamed: Gauge,
     fresh_objects_due: Gauge,
     fresh_objects_proving: Gauge,
+    fresh_objects_unreadable: Gauge,
     fresh_listings_truncated: Gauge,
     fresh_sweeps_held: Gauge,
     fresh_objects_deleted_total: Counter,
@@ -941,6 +942,9 @@ pub struct ShardMetrics {
     /// 1 while the group polls of geo and shadow partitions on this shard
     /// wait for the first positions of every geo peer since the node started.
     geo_positions_resume_waiting: Gauge,
+    /// Times a crowded geo partition stopped waiting for missing peer views
+    /// after `positions_resume_timeout` and folded unknown holders anyway.
+    geo_positions_crowded_wait_timeouts_total: Counter,
 }
 
 impl ShardMetrics {
@@ -1073,6 +1077,7 @@ impl ShardMetrics {
             fresh_objects_unnamed: Gauge::default(),
             fresh_objects_due: Gauge::default(),
             fresh_objects_proving: Gauge::default(),
+            fresh_objects_unreadable: Gauge::default(),
             fresh_listings_truncated: Gauge::default(),
             fresh_sweeps_held: Gauge::default(),
             fresh_objects_deleted_total: Counter::default(),
@@ -1198,6 +1203,7 @@ impl ShardMetrics {
             geo_positions_commits_uncertain_total: Counter::default(),
             geo_positions_commits_refused_total: Counter::default(),
             geo_positions_resume_waiting: Gauge::default(),
+            geo_positions_crowded_wait_timeouts_total: Counter::default(),
         }
     }
 }

@@ -668,6 +668,19 @@ impl ShardMetrics {
         let _: i64 = self.geo_positions_resume_waiting.set(i64::from(waiting));
     }
 
+    /// A crowded geo partition stopped waiting for missing peer views after
+    /// `positions_resume_timeout` and folded unknown holders anyway.
+    pub fn record_positions_crowded_wait_timeout(&self) {
+        let _: u64 = self.geo_positions_crowded_wait_timeouts_total.inc();
+    }
+
+    /// Number of crowded peer-view wait timeouts recorded on this shard.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn positions_crowded_wait_timeouts(&self) -> u64 {
+        self.geo_positions_crowded_wait_timeouts_total.get()
+    }
+
     /// The counts of the manifest requests to the geo peer `origin` and of
     /// its refused manifests: lists, gets, refused.
     #[cfg(any(test, feature = "simulator"))]

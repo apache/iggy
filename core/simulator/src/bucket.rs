@@ -257,6 +257,12 @@ impl SimBucket {
         shared.changes.borrow_mut().push(key.to_owned());
     }
 
+    /// Remove `key` past every fault and outside the access log.
+    #[cfg(test)]
+    pub(crate) fn remove(&self, key: &str) {
+        let _: DeleteOutcome = self.shared.objects.borrow_mut().delete(&[key.to_owned()]);
+    }
+
     /// Fail every read of `key` from now on, or of none.
     #[cfg(test)]
     pub(crate) fn set_unreadable(&self, key: Option<String>) {
@@ -485,6 +491,24 @@ impl ObjectStore for BucketHandle {
         self.bucket.shared.objects.borrow().head(key)
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        let draws = self
+            .arrive(StoreCall::Delete {
+                keys: vec![key.to_owned()],
+            })
+            .await?;
+        let shared = &self.bucket.shared;
+        let result = shared.objects.borrow_mut().delete_if_match(key, etag);
+        if result.is_ok() {
+            shared.changes.borrow_mut().push(key.to_owned());
+        }
+        if draws.loses_answer {
+            return Err(unavailable());
+        }
+        result
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         validate_delete(keys)?;
         let draws = self
@@ -518,6 +542,7 @@ fn unavailable() -> ObjectStoreError {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::rc::Rc;
     use std::time::Duration;
 
@@ -845,7 +870,7 @@ mod tests {
             .claim
             .expect("transferred claim")
             .node;
-        sim.replica_crash(0);
+        wait(sim, |sim| sim.is_crashed(0));
         successor
     }
 
@@ -891,6 +916,7 @@ mod tests {
                 .into(),
             )]
             .into(),
+            forgotten: BTreeMap::new(),
         }
     }
 

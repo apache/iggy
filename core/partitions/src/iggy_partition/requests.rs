@@ -74,6 +74,13 @@ where
         match query {
             MessageLookup::Offset { offset, .. } => {
                 let segment_index = segment_holding(segments, *offset);
+                if let [previous, next, ..] = &segments[segment_index..]
+                    && *offset > previous.end_offset
+                    && next.starts_after_gap
+                {
+                    // The marked gap contains no messages. Its predecessor may be offline.
+                    return (segment_index + 1, 0, None);
+                }
                 let entry = self
                     .log
                     .segment_indexes(segment_index)
@@ -190,6 +197,7 @@ where
             || consensus.is_follower()
             || !consensus.is_normal()
             || consensus.is_transferring()
+            || consensus.needs_superblock_persist()
     }
 
     /// Whether a send may go to the object store for this partition now: the
@@ -1270,8 +1278,8 @@ where
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
-                "data disk is below its free-space reserve",
+                IggyError::FreeSpaceReserveReached.as_code(),
+                "the batch would take the data disk below its free-space reserve",
                 reply.take(),
             )
             .await;
@@ -1311,10 +1319,14 @@ where
     ) -> ControlFlow<(), Message<RoutedRequestHeader>> {
         let consensus = self.consensus();
         // A group's offsets wait for its installation, or they would land
-        // behind the install under the old owner token. The latch names only
-        // the last install, so after a view change every group waits for the
+        // behind the install under the old owner token. An external group has
+        // no owner token, but the install can be the fence of its deletion.
+        // The deletion removes the offsets of the group after that, and with
+        // them an acknowledged one behind the fence. The latch names only the
+        // last install, so after a view change every group waits for the
         // barrier.
-        if let Some((ConsumerKind::ConsumerGroup, consumer_id, _, _)) = consumer_offset
+        if let Some((ConsumerKind::ConsumerGroup | ConsumerKind::ExternalGroup, consumer_id, _, _)) =
+            consumer_offset
             && (self
                 .pending_owner_install
                 .get()
@@ -1631,6 +1643,7 @@ where
             if !self.consensus.is_primary()
                 || !self.consensus.is_normal()
                 || self.consensus.is_transferring()
+                || self.consensus.needs_superblock_persist()
                 || self.fatal.is_some()
             {
                 break;
@@ -1813,8 +1826,8 @@ where
             return ControlFlow::Break(
                 self.deny_queued_request(
                     header,
-                    IggyError::TransientNotAccepted.as_code(),
-                    "data disk fell below its free-space reserve",
+                    IggyError::FreeSpaceReserveReached.as_code(),
+                    "the batch would now take the data disk below its free-space reserve",
                     reply_sender.take(),
                     consecutive_denials,
                 )
@@ -1968,6 +1981,7 @@ where
                 && self.consensus.is_primary()
                 && self.consensus.is_normal()
                 && !self.consensus.is_transferring()
+                && !self.consensus.needs_superblock_persist()
                 && !self.consensus.pipeline_is_full()
                 && self.consensus.with_pipeline(|pipeline| {
                     pipeline.request_head().is_some_and(|request| {

@@ -429,6 +429,7 @@ impl TransportConn for IpcTransportConn {
             in_tx,
             max_message_size,
             None,
+            "ipc",
             label,
             peer.clone(),
         ));

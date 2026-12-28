@@ -18,7 +18,7 @@
 //! What a crowded position table drops, and what it tells the peers' old
 //! positions apart by.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iggy_object_store::{GeoPosition, PositionHolder, PositionValue};
 
@@ -116,7 +116,7 @@ impl Table {
 
     fn view(&self, highest: &Published) -> GeoPeerView {
         self.partition
-            .geo_peer_view(highest, &Published::new())
+            .geo_peer_view(highest, &Published::new(), &Published::new())
             .unwrap()
     }
 
@@ -221,7 +221,10 @@ fn given_a_former_leader_of_a_peer_with_an_old_position_when_making_room_should_
     table.adopt(&peer);
     let outdated = Published::from([(group("billing"), at(0, 149))]);
 
-    let view = table.partition.geo_peer_view(&peer, &outdated).unwrap();
+    let view = table
+        .partition
+        .geo_peer_view(&peer, &Published::new(), &outdated)
+        .unwrap();
 
     assert_eq!(table.forgotten(&[&view]), []);
     assert_eq!(
@@ -311,12 +314,45 @@ fn given_a_consumer_dropped_since_the_peer_was_heard_when_it_stores_again_should
 
     let forgets = table.partition.geo_forgets(&[&view]);
     table.note(&forgets);
+    assert_eq!(table.position(&holder), None);
+
+    // While the local forgotten record still holds reset 1, the returning
+    // consumer lifts directly from it without waiting for a peer reset.
     table.commit(CONSUMER, Some(5));
     let mut notes = table.partition.geo_notes(&[]);
     let returns = table.partition.geo_returns(&mut notes, &[&view]);
+    assert_eq!(returns, []);
+    assert_eq!(notes.len(), 1);
 
-    assert_eq!(table.position(&holder), None);
-    assert_eq!(returns, [(holder, DELETED_GROUP)]);
+    // When a peer remembers a higher reset than the local forgotten record,
+    // the returning consumer still waits to adopt the peer's reset first.
+    let mut peer_higher = table.published();
+    let _: Option<GeoPosition> = peer_higher.insert(
+        holder.clone(),
+        GeoPosition {
+            reset: 2,
+            value: PositionValue::Unset,
+        },
+    );
+    let higher_view = table.view(&peer_higher);
+    let mut notes_higher = table.partition.geo_notes(&[]);
+    let returns_higher = table
+        .partition
+        .geo_returns(&mut notes_higher, &[&higher_view]);
+    assert_eq!(
+        returns_higher,
+        [(
+            holder.clone(),
+            GeoPosition {
+                reset: 2,
+                value: PositionValue::Deleted,
+            }
+        )]
+    );
+    assert_eq!(notes_higher, []);
+
+    table.fold();
+    assert_eq!(table.position(&holder), Some(at(1, 5)));
 }
 
 #[test]
@@ -386,12 +422,76 @@ fn given_a_local_former_primary_object_with_an_old_offset_when_making_room_shoul
     table.adopt(&own);
     let outdated = Published::from([(group("billing"), at(0, 149))]);
 
-    let stale_own = table.partition.geo_own_view(&own, &outdated).unwrap();
+    let stale_own = table
+        .partition
+        .geo_own_view(&own, &Published::new(), &outdated)
+        .unwrap();
     assert_eq!(table.forgotten(&[&stale_own]), []);
 
     let superseded_own = table
         .partition
-        .geo_own_view(&own, &Published::new())
+        .geo_own_view(&own, &Published::new(), &Published::new())
         .unwrap();
     assert_eq!(table.forgotten(&[&superseded_own]), [group("billing")]);
+}
+
+#[test]
+fn given_a_peer_that_already_forgot_a_dead_entry_when_confirming_should_confirm_via_forgotten_record()
+ {
+    let mut table = Table::new();
+    let jobs = jobs(GEO_POSITIONS_PER_KIND_MAX - 1);
+    table.adopt(&jobs);
+    table.adopt(&Published::from([(group("billing"), DELETED_GROUP)]));
+    let forgotten = Published::from([(group("billing"), DELETED_GROUP)]);
+
+    let view = table
+        .partition
+        .geo_peer_view(&jobs, &forgotten, &Published::new())
+        .unwrap();
+
+    assert_eq!(table.forgotten(&[&view]), [group("billing")]);
+}
+
+#[test]
+fn given_an_unbound_group_store_and_reserved_slot_when_checking_adoption_should_refuse_both() {
+    let table = Table::new();
+    let groups = [LocalGroup {
+        group_id: 7,
+        name: "billing".to_owned(),
+        consuming: false,
+    }];
+    // Store an offset for group 7 before it has any GeoPositions entry.
+    table.partition.durable_consumer_offsets.record_explicit(
+        ConsumerKind::ConsumerGroup,
+        7,
+        80,
+        80,
+    );
+    let payload = encode_adoptions(&[(group("billing"), at(1, 5))]);
+    assert!(
+        table
+            .partition
+            .adoption_refusal_with(&payload[0], &groups, &BTreeSet::new())
+            .is_some(),
+        "adoption must see an unfolded store for a group without an entry yet"
+    );
+
+    // Fill to 4,095 groups and reserve the last slot for a new local group.
+    let mut crowded = Table::new();
+    crowded.adopt(&jobs(GEO_POSITIONS_PER_KIND_MAX - 1));
+    let reserved = BTreeSet::from([group("local-reserved")]);
+    let peer = Published::from([(group("peer-new"), at(0, 12))]);
+    let planned = crowded
+        .partition
+        .geo_adoptions_with_reserved(&[], &peer, true, &reserved);
+    assert_eq!(planned.rows, []);
+    assert!(planned.held_back);
+    let peer_payload = encode_adoptions(&[(group("peer-new"), at(0, 12))]);
+    assert!(
+        crowded
+            .partition
+            .adoption_refusal_with(&peer_payload[0], &[], &reserved)
+            .is_some(),
+        "admission must not let an adoption steal a reserved last slot"
+    );
 }

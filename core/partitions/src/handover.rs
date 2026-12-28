@@ -31,8 +31,8 @@ use crate::state_machine::{
 use crate::{IggyPartition, SegmentLocation};
 use consensus::le_cursor::LeCursor;
 use consensus::{
-    ConfigurationEpoch, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX, ReplicaSet,
-    Sequencer,
+    ConfigurationEpoch, Consensus, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX,
+    ReplicaSet, Sequencer,
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
@@ -797,6 +797,17 @@ where
         self.handover_drain
     }
 
+    /// Whether this primary refuses a transfer of its primary only until its
+    /// move goes on: the drain runs, or the cut is open.
+    #[must_use]
+    pub fn move_refuses_transfer(&self) -> bool {
+        let consensus = self.consensus();
+        consensus.is_primary()
+            && consensus.is_normal()
+            && !consensus.has_ceded_primaryship()
+            && (self.handover_drain.is_some() || self.open_cut().is_some())
+    }
+
     /// # Errors
     /// Returns the first evicted segment this copy cannot verify, or an unverified root.
     pub fn handover_store_check(
@@ -853,6 +864,18 @@ where
                 ConfigurationEpoch::from(self.consensus().configuration_epoch())
                     == open.cut.source_epoch
             })
+    }
+
+    /// Whether this copy is a sealed source, see [`Self::sealed_source`], that
+    /// the target of its cut leaves out, so it never leads the partition again.
+    #[must_use]
+    pub fn sealed_source_left_out(&self) -> bool {
+        let own = self.consensus().node_id();
+        self.sealed_source()
+            && self
+                .handover()
+                .and_then(Handover::open_cut)
+                .is_some_and(|open| open.cut.target.members().member(own).is_none())
     }
 
     /// Records the applied prefix that learner `node` confirmed.

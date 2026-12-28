@@ -273,14 +273,43 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
 ///
-/// Revision 22 adds `GeoNote::Forget` to `NOTE_GEO_POSITIONS` for dropping
-/// confirmed dead entries in crowded geo position tables, changes
-/// `GeoPositions::note_local` merge rules on first bind after a peer reset, and
-/// resets adopted positions in `GeoPositions` directly when committing
-/// `DeleteConsumerOffset`. An earlier replica refuses `FORGET` as a no-op and
-/// leaves adopted positions unreset on delete, diverging its `GeoPositions`
-/// state machine.
-pub const REPLICA_WIRE_REVISION: u32 = 22;
+/// Revision 22 adds transition kind 35, which releases the donors of an abandoned
+/// move whose partition is gone, and kind 36, which drops a closed metadata voter
+/// change from a full history. Kind 37 records a disk that its slot released for
+/// good, and kind 38 drops a store duty release that a cancelled evacuation left
+/// behind. The metadata primary proposes all four, and older operations replay
+/// with their original results. The recorded disks extend the metadata snapshot
+/// under format 31 only once there is one. A member of the directory can ask a
+/// seed for the current voters with a join request of operation 0, and a seed
+/// refuses a released disk with code 9. A learner that restarted on its disk sets bit 126
+/// of the nonce in its answer to a voter readiness probe, which a revision 21
+/// primary discards. Revisions 21 and 22 refuse replica links in both directions.
+///
+/// Revision 23 sets bit 7 on the kind byte of `ShadowTopic` follow operations
+/// (`CreateStream`, `RenameStream`, `AdoptTopic`, `DetachTopic`,
+/// `FollowSuccessor`, `ProveTopics` and `FollowProvenSuccessor`) so they are
+/// refused once their origin is retired. Legacy journal entries without bit 7
+/// replay under the original rules so replicas with different checkpoints
+/// converge to the same state. Earlier builds reject the flagged kinds and
+/// apply unflagged operations after retirement.
+///
+/// Revision 26 branches from revision 23. It distinguishes a sealed first offset from an empty partition in a
+/// segment delete reply and in the replicated truncate. Unmarked entries replay
+/// with the original zero-watermark rules.
+///
+/// Revision 27 adds `GeoNote::Forget` to `NOTE_GEO_POSITIONS` for dropping
+/// confirmed dead entries in crowded geo position tables while retaining
+/// bounded forgotten-holder confirmation records (`GeoPositions` snapshot
+/// version 3, `IGGYPOS3` positions objects, and `GetGeoPositions` forgotten
+/// kinds 3 and 4), refuses new holders when a table kind is full instead of
+/// evicting a tombstone, changes `GeoPositions::note_local` merge rules on
+/// first bind after a peer reset, resets adopted positions in `GeoPositions`
+/// directly when committing `DeleteConsumerOffset`, and writes origin recovery
+/// plans with consumer positions under `IGGYRPL2`. An earlier replica refuses
+/// `FORGET` as a no-op, evicts tombstones on a full table, leaves adopted
+/// positions unreset on delete, and cannot decode `IGGYRPL2`, `IGGYPOS3`, or
+/// forgotten link entries, diverging its `GeoPositions` state machine.
+pub const REPLICA_WIRE_REVISION: u32 = 27;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

@@ -622,6 +622,7 @@ fn given_objects_of_several_nodes_when_reading_the_own_positions_should_keep_the
             },
             published_at: 0,
             partitions: BTreeMap::from([(0, BTreeMap::from([(billing(), position)]))]),
+            forgotten: BTreeMap::new(),
         };
         let key = layout().positions_key(&object.key);
         put(&store, &key, object.encode().unwrap().into());

@@ -47,7 +47,8 @@
 
 use std::collections::BTreeMap;
 
-const MAGIC: u64 = u64::from_le_bytes(*b"IGGYPOS2");
+const MAGIC_V2: u64 = u64::from_le_bytes(*b"IGGYPOS2");
+const MAGIC_V3: u64 = u64::from_le_bytes(*b"IGGYPOS3");
 const CHECKSUM_LEN: usize = size_of::<u32>();
 
 /// The longest group name, in bytes: the most that its one-byte length says.
@@ -59,6 +60,14 @@ pub const POSITIONS_PER_KIND_MAX: usize = 4_096;
 /// The most holders one partition of one object names: those of the three
 /// kinds of [`PositionHolder`].
 pub const POSITIONS_PER_PARTITION_MAX: usize = 3 * POSITIONS_PER_KIND_MAX;
+
+/// The most recently forgotten holders of one kind that one partition publishes
+/// to confirm drops across datacenters.
+pub const FORGOTTEN_PER_KIND_MAX: usize = 512;
+
+/// The most recently forgotten holders one partition of one object names across
+/// the three kinds of [`PositionHolder`].
+pub const FORGOTTEN_PER_PARTITION_MAX: usize = 3 * FORGOTTEN_PER_KIND_MAX;
 
 /// The most bytes a positions object takes.
 pub const MAX_POSITIONS_OBJECT_LEN: usize = 16 * 1024 * 1024;
@@ -159,6 +168,9 @@ pub struct PositionsObject {
     pub published_at: u64,
     /// By partition id, then by holder.
     pub partitions: BTreeMap<u32, BTreeMap<PositionHolder, GeoPosition>>,
+    /// Recently forgotten ended holders by partition id, published so peers
+    /// still holding the same dead entry can confirm and drop it.
+    pub forgotten: BTreeMap<u32, BTreeMap<PositionHolder, GeoPosition>>,
 }
 
 /// Why the bytes of a positions object are not a [`PositionsObject`] that
@@ -258,8 +270,10 @@ impl PositionsObject {
     /// [`PositionsObjectError::TooLarge`] past
     /// [`MAX_POSITIONS_OBJECT_LEN`].
     pub fn encode(&self) -> Result<Vec<u8>, PositionsObjectError> {
+        let has_forgotten = self.forgotten.values().any(|holders| !holders.is_empty());
+        let magic = if has_forgotten { MAGIC_V3 } else { MAGIC_V2 };
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&magic.to_le_bytes());
         put_name(&mut bytes, "origin", &self.key.log.origin)?;
         for id in [
             self.key.log.stream_id,
@@ -270,27 +284,19 @@ impl PositionsObject {
         }
         bytes.push(self.key.replica);
         bytes.extend_from_slice(&self.published_at.to_le_bytes());
-        let partitions = u32::try_from(self.partitions.len())
-            .map_err(|_| PositionsObjectError::TooLarge(usize::MAX))?;
-        bytes.extend_from_slice(&partitions.to_le_bytes());
-        for (partition_id, holders) in &self.partitions {
-            if holders.len() > POSITIONS_PER_PARTITION_MAX {
-                return Err(PositionsObjectError::TooManyHolders(holders.len()));
-            }
-            bytes.extend_from_slice(&partition_id.to_le_bytes());
-            let count = u32::try_from(holders.len())
-                .map_err(|_| PositionsObjectError::TooManyHolders(holders.len()))?;
-            bytes.extend_from_slice(&count.to_le_bytes());
-            for (holder, position) in holders {
-                put_holder(&mut bytes, holder)?;
-                let (kind, offset) = position.value.code();
-                bytes.extend_from_slice(&position.reset.to_le_bytes());
-                bytes.push(kind);
-                bytes.extend_from_slice(&offset.to_le_bytes());
-            }
-            if bytes.len() + CHECKSUM_LEN > MAX_POSITIONS_OBJECT_LEN {
-                return Err(PositionsObjectError::TooLarge(bytes.len() + CHECKSUM_LEN));
-            }
+        encode_partition_map(
+            &mut bytes,
+            &self.partitions,
+            POSITIONS_PER_PARTITION_MAX,
+            false,
+        )?;
+        if has_forgotten {
+            encode_partition_map(
+                &mut bytes,
+                &self.forgotten,
+                FORGOTTEN_PER_PARTITION_MAX,
+                true,
+            )?;
         }
         let checksum = crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -310,7 +316,7 @@ impl PositionsObject {
             .ok_or(PositionsObjectError::Truncated(bytes.len()))?;
         let mut reader = Reader::new(&bytes[..body_len]);
         let magic = reader.u64()?;
-        if magic != MAGIC {
+        if magic != MAGIC_V2 && magic != MAGIC_V3 {
             return Err(PositionsObjectError::UnsupportedVersion(magic));
         }
         let stored = u32::from_le_bytes(
@@ -328,38 +334,12 @@ impl PositionsObject {
         let created_revision = reader.u64()?;
         let replica = reader.u8()?;
         let published_at = reader.u64()?;
-        let partition_count = reader.u32()?;
-        let mut partitions = BTreeMap::new();
-        let mut last_partition = None;
-        for _ in 0..partition_count {
-            let partition_id = reader.u32()?;
-            if last_partition.is_some_and(|last| last >= partition_id) {
-                return Err(PositionsObjectError::Unordered("partitions"));
-            }
-            last_partition = Some(partition_id);
-            let count = reader.u32()? as usize;
-            if count > POSITIONS_PER_PARTITION_MAX {
-                return Err(PositionsObjectError::TooManyHolders(count));
-            }
-            let mut holders = BTreeMap::new();
-            for _ in 0..count {
-                let holder = reader.holder()?;
-                if holders
-                    .last_key_value()
-                    .is_some_and(|(last, _)| *last >= holder)
-                {
-                    return Err(PositionsObjectError::Unordered("holders"));
-                }
-                let reset = reader.u64()?;
-                let kind = reader.u8()?;
-                let offset = reader.u64()?;
-                let value = PositionValue::from_code(kind, offset)
-                    .ok_or(PositionsObjectError::InvalidField("kind"))?;
-                let _: Option<GeoPosition> = holders.insert(holder, GeoPosition { reset, value });
-            }
-            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                partitions.insert(partition_id, holders);
-        }
+        let partitions = decode_partition_map(&mut reader, POSITIONS_PER_PARTITION_MAX, false)?;
+        let forgotten = if magic == MAGIC_V3 {
+            decode_partition_map(&mut reader, FORGOTTEN_PER_PARTITION_MAX, true)?
+        } else {
+            BTreeMap::new()
+        };
         if reader.left() != 0 {
             return Err(PositionsObjectError::WrongLength {
                 len: bytes.len(),
@@ -378,6 +358,7 @@ impl PositionsObject {
             },
             published_at,
             partitions,
+            forgotten,
         })
     }
 
@@ -400,6 +381,90 @@ impl PositionsObject {
         }
         Ok(object)
     }
+}
+
+fn encode_partition_map(
+    bytes: &mut Vec<u8>,
+    map: &BTreeMap<u32, BTreeMap<PositionHolder, GeoPosition>>,
+    max_per_partition: usize,
+    ended_only: bool,
+) -> Result<(), PositionsObjectError> {
+    let entries: Vec<_> = if ended_only {
+        map.iter()
+            .filter(|(_, holders)| !holders.is_empty())
+            .collect()
+    } else {
+        map.iter().collect()
+    };
+    let partitions =
+        u32::try_from(entries.len()).map_err(|_| PositionsObjectError::TooLarge(usize::MAX))?;
+    bytes.extend_from_slice(&partitions.to_le_bytes());
+    for (partition_id, holders) in entries {
+        if holders.len() > max_per_partition {
+            return Err(PositionsObjectError::TooManyHolders(holders.len()));
+        }
+        bytes.extend_from_slice(&partition_id.to_le_bytes());
+        let count = u32::try_from(holders.len())
+            .map_err(|_| PositionsObjectError::TooManyHolders(holders.len()))?;
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for (holder, position) in holders {
+            if ended_only && matches!(position.value, PositionValue::Offset(_)) {
+                return Err(PositionsObjectError::InvalidField("kind"));
+            }
+            put_holder(bytes, holder)?;
+            let (kind, offset) = position.value.code();
+            bytes.extend_from_slice(&position.reset.to_le_bytes());
+            bytes.push(kind);
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        if bytes.len() + CHECKSUM_LEN > MAX_POSITIONS_OBJECT_LEN {
+            return Err(PositionsObjectError::TooLarge(bytes.len() + CHECKSUM_LEN));
+        }
+    }
+    Ok(())
+}
+
+fn decode_partition_map(
+    reader: &mut Reader<'_>,
+    max_per_partition: usize,
+    ended_only: bool,
+) -> Result<BTreeMap<u32, BTreeMap<PositionHolder, GeoPosition>>, PositionsObjectError> {
+    let partition_count = reader.u32()?;
+    let mut partitions = BTreeMap::new();
+    let mut last_partition = None;
+    for _ in 0..partition_count {
+        let partition_id = reader.u32()?;
+        if last_partition.is_some_and(|last| last >= partition_id) {
+            return Err(PositionsObjectError::Unordered("partitions"));
+        }
+        last_partition = Some(partition_id);
+        let count = reader.u32()? as usize;
+        if count > max_per_partition {
+            return Err(PositionsObjectError::TooManyHolders(count));
+        }
+        let mut holders = BTreeMap::new();
+        for _ in 0..count {
+            let holder = reader.holder()?;
+            if holders
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= holder)
+            {
+                return Err(PositionsObjectError::Unordered("holders"));
+            }
+            let reset = reader.u64()?;
+            let kind = reader.u8()?;
+            let offset = reader.u64()?;
+            let value = PositionValue::from_code(kind, offset)
+                .ok_or(PositionsObjectError::InvalidField("kind"))?;
+            if ended_only && matches!(value, PositionValue::Offset(_)) {
+                return Err(PositionsObjectError::InvalidField("kind"));
+            }
+            let _: Option<GeoPosition> = holders.insert(holder, GeoPosition { reset, value });
+        }
+        let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+            partitions.insert(partition_id, holders);
+    }
+    Ok(partitions)
 }
 
 fn put_holder(bytes: &mut Vec<u8>, holder: &PositionHolder) -> Result<(), PositionsObjectError> {
@@ -574,7 +639,48 @@ mod tests {
                 ),
                 (5, BTreeMap::new()),
             ]),
+            forgotten: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn given_forgotten_entries_when_round_tripping_should_encode_v3_and_reject_live_offsets() {
+        let mut object = object();
+        object.forgotten.insert(
+            0,
+            BTreeMap::from([
+                (
+                    group("old-gone"),
+                    GeoPosition {
+                        reset: 2,
+                        value: PositionValue::Deleted,
+                    },
+                ),
+                (
+                    PositionHolder::Consumer(9),
+                    GeoPosition {
+                        reset: 1,
+                        value: PositionValue::Unset,
+                    },
+                ),
+            ]),
+        );
+        let bytes = object.encode().unwrap();
+        assert_eq!(&bytes[..8], b"IGGYPOS3");
+        assert_eq!(PositionsObject::decode(&bytes).unwrap(), object);
+
+        let mut invalid = object;
+        invalid.forgotten.get_mut(&0).unwrap().insert(
+            PositionHolder::Consumer(10),
+            GeoPosition {
+                reset: 1,
+                value: PositionValue::Offset(5),
+            },
+        );
+        assert_eq!(
+            invalid.encode(),
+            Err(PositionsObjectError::InvalidField("kind"))
+        );
     }
 
     #[test]

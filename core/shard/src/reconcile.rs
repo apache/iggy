@@ -342,7 +342,12 @@ where
     /// Stage a `TruncatePartition` enforcement for `namespace` on this shard's
     /// pump: delete sealed segments up to `up_to_offset`. The reconciler calls
     /// this after observing a committed delete watermark for an owned partition.
-    pub fn request_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64) {
+    pub fn request_truncate_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        up_to_offset: u64,
+    ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
@@ -351,6 +356,7 @@ where
         let _: Option<()> = sender
             .try_send(ShardFrame::lifecycle(LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
             }))
             .ok();

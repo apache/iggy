@@ -58,8 +58,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
 use iggy_object_store::{
-    GeoPosition, MAX_GROUP_NAME_LEN, POSITIONS_PER_KIND_MAX, POSITIONS_PER_PARTITION_MAX,
-    PositionHolder, PositionValue,
+    FORGOTTEN_PER_KIND_MAX, GeoPosition, MAX_GROUP_NAME_LEN, POSITIONS_PER_KIND_MAX,
+    POSITIONS_PER_PARTITION_MAX, PositionHolder, PositionValue,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -98,7 +98,12 @@ pub const GEO_POSITIONS_PER_KIND_MAX: usize = POSITIONS_PER_KIND_MAX;
 /// rounds until the drops commit.
 pub const GEO_POSITIONS_CROWDED: usize = GEO_POSITIONS_PER_KIND_MAX - 64;
 
+/// The most recently forgotten holders of one kind that one partition retains
+/// and publishes so peers can still confirm drops after this side forgets first.
+pub const GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX: usize = FORGOTTEN_PER_KIND_MAX;
+
 const SNAPSHOT_VERSION: u8 = 2;
+const SNAPSHOT_VERSION_FORGOTTEN: u8 = 3;
 const KIND_DELETED: u8 = 0;
 const KIND_UNSET: u8 = 1;
 const KIND_OFFSET: u8 = 2;
@@ -183,6 +188,14 @@ pub struct LocalGroup {
     pub consuming: bool,
 }
 
+/// One recently forgotten holder, kept in bounded FIFO order per kind so
+/// peers still holding the dead entry can confirm and drop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForgottenEntry {
+    position: GeoPosition,
+    seq: u64,
+}
+
 /// The positions of the consumers of one partition.
 #[derive(Debug, Default)]
 pub struct GeoPositions {
@@ -193,6 +206,17 @@ pub struct GeoPositions {
     /// Entry counts per [`ConsumerKind`], kept in step with `entries` so
     /// capacity checks avoid scanning every key.
     counts: [usize; ConsumerKind::COUNT],
+    /// Bounded records of recently forgotten dead entries, published alongside
+    /// active entries so whichever datacenter forgets first still confirms the
+    /// drop at the other.
+    forgotten: BTreeMap<PositionHolder, ForgottenEntry>,
+    /// Forgotten record counts per [`ConsumerKind`].
+    forgotten_counts: [usize; ConsumerKind::COUNT],
+    /// Monotonic sequence number for deterministic FIFO eviction per kind.
+    next_forgotten_seq: u64,
+    /// Monotonic epoch incremented only when a reset advances or an entry is
+    /// forgotten, so backups skip cloning followed tables on forward advances.
+    refresh_epoch: u64,
 }
 
 impl GeoEntry {
@@ -211,6 +235,29 @@ impl GeoPositions {
     #[must_use]
     pub const fn entries(&self) -> &BTreeMap<PositionHolder, GeoEntry> {
         &self.entries
+    }
+
+    /// Recently forgotten ended positions retained for cross-datacenter
+    /// confirmation, by holder.
+    #[must_use]
+    pub fn forgotten_positions(&self) -> BTreeMap<PositionHolder, GeoPosition> {
+        self.forgotten
+            .iter()
+            .map(|(holder, entry)| (holder.clone(), entry.position))
+            .collect()
+    }
+
+    /// Whether the machine holds any recently forgotten confirmation records.
+    #[must_use]
+    pub fn has_forgotten(&self) -> bool {
+        !self.forgotten.is_empty()
+    }
+
+    /// Monotonic counter incremented when any holder's reset advances or an
+    /// entry is forgotten.
+    #[must_use]
+    pub const fn refresh_epoch(&self) -> u64 {
+        self.refresh_epoch
     }
 
     /// The entry of `holder`, `None` when the machine holds none.
@@ -236,7 +283,11 @@ impl GeoPositions {
                 let Some(id) = entry.bound.take() else {
                     return false;
                 };
+                let before_reset = entry.position.reset;
                 entry.position = tombstone_after(entry.position);
+                if entry.position.reset > before_reset {
+                    self.refresh_epoch = self.refresh_epoch.saturating_add(1);
+                }
                 entry.base = None;
                 let _: Option<PositionHolder> = self.bound.remove(&(offset_kind(holder), id));
                 true
@@ -260,10 +311,46 @@ impl GeoPositions {
         if self.entries.remove(holder).is_some() {
             let index = offset_kind(holder).index();
             self.counts[index] = self.counts[index].saturating_sub(1);
+            self.record_forgotten(holder, position);
+            self.refresh_epoch = self.refresh_epoch.saturating_add(1);
             true
         } else {
             false
         }
+    }
+
+    fn record_forgotten(&mut self, holder: &PositionHolder, position: GeoPosition) {
+        let kind = offset_kind(holder);
+        let index = kind.index();
+        let seq = self.next_forgotten_seq;
+        self.next_forgotten_seq = self.next_forgotten_seq.saturating_add(1);
+        if let Some(existing) = self.forgotten.get_mut(holder) {
+            existing.position = existing.position.max(position);
+            existing.seq = seq;
+            return;
+        }
+        if self.forgotten_counts[index] >= GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX
+            && let Some(oldest) = self
+                .forgotten
+                .iter()
+                .filter(|(candidate, _)| offset_kind(candidate) == kind)
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(candidate, _)| candidate.clone())
+        {
+            let _: Option<ForgottenEntry> = self.forgotten.remove(&oldest);
+            self.forgotten_counts[index] = self.forgotten_counts[index].saturating_sub(1);
+        }
+        let _: Option<ForgottenEntry> = self
+            .forgotten
+            .insert(holder.clone(), ForgottenEntry { position, seq });
+        self.forgotten_counts[index] += 1;
+    }
+
+    fn take_forgotten(&mut self, holder: &PositionHolder) -> Option<GeoPosition> {
+        let removed = self.forgotten.remove(holder)?;
+        let index = offset_kind(holder).index();
+        self.forgotten_counts[index] = self.forgotten_counts[index].saturating_sub(1);
+        Some(removed.position)
     }
 
     /// Reset the position of the local reader `id` of `kind` when a committed
@@ -287,6 +374,7 @@ impl GeoPositions {
                 reset: entry.position.reset.saturating_add(1),
                 value: PositionValue::Unset,
             };
+            self.refresh_epoch = self.refresh_epoch.saturating_add(1);
         }
         entry.bound = Some(id);
         entry.base = None;
@@ -308,11 +396,19 @@ impl GeoPositions {
                 entry.base = None;
             }
         }
+        let forgotten = (!self.entries.contains_key(holder))
+            .then(|| self.take_forgotten(holder))
+            .flatten();
+        let mut reset_advanced = false;
         let entry = self.entries.entry(holder.clone()).or_insert_with(|| {
             self.counts[kind.index()] += 1;
+            let reset = forgotten.map_or(0, |prior| prior.reset);
+            if reset > 0 {
+                reset_advanced = true;
+            }
             GeoEntry {
                 position: GeoPosition {
-                    reset: 0,
+                    reset,
                     value: local,
                 },
                 bound: None,
@@ -325,6 +421,7 @@ impl GeoPositions {
                     return false;
                 }
                 entry.position = if local < entry.position.value {
+                    reset_advanced = true;
                     GeoPosition {
                         reset: entry.position.reset.saturating_add(1),
                         value: local,
@@ -339,7 +436,11 @@ impl GeoPositions {
             Some(old) => {
                 // The group of the name was deleted and created again.
                 let _: Option<PositionHolder> = self.bound.remove(&(kind, old));
+                let before = entry.position.reset;
                 entry.position = tombstone_after(entry.position);
+                if entry.position.reset > before {
+                    reset_advanced = true;
+                }
                 entry.position.value = entry.position.value.max(local);
             }
             None => {
@@ -350,6 +451,9 @@ impl GeoPositions {
                     entry.position.value = entry.position.value.max(local);
                 }
             }
+        }
+        if reset_advanced {
+            self.refresh_epoch = self.refresh_epoch.saturating_add(1);
         }
         entry.bound = Some(id);
         entry.base = committed;
@@ -373,11 +477,25 @@ impl GeoPositions {
             if position <= entry.position {
                 return false;
             }
+            if position.reset > entry.position.reset {
+                self.refresh_epoch = self.refresh_epoch.saturating_add(1);
+            }
             entry.position = position;
             return true;
         }
+        if self
+            .forgotten
+            .get(holder)
+            .is_some_and(|forgotten| position <= forgotten.position)
+        {
+            return false;
+        }
         if self.refuses(holder) {
             return false;
+        }
+        let _: Option<GeoPosition> = self.take_forgotten(holder);
+        if position.reset > 0 {
+            self.refresh_epoch = self.refresh_epoch.saturating_add(1);
         }
         let _: Option<GeoEntry> = self.entries.insert(
             holder.clone(),
@@ -450,6 +568,7 @@ impl GeoPositions {
 
     fn rebuild_indexes(&mut self) {
         self.counts = [0; ConsumerKind::COUNT];
+        self.forgotten_counts = [0; ConsumerKind::COUNT];
         self.bound.clear();
         for (holder, entry) in &self.entries {
             let kind = offset_kind(holder);
@@ -457,6 +576,9 @@ impl GeoPositions {
             if let Some(id) = entry.bound {
                 let _: Option<PositionHolder> = self.bound.insert((kind, id), holder.clone());
             }
+        }
+        for holder in self.forgotten.keys() {
+            self.forgotten_counts[offset_kind(holder).index()] += 1;
         }
     }
 }
@@ -523,25 +645,38 @@ impl PartitionStateMachine for GeoPositions {
     }
 
     fn snapshot_size(&self) -> usize {
-        let fixed_entry = 3 * size_of::<u64>() + size_of::<u32>() + 3;
-        1 + size_of::<u32>()
+        let holder_len = |holder: &PositionHolder| match holder {
+            PositionHolder::Group(name) | PositionHolder::ExternalGroup(name) => 1 + 1 + name.len(),
+            PositionHolder::Consumer(_) => 1 + size_of::<u32>(),
+        };
+        let fixed_entry = 3 * size_of::<u64>() + size_of::<u32>() + 2;
+        let base = 1
+            + size_of::<u32>()
             + self
                 .entries
                 .keys()
-                .map(|holder| {
-                    fixed_entry
-                        + match holder {
-                            PositionHolder::Group(name) | PositionHolder::ExternalGroup(name) => {
-                                1 + name.len()
-                            }
-                            PositionHolder::Consumer(_) => size_of::<u32>(),
-                        }
-                })
+                .map(|holder| fixed_entry + holder_len(holder))
+                .sum::<usize>();
+        if self.forgotten.is_empty() {
+            return base;
+        }
+        let fixed_forgotten = 3 * size_of::<u64>() + 1;
+        base + size_of::<u64>()
+            + size_of::<u32>()
+            + self
+                .forgotten
+                .keys()
+                .map(|holder| fixed_forgotten + holder_len(holder))
                 .sum::<usize>()
     }
 
     fn snapshot_into(&self, out: &mut Vec<u8>) {
-        out.push(SNAPSHOT_VERSION);
+        let version = if self.forgotten.is_empty() {
+            SNAPSHOT_VERSION
+        } else {
+            SNAPSHOT_VERSION_FORGOTTEN
+        };
+        out.push(version);
         let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&count.to_le_bytes());
         for (holder, entry) in &self.entries {
@@ -553,10 +688,20 @@ impl PartitionStateMachine for GeoPositions {
             out.extend_from_slice(&entry.bound.unwrap_or(0).to_le_bytes());
             out.extend_from_slice(&entry.base.unwrap_or(0).to_le_bytes());
         }
+        if !self.forgotten.is_empty() {
+            out.extend_from_slice(&self.next_forgotten_seq.to_le_bytes());
+            let forgotten_count = u32::try_from(self.forgotten.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&forgotten_count.to_le_bytes());
+            for (holder, entry) in &self.forgotten {
+                put_holder(out, holder);
+                put_position(out, entry.position);
+                out.extend_from_slice(&entry.seq.to_le_bytes());
+            }
+        }
     }
 
     fn holds_state(&self) -> bool {
-        !self.entries.is_empty()
+        !self.entries.is_empty() || !self.forgotten.is_empty()
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), MachineRestoreError> {
@@ -564,7 +709,8 @@ impl PartitionStateMachine for GeoPositions {
             reason: "a geo positions snapshot is a version byte and the entries in holder order",
         };
         let mut reader = Reader(snapshot);
-        if reader.u8() != Some(SNAPSHOT_VERSION) {
+        let version = reader.u8().ok_or(refused)?;
+        if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_FORGOTTEN {
             return Err(refused);
         }
         let count = reader.u32().ok_or(refused)? as usize;
@@ -594,10 +740,44 @@ impl PartitionStateMachine for GeoPositions {
                 },
             );
         }
+        let mut forgotten = BTreeMap::new();
+        let mut next_forgotten_seq = 0;
+        if version == SNAPSHOT_VERSION_FORGOTTEN {
+            next_forgotten_seq = reader.u64().ok_or(refused)?;
+            let forgotten_count = reader.u32().ok_or(refused)? as usize;
+            let max_forgotten = ConsumerKind::COUNT * GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX;
+            if forgotten_count > max_forgotten {
+                return Err(refused);
+            }
+            let mut kind_counts = [0_usize; ConsumerKind::COUNT];
+            for _ in 0..forgotten_count {
+                let holder = reader.holder().ok_or(refused)?;
+                let position = reader.position().ok_or(refused)?;
+                let seq = reader.u64().ok_or(refused)?;
+                if matches!(position.value, PositionValue::Offset(_))
+                    || entries.contains_key(&holder)
+                    || forgotten
+                        .last_key_value()
+                        .is_some_and(|(last, _)| *last >= holder)
+                {
+                    return Err(refused);
+                }
+                let index = offset_kind(&holder).index();
+                kind_counts[index] += 1;
+                if kind_counts[index] > GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX {
+                    return Err(refused);
+                }
+                let _: Option<ForgottenEntry> =
+                    forgotten.insert(holder, ForgottenEntry { position, seq });
+            }
+        }
         if !reader.0.is_empty() {
             return Err(refused);
         }
         self.entries = entries;
+        self.forgotten = forgotten;
+        self.next_forgotten_seq = next_forgotten_seq;
+        self.refresh_epoch = u64::from(!self.entries.is_empty() || !self.forgotten.is_empty());
         self.rebuild_indexes();
         Ok(())
     }
@@ -606,6 +786,10 @@ impl PartitionStateMachine for GeoPositions {
         self.entries.clear();
         self.bound.clear();
         self.counts = [0; ConsumerKind::COUNT];
+        self.forgotten.clear();
+        self.forgotten_counts = [0; ConsumerKind::COUNT];
+        self.next_forgotten_seq = 0;
+        self.refresh_epoch = 0;
     }
 }
 
@@ -1073,12 +1257,32 @@ where
         peer: &BTreeMap<PositionHolder, GeoPosition>,
         consuming_groups_too: bool,
     ) -> GeoAdoptions {
+        self.geo_adoptions_with_reserved(groups, peer, consuming_groups_too, &BTreeSet::new())
+    }
+
+    /// [`Self::geo_adoptions`] while accounting for shard-level slot
+    /// reservations held for new local holders not yet in the table.
+    #[must_use]
+    pub fn geo_adoptions_with_reserved(
+        &self,
+        groups: &[LocalGroup],
+        peer: &BTreeMap<PositionHolder, GeoPosition>,
+        consuming_groups_too: bool,
+        reserved: &BTreeSet<PositionHolder>,
+    ) -> GeoAdoptions {
         let mut adoptions = GeoAdoptions::default();
         let Some(positions) = self.geo_positions() else {
             return adoptions;
         };
         let crowded = positions.kinds_from(GEO_POSITIONS_CROWDED);
         let in_flight = self.geo_adoptions_in_flight();
+        let mut reserved_new = [0_usize; ConsumerKind::COUNT];
+        for holder in reserved {
+            if positions.get(holder).is_none() {
+                reserved_new[offset_kind(holder).index()] += 1;
+            }
+        }
+        let mut planned_new = [0_usize; ConsumerKind::COUNT];
         for (holder, position) in peer {
             if holder
                 .group_name()
@@ -1089,10 +1293,31 @@ where
             let kind = offset_kind(holder);
             let entry = positions.get(holder);
             if entry.is_some_and(|entry| *position <= entry.position)
+                || (entry.is_none()
+                    && positions
+                        .forgotten
+                        .get(holder)
+                        .is_some_and(|forgotten| *position <= forgotten.position))
                 || positions.refuses(holder)
                 || (entry.is_none() && crowded.contains(&kind) && has_ended(holder, *position))
             {
                 continue;
+            }
+            let needs_new_slot = entry.is_none() && !reserved.contains(holder);
+            if needs_new_slot {
+                let committed = positions.count(kind);
+                let planned = planned_new[kind.index()];
+                let reserved_count = reserved_new[kind.index()];
+                if committed
+                    .saturating_add(reserved_count)
+                    .saturating_add(planned)
+                    >= GEO_POSITIONS_PER_KIND_MAX
+                {
+                    if committed.saturating_add(planned) < GEO_POSITIONS_PER_KIND_MAX {
+                        adoptions.held_back = true;
+                    }
+                    continue;
+                }
             }
             let local_group = |name: &str| groups.iter().find(|group| group.name == name);
             let bound_id = entry.and_then(|entry| entry.bound);
@@ -1119,6 +1344,9 @@ where
                 adoptions.held_back = true;
                 continue;
             }
+            if needs_new_slot {
+                planned_new[kind.index()] += 1;
+            }
             adoptions.rows.push((holder.clone(), *position));
         }
         adoptions
@@ -1126,18 +1354,21 @@ where
 
     /// What the positions that a peer publishes say about this partition's
     /// machine, `None` while no kind is crowded. `highest` is the highest
-    /// position of each holder at the peer's nodes, and `outdated` the lowest
-    /// of each holder that its nodes publish at several: the object of a
-    /// former leader keeps what it held.
+    /// active position of each holder at the peer's nodes, `forgotten` is the
+    /// highest recently forgotten position of each holder at the peer's nodes,
+    /// and `outdated` the lowest of each holder that its nodes publish at
+    /// several: the object of a former leader keeps what it held.
     ///
     /// A peer confirms a dead entry only when it explicitly publishes the
-    /// holder at or above the entry's position and no node of the peer still
-    /// publishes an older position. An empty listing or absent holder proves
-    /// neither, because an older upload may still be in flight.
+    /// holder (either active or as a bounded forgotten record) at or above the
+    /// entry's position and no node of the peer still publishes an older
+    /// position. An empty listing or absent holder proves neither, because an
+    /// older upload may still be in flight.
     #[must_use]
     pub fn geo_peer_view(
         &self,
         highest: &BTreeMap<PositionHolder, GeoPosition>,
+        forgotten: &BTreeMap<PositionHolder, GeoPosition>,
         outdated: &BTreeMap<PositionHolder, GeoPosition>,
     ) -> Option<GeoPeerView> {
         let positions = self.geo_positions()?;
@@ -1149,28 +1380,35 @@ where
             .entries()
             .iter()
             .filter(|(holder, entry)| {
+                let peer_high = highest
+                    .get(*holder)
+                    .into_iter()
+                    .chain(forgotten.get(*holder))
+                    .copied()
+                    .max();
                 crowded.contains(&offset_kind(holder))
                     && entry.is_dead(holder)
-                    && highest
-                        .get(*holder)
-                        .is_some_and(|published| *published >= entry.position)
+                    && peer_high.is_some_and(|published| published >= entry.position)
                     && outdated
                         .get(*holder)
                         .is_none_or(|older| *older >= entry.position)
             })
             .map(|(holder, entry)| (holder.clone(), entry.position))
             .collect();
-        let ended = highest
-            .iter()
-            .filter(|(holder, position)| {
-                crowded.contains(&offset_kind(holder))
-                    && has_ended(holder, **position)
-                    && positions
-                        .get(holder)
-                        .is_none_or(|entry| entry.is_dead(holder))
-            })
-            .map(|(holder, position)| (holder.clone(), *position))
-            .collect();
+        let mut ended = BTreeMap::new();
+        for (holder, position) in highest.iter().chain(forgotten.iter()) {
+            if crowded.contains(&offset_kind(holder))
+                && has_ended(holder, *position)
+                && positions
+                    .get(holder)
+                    .is_none_or(|entry| entry.is_dead(holder))
+            {
+                let _: &mut GeoPosition = ended
+                    .entry(holder.clone())
+                    .and_modify(|held: &mut GeoPosition| *held = (*held).max(*position))
+                    .or_insert(*position);
+            }
+        }
         Some(GeoPeerView { confirmed, ended })
     }
 
@@ -1185,6 +1423,7 @@ where
     pub fn geo_own_view(
         &self,
         highest: &BTreeMap<PositionHolder, GeoPosition>,
+        forgotten: &BTreeMap<PositionHolder, GeoPosition>,
         outdated: &BTreeMap<PositionHolder, GeoPosition>,
     ) -> Option<GeoPeerView> {
         let positions = self.geo_positions()?;
@@ -1196,12 +1435,17 @@ where
             .entries()
             .iter()
             .filter(|(holder, entry)| {
+                let lowest = outdated.get(*holder).copied().or_else(|| {
+                    highest
+                        .get(*holder)
+                        .into_iter()
+                        .chain(forgotten.get(*holder))
+                        .copied()
+                        .min()
+                });
                 crowded.contains(&offset_kind(holder))
                     && entry.is_dead(holder)
-                    && outdated
-                        .get(*holder)
-                        .or_else(|| highest.get(*holder))
-                        .is_none_or(|published| *published >= entry.position)
+                    && lowest.is_none_or(|published| published >= entry.position)
             })
             .map(|(holder, entry)| (holder.clone(), entry.position))
             .collect();
@@ -1271,7 +1515,13 @@ where
                 .iter()
                 .filter_map(|peer| peer.ended.get(holder))
                 .max()
-                .filter(|_| positions.get(holder).is_none());
+                .filter(|ended| {
+                    positions.get(holder).is_none()
+                        && positions
+                            .forgotten
+                            .get(holder)
+                            .is_none_or(|local| ended.reset > local.position.reset)
+                });
             if let Some(ended) = ended {
                 // The tombstone gives way to what the reader stored.
                 let position = GeoPosition {
@@ -1336,26 +1586,61 @@ where
     /// it does. The rows were built from what the primary held then, so a
     /// reader's change that was prepared since must fold first.
     pub(crate) fn adoption_refusal(&self, payload: &[u8]) -> Option<&'static str> {
+        self.adoption_refusal_with(payload, &[], &BTreeSet::new())
+    }
+
+    /// Why the primary refuses to prepare the adoptions in `payload` now,
+    /// using local metadata `groups` (so a group whose store was admitted
+    /// before its entry exists is resolved by name) and shard-level `reserved`
+    /// new holders (so an adoption cannot claim a reserved last slot).
+    #[must_use]
+    pub fn adoption_refusal_with(
+        &self,
+        payload: &[u8],
+        groups: &[LocalGroup],
+        reserved: &BTreeSet<PositionHolder>,
+    ) -> Option<&'static str> {
         // Queue promotion cannot check the rows again.
         if self.local_request_must_queue() {
             return Some("a position adoption cannot wait in the request queue");
         }
         let positions = self.geo_positions()?;
-        decode_adoptions(payload)?
-            .iter()
-            .any(|(holder, position)| {
-                let entry = positions.get(holder);
-                let reader = match holder {
-                    PositionHolder::Consumer(consumer_id) => Some(*consumer_id),
-                    PositionHolder::Group(_) | PositionHolder::ExternalGroup(_) => {
-                        entry.and_then(|entry| entry.bound)
-                    }
-                };
-                reader.is_some_and(|id| {
-                    !self.adoption_follows_fold(entry, *position, offset_kind(holder), id)
-                })
-            })
-            .then_some("an offset change of an adopted position's reader is not folded")
+        let rows = decode_adoptions(payload)?;
+        let mut reserved_new = [0_usize; ConsumerKind::COUNT];
+        for holder in reserved {
+            if positions.get(holder).is_none() {
+                reserved_new[offset_kind(holder).index()] += 1;
+            }
+        }
+        let mut incoming_new = [0_usize; ConsumerKind::COUNT];
+        let local_group = |name: &str| groups.iter().find(|group| group.name == name);
+        for (holder, position) in &rows {
+            let entry = positions.get(holder);
+            let kind = offset_kind(holder);
+            let reader = match holder {
+                PositionHolder::Consumer(consumer_id) => Some(*consumer_id),
+                PositionHolder::Group(name) | PositionHolder::ExternalGroup(name) => {
+                    local_group(name)
+                        .map(|group| group.group_id)
+                        .or_else(|| entry.and_then(|entry| entry.bound))
+                }
+            };
+            if reader.is_some_and(|id| !self.adoption_follows_fold(entry, *position, kind, id)) {
+                return Some("an offset change of an adopted position's reader is not folded");
+            }
+            if entry.is_none() && !reserved.contains(holder) {
+                incoming_new[kind.index()] += 1;
+                if positions
+                    .count(kind)
+                    .saturating_add(reserved_new[kind.index()])
+                    .saturating_add(incoming_new[kind.index()])
+                    > GEO_POSITIONS_PER_KIND_MAX
+                {
+                    return Some("reserved slots leave no room for a position adoption");
+                }
+            }
+        }
+        None
     }
 
     /// The holders that adoptions in flight on this partition name. A new
@@ -1991,6 +2276,10 @@ mod tests {
                 entries: self.entries.clone(),
                 bound: self.bound.clone(),
                 counts: self.counts,
+                forgotten: self.forgotten.clone(),
+                forgotten_counts: self.forgotten_counts,
+                next_forgotten_seq: self.next_forgotten_seq,
+                refresh_epoch: self.refresh_epoch,
             };
             copy.adopt(holder, position)
         }

@@ -31,12 +31,13 @@ use iggy_object_store::{
     GeoLog, GeoPosition, PositionHolder, PositionValue, PositionsKey, PositionsObject,
 };
 use metadata::impls::metadata::StreamsFrontend;
-use partitions::geo_positions::GEO_POSITIONS_PER_KIND_MAX;
+use partitions::geo_positions::{GEO_POSITIONS_CROWDED, GEO_POSITIONS_PER_KIND_MAX};
 use partitions::{Partition, PollingConsumer};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::geo_positions::local_logs;
 
+use crate::bucket::ClusterId;
 use crate::client::SimClient;
 use crate::geo::PositionsPace;
 use crate::geo_world::{GeoWorld, GeoWorldOptions, ORIGINS};
@@ -261,6 +262,7 @@ impl Positions {
             key,
             published_at: 0,
             partitions: BTreeMap::from([(0, positions.clone())]),
+            forgotten: BTreeMap::new(),
         };
         let body = Bytes::from(object.encode().expect("the positions encode"));
         self.world.bucket(PEER).place(&path, body, UNIX_EPOCH);
@@ -821,7 +823,13 @@ fn given_a_peer_reset_when_storing_before_bind_should_defer_until_bound_and_publ
 #[test]
 fn given_a_restarted_crowded_partition_without_peer_views_when_an_unknown_consumer_stores_should_wait_for_peer_views()
  {
-    let mut origin = Positions::new(2, FAST);
+    let mut origin = Positions::new(
+        2,
+        PositionsPace {
+            resume_timeout: Duration::from_secs(5),
+            ..FAST
+        },
+    );
     origin.publish(&full_table(DELETED_OFFSET));
     origin.until("the origin drops consumer 0", |origin| {
         origin.holders() > GEO_POSITIONS_PER_KIND_MAX / 2 && origin.position(&consumer(0)).is_none()
@@ -835,8 +843,8 @@ fn given_a_restarted_crowded_partition_without_peer_views_when_an_unknown_consum
     origin.world.shell_login(ORIGIN, &origin.client);
 
     // Store consumer 0 with NoAck so it commits locally without waiting for a
-    // bucket reply, then advance past several publish intervals while peer
-    // views are still missing.
+    // bucket reply, then advance within `resume_timeout` while peer views are
+    // still missing.
     assert_eq!(origin.store(0, 5, AckLevel::NoAck, ANSWER_STEPS), Some(0));
     origin.steps(100);
     assert_eq!(
@@ -852,4 +860,152 @@ fn given_a_restarted_crowded_partition_without_peer_views_when_an_unknown_consum
         origin.position(&consumer(0)) == Some(at(1, 5))
     });
     assert_eq!(origin.offset_of(PollingConsumer::Consumer(0, 0)), Some(5));
+}
+
+#[test]
+fn given_a_crowded_partition_with_an_unreachable_peer_when_resume_timeout_passes_should_fold_unknown_holder_and_count_timeout()
+ {
+    let mut origin = Positions::new(2, FAST);
+    origin.publish(&full_table(DELETED_OFFSET));
+    origin.until("the origin drops consumer 0", |origin| {
+        origin.holders() > GEO_POSITIONS_PER_KIND_MAX / 2 && origin.position(&consumer(0)).is_none()
+    });
+
+    // Keep the peer bucket unreadable past `resume_timeout` (1 s) after restart.
+    let (path, _) = origin.object_key(PEER, PEER_NODE);
+    origin.world.bucket(PEER).set_unreadable(Some(path));
+    origin.restart();
+    origin.world.shell_login(ORIGIN, &origin.client);
+
+    // A brand-new consumer waits while peer views are missing, then folds at
+    // reset 0 once `positions_resume_timeout` expires.
+    assert_eq!(
+        origin.store(CONSUMER, 5, AckLevel::NoAck, ANSWER_STEPS),
+        Some(0)
+    );
+    origin.steps(40);
+    assert_eq!(origin.position(&consumer(CONSUMER)), None);
+
+    origin.until("new consumer folds after resume timeout", |origin| {
+        origin.position(&consumer(CONSUMER)) == Some(at(0, 5))
+    });
+    let timeouts = origin.world.sim(ORIGIN).replicas[0]
+        .partition_shard(origin.namespace)
+        .metrics()
+        .positions_crowded_wait_timeouts();
+    assert!(
+        timeouts >= 1,
+        "crowded wait timeout metric must count the expiry"
+    );
+}
+
+#[test]
+fn given_two_crowded_clusters_when_one_forgets_first_should_confirm_via_forgotten_records_and_keep_new_consumers_across_failover()
+ {
+    let mut origin = Positions::new(2, FAST);
+    let log = origin.log();
+    let shadow_ns = |positions: &Positions| -> Option<IggyNamespace> {
+        let shard = &positions.world.sim(PEER).replicas[0].shards[0];
+        shard.plane.metadata().mux_stm.streams().read(|inner| {
+            local_logs(inner, ORIGINS[PEER])
+                .into_iter()
+                .find(|local| local.log == log)
+                .and_then(|local| local.partitions.first().map(|(_, ns, _)| *ns))
+        })
+    };
+    origin.until("peer adopts the shadow topic", |origin| {
+        shadow_ns(origin).is_some()
+    });
+    let peer_ns = shadow_ns(&origin).expect("shadow namespace");
+    let peer_holders = |positions: &Positions| -> usize {
+        positions.world.sim(PEER).replicas[0]
+            .partition_shard(peer_ns)
+            .plane
+            .partitions()
+            .get_by_ns(&peer_ns)
+            .and_then(|partition| Some(partition.geo_positions()?.entries().len()))
+            .unwrap_or_default()
+    };
+    let peer_position = |positions: &Positions, holder: &PositionHolder| -> Option<GeoPosition> {
+        positions.world.sim(PEER).replicas[0]
+            .partition_shard(peer_ns)
+            .plane
+            .partitions()
+            .get_by_ns(&peer_ns)
+            .and_then(|partition| partition.geo_positions()?.get(holder).map(|e| e.position))
+    };
+
+    // Seed both clusters with 4,096 live entries, then remove the helper object
+    // so only the two live clusters publish and confirm each other.
+    origin.publish(&full_table(at(0, 3)));
+    origin.until("origin adopts all 4,096 live entries", |origin| {
+        origin.holders() == GEO_POSITIONS_PER_KIND_MAX
+    });
+    origin.until("peer adopts all 4,096 live entries", |origin| {
+        peer_holders(origin) == GEO_POSITIONS_PER_KIND_MAX
+    });
+    let (helper_path, _) = origin.object_key(PEER, PEER_NODE);
+    origin.world.bucket(PEER).remove(&helper_path);
+    origin.steps(100);
+
+    // Cut origin from reading peer's bucket so origin cannot forget while peer
+    // adopts the 80 deletes, confirms them against origin, and forgets first.
+    let origin_cluster = ClusterId(u8::try_from(ORIGIN).expect("cluster id fits u8"));
+    origin.world.bucket(PEER).set_cut(origin_cluster, true);
+    for id in 0..80_u32 {
+        assert_eq!(origin.delete(id), Some(0));
+    }
+    origin.until("peer forgets first down to crowded floor", |origin| {
+        peer_holders(origin) == GEO_POSITIONS_CROWDED
+    });
+    let (peer_path, peer_key) = origin.object_key(PEER, 0);
+    origin.until("peer publishes forgotten records in IGGYPOS3", |origin| {
+        origin
+            .world
+            .bucket(PEER)
+            .object(&peer_path)
+            .and_then(|body| PositionsObject::decode_under(&peer_key, &body).ok())
+            .is_some_and(|obj| {
+                obj.partitions
+                    .get(&0)
+                    .is_some_and(|p| p.len() == GEO_POSITIONS_CROWDED)
+                    && obj.forgotten.get(&0).is_some_and(|f| f.len() == 64)
+            })
+    });
+    assert_eq!(
+        origin.holders(),
+        GEO_POSITIONS_PER_KIND_MAX,
+        "origin has not forgotten yet while cut from peer's bucket"
+    );
+
+    // Heal the cut: origin reads peer's IGGYPOS3 object (whose active map no
+    // longer contains the 64 dropped holders) and must confirm them through
+    // peer's forgotten records instead of stranding them.
+    origin.world.bucket(PEER).set_cut(origin_cluster, false);
+    origin.until(
+        "origin confirms via forgotten records and drops to crowded floor",
+        |origin| origin.holders() == GEO_POSITIONS_CROWDED,
+    );
+
+    // Store 64 brand-new consumers on origin and verify every one succeeds
+    // without 3024 and is adopted by peer for failover.
+    for offset_idx in 0..64_u32 {
+        let id = CONSUMER + offset_idx;
+        let expected = u64::from(offset_idx) + 1;
+        let status = origin.store(id, expected, AckLevel::Quorum, ANSWER_STEPS);
+        assert_eq!(
+            status,
+            Some(0),
+            "new consumer {id} must succeed without 3024"
+        );
+    }
+    origin.until(
+        "peer adopts all 64 new consumers after failover",
+        |origin| {
+            (0..64_u32).all(|offset_idx| {
+                let id = CONSUMER + offset_idx;
+                peer_position(origin, &consumer(id)) == Some(at(0, u64::from(offset_idx) + 1))
+            })
+        },
+    );
 }

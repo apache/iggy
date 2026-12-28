@@ -43,6 +43,9 @@ pub struct StoredPositions {
     /// The positions of the partitions that the node led, also in an earlier
     /// run.
     pub partitions: LogPositions,
+    /// Recently forgotten ended holders by partition id, published so peers
+    /// can confirm drops even after this node forgets first.
+    pub forgotten: LogPositions,
 }
 
 /// A node's object of a log, to store over the one that the node stored
@@ -52,10 +55,14 @@ pub struct PositionsPut {
     object: PositionsObject,
     body: Bytes,
     over: Option<String>,
-    /// The partitions that this node leads in this round. Their positions in
-    /// `object` replace whatever the bucket holds, while any other partition
-    /// takes what a read back finds after a refused put.
+    /// The partitions that this node leads or refreshes in this round. Their
+    /// positions in `object` replace whatever the bucket holds, while any
+    /// other hosted partition takes what a read back finds after a refused put.
     led: BTreeSet<u32>,
+    /// When set, only partitions in this set may be merged back from an
+    /// earlier object on retry; partitions no longer hosted by this node are
+    /// dropped.
+    hosted: Option<BTreeSet<u32>>,
 }
 
 impl PositionsPut {
@@ -75,6 +82,7 @@ impl PositionsPut {
             object,
             over,
             led,
+            hosted: None,
         })
     }
 
@@ -82,6 +90,14 @@ impl PositionsPut {
     #[must_use]
     pub fn with_led(mut self, led: BTreeSet<u32>) -> Self {
         self.led = led;
+        self
+    }
+
+    /// Restrict retry merges to partitions this node still hosts, dropping
+    /// partitions the node no longer hosts even if an earlier object held them.
+    #[must_use]
+    pub fn with_hosted(mut self, hosted: BTreeSet<u32>) -> Self {
+        self.hosted = Some(hosted);
         self
     }
 
@@ -114,6 +130,7 @@ impl PositionsPut {
             mut body,
             mut over,
             led,
+            hosted,
         } = self;
         let key = layout.positions_key(&object.key);
         for _ in 0..PUT_ATTEMPTS {
@@ -130,19 +147,34 @@ impl PositionsPut {
                     return Ok(StoredPositions {
                         etag: stored.etag,
                         partitions: object.partitions,
+                        forgotten: object.forgotten,
                     });
                 }
                 Err(ObjectStoreError::PreconditionFailed { .. }) => {}
                 Err(error) => return Err(error),
             }
-            let Some((etag, earlier)) = read_earlier(store, &key, &object.key).await? else {
+            let Some((etag, earlier_partitions, earlier_forgotten)) =
+                read_earlier(store, &key, &object.key).await?
+            else {
                 continue;
             };
             over = Some(etag);
-            for (partition_id, positions) in earlier {
-                if !led.contains(&partition_id) {
+            let keep = |partition_id: u32| {
+                !led.contains(&partition_id)
+                    && hosted
+                        .as_ref()
+                        .is_none_or(|hosted| hosted.contains(&partition_id))
+            };
+            for (partition_id, positions) in earlier_partitions {
+                if keep(partition_id) {
                     let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
                         object.partitions.insert(partition_id, positions);
+                }
+            }
+            for (partition_id, forgotten) in earlier_forgotten {
+                if keep(partition_id) {
+                    let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                        object.forgotten.insert(partition_id, forgotten);
                 }
             }
             body = object
@@ -160,7 +192,7 @@ async fn read_earlier<S: ObjectStore>(
     store: &S,
     path: &str,
     key: &PositionsKey,
-) -> Result<Option<(String, LogPositions)>, ObjectStoreError> {
+) -> Result<Option<(String, LogPositions, LogPositions)>, ObjectStoreError> {
     let max_len = MAX_POSITIONS_OBJECT_LEN as u64;
     let mut read = None;
     for _ in 0..2 {
@@ -181,7 +213,7 @@ async fn read_earlier<S: ObjectStore>(
                     Err(error) => return Err(error),
                 };
                 if head.size == 0 {
-                    return Ok(Some((head.etag, LogPositions::new())));
+                    return Ok(Some((head.etag, LogPositions::new(), LogPositions::new())));
                 }
             }
             Err(error) => return Err(error),
@@ -199,17 +231,17 @@ async fn read_earlier<S: ObjectStore>(
             limit = MAX_POSITIONS_OBJECT_LEN,
             "replacing an oversized object of consumer positions"
         );
-        return Ok(Some((read.etag, LogPositions::new())));
+        return Ok(Some((read.etag, LogPositions::new(), LogPositions::new())));
     }
     match PositionsObject::decode_under(key, &read.bytes) {
-        Ok(object) => Ok(Some((read.etag, object.partitions))),
+        Ok(object) => Ok(Some((read.etag, object.partitions, object.forgotten))),
         // A later build wrote it, and this one must not drop what it holds.
         Err(error @ PositionsObjectError::UnsupportedVersion(_)) => {
             Err(ObjectStoreError::Malformed(error.to_string()))
         }
         Err(error) => {
             warn!(key = path, %error, "replacing a damaged object of consumer positions");
-            Ok(Some((read.etag, LogPositions::new())))
+            Ok(Some((read.etag, LogPositions::new(), LogPositions::new())))
         }
     }
 }
@@ -472,6 +504,7 @@ mod tests {
             key: key(),
             published_at: 0,
             partitions: positions(offsets),
+            forgotten: BTreeMap::new(),
         }
     }
 

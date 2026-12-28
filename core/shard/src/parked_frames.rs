@@ -882,6 +882,10 @@ where
             let _: bool = Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
             return;
         }
+        if let Some(error) = self.geo_adoption_submit_refusal(&request) {
+            let _: bool = Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+            return;
+        }
         let hold = match self.geo_commit_hold(&request) {
             Some(hold) => match self.reserve_geo_position_slot(
                 hold.namespace(),
