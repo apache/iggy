@@ -541,7 +541,8 @@ final class PollRouter {
     }
 
     /**
-     * The primary of the cached route of each partition below {@code count}, or -1 without one or once {@code
+     * The primary of the cached route of each partition below {@code count}, or -1 without one, for one that a call
+     * would look up again, such as a route that NOT_PRIMARY marked stale or one of an earlier session, or once {@code
      * maxAgeNanos} passed since its lookup and since its primary last answered a request of that partition. A reply
      * for another partition of the same node renews nothing, so a partition that moved is not taken for one that
      * stayed. Read under one monitor.
@@ -555,8 +556,8 @@ final class PollRouter {
         for (int partition = 0; partition < primaries.length; partition++) {
             PartitionTargets.writePartition(probe, topic.length, partition);
             Route route = routes.get(TargetKey.of(probe));
-            primaries[partition] =
-                    route == null || now - route.confirmed.at() > maxAgeNanos ? -1 : route.primaryReplica;
+            boolean known = route != null && routeIsCurrent(route) && now - route.confirmed.at() <= maxAgeNanos;
+            primaries[partition] = known ? route.primaryReplica : -1;
         }
         return primaries;
     }

@@ -358,6 +358,16 @@ public class MessagesTcpClient implements MessagesClient {
                         pollRouter.startCall()));
     }
 
+    /**
+     * The {@link RackRouting#destinationsGeneration} of a topic, which moves when the nodes that read its partitions
+     * may have changed.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    long destinationsGeneration(byte[] topic) {
+        return pollRouter.racks().destinationsGeneration(topic);
+    }
+
     /** Completes once no committing read of this client that was cancelled after its send still waits for its reply. */
     CompletableFuture<Void> cancelledReadsSettled() {
         return pollRouter.sessionOwner().cancelledReadsSettled();

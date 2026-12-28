@@ -211,6 +211,51 @@ class RackCacheTest {
     }
 
     @Test
+    void shouldMoveTheDestinationsGenerationOnlyWhenARefreshChangesTheRacksOrTheInSyncReplicas() {
+        RackCache cache = cache();
+        TargetKey other = TargetKey.of(new byte[] {1, 4, 1, 0, 0, 0, 1, 4, 9, 0, 0, 0});
+        long first = cache.destinationsGeneration(TOPIC);
+        List<Integer> everyNode = List.of(0, 1, 2, 3);
+
+        cache.setNodes(Map.of(0, "zone-b", 1, RACK, 2, RACK, 3, "zone-c"));
+        cache.setTopic(TOPIC, Map.of(0L, everyNode, 1L, everyNode, 2L, everyNode, 3L, everyNode));
+        assertThat(cache.destinationsGeneration(TOPIC)).isEqualTo(first);
+
+        cache.setTopic(TOPIC, Map.of(0L, everyNode, 1L, List.of(0, 3), 2L, everyNode, 3L, everyNode));
+        long lostReplica = cache.destinationsGeneration(TOPIC);
+        assertThat(lostReplica).isNotEqualTo(first);
+        long otherTopic = cache.destinationsGeneration(other);
+
+        cache.setNodes(Map.of(0, "zone-b", 1, RACK, 2, "zone-c", 3, "zone-c"));
+        assertThat(cache.destinationsGeneration(TOPIC)).isNotEqualTo(lostReplica);
+        assertThat(cache.destinationsGeneration(other)).isNotEqualTo(otherTopic);
+    }
+
+    /**
+     * Partition 1 has no in-sync replica in the rack, so it reads from its primary while partitions 0 and 2 read on
+     * node 1. A fetch of all three no longer reads on one node, which moves the generation.
+     */
+    @Test
+    void shouldMoveTheDestinationsGenerationWhenTheTargetsOfAFetchReadOnDifferentNodes() {
+        RackCache cache = cache();
+        List<Integer> everyNode = List.of(0, 1, 2, 3);
+        cache.setTopic(TOPIC, Map.of(0L, everyNode, 1L, List.of(0, 3), 2L, everyNode));
+        long before = cache.destinationsGeneration(TOPIC);
+
+        assertThat(cache.sharedReader(RACK, TOPIC, List.of(0L, 2L), new int[] {PRIMARY, PRIMARY}, NOW))
+                .isEqualTo(1);
+        assertThat(cache.sharedReader(RACK, TOPIC, List.of(1L), new int[] {PRIMARY}, NOW))
+                .isEqualTo(-1);
+        assertThat(cache.sharedReader(RACK, TOPIC, List.of(0L, 1L), new int[] {PRIMARY, -1}, NOW))
+                .isEqualTo(-1);
+        assertThat(cache.destinationsGeneration(TOPIC)).isEqualTo(before);
+
+        assertThat(cache.sharedReader(RACK, TOPIC, List.of(0L, 1L, 2L), new int[] {PRIMARY, PRIMARY, PRIMARY}, NOW))
+                .isEqualTo(-1);
+        assertThat(cache.destinationsGeneration(TOPIC)).isNotEqualTo(before);
+    }
+
+    @Test
     void shouldMapEachNodeOfANodeRacksReplyToItsRack() {
         assertThat(RackCache.readNodeRacks(nodeRacks(0, "zone-b", 1, "zone-a", 2, "")))
                 .isEqualTo(Map.of(0, "zone-b", 1, "zone-a", 2, ""));

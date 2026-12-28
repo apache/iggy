@@ -127,8 +127,8 @@ final class RackRouting {
         if (rack == null) {
             return CompletableFuture.completedFuture(List.of());
         }
-        // A primary that answered nothing of its partition for the interval counts as unknown, so a send to it
-        // learns whether the partition moved into the rack.
+        // A primary whose route went stale, or that answered nothing of its partition for the interval, counts as
+        // unknown, so a send to it learns whether the partition moved into the rack.
         return withinBudget(refreshNodes(deadline), deadline).thenApply(ignored -> {
             long now = System.nanoTime();
             return cache.balancedPartitions(
@@ -142,8 +142,8 @@ final class RackRouting {
 
     /**
      * The replica in the rack of the client that reads every one of {@code partitions}, or -1 if a partition reads from
-     * its primary, has no cached primary, or reads elsewhere than the others. The caller checks that the fetch stores
-     * no offset and starts at no stored one, which only the primary holds.
+     * its primary, has no cached primary, or reads elsewhere than the others, as {@link RackCache#sharedReader} decides.
+     * The caller checks that the fetch stores no offset and starts at no stored one, which only the primary holds.
      *
      * @param topic the encoded stream and topic identifiers
      */
@@ -152,16 +152,18 @@ final class RackRouting {
         if (rack == null) {
             return -1;
         }
-        int[] primaries = router.cachedPrimaries(topic, partitions);
-        int[] readers = cache.readNodes(rack, TargetKey.of(topic), partitions, primaries, System.nanoTime());
-        boolean offPrimary = false;
-        for (int index = 0; index < readers.length; index++) {
-            if (primaries[index] < 0 || readers[index] != readers[0]) {
-                return -1;
-            }
-            offPrimary |= readers[index] != primaries[index];
-        }
-        return offPrimary ? readers[0] : -1;
+        return cache.sharedReader(
+                rack, TargetKey.of(topic), partitions, router.cachedPrimaries(topic, partitions), System.nanoTime());
+    }
+
+    /**
+     * The {@link RackCache#destinationsGeneration} of the topic, which a reader compares with the one of its last
+     * grouping. Constant without a rack, whose reads always go to the primaries.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    long destinationsGeneration(byte[] topic) {
+        return clientRack == null ? 0 : cache.destinationsGeneration(TargetKey.of(topic));
     }
 
     /**

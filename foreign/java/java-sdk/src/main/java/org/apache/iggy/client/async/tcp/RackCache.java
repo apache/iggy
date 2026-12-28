@@ -64,6 +64,9 @@ final class RackCache {
     // By the encoded stream and topic identifiers, as the caller spelled them, in the order they were first cached.
     private final Map<TargetKey, TopicRacks> topics = new LinkedHashMap<>();
     private final Map<Integer, Long> pausedNodes = new HashMap<>();
+    // Hands out every destinations generation, so a value never comes back for another set of destinations.
+    private long destinations;
+    private long nodesGeneration;
 
     /**
      * Whether the racks of the nodes need a lookup, which the caller then owes. The claim lasts {@link
@@ -74,6 +77,9 @@ final class RackCache {
     }
 
     synchronized void setNodes(Map<Integer, String> racks) {
+        if (!nodes.equals(racks)) {
+            nodesGeneration = ++destinations;
+        }
         nodes = Map.copyOf(racks);
         topics.values().forEach(topic -> topic.balanced = null);
     }
@@ -97,7 +103,11 @@ final class RackCache {
     }
 
     synchronized void setTopic(TargetKey topic, Map<Long, List<Integer>> inSync) {
-        topic(topic).inSync = Map.copyOf(inSync);
+        TopicRacks racks = topic(topic);
+        if (!racks.inSync.equals(inSync)) {
+            racks.generation = ++destinations;
+        }
+        racks.inSync = Map.copyOf(inSync);
     }
 
     /** Keeps the cached in-sync replicas of the topic after a failed lookup, as {@link #retryNodes}. */
@@ -126,6 +136,42 @@ final class RackCache {
             readers[index] = primary < 0 ? primary : readNodeOf(rack, racks, partitions.get(index), primary, now);
         }
         return readers;
+    }
+
+    /**
+     * The one node in {@code rack} other than a primary that reads every one of {@code partitions}, as {@link
+     * #readNode} picks it from the primary at the same index of {@code primaries}, or -1 if a primary is -1, a
+     * partition reads from its primary, or the partitions read on different nodes. Such a split moves the destinations
+     * generation of the topic, so a reader that grouped the partitions groups them again.
+     */
+    synchronized int sharedReader(String rack, TargetKey topic, List<Long> partitions, int[] primaries, long now) {
+        for (int primary : primaries) {
+            if (primary < 0) {
+                return -1;
+            }
+        }
+        TopicRacks racks = topics.get(topic);
+        int reader = -1;
+        boolean offPrimary = false;
+        for (int index = 0; index < primaries.length; index++) {
+            int node = readNodeOf(rack, racks, partitions.get(index), primaries[index], now);
+            if (reader >= 0 && node != reader) {
+                topic(topic).generation = ++destinations;
+                return -1;
+            }
+            reader = node;
+            offPrimary |= node != primaries[index];
+        }
+        return offPrimary ? reader : -1;
+    }
+
+    /**
+     * A value that changes whenever the reads of the topic may go to other nodes: the racks of the nodes or the
+     * in-sync replicas of the topic changed, or the partitions of one fetch no longer read on one node.
+     */
+    synchronized long destinationsGeneration(TargetKey topic) {
+        TopicRacks racks = topics.get(topic);
+        return Math.max(nodesGeneration, racks == null ? 0 : racks.generation);
     }
 
     synchronized void pauseNode(int node, long now) {
@@ -292,6 +338,7 @@ final class RackCache {
         // The partitions that read from their primary until the instant.
         private final Map<Long, Long> paused = new HashMap<>();
         private BalancedPartitions balanced;
+        private long generation;
     }
 
     /** When a lookup is due again, or due at once before the first. */

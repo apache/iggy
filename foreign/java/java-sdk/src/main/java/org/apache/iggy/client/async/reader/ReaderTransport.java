@@ -50,6 +50,14 @@ public interface ReaderTransport {
     CompletableFuture<List<List<Long>>> groups(List<Long> partitions);
 
     /**
+     * A value that changes when the nodes that read the partitions may have changed since the last {@link #groups},
+     * so the reader groups its partitions again. Constant for a transport whose groups follow only the primaries.
+     */
+    default long destinationsGeneration() {
+        return 0;
+    }
+
+    /**
      * Reads the partitions of one group, each from its strategy, an {@link org.apache.iggy.message.PollingKind#Offset}
      * or a {@link org.apache.iggy.message.PollingKind#Next}. A partition without a section was not read.
      */

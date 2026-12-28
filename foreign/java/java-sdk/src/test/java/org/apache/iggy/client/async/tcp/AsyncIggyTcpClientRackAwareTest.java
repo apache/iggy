@@ -49,6 +49,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -121,6 +122,8 @@ class AsyncIggyTcpClientRackAwareTest {
     private static final Duration PAST_RETRY = Duration.ofMillis(1300);
     // Well above RACKS_REFRESH_BUDGET of core/sdk/src/driver/racks.rs, and well below the budget of a call.
     private static final Duration PAST_REFRESH_BUDGET = Duration.ofSeconds(2);
+    // How long a paced node takes to answer a read, so a reader does not read without pause.
+    private static final Duration PACE = Duration.ofMillis(10);
 
     @Test
     void shouldFetchFromTheInSyncReplicaInTheRackOfTheClient() throws Exception {
@@ -322,6 +325,69 @@ class AsyncIggyTcpClientRackAwareTest {
             assertThat(cluster.sends).containsExactly(0L, 1L, 3L, 1L, 2L, 3L, 1L, 3L, 1L, 3L);
             assertThat(cluster.racksLookups).hasValue(1);
             assertThat(cluster.partitionsLookups).hasValue(0);
+        }
+    }
+
+    /**
+     * Partition 0 moves into the rack of the client, and a fetch of it gets NOT_PRIMARY, which marks its route stale.
+     * The balanced sends take its primary as unknown at once, not only after the racks interval, so a send looks the
+     * route up and learns that the partition is local.
+     */
+    @Test
+    void shouldTakeTheStaleRouteOfAPartitionAsUnknownWhenSendingBalancedMessages() throws Exception {
+        try (Cluster cluster = new Cluster(Map.of())) {
+            cluster.primaries = new int[] {0, 1, 2, 1};
+            cluster.primary = request -> Response.success(OPERATION_NON_REPLICATED, sections(0, NOT_PRIMARY));
+            AsyncIggyTcpClient client = cluster.signedIn(RACK);
+            // Partition 0 first, so the partition count of the topic comes from a route that stays current.
+            for (List<Long> partitions : List.of(List.of(0L), List.of(1L, 2L, 3L))) {
+                messages(client)
+                        .readinessGroups(STREAM, TOPIC, partitions)
+                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            fetch(client, offsetsOf(0L), false);
+            cluster.views = new int[] {1, 0, 0, 0};
+            cluster.primaries = new int[] {1, 1, 2, 1};
+
+            for (int sent = 0; sent < 4; sent++) {
+                client.messages()
+                        .sendMessages(STREAM, TOPIC, Partitioning.balanced(), List.of(Message.of("m")))
+                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+
+            assertThat(cluster.sends).containsExactly(0L, 1L, 3L, 0L);
+        }
+    }
+
+    /**
+     * A reader reads partitions 1 to 3 from node 1 in the rack until partition 2 leaves the in-sync replicas there. The
+     * reader groups its partitions again, so partitions 1 and 3 still read from node 1 and partition 2 from its primary,
+     * rather than all three from the primary.
+     */
+    @Test
+    void shouldRegroupAReaderWhosePartitionLostItsInSyncReplicaInTheRack() throws Exception {
+        List<Integer> inRack = List.of(0, 1);
+        try (Cluster cluster = new Cluster(Map.of(1, inRack, 2, inRack, 3, inRack))) {
+            cluster.replica = paced(request -> Response.success(OPERATION_NON_REPLICATED, emptySections(request)));
+            cluster.primary = paced(request -> Response.success(OPERATION_NON_REPLICATED, emptySections(request)));
+            AsyncIggyTcpClient client = cluster.signedIn(RACK);
+            var reader = client.reader(STREAM, TOPIC, CONSUMER)
+                    .partitions(List.of(1L, 2L, 3L))
+                    .start(PollingStrategy.offset(BigInteger.ZERO))
+                    .build()
+                    .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            try {
+                await(() -> readAnyOf(cluster.replicaFetches, 0, List.of(1L, 2L, 3L)));
+
+                rackCache(client)
+                        .setTopic(TargetKey.of(encodedTopic()), Map.of(1L, inRack, 2L, List.of(0), 3L, inRack));
+                int seen = cluster.replicaFetches.size();
+
+                await(() -> readAnyOf(cluster.replicaFetches, seen, List.of(1L, 3L)));
+                await(() -> readAnyOf(cluster.primaryFetches, 0, List.of(2L)));
+            } finally {
+                reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
         }
     }
 
@@ -587,6 +653,12 @@ class AsyncIggyTcpClientRackAwareTest {
     }
 
     private static byte[] rawFetch(Consumer consumer, Map<Long, PollingStrategy> targets) {
+        return PollRouter.takeBytes(FetchMessages.payload(
+                PollRouter.takeBytes(BytesSerializer.toBytes(consumer)), encodedTopic(), targets, COUNT, false, FETCH));
+    }
+
+    /** The encoded stream and topic identifiers of every request of these tests. */
+    private static byte[] encodedTopic() {
         ByteBuf topic = BytesSerializer.toBytes(STREAM);
         ByteBuf topicId = BytesSerializer.toBytes(TOPIC);
         try {
@@ -594,13 +666,35 @@ class AsyncIggyTcpClientRackAwareTest {
         } finally {
             topicId.release();
         }
-        return PollRouter.takeBytes(FetchMessages.payload(
-                PollRouter.takeBytes(BytesSerializer.toBytes(consumer)),
-                PollRouter.takeBytes(topic),
-                targets,
-                COUNT,
-                false,
-                FETCH));
+        return PollRouter.takeBytes(topic);
+    }
+
+    /** The rack cache of {@code client}, which a test fills as a rack lookup does. */
+    private static RackCache rackCache(AsyncIggyTcpClient client) throws ReflectiveOperationException {
+        Field router = AsyncIggyTcpClient.class.getDeclaredField("pollRouter");
+        router.setAccessible(true);
+        Field cache = RackRouting.class.getDeclaredField("cache");
+        cache.setAccessible(true);
+        return (RackCache) cache.get(((PollRouter) router.get(client)).racks());
+    }
+
+    /** Whether a fetch in {@code fetches} from index {@code from} on read exactly {@code partitions}, in order. */
+    private static boolean readAnyOf(List<Request> fetches, int from, List<Long> partitions) {
+        return fetches.stream()
+                .skip(from)
+                .anyMatch(fetch -> targetPartitions(fetch).equals(partitions));
+    }
+
+    /** Answers as {@code handler} does after a short pause, as a node that waits a moment for new messages. */
+    private static RequestHandler paced(RequestHandler handler) {
+        return request -> {
+            try {
+                Thread.sleep(PACE.toMillis());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return handler.handle(request);
+        };
     }
 
     private static Map<Long, PollingStrategy> offsetsOf(long... partitions) {
@@ -628,13 +722,23 @@ class AsyncIggyTcpClientRackAwareTest {
 
     /** A fetch reply with one empty section for each target of {@code fetch}. */
     private static ByteBuf emptySections(Request fetch) {
-        ByteBuffer body = ByteBuffer.wrap(fetch.body()).order(ByteOrder.LITTLE_ENDIAN);
-        int first = FETCH_LIMITS + FetchMessages.LIMITS_BYTES;
-        int[] pairs = new int[2 * targetCount(fetch)];
-        for (int index = 0; index < targetCount(fetch); index++) {
-            pairs[2 * index] = body.getInt(first + index * FetchMessages.TARGET_BYTES);
+        List<Long> partitions = targetPartitions(fetch);
+        int[] pairs = new int[2 * partitions.size()];
+        for (int index = 0; index < partitions.size(); index++) {
+            pairs[2 * index] = Math.toIntExact(partitions.get(index));
         }
         return sections(pairs);
+    }
+
+    /** The partitions of the targets of {@code fetch}, in their order. */
+    private static List<Long> targetPartitions(Request fetch) {
+        ByteBuffer body = ByteBuffer.wrap(fetch.body()).order(ByteOrder.LITTLE_ENDIAN);
+        int first = FETCH_LIMITS + FetchMessages.LIMITS_BYTES;
+        List<Long> partitions = new ArrayList<>();
+        for (int index = 0; index < targetCount(fetch); index++) {
+            partitions.add(Integer.toUnsignedLong(body.getInt(first + index * FetchMessages.TARGET_BYTES)));
+        }
+        return partitions;
     }
 
     /** The partition of the first target of {@code fetch}. */
@@ -682,12 +786,12 @@ class AsyncIggyTcpClientRackAwareTest {
         return page;
     }
 
-    /** A route of a topic of four partitions. */
-    private static ByteBuf route(int primary) {
+    /** A route of a topic of four partitions in {@code view} of its partition. */
+    private static ByteBuf route(int primary, int view) {
         return Unpooled.buffer()
                 .writeLongLE(1)
                 .writeLongLE(1)
-                .writeIntLE(0)
+                .writeIntLE(view)
                 .writeIntLE(4)
                 .writeByte(primary);
     }
@@ -705,10 +809,13 @@ class AsyncIggyTcpClientRackAwareTest {
         private final ServerSocket second;
         private final List<CompletableFuture<Void>> served;
         private volatile RequestHandler replica = AsyncIggyTcpClientFetchMessagesTest::unexpected;
+        private volatile RequestHandler primary =
+                request -> Response.success(OPERATION_NON_REPLICATED, emptySections(request));
         private volatile RequestHandler racks =
                 request -> Response.success(OPERATION_NON_REPLICATED, nodeRacks(0, "zone-b", 1, RACK, 2, "zone-c"));
         private volatile RequestHandler partitions;
         private volatile int[] primaries = {0, 0, 0, 0};
+        private volatile int[] views = {0, 0, 0, 0};
         private AsyncIggyTcpClient client;
 
         Cluster(Map<Integer, List<Integer>> inSync) throws Exception {
@@ -757,7 +864,7 @@ class AsyncIggyTcpClientRackAwareTest {
             if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
                 int partition = lastInt(request.body());
                 routeLookups.add(partition);
-                return Response.success(OPERATION_NON_REPLICATED, route(primaries[partition]));
+                return Response.success(OPERATION_NON_REPLICATED, route(primaries[partition], views[partition]));
             }
             if (request.is(GET_NODE_RACKS_CODE, OPERATION_NON_REPLICATED)) {
                 racksLookups.incrementAndGet();
@@ -769,7 +876,7 @@ class AsyncIggyTcpClientRackAwareTest {
             }
             if (request.is(FETCH_CODE, OPERATION_NON_REPLICATED)) {
                 primaryFetches.add(request);
-                return Response.success(OPERATION_NON_REPLICATED, emptySections(request));
+                return primary.handle(request);
             }
             return send(request);
         }

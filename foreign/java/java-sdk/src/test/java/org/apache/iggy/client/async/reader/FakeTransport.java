@@ -52,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -106,6 +107,8 @@ final class FakeTransport implements ReaderTransport {
     // The partition of every read and poll, also of each probe that the fake answers itself.
     final List<Long> requested = new CopyOnWriteArrayList<>();
     final List<List<Long>> groupings = new CopyOnWriteArrayList<>();
+    // What the transport reports as its destinations generation, which a test moves as a client in a rack does.
+    final AtomicLong destinations = new AtomicLong();
     final BlockingQueue<CompletableFuture<Optional<ConsumerGroupAssignment>>> assignments = new LinkedBlockingQueue<>();
     final List<String> membership = new CopyOnWriteArrayList<>();
     volatile RuntimeException joinFailure;
@@ -213,6 +216,11 @@ final class FakeTransport implements ReaderTransport {
             throw refusal;
         }
         return groupsReply.thenApply(ignored -> grouper.apply(partitions));
+    }
+
+    @Override
+    public long destinationsGeneration() {
+        return destinations.get();
     }
 
     @Override
