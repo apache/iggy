@@ -17,6 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::fmt;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -504,6 +505,16 @@ pub enum PrimaryTransferOrigin {
     Overload,
     /// A handoff this node started because it is leaving.
     Shutdown,
+}
+
+impl fmt::Display for PrimaryTransferOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Coordinator => "coordinator",
+            Self::Overload => "overload",
+            Self::Shutdown => "shutdown",
+        })
+    }
 }
 
 /// A coordinator grant issued only after fresh target readiness.

@@ -2558,7 +2558,7 @@ where
                 tracing::info!(
                     namespace_raw = namespace.inner(),
                     target = request.target,
-                    origin = ?request.origin,
+                    origin = %request.origin,
                     "primary keeps a partition: the handoff that granted it ended"
                 );
                 return;
@@ -2567,7 +2567,7 @@ where
                 tracing::info!(
                     namespace_raw = namespace.inner(),
                     target = request.target,
-                    origin = ?request.origin,
+                    origin = %request.origin,
                     takers,
                     quorum = consensus.quorum_view_change(),
                     "primary keeps a partition: its target or a view change quorum no longer takes it"
@@ -2587,7 +2587,7 @@ where
             previous_view = request.expected_view,
             view = consensus.view(),
             target = request.target,
-            origin = self.primary_transfer_origin(namespace, &request),
+            origin = %request.origin,
             "moving a partition primary to its target"
         );
         partition

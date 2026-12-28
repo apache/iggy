@@ -182,36 +182,6 @@ where
         };
     }
 
-    /// What asked for the transfer `request` of the primary of `namespace`, as
-    /// logs name it. The pass keeps a cancelled handoff until its next tick, so
-    /// a grant can apply while the pass still lists the partition.
-    pub(super) fn primary_transfer_origin(
-        &self,
-        namespace: IggyNamespace,
-        request: &PreparedPrimaryTransfer,
-    ) -> &'static str {
-        match &*self.primary_handoff.pass.borrow() {
-            PrimaryHandoff::Walking {
-                shedding,
-                handed_off,
-                ..
-            } if handed_off
-                .iter()
-                .any(|(handed, asked)| *handed == namespace && asked == request) =>
-            {
-                if *shedding {
-                    "overload"
-                } else {
-                    "shutdown"
-                }
-            }
-            PrimaryHandoff::Off
-            | PrimaryHandoff::Walking { .. }
-            | PrimaryHandoff::Done
-            | PrimaryHandoff::Shed { .. } => "coordinator",
-        }
-    }
-
     pub(super) fn local_primaries(&self) -> Vec<IggyNamespace> {
         let partitions = self.plane.partitions();
         partitions
