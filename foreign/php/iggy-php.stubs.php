@@ -76,7 +76,8 @@ namespace Iggy {
         public function __construct(?string $conn = null, mixed $pending_operations = null) {}
 
         /**
-         * Releases a retained operation without claiming whether it committed.
+         * Releases a retained operation without claiming whether it committed. If a definitive late
+         * binary reply already released a fetch block, this throws `OperationNotRetained` (14008).
          *
          * @param string $operation_id
          * @return void
@@ -411,11 +412,9 @@ namespace Iggy {
         public function describeOptions(\Iggy\OptionsScope $scope): array {}
 
         /**
-         * Closes the current connection. Repeated calls are safe. Call `connect()` to use the client
-         * again, and `loginUser()` after it, because the sign-in is dropped. Until then requests
-         * fail, and nothing connects the client in the background. A poll with
-         * `CommitPolicy::onRead()` that waits throws `FetchProgressUncertain` (14010), and its partition
-         * stays blocked across the reconnect until `abandonOperation()`.
+         * Closes binary connections and clears the session. Call `connect()` to reconnect. Configured credentials can sign the client in again. Without them, call `loginUser()` explicitly. HTTP keeps its token. Repeated calls are safe.
+         *
+         * A binary `CommitPolicy::onRead()` poll interrupted by disconnect throws `FetchProgressUncertain` (14010). The closed link cannot deliver a late reply. The partition stays blocked across reconnects with `PartitionLaneBlocked` (14009) until `abandonOperation()` releases it.
          *
          * @return void
          */
@@ -811,9 +810,11 @@ namespace Iggy {
          * `consumer` polls as a standalone consumer, or as a member of the consumer group of that
          * id when `group` is true, which reads only the partitions assigned to it.
          *
-         * Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010),
-         * because the server can still store the offset. The partition stays blocked, and the
-         * next poll of it throws `PartitionLaneBlocked` (14009), until `abandonOperation()`.
+         * Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010)
+         * because the server may have stored the offset. Progress calls on that partition throw
+         * `PartitionLaneBlocked` (14009) until a definitive late binary reply or
+         * `abandonOperation()` releases the block. If the reply arrived first, abandonment throws
+         * `OperationNotRetained` (14008).
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -894,10 +895,13 @@ namespace Iggy {
         public function replaceClusterNode(string $request_id, mixed $expected_revision, mixed $node_id, mixed $spare_node_id): \Iggy\ClusterMutation {}
 
         /**
-         * Replays an exact retained operation. A committed rejection raises its original error
-         * and releases its lane; uncertainty keeps it retained. HTTP is unsupported.
-         * A fetch progress block raises code 14010 without replay. Only explicit
-         * abandonOperation releases it, accepting the unknown server outcome.
+         * Replays a retained operation. A committed rejection raises its original error and releases
+         * its lane. An uncertain operation stays retained. HTTP does not support replay.
+         *
+         * A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+         * the block. Otherwise `abandonOperation()` releases it without stopping the server request.
+         * If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
+         *
          * Operation IDs use decimal strings to preserve the full unsigned 64-bit range.
          *
          * @param string $operation_id
@@ -1616,8 +1620,12 @@ namespace Iggy {
          * Pass $`message->checkpoint()` to commit a message after later polls or a rebalance. A
          * checkpoint of an older generation of its partition, after `seek()` or a new assignment, or
          * at or below the last commit of its generation, stores nothing. One from a deleted or
-         * recreated partition fails with `HistoryUnavailable` (87), and one from a previous owner
-         * fails with `ConsumerGroupPartitionNotOwned` (5009). A checkpoint that this consumer did not
+         * recreated partition fails with `HistoryUnavailable` (87). If the consumer group owner
+         * changes while the partition stays assigned, the consumer checks the server's stored offset
+         * against its starting position, confirmed progress, and writes or reads that may have
+         * committed. If the offset is consistent, it retries under the installed owner; otherwise,
+         * conflicting progress ends the assignment and fails with `ConsumerGroupPartitionNotOwned`
+         * (5009). A checkpoint that this consumer did not
          * deliver, and every commit under `CommitPolicy::onRead()`, fail with `InvalidCommand` (3).
          * The call ends at a deadline 10 s after its start, as `PartitionReader::commit()` does.
          *
@@ -1635,15 +1643,15 @@ namespace Iggy {
          * Under `CommitPolicy::auto()`, a message counts before its callback with
          * `CommitAfter::Delivery`, and after its callback returns with `CommitAfter::Processing`. An
          * exception of the callback ends the run, and `consumeMessages()` throws it. Its message
-         * then stays uncounted under `CommitAfter::Processing`, so the next run reads it again.
+         * stays uncounted under `CommitAfter::Processing`. Continuing on the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit.
          *
-         * The consumer retries a failed read by itself and does not throw it. An error that ends
-         * the run throws Iggy\Exception\ReadException: `HistoryUnavailable` (87) and six refusals
-         * in a row that a retry does not change, such as Unauthorized (41) or a missing partition,
-         * each of which stops its partition until `seek()`, and under `CommitPolicy::onRead()` an
-         * unknown outcome, which stops its partition until its operation is abandoned and the
-         * partition is sought. A blocked lane, a shut down client and any error while the client
-         * cannot reconnect by itself also end the run.
+         * The consumer retries temporary read failures. An error that ends the run throws
+         * `Iggy\Exception\ReadException`. `HistoryUnavailable` (87) or six consecutive refusals such
+         * as `Unauthorized` (41) or a missing partition stop the partition until `seek()`. A blocked
+         * lane, a shut down client or a failure to reconnect without the caller also ends the run.
+         *
+         * Under `CommitPolicy::onRead()`, if `revoked` is true or `lost` gives a range, call
+         * `consumeMessages()` again without abandoning or seeking. For a blocked partition, call `resolveOperation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandonOperation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
          *
          * With `idle_timeout_micros`, a run that gets no message for that long ends and returns
          * the count of the messages it consumed, so a single-threaded worker regains control on an
@@ -1746,8 +1754,12 @@ namespace Iggy {
          * It also resumes a partition that stopped, for example after `HistoryUnavailable` (87), or
          * after a message that does not decode: seek to the `skip` of its `ReadException`. A
          * partition that the consumer does not read, and a continuation of another partition, fail
-         * with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read of the partition with
-         * an unknown outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
+         * with `InvalidCommand` (3). A partition that left its group assignment or whose stored
+         * offset another member advanced fails with `ConsumerGroupPartitionNotOwned` (5009; VSR
+         * client ID `0` means a local ownership check). Under `CommitPolicy::onRead()`, a lost read
+         * that cannot be separated from a retention trim after an owner change fails with
+         * `FetchProgressUncertain` (14010), and a read of the partition with an unknown outcome
+         * fails with `PartitionLaneBlocked` (14009). Resolve any offset write with `resolveOperation()` first. Use `abandonOperation()` for an unresolved poll.
          *
          * @param int $partition_id
          * @param \Iggy\PollingStrategy $start
@@ -1765,9 +1777,10 @@ namespace Iggy {
          * returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
          * consumer without `shutdown()` sends only the queued stores and does not leave the group.
          *
-         * The first failed store of the `OnRead` rewind is thrown. Otherwise a partition with an
-         * unknown outcome throws `PartitionLaneBlocked` (14009): abandon its operation before a new
-         * consumer reads the partition.
+         * `shutdown()` throws if an automatic offset store fails or times out during the drain. With
+         * `onRead()`, it throws the first rewind failure or `FetchProgressUncertain` (14010) when a
+         * lost read cannot be separated from a retention trim after an owner change. If a partition
+         * remains blocked, it throws `PartitionLaneBlocked` (14009). Resolve an offset write with `resolveOperation()` or release a committing poll with `abandonOperation()` before starting a new consumer.
          *
          * @return void
          */
@@ -3487,8 +3500,7 @@ namespace Iggy {
          *
          * Under `CommitPolicy::onRead()`, it moves the offset of each partition with undelivered
          * batches back to its last delivered message, and the first failed store is thrown.
-         * Otherwise a partition with an unknown outcome throws `PartitionLaneBlocked` (14009):
-         * abandon its operation before a new reader reads the partition.
+         * A blocked partition throws `PartitionLaneBlocked` (14009). Resolve any offset write with `resolveOperation()` before another reader starts. Use `abandonOperation()` for an unresolved poll.
          *
          * @return void
          */
@@ -3530,8 +3542,8 @@ namespace Iggy {
          *
          * A failed read throws Iggy\Exception\ReadException. The reader stays usable and retries
          * by itself. `HistoryUnavailable` (87) stops its partition until `seek()`. Under
-         * `CommitPolicy::onRead()`, an unknown outcome stops its partition until the operation is
-         * abandoned on the client and the partition is sought.
+         * `CommitPolicy::onRead()`, if `lost` gives a range or `revoked` is true, call `next()`
+         * again without abandoning or seeking. For a blocked partition, call `resolveOperation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandonOperation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
          *
          * @param mixed $timeout_micros
          * @return \Iggy\PolledMessages|null
@@ -3563,8 +3575,12 @@ namespace Iggy {
          * generation drops. The call ends at a deadline 10 s after its start, as `commit()` does.
          *
          * A partition that the reader does not read, and a continuation of another partition,
-         * fail with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read with an unknown
-         * outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
+         * fail with `InvalidCommand` (3). A partition that left its group assignment or whose stored
+         * offset another member advanced fails with `ConsumerGroupPartitionNotOwned` (5009; VSR
+         * client ID `0` means a local ownership check). Under `CommitPolicy::onRead()`, a lost read
+         * that cannot be separated from a retention trim after an owner change fails with
+         * `FetchProgressUncertain` (14010), and a read with an unknown outcome fails with
+         * `PartitionLaneBlocked` (14009). Resolve any offset write with `resolveOperation()` first. Use `abandonOperation()` for an unresolved poll.
          *
          * @param int $partition_id
          * @param \Iggy\PollingStrategy $start
@@ -3799,9 +3815,12 @@ namespace Iggy {
          * of its partition.
          *
          * It keeps the partition incarnation and owner that delivered the message, so a commit
-         * after the partition was recreated or changed owner is refused instead of landing on
-         * the newer partition. Only the reader or the consumer that delivered the message accepts
-         * it in `commit()`.
+         * after the partition was recreated is refused instead of landing on the newer partition.
+         * If the consumer group owner changed while the partition stayed assigned, `commit()` checks
+         * the server's stored offset against this reader or consumer's own progress and retries under
+         * the installed owner only when the offset is consistent; conflicting progress ends the
+         * assignment and fails with `ConsumerGroupPartitionNotOwned` (5009). Only the reader or the
+         * consumer that delivered the message accepts it in `commit()`.
          *
          * @return \Iggy\Checkpoint
          */
@@ -4730,6 +4749,13 @@ namespace Iggy\Exception {
      */
     class GeoReadException extends \Iggy\Exception\IggyException {
         /**
+         * As `first_missing` of a `ReadException`.
+         *
+         * @var int|null
+         */
+        public readonly ?int $first_missing;
+
+        /**
          * As `is_lasting_refusal` of a `ReadException`.
          *
          * @var bool
@@ -4758,6 +4784,13 @@ namespace Iggy\Exception {
          * @var int|null
          */
         public readonly ?int $partition_id;
+
+        /**
+         * As `revoked` of a `ReadException`.
+         *
+         * @var bool
+         */
+        public readonly bool $revoked;
 
         /**
          * As `skip` of a `ReadException`.
@@ -4808,6 +4841,14 @@ namespace Iggy\Exception {
      */
     class ReadException extends \Iggy\Exception\IggyException {
         /**
+         * The first potentially missing offset when a partition left or stopped before recovery, or
+         * null if unknown.
+         *
+         * @var int|null
+         */
+        public readonly ?int $first_missing;
+
+        /**
          * Whether the reader stopped the partition after six refusals in a row that a retry does
          * not change, such as Unauthorized (41), or after one `TieredReadFailed` (96). A seek of the
          * partition reads it again.
@@ -4817,12 +4858,7 @@ namespace Iggy\Exception {
         public readonly bool $is_lasting_refusal;
 
         /**
-         * For messages that a lost read committed and that the reader could not read again: their
-         * first and last offset, as [first, last]. The code is then `FetchProgressUncertain`
-         * (14010). Null for every other error. This error stops nothing and needs no seek. A
-         * batch that the reader holds after the range comes next, and a seek before the
-         * application takes it drops it. If the reader stopped the partition, the error that
-         * stopped it comes after that batch.
+         * The inclusive range `[first, last]` skipped by this reader after a lost poll, or Null for other errors. `FetchProgressUncertain` (14010) can cover offsets lost to retention, a refusal or another member's progress. If `revoked` is also true, the lost poll committed these offsets before a rebalance moved the partition. No member delivers them automatically. Read again without seeking so the reader can return any retained batch and then any error that stopped the partition.
          *
          * @var array|null
          */
@@ -4834,6 +4870,14 @@ namespace Iggy\Exception {
          * @var int|null
          */
         public readonly ?int $partition_id;
+
+        /**
+         * True if the unresolved read belongs to an assignment that ended. Resume consumption
+         * without abandoning or seeking, even if the partition has returned.
+         *
+         * @var bool
+         */
+        public readonly bool $revoked;
 
         /**
          * For a message that does not decode: the continuation after it. The reader reads the

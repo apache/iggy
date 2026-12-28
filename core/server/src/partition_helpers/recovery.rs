@@ -1,0 +1,336 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use configs::partition::PartitionConfig;
+use consensus::VsrState;
+use iggy_common::TopicRuntimeOptions;
+use journal::PartitionPrepareJournal;
+use journal::durable_storage::DurableStorage;
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use metadata::stm::stream::Partition;
+use partitions::{
+    ChainLoss, IggyPartition, LocalFront, PartitionPersistence, PartitionsConfig, StoreView,
+    WalStorage, chain_loss, clamp_consumer_offsets_with_storage,
+    ensure_initial_segment_with_storage, holds_neither_chain_nor_log_with_storage, install_backup,
+    read_revision_record_with_storage, write_revision_record_with_storage,
+};
+use server_common::fatal::NoteDescriptorExhaustion;
+use server_common::sharding::IggyNamespace;
+
+use super::{
+    GroupPlacement, RecoveredPersistence, chain_lost, keeps_chain, open_partition_persistence,
+    prepare_wal_error, recover_loaded_log, settle_lost_chain,
+};
+use crate::server_error::ServerError;
+
+/// Boot inputs for one copy. Its WAL must reopen before the group can resolve
+/// a staged move. The resolved group then owns replay of the same WAL.
+pub struct LocalPartitionBoot<'a> {
+    /// One filesystem for rollback, the WAL and every file it references.
+    pub storage: &'a WalStorage,
+    /// Directory layout and defaults of the owner shard.
+    pub config: &'a PartitionsConfig,
+    /// WAL capacity and group commit policy of this node.
+    pub limits: &'a PartitionConfig,
+    /// The group whose WAL and segment chain must match.
+    pub namespace: IggyNamespace,
+    /// Committed creation revision and view, before any recovery side effects.
+    pub metadata: &'a Partition,
+    /// The local node in the committed placement.
+    pub node: u8,
+    /// Committed membership and any move that still needs a WAL certificate.
+    pub placement: GroupPlacement,
+    /// Whether the initialization ledger has no completed build of this incarnation.
+    pub first_initialization: bool,
+    /// Effective topic storage policy, including node defaults.
+    pub runtime: TopicRuntimeOptions,
+}
+
+impl LocalPartitionBoot<'_> {
+    /// Roll back an interrupted install before examining the live copy.
+    /// With neither a marker nor a WAL the copy needs a fresh build.
+    ///
+    /// # Errors
+    /// Refuses a different incarnation, an unsupported storage layout or an
+    /// unreadable copy. A refusal must never fall back to an empty build.
+    pub async fn open_wal(
+        &self,
+        bus: &impl MessageBus,
+    ) -> Result<Option<RecoveredPersistence>, ServerError> {
+        let directory = self.directory();
+        recover_install(self.storage, &directory).await?;
+        let wal = self.wal_directory(&directory);
+        let revision_error = |source| ServerError::PartitionCreatedRevisionIo {
+            dir: PathBuf::from(&directory),
+            source,
+        };
+        let marker = read_revision_record_with_storage(
+            self.storage,
+            &directory,
+            partitions::CREATED_REVISION_FILE,
+        )
+        .await
+        .map_err(revision_error)?;
+        match marker {
+            None if !self.storage.exists(&wal).await.map_err(revision_error)? => return Ok(None),
+            None => write_revision_record_with_storage(
+                self.storage,
+                &directory,
+                partitions::CREATED_REVISION_FILE,
+                self.metadata.created_revision,
+            )
+            .await
+            .map_err(revision_error)?,
+            Some(record) if record.revision != self.metadata.created_revision => {
+                return Err(revision_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "partition files do not name the committed creation revision",
+                )));
+            }
+            Some(_) => {}
+        }
+        let unbuilt_learner = keeps_chain(self.runtime)
+            && self.placement.stages(self.node)
+            && PartitionPrepareJournal::published_head_with_storage(self.storage, &wal)
+                .await
+                .map_err(|source| prepare_wal_error(&directory, self.namespace, &wal, source))?
+                .is_none_or(|head| head == 0);
+        self.check_chain_history(&directory, unbuilt_learner)
+            .await?;
+        self.open_verified_wal(&directory, &wal, bus)
+            .await
+            .map(Some)
+    }
+
+    /// Hydrate an unpublished copy after resolving its group with the reopened WAL.
+    /// The caller sets its boot incarnation and fences the restarted copy before serving.
+    ///
+    /// # Errors
+    /// Discard the unpublished copy on failure. Retry a missing tiered chain with the
+    /// requested store view, then reopen once after a successful chain rebuild.
+    pub async fn recover<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        recovered_state: Option<&VsrState>,
+        recovered: RecoveredPersistence,
+        store_view: Option<&StoreView>,
+    ) -> Result<(), ServerError> {
+        let unbuilt_learner = partition.consensus().is_learner() && recovered.0.head() == 0;
+        self.recover_copy(
+            partition,
+            &self.directory(),
+            recovered_state,
+            recovered,
+            unbuilt_learner,
+            store_view,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(super) async fn open_verified_wal(
+        &self,
+        directory: &str,
+        wal: &Path,
+        bus: &impl MessageBus,
+    ) -> Result<RecoveredPersistence, ServerError> {
+        let wal_error = |source| prepare_wal_error(directory, self.namespace, wal, source);
+        if self
+            .placement
+            .requires_singleton_frontier(self.node, self.first_initialization)
+            && PartitionPrepareJournal::published_head_with_storage(self.storage, wal)
+                .await
+                .map_err(wal_error)?
+                .is_none()
+        {
+            return Err(wal_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "existing singleton partition is missing its prepare WAL frontier",
+            )));
+        }
+        if self.placement.replica_count() > 1 && !self.first_initialization {
+            PartitionPersistence::fence_missing_history_with_storage(
+                self.storage,
+                wal,
+                self.metadata.created_revision,
+            )
+            .await
+            .map_err(wal_error)?;
+        }
+        let recovered = PartitionPersistence::open_with_timer(
+            wal,
+            self.namespace.inner(),
+            self.metadata.created_revision,
+            self.storage,
+            self.limits.wal_bytes_max.as_bytes_u64(),
+            self.runtime
+                .preallocate_segments
+                .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
+            |timeout| bus.sleep(timeout),
+        )
+        .await
+        .map_err(wal_error)?;
+        if let Some(log_view) = recovered.0.certified_log_view()
+            && log_view != 0
+            && log_view < self.metadata.created_view
+        {
+            return Err(ServerError::PartitionWalViewBelowCreation {
+                dir: wal.to_path_buf(),
+                log_view,
+                created_view: self.metadata.created_view,
+            });
+        }
+        Ok(recovered)
+    }
+
+    pub(super) async fn recover_copy<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        directory: &str,
+        recovered_state: Option<&VsrState>,
+        recovered: RecoveredPersistence,
+        unbuilt_learner: bool,
+        store_view: Option<&StoreView>,
+    ) -> Result<(Instant, Instant), ServerError> {
+        let wal = &recovered.0;
+        let history_published = !self.first_initialization
+            && wal.recovered_frontier()
+            && (!unbuilt_learner || wal.head() != 0);
+        self.restore_checkpoint(partition, wal.checkpoint_op())
+            .await
+            .map_err(|source| {
+                prepare_wal_error(
+                    directory,
+                    self.namespace,
+                    &self.wal_directory(directory),
+                    source,
+                )
+            })?;
+        let lost_chain = recover_loaded_log(
+            partition,
+            self,
+            directory,
+            recovered_state,
+            wal.segment_checkpoint(),
+            history_published,
+        )
+        .await?;
+        let log_loaded = partition.consensus().message_bus().monotonic_now();
+        open_partition_persistence(partition, self.storage, self.limits, Some(recovered)).await?;
+        let replayed = partition.consensus().message_bus().monotonic_now();
+        if unbuilt_learner {
+            partition.consensus().set_recovery_election_allowed(false);
+        }
+        if let Some(lost) = lost_chain {
+            settle_lost_chain(partition, directory, &lost, store_view).await?;
+        }
+        ensure_initial_segment_with_storage(
+            self.storage,
+            partition,
+            self.config,
+            self.namespace,
+            true,
+            None,
+        )
+        .await?;
+        if self.placement.replica_count() == 1 && !partition.durability().is_persisted() {
+            partition.reanchor_to_offset_frontier(self.config).await?;
+        }
+        // The ceiling must see replayed data and the re-anchored reservation.
+        clamp_consumer_offsets_with_storage(self.storage, partition, self.namespace)
+            .await
+            .inspect_err(|_| partition.stats.zero_out_all())?;
+        Ok((log_loaded, replayed))
+    }
+
+    async fn restore_checkpoint<B: MessageBus, SB: SuperblockStore>(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        checkpoint_op: u64,
+    ) -> io::Result<()> {
+        partition
+            .restore_retry_checkpoint_with_storage(self.storage, checkpoint_op)
+            .await?;
+        if self.placement.singleton_checkpoint_missing_cut(
+            self.node,
+            checkpoint_op,
+            partition.handover(),
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "singleton checkpoint does not confirm the committed partition move",
+            ));
+        }
+        Ok(())
+    }
+
+    // Check before opening the WAL, which can recreate its frontier's log.
+    // The store may extend a local log backwards, but cannot replace one.
+    pub(super) async fn check_chain_history(
+        &self,
+        directory: &str,
+        unbuilt_learner: bool,
+    ) -> Result<(), ServerError> {
+        if keeps_chain(self.runtime)
+            && !self.first_initialization
+            && !unbuilt_learner
+            && holds_neither_chain_nor_log_with_storage(self.storage, self.config, self.namespace)
+                .await?
+        {
+            let local = LocalFront {
+                front: None,
+                watermark: self.metadata.delete_watermark(),
+                floor: None,
+                stems_without_log: &[],
+            };
+            if let ChainLoss::Refuse(lost) = chain_loss(&local) {
+                return Err(chain_lost(directory, self.namespace, lost));
+            }
+        }
+        Ok(())
+    }
+
+    fn directory(&self) -> String {
+        self.config.get_partition_path(
+            self.namespace.stream_id(),
+            self.namespace.topic_id(),
+            self.namespace.partition_id(),
+        )
+    }
+
+    fn wal_directory(&self, directory: &str) -> PathBuf {
+        Path::new(directory).join(format!("prepares-{}", self.metadata.created_revision))
+    }
+}
+
+pub(super) async fn recover_install(
+    storage: &WalStorage,
+    directory: &str,
+) -> Result<(), ServerError> {
+    install_backup::recover_with_storage(Path::new(directory), storage)
+        .await
+        .note_descriptor_exhaustion(|| format!("recovering an install in {directory}"))
+        .map_err(|source| ServerError::PartitionSuperblockIo {
+            dir: PathBuf::from(directory),
+            source,
+        })
+}
