@@ -31,7 +31,7 @@ use iggy_common::PollOptions;
 use iggy_common::SendMessagesConfirmations;
 use iggy_common::Sizeable;
 use iggy_common::binary_deadline_in_force;
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use tokio::time::{Instant, timeout_at};
 
 #[async_trait]
@@ -110,7 +110,7 @@ impl MessageClient for HttpClient {
         let response = self
             .post_messages(stream_id, topic_id, partitioning, messages)
             .await?;
-        decode_send_response(response).await
+        Ok(decode_send_response(response).await)
     }
 }
 
@@ -120,7 +120,7 @@ impl HttpClient {
     /// committed write into a retryable failure.
     ///
     /// # Errors
-    /// Returns a request or confirmation-decoding error.
+    /// Returns a request error. A committed send with unreadable confirmations succeeds without offsets.
     pub async fn send_messages_with_durability(
         &self,
         stream_id: &Identifier,
@@ -136,7 +136,7 @@ impl HttpClient {
             .get("iggy-durability")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok());
-        Ok((decode_send_response(response).await?, durability))
+        Ok((decode_send_response(response).await, durability))
     }
 
     /// A send to an explicit partition carries the context of the partition it targets, so a
@@ -196,7 +196,9 @@ impl HttpClient {
                         return Err(IggyError::HistoryUnavailable);
                     }
                 }
-                result => return result,
+                Ok(response) if response.status() == StatusCode::CREATED => return Ok(response),
+                Ok(_) => return Err(IggyError::TransientNotCommitted),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -262,25 +264,15 @@ fn explicit_partition_id(partitioning: &Partitioning) -> Result<Option<u32>, Igg
         .map_err(|_| IggyError::InvalidCommand)
 }
 
-async fn decode_send_response(
-    response: reqwest::Response,
-) -> Result<SendMessagesResponse, IggyError> {
-    let body = response
-        .bytes()
-        .await
-        .map_err(|_| IggyError::InvalidBytesResponse)?;
-    // The legacy server answers a successful send with 201 and no content
-    // at all. That is not JSON, and it must not read as a decode failure on
-    // a write that already committed: no body means the batch landed with
-    // no offsets reported, which is an empty list.
-    if body.is_empty() {
-        return Ok(SendMessagesResponse {
-            confirmations: Vec::new(),
-        });
-    }
-    let confirmations: SendMessagesConfirmations =
-        serde_json::from_slice(&body).map_err(|_| IggyError::InvalidJsonResponse)?;
-    Ok(SendMessagesResponse::from(confirmations))
+async fn decode_send_response(response: reqwest::Response) -> SendMessagesResponse {
+    let deadline = iggy_common::binary_operation_deadline();
+    let Ok(Ok(body)) = timeout_at(deadline, response.bytes()).await else {
+        return crate::clients::producer::no_confirmations();
+    };
+    serde_json::from_slice::<SendMessagesConfirmations>(&body).map_or_else(
+        |_| crate::clients::producer::no_confirmations(),
+        SendMessagesResponse::from,
+    )
 }
 
 fn get_path(stream_id: &str, topic_id: &str) -> String {
@@ -1442,6 +1434,22 @@ mod tests {
         );
         assert_eq!(requests[4].context(), Some(RECREATED));
         sent.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_created_response_when_confirmations_are_unreadable_should_succeed_without_offsets()
+     {
+        for reply in [
+            Reply::text(201, "invalid"),
+            Reply::empty(201).stalled_body(),
+        ] {
+            let server = ScriptedServer::start(vec![reply]).await;
+            let response = send(&server.client(), &Partitioning::balanced())
+                .await
+                .unwrap();
+            assert_eq!(response.confirmations, []);
+            assert_eq!(server.requests().len(), 1);
+        }
     }
 
     #[tokio::test]

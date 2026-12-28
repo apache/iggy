@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use iggy_common::MessageClient;
 
 #[tokio::test(start_paused = true)]
 async fn given_reader_options_when_reading_should_send_them_in_each_request() {
@@ -187,5 +188,59 @@ async fn given_an_uncertain_store_of_a_second_target_when_a_committing_member_fe
                 .iter()
                 .all(|fetch| partitions_of(fetch) == [OTHER_PARTITION]),
         "no fetch reads the blocked partition"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_blocked_partition_when_committing_through_reader_should_report_read_error_on_stream()
+ {
+    const OFFSET: u64 = 7;
+    let (client, cluster) = connect_to_three_replicas().await;
+    script_fetches(&cluster, [served_answer(PARTITION, OFFSET)]);
+    let mut reader = standalone(client, [PARTITION]).build().await.unwrap();
+    let batch = timeout(POLL_TIMEOUT, reader.next()).await.unwrap().unwrap();
+    let checkpoint = batch.checkpoint().unwrap();
+
+    // Another caller on the same client sends an auto_commit poll whose reply is lost,
+    // blocking PARTITION's progress lane.
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [Answer::Silence],
+    );
+    let lost = reader
+        .config
+        .client
+        .read()
+        .await
+        .poll_messages(
+            &identifier(STREAM_ID),
+            &identifier(TOPIC_ID),
+            PARTITION,
+            &Consumer::new(identifier(CONSUMER_ID)),
+            &PollingStrategy::next(),
+            PollOptions {
+                commit: CommitPolicy::OnRead,
+                ..PollOptions::default()
+            },
+        )
+        .await;
+    let Err(IggyError::FetchProgressUncertain(op)) = lost else {
+        panic!("expected FetchProgressUncertain, got {lost:?}");
+    };
+
+    let commit_err = reader.commit(checkpoint).await.unwrap_err();
+    assert_eq!(commit_err, IggyError::PartitionLaneBlocked(PARTITION, op));
+
+    let stream_err = timeout(POLL_TIMEOUT, reader.next())
+        .await
+        .expect("stream must surface PartitionLaneBlocked instead of silently stopping")
+        .unwrap_err();
+    assert_eq!(
+        stream_err,
+        ReadError::new(
+            Some(PARTITION),
+            IggyError::PartitionLaneBlocked(PARTITION, op)
+        )
     );
 }

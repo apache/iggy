@@ -348,6 +348,28 @@ fn given_read_error_of_the_whole_reader_when_mapping_should_have_no_partition_or
 }
 
 #[test]
+fn given_a_revoked_read_when_mapping_the_error_should_expose_the_first_missing_offset() {
+    Python::initialize();
+    Python::attach(|py| {
+        let mut read = RustReadError::new(Some(7), IggyError::FetchProgressUncertain(42));
+        read.revoked = true;
+        read.first_missing = Some(0);
+        let error = to_read_error(read);
+        let value = error.value(py);
+        assert!(value.getattr("revoked").unwrap().is_truthy().unwrap());
+        assert_eq!(
+            value
+                .getattr("first_missing")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            0
+        );
+        assert!(value.getattr("lost").unwrap().is_none());
+    });
+}
+
+#[test]
 fn given_a_lost_range_when_mapping_read_error_should_expose_its_first_and_last_offset() {
     const PARTITION_ID: u32 = 7;
     const OPERATION_ID: u64 = 42;
