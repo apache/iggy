@@ -683,6 +683,25 @@ where
         Some(TrimLinkedSegments { up_to, holds })
     }
 
+    /// Whether the trim that the log committed trails the front that this
+    /// copy removed, at or below `watermark`. A primary that removed its
+    /// front before any trim committed, as an earlier build did, holds
+    /// nothing at or below the watermark, yet a backup removes that front
+    /// only once a trim reaches it.
+    #[must_use]
+    pub fn link_trim_trails(&self, watermark: u64) -> bool {
+        let Some(removed_through) = self
+            .log
+            .segments()
+            .first()
+            .and_then(|segment| segment.start_offset.checked_sub(1))
+        else {
+            return false;
+        };
+        let owed = removed_through.min(watermark);
+        self.link_trim_point().is_none_or(|point| point < owed)
+    }
+
     /// Why the primary refuses a link trim: a hold it names is lower than
     /// when the trim was judged, or a store of one waits in the pipeline or
     /// the request queue. The log would then order a hold that the trim did

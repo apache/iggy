@@ -197,6 +197,22 @@ where
         })
     }
 
+    /// Whether the partition of `namespace` still owes a trim for a
+    /// truncation through `watermark` that only its log can commit: peers
+    /// may hold its `geo_link` topic, and the committed trim trails the front
+    /// that this copy removed. Such a partition needs its truncation enforced
+    /// again even when this copy holds nothing at or below the watermark.
+    pub fn link_trim_owed(&self, namespace: IggyNamespace, watermark: u64) -> bool
+    where
+        M: StreamsFrontend,
+    {
+        let partitions = self.plane.partitions();
+        let Some(partition) = partitions.get_by_ns(&namespace) else {
+            return false;
+        };
+        partition.link_trim_trails(watermark) && self.link_hold(namespace, partition).is_some()
+    }
+
     /// Whether the partition of `namespace` applied the position of an
     /// external group that the metadata here has not created yet. The two
     /// replicate apart, so until the metadata catches up this replica cannot
