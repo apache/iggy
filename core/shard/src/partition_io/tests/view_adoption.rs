@@ -1774,6 +1774,84 @@ fn voted_commit_point(frames: &[Message<GenericHeader>]) -> (PrepareHeader, bool
         suffix.offers_body(slot),
     )
 }
+/// A backup whose WAL holds an op that an adopted view replaced keeps it until
+/// the I/O lane cuts it. A persist sweep in between must not certify the WAL as
+/// that view's log, or a crash would restore the replaced op as proven history
+/// of the view.
+#[compio::test]
+async fn given_a_pending_view_truncation_when_persistence_sweeps_should_not_certify_the_adopted_view()
+ {
+    const APPLIED: u64 = 2;
+    const HEAD: u64 = 3;
+    /// Tick sweeps before the I/O lane runs, each with one tick of wall time
+    /// for the WAL writer.
+    const SWEEPS: usize = 4;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Rc::new(HeldSuperblock {
+        entered: RefCell::new(None),
+        held: RefCell::new(None),
+    });
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&Rc::new(IggyMessageBus::new(0)), namespace, HEAD).await;
+    let backup = Box::pin(HeadlessReplica::journaled(
+        HEADLESS_BACKUP,
+        namespace,
+        &prepares,
+        Some((directory.path(), &store)),
+    ))
+    .await;
+    let partitions = backup.owner.plane.partitions();
+    let applied = partitions.get_mut_by_ns(&namespace).unwrap();
+    applied.consensus().advance_commit_max(APPLIED);
+    applied.commit_journal(partitions.config()).await;
+    assert_eq!(applied.consensus().commit_min(), APPLIED);
+    let head = prepares[usize::try_from(HEAD).unwrap() - 1].clone();
+    let mut replaced = *head.header();
+    replaced.client += 1;
+    replaced.checksum = replaced.identity_checksum();
+    backup
+        .owner
+        .on_start_view(start_view_suffix(
+            namespace,
+            HEADLESS_VIEW,
+            HEAD,
+            APPLIED,
+            &[replaced],
+        ))
+        .await;
+    let partition = || backup.partition(namespace);
+    assert!(partition().view_truncation_pending());
+    assert_eq!(partition().consensus().log_view(), HEADLESS_VIEW);
+
+    let mut scratch = Vec::new();
+    for _ in 0..SWEEPS {
+        assert!(backup.owner.tick_partitions(&mut scratch).await.is_none());
+        compio::time::sleep(crate::CONSENSUS_TICK_INTERVAL).await;
+    }
+    assert!(partition().view_truncation_pending());
+    assert!(
+        !partition().wal_keeps_log_view(),
+        "the WAL certified view {HEADLESS_VIEW} over the op that the view replaced"
+    );
+
+    let certified = async {
+        while partition().view_truncation_pending() {
+            backup.step(&mut scratch).await;
+        }
+        let repaired = head.transmute_header(|_, header: &mut PrepareHeader| *header = replaced);
+        backup
+            .owner
+            .on_repair_prepare(as_repair_prepare(repaired))
+            .await;
+        while !partition().wal_keeps_log_view() {
+            backup.step(&mut scratch).await;
+        }
+    };
+    compio::time::timeout(REPLY_DEADLINE, Box::pin(certified))
+        .await
+        .expect("the WAL must certify the view once its log is proven");
+}
+
 #[compio::test]
 async fn given_pending_view_truncation_when_peer_requests_repair_should_not_serve_old_entries() {
     const HEAD: u64 = 4;
