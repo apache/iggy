@@ -18,6 +18,50 @@
 use super::*;
 
 #[compio::test]
+async fn given_a_local_wal_when_opening_should_distinguish_absent_unmarked_and_foreign_copies() {
+    const REVISION: u64 = 4;
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let directory = config.get_partition_path(1, 1, 0);
+    let bus = IggyMessageBus::new(0);
+    let boot = LocalPartitionBoot {
+        storage: &WalStorage::new(config.partition.disk_io),
+        config: &solo_partitions_config(&config),
+        limits: &config.partition,
+        namespace,
+        metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
+        node: REPLICA,
+        placement: ReplicaSet::all(REPLICAS).into(),
+        first_initialization: false,
+        runtime: TopicRuntimeOptions::default(),
+    };
+    assert!(boot.open_wal(&bus).await.unwrap().is_none());
+    drop(build_incarnation(&config, REVISION, 0).await);
+    let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
+    std::fs::remove_file(marker).unwrap();
+    let (writer, _) = boot.open_wal(&bus).await.unwrap().unwrap();
+    assert!(writer.recovered_frontier());
+    drop(writer);
+    assert_eq!(
+        partitions::read_created_revision(&directory).await.unwrap(),
+        Some(REVISION)
+    );
+
+    record_created_revision(&directory, REVISION + 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        boot.open_wal(&bus).await,
+        Err(ServerError::PartitionCreatedRevisionIo { .. })
+    ));
+    assert_eq!(
+        partitions::read_created_revision(&directory).await.unwrap(),
+        Some(REVISION + 1)
+    );
+}
+
+#[compio::test]
 async fn given_no_recorded_revision_when_loading_should_record_the_committed_one() {
     const CREATED_REVISION: u64 = 4;
     for directory_exists in [false, true] {

@@ -2783,6 +2783,34 @@ class TestConsumerGroup:
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(anext(iterator), timeout=RUN_TIMEOUT_SECONDS)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body_fails", [False, True])
+    async def test_async_with_preserves_body_exception_on_drain_failure(
+        self, iggy_client: IggyClient, unique_name, caplog, body_fails
+    ):
+        stream, topic = unique_name(), unique_name()
+        await iggy_client.create_stream(stream)
+        await iggy_client.create_topic(stream=stream, name=topic)
+        await iggy_client.send_messages(stream, topic, 0, [Message("pending")])
+        consumer = await iggy_client.consumer(
+            unique_name(),
+            stream,
+            topic,
+            partitions=[0],
+            polling_strategy=PollingStrategy.First(),
+            poll_options=INTERVAL_COMMIT_OPTIONS,
+        )
+        failure = ValueError("body failed")
+        with pytest.raises(ValueError if body_fails else IggyError) as raised:
+            async with consumer:
+                await asyncio.wait_for(anext(consumer.iter_messages()), timeout=5)
+                await iggy_client.delete_topic(stream, topic)
+                if body_fails:
+                    raise failure
+        if body_fails:
+            assert raised.value is failure
+            assert "Consumer shutdown failed" in caplog.text
+
 
 class TestStandaloneConsumer:
     """Test the consumer of chosen partitions built by IggyClient.consumer()."""

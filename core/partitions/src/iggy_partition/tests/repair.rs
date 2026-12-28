@@ -314,16 +314,13 @@ async fn checkpoint_only_recovery_restores_the_prepare_chain_anchor() {
     assert_eq!(partition.consensus().last_prepare_checksum(), 1234);
 }
 
-/// A restored counter above the chain must move the chain, not just the
-/// counter. Left as one segment named at 0, the next mint lands INSIDE it --
-/// a shape production's boot never produces, so the harness would model
-/// something the server cannot reach and could not expose the chain refusal
-/// the boot after would hit.
-#[test]
-fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_at_the_mint() {
-    let mut partition = solo_recording_partition();
+#[compio::test]
+async fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_at_the_mint() {
+    let config = repair_config();
+    let (directory, mut partition) = disk_poll_partition(&config).await;
     let recovered = recorded_state(0, 65_537);
-    partition.set_superblock(Rc::new(RecordingSuperblock::default()), Some(&recovered));
+    let store = PingPongSuperblock::open(directory.path()).await.unwrap();
+    partition.set_superblock(Rc::new(store), Some(&recovered));
     partition.restore_offset_frontier(Some(&recovered));
     assert_eq!(partition.mint_frontier(), 65_537);
     assert_eq!(
@@ -332,7 +329,10 @@ fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_a
         "the premise: one empty segment named at 0, as the rebuild leaves it"
     );
 
-    partition.reanchor_in_memory_to_mint_frontier(IggyByteSize::from(1024 * 1024));
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let starts: Vec<u64> = partition
         .log
@@ -348,24 +348,32 @@ fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_a
     );
 }
 
-/// A SIZED tail is the only copy of its messages, so it is sealed and the
-/// plant goes past it, leaving the gap the chain guard admits by anchor.
-#[test]
-fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_plant_past_it() {
-    let mut partition = solo_recording_partition();
-    {
-        let tail = partition.log.active_segment_mut();
-        tail.size = IggyByteSize::from(4_096);
-        tail.end_offset = 9;
+async fn disk_partition_with_ten_messages(
+    config: &PartitionsConfig,
+) -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
+    let (directory, mut partition) = disk_poll_partition(config).await;
+    for op in 1..=10 {
+        journal_send_batch(&mut partition, op).await;
     }
-    partition.note_committed_seeded();
-    partition.offset.store(9, Ordering::Release);
-    partition.dirty_offset.store(9, Ordering::Relaxed);
+    commit_log(&mut partition).await;
+    assert!(partition.flush_committed_messages(config).await.unwrap());
+    assert_eq!(partition.mint_frontier(), 10);
+    (directory, partition)
+}
+
+#[compio::test]
+async fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_plant_past_it()
+ {
+    let config = repair_config();
+    let (_directory, mut partition) = Box::pin(disk_partition_with_ten_messages(&config)).await;
     let recovered = recorded_state(10, 65_547);
     partition.restore_offset_frontier(Some(&recovered));
     assert_eq!(partition.mint_frontier(), 65_547);
 
-    partition.reanchor_in_memory_to_mint_frontier(IggyByteSize::from(1024 * 1024));
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let segments = partition.log.segments();
     assert_eq!(segments.len(), 2, "the sized tail is kept, not retired");
@@ -378,32 +386,19 @@ fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_
     );
 }
 
-/// A tail already named AT the append point takes the appends as it stands.
-/// Planting beside it would leave two segments claiming the same start
-/// offset, which no chain guard admits.
-#[test]
-fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_alone() {
-    let segment_size = IggyByteSize::from(1024 * 1024);
-    let mut partition = solo_recording_partition();
-    {
-        let tail = partition.log.active_segment_mut();
-        tail.size = IggyByteSize::from(4_096);
-        tail.end_offset = 9;
-    }
-    // The shape a clean boot leaves: the flushed tail, then an empty segment
-    // already named for the append point.
-    partition.log.add_persisted_segment(
-        crate::Segment::new(10, segment_size),
-        server_common::SegmentStorage::default(),
-        None,
-        None,
-    );
-    partition.note_committed_seeded();
-    partition.offset.store(9, Ordering::Release);
-    partition.dirty_offset.store(9, Ordering::Relaxed);
-    assert_eq!(partition.mint_frontier(), 10);
+#[compio::test]
+async fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_alone() {
+    let config = repair_config();
+    let (_directory, mut partition) = Box::pin(disk_partition_with_ten_messages(&config)).await;
+    partition
+        .install_empty_segment(&config, partition.mint_frontier())
+        .await
+        .unwrap();
 
-    partition.reanchor_in_memory_to_mint_frontier(segment_size);
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let starts: Vec<u64> = partition
         .log
@@ -421,6 +416,91 @@ fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_a
         !partition.log.segments()[0].sealed,
         "and nothing was sealed, since no plant needed a gap"
     );
+}
+
+fn adopt_start_view(partition: &IggyPartition<RecordingBus>, view: u32, suffix: &[PrepareHeader]) {
+    let size = size_of::<StartViewHeader>() + size_of_val(suffix);
+    let mut start_view = Message::<StartViewHeader>::new(size);
+    start_view.as_mut_slice()[size_of::<StartViewHeader>()..]
+        .copy_from_slice(bytemuck::cast_slice(suffix));
+    let start_view = start_view.transmute_header(|_, header: &mut StartViewHeader| {
+        header.command = Command::StartView;
+        header.cluster = TEST_CLUSTER;
+        header.group = partition.namespace().inner();
+        header.view = view;
+        header.replica = partition.consensus().primary_index(view);
+        header.op = suffix[0].op;
+        header.commit = header.op - 1;
+        header.size = u32::try_from(size).unwrap();
+    });
+    partition
+        .consensus()
+        .try_handle_start_view(
+            PlaneKind::Partitions,
+            start_view.header(),
+            start_view.body(),
+            |_| None,
+        )
+        .expect("valid StartView evidence");
+}
+
+#[compio::test]
+async fn given_a_clean_backup_when_ticking_after_start_view_should_certify_only_after_proof() {
+    const BACKUP: u8 = 1;
+    const ADOPTED: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let (config, mut partition) = replica_with_prepare_history(directory.path(), BACKUP).await;
+    let store = PingPongSuperblock::open(&config.get_partition_path(1, 1, 0))
+        .await
+        .unwrap();
+    partition.set_superblock(Rc::new(store), None);
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let first = stamped_segment_prepare(1, 0, 0, b"first", 1);
+    let second = stamped_segment_prepare(2, first.header().checksum, 1, b"second", 2);
+    let third = stamped_segment_prepare(3, second.header().checksum, 2, b"third", 3);
+    let suffix = [*third.header(), *second.header()];
+    adopt_start_view(&partition, ADOPTED, &suffix);
+    partition.fence_view_window(first.header().op, Some(*second.header()));
+    assert!(partition.consensus().is_normal());
+    assert!(partition.consensus().view_log_unproven());
+    assert_eq!(persistence.head(), partition.consensus().commit_min());
+    assert!(partition.consensus().needs_superblock_persist());
+    partition.drive_persistence().await;
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert_eq!(persistence.certified_log_view(), Some(0));
+    assert!(partition.persist_superblock_if_needed().await);
+
+    for prepare in [first, second, third] {
+        partition
+            .append_repaired_send_messages(prepare)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        consensus::view_log_proof(
+            partition.consensus().commit_min(),
+            &suffix,
+            suffix[0].op,
+            |op| partition.log.journal().inner.header_by_op(op)
+        ),
+        consensus::ViewLogProof::Proven
+    );
+    partition.consensus().settle_view_log_proof();
+    assert_eq!(
+        partition.prove_view_window().await,
+        Some(ViewWindowVerdict::Proven)
+    );
+    partition.drive_persistence().await;
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert_eq!(persistence.head(), suffix[0].op);
+    assert_eq!(persistence.certified_log_view(), Some(ADOPTED));
+    assert!(partition.persist_superblock_if_needed().await);
 }
 
 #[compio::test]
@@ -468,24 +548,7 @@ async fn given_durable_adopted_partition_headers_when_reopening_should_keep_body
         headers.push(header);
     }
     headers.reverse();
-    let start_view = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
-        iggy_binary_protocol::StartViewHeader,
-    >())
-    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
-        header.command = Command::StartView;
-        header.cluster = TEST_CLUSTER;
-        header.group = partition.namespace().inner();
-        header.view = ADOPTED;
-        header.replica = 2;
-        header.op = HEAD;
-        header.commit = HEAD - 1;
-        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
-    });
-    partition.consensus().handle_start_view(
-        consensus::PlaneKind::Partitions,
-        start_view.header(),
-        bytemuck::cast_slice(&headers),
-    );
+    adopt_start_view(&partition, ADOPTED, &headers);
     assert!(partition.consensus().view_log_unproven());
     assert!(
         partition.persist_superblock_if_needed().await,
@@ -574,24 +637,7 @@ async fn given_an_install_below_the_adopted_head_when_reopening_should_resume_th
         headers.push(header);
     }
     headers.reverse();
-    let start_view = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
-        iggy_binary_protocol::StartViewHeader,
-    >())
-    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
-        header.command = Command::StartView;
-        header.cluster = TEST_CLUSTER;
-        header.group = partition.namespace().inner();
-        header.view = ADOPTED;
-        header.replica = 2;
-        header.op = HEAD;
-        header.commit = HEAD - 1;
-        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
-    });
-    partition.consensus().handle_start_view(
-        consensus::PlaneKind::Partitions,
-        start_view.header(),
-        bytemuck::cast_slice(&headers),
-    );
+    adopt_start_view(&partition, ADOPTED, &headers);
     assert!(partition.persist_superblock_if_needed().await);
 
     let body = held.as_slice()[size_of::<PrepareHeader>()..].to_vec();
@@ -686,24 +732,7 @@ async fn given_an_install_above_the_adopted_head_when_reopening_should_keep_the_
         ..*checkpoint.header()
     };
     announced.checksum = announced.identity_checksum();
-    let start_view = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
-        iggy_binary_protocol::StartViewHeader,
-    >())
-    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
-        header.command = Command::StartView;
-        header.cluster = TEST_CLUSTER;
-        header.group = partition.namespace().inner();
-        header.view = ADOPTED;
-        header.replica = 2;
-        header.op = HEAD;
-        header.commit = HEAD - 1;
-        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
-    });
-    partition.consensus().handle_start_view(
-        consensus::PlaneKind::Partitions,
-        start_view.header(),
-        bytemuck::bytes_of(&announced),
-    );
+    adopt_start_view(&partition, ADOPTED, &[announced]);
     assert!(partition.consensus().view_log_unproven());
     assert!(partition.persist_superblock_if_needed().await);
 

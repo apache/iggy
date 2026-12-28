@@ -100,6 +100,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if (metadata && !self.pipeline_is_empty())
             || view != expected_view
             || !self.is_acting_primary()
+            // Defence in depth: the vote guards keep a primary out of every
+            // view below its vote view (`joins_view_change_vote`,
+            // `handle_do_view_change`).
+            || self.acks_fenced()
             || self.is_transferring()
             || self.view_log_unproven()
             || self.observed_newer_view.get() > view
@@ -145,10 +149,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // op's retransmit fires too rarely to recover a lost backup ack,
             // stalling commit. `start` (not `reset`) forces the timer ticking
             // at the base interval - `reset` leaves a timer stopped earlier
-            // stopped, so it would never fire. When nothing is pending the
-            // timer self-stops via the empty-pipeline branch in
-            // `handle_prepare_timeout`.
-            if self.sequencer.current_sequence() > commit {
+            // stopped, so it would never fire. Only the pipeline of an acting
+            // primary holds a prepare to resend, so a backup, or a primary with
+            // nothing pending, leaves the timer stopped.
+            if self.sequencer.current_sequence() > commit
+                && self.is_acting_primary()
+                && !self.pipeline.borrow().is_empty()
+            {
                 self.timeouts.borrow_mut().start(TimeoutKind::Prepare);
             }
         }
@@ -648,7 +655,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// `adopt_start_view_suffix` returns `StartViewHeader.op` verbatim when the
     /// suffix fails to decode, `validate` does not require `op >= 1`, and
     /// `head == 0` passes the committed-prefix guard of `handle_start_view` only
-    /// while `commit_max` is 0.
+    /// while `commit_max` is 0. Then nothing is committed, so the read gate
+    /// holds no window, and the barrier disarms. Armed, it would keep the
+    /// replica from admitting any request once it leads.
     pub(super) fn redecide_recovery_barrier(&self, head: u64) {
         if let Some(recovered) = self.storage_recovery_head.get()
             && head < recovered
@@ -657,7 +666,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.storage_recovery_head.set(Some(head));
         }
         let barrier = self.recovery_barrier.get();
-        if barrier == 0 || head == 0 {
+        if barrier == 0 {
+            return;
+        }
+        if head == 0 {
+            if self.commit_max() == 0 {
+                self.recovery_barrier.set(0);
+            }
             return;
         }
         self.recovery_barrier.set(barrier.min(head));

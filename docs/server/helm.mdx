@@ -24,7 +24,7 @@ Helm pulls the latest stable chart by default. To pin a release, add `--version 
 | Component image | Server image | Client protocol |
 | --- | --- | --- |
 | Kafka gateway `0.2.0` | `0.10.0` | `0.12.2` |
-| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.16` from the same checkout | `0.12.7` |
+| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.17` from the same checkout | `0.12.7` |
 | Connectors `0.7.0-edge.1` | `0.10.1-edge.4` with support for protocol `0.12.4` | `0.12.4` |
 
 Development images can change under the same tag. Check the protocol of the exact build before combining images. Server `0.10.0` cannot run the cluster examples below.
@@ -53,6 +53,7 @@ In another terminal, run `curl http://localhost:3000/ping`. The default credenti
 | `server.advertisedAddress` | Address clients use to reconnect to a standalone server. Defaults to the in-cluster Service name. For a LoadBalancer, set this to a host your external clients can reach. |
 | `server.ports` | HTTP 3000, TCP 8090, QUIC 8080/UDP and WebSocket 8092. |
 | `ui.enabled` | Run the Web UI as a separate Deployment and Service on port 3050. Enabled by default. |
+| `ui.env` | Extra environment variables of the Web UI, as a list of `name` and `value`. On master, set `PUBLIC_IGGY_METRICS_PATH` and `PUBLIC_IGGY_METRICS_ENABLED` here when `[http.metrics]` of the server differs from its defaults. See [Metrics page](/docs/web_ui/start#metrics-page). |
 | `server.serviceMonitor.enabled` | Enable [Prometheus scraping](/docs/server/monitoring). Set `server.serviceMonitor.authorization.credentials.name` to the bearer token Secret and `server.serviceMonitor.authorization.credentials.key` to its token key. |
 
 Run `helm show values ./helm/charts/iggy` to list the available values. To supply your own values, add `-f my-values.yaml` to the install command.
@@ -555,11 +556,15 @@ Check reachability on the metadata primary and verify that a test write and read
 
 ## Upgrade a cluster to replica wire revision 22
 
-[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with a revision 22 image.
+[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. With a revision 22 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
 
 ## Upgrade a cluster to replica wire revision 23
 
-[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 23 image. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+
+## Upgrade a cluster to replica wire revision 27
+
+[Revision 27](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27) requires a coordinated restart. Verify that the 0.10.1-edge.17 image reports revision 27. Follow the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup. Earlier images cannot replay the new sealed message batches.
 
 ## Kafka gateway
 

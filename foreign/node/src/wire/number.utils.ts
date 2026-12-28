@@ -176,7 +176,7 @@ export function u128ToBuf(value: bigint): Buffer {
  * @returns BigInt representation of the value
  */
 export function u128LEBufToBigint(b: Buffer): bigint {
-  const hex = b.reverse().toString('hex');
+  const hex = Buffer.from(b).reverse().toString('hex');
   return hex.length === 0 ? BigInt(0) :  BigInt(`0x${hex}`);
 }
 
