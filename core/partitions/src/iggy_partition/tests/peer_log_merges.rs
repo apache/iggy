@@ -240,9 +240,8 @@ fn read_keys(calls: &[StoreCall]) -> Vec<&str> {
     calls
         .iter()
         .map(|call| match call {
-            StoreCall::GetRange { key, .. } => key.as_str(),
+            StoreCall::GetRange { key, .. } | StoreCall::Head { key } => key.as_str(),
             other @ (StoreCall::Put { .. }
-            | StoreCall::Head { .. }
             | StoreCall::Delete { .. }
             | StoreCall::List { .. }
             | StoreCall::Copy { .. }
@@ -269,6 +268,11 @@ async fn given_manifests_that_key_segments_by_both_offsets_when_a_follower_polls
         Box::pin(polled(&mut origin.partition, PollingStrategy::offset(0), 4)).await
     );
     let calls = calls.all();
+    assert!(
+        calls
+            .iter()
+            .all(|call| matches!(call, StoreCall::GetRange { .. }))
+    );
     for key in read_keys(&calls) {
         assert!(origin_layout().parse_long_term_key(key).is_some(), "{key}");
     }

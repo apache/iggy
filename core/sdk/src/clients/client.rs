@@ -18,6 +18,7 @@
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::client_wrappers::connection_info::ConnectionInfo;
 use crate::clients::client_builder::IggyClientBuilder;
+use crate::driver::CallFailure;
 use crate::http::http_client::HttpClient;
 use crate::http::http_transport::HttpTransport;
 use crate::prelude::EncryptorKind;
@@ -40,7 +41,8 @@ use iggy_common::Consumer;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{BinaryTransport, Client, HttpMethod, SystemClient};
 use iggy_common::{ConnectionStringUtils, DiagnosticEvent, Partitioner, TransportProtocol};
-use std::fmt::Debug;
+use std::error::Error;
+use std::fmt::{self, Debug, Display, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::spawn;
@@ -1183,6 +1185,82 @@ impl IggyClient {
             | ClientWrapper::Iggy(_) => Err(IggyError::FeatureUnavailable),
         }
     }
+
+    /// [`Client::resolve_operation`], which also tells when no later replay can prove the
+    /// outcome of `op`.
+    ///
+    /// The server can refuse a replay for good, for example after the topic of the operation was
+    /// deleted. [`Client::resolve_operation`] then returns `OperationUncertain(op)` each time, as
+    /// it does while the server is away. This method returns [`ReplayError::Refused`] instead, and
+    /// [`ReplayError::OutOfSequence`] for a batch that does not follow the last one of its
+    /// producer. In both cases the operation stays retained and keeps its lane, so a caller that
+    /// gives up calls [`Client::abandon_operation`].
+    ///
+    /// The deadline covers client-lock acquisition and retries. An earlier enclosing operation
+    /// deadline still applies.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::Refused`] or [`ReplayError::OutOfSequence`] with the refusal, and else
+    /// [`ReplayError::Failed`] with the error that [`Client::resolve_operation`] returns.
+    pub async fn replay_operation(&self, op: u64, deadline: Instant) -> Result<(), ReplayError> {
+        iggy_common::with_binary_deadline(deadline.into(), async {
+            self.replay_until(op, iggy_common::binary_operation_deadline().into_std())
+                .await
+        })
+        .await
+        .map_err(|failure| match failure.refusal() {
+            None => ReplayError::Failed(failure.error),
+            Some(
+                refusal @ (IggyError::ProducerSequenceOutOfOrder | IggyError::ProducerUnknown),
+            ) => ReplayError::OutOfSequence(refusal.clone()),
+            Some(refusal) => ReplayError::Refused(refusal.clone()),
+        })
+    }
+
+    /// Replays `op` until `deadline`, which also ends the wait for the client lock.
+    pub(crate) async fn replay_until(&self, op: u64, deadline: Instant) -> Result<(), CallFailure> {
+        let client = timeout_at(deadline.into(), self.client.read())
+            .await
+            .map_err(|_| IggyError::OperationUncertain(op))?;
+        client.replay_operation(op, deadline).await
+    }
+}
+
+/// Why [`IggyClient::replay_operation`] proved no successful commit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplayError {
+    /// The error that [`Client::resolve_operation`] returns for the replay. After
+    /// `OperationUncertain`, a later replay can still prove the outcome.
+    Failed(IggyError),
+    /// The partition refused the batch of an idempotent producer, because it does not follow the
+    /// last one that the partition holds: [`IggyError::ProducerSequenceOutOfOrder`] or
+    /// [`IggyError::ProducerUnknown`]. If the batch before it is still on its way, a later replay
+    /// can succeed once that one arrived, but it cannot take the lane that this operation keeps.
+    /// If the partition holds newer batches, or dropped the producer, each later replay meets the
+    /// refusal again.
+    OutOfSequence(IggyError),
+    /// The refusal that each later replay meets again, unless its cause goes away, such as a
+    /// missing permission. The outcome stays unknown.
+    Refused(IggyError),
+}
+
+impl Display for ReplayError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(error) => Display::fmt(error, f),
+            Self::OutOfSequence(refusal) => write!(f, "the server refused this replay: {refusal}"),
+            Self::Refused(refusal) => write!(f, "the server refuses each replay: {refusal}"),
+        }
+    }
+}
+
+impl Error for ReplayError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Failed(error) | Self::OutOfSequence(error) | Self::Refused(error) => Some(error),
+        }
+    }
 }
 
 impl Drop for IggyClient {
@@ -1299,13 +1377,12 @@ impl Client for IggyClient {
 
     async fn resolve_operation(&self, op: u64, deadline: Instant) -> Result<(), IggyError> {
         iggy_common::with_binary_deadline(deadline.into(), async {
-            let client = tokio::time::timeout_at(
-                iggy_common::binary_operation_deadline(),
-                self.client.read(),
-            )
-            .await
-            .map_err(|_| IggyError::OperationUncertain(op))?;
-            client.resolve_operation(op, deadline).await
+            // An enclosing deadline can be earlier, and the driver takes only the one it gets.
+            let stop = iggy_common::binary_operation_deadline();
+            let client = timeout_at(stop, self.client.read())
+                .await
+                .map_err(|_| IggyError::OperationUncertain(op))?;
+            client.resolve_operation(op, stop.into_std()).await
         })
         .await
     }
@@ -1329,12 +1406,15 @@ mod tests {
     use crate::links::test_support::LOCALHOST;
     use crate::links::{OPERATION_TIMEOUT, ReconnectPolicy};
     use iggy_binary_protocol::codes::{
-        CREATE_STREAM_CODE, GET_STATS_CODE, PING_CODE, SYNC_CONSUMER_GROUP_CODE,
+        CREATE_STREAM_CODE, GET_STATS_CODE, PING_CODE, SEND_MESSAGES_CODE, SYNC_CONSUMER_GROUP_CODE,
     };
+    use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
     use iggy_common::{
-        StreamClient, StreamCreateOptions, TcpClientConfig, TcpClientReconnectionConfig,
+        BatchProducer, IggyMessage, MessageClient, StreamClient, StreamCreateOptions,
+        TcpClientConfig, TcpClientReconnectionConfig,
     };
     use std::iter::repeat_n;
+    use std::str::FromStr;
     use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio::time::sleep;
@@ -1610,6 +1690,159 @@ mod tests {
         drop(guard);
         assert!(client_lock.read().await.retains_operation(op).await);
         client.abandon_operation(op).await.unwrap();
+    }
+
+    /// `OperationUncertain` alone would make a caller replay such an operation without end.
+    #[tokio::test(start_paused = true)]
+    async fn given_an_uncertain_operation_when_its_replay_is_refused_should_tell_a_refusal_for_good()
+     {
+        let cluster = FakeCluster::new(1);
+        let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
+            connected(&cluster, 1).await,
+        )));
+        let refuse = || Answer::Refuse(IggyError::Unauthorized);
+        cluster.script(
+            &endpoint(0),
+            CREATE_STREAM_CODE,
+            [Answer::Silence, Answer::Silence, refuse(), refuse()],
+        );
+        let created = client
+            .create_stream("stream", &StreamCreateOptions::default())
+            .await;
+        let Err(IggyError::OperationUncertain(op)) = created else {
+            panic!("a sent mutation must return its retained operation identity");
+        };
+        let soon = || (tokio::time::Instant::now() + Duration::from_secs(5)).into_std();
+        let uncertain = IggyError::OperationUncertain(op);
+
+        assert_eq!(
+            client.replay_operation(op, soon()).await,
+            Err(ReplayError::Failed(uncertain.clone())),
+            "no answer: a later replay can prove it"
+        );
+        assert_eq!(
+            client.replay_operation(op, soon()).await,
+            Err(ReplayError::Refused(IggyError::Unauthorized))
+        );
+        assert_eq!(
+            client.resolve_operation(op, soon()).await,
+            Err(uncertain),
+            "the refusal released nothing"
+        );
+        client.abandon_operation(op).await.unwrap();
+        assert_eq!(
+            client.replay_operation(op, soon()).await,
+            Err(ReplayError::Failed(IggyError::OperationNotRetained(op)))
+        );
+    }
+
+    /// A caller that takes the gap for a refusal for good would give up a batch that the server
+    /// takes once the missing one arrived.
+    #[tokio::test(start_paused = true)]
+    async fn given_an_uncertain_batch_when_the_one_before_it_is_missing_should_tell_that_a_later_replay_can_succeed()
+     {
+        let cluster = FakeCluster::new(1);
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+            incarnation: 7,
+            configuration_epoch: 0,
+            metadata_op: 11,
+            view: 0,
+            partitions_count: 1,
+            primary_replica: 0,
+        });
+        let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
+            connected(&cluster, 1).await,
+        )));
+        let gaps = [
+            IggyError::ProducerSequenceOutOfOrder,
+            IggyError::ProducerUnknown,
+        ];
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                Answer::Silence,
+                Answer::Refuse(gaps[0].clone()),
+                Answer::Refuse(gaps[1].clone()),
+                Answer::CommitBody(1, Vec::new()),
+            ],
+        );
+        let sent = client
+            .send_producer_messages(
+                &Identifier::numeric(1).unwrap(),
+                &Identifier::numeric(1).unwrap(),
+                0,
+                BatchProducer::new(9_000, 0, 5).unwrap(),
+                &mut [IggyMessage::from_str("late").unwrap()],
+            )
+            .await;
+        let Err(IggyError::OperationUncertain(op)) = sent else {
+            panic!("a send without an answer must return its retained operation identity");
+        };
+        let soon = || (tokio::time::Instant::now() + Duration::from_secs(5)).into_std();
+
+        for gap in gaps {
+            assert_eq!(
+                client.replay_operation(op, soon()).await,
+                Err(ReplayError::OutOfSequence(gap))
+            );
+        }
+        assert_eq!(client.replay_operation(op, soon()).await, Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_earlier_enclosing_deadline_when_a_nested_client_replays_should_stop_every_wait_by_it()
+     {
+        let cluster = FakeCluster::new(1);
+        let inner = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
+            connected(&cluster, 1).await,
+        )));
+        let inner_lock = inner.client.clone();
+        let outer = IggyClient::new(ClientWrapper::Iggy(inner));
+        cluster.script(
+            &endpoint(0),
+            CREATE_STREAM_CODE,
+            [Answer::Silence, Answer::Silence, Answer::Silence],
+        );
+        let created = outer
+            .create_stream("stream", &StreamCreateOptions::default())
+            .await;
+        let Err(IggyError::OperationUncertain(op)) = created else {
+            panic!("a sent mutation must return its retained operation identity");
+        };
+        let budget = Duration::from_secs(5);
+        let uncertain = IggyError::OperationUncertain(op);
+
+        for (case, locked) in [("the server is silent", false), ("the lock is taken", true)] {
+            let guard = if locked {
+                Some(inner_lock.write().await)
+            } else {
+                None
+            };
+            let start = tokio::time::Instant::now();
+            let later = (start + OPERATION_TIMEOUT).into_std();
+            assert_eq!(
+                iggy_common::with_binary_deadline(
+                    start + budget,
+                    outer.replay_operation(op, later)
+                )
+                .await,
+                Err(ReplayError::Failed(uncertain.clone())),
+                "{case}"
+            );
+            assert_eq!(start.elapsed(), budget, "{case}");
+            assert_eq!(
+                iggy_common::with_binary_deadline(
+                    start + budget * 2,
+                    outer.resolve_operation(op, later)
+                )
+                .await,
+                Err(uncertain.clone()),
+                "{case}"
+            );
+            assert_eq!(start.elapsed(), budget * 2, "{case}");
+            drop(guard);
+        }
     }
 
     #[test]

@@ -394,11 +394,11 @@ async fn report_cluster_transition<B, MJ, S, SB>(
 }
 
 /// Queue a retention start on this metadata primary and, while fewer than
-/// [`shard::RETENTION_START_DRAINS`] drains run, commit the queue one report
-/// at a time. Every voter reports each partition it trimmed in the same
-/// cleaner pass, more at once than the metadata pipeline holds, and a report
-/// that met a full pipeline would wait for the next pass. A report that
-/// stopped being news while queued takes no prepare.
+/// [`shard::retention_starts::RETENTION_START_DRAINS`] drains run, commit
+/// the queue one report at a time. Every voter reports each partition it
+/// trimmed in the same cleaner pass, more at once than the metadata pipeline
+/// holds, and a report that met a full pipeline would wait for the next
+/// pass. A report that stopped being news while queued takes no prepare.
 async fn commit_retention_starts<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     report: ReportClusterTransitionRequest,
@@ -965,6 +965,7 @@ fn retention_truncate_request(
         topic_id: WireIdentifier::numeric(namespace.topic_id() as u32),
         partition_id: namespace.partition_id() as u32,
         up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(created_revision),
     })
 }

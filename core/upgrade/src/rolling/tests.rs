@@ -477,12 +477,25 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
         .into_iter()
         .find(|identity| identity.key.wire == WireRevision(17))
         .expect("wire revision 17");
+    let matrix = compiled_matrix().expect("catalog");
+    let destination = ReleaseKey::parse("0.10.1-edge.16", 23).expect("target release");
+    let target = SelectedExecutable {
+        identity: matrix
+            .identity(&destination)
+            .expect("target identity")
+            .clone(),
+        ..target()
+    };
+    let request = AssessmentRequest {
+        target: destination.clone(),
+        ..request()
+    };
     let world = FakeWorld::new(
         3,
         HISTORICAL,
         BTreeMap::from([
             (HISTORICAL, historical.clone()),
-            (TARGET, candidate_identity().expect("candidate")),
+            (TARGET, target.identity.clone()),
         ]),
     );
     let directory = TempDir::new().expect("journal directory");
@@ -490,41 +503,42 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
     let mut executor = world.clone();
     let survey = survey(&world, &mut executor).await.expect("survey");
     let assessment = assess(
-        &compiled_matrix().expect("catalog"),
-        &request(),
+        &matrix,
+        &request,
         &deployment_observation(&survey),
         &exclusive(),
     )
     .expect("assessment");
-    let plan = rolling_plan(&survey, target(), None).expect("plan");
+    let plan = rolling_plan(&survey, target, None).expect("plan");
 
     let refused = controller.accept(plan, &assessment);
 
+    // Every refused first hop is listed, including the restart to the
+    // candidate that does not lead to this target.
     let candidate = candidate_identity().expect("candidate").key;
-    let alternative = RefusedRoute {
-        steps: vec![(
-            historical.key.clone(),
-            candidate.clone(),
-            StepMode::CoordinatedRestart,
-        )],
+    let refusals = [destination.clone(), candidate].map(|to| RefusedRoute {
+        steps: vec![(historical.key.clone(), to, StepMode::CoordinatedRestart)],
         reason: RouteRefusal::ModeNotAccepted,
-    };
+    });
     assert!(
         matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.explain().contains("no_route")),
         "{refused:?}"
     );
     assert_eq!(assessment.routes.feasible, Vec::new());
-    assert_eq!(assessment.routes.refused, vec![alternative]);
+    assert_eq!(assessment.routes.refused, refusals.to_vec());
     let explanation = assessment.explain();
     assert_eq!(
         explanation
             .lines()
             .filter(|line| line.starts_with("Refused: ") || line.starts_with("Feasible: "))
             .collect::<Vec<_>>(),
-        vec![format!(
-            "Refused: {} to {candidate} by coordinated_restart: the operator does not accept this mode.",
-            historical.key
-        )],
+        refusals
+            .iter()
+            .map(|route| format!(
+                "Refused: {} to {} by coordinated_restart: the operator does not accept this mode.",
+                historical.key, route.steps[0].1
+            ))
+            .collect::<Vec<_>>(),
         "{explanation}"
     );
     assert_eq!(survey.releases[&NodeSlot(1)].key, historical.key);

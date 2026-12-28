@@ -117,6 +117,60 @@ async fn given_no_marker_path_left_after_the_seal_when_granting_should_stop_befo
 }
 
 #[tokio::test]
+async fn given_a_certified_grant_when_every_marker_path_is_lost_should_resume_on_the_recorded_marker()
+ {
+    let directory = tempdir().expect("directory");
+    let source = spread_source(directory.path());
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let mut world = Fake {
+        fail: Some(Effect::Open),
+        source_directories: data_directories(&source),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    let plan = journal.state().open_plan().expect("plan");
+    assert!(!plan.needs_certificate(), "the grant is certified");
+    for id in 0..3 {
+        fs::remove_dir_all(directory.path().join(format!("disk-{id}"))).expect("lose every disk");
+    }
+    drive(&mut journal, &mut world, false)
+        .await
+        .expect("resume on the marker the journal recorded");
+    assert_eq!(world.opens, 1);
+    assert_eq!(
+        journal.state().latest_plan().expect("plan").terminal,
+        Some(Terminal::Completed)
+    );
+}
+
+#[tokio::test]
+async fn given_durable_markers_when_driving_past_the_grant_should_not_write_them_again() {
+    let directory = tempdir().expect("directory");
+    let source = spread_source(directory.path());
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let removed = grant_marker(&source.slots[0].data_directory);
+    let mut world = Fake {
+        source_directories: data_directories(&source),
+        remove_at: Some((Effect::Attest, removed.clone())),
+        ..Fake::default()
+    };
+    drive(&mut journal, &mut world, false)
+        .await
+        .expect("complete");
+    assert_eq!(world.opens, 1);
+    assert!(
+        !removed.exists(),
+        "the steps after the first durable write leave the markers alone"
+    );
+    for slot in &source.slots[1..] {
+        assert!(grant_marker(&slot.data_directory).exists());
+    }
+}
+
+#[tokio::test]
 async fn given_a_journal_copy_from_before_the_grant_when_starting_a_restored_voter_should_refuse_it()
  {
     let directory = tempdir().expect("directory");

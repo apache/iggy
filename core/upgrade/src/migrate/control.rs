@@ -35,7 +35,7 @@ use iggy::prelude::{
     IggyError, MigrationDigest, MigrationId, MigrationOpening, MigrationSignature,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -593,34 +593,63 @@ pub fn ensure_voter_start(deployment: &Deployment, slot: NodeSlot) -> Result<()>
 /// source disk that cannot take its copy does not keep both clusters without
 /// writes.
 ///
+/// The journal prepares no step after the grant until a marker is durable, so
+/// once it holds one, a resume needs no reachable marker path. `markers` keeps
+/// the paths this run already made durable or gave up on, so later steps do
+/// not rewrite or sync them again.
+///
 /// # Errors
-/// Returns the encoding failure, or the first file failure when no marker is
-/// durable.
-fn record_grant(directory: &Path, plan: &Plan, data_directories: &[PathBuf]) -> Result<()> {
+/// Returns the encoding failure, or the first file failure while no marker is
+/// durable in this run or proven by the journal.
+fn record_grant(
+    directory: &Path,
+    plan: &Plan,
+    data_directories: &[PathBuf],
+    markers: &mut GrantMarkers,
+) -> Result<()> {
     let bytes = serde_json::to_vec(&Guard {
         journal: directory.to_path_buf(),
         generation: plan.generation,
         uid: plan.plan.source.uid,
         id: plan.plan.id,
     })?;
-    let mut durable = false;
     let mut failures = Vec::new();
     for data_directory in data_directories {
-        match write_grant_marker(&grant_marker(data_directory), &bytes) {
-            Ok(()) => durable = true,
-            Err(error) => failures.push(error),
+        let path = grant_marker(data_directory);
+        if markers.settled.contains(&path) {
+            continue;
+        }
+        match write_grant_marker(&path, &bytes) {
+            Ok(()) => {
+                markers.durable = true;
+                let _inserted = markers.settled.insert(path);
+            }
+            Err(error) => failures.push((path, error)),
         }
     }
-    if !durable {
-        return failures.into_iter().next().map_or(Ok(()), Err);
+    if !markers.durable && !plan.grant_marked() {
+        return failures
+            .into_iter()
+            .next()
+            .map_or(Ok(()), |(_, error)| Err(error));
     }
-    for error in failures {
+    for (path, error) in failures {
         tracing::warn!(
             %error,
             "Cannot record the grant next to this source data directory. A marker next to another source data directory still refuses the source"
         );
+        let _inserted = markers.settled.insert(path);
     }
     Ok(())
+}
+
+/// The grant marker paths of one supervisor run.
+#[derive(Debug, Default)]
+struct GrantMarkers {
+    /// Paths written and synced, or given up on once a marker was durable.
+    settled: BTreeSet<PathBuf>,
+    /// Whether this run made at least one marker durable.
+    durable: bool,
 }
 
 fn write_grant_marker(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1583,6 +1612,7 @@ pub(super) async fn drive(
 ) -> Result<()> {
     let mut limit = None;
     let mut copy_checked = false;
+    let mut markers = GrantMarkers::default();
     loop {
         let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
         let generation = plan.generation;
@@ -1620,7 +1650,9 @@ pub(super) async fn drive(
             let _sequence = journal.append(JournalEntry::CancelRequested { generation })?;
             continue;
         }
-        let Some(intent) = next_intent(journal, world, &mut limit, &mut copy_checked).await? else {
+        let Some(intent) =
+            next_intent(journal, world, &mut limit, &mut copy_checked, &mut markers).await?
+        else {
             return Ok(());
         };
         let recorded = journal.state().open_plan().ok_or(MigrationError::Missing)?;
@@ -1733,12 +1765,18 @@ async fn next_intent(
     world: &mut impl World,
     limit: &mut Option<Instant>,
     copy_checked: &mut bool,
+    markers: &mut GrantMarkers,
 ) -> Result<Option<MigrationIntent>> {
     let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
     let generation = plan.generation;
     // Before any later intent, so the destination never opens without it.
     if plan.granted() {
-        record_grant(journal.directory(), plan, &world.source_directories())?;
+        record_grant(
+            journal.directory(),
+            plan,
+            &world.source_directories(),
+            markers,
+        )?;
     }
     if let Some(intent) = plan.outstanding_migration() {
         return Ok(Some(intent.clone()));
@@ -2054,6 +2092,15 @@ impl Plan {
     fn granted(&self) -> bool {
         self.outcomes()
             .any(|value| matches!(value, MigrationOutcome::Granted(_)))
+    }
+
+    /// Whether the journal prepared a step after the grant, which
+    /// `next_intent` does only once a grant marker is durable.
+    fn grant_marked(&self) -> bool {
+        self.migration
+            .iter()
+            .position(|step| matches!(step.outcome, Some(MigrationOutcome::Granted(_))))
+            .is_some_and(|granted| granted + 1 < self.migration.len())
     }
 
     fn requires_abort(&self) -> bool {

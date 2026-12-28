@@ -20,12 +20,18 @@ use super::SegmentEviction;
 use super::link_hold::held_retention;
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
-    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
-    leading_expired_end, leading_oversized_end, peek_operation, retention_end,
-    settle_cleaned_segment,
+    LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup, PendingTiering,
+    RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    SidecarCleanupTarget, leading_expired_end, leading_oversized_end, peek_operation,
+    retention_end, settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
+use crate::io::{
+    InlineIoKind, InlineRetentionKind, PartitionIoContinuation, PartitionIoJob, PartitionIoResult,
+    RetentionIoJob, RetentionIoResult,
+};
 use crate::segment::{Segment, SegmentLocation};
+use crate::state_transfer::InstallSidecarSweep;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
@@ -35,10 +41,14 @@ use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 use consensus::Consensus;
+
+// Pace persistent unlink failures on the shard's existing 10 ms tick.
+const RETENTION_RETRY_TICKS: u64 = 100;
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -285,6 +295,7 @@ where
         config: &PartitionsConfig,
         start_offset: u64,
     ) -> Result<(), IggyError> {
+        self.settle_retention_trim().await?;
         let sealed_end = self.log.active_segment().end_offset;
         debug_assert!(
             start_offset > sealed_end,
@@ -529,10 +540,8 @@ where
         let expired = leading_expired_end(self.log.segments(), now, message_expiry);
         let oversized =
             max_bytes.and_then(|max_bytes| leading_oversized_end(self.log.segments(), max_bytes));
-        let Some(up_to) = expired.into_iter().chain(oversized).max() else {
-            return SegmentRemoval::default();
-        };
-        self.remove_sealed_segments_up_to(up_to).await
+        self.remove_segments_for_retention(expired.into_iter().chain(oversized).max())
+            .await
     }
 
     /// What the retention policy of a tiered topic removes from this
@@ -668,7 +677,7 @@ where
     ) -> SegmentRemoval {
         match self.local_retention_end(now, envelope) {
             Some(through) => self.remove_sealed_segments_up_to(through).await,
-            None => SegmentRemoval::default(),
+            None => self.remove_segments_for_retention(None).await,
         }
     }
 
@@ -701,28 +710,7 @@ where
         through
     }
 
-    /// Remove the oldest sealed segments whose `end_offset <= up_to_offset`,
-    /// never the active segment and never past the consumer barrier (the
-    /// minimum committed consumer/group offset), unless the segment is only a
-    /// local copy of the long-term log. Unlinks the messages and index files
-    /// and decrements partition stats, all but the messages and bytes of a
-    /// local copy. Idempotent: an offset below the oldest sealed segment
-    /// removes nothing.
-    ///
-    /// NOT exhaustive: at most `SEGMENT_REMOVAL_BUDGET_PER_PASS` segments go
-    /// per call, so a caller enforcing a retention decision has to re-issue it
-    /// until the layout converges rather than assume one call finished the job.
-    /// Both callers already do: the segment cleaner re-stages on
-    /// [`SegmentRemoval::budget_spent`] and again on its
-    /// `data_maintenance.messages.interval` tick, and the partition reconciler
-    /// re-stages a committed delete watermark on every pass while the first
-    /// local segment still starts below it.
-    ///
-    /// Mounted or busy partitions retain the watermark for the I/O lane and
-    /// return an empty result. Only an idle partition without a dispatcher removes
-    /// files inline and returns their counts.
-    /// Whether retention would become effective if the active segment were
-    /// sealed now. Empty active segments are deliberately left alone.
+    /// Whether a segment roll is still queued or journaled.
     #[must_use]
     pub fn roll_segment_pending(&self) -> bool {
         let journal_pending = self.log.journal().inner.with_entries(|entries| {
@@ -765,10 +753,15 @@ where
         expires
     }
 
-    /// Remove the sealed segments that end at or below `up_to_offset`, capped
-    /// per call. A partition that places batches stops at its long-term
-    /// floor, and one with an I/O dispatcher or busy history only stages
-    /// the removal for the I/O lane. Returns what the call removed.
+    /// Retire sealed segments through `up_to_offset` without passing the
+    /// consumer barrier, except for local copies of the long-term log. A
+    /// partition that places batches also stops at its long-term floor.
+    ///
+    /// A dispatched or busy partition stages work and returns no counts.
+    /// Otherwise this finishes up to `SEGMENT_REMOVAL_BUDGET_PER_PASS`
+    /// cleanups inline, including a previously retired segment's retry.
+    /// Counts change after the log and its sidecars are removed and their
+    /// directory changes are durable, even when the log retires first.
     pub async fn remove_sealed_segments_up_to(&mut self, up_to_offset: u64) -> SegmentRemoval {
         // Its segments leave when a manifest of the origin trims them.
         if self.peer_log.is_some() {
@@ -787,38 +780,166 @@ where
         } else {
             up_to_offset
         };
-        self.maintenance.retention = Some(
-            self.maintenance
-                .retention
-                .map_or(up_to_offset, |previous| previous.max(up_to_offset)),
-        );
-        if self.has_io_dispatcher() || self.history_is_busy() {
-            self.notify_io();
+        self.remove_segments_for_retention(Some(up_to_offset)).await
+    }
+
+    async fn remove_segments_for_retention(&mut self, through: Option<u64>) -> SegmentRemoval {
+        let through = self.maintenance.retention.max(through);
+        if self.fatal.is_some()
+            || (through.is_none()
+                && self.maintenance.removing.is_none()
+                && self.maintenance.removing_sidecars.is_empty())
+        {
             return SegmentRemoval::default();
         }
+        if let Some(through) = through {
+            self.maintenance.retention = Some(through);
+        }
+        if self.has_io_dispatcher() || self.history_is_busy() {
+            if self.retention_lane_pending() {
+                self.notify_io();
+            }
+            return SegmentRemoval::default();
+        }
+        // The caller paces inline log retries. An independent sidecar can
+        // use one turn when due, even if the log cannot advance.
         let mut removal = SegmentRemoval::default();
+        let mut sidecar_turn = true;
+        let mut log_blocked = false;
         for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
-            if !self.retention_is_ready(up_to_offset) {
+            if self.io_active.is_retiring() {
                 break;
             }
-            let Some(job) = self.capture_segment_removal() else {
-                break;
-            };
-            let result = job.execute().await;
-            if let Some(messages) = self.accept_segment_removal(&result) {
-                removal.segments += 1;
-                removal.messages += messages;
+            if !self.inline_retention_io_pending() {
+                let (job, kind) = if sidecar_turn
+                    && self.retention_sidecars_due()
+                    && let Some(job) = self.capture_retention_sidecars()
+                {
+                    (job, InlineRetentionKind::Sidecars)
+                } else {
+                    if log_blocked
+                        || (self.maintenance.removing.is_none()
+                            && !through.is_some_and(|through| self.retention_is_ready(through)))
+                    {
+                        break;
+                    }
+                    let invalidates_transfer =
+                        self.maintenance.removing.is_none() || self.retention_trim_pending();
+                    let Some(job) = self.capture_segment_removal() else {
+                        break;
+                    };
+                    (
+                        job,
+                        InlineRetentionKind::Log {
+                            invalidates_transfer,
+                        },
+                    )
+                };
+                self.start_inline_retention_io(job, kind);
+            }
+            let sidecar_retry = self.io_active.inline_kind()
+                == Some(InlineIoKind::Retention(InlineRetentionKind::Sidecars));
+            sidecar_turn &= !sidecar_retry;
+            match self.settle_inline_retention_io().await {
+                Ok(Some(cleanup)) => {
+                    removal.segments += cleanup.segments;
+                    removal.messages += cleanup.messages;
+                    removal.invalidates_transfer |= cleanup.invalidates_transfer;
+                    if !sidecar_retry {
+                        log_blocked = self.maintenance.removing.is_some();
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    // A failed trim still retired the live front in memory.
+                    removal.invalidates_transfer = true;
+                    break;
+                }
             }
         }
-        removal.budget_spent = self.retention_is_ready(up_to_offset);
-        self.maintenance.retention = None;
+        removal.budget_spent = self.maintenance.removing.is_none()
+            && through.is_some_and(|through| self.retention_is_ready(through));
+        // Preserve the request while the bounded backlog blocks retirement.
+        // Once a retry frees a slot, even a pass with no new cutoff can resume it.
+        if self.has_sidecar_retry_room() {
+            self.maintenance.retention = None;
+        }
         self.maintenance.release_if_idle();
         removal
     }
 
-    pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
+    /// A failed unlink blocks later retirements only until its log is gone
+    /// or the bounded sidecar backlog is full.
+    pub(super) fn retention_lane_pending(&self) -> bool {
+        self.retention_log_pending() || self.retention_sidecars_due()
+    }
+
+    fn retention_log_pending(&self) -> bool {
+        self.maintenance.removing.as_ref().map_or_else(
+            || self.maintenance.retention.is_some() && self.has_sidecar_retry_room(),
+            |removal| {
+                !self.is_shutting_down() && self.consensus.tick_clock().now() >= removal.retry_at
+            },
+        )
+    }
+
+    fn has_sidecar_retry_room(&self) -> bool {
+        self.maintenance.removing_sidecars.len() < RETENTION_SIDECAR_RETRIES_MAX
+    }
+
+    fn retention_sidecars_due(&self) -> bool {
+        self.maintenance
+            .removing_sidecars
+            .front()
+            .is_some_and(|cleanup| {
+                !self.is_shutting_down() && self.consensus.tick_clock().now() >= cleanup.retry_at
+            })
+    }
+
+    pub(super) fn retention_retry_deadline(&self) -> Option<u64> {
+        self.maintenance
+            .removing
+            .as_ref()
+            .map(|removal| removal.retry_at)
+            .into_iter()
+            .chain(
+                self.maintenance
+                    .removing_sidecars
+                    .front()
+                    .map(|cleanup| cleanup.retry_at),
+            )
+            .min()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn pending_retention_start(&self) -> Option<u64> {
+        self.maintenance
+            .removing
+            .as_ref()
+            .map(|removal| removal.segment.start_offset)
+    }
+
+    pub(super) fn ready_retention_continuation(&mut self) -> Option<PartitionIoContinuation> {
+        let log_ready = self.retention_log_pending()
+            && (self.maintenance.removing.is_some()
+                || self
+                    .maintenance
+                    .retention
+                    .is_some_and(|through| self.retention_is_ready(through)));
+        // A lane may not get another slot until both deadlines have passed.
+        // Alternate when both are ready, including retries that fail again.
+        if self.retention_sidecars_due() && (!log_ready || self.maintenance.sidecars_next) {
+            return Some(PartitionIoContinuation::RetentionSidecars);
+        }
+        log_ready.then(|| self.retention_io_continuation())
+    }
+
+    fn retention_is_ready(&mut self, through: u64) -> bool {
         if self.migration_seal().is_some() || self.log.segments().len() < 2 {
             self.maintenance.retention = None;
+            return false;
+        }
+        if !self.has_sidecar_retry_room() {
             return false;
         }
         let segment = &self.log.segments()[0];
@@ -848,9 +969,92 @@ where
         true
     }
 
-    pub(super) fn capture_segment_removal(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+    pub(super) fn retention_io_continuation(&self) -> PartitionIoContinuation {
+        match &self.maintenance.removing {
+            Some(removal) if removal.trim.is_none() => PartitionIoContinuation::RetentionCleanup,
+            _ => PartitionIoContinuation::Retention,
+        }
+    }
+
+    pub(super) fn capture_retention_io(
+        &mut self,
+        continuation: PartitionIoContinuation,
+    ) -> Option<PartitionIoJob<SB>> {
+        let sidecars = continuation == PartitionIoContinuation::RetentionSidecars;
+        let job = if sidecars {
+            self.retention_sidecars_due()
+                .then(|| self.capture_retention_sidecars())
+                .flatten()
+        } else {
+            (continuation == self.retention_io_continuation())
+                .then(|| self.capture_segment_removal())
+                .flatten()
+        };
+        if job.is_some() {
+            self.maintenance.sidecars_next = !sidecars;
+            if sidecars {
+                self.maintenance.sidecars_yielding = true;
+            }
+        }
+        job.map(|job| PartitionIoJob::Retention(Box::new(job)))
+    }
+
+    fn capture_retention_sidecars(&self) -> Option<RetentionIoJob> {
+        let cleanup = self.maintenance.removing_sidecars.front()?;
+        let (paths, index_publication) = match cleanup.target {
+            SidecarCleanupTarget::Replaced(start) => {
+                let name_is_owned = self
+                    .log
+                    .segments()
+                    .binary_search_by_key(&start, |segment| segment.start_offset)
+                    .is_ok()
+                    || self
+                        .maintenance
+                        .removing
+                        .as_ref()
+                        .is_some_and(|removal| removal.segment.start_offset == start);
+                if name_is_owned {
+                    // The replacement owns this name. Consume the old retry
+                    // without submitting an unlink.
+                    (Arc::new([None, None, None]), None)
+                } else {
+                    (
+                        Arc::clone(&cleanup.paths),
+                        self.index_fetches.publishing_index(start),
+                    )
+                }
+            }
+            SidecarCleanupTarget::Retired(_) => (Arc::clone(&cleanup.paths), None),
+        };
+        Some(RetentionIoJob {
+            namespace: self.namespace(),
+            paths,
+            trim: None,
+            index_publication,
+        })
+    }
+
+    pub(super) fn capture_segment_removal(&mut self) -> Option<RetentionIoJob> {
+        if let Some(removal) = &self.maintenance.removing {
+            // Cancellation may leave the trim unaccepted. Rewriting its
+            // record at the same chain position is safe even if it reached disk.
+            let trim = removal
+                .trim
+                .and_then(|trim_point| self.segment_chain.as_ref()?.trim(trim_point));
+            return Some(RetentionIoJob {
+                namespace: self.namespace(),
+                paths: Arc::clone(&removal.paths),
+                trim,
+                index_publication: self
+                    .index_fetches
+                    .publishing_index(removal.segment.start_offset),
+            });
+        }
         if self.migration_seal().is_some() {
             self.maintenance.retention = None;
+            return None;
+        }
+        if !self.has_sidecar_retry_room() {
             return None;
         }
         let (segment, storage) = self.log.retire_front()?;
@@ -862,6 +1066,7 @@ where
         // A segment that came here remote has no `.index` in its storage, and
         // a poll may have fetched one since or be fetching it now.
         self.index_fetches.retire_through(segment.end_offset);
+        let index_publication = self.index_fetches.publishing_index(segment.start_offset);
         let indexes = indexes.or_else(|| {
             let dir = self.partition_dir.as_deref()?;
             (segment.location == SegmentLocation::Remote)
@@ -887,49 +1092,307 @@ where
         let trim = self
             .segment_chain
             .as_ref()
-            .and_then(|chain| chain.trim(trim_point))
-            .map(Box::new);
-        self.maintenance.removal_trim = trim.as_ref().map(|_| trim_point);
-        self.maintenance.removing = Some(segment);
+            .and_then(|chain| chain.trim(trim_point));
+        let paths = Arc::new([messages, indexes, anchor]);
+        self.maintenance.removing = Some(PendingSegmentRemoval {
+            segment,
+            paths: Arc::clone(&paths),
+            trim: trim.as_ref().map(|_| trim_point),
+            retry_at: 0,
+        });
         self.clear_state_transfer_offer_cache();
-        Some(crate::PartitionIoJob::RemoveSegment {
+        Some(RetentionIoJob {
             namespace: self.namespace(),
-            paths: [messages, indexes, anchor],
-            // TODO: Retain failed retention unlinks for retry and sync the
-            // partition directory before reporting cleanup complete.
-            strict: false,
+            paths,
             trim,
+            index_publication,
         })
+    }
+
+    pub(super) fn retention_trim_pending(&self) -> bool {
+        self.maintenance
+            .removing
+            .as_ref()
+            .is_some_and(|removal| removal.trim.is_some())
+    }
+
+    /// Cancellation can leave a durable trim at the chain's next write
+    /// position. Accept it before another inline writer can overwrite it.
+    pub(super) async fn settle_retention_trim(&mut self) -> Result<(), IggyError> {
+        // An inline cleanup can still own a name after its caller is
+        // cancelled. Await it before a writer can plant a new segment.
+        let _: Option<SegmentRemoval> = self.settle_inline_retention_io().await?;
+        if self.io_active.is_retiring() {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        if self.retention_trim_pending() {
+            let job = self
+                .capture_segment_removal()
+                .ok_or(IggyError::CannotDeleteFile)?;
+            self.start_inline_retention_io(
+                job,
+                InlineRetentionKind::Log {
+                    invalidates_transfer: true,
+                },
+            );
+            let _: Option<SegmentRemoval> = self.settle_inline_retention_io().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inline_retention_io_pending(&self) -> bool {
+        matches!(
+            self.io_active.inline_kind(),
+            Some(InlineIoKind::Retention(_))
+        )
+    }
+
+    fn start_inline_retention_io(&self, job: RetentionIoJob, kind: InlineRetentionKind) {
+        self.io_active.start_inline(
+            InlineIoKind::Retention(kind),
+            Box::pin(async move { PartitionIoResult::Retention(job.execute().await) }),
+        );
+    }
+
+    pub(crate) async fn settle_inline_retention_io(
+        &mut self,
+    ) -> Result<Option<SegmentRemoval>, IggyError> {
+        let Some(InlineIoKind::Retention(kind)) = self.io_active.inline_kind() else {
+            return Ok(None);
+        };
+        let Some(result) = self.io_active.settle_inline().await else {
+            return Ok(None);
+        };
+        if self.io_active.is_retiring() {
+            return Ok(None);
+        }
+        let PartitionIoResult::Retention(result) = result else {
+            unreachable!("a retention job returns its trim and cleanup result");
+        };
+        let outcome = match kind {
+            InlineRetentionKind::Log {
+                invalidates_transfer,
+            } => self.accept_segment_removal(result).map(|messages| {
+                Some(SegmentRemoval {
+                    segments: u64::from(messages.is_some()),
+                    messages: messages.unwrap_or_default(),
+                    invalidates_transfer,
+                    budget_spent: false,
+                })
+            }),
+            InlineRetentionKind::Sidecars => {
+                self.accept_retention_sidecars(result).map(|messages| {
+                    messages.map(|messages| SegmentRemoval {
+                        segments: 1,
+                        messages,
+                        ..SegmentRemoval::default()
+                    })
+                })
+            }
+        };
+        self.maintenance.release_if_idle();
+        outcome
     }
 
     pub(super) fn accept_segment_removal(
         &mut self,
-        result: &crate::PartitionIoResult,
-    ) -> Option<u64> {
-        let trim_point = self.maintenance.removal_trim.take();
-        if !matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(()))) {
-            return None;
+        result: RetentionIoResult,
+    ) -> Result<Option<u64>, IggyError> {
+        if matches!(result, RetentionIoResult::TrimFailed) {
+            // The live front is already retired but boot cannot trust the
+            // trim. This is not a retryable unlink of an already trimmed file.
+            self.fence_flush_failure();
+            return Err(IggyError::CannotWriteToFile);
         }
-        let segment = self.maintenance.removing.take()?;
-        if let (Some(trim_point), Some(chain)) = (trim_point, self.segment_chain.as_mut()) {
+        let recorded_trim = self.chain_trim_point();
+        let mut removal = self
+            .maintenance
+            .removing
+            .take()
+            .ok_or(IggyError::CannotDeleteFile)?;
+        if let (Some(trim_point), Some(chain)) = (removal.trim.take(), self.segment_chain.as_mut())
+            && recorded_trim.is_none_or(|recorded| recorded < trim_point)
+        {
             let _: Vec<u64> =
                 chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
         }
-        if self.holds_a_local_copy(&segment) {
-            self.evict_local_copy(&segment);
-            return Some(0);
+        // Recovery may already have the trim. Start the grace period on
+        // the first accepted cleanup even when no chain append was needed.
+        let segment = &removal.segment;
+        if removal.retry_at == 0 && !self.holds_a_local_copy(segment) {
+            self.retire_segment_objects(
+                segment.start_offset,
+                segment.end_offset,
+                IggyTimestamp::now(),
+            );
         }
-        let (messages, shortfall) = settle_cleaned_segment(&self.stats, &segment);
+        let next_retry = || {
+            self.consensus
+                .tick_clock()
+                .now()
+                .saturating_add(RETENTION_RETRY_TICKS)
+        };
+        if matches!(result, RetentionIoResult::LogPending) {
+            removal.retry_at = next_retry();
+            self.maintenance.removing = Some(removal);
+            return Ok(None);
+        }
+        if matches!(result, RetentionIoResult::SidecarsPending) {
+            let retry_at = next_retry();
+            let mut paths = removal.paths;
+            if paths[0].is_some() {
+                Arc::make_mut(&mut paths)[0] = None;
+            }
+            self.queue_sidecar_cleanup(PendingSidecarCleanup {
+                target: SidecarCleanupTarget::Retired(removal.segment),
+                paths,
+                retry_at,
+            });
+            return Ok(None);
+        }
+        Ok(Some(self.settle_retention_cleanup(segment)))
+    }
+
+    fn queue_sidecar_cleanup(&mut self, cleanup: PendingSidecarCleanup) {
+        debug_assert!(self.has_sidecar_retry_room());
+        self.maintenance.removing_sidecars.push_back(cleanup);
+    }
+
+    fn settle_retention_cleanup(&mut self, segment: &Segment) -> u64 {
+        if self.holds_a_local_copy(segment) {
+            self.evict_local_copy(segment);
+            return 0;
+        }
+        let (messages, shortfall) = settle_cleaned_segment(&self.stats, segment);
         shortfall.report(
             self.namespace(),
             Some((segment.start_offset, segment.end_offset)),
         );
-        self.retire_segment_objects(
-            segment.start_offset,
-            segment.end_offset,
-            IggyTimestamp::now(),
-        );
-        Some(messages)
+        messages
+    }
+
+    pub(super) fn accept_retention_sidecars(
+        &mut self,
+        result: RetentionIoResult,
+    ) -> Result<Option<u64>, IggyError> {
+        let retry = match result {
+            RetentionIoResult::SidecarsPending => true,
+            RetentionIoResult::Cleaned => false,
+            RetentionIoResult::LogPending | RetentionIoResult::TrimFailed => {
+                return Err(IggyError::CannotDeleteFile);
+            }
+        };
+        let mut cleanup = self
+            .maintenance
+            .removing_sidecars
+            .pop_front()
+            .ok_or(IggyError::CannotDeleteFile)?;
+        if retry {
+            cleanup.retry_at = self
+                .consensus
+                .tick_clock()
+                .now()
+                .saturating_add(RETENTION_RETRY_TICKS);
+            self.queue_sidecar_cleanup(cleanup);
+            return Ok(None);
+        }
+        match cleanup.target {
+            SidecarCleanupTarget::Retired(segment) => {
+                Ok(Some(self.settle_retention_cleanup(&segment)))
+            }
+            SidecarCleanupTarget::Replaced(_) => Ok(None),
+        }
+    }
+
+    /// The destructive install must unlink outstanding logs before swapping
+    /// files. It sweeps sidecars too, but disjoint names can survive a failed
+    /// unlink. Retain those retries without carrying old segment counts over.
+    pub(crate) fn take_over_retention_cleanup(&mut self) {
+        debug_assert!(!self.inline_retention_io_pending());
+        if let Some(removal) = self.maintenance.removing.take() {
+            let mut paths = removal.paths;
+            if let Some(log) = paths[0].as_deref() {
+                self.maintenance.install_removals.push_back(Arc::from(log));
+                Arc::make_mut(&mut paths)[0] = None;
+            }
+            if paths[1..].iter().any(Option::is_some) {
+                self.queue_sidecar_cleanup(PendingSidecarCleanup {
+                    target: SidecarCleanupTarget::Replaced(removal.segment.start_offset),
+                    paths,
+                    retry_at: removal.retry_at,
+                });
+            }
+        }
+        if let Some(pending) = self.maintenance.0.as_deref_mut() {
+            for cleanup in &mut pending.removing_sidecars {
+                if let SidecarCleanupTarget::Retired(segment) = &cleanup.target {
+                    cleanup.target = SidecarCleanupTarget::Replaced(segment.start_offset);
+                }
+            }
+        }
+    }
+
+    pub(crate) const fn install_sidecar_sweep_charge() -> usize {
+        RETENTION_SIDECAR_RETRIES_MAX * size_of::<(u64, bool)>()
+    }
+
+    pub(crate) fn install_sidecar_sweep(&self) -> InstallSidecarSweep {
+        InstallSidecarSweep::new(
+            self.maintenance
+                .removing_sidecars
+                .iter()
+                .filter_map(|cleanup| match cleanup.target {
+                    SidecarCleanupTarget::Retired(_) => None,
+                    SidecarCleanupTarget::Replaced(start) => Some(start),
+                }),
+        )
+    }
+
+    pub(crate) fn accept_install_sidecar_sweep(&mut self, swept: &InstallSidecarSweep) {
+        let Some(pending) = self.maintenance.0.as_deref_mut() else {
+            return;
+        };
+        pending
+            .removing_sidecars
+            .retain(|cleanup| match cleanup.target {
+                SidecarCleanupTarget::Retired(_) => true,
+                SidecarCleanupTarget::Replaced(start) => swept.needs_retry(start),
+            });
+    }
+
+    pub(crate) fn has_install_removals(&self) -> bool {
+        !self.maintenance.install_removals.is_empty()
+    }
+
+    pub(crate) fn capture_install_log_removal(&mut self) -> Result<Option<Arc<str>>, IggyError> {
+        if self.maintenance.install_removals.is_empty() && !self.queue_live_install_removal() {
+            return Err(IggyError::CannotDeleteFile);
+        }
+        Ok(self.maintenance.install_removals.front().cloned())
+    }
+
+    pub(crate) fn queue_live_install_removal(&mut self) -> bool {
+        let Some((_, storage)) = self.log.retire_front() else {
+            return false;
+        };
+        // Keep the old log until its unlink is accepted. Sidecars belong to
+        // the sweep, which runs before the install can reuse their names.
+        if let Some(reader) = storage.messages_reader {
+            self.maintenance
+                .install_removals
+                .push_back(Arc::from(reader.path()));
+        }
+        true
+    }
+
+    pub(crate) fn accept_install_log_unlink(&mut self) {
+        let _: Option<_> = self.maintenance.install_removals.pop_front();
+        self.maintenance.release_if_idle();
+    }
+
+    pub(crate) fn clear_install_removals(&mut self) {
+        self.maintenance.install_removals.clear();
+        self.maintenance.release_if_idle();
     }
 
     /// Whether `segment` is only a local copy of messages the long-term log
@@ -958,11 +1421,25 @@ where
             Some((segment.start_offset, segment.end_offset)),
         );
         let copies = self.evicted_copies.get_or_insert_with(Box::default);
-        copies.0.push_back(EvictedCopy {
+        // A cleanup retry can finish after a later copy. The trim walks this
+        // queue from the oldest offset.
+        let copy = EvictedCopy {
             end_offset: segment.end_offset,
             messages: segment.end_offset - segment.start_offset + 1,
             bytes: segment.size.as_bytes_u64(),
-        });
+        };
+        if copies
+            .0
+            .back()
+            .is_none_or(|last| last.end_offset < copy.end_offset)
+        {
+            copies.0.push_back(copy);
+        } else {
+            let position = copies
+                .0
+                .partition_point(|existing| existing.end_offset < copy.end_offset);
+            copies.0.insert(position, copy);
+        }
     }
 
     /// Take the messages and bytes of the local copies that end at or below
@@ -1044,16 +1521,14 @@ where
         floor: u64,
         envelope: LocalEnvelope,
     ) -> SegmentEviction {
-        let Some(through) = self.eviction_end(now, floor, envelope) else {
+        let Some(through) = self.queue_eviction(now, floor, envelope) else {
             return SegmentEviction::default();
         };
-        self.maintenance.eviction = Some(
-            self.maintenance
-                .eviction
-                .map_or(through, |previous| previous.max(through)),
-        );
         if self.has_io_dispatcher() || self.history_is_busy() {
             self.notify_io();
+            return SegmentEviction::default();
+        }
+        if self.settle_retention_trim().await.is_err() {
             return SegmentEviction::default();
         }
         let mut eviction = SegmentEviction::default();
@@ -1075,14 +1550,24 @@ where
         eviction
     }
 
-    /// The end offset of the last segment the pass may evict, judged by the
-    /// rules that do not move while it runs.
-    pub(super) fn eviction_end(
-        &self,
+    /// Replace the queued cutoff: a wider envelope may now keep previously eligible logs.
+    pub(super) fn queue_eviction(
+        &mut self,
         now: IggyTimestamp,
         floor: u64,
         envelope: LocalEnvelope,
     ) -> Option<u64> {
+        let through = self.eviction_end(now, floor, envelope);
+        if self.maintenance.eviction != through {
+            self.maintenance.eviction = through;
+            self.maintenance.release_if_idle();
+        }
+        through
+    }
+
+    /// The end offset of the last segment the pass may evict, judged by the
+    /// rules that do not move while it runs.
+    fn eviction_end(&self, now: IggyTimestamp, floor: u64, envelope: LocalEnvelope) -> Option<u64> {
         let chain = self.segment_chain.as_ref()?;
         let sealed = self.log.segments().split_last()?.1;
         let mut local: u64 = sealed

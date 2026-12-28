@@ -44,7 +44,7 @@ pub const RETENTION_START_DRAINS: usize = 8;
 /// drains commit them. Every voter reports each partition it trimmed in the
 /// same cleaner pass, more at once than the metadata pipeline holds.
 #[derive(Debug, Default)]
-pub struct RetentionStartQueue {
+pub(crate) struct RetentionStartQueue {
     pending: BTreeMap<(u64, u64, u8), ReportClusterTransitionRequest>,
     drains: usize,
 }
