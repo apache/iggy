@@ -1559,12 +1559,12 @@ class AsyncIggyTcpClientEndpointFailoverTest {
         // A BindSession waits for this before its reply, which follows rejectBindings as it is then.
         volatile CompletableFuture<Void> bindingHold = CompletableFuture.completedFuture(null);
         final AtomicInteger bindings = new AtomicInteger();
+        final AtomicInteger dials = new AtomicInteger();
         private final ServerSocket server;
         private final List<Socket> accepted = new CopyOnWriteArrayList<>();
         private volatile boolean killed;
         private volatile boolean down;
         private volatile boolean silent;
-        private final AtomicInteger dials = new AtomicInteger();
 
         private MockNode(ServerSocket server) {
             this.server = server;
