@@ -762,14 +762,20 @@ async fn given_a_target_backed_off_after_its_probe_when_it_answers_ready_should_
 #[compio::test]
 async fn given_a_target_that_turned_unfit_since_the_last_tick_when_its_probe_answers_ready_should_not_grant()
  {
-    for case in ["fit", "not ready", "answer too old", "lost a primary"] {
+    for case in [
+        "fit",
+        "not ready",
+        "answer too old",
+        "lost a primary",
+        "draining",
+    ] {
         let (shard, _inbox) = owner();
         let reply = arm(&shard, MovePhase::Probe);
         let now = shard.bus.monotonic_now();
         {
             let mut state = shard.primary_rebalance.borrow_mut();
             match case {
-                "fit" => {}
+                "fit" | "draining" => {}
                 "not ready" => {
                     let peer = &mut state.peers[usize::from(TARGET)];
                     peer.nonce = Some(NONCE);
@@ -786,6 +792,14 @@ async fn given_a_target_that_turned_unfit_since_the_last_tick_when_its_probe_ans
                 }),
                 _ => unreachable!(),
             }
+        }
+        if case == "draining" {
+            shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .seed_maintenance(TARGET, 0b111, 100);
         }
         if case == "not ready" {
             let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
@@ -839,7 +853,7 @@ async fn given_a_planned_view_that_an_election_ended_when_the_target_answers_rea
 #[compio::test]
 async fn given_the_coordinator_as_target_when_it_turned_unfit_since_the_last_tick_should_not_grant()
 {
-    for case in ["fit", "overloaded", "lost a primary"] {
+    for case in ["fit", "overloaded", "lost a primary", "draining"] {
         let (shard, _inbox) = owner();
         let mut reply = arm(&shard, MovePhase::Probe);
         let namespace = IggyNamespace::from_raw(reply.namespace);
@@ -857,6 +871,12 @@ async fn given_the_coordinator_as_target_when_it_turned_unfit_since_the_last_tic
             "fit" => {}
             "overloaded" => set_overloaded(&shard, true),
             "lost a primary" => shard.note_primary_lost(namespace, PARTITION_VIEW),
+            "draining" => shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .seed_maintenance(0, 0b111, 100),
             _ => unreachable!(),
         }
 

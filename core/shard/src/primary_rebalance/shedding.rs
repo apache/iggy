@@ -70,9 +70,14 @@ impl ForcedHandoffs {
     }
 
     /// Whether the lapse that began at `lapse` still allows a handoff of
-    /// `namespace` to a member that declines it.
-    fn allows(&self, lapse: Instant, namespace: IggyNamespace) -> bool {
-        self.lapse != Some(lapse) || !self.partitions.contains_key(&namespace)
+    /// incarnation `created_revision` of `namespace` to a member that declines
+    /// it.
+    fn allows(&self, lapse: Instant, namespace: IggyNamespace, created_revision: u64) -> bool {
+        self.lapse != Some(lapse)
+            || self
+                .partitions
+                .get(&namespace)
+                .is_none_or(|recorded| recorded.created_revision != created_revision)
     }
 
     /// Note that the lapse that began at `lapse` asked for `request`, the
@@ -191,14 +196,20 @@ where
                     let handed_off = mem::take(handed_off);
                     *handoff = PrimaryHandoff::Off;
                     let partitions = self.plane.partitions();
+                    let mut forced = self.forced_handoffs.borrow_mut();
                     let cancelled = handed_off
                         .iter()
                         .filter(|(namespace, request)| {
-                            partitions
-                                .get_mut_by_ns(namespace)
-                                .is_some_and(|partition| {
-                                    partition.cancel_primary_transfer_of(request)
-                                })
+                            let cancelled =
+                                partitions
+                                    .get_mut_by_ns(namespace)
+                                    .is_some_and(|partition| {
+                                        partition.cancel_primary_transfer_of(request)
+                                    });
+                            if cancelled {
+                                forced.release(*namespace, request);
+                            }
+                            cancelled
                         })
                         .count();
                     tracing::info!(
@@ -235,11 +246,11 @@ where
         *handoff = PrimaryHandoff::Walking {
             shedding: true,
             answers_due_at: self.heartbeat_answers_due_at(&led),
+            answers: self.seeded_heartbeat_answers(&led),
             remaining: led.into(),
             handed_off: Vec::new(),
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
-            answers: HeartbeatAnswers::default(),
             moves_wait_until: now + SHED_GRANT_TIMEOUT,
         };
     }
@@ -322,7 +333,9 @@ where
         let tick = partitions.tick_clock().now();
         let waiting_for_answers = tick < *answers_due_at;
         let draining = self.draining_nodes();
-        let (grant_timeout, origin) = self.handoff_grant(*shedding);
+        let Some((grant_timeout, origin)) = self.handoff_grant(*shedding) else {
+            return;
+        };
         let lapsed_since = self
             .partition_admission_lapse()
             .filter(|_| origin == PrimaryTransferOrigin::AdmissionLapse);
@@ -353,6 +366,7 @@ where
                 // acknowledges the commits, but a deadline bounds that wait so a
                 // stalled move or quorum cannot keep the node from shutting down.
                 if !partition.sealed_source_left_out() && now < *moves_wait_until {
+                    answers.defer(namespace, HeartbeatTerm::from(partition.consensus()), tick);
                     remaining.push_front(namespace);
                 }
                 continue;
@@ -378,21 +392,16 @@ where
                 remaining.push_front(namespace);
                 continue;
             }
-            // An overloaded primary can still commit with fewer voters than an
-            // election needs. Only the target must take the partition.
-            let quorum = !*shedding
-                || (candidates & answers.voters(namespace)).count_ones() as usize + 1
-                    >= consensus.quorum_view_change();
-            let taken = quorum
-                .then(|| least_given(consensus, eligible & takers, given))
-                .flatten();
-            // Without the voters of a view change, the forced handoff would
-            // stop the writes of the partition until they return, also after
-            // the credit did.
-            let forced = lapsed_since.filter(|_| quorum && taken.is_none());
-            let Some(target) = taken.or_else(|| {
-                self.forced_handoff_target(namespace, consensus, answers, eligible, given, forced?)
-            }) else {
+            let Some((target, forced)) = self.choose_handoff_target(
+                namespace,
+                partition,
+                answers,
+                candidates,
+                eligible,
+                given,
+                *shedding,
+                lapsed_since,
+            ) else {
                 continue;
             };
             let request = PreparedPrimaryTransfer {
@@ -422,6 +431,41 @@ where
         *handoff = self.ended_primary_handoff(*shedding, requested, now);
     }
 
+    /// Choose the target for `namespace`, together with the lapse timestamp
+    /// when the handoff goes to a member that declined it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one slice of the pass state that picks a target"
+    )]
+    fn choose_handoff_target(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        answers: &HeartbeatAnswers,
+        candidates: u32,
+        eligible: u32,
+        given: &[u32; HANDOFF_NODES],
+        shedding: bool,
+        lapsed_since: Option<Instant>,
+    ) -> Option<(u8, Option<Instant>)> {
+        let consensus = partition.consensus();
+        // An overloaded primary can still commit with fewer voters than an
+        // election needs. Only the target must take the partition.
+        let quorum = !shedding
+            || (candidates & answers.voters(namespace)).count_ones() as usize + 1
+                >= consensus.quorum_view_change();
+        if !quorum {
+            return None;
+        }
+        if let Some(target) = least_given(consensus, eligible & answers.takers(namespace), given) {
+            return Some((target, None));
+        }
+        let lapse = lapsed_since?;
+        let target =
+            self.forced_handoff_target(namespace, partition, answers, eligible, given, lapse)?;
+        Some((target, Some(lapse)))
+    }
+
     /// The member that gets `namespace` from a node whose credit stayed out
     /// since `lapse` when no member takes it: of the `eligible` members that
     /// `consensus` confirms in sync, the one that took the fewest partitions
@@ -434,20 +478,29 @@ where
     fn forced_handoff_target(
         &self,
         namespace: IggyNamespace,
-        consensus: &VsrConsensus<B>,
+        partition: &IggyPartition<B, SB>,
         answers: &HeartbeatAnswers,
         eligible: u32,
         given: &[u32; HANDOFF_NODES],
         lapse: Instant,
     ) -> Option<u8> {
-        if !self.forced_handoffs.borrow().allows(lapse, namespace) {
+        if !self
+            .forced_handoffs
+            .borrow()
+            .allows(lapse, namespace, partition.created_revision())
+        {
             return None;
         }
-        // A copy that cannot vote, for example one that misses commits,
-        // cannot lead the partition either.
-        let unavailable = answers.answered(namespace) & !answers.voters(namespace);
+        let consensus = partition.consensus();
+        // Only a member that answered this pass with a voting copy can take
+        // the partition; a silent peer still sits in `confirmed` until the
+        // quorum window expires.
         let confirmed = consensus.confirmed_in_sync_nodes(consensus::MEMBER_LAG_MAX)?;
-        least_given(consensus, eligible & confirmed & !unavailable, given)
+        least_given(
+            consensus,
+            eligible & confirmed & answers.voters(namespace),
+            given,
+        )
     }
 
     /// Note `request`, the handoff of `namespace` that started, when the
@@ -496,19 +549,20 @@ where
     }
 
     /// The grant timeout and the origin of the handoffs that the pass asks
-    /// for, which runs `shedding` or for a node that leaves. A credit that
-    /// stayed out names the handoffs of an overloaded node too: the node
+    /// for, which runs `shedding` or for a node that leaves. `None` when a
+    /// shedding node recovered since `tick_primary_shedding` ran. A credit
+    /// that stayed out names the handoffs of an overloaded node too: the node
     /// serves no request to the partitions, so only such a handoff goes to a
     /// member that declines it.
-    fn handoff_grant(&self, shedding: bool) -> (Duration, PrimaryTransferOrigin) {
+    fn handoff_grant(&self, shedding: bool) -> Option<(Duration, PrimaryTransferOrigin)> {
         if !shedding {
-            (GRANT_TIMEOUT, PrimaryTransferOrigin::Shutdown)
-        } else if self.node_overloaded()
-            && !self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER)
-        {
-            (SHED_GRANT_TIMEOUT, PrimaryTransferOrigin::Overload)
+            Some((GRANT_TIMEOUT, PrimaryTransferOrigin::Shutdown))
+        } else if self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER) {
+            Some((SHED_GRANT_TIMEOUT, PrimaryTransferOrigin::AdmissionLapse))
+        } else if self.node_overloaded() {
+            Some((SHED_GRANT_TIMEOUT, PrimaryTransferOrigin::Overload))
         } else {
-            (SHED_GRANT_TIMEOUT, PrimaryTransferOrigin::AdmissionLapse)
+            None
         }
     }
 
@@ -526,10 +580,10 @@ where
         now: Instant,
     ) -> HandoffWait {
         let partitions = self.plane.partitions();
-        let Some(partition) = partitions
-            .peek_by_ns(&namespace)
-            .filter(|_| now < request.expires_at + GRANT_TIMEOUT)
-        else {
+        let Some(partition) = partitions.peek_by_ns(&namespace).filter(|partition| {
+            partition.created_revision() == request.created_revision
+                && now < request.expires_at + GRANT_TIMEOUT
+        }) else {
             return HandoffWait::Ends;
         };
         let consensus = partition.consensus();
@@ -594,6 +648,7 @@ where
         let consensus = partition.consensus();
         if !consensus.is_primary()
             || consensus.status() != Status::Normal
+            || request.created_revision != partition.created_revision()
             || request.expected_view != consensus.view()
             || request.configuration_epoch != consensus.configuration_epoch()
         {

@@ -63,6 +63,7 @@ pub struct AppliedFrontier {
     store_claimed_by_another: AtomicBool,
     origin_recovery_pending: AtomicBool,
     store_mutations: AtomicU64,
+    applied_settled_primary_hint: AtomicBool,
 }
 
 const STORE_MUTATIONS_FENCED: u64 = 1 << 63;
@@ -147,6 +148,7 @@ impl AppliedFrontier {
             store_claimed_by_another: AtomicBool::new(false),
             origin_recovery_pending: AtomicBool::new(false),
             store_mutations: AtomicU64::new(0),
+            applied_settled_primary_hint: AtomicBool::new(false),
         }
     }
 
@@ -277,6 +279,21 @@ impl AppliedFrontier {
     #[must_use]
     pub fn origin_recovery_pending(&self) -> bool {
         self.origin_recovery_pending.load(Ordering::Acquire)
+    }
+
+    /// Record shard 0's current `is_applied_settled_primary` answer so peer
+    /// shards can reject non-primary logins locally without messaging shard 0.
+    pub fn set_applied_settled_primary_hint(&self, primary: bool) {
+        self.applied_settled_primary_hint
+            .store(primary, Ordering::Release);
+    }
+
+    /// Fast-path hint published by shard 0. `false` lets peer shards reject
+    /// non-primary logins locally; `true` still confirms authoritatively on
+    /// shard 0.
+    #[must_use]
+    pub fn applied_settled_primary_hint(&self) -> bool {
+        self.applied_settled_primary_hint.load(Ordering::Acquire)
     }
 
     /// Arm admission for a multi-node process. `epoch` must use the bus clock;
@@ -509,18 +526,19 @@ impl AppliedFrontier {
     /// ran out, in nanoseconds. `None` while the storage is unverified and no
     /// credit came since.
     fn partition_freshness_ran_out_ns(&self, freshness: &PartitionFreshness) -> Option<u64> {
+        if !self.storage_verified() {
+            return None;
+        }
         let until = freshness.until_ns.load(Ordering::Acquire);
         if until != 0 {
             Some(until)
-        } else if self.storage_verified() {
+        } else {
             Some(
                 freshness
                     .awaited_since_ns
                     .load(Ordering::Acquire)
                     .saturating_add(duration_ns(freshness.window)),
             )
-        } else {
-            None
         }
     }
 }
@@ -989,6 +1007,36 @@ mod tests {
             "the next credit opens the closed admission again"
         );
         assert!(frontier.partition_requests_allowed(now));
+    }
+
+    #[test]
+    fn given_credited_frontier_when_storage_becomes_unverified_should_report_no_lapse() {
+        let epoch = Instant::now();
+        let frontier =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        assert!(frontier.credit_partition_freshness(epoch, Duration::ZERO));
+        let past_expiry = epoch + Duration::from_secs(10);
+        assert!(
+            frontier
+                .partition_freshness_lapsed_for(past_expiry)
+                .is_some()
+        );
+
+        frontier.begin_storage_verification();
+        assert_eq!(frontier.partition_freshness_lapsed_for(past_expiry), None);
+        assert_eq!(frontier.partition_freshness_ran_out_at(past_expiry), None);
+    }
+
+    #[test]
+    fn given_new_frontier_when_toggling_applied_settled_primary_hint_should_reflect_latest_value() {
+        let frontier = AppliedFrontier::default();
+        assert!(!frontier.applied_settled_primary_hint());
+
+        frontier.set_applied_settled_primary_hint(true);
+        assert!(frontier.applied_settled_primary_hint());
+
+        frontier.set_applied_settled_primary_hint(false);
+        assert!(!frontier.applied_settled_primary_hint());
     }
 
     /// Stands in for a woken reader: waking takes the frontier's waiter lock,

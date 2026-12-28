@@ -324,8 +324,8 @@ ui:
     port: 3050
   # -- Number of UI replicas
   replicaCount: 1
-  # -- Extra environment variables for UI container
-  env: {}
+  # -- Extra environment variables for UI container, a list of `name` and `value` like `server.env`
+  env: []
   image:
     # -- UI image repository
     repository: apache/iggy-web-ui

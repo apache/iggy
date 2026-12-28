@@ -488,8 +488,8 @@ pub struct ClusterCoordinatorConfig {
     /// partition that no backup accepts, the node attempts a handoff to one
     /// that declines it, once per partition while the credit stays out, which
     /// bounds the churn when every node loses its credit. The attempt starts
-    /// only when the backups that answered form a view-change quorum with the
-    /// node. Keep `skip_shard_zero_for_replicas` on with it, or a replica link
+    /// only when the backups with a healthy copy that answered form a
+    /// view-change quorum with the node. Keep `skip_shard_zero_for_replicas` on with it, or a replica link
     /// can still sit on shard 0. With two shards every partition lands on
     /// shard 1. A node with one shard refuses to start with this on, because no
     /// shard would own a partition. Placement is recomputed at every boot and

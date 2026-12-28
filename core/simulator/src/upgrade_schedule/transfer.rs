@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod evicted_abort;
+
 use super::journal_store::{CrashableDisk, StoreFault};
 use super::{
     COPIES, Cluster, NODES, Patience, SETTLE_STEPS, STREAM, TOPIC, Topology, Violation, isolate,
@@ -47,15 +49,16 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL};
 use metadata::stm::migration::{
-    AttestingNode, ExportPhase, FrozenGroup, FrozenMetadata, ImportPhase, MIGRATION_HISTORY,
-    MigrationDecision, MigrationOperation, MigrationRequest,
+    AttestingNode, ExportPhase, FrozenGroup, FrozenMetadata, ImportPhase, MigrationDecision,
+    MigrationOperation, MigrationRequest,
 };
 use partitions::migration_import::{
     ImportFenceTarget, ImportedMessage, StoredOffsets, imported_messages,
 };
-use partitions::{PollingArgs, PollingConsumer};
+use partitions::{IggyPartition, PollingArgs, PollingConsumer};
 use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
+use shard::transfer_history::TransferCounts;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -149,97 +152,6 @@ fn given_independent_clusters_when_abort_wins_should_reject_a_delayed_grant() {
         2
     );
     world.assert_authority(true, false);
-}
-
-#[test]
-fn given_an_evicted_abort_when_rebuilding_a_backup_should_repair_without_state_transfer() {
-    let mut world = Transfer::new(0x5EED_0963);
-    world.copy();
-    world.seal();
-    world.prepare();
-    world.decide(Winner::Abort);
-    let namespace = world.namespace;
-    let source = &mut world.source;
-    let operation = source.operation(world.export);
-    let (&key, group) = operation
-        .export()
-        .expect("export")
-        .groups
-        .first_key_value()
-        .expect("group");
-    let seal = group.seal.expect("seal");
-    let unseal_op = group.unsealed_op.expect("unseal");
-    let verifier = MigrationOpening::verification_key(&OPENING_SEED).expect("verifier");
-    let mut last = world.export;
-    for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
-        last = source.begin_transfer(&WireClusterAction::BeginMigration {
-            verifier: Some(verifier.into()),
-            migration_id: MIGRATION + u128::from(generation),
-            generation,
-            target_cluster: operation.peer_cluster,
-        });
-        let request = source.request_id();
-        source
-            .manage(
-                request,
-                &WireClusterAction::DecideMigration {
-                    proof: None,
-                    operation_id: last,
-                    decision: WireMigrationDecision::Abort,
-                },
-                "abort",
-            )
-            .expect("later abort");
-        source.await_export(last, ExportPhase::Aborted);
-    }
-    let primary = live_partition_primary(&source.sim, namespace).expect("primary");
-    let backup = (primary + 1) % NODES;
-    let index = usize::from(backup);
-    assert!(
-        step_until(&mut source.sim, SETTLE_STEPS, |sim| {
-            sim.replicas[index].shards[0]
-                .plane
-                .metadata()
-                .mux_stm
-                .streams()
-                .read(|state| {
-                    let migration = &state.cluster.migration;
-                    migration.operation(world.export).is_none()
-                        && !migration.issued_seal(world.export, key)
-                        && !migration.issued_unseal(world.export, key)
-                })
-        }),
-        "all participants acknowledged the evicted abort"
-    );
-    source.sim.replica_crash(backup);
-    source
-        .sim
-        .replica_restart_losing_partitions(backup, &[namespace]);
-    let mut repairing = false;
-    for _ in 0..SETTLE_STEPS {
-        source.sim.step();
-        let shard = source.sim.replicas[index].partition_shard(namespace);
-        let Some(partition) = shard.plane.partitions().get_by_ns(&namespace) else {
-            continue;
-        };
-        assert!(
-            partition.transfer().is_none(),
-            "repair escalated to a transfer"
-        );
-        repairing |= partition.repair().is_some();
-        if partition
-            .migration_unsealed()
-            .is_some_and(|record| record.operation_id == last)
-        {
-            assert!(repairing);
-            let journal = &partition.log.journal().inner;
-            assert!(journal.repair_entry(seal.op).is_some());
-            assert!(journal.repair_entry(unseal_op).is_some());
-            assert!(partition.migration_seal().is_none());
-            return;
-        }
-    }
-    panic!("backup did not repair the aborted export");
 }
 
 #[test]
@@ -1387,11 +1299,11 @@ impl Transfer {
             "expected the restarted source to refuse a sealed partition write, got {result:?}"
         );
         self.source.sim.replica_crash(0);
-        self.source.sim.replica_restart_losing_unsynced_messages(0);
+        self.source.sim.replica_restart(0);
         self.source
             .await_rejoined(0)
             .expect("source restarted after power loss");
-        super::assert_no_persisted_shortfalls(&self.source);
+        self.source.assert_all_committed_disks();
         self.assert_authority(false, true);
         assert!(
             self.target
@@ -2547,21 +2459,46 @@ fn stopped_empty_import() -> (Transfer, StoredOffsets) {
 fn given_a_fenced_import_when_the_disks_are_empty_should_detect_every_missing_wal() {
     let (mut world, _) = stopped_empty_import();
     for node in 0..NODES {
-        world.target.sim.replicas[usize::from(node)].partition_storage =
-            crate::storage::SimStorage::default();
         world
             .target
             .sim
-            .replica_restart_losing_unsynced_messages(node);
+            .replica_restart_losing_partitions(node, &[world.namespace]);
     }
+    let namespace = world.namespace;
     assert!(
         step_until(&mut world.target.sim, SETTLE_STEPS, |sim| {
-            sim.replicas
-                .iter()
-                .all(|replica| replica.persisted_wal_shortfalls.get() == 1)
+            sim.replicas.iter().all(|replica| {
+                replica
+                    .partition_shard(namespace)
+                    .plane
+                    .partitions()
+                    .peek_by_ns(&namespace)
+                    .is_some_and(IggyPartition::requires_state_transfer)
+            })
         }),
-        "every voter lost the WAL covering its import"
+        "every voter must fence the missing import"
     );
+    for _ in 0..super::REPLY_STEPS {
+        world.target.sim.step();
+    }
+    for node in 0..NODES {
+        let shard = world.target.sim.replicas[usize::from(node)].partition_shard(namespace);
+        let partition = shard
+            .plane
+            .partitions()
+            .peek_by_ns(&namespace)
+            .expect("fenced copy");
+        assert!(partition.requires_state_transfer());
+        assert_eq!(
+            world
+                .target
+                .sim
+                .transfer_history
+                .partition_counts(namespace, node),
+            TransferCounts::default()
+        );
+    }
+    world.assert_authority(false, false);
 }
 
 #[test]
@@ -2569,17 +2506,13 @@ fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_e
  {
     let (mut world, offsets) = stopped_empty_import();
     for node in 0..NODES {
-        world
-            .target
-            .sim
-            .replica_restart_losing_unsynced_messages(node);
+        world.target.sim.replica_restart(node);
         world.check_exclusive_authority();
     }
     world
         .target
         .await_caught_up(&[], SETTLE_STEPS)
         .expect("target recovers");
-    super::assert_no_persisted_shortfalls(&world.target);
     world.assert_authority(false, false);
     world.assert_fences(41, 41);
     for node in 0..NODES {

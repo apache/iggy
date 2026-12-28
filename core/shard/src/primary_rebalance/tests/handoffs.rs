@@ -853,6 +853,59 @@ fn given_a_move_that_ends_after_the_answer_wait_when_the_node_leaves_should_wait
     assert!(transfer_pending());
 }
 
+/// A shutdown partition held by a drain past the initial wait without having
+/// sent any heartbeat yet must still wait for replies once the drain clears,
+/// whether the configuration epoch changed or stayed the same.
+#[test]
+fn given_a_shutdown_partition_held_past_initial_wait_with_no_heartbeat_when_it_clears_should_wait_for_answers()
+ {
+    for changed_epoch in [false, true] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        let wait = heartbeat_answer_wait(&shard, namespace);
+        let partitions = shard.plane.partitions();
+        let transfer_pending = || {
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .primary_transfer_pending()
+        };
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        partition.begin_handover_drain(shard.bus.monotonic_now() + GRANT_TIMEOUT);
+        shard.begin_primary_handoff();
+        for _ in 0..=wait {
+            shard.tick_primary_handoff();
+            partitions.tick_clock().advance();
+        }
+
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        partition.end_handover_drain();
+        if changed_epoch {
+            let moved = GroupConfiguration::new(
+                ConfigurationEpoch::from(1),
+                ReplicaSet::all(REPLICAS),
+                &[1, 2, 3].map(StorageIncarnation::from),
+            )
+            .unwrap();
+            partition
+                .consensus()
+                .enter_configuration_in_place(moved, 0)
+                .unwrap();
+        }
+        shard.tick_primary_handoff();
+        assert!(
+            shard.primary_handoff_pending(),
+            "waits for replies after clearing, changed_epoch={changed_epoch}"
+        );
+        assert!(!transfer_pending(), "changed_epoch={changed_epoch}");
+
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        shard.tick_primary_handoff();
+        assert!(transfer_pending(), "changed_epoch={changed_epoch}");
+    }
+}
+
 /// Commits the cut of a move of `namespace` to `nodes`, whose first primary is
 /// the first of them. The cut seals this copy as its source.
 async fn seal_source(shard: &TestShard, namespace: IggyNamespace, nodes: &[u8]) {
@@ -1677,6 +1730,59 @@ async fn given_a_credit_that_a_voter_change_cleared_when_a_primary_heartbeats_sh
         assert_eq!(entries.len(), 1, "cleared={cleared}");
         assert_eq!(entries[0].leaving(), cleared, "cleared={cleared}");
         assert!(!entries[0].copy_unavailable(), "cleared={cleared}");
+    }
+}
+
+/// A drained backup refreshes its decline flag and replies to heartbeats with
+/// `LEAVING` without marking its copy unavailable.
+#[compio::test]
+async fn given_a_drained_backup_when_a_primary_heartbeats_should_reply_with_leaving() {
+    const SOURCE_VIEW: u32 = 1;
+    for maintained in [false, true] {
+        let (shard, _inbox) = owner();
+        credit_admission(&shard);
+        shard.bus.disconnected.set(true);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_partition(&shard, namespace, SOURCE_VIEW);
+        if maintained {
+            shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .seed_maintenance(0, 0b111, 100);
+        }
+        shard.refresh_primary_declines();
+        let incarnation = shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .consensus()
+            .partition_incarnation();
+        let heartbeat = CommitEntry::new(
+            namespace.inner(),
+            incarnation,
+            SOURCE_VIEW,
+            0,
+            1,
+            HeartbeatState::Busy,
+            SOURCE,
+            0,
+        );
+
+        shard
+            .dispatch_message(
+                MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[heartbeat]).unwrap()),
+                None,
+            )
+            .await;
+
+        let replies = shard.reply_outbox.take().expect("a backup answers");
+        let entries = &replies.peers[&SOURCE];
+        assert_eq!(entries.len(), 1, "maintained={maintained}");
+        assert_eq!(entries[0].leaving(), maintained, "maintained={maintained}");
+        assert!(!entries[0].copy_unavailable(), "maintained={maintained}");
     }
 }
 

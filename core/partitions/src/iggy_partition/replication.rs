@@ -29,7 +29,7 @@ use consensus::{
     ReplicaLogContext, Sequencer, SimEventKind, ack_preflight, ack_quorum_reached,
     emit_namespace_progress_event, emit_partition_diag, fence_old_prepare_by_commit,
     repaired_frontier_update, repaired_prepare_evidence, replicate_frozen_prepare,
-    replicate_preflight, restamp_prepare_view, verify_prepare_integrity,
+    replicate_preflight, restamp_prepare_view, verify_prepare_body, verify_prepare_header,
 };
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
 use iggy_binary_protocol::{Operation, PrepareHeader, PrepareOkHeader, WireDecode};
@@ -43,6 +43,12 @@ use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 use journal::Journal;
+
+#[derive(Clone, Copy)]
+pub(super) enum PrepareSource {
+    Projected,
+    Received,
+}
 
 pub enum ReplicatedOperation {
     Append,
@@ -126,6 +132,14 @@ where
     /// sequencer: journaling it would make the next op assignment collide,
     /// which is unrecoverable in place.
     pub async fn on_replicate(&mut self, message: Message<PrepareHeader>) {
+        self.replicate(message, PrepareSource::Received).await;
+    }
+
+    pub(super) async fn replicate(
+        &mut self,
+        message: Message<PrepareHeader>,
+        source: PrepareSource,
+    ) {
         if self.refuses_prepares() {
             self.notify_io();
             return;
@@ -133,20 +147,13 @@ where
 
         self.resynchronize_consumer_offset_reservations();
         let header = *message.header();
-        // Same reason as the metadata plane: `checksum` is compared as an opaque token
-        // downstream, so a corrupted frame passes whenever its flipped value satisfies
-        // those comparisons.
-        if let Err(reason) = verify_prepare_integrity(&header, message.as_slice()) {
-            emit_partition_diag(
-                tracing::Level::WARN,
-                &PartitionDiagEvent::new(
-                    ReplicaLogContext::from_consensus(self.consensus(), PlaneKind::Partitions),
-                    "discarding prepare that failed its own integrity check",
-                )
-                .with_operation(header.operation)
-                .with_op(header.op)
-                .with_reason(reason),
-            );
+        // Only projection just sealed this buffer. A primary can also receive
+        // a retransmit and must verify it like any other replica.
+        let just_sealed = matches!(source, PrepareSource::Projected)
+            && header.operation == Operation::SendMessages
+            && self.consensus().is_primary();
+        if !just_sealed && let Err(reason) = verify_prepare_header(&header) {
+            self.log_invalid_prepare(&header, reason);
             return;
         }
         if !self.prepare_history_available(&header) {
@@ -209,14 +216,34 @@ where
         if !self.admits_sequenced_prepare(&header, current_op, is_backup) {
             return;
         }
+        if !just_sealed && let Err(reason) = verify_prepare_body(&header, message.as_slice()) {
+            self.log_invalid_prepare(&header, reason);
+            return;
+        }
+        // The primary also submits its own poll offset commits through on_replicate.
+        let locally_sequenced =
+            !is_backup && (header.operation != Operation::SendMessages || just_sealed);
         let Some(frozen_for_forward) = self
-            .apply_sequenced_prepare(message, &header, is_backup)
+            .apply_sequenced_prepare(message, &header, locally_sequenced)
             .await
         else {
             return;
         };
         self.forward_sequenced_prepare(frozen_for_forward, &header, current_op, is_backup)
             .await;
+    }
+
+    fn log_invalid_prepare(&self, header: &PrepareHeader, reason: &str) {
+        emit_partition_diag(
+            tracing::Level::WARN,
+            &PartitionDiagEvent::new(
+                self.diag_ctx(),
+                "discarding prepare that failed its own integrity check",
+            )
+            .with_operation(header.operation)
+            .with_op(header.op)
+            .with_reason(reason),
+        );
     }
 
     /// Answer a retransmit of an op this replica committed: re-ack it when the
@@ -404,11 +431,8 @@ where
             //   `fence_old_prepare_by_commit` drops the executed ops and
             //   `journal_holds_op` the resident ones, so reaching here means
             //   the journal lacks this op and has to be given it. Apply is not
-            //   idempotent on its own for a produce: `append_messages`
-            //   re-stamps from the local dirty counter and the journal's op
-            //   index is last-write-wins, so appending an op the journal
-            //   already holds would mint a second copy at fresh offsets and
-            //   orphan the first. Log loudly for diagnosis.
+            //   idempotent: the journal's op index is last-write-wins, so
+            //   appending an op it already holds would orphan the first copy.
             // - above the sequencer: journaling an op the sequencer has not
             //   assigned yet means the next local assignment would collide
             //   with it. Unreachable today (view fences run first, one
@@ -455,10 +479,11 @@ where
         &mut self,
         message: Message<PrepareHeader>,
         header: &PrepareHeader,
-        is_backup: bool,
+        locally_sequenced: bool,
     ) -> Option<Frozen<4096>> {
         // The journal and primary fanout share the frozen allocation.
-        let replicated_result = if is_backup && header.operation == Operation::SendMessages {
+        let replicated_result = if !locally_sequenced && header.operation == Operation::SendMessages
+        {
             self.append_received_send_messages_to_journal(message).await
         } else {
             self.apply_replicated_operation(message).await
@@ -466,7 +491,7 @@ where
         let frozen_for_forward = match replicated_result {
             Ok(frozen) => frozen,
             Err(error) => {
-                // A BACKUP refusing here is the design, not a fault: it rejects
+                // A replica refusing a received send here is expected: it rejects
                 // any prepare whose `base_offset` does not continue its own
                 // counter, which is exactly what a dropped or out-of-order
                 // prepare leaves, and withholding `PrepareOk` is the fail-closed
@@ -474,7 +499,7 @@ where
                 // and the group elects around the replica if it cannot catch up.
                 // Nothing here is owed an ack this replica already skipped.
                 //
-                // On the PRIMARY the same return is unrecoverable. The op is
+                // For a local prepare the same return is unrecoverable. The op is
                 // already in the pipeline with the sequencer advanced past it
                 // (`push_prepare_entry`), and this sits ahead of
                 // `send_prepare_ok`, so it never gets its ack and `commit_max`
@@ -492,25 +517,25 @@ where
                 // backoff must not cost a partition the rest of the process's
                 // life in the dark.
                 emit_partition_diag(
-                    if is_backup {
-                        tracing::Level::WARN
-                    } else {
+                    if locally_sequenced {
                         tracing::Level::ERROR
+                    } else {
+                        tracing::Level::WARN
                     },
                     &PartitionDiagEvent::new(
                         self.diag_ctx(),
-                        if is_backup {
-                            "failed to apply replicated partition operation"
-                        } else {
+                        if locally_sequenced {
                             "failed to apply an operation this replica sequenced; \
                              fencing the partition and shutting down"
+                        } else {
+                            "failed to apply replicated partition operation"
                         },
                     )
                     .with_operation(header.operation)
                     .with_op(header.op)
                     .with_error(error.to_string()),
                 );
-                if !is_backup && self.fatal.is_none() {
+                if locally_sequenced && self.fatal.is_none() {
                     self.fatal = Some(FatalCommit {
                         namespace_raw: self.namespace().inner(),
                         op: header.op,

@@ -122,21 +122,58 @@ struct Reply {
 }
 
 impl HeartbeatAnswers {
+    /// Seed `namespace` with the `term` it ran when the pass began, so a
+    /// change to another group restarts the answer wait even before the first
+    /// heartbeat leaves.
+    pub(super) fn seed(&mut self, namespace: IggyNamespace, term: HeartbeatTerm) {
+        let _: &mut PartitionAnswers = self
+            .partitions
+            .entry(namespace)
+            .or_insert_with(|| PartitionAnswers::new(term, None));
+    }
+
+    /// Note that the pass deferred `namespace` in `term` on tick `now`, for
+    /// example while a move or view start refuses a transfer. If no heartbeat
+    /// left in this term yet, the answer wait counts from `now` once the
+    /// refusal clears.
+    pub(super) fn defer(&mut self, namespace: IggyNamespace, term: HeartbeatTerm, now: u64) {
+        match self.partitions.get_mut(&namespace) {
+            Some(answers) if answers.term != term => {
+                *answers = PartitionAnswers::new(term, Some(now));
+            }
+            Some(answers) if answers.first_sent == u64::MAX => {
+                answers.awaited_since = Some(now);
+            }
+            Some(_) => {}
+            None => {
+                let _: Option<PartitionAnswers> = self
+                    .partitions
+                    .insert(namespace, PartitionAnswers::new(term, Some(now)));
+            }
+        }
+    }
+
     /// Note the heartbeat `heartbeat` of `namespace` in `term`, which left on
-    /// tick `now`.
+    /// tick `now`, for a pass whose initial wait ends at `answers_due_at`.
     pub(super) fn note_sent(
         &mut self,
         namespace: IggyNamespace,
         term: HeartbeatTerm,
         heartbeat: u64,
         now: u64,
+        answers_due_at: u64,
     ) {
         let answers = self
             .partitions
             .entry(namespace)
-            .or_insert_with(|| PartitionAnswers::new(term, None));
+            .or_insert_with(|| PartitionAnswers::new(term, (now >= answers_due_at).then_some(now)));
         if answers.term != term {
             *answers = PartitionAnswers::new(term, Some(now));
+        } else if answers.first_sent == u64::MAX
+            && answers.awaited_since.is_none()
+            && now >= answers_due_at
+        {
+            answers.awaited_since = Some(now);
         }
         answers.first_sent = answers.first_sent.min(heartbeat);
         answers.last_sent = answers.last_sent.max(heartbeat);
@@ -271,6 +308,9 @@ mod tests {
     /// The ticks that a member takes to answer a heartbeat.
     const ANSWER_WAIT: u64 = 5;
 
+    /// The tick on which the initial answer wait of a test pass ends.
+    const INITIAL_WAIT_END: u64 = SENT_AT + ANSWER_WAIT;
+
     const fn answer(takes: bool) -> HandoffAnswer {
         if takes { TAKES } else { DECLINES }
     }
@@ -282,8 +322,8 @@ mod tests {
     /// The answers after heartbeats 7 and 8 left during the pass.
     fn pass_answers() -> HeartbeatAnswers {
         let mut answers = HeartbeatAnswers::default();
-        answers.note_sent(partition(), TERM, 7, SENT_AT);
-        answers.note_sent(partition(), TERM, 8, SENT_AT);
+        answers.note_sent(partition(), TERM, 7, SENT_AT, INITIAL_WAIT_END);
+        answers.note_sent(partition(), TERM, 8, SENT_AT, INITIAL_WAIT_END);
         answers
     }
 
@@ -320,7 +360,7 @@ mod tests {
         answers.note_answer(partition(), NODE, TERM, 8, TAKES);
         assert_eq!(answers.takers(partition()), 0);
 
-        answers.note_sent(partition(), TERM, 9, SENT_AT);
+        answers.note_sent(partition(), TERM, 9, SENT_AT, INITIAL_WAIT_END);
         answers.note_answer(partition(), NODE, TERM, 9, TAKES);
         assert_eq!(answers.takers(partition()), 1 << NODE);
     }
@@ -346,7 +386,7 @@ mod tests {
         let mut answers = pass_answers();
         answers.note_answer(partition(), NODE, TERM, 8, TAKES);
 
-        answers.note_sent(partition(), next_view, 1, SENT_AT);
+        answers.note_sent(partition(), next_view, 1, SENT_AT, INITIAL_WAIT_END);
         assert_eq!(answers.takers(partition()), 0);
 
         answers.note_answer(partition(), NODE, TERM, 8, TAKES);
@@ -375,7 +415,7 @@ mod tests {
             let mut answers = pass_answers();
             answers.note_answer(partition(), NODE, TERM, 8, TAKES);
 
-            answers.note_sent(partition(), group, 1, SENT_AT);
+            answers.note_sent(partition(), group, 1, SENT_AT, INITIAL_WAIT_END);
             assert_eq!(answers.takers(partition()), 0, "{group:?}");
 
             answers.note_answer(partition(), NODE, TERM, 8, TAKES);
@@ -470,11 +510,39 @@ mod tests {
         assert!(!answers.awaited(partition(), FOLLOWED_AT + ANSWER_WAIT, ANSWER_WAIT));
 
         let sent_at = FOLLOWED_AT + ANSWER_WAIT;
-        answers.note_sent(partition(), moved, 1, sent_at);
+        answers.note_sent(partition(), moved, 1, sent_at, INITIAL_WAIT_END);
         assert!(!answers.awaited(partition(), sent_at, ANSWER_WAIT));
-        answers.note_sent(partition(), next_view, 1, sent_at);
+        answers.note_sent(partition(), next_view, 1, sent_at, INITIAL_WAIT_END);
         assert!(answers.awaited(partition(), sent_at, ANSWER_WAIT));
         answers.note_answer(partition(), NODE, next_view, 1, TAKES);
         assert_eq!(answers.takers(partition()), 1 << NODE);
+    }
+
+    /// A partition held back past the initial wait before its first heartbeat
+    /// leaves still waits for replies once it clears or sends, and a group
+    /// change before the first heartbeat restarts the wait too.
+    #[test]
+    fn given_a_partition_with_no_heartbeat_before_the_initial_wait_when_it_clears_or_changes_group_should_wait()
+     {
+        let moved = HeartbeatTerm {
+            configuration_epoch: TERM.configuration_epoch + 1,
+            ..TERM
+        };
+        let mut changed = HeartbeatAnswers::default();
+        changed.seed(partition(), TERM);
+        changed.follow(partition(), moved, FOLLOWED_AT);
+        assert!(changed.awaited(partition(), FOLLOWED_AT, ANSWER_WAIT));
+
+        let mut deferred = HeartbeatAnswers::default();
+        deferred.seed(partition(), TERM);
+        deferred.defer(partition(), TERM, FOLLOWED_AT);
+        assert!(deferred.awaited(partition(), FOLLOWED_AT, ANSWER_WAIT));
+        assert!(!deferred.awaited(partition(), FOLLOWED_AT + ANSWER_WAIT, ANSWER_WAIT));
+
+        let mut late_send = HeartbeatAnswers::default();
+        late_send.seed(partition(), TERM);
+        late_send.note_sent(partition(), TERM, 1, INITIAL_WAIT_END, INITIAL_WAIT_END);
+        assert!(late_send.awaited(partition(), INITIAL_WAIT_END, ANSWER_WAIT));
+        assert!(!late_send.awaited(partition(), INITIAL_WAIT_END + ANSWER_WAIT, ANSWER_WAIT,));
     }
 }

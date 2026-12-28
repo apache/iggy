@@ -258,6 +258,8 @@ The server accepts any `u32` for `segments_count`. It deletes up to that many of
 
 `strategy` is a [polling strategy](/docs/binary-protocol/encodings#polling-strategy). `count` is the requested number of messages. `auto_commit = 1` asks the server to advance the consumer offset. A primary submits a quorum offset write before replying, but the poll does not wait for that write to commit. Partition reads route to their current primary. See [Client failover](/docs/clustering/client-failover#where-requests-are-served).
 
+After a restart, a non-linked shadow partition can return `TransientNotAccepted` (58) until it replays the peer manifest that covers its last durable offset. Retry the poll.
+
 The response body:
 
 ```text

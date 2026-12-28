@@ -190,9 +190,8 @@ enum IdentityCheck {
     /// The call failed in a way that only an operator can fix, such as
     /// rejected credentials or an `fs` file without an object header.
     Refused(ObjectStoreError),
-    /// The object names this cluster, but the store took a conditional put
-    /// over it that it must refuse, or refused one that it must take, so it
-    /// ignores a condition that writers which can race rely on.
+    /// The identity belongs to this cluster, but the probe found that the
+    /// store does not enforce a required condition on a put or delete.
     NoConditionalWrites(ObjectStoreError),
 }
 
@@ -739,12 +738,8 @@ impl<S: ObjectStore> IdentityChecker<S> {
             IdentityCheck::NoConditionalWrites(error) => error!(
                 root,
                 %error,
-                "the object store ignores conditional writes, which fresh objects, segment \
-                 uploads, partition manifests, the store identity and recovery records rely on, \
-                 so this node runs no uploads or object deletes. Point tiered_storage.backend \
-                 and tiered_storage.endpoint at a store that refuses a create over an existing \
-                 object and a replace of an object whose etag changed: If-None-Match and \
-                 If-Match on s3, ifGenerationMatch on gcs"
+                "the object store failed the conditional operation probe. This node runs no \
+                 uploads or object deletes. Check tiered_storage.backend and tiered_storage.endpoint"
             ),
         }
         delay
@@ -754,7 +749,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
 impl IdentityCheck {
     /// Claim the root for `cluster_uid` when `claim` allows it, then read the
     /// identity back. When it names this cluster and `check_writes` names a
-    /// replica, also check that the store decides conditional puts, under
+    /// replica, also check that the store decides conditional puts and deletes, under
     /// the probe key of that replica.
     async fn run<S: ObjectStore>(
         store: &S,

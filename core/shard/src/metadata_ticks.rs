@@ -66,6 +66,10 @@ where
         let Some(reused) = reused else {
             return false;
         };
+        #[cfg(feature = "simulator")]
+        if let Some(mut record) = self.transfer_record(partition) {
+            record.reused_bytes += reused.adopted_len + reused.linked_len;
+        }
         if reused.adopted > 0 {
             tracing::info!(
                 target: "shard",
@@ -594,6 +598,7 @@ where
         self.tick_metadata_primary_handoff().await;
 
         self.advance_pending_metadata_view().await;
+        metadata.refresh_applied_settled_primary_hint();
 
         // Level-triggered gap detector, the metadata twin of the one in
         // `tick_partitions`, and starvable in exactly the same way:

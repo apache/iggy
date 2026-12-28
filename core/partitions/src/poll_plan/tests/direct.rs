@@ -117,10 +117,13 @@ async fn given_a_chunk_past_the_committed_end_when_polling_should_fail_without_r
         crate::object_prefix(IggyNamespace::new(1, 1, 0), 0),
         LocalSegment::new(LocalSegmentId::next(), BLOCK_SIZE as u64, true),
         ReadPolicy::default(),
+        &LocalReads::direct(),
     );
     let mut walk = DiskWalk::starting_at(0, 0);
     assert!(matches!(
-        DiskReadPlan::read_chunk_with_retry(&file, BLOCK_SIZE + 1, &mut walk, None, None).await,
+        sizing_plan(None, 0)
+            .read_chunk_with_retry(&file, BLOCK_SIZE + 1, &mut walk, None, None)
+            .await,
         Err(DiskFault::Unreadable)
     ));
     assert_eq!(walk.chunk_reads, 1);
@@ -142,7 +145,7 @@ async fn direct_poll_forgets_bad_blocks_and_applies_a_changed_topic_limit() {
         let PollTier::Disk { disk, .. } = &mut plan.tier else {
             unreachable!()
         };
-        disk.disk_io = DiskIo::Direct;
+        disk.local = LocalReads::direct();
         disk.cache = Some(Rc::clone(&cache));
         disk.object_prefix = Some(crate::object_prefix(IggyNamespace::new(1, 1, 0), 0));
         disk.read_settings = policy.clone();
@@ -190,7 +193,7 @@ async fn given_a_large_cache_hit_when_copying_should_charge_the_destination_once
         let PollTier::Disk { disk, .. } = &mut plan.tier else {
             unreachable!();
         };
-        disk.disk_io = DiskIo::Direct;
+        disk.local = LocalReads::direct();
         disk.cache = Some(Rc::clone(&cache));
         disk.object_prefix = Some(crate::object_prefix(IggyNamespace::new(1, 1, 0), 0));
         disk.segments[0].sealed = true;
@@ -288,8 +291,18 @@ async fn direct_reply_keeps_room_for_another_reader_unless_one_message_needs_it(
     assert!(budget.used() > REPLY_TARGET as u64);
 }
 
+#[cfg(feature = "simulator")]
+#[test]
+fn given_a_large_reply_when_packing_without_a_reactor_should_yield_and_release_the_charge() {
+    futures::executor::block_on(check_large_reply_packing());
+}
+
 #[compio::test]
 async fn large_reply_packing_charges_both_buffers_and_yields_inside_a_single_record() {
+    check_large_reply_packing().await;
+}
+
+async fn check_large_reply_packing() {
     let record = disk_batch(u32::try_from(2 * REPLY_COPY_STRIDE).unwrap(), 0);
     let mut buffer = Owned::<MESSAGE_ALIGN>::with_capacity(2 * record.len());
     buffer.extend_from_slice(&record);

@@ -254,6 +254,8 @@ where
             gated_metadata_frames: RefCell::default(),
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
+            #[cfg(feature = "simulator")]
+            transfer_history: std::cell::OnceCell::new(),
             metadata_repair: RefCell::new(None),
             metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
@@ -644,6 +646,8 @@ where
             gated_metadata_frames: RefCell::default(),
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
+            #[cfg(feature = "simulator")]
+            transfer_history: std::cell::OnceCell::new(),
             metadata_repair: RefCell::new(None),
             metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
