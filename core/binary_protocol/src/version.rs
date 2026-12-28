@@ -297,7 +297,13 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// segment delete reply and in the replicated truncate. Unmarked entries replay
 /// with the original zero-watermark rules.
 ///
-/// Revision 27 adds transition kind 39, `RetentionStart`, by which a voter
+/// Revision 27 includes the batch in the identity of a `SendMessages` prepare.
+/// The seal binds the header and the stored message checksums of a whole
+/// batch. It retains source stamps on imports and excludes fields the primary
+/// stamps on local sends. Earlier replicas write a zero body seal for message
+/// batches and cannot replay the new sealed entries.
+///
+/// Revision 30 adds transition kind 39, `RetentionStart`, by which a voter
 /// tells the metadata primary the first offset it still retains after local
 /// retention trimmed its prefix. The metadata primary raises the partition's
 /// deletion floor to the offset below the lowest start every voter reports, so
@@ -306,9 +312,9 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// retracts the voter's report, which a voter sends when its first retained
 /// offset fell back, as after a state transfer installed earlier segments. An
 /// earlier build cannot decode the report. It carries no snapshot state, so
-/// metadata and partition transfer formats are unchanged. Revisions 26 and 27
+/// metadata and partition transfer formats are unchanged. Revisions 27 and 30
 /// refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 27;
+pub const REPLICA_WIRE_REVISION: u32 = 30;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

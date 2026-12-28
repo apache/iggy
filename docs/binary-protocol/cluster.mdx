@@ -138,7 +138,11 @@ Partition incarnation fields fence an old partition history. Consumer ownership 
 
 ## Frame integrity
 
-Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Metadata prepare bodies have their own seal. Message batches carry their batch checksums.
+Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. The prepare identity covers the body seal. Before replica wire revision 27, message batches had a zero body seal.
+
+For a whole batch, the seal covers the batch header and each stored message checksum in order. The sender checks each message at admission. Receivers and journal recovery check each message against its stored checksum.
+
+A linked import keeps its source offsets and timestamp in the seal. A local send sets the base offset, base timestamp, linked flags, gap start and batch checksum to zero for the seal. The batch checksum covers the stamped fields. A placed batch stores zero in that field and uses a separate placement checksum over the stamped header and placement data. The seal covers the placement data but excludes the placement checksum.
 
 The prepare identity covers the whole header except `checksum`, `view` and `configuration_epoch`, so a prepare keeps its identity when a later view or configuration re-sends it. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
 
@@ -430,9 +434,9 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds include revisions 22, 23 and 26. Server 0.10.1-edge.17 uses revision 27. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds include revisions 22, 23 and 26. Server 0.10.1-edge.17 uses revision 27. Server 0.10.1-edge.20 uses revision 30. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22, 23, 26 and 27 use the storage formats below.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22, 23, 26, 27 and 30 use the storage formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
@@ -442,8 +446,6 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
-
-Revision 27 keeps the formats of revision 26. A voter reports the first offset it still holds after local retention in a `ReportClusterTransition` of kind 39, `RetentionStart`. Once every voter of a partition has reported under its committed configuration and then repeated its start, the metadata primary commits a retention truncation up to the offset below the lowest reported start. A start at or below the first offset that the committed floor keeps retracts the voter's earlier report. A voter sends one after a state transfer installs its history. The report carries no snapshot state. Revisions 23 and 26 cannot decode it. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27).
 
 Revision 26 branches from revision 23. A `SegmentDelete` reply of kind 3 identifies a sealed segment ending at zero. A `Resolved` reply with offset zero still identifies an empty result.
 
@@ -457,6 +459,10 @@ A replicated `TruncatePartition` body has four valid suffix encodings after its 
 | 9 | History guard followed by byte `1` | Requires offset zero and the matching partition history |
 
 Unmarked client truncates at zero replay as no-ops. A guarded retention truncate at zero still covers the first offset. Other suffix lengths or marker values fail decoding. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-26).
+
+Revision 27 adds the batch seal to the prepare identity. The transfer formats stay the same. Earlier builds cannot replay sealed message prepares. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27).
+
+Revision 30 keeps the formats of revision 27. A voter reports the first offset it still holds after local retention in a `ReportClusterTransition` of kind 39, `RetentionStart`. Once every voter of a partition has reported under its committed configuration and then repeated its start, the metadata primary commits a retention truncation up to the offset below the lowest reported start. A start at or below the first offset that the committed floor keeps retracts the voter's earlier report. A voter sends one after a state transfer installs its history. The report carries no snapshot state. Revisions 23, 26 and 27 cannot decode it. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-30).
 
 Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
 

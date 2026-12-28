@@ -189,6 +189,32 @@ fn bytes_of(path: &str) -> Vec<u8> {
 }
 
 #[compio::test]
+async fn given_a_newer_unindexed_batch_when_recovering_should_keep_its_timestamp_as_the_maximum() {
+    let tmp = tempdir().unwrap();
+    let config = test_config(&tmp);
+    prepare_partition_dir(&config);
+    let mut log = encoded_batch(0, 1);
+    let mut middle = encoded_batch(1, 1);
+    let mut header = BatchHeader::decode(&middle[..COMMAND_HEADER_SIZE]).unwrap();
+    header.base_timestamp = FIXTURE_TIMESTAMP + 1;
+    header.batch_checksum = calculate_batch_checksum(&header, &middle[COMMAND_HEADER_SIZE..]);
+    header.encode_into(&mut middle[..COMMAND_HEADER_SIZE]);
+    log.extend_from_slice(&middle);
+    let mut sparse = index_entry(0, 0);
+    sparse.extend_from_slice(&index_entry(2, log.len() as u64));
+    log.extend_from_slice(&encoded_batch(2, 1));
+
+    for (durable, index) in [(true, sparse.as_slice()), (false, &sparse), (true, &[])] {
+        write_segment(&config, 0, &log, index);
+        let recovered = recover_under_fsync(&config, durable).await.unwrap();
+        let segment = &recovered[0].segment;
+        assert_eq!(segment.start_timestamp, FIXTURE_TIMESTAMP);
+        assert_eq!(segment.end_timestamp, FIXTURE_TIMESTAMP);
+        assert_eq!(segment.max_timestamp, header.base_timestamp);
+    }
+}
+
+#[compio::test]
 async fn given_direct_io_and_a_torn_log_when_recovering_should_keep_valid_index_and_truncate_uncached()
  {
     let directory = tempdir().unwrap();
