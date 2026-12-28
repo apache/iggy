@@ -867,8 +867,7 @@ pub trait MessageBus {
     /// that changes each time frames stop flowing to it. A reply that answers
     /// a frame sent over another connection may come from a life of the peer
     /// that is gone. `None` while [`Self::replica_is_up`] is false. The
-    /// simulator bus and the test buses own no replica link, so for them each
-    /// peer keeps one connection.
+    /// default suits a bus that keeps one connection to each peer.
     fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
         self.replica_is_up(replica).then_some(0)
     }

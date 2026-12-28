@@ -2872,6 +2872,10 @@ pub fn coordinator_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
 /// grant echo. A witness then answers for the view change that elects that
 /// target, see [`witness_ready`]. The nonce of a probe that names none leaves
 /// these bits clear, and its recipients answer as the target.
+///
+/// Bit 126 is also [`metadata_target::FENCED_ENTRY`], which counts only in
+/// the reply to a metadata probe with bit 127 set. A move probe is no
+/// metadata probe and never sets bit 127, so the two uses never meet.
 const NAMES_TARGET: u128 = 1 << 126;
 const TARGET_SHIFT: u32 = 104;
 
