@@ -420,7 +420,7 @@ where
     recovered_unproven: bool,
     /// Commit point the recovered WAL names. Entries at or below it are
     /// committed history, so a fence neither holds them back nor proves them.
-    recovered_commit: u64,
+    pub(crate) recovered_commit: u64,
     /// Commit point the WAL names on a replica that booted awaiting a state
     /// transfer. Boot skipped the replay, so the journal is empty and
     /// `commit_min` reads 0 while the WAL still holds those ops. Above 0 it

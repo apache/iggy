@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_object_store::{GeoPosition, PositionHolder, PositionValue};
 
 use super::*;
@@ -187,6 +188,106 @@ fn given_a_bound_group_that_lagging_metadata_lacks_when_folding_should_keep_its_
         "no reset was added"
     );
     assert_eq!(group_offset(&partition), Some(100));
+}
+
+#[test]
+fn given_a_recreated_group_when_lagging_metadata_still_holds_the_old_id_should_keep_the_new_position()
+ {
+    let mut partition = partition();
+    let old_group = billing(false);
+    commit(&partition, 100);
+    commit_external(&partition, 40);
+    let notes = partition.geo_notes(std::slice::from_ref(&old_group), NEXT_GROUP_ID);
+    apply_notes(&mut partition, 1, &notes);
+
+    let recreated_id = GROUP + 1;
+    let recreated = LocalGroup {
+        group_id: recreated_id,
+        name: "billing".to_owned(),
+        consuming: false,
+    };
+    partition.durable_consumer_offsets.record_explicit(
+        ConsumerKind::ConsumerGroup,
+        recreated_id,
+        250,
+        250,
+    );
+    // Delete the old group and recreate it under a higher id, leaving the
+    // external entry unbound at its tombstone so both bound and unbound
+    // cross-holder checks are covered.
+    let gone_notes = partition.geo_notes(&[], NEXT_GROUP_ID);
+    apply_notes(&mut partition, 2, &gone_notes);
+    let recreated_notes = partition.geo_notes(&[recreated], u64::from(recreated_id) + 1);
+    apply_notes(&mut partition, 3, &recreated_notes);
+    let external = PositionHolder::ExternalGroup("billing".to_owned());
+    apply_notes(&mut partition, 4, &[(external.clone(), GeoNote::Gone)]);
+
+    // Lagging metadata on a new primary still lists the superseded old id.
+    assert_eq!(
+        partition.geo_notes(&[old_group], NEXT_GROUP_ID),
+        [],
+        "a higher bound id proves the old id was superseded on both group and external holders"
+    );
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder())
+            .unwrap()
+            .position,
+        offset(1, 250)
+    );
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&external)
+            .unwrap()
+            .position,
+        GeoPosition {
+            reset: 2,
+            value: PositionValue::Deleted,
+        }
+    );
+}
+
+#[test]
+fn given_a_retired_group_when_lagging_metadata_still_holds_it_should_keep_its_tombstone() {
+    let mut partition = partition();
+    let groups = [billing(false)];
+    commit(&partition, 100);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
+    apply_notes(&mut partition, 1, &notes);
+
+    let gone = partition.geo_notes(&[], NEXT_GROUP_ID);
+    apply_notes(&mut partition, 2, &gone);
+    partition
+        .apply_consumer_group_owner_retirement(RetireConsumerGroupOwnersRequest {
+            incarnation: partition.created_revision(),
+            metadata_op: 1,
+            next_group_id: NEXT_GROUP_ID,
+            live_group_ids: Vec::new(),
+        })
+        .unwrap();
+
+    // Lagging metadata on a new primary still lists the retired group.
+    assert_eq!(
+        partition.geo_notes(&groups, NEXT_GROUP_ID),
+        [],
+        "a retired group id must not resurrect its tombstone"
+    );
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder())
+            .unwrap()
+            .position,
+        GeoPosition {
+            reset: 1,
+            value: PositionValue::Deleted,
+        }
+    );
 }
 
 #[test]
@@ -470,4 +571,25 @@ fn given_a_plain_consumer_whose_offset_was_deleted_when_folding_should_count_a_m
         }
     );
     assert_eq!(consumer_offset(&partition, 7), None);
+}
+
+#[test]
+fn given_recovered_unapplied_commits_when_asking_for_primacy_should_deny_it() {
+    let mut partition = partition();
+    assert!(partition.state_machines_current());
+
+    partition.consensus.restore_commit_state(0, 2);
+    partition.recovered_commit = 2;
+    assert!(
+        !partition.local_state_machines_current(),
+        "recovered WAL ops are not applied to state machines yet"
+    );
+    assert!(!partition.state_machines_current());
+
+    partition.consensus.advance_commit_min(1);
+    assert!(!partition.local_state_machines_current());
+
+    partition.consensus.advance_commit_min(2);
+    assert!(partition.local_state_machines_current());
+    assert!(partition.state_machines_current());
 }
