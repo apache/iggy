@@ -1165,13 +1165,15 @@ manage the topic. The next store of the peer then starts the position over.
 The origin refuses a store for other reasons too: when the partition holds as many external group
 offsets as `[partition] consumer_offsets_max` allows, when the link's user may not manage the
 topic, see [Link to a peer](#link-to-a-peer), or when its partition is another incarnation than
-the one that the link pulls, which also fences the next read of the link. The error says which.
-For every refusal but a missing group, which the link creates, the shadow logs a warning with the
-group and the error when the first store of a partition is refused and at most every five minutes
-after, counts each refused store in `geo_link_refused_position_stores_total`, and doubles the wait
-between its stores with each refusal in a row, up to 30 s or `link_position_interval`, whichever
-is longer. The pulls go on, but the origin's retention does not wait for the peer on that
-partition until it takes a store.
+the one that the link pulls. The error says which. For every refusal but a missing group, which
+the link creates, the shadow logs a warning with the group and the error when the first store of a
+partition is refused and at most every five minutes after, counts each refused store in
+`geo_link_refused_position_stores_total`, and doubles the wait between its stores with each
+refusal in a row, up to 30 s or `link_position_interval`, whichever is longer. The pulls go on,
+but the origin's retention does not wait for the peer on that partition until it takes a store.
+A refusal for another incarnation is the exception: the origin fences the reads of the link on
+that topic too, so the next read ends the pull of the old topic, see `fenced` in
+[How the link pulls](#how-the-link-pulls).
 
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
