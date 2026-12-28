@@ -474,6 +474,8 @@ struct WorldState {
     forced_stop: bool,
     missing_history: bool,
     evidence_fault: Option<EvidenceFault>,
+    /// The only slot whose report carries `evidence_fault`, every slot when `None`.
+    evidence_fault_slot: Option<NodeSlot>,
     frontier: Option<u64>,
     pending_boot_log: BTreeMap<NodeSlot, usize>,
     release: Option<ReleaseState>,
@@ -866,7 +868,14 @@ impl RestartExecutor for FakeExecutor {
             return Ok("Local storage preflight passed.\nAwaiting history: 1.\n  stream 1 topic 1 partition 0 needs history from a peer.".to_owned());
         }
         let key = &build.identity.key;
-        let fault = self.world.state().evidence_fault;
+        let fault = {
+            let state = self.world.state();
+            state.evidence_fault.filter(|_| {
+                state
+                    .evidence_fault_slot
+                    .is_none_or(|faulty| faulty == slot)
+            })
+        };
         let applied = match fault {
             Some(EvidenceFault::ZeroCheckpoint) => 0,
             Some(EvidenceFault::BelowFrontier) => 4,

@@ -112,3 +112,62 @@ async fn given_refused_preflight_evidence_when_resuming_without_a_fix_should_pre
     assert_eq!(preflights(&world), 2 * usize::from(SLOTS));
     assert!(world.state().running_builds().is_empty());
 }
+
+/// Only the report of slot 0 is refused, so its corrected report alone clears
+/// the refusal. The other reports predate the fix, and the retry must replace
+/// them before the target is selected.
+#[tokio::test]
+async fn given_one_refused_report_when_its_fix_clears_the_refusal_should_preflight_every_slot_before_selection()
+ {
+    let world = World::new();
+    world.state().evidence_fault_slot = Some(NodeSlot(0));
+    let directory = TempDir::new().expect("journal");
+    let mut controller = refused_restart(&world, directory.path()).await;
+
+    controller.resume().expect("resume");
+    let outcome = controller.run().await.expect("run");
+
+    assert!(matches!(outcome, RunOutcome::Completed(_)), "{outcome:?}");
+    assert_eq!(preflights(&world), 2 * usize::from(SLOTS));
+}
+
+/// The same retry interrupted after its first report. The new supervisor
+/// finishes the round from the journal instead of selecting on the reports
+/// that predate the fix.
+#[tokio::test]
+async fn given_a_retry_interrupted_after_the_corrected_report_when_a_new_supervisor_runs_should_finish_the_round()
+ {
+    let reference = World::new();
+    reference.state().evidence_fault_slot = Some(NodeSlot(0));
+    let directory = TempDir::new().expect("journal");
+    let mut controller = refused_restart(&reference, directory.path()).await;
+    controller.resume().expect("resume");
+    let _: RunOutcome = controller.run().await.expect("run");
+    let calls = reference.state().calls.clone();
+    let retried = calls
+        .iter()
+        .rposition(|call| call == "preflight 1")
+        .expect("the retry preflights slot 1");
+
+    let world = World::new();
+    world.state().evidence_fault_slot = Some(NodeSlot(0));
+    let directory = TempDir::new().expect("journal");
+    let mut controller = refused_restart(&world, directory.path()).await;
+    world.state().crash = Some((retried, Moment::Before));
+    controller.resume().expect("resume");
+    let crashed = world.crashed.clone();
+    tokio::select! {
+        outcome = controller.run() => panic!("expected a crash, got {outcome:?}"),
+        () = crashed.notified() => {}
+    }
+    drop(controller);
+    let mut resumed = controller_over(&world, directory.path());
+
+    let outcome = resumed.run().await.expect("run");
+
+    assert!(matches!(outcome, RunOutcome::Completed(_)), "{outcome:?}");
+    let after = world.state().calls[retried + 1..].to_vec();
+    for slot in ["preflight 1", "preflight 2"] {
+        assert!(after.iter().any(|call| call == slot), "{after:?}");
+    }
+}

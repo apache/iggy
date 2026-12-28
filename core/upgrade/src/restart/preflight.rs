@@ -101,10 +101,11 @@ fn read_evidence(report: &str, slot: NodeSlot, target: &ReleaseKey) -> Result<Ev
 ///
 /// A resume clears only the halt, and the refused reports can predate the
 /// operator's fix, so refused evidence halts the plan only once this run
-/// collected a report for every slot.
+/// collected a report for every slot. A retry that the run starts needs a new
+/// report from every slot before the plan selects the target, even after the
+/// first corrected report clears the refusal and even after an interruption.
 pub(super) fn next(
     plan: &PlanState<CoordinatedPlan>,
-    progress: &Progress<'_>,
     preflighted_this_run: &BTreeSet<NodeSlot>,
 ) -> Option<Action> {
     let executable = plan.plan.target.digest;
@@ -115,8 +116,32 @@ pub(super) fn next(
             .find(|slot| !reported.contains(slot))
             .map(|slot| Action::preflight(*slot, executable))
     };
-    unreported(&progress.preflighted)
+    unreported(&latest_round(plan))
         .or_else(|| refusal(plan).map(|halt| unreported(preflighted_this_run).unwrap_or(halt)))
+}
+
+/// Whether every slot reported in the latest round of preflights.
+pub(super) fn round_complete(plan: &PlanState<CoordinatedPlan>) -> bool {
+    let round = latest_round(plan);
+    plan.plan.slots.keys().all(|slot| round.contains(slot))
+}
+
+/// The slots that reported in the latest round of preflights. Another report
+/// of a slot the round already holds starts the next round, so a retry keeps
+/// its round in the journal across an interruption.
+fn latest_round(plan: &PlanState<CoordinatedPlan>) -> BTreeSet<NodeSlot> {
+    let mut round = BTreeSet::new();
+    for step in &plan.steps {
+        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { .. })) = step.outcome
+        {
+            let slot = step.intent.target.slot;
+            if round.contains(&slot) {
+                round.clear();
+            }
+            let _: bool = round.insert(slot);
+        }
+    }
+    round
 }
 
 pub(super) fn refusal(plan: &PlanState<CoordinatedPlan>) -> Option<Action> {

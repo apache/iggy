@@ -775,7 +775,6 @@ struct Progress<'plan> {
     stopped: BTreeSet<NodeSlot>,
     backup: Option<&'plan BackupRecord>,
     rehearsal: Option<&'plan RehearsalReport>,
-    preflighted: BTreeSet<NodeSlot>,
     started: BTreeMap<NodeSlot, ProcessIdentity>,
     verified: Option<&'plan StartReport>,
     restored: Option<&'plan RestoreOutcome>,
@@ -1314,7 +1313,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 if let Some(action) = self.reassess(plan, backup, rehearsal, assessed)? {
                     return Ok(action);
                 }
-                if let Some(action) = preflight::next(plan, &progress, &run.preflighted) {
+                if let Some(action) = preflight::next(plan, &run.preflighted) {
                     return Ok(action);
                 }
                 planned_selection(plan, selection, BuildChoice::Target)
@@ -2135,9 +2134,7 @@ impl<'plan> Progress<'plan> {
                     CoordinatedOutcome::Rehearsed(report) => {
                         progress.rehearsal = Some(report);
                     }
-                    CoordinatedOutcome::Preflighted { .. } => {
-                        let _: bool = progress.preflighted.insert(slot);
-                    }
+                    CoordinatedOutcome::Preflighted { .. } => {}
                     CoordinatedOutcome::Verified(report) => {
                         progress.verified = Some(report);
                     }
@@ -2494,14 +2491,9 @@ fn target_selected_for_start(
     plan: &PlanState<CoordinatedPlan>,
 ) -> bool {
     let progress = Progress::of(plan);
-    let preflighted = progress.backup.is_some()
+    progress.backup.is_some()
         && progress.rehearsal.is_some()
-        && plan
-            .plan
-            .slots
-            .keys()
-            .all(|slot| progress.preflighted.contains(slot));
-    preflighted
+        && preflight::round_complete(plan)
         && preflight::refusal(plan).is_none()
         && post_preflight_selection_recorded(plan)
         && selection.is_some_and(|current| {
