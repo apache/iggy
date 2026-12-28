@@ -193,6 +193,24 @@ fn vote_of(held: &[Packet], voter: u8) -> Option<usize> {
     })
 }
 
+/// Drop the state transfer frames between `receiver` and its peers, so a copy
+/// that restarted without its log stays barred from election.
+fn block_transfers_to(sim: &mut Simulator, receiver: u8) {
+    let transfer = Command::RequestStateTransfer
+        | Command::StateTransferTarget
+        | Command::RequestStateChunk
+        | Command::StateChunk;
+    let receiver_id = ProcessId::Replica(receiver);
+    for peer in (0..sim.replica_count).filter(|&peer| peer != receiver) {
+        for (from, to) in [
+            (ProcessId::Replica(peer), receiver_id),
+            (receiver_id, ProcessId::Replica(peer)),
+        ] {
+            *sim.network.link_filter_mut(from, to) -= transfer;
+        }
+    }
+}
+
 fn is_partition_start_view(packet: &Packet) -> bool {
     packet.message.header().command == Command::StartView
         && bytemuck::checked::from_bytes::<StartViewHeader>(
@@ -254,7 +272,7 @@ fn release_a_lower_view_to_a_barred_replica(ordered: bool) {
             .link_filter_mut(voter, barred)
             .remove(Command::StartView);
     }
-    sim.hold_simulated_transfers(true);
+    block_transfers_to(&mut sim, BARRED);
     sim.replica_crash(BARRED);
     sim.replica_restart_losing_partitions(BARRED, &[namespace()]);
     step_until(&mut sim, "replica 2 never bound its view", |sim| {
@@ -442,10 +460,10 @@ fn rejoin_a_barred_replica_ahead_of_the_group(candidate: u8, barred: u8) -> BTre
         healthy.map(|replica| group(&sim, replica))
     );
 
-    sim.hold_simulated_transfers(true);
     sim.replica_crash(barred);
     sim.replica_restart_losing_partitions(barred, &[namespace()]);
     sim.network.heal();
+    block_transfers_to(&mut sim, barred);
     let mut views = BTreeSet::new();
     step_watching(
         &mut sim,
@@ -466,7 +484,7 @@ fn rejoin_a_barred_replica_ahead_of_the_group(candidate: u8, barred: u8) -> BTre
         &mut views,
         |sim| group(sim, barred).is_some_and(|group| group.log_view >= 1),
     );
-    sim.hold_simulated_transfers(false);
+    sim.network.heal();
     step_watching(
         &mut sim,
         &format!("replica {barred} never rejoined the group"),
@@ -520,6 +538,10 @@ fn given_a_seated_vote_of_a_retired_voter_when_the_last_vote_arrives_should_keep
     const SEAT_STEPS: usize = 200;
     let (mut sim, client) = partition_cluster(4, false);
     commit_a_message(&mut sim, &client, OLD_PRIMARY, 4);
+    // Only op 2 is lost with the unsynced tail of replica 0.
+    for replica in &sim.replicas {
+        replica.partition_storage.writeback();
+    }
     let [old_primary, holder, candidate, late_voter] = [0, 1, 2, 3].map(ProcessId::Replica);
 
     // Op 2 reaches replica 1 alone, which never hears that it committed.
@@ -557,7 +579,7 @@ fn given_a_seated_vote_of_a_retired_voter_when_the_last_vote_arrives_should_keep
             .remove(Command::DoViewChange);
     }
     sim.replica_crash(OLD_PRIMARY);
-    sim.replica_restart_losing_unsynced_messages(OLD_PRIMARY);
+    sim.replica_restart(OLD_PRIMARY);
     let mut held = hold_until(
         &mut sim,
         "replicas 0 and 3 never voted in view 2",
