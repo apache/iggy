@@ -1791,6 +1791,9 @@ async fn store_positions(
         if index > 0 && index.is_multiple_of(PUTS_PER_YIELD) {
             yield_now().await;
         }
+        if token.is_cancelled() {
+            return;
+        }
         let object = PositionsObject {
             key: key.clone(),
             published_at: now.as_micros(),
@@ -1816,6 +1819,9 @@ async fn store_positions(
     // At once, not one after another: a commit waits for the object of its
     // log, whichever other logs the round stores.
     let outcomes = join_all(puts_in_flight).await;
+    if token.is_cancelled() {
+        return;
+    }
     for ((key, positions), outcome) in stores.into_iter().zip(outcomes) {
         match outcome {
             Ok(Ok(())) => finished.stored.push((key, positions)),
@@ -1823,12 +1829,18 @@ async fn store_positions(
         }
     }
     for key in deletes {
+        if token.is_cancelled() {
+            return;
+        }
         if matches!(
             objects.delete_positions(key.clone(), token.clone()).await,
             Ok(Ok(()))
         ) {
             finished.deleted.push(key);
         }
+    }
+    if token.is_cancelled() {
+        return;
     }
     // The round shard replaces a round that waited `ROUND_TIMEOUT` for its
     // store.
@@ -1860,12 +1872,55 @@ async fn yield_now() {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::pin::pin;
 
-    use iggy_object_store::{InlineTierExecutor, KeyLayout, MemoryStore, PositionValue};
+    use futures::channel::oneshot;
+    use iggy_object_store::{
+        KeyLayout, MemoryStore, PositionValue, TierExecutor, TierJobHandle, TierJobRequest,
+    };
     use partitions::ExecutorTopicObjects;
 
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct GatedExecutor {
+        store: Rc<MemoryStore>,
+        submitted: Rc<Cell<usize>>,
+        gates: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
+    }
+
+    impl GatedExecutor {
+        fn release_all(&self) {
+            for gate in self.gates.borrow_mut().drain(..) {
+                let _: Option<()> = gate.send(()).ok();
+            }
+        }
+    }
+
+    impl TierExecutor for GatedExecutor {
+        type Store = MemoryStore;
+
+        fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
+        where
+            T: 'static,
+            F: FnOnce(Rc<Self::Store>) -> Fut + 'static,
+            Fut: Future<Output = T> + 'static,
+        {
+            self.submitted.set(self.submitted.get() + 1);
+            let store = Rc::clone(&self.store);
+            let (release, released) = oneshot::channel();
+            self.gates.borrow_mut().push(release);
+            let scope = request.scope().clone();
+            TierJobHandle::new(async move {
+                let work = async move {
+                    let _: Option<()> = released.await.ok();
+                    job(store).await
+                };
+                scope.run_until_cancelled(work).await
+            })
+        }
+    }
 
     fn log(topic_id: u64) -> GeoLog {
         GeoLog {
@@ -2081,8 +2136,9 @@ mod tests {
     async fn given_a_round_of_many_logs_when_it_stores_them_should_let_the_shard_run_between_batches()
      {
         let logs = 2 * PUTS_PER_YIELD + 1;
+        let executor = GatedExecutor::default();
         let objects = Rc::new(ExecutorTopicObjects::new(
-            InlineTierExecutor::new(MemoryStore::new()),
+            executor.clone(),
             KeyLayout::new("iggy").unwrap(),
         ));
         let (sender, inbox, _) = crate::shard_channel(1, 1, 1);
@@ -2101,14 +2157,33 @@ mod tests {
 
         assert!(futures::poll!(storing.as_mut()).is_pending());
         assert_eq!(
-            objects.executor().store().len(),
+            executor.submitted.get(),
             PUTS_PER_YIELD,
-            "the shard runs its other tasks after each batch"
+            "the shard runs its other tasks after the first batch"
         );
+        assert_eq!(executor.store.len(), 0);
 
+        assert!(futures::poll!(storing.as_mut()).is_pending());
+        assert_eq!(
+            executor.submitted.get(),
+            2 * PUTS_PER_YIELD,
+            "the shard yields again after the second batch"
+        );
+        assert_eq!(executor.store.len(), 0);
+
+        assert!(futures::poll!(storing.as_mut()).is_pending());
+        assert_eq!(
+            executor.submitted.get(),
+            logs,
+            "every put is submitted before waiting for any of them to finish"
+        );
+        assert_eq!(executor.gates.borrow().len(), logs);
+        assert_eq!(executor.store.len(), 0);
+
+        executor.release_all();
         storing.await;
 
-        assert_eq!(objects.executor().store().len(), logs);
+        assert_eq!(executor.store.len(), logs);
         let Ok(ShardFrame::Lifecycle(LifecycleFrame::GeoPositionsStored(finished))) =
             inbox.try_recv()
         else {
@@ -2116,5 +2191,46 @@ mod tests {
         };
         assert_eq!(finished.stored.len(), logs);
         assert_eq!(finished.failed, []);
+    }
+
+    #[compio::test]
+    async fn given_a_cancelled_round_when_it_yields_between_batches_should_stop_without_encoding_more_or_reporting()
+     {
+        let logs = 2 * PUTS_PER_YIELD + 1;
+        let executor = GatedExecutor::default();
+        let objects = Rc::new(ExecutorTopicObjects::new(
+            executor.clone(),
+            KeyLayout::new("iggy").unwrap(),
+        ));
+        let (sender, inbox, _) = crate::shard_channel(1, 1, 1);
+        let puts: Vec<_> = (1..=u64::try_from(logs).unwrap())
+            .map(|topic_id| (key(topic_id), BTreeMap::from([(0, billing_at(topic_id))])))
+            .collect();
+        let deletes = vec![key(99)];
+        let scope = TierScope::new();
+        let mut storing = pin!(store_positions(
+            Rc::clone(&objects) as Rc<dyn TopicObjects>,
+            sender,
+            (1, IggyTimestamp::now()),
+            puts,
+            deletes,
+            scope.token(),
+        ));
+
+        assert!(futures::poll!(storing.as_mut()).is_pending());
+        assert_eq!(executor.submitted.get(), PUTS_PER_YIELD);
+
+        scope.cancel();
+        storing.await;
+
+        assert_eq!(
+            executor.submitted.get(),
+            PUTS_PER_YIELD,
+            "remaining batches and deletes are skipped once the round is cancelled"
+        );
+        assert!(
+            inbox.try_recv().is_err(),
+            "a cancelled round sends no stale GeoPositionsStored frame"
+        );
     }
 }

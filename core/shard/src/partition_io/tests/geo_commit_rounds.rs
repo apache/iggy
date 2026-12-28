@@ -27,20 +27,27 @@ use crate::geo_link_positions::LinkPositions;
 use crate::geo_positions::GeoPositionSettings;
 use crate::shards_table::PartitionShards;
 use crate::{ShardMesh, shard_mesh_channels};
-use iggy_binary_protocol::ConsumerGroupOwner;
+use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
-use iggy_common::{GeoMode, TopicType};
+use iggy_binary_protocol::{AckLevel, ConsumerGroupOwner, WireConsumer, WireIdentifier};
+use iggy_common::{ConsumerKind, GeoMode, TopicType};
 use iggy_object_store::{
     InlineTierExecutor, MemoryStore, ObjectStore, PositionHolder, PositionValue, PositionsObject,
 };
 use metadata::stm::consumer_group::ConsumerGroup;
 use partitions::{ExecutorTopicObjects, TopicObjects};
 
-/// The shards of the node.
-const SHARDS: u16 = 2;
+/// The shards of the node: shard 0 is stalled, shard 1 runs the position
+/// rounds, and shard 2 owns the partition and holds consumer offset stores.
+const SHARDS: u16 = 3;
 
-/// The shard that owns every partition of the node.
-const PARTITION_SHARD: u16 = 1;
+/// The lowest shard that owns partitions when `skip_shard_zero_for_partitions`
+/// is on, which organizes the position rounds.
+const ROUND_SHARD: u16 = 1;
+
+/// A non-round shard that owns the partition [`namespace`] and holds the
+/// offset stores of its consumers.
+const PARTITION_SHARD: u16 = 2;
 
 /// The revision that the test owner's metadata and routes give the
 /// partitions here.
@@ -53,13 +60,17 @@ const OWNER_METADATA_OP: u64 = 1;
 /// The node's store of positions, in memory.
 type StoredPositions = ExecutorTopicObjects<InlineTierExecutor<MemoryStore>>;
 
-/// Shard [`PARTITION_SHARD`] of a node that keeps its partitions off shard
-/// 0, the primary of the partitions of a geo topic of this cluster with the
-/// group [`GROUP`], and the store it puts the positions in. It holds the
-/// replies of the offset stores that groups send themselves until a round
-/// stores their positions. Nothing drains the inboxes of shard 0, which stay
-/// in the returned mesh, as while a metadata checkpoint holds it.
-fn partition_shard() -> (IoTestShard, Rc<StoredPositions>, ShardMesh) {
+/// Build shard `shard_id` inside a [`SHARDS`]-shard node that keeps its
+/// partitions off shard 0, mounting [`namespace`] only when `owns_partition`
+/// is true.
+fn node_shard(
+    shard_id: u16,
+    owns_partition: bool,
+    senders: &[TaggedSender],
+    inbox: Receiver<ShardFrame>,
+    reply_inbox: Receiver<ShardFrame>,
+    stored: &Rc<StoredPositions>,
+) -> IoTestShard {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (mut owner, _) = test_owner_with_slots(
         &bus,
@@ -78,23 +89,24 @@ fn partition_shard() -> (IoTestShard, Rc<StoredPositions>, ShardMesh) {
                 Box::new(ConsumerGroup::new(u64::from(GROUP), Arc::from("billing"))),
             );
         },
-        Some((
-            ShardId::new(PARTITION_SHARD),
-            partitions::TransferSlots::new(1),
-        )),
+        Some((ShardId::new(shard_id), partitions::TransferSlots::new(1))),
     );
-    let (senders, mut inboxes, mut reply_inboxes) = shard_mesh_channels(SHARDS, 64, 64);
-    let own = usize::from(PARTITION_SHARD);
-    owner.id = PARTITION_SHARD;
-    owner.senders = senders.clone();
+    owner.id = shard_id;
+    owner.senders = senders.to_vec();
     owner.partition_shards = PartitionShards::new(SHARDS, true);
-    owner.inbox = inboxes[own].take().expect("the shard's inbox");
-    owner.reply_inbox = reply_inboxes[own].take().expect("the shard's reply inbox");
+    owner.inbox = inbox;
+    owner.reply_inbox = reply_inbox;
     {
         let partitions = owner.plane.partitions();
-        let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
-        partition.set_created_revision(CREATED_REVISION);
-        partition.register_builtin_state_machines().unwrap();
+        if owns_partition {
+            let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
+            partition.set_created_revision(CREATED_REVISION);
+            partition.register_builtin_state_machines().unwrap();
+        } else {
+            for partition_id in 0..TEST_PARTITIONS {
+                let _ = partitions.remove(&IggyNamespace::new(0, 0, partition_id));
+            }
+        }
     }
     owner.set_geo_positions(Some(GeoPositionSettings {
         origin: "dc-a".to_owned(),
@@ -105,12 +117,49 @@ fn partition_shard() -> (IoTestShard, Rc<StoredPositions>, ShardMesh) {
         link_peers: Vec::new(),
         link_positions: LinkPositions::default(),
     }));
+    owner.set_topic_objects(Some(Rc::clone(stored) as Rc<dyn TopicObjects>));
+    owner
+}
+
+/// Shard [`ROUND_SHARD`] and shard [`PARTITION_SHARD`] of a 3-shard node that
+/// keeps its partitions off shard 0, with shard 0's inbox left unread in the
+/// returned mesh as while a metadata checkpoint holds it.
+fn three_shard_node() -> (IoTestShard, IoTestShard, Rc<StoredPositions>, ShardMesh) {
+    let (senders, mut inboxes, mut reply_inboxes) = shard_mesh_channels(SHARDS, 64, 64);
     let stored = Rc::new(ExecutorTopicObjects::new(
         InlineTierExecutor::new(MemoryStore::new()),
         layout(),
     ));
-    owner.set_topic_objects(Some(Rc::clone(&stored) as Rc<dyn TopicObjects>));
-    (owner, stored, (senders, inboxes, reply_inboxes))
+    let round_index = usize::from(ROUND_SHARD);
+    let partition_index = usize::from(PARTITION_SHARD);
+    let round_shard = node_shard(
+        ROUND_SHARD,
+        false,
+        &senders,
+        inboxes[round_index].take().expect("round shard inbox"),
+        reply_inboxes[round_index]
+            .take()
+            .expect("round shard reply inbox"),
+        &stored,
+    );
+    let partition_shard = node_shard(
+        PARTITION_SHARD,
+        true,
+        &senders,
+        inboxes[partition_index]
+            .take()
+            .expect("partition shard inbox"),
+        reply_inboxes[partition_index]
+            .take()
+            .expect("partition shard reply inbox"),
+        &stored,
+    );
+    (
+        round_shard,
+        partition_shard,
+        stored,
+        (senders, inboxes, reply_inboxes),
+    )
 }
 
 /// Commit messages to the partition [`namespace`] through `offset`, each
@@ -196,6 +245,36 @@ async fn install_store_owner(owner: &IoTestShard) {
     }
 }
 
+/// A `StoreConsumerOffset` from the client of [`group_store`] storing `offset`
+/// under `request`.
+fn group_store_at(offset: u64, request: u64) -> Message<RoutedRequestHeader> {
+    let body = StoreConsumerOffsetRequest {
+        consumer: WireConsumer {
+            kind: ConsumerKind::ConsumerGroup.as_code(),
+            id: WireIdentifier::Numeric(GROUP),
+        },
+        stream_id: WireIdentifier::Numeric(0),
+        topic_id: WireIdentifier::Numeric(0),
+        partition_id: Some(0),
+        offset,
+        ack: AckLevel::Quorum,
+    }
+    .to_bytes();
+    let header_size = size_of::<RoutedRequestHeader>();
+    let size = header_size + body.len();
+    let mut message = Message::<RoutedRequestHeader>::new(size);
+    message.as_mut_slice()[header_size..].copy_from_slice(&body);
+    message.transmute_header(|_, header: &mut RoutedRequestHeader| {
+        header.command = Command::Request;
+        header.operation = Operation::StoreConsumerOffset;
+        header.client = 1;
+        header.session = 1;
+        header.request = request;
+        header.group = namespace().inner();
+        header.size = u32::try_from(size).unwrap();
+    })
+}
+
 /// `request` as a shard of the node dispatches it here: at the revision
 /// [`CREATED_REVISION`] of the partition, from a client that saw
 /// [`OWNER_METADATA_OP`] through a node that applied it.
@@ -206,6 +285,33 @@ fn dispatched(request: Message<RoutedRequestHeader>) -> Message<RoutedRequestHea
         header.minimum_metadata_op = OWNER_METADATA_OP;
         header.metadata_watermark = OWNER_METADATA_OP;
     })
+}
+
+/// Submit `request` on `owner` and wait for its held reply, returning the
+/// reply status.
+async fn submit_and_await_status(
+    owner: &IoTestShard,
+    request: Message<RoutedRequestHeader>,
+) -> u32 {
+    let (reply, replies) = channel(1);
+    owner.submit_direct_send(dispatched(request), reply).await;
+    let deadline = std::time::Instant::now() + COMMIT_HOLD_TIMEOUT + Duration::from_secs(2);
+    let answer = loop {
+        if let Ok(answer) = replies.try_recv() {
+            break answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held store got no answer"
+        );
+        compio::time::sleep(TASK_POLL_INTERVAL).await;
+    };
+    answer
+        .unwrap()
+        .try_into_typed::<ReplyHeader>()
+        .unwrap()
+        .header()
+        .status
 }
 
 /// The position of the group [`GROUP`] on the partition [`namespace`] in
@@ -230,44 +336,52 @@ async fn stored_position(stored: &StoredPositions) -> Option<PositionValue> {
 #[compio::test]
 async fn given_a_node_that_keeps_partitions_off_shard_0_when_shard_0_stalls_should_answer_the_held_store_of_another_shard()
  {
-    let (owner, stored, (_, stalled, _)) = partition_shard();
+    let (round_shard, partition_shard, stored, (_, stalled, _)) = three_shard_node();
+    let next_offset = STORED_OFFSET + 1;
 
-    let (answer, position) = pumped(&owner, async {
-        populate_through(&owner, STORED_OFFSET).await;
-        install_store_owner(&owner).await;
-        let (reply, replies) = channel(1);
-        owner
-            .submit_direct_send(dispatched(group_store()), reply)
-            .await;
-        let deadline = std::time::Instant::now() + COMMIT_HOLD_TIMEOUT + Duration::from_secs(2);
-        let answer = loop {
-            if let Ok(answer) = replies.try_recv() {
-                break answer;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the held store got no answer"
-            );
-            compio::time::sleep(TASK_POLL_INTERVAL).await;
-        };
-        (answer, stored_position(&stored).await)
-    })
+    let ((first_status, first_position), (second_status, second_position)) = pumped(
+        &round_shard,
+        pumped(&partition_shard, async {
+            populate_through(&partition_shard, next_offset).await;
+            install_store_owner(&partition_shard).await;
+
+            // First store starts a round directly via GeoCommitsWaiting on
+            // shard 1, exercising cross-shard reporting and notification for
+            // shard 2 while shard 0 is stalled.
+            let first_status = submit_and_await_status(&partition_shard, group_store()).await;
+            let first_position = stored_position(&stored).await;
+
+            // Second store arrives inside the 50 ms offset_upload_interval,
+            // so only shard 1's tick_geo_positions starts the next round.
+            let second_status =
+                submit_and_await_status(&partition_shard, group_store_at(next_offset, 2)).await;
+            let second_position = stored_position(&stored).await;
+
+            (
+                (first_status, first_position),
+                (second_status, second_position),
+            )
+        }),
+    )
     .await;
 
-    let status = answer
-        .unwrap()
-        .try_into_typed::<ReplyHeader>()
-        .unwrap()
-        .header()
-        .status;
     assert_eq!(
-        status, 0,
+        first_status, 0,
         "a round of the shards that own partitions stores the position"
     );
     assert_eq!(
-        position,
+        first_position,
         Some(PositionValue::Offset(STORED_OFFSET)),
         "the store is answered once the node's object holds the offset it stored"
+    );
+    assert_eq!(
+        second_status, 0,
+        "the round shard's tick starts the next paced round"
+    );
+    assert_eq!(
+        second_position,
+        Some(PositionValue::Offset(next_offset)),
+        "the paced round stores the follow-up offset"
     );
     let shard_zero = stalled[0].as_ref().unwrap();
     while let Ok(frame) = shard_zero.try_recv() {
@@ -278,9 +392,43 @@ async fn given_a_node_that_keeps_partitions_off_shard_0_when_shard_0_stalls_shou
                     LifecycleFrame::GeoCommitsWaiting { .. }
                         | LifecycleFrame::ReportGeoPositions { .. }
                         | LifecycleFrame::GeoPositionsReported(_)
+                        | LifecycleFrame::GeoPositionsPublished { .. }
+                        | LifecycleFrame::GeoPositionsStored(_)
                 )
             ),
             "shard 0 takes no part in the rounds"
         );
     }
+}
+
+#[compio::test]
+async fn given_shard_0_when_partitions_skip_shard_0_should_start_no_geo_position_rounds() {
+    let (senders, mut inboxes, mut reply_inboxes) = shard_mesh_channels(SHARDS, 64, 64);
+    let stored = Rc::new(ExecutorTopicObjects::new(
+        InlineTierExecutor::new(MemoryStore::new()),
+        layout(),
+    ));
+    let shard_zero = node_shard(
+        0,
+        false,
+        &senders,
+        inboxes[0].take().expect("shard 0 inbox"),
+        reply_inboxes[0].take().expect("shard 0 reply inbox"),
+        &stored,
+    );
+
+    shard_zero.tick_geo_positions();
+    shard_zero.start_geo_positions_round(IggyTimestamp::now());
+    shard_zero.on_geo_commits_waiting(vec![(0, 0)]);
+
+    for inbox in inboxes.into_iter().flatten() {
+        assert!(
+            inbox.try_recv().is_err(),
+            "shard 0 must not broadcast round frames when partitions skip shard 0"
+        );
+    }
+    assert!(
+        shard_zero.inbox.try_recv().is_err(),
+        "shard 0 must not enqueue round frames to itself"
+    );
 }
