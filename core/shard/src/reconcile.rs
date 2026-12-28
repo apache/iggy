@@ -373,9 +373,9 @@ where
     }
 
     /// Whether the partition mounted under `namespace` is still the
-    /// incarnation `created_revision` that a cleanup request was staged for.
-    /// A delete and a create of the topic can mount another one under the
-    /// same ids while the request waits in the inbox.
+    /// incarnation `created_revision` that work was staged for. A delete and
+    /// a create of the topic can mount another one under the same ids while
+    /// that work waits.
     pub(crate) fn mounts_incarnation(
         &self,
         namespace: IggyNamespace,
