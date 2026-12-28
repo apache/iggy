@@ -25,12 +25,14 @@ use crate::clients::producer_error_callback::ErrorCtx;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
-use iggy_common::{IggyError, with_binary_lineage};
+use iggy_common::{IggyError, IggyMessage, IggyMessageHeader, with_binary_lineage};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::{Arc, Weak};
 use std::task::Poll;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::coop::unconstrained;
+use tokio::task::yield_now;
 use topic::{Numbered, Refusals, Start, TopicLanes};
 use tracing::error;
 
@@ -38,6 +40,10 @@ use tracing::error;
 /// the topic lost partitions again, so a batch that needs more has a backend that keeps naming a
 /// missing one.
 const MAX_REROUTES: usize = 3;
+
+/// How many completed lookups a worker processes before it yields. It drains them outside Tokio's
+/// task budget, so without this limit a large flush would hold up other tasks.
+const LOOKUPS_PER_TURN: usize = 64;
 
 /// The writes of one worker. The batches of one partition of a topic go one at a time, in the
 /// order the worker routed them, and the batches of different partitions go independently, so a
@@ -196,9 +202,16 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         match event {
             Event::Targeted(targeted) => {
                 self.targeted(*targeted).await;
-                // Batches whose targets are known together can share a write.
-                while let Some(Some(next)) = self.lookups.next().now_or_never() {
+                // Exhausting Tokio's cooperative budget can make ready lookups appear
+                // pending and split a batch across writes. Drain ready lookups without
+                // that budget and yield periodically to let other tasks run.
+                let mut taken: usize = 1;
+                while let Some(Some(next)) = unconstrained(self.lookups.next()).now_or_never() {
                     self.targeted(next).await;
+                    taken += 1;
+                    if taken.is_multiple_of(LOOKUPS_PER_TURN) {
+                        yield_now().await;
+                    }
                 }
             }
             Event::Written(written) => self.written(written).await,
@@ -404,31 +417,28 @@ async fn target_of<C: ProducerCoreBackend>(
     .await
 }
 
-/// Writes batches of one destination in one request, and reports a failure to the error callback.
-/// Each batch keeps its byte-budget permits until the write returns. Batches whose partition is
-/// gone come back instead.
+/// Writes the batches for one partition in a single request and reports failures to the error
+/// callback. [`Start::Alone`] carries one batch with an unknown partition. The batches share their
+/// stream, topic, sign-in and transforms, but their partitioning can differ. Each batch keeps its
+/// byte-budget permits until the write returns. Batches whose partition is gone come back instead.
 async fn write<C: ProducerCoreBackend>(
     core: &C,
     mut batches: Vec<Numbered>,
     start: Start,
     err_sender: &flume::Sender<ErrorCtx>,
 ) -> WriteEnd {
-    let lengths_behind: Vec<usize> = batches
-        .iter()
-        .skip(1)
-        .map(|numbered| numbered.batch.inner.messages.len())
-        .collect();
-    let mut messages = Vec::new();
-    for numbered in &mut batches {
-        if messages.is_empty() {
-            messages = std::mem::take(&mut numbered.batch.inner.messages);
-        } else {
-            messages.append(&mut numbered.batch.inner.messages);
-        }
-    }
-    let Some(Numbered { batch: first, .. }) = batches.first() else {
+    let Some((Numbered { batch: first, .. }, behind)) = batches.split_first_mut() else {
         return WriteEnd::Done;
     };
+    let lengths_behind: Vec<usize> = behind
+        .iter()
+        .map(|numbered| numbered.batch.inner.messages.len())
+        .collect();
+    let mut messages = std::mem::take(&mut first.inner.messages);
+    messages.reserve(lengths_behind.iter().sum());
+    for numbered in behind {
+        messages.extend(std::mem::take(&mut numbered.batch.inner.messages));
+    }
     let ShardMessage {
         stream,
         topic,
@@ -453,20 +463,13 @@ async fn write<C: ProducerCoreBackend>(
         Ok(_) => WriteEnd::Done,
         Err(PartitionSendError::Failed(error)) => {
             let next = next_failure(&error);
-            report_failure(error, &first.inner, err_sender).await;
+            report_write_failure(error, &mut batches, &lengths_behind, err_sender).await;
             next.map_or(WriteEnd::Done, WriteEnd::Refused)
         }
         Err(PartitionSendError::Missing { batch, error }) => {
-            let (mut unwritten, transforms) = batch.into_parts();
-            let mut behind = batches.iter_mut();
-            let oldest = behind.next();
-            for (numbered, length) in behind.zip(lengths_behind).rev() {
-                let kept = unwritten.len().saturating_sub(length);
-                numbered.batch.inner.messages = unwritten.split_off(kept);
-                numbered.batch.transforms = transforms;
-            }
-            if let Some(numbered) = oldest {
-                numbered.batch.inner.messages = unwritten;
+            let (unwritten, transforms) = batch.into_parts();
+            hand_back(&mut batches, &lengths_behind, unwritten);
+            for numbered in &mut batches {
                 numbered.batch.transforms = transforms;
             }
             WriteEnd::Missing { batches, error }
@@ -519,6 +522,70 @@ async fn fail_unsent<C: ProducerCoreBackend>(
     let messages = std::mem::take(&mut batch.inner.messages);
     core.fail_unsent(PartitionBatch::resumed(messages, batch.transforms), error)
         .await
+}
+
+/// Restores the unconfirmed suffix to its original batches. Working backwards keeps each
+/// message with its partitioning even if the failure left only part of a batch unconfirmed.
+/// `lengths_behind` omits the first batch, which receives any remaining messages.
+fn hand_back(batches: &mut [Numbered], lengths_behind: &[usize], mut messages: Vec<IggyMessage>) {
+    let Some((first, behind)) = batches.split_first_mut() else {
+        return;
+    };
+    for (numbered, length) in behind.iter_mut().zip(lengths_behind).rev() {
+        let kept = messages.len().saturating_sub(*length);
+        numbered.batch.inner.messages = messages.split_off(kept);
+    }
+    first.batch.inner.messages = messages;
+}
+
+/// Reports each consecutive group of unconfirmed messages with the same partitioning override.
+async fn report_write_failure(
+    mut error: IggyError,
+    batches: &mut [Numbered],
+    lengths_behind: &[usize],
+    err_sender: &flume::Sender<ErrorCtx>,
+) {
+    if let IggyError::ProducerSendFailed { failed, .. } = &mut error {
+        let messages = Arc::try_unwrap(std::mem::take(failed))
+            .unwrap_or_else(|shared| shared.iter().map(copy_message).collect());
+        hand_back(batches, lengths_behind, messages);
+    }
+    let mut reported = false;
+    for run in batches.chunk_by_mut(|previous, next| {
+        previous.batch.inner.partitioning == next.batch.inner.partitioning
+    }) {
+        let messages: Vec<IggyMessage> = run
+            .iter_mut()
+            .flat_map(|numbered| std::mem::take(&mut numbered.batch.inner.messages))
+            .collect();
+        // The write committed every message of this group.
+        let (Some(first), false) = (run.first(), messages.is_empty()) else {
+            continue;
+        };
+        let part = error_with_messages(error.clone(), messages);
+        report_failure(part, &first.batch.inner, err_sender).await;
+        reported = true;
+        // Only the first report has the confirmations.
+        if let IggyError::ProducerSendFailed { committed, .. } = &mut error {
+            *committed = Arc::default();
+        }
+    }
+    if !reported && let Some(Numbered { batch, .. }) = batches.first() {
+        report_failure(error, &batch.inner, err_sender).await;
+    }
+}
+
+/// Copies the header and shares the payload buffers.
+#[expect(
+    clippy::unnecessary_struct_initialization,
+    reason = "the header fields are Copy but the header itself cannot move out of a borrowed message"
+)]
+fn copy_message(message: &IggyMessage) -> IggyMessage {
+    IggyMessage {
+        header: IggyMessageHeader { ..message.header },
+        payload: message.payload.clone(),
+        user_headers: message.user_headers.clone(),
+    }
 }
 
 async fn report_failure(

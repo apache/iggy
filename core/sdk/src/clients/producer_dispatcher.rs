@@ -18,9 +18,11 @@
 use crate::clients::producer::ProducerCoreBackend;
 use crate::clients::producer_config::{BackgroundConfig, BackpressureMode};
 use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
-use crate::clients::producer_sharding::{Destination, Shard, ShardMessage, ShardMessageWithPermit};
+use crate::clients::producer_sharding::{
+    Destination, MeasuredMessage, Shard, ShardMessage, ShardMessageWithPermit,
+};
 use futures::FutureExt;
-use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
+use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning};
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -124,10 +126,10 @@ use tokio::task::JoinHandle;
 /// ## Memory budget
 ///
 /// [`dispatch()`](Self::dispatch) charges a batch against a budget of
-/// [`BackgroundConfig::max_buffer_size`] bytes before queueing it. The charge is released when
-/// [`ProducerCoreBackend::send_internal`] returns, so the budget covers queued sends and requests
-/// whose result is still pending. What gets charged is the size [`ShardMessage`] reports, which
-/// counts stream and topic identifiers alongside the messages rather than payloads alone.
+/// [`BackgroundConfig::max_buffer_size`] bytes before queueing it. The batch stays charged while
+/// queued, in flight or awaiting a retry. The dispatcher releases the charge when the write
+/// succeeds or fails permanently. The size reported by [`ShardMessage`] includes the stream and
+/// topic identifiers, the partitioning override if present, and the messages.
 ///
 /// [`BackgroundConfig::failure_mode`] decides how the byte budget backpressures the caller. The
 /// bounded channel feeding each shard is a separate source of backpressure and can also make a
@@ -168,11 +170,10 @@ impl ProducerDispatcher {
     /// [`BackgroundConfig::sharding`] decides which of the
     /// [`BackgroundConfig::num_shards`] workers receives each batch.
     ///
-    /// The dispatcher also starts an error task. When a shard receives
-    /// [`IggyError::ProducerSendFailed`] from its backend, it sends the context to this task, which
-    /// invokes the [`ErrorCallback`] configured through [`BackgroundConfig::error_callback`]. A
-    /// custom backend error that is not `ProducerSendFailed` is logged by the shard and does not
-    /// invoke the callback.
+    /// When a backend returns [`IggyError::ProducerSendFailed`], the dispatcher invokes
+    /// [`BackgroundConfig::error_callback`]. A failed request can trigger multiple calls.
+    /// See [`ErrorCtx`] for grouping and ordering guarantees. The worker logs other backend
+    /// errors without invoking the callback.
     ///
     /// Two semaphores enforce [`BackgroundConfig::max_buffer_size`] and
     /// [`BackgroundConfig::max_in_flight`]. Both are shared by every shard and therefore apply to
@@ -262,8 +263,6 @@ impl ProducerDispatcher {
     /// );
     /// # }
     /// ```
-    ///
-    /// [`ErrorCallback`]: crate::clients::producer_error_callback::ErrorCallback
     #[expect(
         clippy::needless_pass_by_value,
         reason = "a public signature of a published crate"
@@ -331,10 +330,9 @@ impl ProducerDispatcher {
 
     /// Queues a batch on one of the worker [`Shard`]s and returns without waiting for it to be written.
     ///
-    /// The batch is charged against the [`BackgroundConfig::max_buffer_size`] semaphore before it is
-    /// queued. Its permit travels with it, so those bytes stay charged until
-    /// [`ProducerCoreBackend::send_internal`] returns. A batch larger than the entire budget can
-    /// never be charged and fails with
+    /// The dispatcher reserves space under [`BackgroundConfig::max_buffer_size`] before queueing
+    /// the batch. It retains that space through retries until the write succeeds or fails
+    /// permanently. A batch larger than the entire budget fails with
     /// [`IggyError::BackgroundSendBufferOverflow`].
     ///
     /// When the budget is exhausted, [`BackgroundConfig::failure_mode`] decides what happens to the
@@ -487,13 +485,13 @@ impl ProducerDispatcher {
             return Err(IggyError::ProducerClosed);
         }
 
-        let shard_message = ShardMessage {
+        let measured = MeasuredMessage::new(ShardMessage {
             stream,
             topic,
             messages,
             partitioning,
-        };
-        let batch_bytes = shard_message.get_size_bytes();
+        });
+        let batch_bytes = measured.size_bytes();
 
         if self.config.max_buffer_size != 0 && batch_bytes > self.config.max_buffer_size {
             return Err(IggyError::BackgroundSendBufferOverflow);
@@ -538,7 +536,7 @@ impl ProducerDispatcher {
 
         let shard_ix = self.config.sharding.pick_shard(
             self.shards.len(),
-            &shard_message.messages,
+            measured.messages(),
             &topic_order.stream,
             &topic_order.topic,
         );
@@ -550,7 +548,7 @@ impl ProducerDispatcher {
         shard
             .send(ShardMessageWithPermit::in_order_of(
                 topic_order,
-                shard_message,
+                measured,
                 bytes_permit,
             ))
             .await
@@ -609,6 +607,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    use iggy_common::Sizeable;
     use tokio::time::sleep;
 
     use crate::clients::producer::{MockProducerCoreBackend, no_confirmations};

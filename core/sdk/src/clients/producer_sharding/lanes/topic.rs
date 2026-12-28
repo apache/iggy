@@ -157,8 +157,10 @@ impl TopicLanes {
     }
 
     /// Starts the write of `start`, or returns `None` when its batches moved on since it became
-    /// ready. The batches behind the first one join its write while they share its destination,
-    /// up to `merge_bytes_max` bytes.
+    /// ready. The batches behind the first one join its write while they have the same target and
+    /// [`shares_request_with`](ShardMessageWithPermit::shares_request_with) holds, whatever their
+    /// keys, up to `merge_bytes_max` bytes and while one request can hold their timestamps. A batch
+    /// with a [`SendTarget::Picked`] target is written alone.
     pub(super) fn start(&mut self, start: Start, merge_bytes_max: u64) -> Option<Vec<Numbered>> {
         let partition_id = match start {
             Start::Partition(partition_id) => partition_id,
@@ -178,7 +180,7 @@ impl TopicLanes {
             target,
             keyed_count,
         };
-        let mut size_bytes = numbered.batch.size_bytes;
+        let mut extent = numbered.batch.extent;
         let mut batches = vec![numbered];
         if !matches!(target, SendTarget::Picked { .. }) {
             while let Some(next) = lane.waiting.front()
@@ -186,11 +188,10 @@ impl TopicLanes {
                 && next.keyed_count == keyed_count
                 && next_balanced.is_none_or(|balanced| next.numbered.seq < balanced)
                 && batches[0].batch.shares_request_with(&next.numbered.batch)
-                && let Some(merged_bytes) = size_bytes.checked_add(next.numbered.batch.size_bytes)
-                && merged_bytes <= merge_bytes_max.min(u64::from(u32::MAX))
+                && let Some(joined) = extent.joined(next.numbered.batch.extent, merge_bytes_max)
                 && let Some(merged) = lane.waiting.pop_front()
             {
-                size_bytes = merged_bytes;
+                extent = joined;
                 batches.push(merged.numbered);
             }
         }
