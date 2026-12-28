@@ -22,6 +22,7 @@ package org.apache.iggy.client.blocking.http;
 import org.apache.iggy.client.blocking.ConsumerOffsetsClientBaseTest;
 import org.apache.iggy.client.blocking.IggyBaseClient;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.ConsumerId;
@@ -46,24 +47,26 @@ class ConsumerOffsetsHttpClientTest extends ConsumerOffsetsClientBaseTest {
         return HttpClientFactory.create(serverHost(), serverHttpPort());
     }
 
-    // HTTP cannot follow the partition assignment of a consumer group, so the server refuses the group kind
-    // instead of reading or writing the offset of the plain consumer that has the same id.
+    // HTTP cannot hold the membership of a consumer group, so the server refuses to write the offset of a group.
+    // A read of the group offset is allowed, and it must not return the plain consumer that has the same id.
     @Test
-    void shouldRefuseTheOffsetOfAConsumerGroupWithoutTouchingThePlainConsumer() {
+    void shouldRefuseToWriteTheOffsetOfAConsumerGroupWithoutTouchingThePlainConsumer() {
         // given
         client.messages()
                 .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
         var group = Consumer.group(1230L);
         var plainConsumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1230L));
         var offsets = client.consumerOffsets();
+        offsets.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), plainConsumer, BigInteger.ZERO);
 
         // when / then
         assertRefusedAsUnavailable(
                 () -> offsets.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group, BigInteger.ZERO));
-        assertRefusedAsUnavailable(() -> offsets.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group));
         assertRefusedAsUnavailable(() -> offsets.deleteConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group));
-        assertThat(offsets.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), plainConsumer))
-                .isEmpty();
+        var groupOffset = offsets.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group);
+        var plainOffset = offsets.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), plainConsumer);
+        assertThat(groupOffset).isEmpty();
+        assertThat(plainOffset).map(ConsumerOffsetInfo::storedOffset).contains(BigInteger.ZERO);
     }
 
     private static void assertRefusedAsUnavailable(ThrowingCallable call) {
