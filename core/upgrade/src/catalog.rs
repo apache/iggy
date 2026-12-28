@@ -72,13 +72,13 @@ const EDGE_14_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_e
 const EDGE_15_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
 /// The test that restarts one stopped history through revision 17 on the candidate.
 pub const CANDIDATE_CHAIN_EVIDENCE: &str = "cluster::release_chain::given_one_history_through_revision_17_when_restarting_on_the_candidate_should_keep_every_record";
-const EDGE_4_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_4_wire_17_when_restarting_on_edge_19_wire_26_should_reopen_all_three_disks";
-const EDGE_11_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_11_wire_18_when_restarting_on_edge_19_wire_26_should_reopen_all_three_disks";
-const EDGE_12_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_12_wire_18_when_restarting_on_edge_19_wire_26_should_reopen_all_three_disks";
-const EDGE_13_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_13_wire_19_when_restarting_on_edge_19_wire_26_should_reopen_all_three_disks";
-const EDGE_14_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_14_wire_20_when_restarting_on_edge_19_wire_26_should_reopen_all_three_disks";
-const EDGE_15_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_15_wire_21_when_restarting_on_edge_19_wire_26_should_reopen_all_three_disks";
-const EDGE_16_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_19_wire_26_should_reopen_all_three_disks";
+const EDGE_4_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_4_wire_17_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
+const EDGE_11_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_11_wire_18_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
+const EDGE_12_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_12_wire_18_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
+const EDGE_13_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_13_wire_19_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
+const EDGE_14_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_14_wire_20_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
+const EDGE_15_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_15_wire_21_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
+const EDGE_16_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -341,9 +341,9 @@ fn migration_restarts(wire_23: &ReleaseKey) -> Result<Vec<MigrationStep>, Matrix
 }
 
 /// The coordinated restarts from published builds to the candidate, each
-/// qualified by the restart of that source build on edge.19 at wire 26.
+/// qualified by the restart of that source build on edge.19 at wire 29.
 fn candidate_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, MatrixError> {
-    if *candidate_key != ReleaseKey::parse(EDGE_19_SERVER_RELEASE, 26)? {
+    if *candidate_key != ReleaseKey::parse(EDGE_19_SERVER_RELEASE, 29)? {
         return Ok(Vec::new());
     }
     let restarts: &[(&str, u32, &[&str])] = &[
