@@ -384,18 +384,24 @@ impl PartitionFollow {
     }
 
     /// An answer came in the link session `session`. A new session can
-    /// reach another node of the origin, whose log need not hold the rest of
-    /// a batch that the old one cut, so a piece held from another session
-    /// is dropped and the next read starts at the shadow's next offset.
+    /// reach another node of the origin, or an origin restored from a
+    /// backup, whose log need not hold the rest of a batch that the old one
+    /// cut and can hold offsets that the old one proved gone. So a piece
+    /// held and a gap proven in another session are dropped, and the next
+    /// read starts at the shadow's next offset.
     pub fn on_session(&mut self, session: PeerSession) {
         if self.session.replace(session) != Some(session) {
             let _: Option<FetchedBatch> = self.assembler.reset();
+            self.gap = None;
         }
     }
 
-    /// The whole fetch failed before any partition was read.
+    /// The whole fetch failed before any partition was read. The next
+    /// answer can come in another session, so the read after the backoff
+    /// starts at the shadow's next offset.
     pub fn on_link_failed(&mut self) -> NextRead {
         let _: Option<FetchedBatch> = self.assembler.reset();
+        self.gap = None;
         self.failures = self.failures.saturating_add(1);
         self.state = Some(PullState::WaitingForLink);
         NextRead::AfterBackoff
