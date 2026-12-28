@@ -57,7 +57,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::poll_fn;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use consensus::{Consensus, MetadataHandle, PartitionsHandle};
@@ -99,6 +101,10 @@ const ROUND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shard waits for the reply of a command it proposed before it
 /// proposes again for that partition.
 const COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The objects that a round encodes and submits before it lets the other
+/// tasks of its shard run, such as the fresh uploads that producers wait for.
+const PUTS_PER_YIELD: usize = 16;
 
 /// What a node needs to carry the positions of its groups.
 #[derive(Debug, Clone)]
@@ -1683,7 +1689,11 @@ async fn store_positions(
     };
     let mut stores = Vec::with_capacity(puts.len());
     let mut puts_in_flight = Vec::with_capacity(puts.len());
-    for (key, positions) in puts {
+    for (index, (key, positions)) in puts.into_iter().enumerate() {
+        // The puts submitted so far go on meanwhile.
+        if index > 0 && index.is_multiple_of(PUTS_PER_YIELD) {
+            yield_now().await;
+        }
         let object = PositionsObject {
             key: key.clone(),
             published_at: now.as_micros(),
@@ -1736,9 +1746,27 @@ fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Let the other tasks of the shard run before the caller goes on.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|context| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
-    use iggy_object_store::PositionValue;
+    use std::pin::pin;
+
+    use iggy_object_store::{InlineTierExecutor, KeyLayout, MemoryStore, PositionValue};
+    use partitions::ExecutorTopicObjects;
 
     use super::*;
 
@@ -1950,5 +1978,46 @@ mod tests {
             )]
         );
         assert_eq!(first.len(), 1, "a node's first round stores what it leads");
+    }
+
+    #[compio::test]
+    async fn given_a_round_of_many_logs_when_it_stores_them_should_let_the_shard_run_between_batches()
+     {
+        let logs = 2 * PUTS_PER_YIELD + 1;
+        let objects = Rc::new(ExecutorTopicObjects::new(
+            InlineTierExecutor::new(MemoryStore::new()),
+            KeyLayout::new("iggy").unwrap(),
+        ));
+        let (sender, inbox, _) = crate::shard_channel(1, 1, 1);
+        let puts: Vec<_> = (1..=u64::try_from(logs).unwrap())
+            .map(|topic_id| (key(topic_id), BTreeMap::from([(0, billing_at(topic_id))])))
+            .collect();
+        let scope = TierScope::new();
+        let mut storing = pin!(store_positions(
+            Rc::clone(&objects) as Rc<dyn TopicObjects>,
+            sender,
+            (1, IggyTimestamp::now()),
+            puts,
+            Vec::new(),
+            scope.token(),
+        ));
+
+        assert!(futures::poll!(storing.as_mut()).is_pending());
+        assert_eq!(
+            objects.executor().store().len(),
+            PUTS_PER_YIELD,
+            "the shard runs its other tasks after each batch"
+        );
+
+        storing.await;
+
+        assert_eq!(objects.executor().store().len(), logs);
+        let Ok(ShardFrame::Lifecycle(LifecycleFrame::GeoPositionsStored(finished))) =
+            inbox.try_recv()
+        else {
+            panic!("the round shard learns what the store took");
+        };
+        assert_eq!(finished.stored.len(), logs);
+        assert_eq!(finished.failed, []);
     }
 }
