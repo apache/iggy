@@ -17,17 +17,19 @@
 
 use super::{
     IggyPartition, PendingCommit, PendingConsumerOffsetCommit, PollCompletion, PollReplication,
-    PollVisibility, peek_operation, send_confirmation_body, upsert_offset_max,
+    PollVisibility, send_confirmation_body, upsert_offset_max,
 };
 use crate::PollingConsumer;
 use crate::consumer_offset_capacity::ConsumerOffsetCapacityError;
+use crate::journal::HeldSend;
 use crate::poll_plan::PollReadResult;
-use crate::producer_state::{ProducerAdmission, StampedBatch};
+use crate::producer_state::{InFlightProducer, ProducerAdmission, StampedBatch};
 use consensus::client_table::CachedReply;
 use consensus::{
     AutoCommitRequestContext, Consensus, LocalRequestOrder, PlaneKind, Project, Sequencer,
     build_reply_from_request,
 };
+use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
@@ -628,18 +630,35 @@ where
             .get(std::mem::size_of::<RoutedRequestHeader>()..)
             .and_then(|body| stored_header(body).ok())
             .ok_or(IggyError::InvalidCommand)?;
+        self.check_producer_header(&batch)
+    }
+
+    /// The admission of the batch of a send whose header is `batch`, against
+    /// the committed state of its producer and its uncommitted batches.
+    pub(super) fn check_producer_header(
+        &self,
+        batch: &BatchHeader,
+    ) -> Result<ProducerAdmission, IggyError> {
         let Some(producer) = batch.producer else {
             return Ok(ProducerAdmission::Append);
         };
-        let mut in_flight = self.producers.in_flight(producer.producer_id());
+        Ok(self
+            .in_flight_producer(producer.producer_id())?
+            .admit(producer, batch.message_count))
+    }
+
+    /// The committed state of `producer_id` with its uncommitted batches
+    /// folded in, in op order.
+    fn in_flight_producer(&self, producer_id: u64) -> Result<InFlightProducer, IggyError> {
+        let mut in_flight = self.producers.in_flight(producer_id);
         for op in self.consensus.commit_min().saturating_add(1)
             ..=self.consensus.sequencer().current_sequence()
         {
-            if let Some(uncommitted) = self.uncommitted_batch_of(producer.producer_id(), op)? {
+            if let Some(uncommitted) = self.uncommitted_batch_of(producer_id, op)? {
                 in_flight.record(&uncommitted);
             }
         }
-        Ok(in_flight.admit(producer, batch.message_count))
+        Ok(in_flight)
     }
 
     /// The batch of `producer_id` in the uncommitted prepare `op`, read where
@@ -650,36 +669,20 @@ where
         producer_id: u64,
         op: u64,
     ) -> Result<Option<StampedBatch>, IggyError> {
-        let batch = self
-            .log
-            .journal()
-            .inner
-            .read_repair_entry(op, |entry| {
-                if entry.is_empty() {
-                    return Err(IggyError::TransientNotAccepted);
-                }
-                if peek_operation(entry) != Operation::SendMessages {
-                    return Ok(None);
-                }
-                entry
-                    .as_slice()
-                    .get(std::mem::size_of::<PrepareHeader>()..)
-                    .and_then(|body| stored_header(body).ok())
-                    .map(Some)
-                    .ok_or(IggyError::TransientNotAccepted)
-            })
-            .ok_or(IggyError::TransientNotAccepted)??;
-        Ok(batch.and_then(|batch| {
-            batch
-                .producer
-                .filter(|producer| producer.producer_id() == producer_id)
-                .map(|producer| StampedBatch {
-                    producer,
-                    message_count: batch.message_count,
-                    base_offset: batch.base_offset,
-                    timestamp: batch.base_timestamp,
-                })
-        }))
+        let batch = match self.log.journal().inner.held_send(op) {
+            Some(HeldSend::Batch(batch)) => batch,
+            Some(HeldSend::Other) => return Ok(None),
+            Some(HeldSend::Unreadable) | None => return Err(IggyError::TransientNotAccepted),
+        };
+        Ok(batch
+            .producer
+            .filter(|producer| producer.producer_id() == producer_id)
+            .map(|producer| StampedBatch {
+                producer,
+                message_count: batch.message_count,
+                base_offset: batch.base_offset,
+                timestamp: batch.base_timestamp,
+            }))
     }
 
     pub(crate) fn local_request_must_queue(&self) -> bool {

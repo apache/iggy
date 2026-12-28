@@ -28,6 +28,7 @@ use consensus::{
     RequestLogEvent, Sequencer, SimEventKind, build_deny_reply_from_request,
     build_reply_from_request, emit_partition_diag, emit_sim_event,
 };
+use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::requests::partitions::{
     InstallConsumerGroupOwnerRequest, RetireConsumerGroupOwnersRequest,
@@ -326,7 +327,8 @@ where
 
     /// The answer to a send that this partition holds already, committed or
     /// not, so that the node's upload path stores its messages only once.
-    /// `message` is in the admitted form, with its messages.
+    /// `message` is in the admitted form, with its messages, and `batch` the
+    /// header of its batch, which the upload path decoded already.
     ///
     /// `None` for a send that is new here, and while the partition would
     /// refuse the request before it looks for an earlier copy.
@@ -334,6 +336,7 @@ where
     pub fn answer_to_copy(
         &self,
         message: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
     ) -> Option<Message<ReplyHeader>> {
         let header = message.header();
         let status = if is_auto_commit_client(header.client) {
@@ -348,7 +351,7 @@ where
             )
         };
         let answer = match status {
-            RequestStatus::New => self.answer_to_uncommitted_copy(message),
+            RequestStatus::New => self.answer_to_uncommitted_copy(message, batch),
             RequestStatus::Duplicate(cached) => (cached.header().partition_incarnation
                 == self.created_revision())
             .then(|| cached.into_message()),
@@ -368,6 +371,7 @@ where
     fn answer_to_uncommitted_copy(
         &self,
         message: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
     ) -> Option<Message<ReplyHeader>> {
         let header = message.header();
         if !is_auto_commit_client(header.client)
@@ -376,7 +380,7 @@ where
             return (pending == (header.session, header.request, header.operation))
                 .then(|| self.denial_of(header, &IggyError::TransientNotCommitted));
         }
-        self.answer_to_batch_copy(message)
+        self.answer_to_batch_copy(message, batch)
     }
 
     /// The answer to a batch of an idempotent producer that this partition
@@ -387,9 +391,10 @@ where
     fn answer_to_batch_copy(
         &self,
         message: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
     ) -> Option<Message<ReplyHeader>> {
         // The offset the copy committed at, `None` for one in flight.
-        let committed_at = match self.check_producer_batch(message) {
+        let committed_at = match self.check_producer_header(batch) {
             Ok(ProducerAdmission::Duplicate { base_offset }) => Some(base_offset),
             Ok(ProducerAdmission::DuplicateInFlight) => None,
             Ok(

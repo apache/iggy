@@ -16,7 +16,23 @@
 // under the License.
 
 use super::{JournalBuffer, PartitionJournal, PartitionJournalMemStorage};
+use crate::iggy_partition::peek_operation;
+use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::placement::stored_header;
+use iggy_binary_protocol::{Operation, PrepareHeader};
 use journal::Storage;
+
+/// What the journal holds for an op, as a reader of the batch of a send
+/// needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldSend {
+    /// The header of the batch of a send.
+    Batch(BatchHeader),
+    /// An op that sends no messages.
+    Other,
+    /// An empty entry, or a send whose batch header does not decode.
+    Unreadable,
+}
 
 #[expect(
     unsafe_code,
@@ -55,8 +71,10 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// What `read` makes of the entry [`Self::repair_entry`] gives for `op`,
     /// lent and not cloned, so a read that keeps nothing of it pins nothing.
     /// `read` runs while the entry is borrowed out of its cell, so it must
-    /// call no method of the journal.
-    pub fn read_repair_entry<R>(
+    /// call no method of the journal. No type can say that of a closure, so
+    /// only this module passes one, and the rest of the crate reads through
+    /// [`Self::held_send`].
+    pub(super) fn read_repair_entry<R>(
         &self,
         op: u64,
         read: impl FnOnce(&JournalBuffer) -> R,
@@ -76,6 +94,27 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             return Some(read(body));
         }
         self.commands.borrow().entry(op).map(read)
+    }
+}
+
+impl PartitionJournal<PartitionJournalMemStorage> {
+    /// What the entry [`Self::repair_entry`] gives for `op` holds of a send,
+    /// decoded where the journal keeps it, without a copy. `None` when the
+    /// journal holds no entry for `op`.
+    pub fn held_send(&self, op: u64) -> Option<HeldSend> {
+        self.read_repair_entry(op, |entry| {
+            if entry.is_empty() {
+                return HeldSend::Unreadable;
+            }
+            if peek_operation(entry) != Operation::SendMessages {
+                return HeldSend::Other;
+            }
+            entry
+                .as_slice()
+                .get(size_of::<PrepareHeader>()..)
+                .and_then(|body| stored_header(body).ok())
+                .map_or(HeldSend::Unreadable, HeldSend::Batch)
+        })
     }
 }
 

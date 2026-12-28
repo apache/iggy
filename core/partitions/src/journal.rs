@@ -55,6 +55,7 @@ use crate::{Fragment, PollFragments, PollQueryResult};
 
 mod floor;
 mod held;
+pub use held::HeldSend;
 mod window;
 use window::PollWindow;
 

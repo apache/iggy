@@ -1143,7 +1143,7 @@ where
             .plane
             .partitions()
             .get_by_ns(&namespace)
-            .and_then(|partition| partition.answer_to_copy(admitted));
+            .and_then(|partition| partition.answer_to_copy(admitted, batch));
         if let Some(answer) = held {
             // A producer that stopped waiting has no use for the answer.
             let _: Option<()> = reply.try_send(Some(answer.into_generic())).ok();
