@@ -369,14 +369,6 @@ pub(super) fn durable_view_for_epoch(
     resolved_epoch: ConfigurationEpoch,
 ) -> Option<(u32, u32)> {
     recovered_state
-        .filter(|state| {
-            state
-                .configuration
-                .as_deref()
-                .map_or(ConfigurationEpoch::STATIC, |recorded| {
-                    recorded.configuration.epoch()
-                })
-                == resolved_epoch
-        })
+        .filter(|state| state.configuration_epoch() == resolved_epoch)
         .map(|state| (state.view, state.log_view))
 }

@@ -421,6 +421,17 @@ impl HistoryRecovery {
 }
 
 impl VsrState {
+    /// The configuration epoch whose views this record holds,
+    /// [`ConfigurationEpoch::STATIC`] for a record of a static roster.
+    #[must_use]
+    pub fn configuration_epoch(&self) -> ConfigurationEpoch {
+        self.configuration
+            .as_deref()
+            .map_or(ConfigurationEpoch::STATIC, |recorded| {
+                recorded.configuration.epoch()
+            })
+    }
+
     /// METADATA plane: the history certificate this record carries, `None` for a
     /// record written before certificates existed.
     ///

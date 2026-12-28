@@ -362,13 +362,7 @@ where
         // the source, whose views can lie above the first view of the target.
         let installed_epoch = built_consensus.configuration_epoch();
         let durable_view = recovered_state
-            .filter(|state| {
-                state
-                    .configuration
-                    .as_ref()
-                    .map_or(0, |record| u64::from(record.configuration.epoch()))
-                    == installed_epoch
-            })
+            .filter(|state| u64::from(state.configuration_epoch()) == installed_epoch)
             .map(|state| (state.view, state.log_view));
         // The harness's incarnation-qualified store is its initialization ledger.
         // Recovered metadata can precede the group's first materialization;
