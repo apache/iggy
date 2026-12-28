@@ -1330,8 +1330,10 @@ where
         Some(sealed.bytes)
     }
 
-    /// Answer the sends of `namespace` in the object `sequence`, the last
-    /// ones of its queue, as not accepted.
+    /// Answer the sends of `namespace` in the object `sequence` as not
+    /// accepted, and every later send in its queue with the same answer,
+    /// whatever object it waits for, so none commits ahead of a send its
+    /// producer sends again.
     fn deny_sends_of(&self, namespace: IggyNamespace, sequence: u64) {
         let denied = self
             .fresh_writes
@@ -2069,11 +2071,7 @@ where
                     reply,
                     &error,
                 );
-                let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
-                let remaining = fresh.staged.borrow_mut().remove(&namespace);
-                for staged in remaining.into_iter().flatten() {
-                    self.deny_staged_send(namespace, staged);
-                }
+                self.deny_staged_fresh_sends(namespace);
                 self.deny_held_sends(namespace);
                 self.deny_delayed_fresh_sends(namespace);
                 return;
