@@ -47,18 +47,20 @@ use crate::shell::{ShellBus, ShellShard};
 /// The asker restarts the partition past where the shadow ends, which a read
 /// of the shadow's primary tells it, and a read tells only what committed. So
 /// a primary whose copy of the shadow partition holds a batch it did not
-/// commit yet refuses to name the partition, and so does a node that stores
-/// a copy it cannot answer for yet: the asker reads at the node that leads
-/// the shadow partition only once that node named it, see
-/// [`PartitionRead::Uncommitted`].
+/// commit yet names the partition as [`ShadowPartitionResponse::Unsettled`],
+/// and the asker takes the end of a read at it only as where the shadow ends
+/// at least, see [`PartitionRead::Uncommitted`]. The asker still reads the
+/// committed messages of such a copy, which can be the only copy of a tail
+/// when the backups do not answer. A node that stores a copy it cannot
+/// answer for yet refuses to name the partition.
 ///
 /// # Errors
 /// [`IggyError::InvalidCommand`] for a body that does not decode,
 /// [`IggyError::Unauthenticated`] without a user,
 /// [`IggyError::Unauthorized`] when the user may not poll the shadow topic,
 /// and [`IggyError::TransientNotAccepted`] while this node cannot tell yet
-/// whether the shadow holds the asker's log, or while its copy of the
-/// partition holds a batch it did not commit.
+/// whether the shadow holds the asker's log, or what its copy of the
+/// partition holds.
 pub async fn build_shadow_partition_response<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
@@ -90,40 +92,73 @@ where
     let reply = shard
         .partition_read(namespace, PartitionRead::Uncommitted)
         .await;
-    if names_partition(
+    match copy_state(
         reply.as_ref(),
         incarnation,
         stores_partition(shard, namespace),
     ) {
-        Ok(response)
-    } else {
-        debug!(
-            namespace_raw = namespace.inner(),
-            "the copy of a shadow partition that a recovery asks about may hold a batch it did not \
-             commit"
-        );
-        Err(IggyError::TransientNotAccepted)
+        CopyState::Settled => Ok(response),
+        CopyState::Unsettled => {
+            debug!(
+                namespace_raw = namespace.inner(),
+                "the copy of a shadow partition that a recovery asks about may hold a batch it \
+                 did not commit"
+            );
+            Ok(ShadowPartitionResponse::Unsettled {
+                stream_id,
+                topic_id,
+                incarnation,
+            })
+        }
+        CopyState::Unknown => {
+            debug!(
+                namespace_raw = namespace.inner(),
+                "the copy of a shadow partition that a recovery asks about cannot tell yet what it \
+                 holds"
+            );
+            Err(IggyError::TransientNotAccepted)
+        }
     }
 }
 
-/// Whether a node whose metadata names the shadow partition at
-/// `incarnation` may name it, given `reply`, the answer of the partition's
-/// owner to [`PartitionRead::Uncommitted`], and whether metadata says the
-/// node `stores` a copy. A node that stores none never serves the read of
-/// the asker. One that stores a copy that is not built yet, or another
+/// What a node whose metadata names the shadow partition can say of its
+/// copy, see [`copy_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyState {
+    /// A read at the node ends where the shadow ends, or the node stores no
+    /// copy and never serves the read.
+    Settled,
+    /// The copy holds batches that it did not commit or apply yet, so a
+    /// read at the node ends where the shadow ends at least.
+    Unsettled,
+    /// The node cannot tell what its copy holds.
+    Unknown,
+}
+
+/// What a node whose metadata names the shadow partition at `incarnation`
+/// can say of its copy, given `reply`, the answer of the partition's owner
+/// to [`PartitionRead::Uncommitted`], and whether metadata says the node
+/// `stores` a copy. A node that stores none never serves the read of the
+/// asker. One that stores a copy that is not built yet, or another
 /// incarnation of it, cannot tell what it holds.
-const fn names_partition(
+const fn copy_state(
     reply: Option<&PartitionReadReply>,
     incarnation: u64,
     stores: bool,
-) -> bool {
+) -> CopyState {
     match reply {
-        Some(PartitionReadReply::NotFound) => !stores,
+        Some(PartitionReadReply::NotFound) if !stores => CopyState::Settled,
         Some(PartitionReadReply::Uncommitted {
             pending,
             created_revision,
-        }) => !*pending && *created_revision == incarnation,
-        _ => false,
+        }) if *created_revision == incarnation => {
+            if *pending {
+                CopyState::Unsettled
+            } else {
+                CopyState::Settled
+            }
+        }
+        _ => CopyState::Unknown,
     }
 }
 
@@ -366,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn given_what_the_copy_of_the_partition_says_when_naming_it_should_refuse_while_it_cannot_tell_what_committed()
+    fn given_what_the_copy_of_the_partition_says_when_naming_it_should_mark_uncommitted_batches_and_refuse_while_it_cannot_tell()
      {
         const REVISION: u64 = SHADOW_PARTITION_REVISION;
         let reply = |pending, created_revision| PartitionReadReply::Uncommitted {
@@ -375,29 +410,35 @@ mod tests {
         };
         let not_found = PartitionReadReply::NotFound;
 
-        assert!(names_partition(
-            Some(&reply(false, REVISION)),
-            REVISION,
-            true
-        ));
-        assert!(
-            !names_partition(Some(&reply(true, REVISION)), REVISION, true),
+        assert_eq!(
+            copy_state(Some(&reply(false, REVISION)), REVISION, true),
+            CopyState::Settled
+        );
+        assert_eq!(
+            copy_state(Some(&reply(true, REVISION)), REVISION, true),
+            CopyState::Unsettled,
             "a batch waits for its commit"
         );
-        assert!(
-            !names_partition(Some(&reply(false, REVISION + 1)), REVISION, true),
-            "another incarnation answered"
-        );
-        assert!(
-            names_partition(Some(&not_found), REVISION, false),
+        for pending in [false, true] {
+            assert_eq!(
+                copy_state(Some(&reply(pending, REVISION + 1)), REVISION, true),
+                CopyState::Unknown,
+                "another incarnation answered"
+            );
+        }
+        assert_eq!(
+            copy_state(Some(&not_found), REVISION, false),
+            CopyState::Settled,
             "the node stores no copy"
         );
-        assert!(
-            !names_partition(Some(&not_found), REVISION, true),
+        assert_eq!(
+            copy_state(Some(&not_found), REVISION, true),
+            CopyState::Unknown,
             "the node stores a copy it did not build yet"
         );
-        assert!(
-            !names_partition(None, REVISION, true),
+        assert_eq!(
+            copy_state(None, REVISION, true),
+            CopyState::Unknown,
             "the owner did not answer"
         );
     }

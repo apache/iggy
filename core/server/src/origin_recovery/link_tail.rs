@@ -43,9 +43,10 @@
 //!
 //! A read tells only what the shadow committed, and a batch its primary
 //! prepared can commit after the recovery. A node whose copy holds such a
-//! batch does not name the shadow, so the end of a read at a node that did
-//! not name it is only where the shadow ends at least, see
-//! [`answer_of_served`].
+//! batch names the shadow as unsettled, so the end of a read at a node that
+//! did not name it settled is only where the shadow ends at least, see
+//! [`answer_of_served`]. The recovery still reads what such a copy
+//! committed, which can be the only copy of the tail.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -102,6 +103,30 @@ pub(super) struct ShadowPartition {
     pub incarnation: u64,
 }
 
+impl ShadowPartition {
+    /// The shadow partition that `response` names, settled or not, `None`
+    /// when the node holds no shadow of the partition.
+    const fn named_in(response: &ShadowPartitionResponse) -> Option<Self> {
+        match *response {
+            ShadowPartitionResponse::Held {
+                stream_id,
+                topic_id,
+                incarnation,
+            }
+            | ShadowPartitionResponse::Unsettled {
+                stream_id,
+                topic_id,
+                incarnation,
+            } => Some(Self {
+                stream_id,
+                topic_id,
+                incarnation,
+            }),
+            ShadowPartitionResponse::NotHeld => None,
+        }
+    }
+}
+
 impl TailTarget {
     fn request(&self, shadow: ShadowPartition, start: u64, count: u32) -> FetchRequest {
         FetchRequest {
@@ -137,8 +162,8 @@ pub(super) enum PeerAnswer {
     },
     /// The shadow holds every offset from the store's end up to `end`,
     /// exclusive, and may hold more past it, for `reason`: the node that
-    /// served the read did not name the shadow, so batches that it did not
-    /// commit yet can commit past `end`.
+    /// served the read did not name the shadow settled, so batches that it
+    /// did not commit yet can commit past `end`.
     HoldsAtLeast {
         end: u64,
         shadow: ShadowPartition,
@@ -356,20 +381,11 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
         }
     };
     let answer = match held_of(&replies) {
-        Ok(ShadowPartitionResponse::NotHeld) => PeerAnswer::Holds {
+        Ok(None) => PeerAnswer::Holds {
             end: target.store_end,
             shadow: None,
         },
-        Ok(ShadowPartitionResponse::Held {
-            stream_id,
-            topic_id,
-            incarnation,
-        }) => {
-            let shadow = ShadowPartition {
-                stream_id,
-                topic_id,
-                incarnation,
-            };
+        Ok(Some(shadow)) => {
             let request = target.request(shadow, target.store_end, PROBE_COUNT);
             match verified.link().fetch_served(&request).await {
                 Ok(partitions) => partitions.first().map_or_else(
@@ -459,33 +475,35 @@ enum HeldError {
 }
 
 /// Where the nodes of a peer hold the shadow of a partition, from the reply
-/// of each. A node that holds it answers for the peer, so a node whose
-/// metadata lags cannot hide it from a node that answers. The peer holds
-/// none when no node refused the question and one node at least says so,
-/// also when the others could not be reached: the question carries the
-/// session op of the link, the highest metadata commit that the link saw
-/// of the peer, and a node whose metadata is behind it refuses the
-/// question, so a node that answers knows every shadow that the peer
-/// committed up to there.
+/// of each, `None` when the peer holds none. A node that names it, settled
+/// or not, answers for the peer, so a node whose metadata lags cannot hide
+/// it from a node that answers. The peer holds none when no node refused
+/// the question and one node at least says so, also when the others could
+/// not be reached: the question carries the session op of the link, the
+/// highest metadata commit that the link saw of the peer, and a node whose
+/// metadata is behind it refuses the question, so a node that answers
+/// knows every shadow that the peer committed up to there.
 ///
 /// # Errors
 /// [`HeldError::Disagree`] when two nodes name different shadows, else the
 /// error of a node that refused the question, or of one that could not be
 /// reached, when no node holds the shadow.
-fn held_of(replies: &[NodeReply]) -> Result<ShadowPartitionResponse, HeldError> {
+fn held_of(replies: &[NodeReply]) -> Result<Option<ShadowPartition>, HeldError> {
     let mut held = None;
     let mut not_held = false;
     let mut unreached = None;
     let mut refused = None;
     for (_, reply) in replies {
         match reply {
-            Ok(response @ ShadowPartitionResponse::Held { .. }) => {
-                if held.is_some_and(|known| known != *response) {
-                    return Err(HeldError::Disagree);
+            Ok(response) => match ShadowPartition::named_in(response) {
+                Some(named) => {
+                    if held.is_some_and(|known| known != named) {
+                        return Err(HeldError::Disagree);
+                    }
+                    held = Some(named);
                 }
-                held = Some(*response);
-            }
-            Ok(ShadowPartitionResponse::NotHeld) => not_held = true,
+                None => not_held = true,
+            },
             Err(
                 error @ (LinkError::Unreachable | LinkError::ConnectionLost | LinkError::Timeout),
             ) => {
@@ -494,14 +512,14 @@ fn held_of(replies: &[NodeReply]) -> Result<ShadowPartitionResponse, HeldError> 
             Err(error) => refused = refused.or_else(|| Some(error.clone())),
         }
     }
-    if let Some(held) = held {
+    if held.is_some() {
         return Ok(held);
     }
     if let Some(error) = refused {
         return Err(error.into());
     }
     if not_held {
-        return Ok(ShadowPartitionResponse::NotHeld);
+        return Ok(None);
     }
     Err(unreached.unwrap_or(LinkError::Unreachable).into())
 }
@@ -604,11 +622,12 @@ pub(super) async fn pull<S: ObjectStore>(
 /// the shadow.
 ///
 /// A read tells where the shadow ends only when the node that served it
-/// named the shadow first. A node refuses to name it while its copy holds a
-/// batch that it prepared and did not commit, and the read of a primary
-/// that holds one reports only what committed, below a batch that can
-/// commit after the recovery. What such a read took is a tail the shadow
-/// holds at least, and the reason names the node and its reply.
+/// named the shadow settled first. A node names it unsettled while its copy
+/// holds a batch that it prepared and did not commit, and the read of a
+/// primary that holds one reports only what committed, below a batch that
+/// can commit after the recovery. Earlier builds refuse to name the shadow
+/// instead. What such a read took is a tail the shadow holds at least, and
+/// the reason names the node and its reply.
 fn answer_of_served(
     replies: &[NodeReply],
     read: &ServedPartition,
@@ -631,13 +650,16 @@ fn answer_of_served(
         .node
         .map_or_else(|| "of the peer".to_owned(), |node| node.to_string());
     let reply = match reply {
+        Some(Ok(ShadowPartitionResponse::Unsettled { .. })) => {
+            "its copy holds batches that it did not commit".to_owned()
+        }
         Some(Ok(_)) => "it holds no such shadow".to_owned(),
         Some(Err(error)) => format!("its answer: {error}"),
         None => "it was not asked".to_owned(),
     };
     let reason = format!(
-        "the node {node} that served the read of the shadow did not name it ({reply}), so it may \
-         hold batches that it did not commit"
+        "the node {node} that served the read of the shadow did not name it settled ({reply}), so \
+         it may hold batches that it did not commit"
     );
     match answer {
         PeerAnswer::Holds {
@@ -1115,18 +1137,17 @@ mod tests {
     #[test]
     fn given_the_replies_of_each_node_when_combining_should_take_a_held_shadow_and_settle_on_none_only_without_a_refusal()
      {
-        let held = ShadowPartitionResponse::Held {
-            stream_id: 4,
-            topic_id: 2,
-            incarnation: 3,
-        };
         let node = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
         let refused = || Err(LinkError::Transient(IggyError::TransientNotAccepted));
 
         let lagging = held_of(&[
             (node(1), Ok(ShadowPartitionResponse::NotHeld)),
             (node(2), refused()),
-            (node(3), Ok(held)),
+            (node(3), Ok(held(SHADOW))),
+        ]);
+        let unsettled_and_held = held_of(&[
+            (node(1), Ok(unsettled(SHADOW))),
+            (node(2), Ok(held(SHADOW))),
         ]);
         let held_nowhere = held_of(&[
             (node(1), Ok(ShadowPartitionResponse::NotHeld)),
@@ -1137,15 +1158,17 @@ mod tests {
             (node(2), refused()),
         ]);
         let unreached = held_of(&[(node(1), Err(LinkError::Timeout))]);
-        let other = ShadowPartitionResponse::Held {
-            stream_id: 4,
-            topic_id: 2,
-            incarnation: 4,
+        let other = ShadowPartition {
+            incarnation: SHADOW.incarnation + 1,
+            ..SHADOW
         };
-        let disagree = held_of(&[(node(1), Ok(held)), (node(2), Ok(other))]);
+        let disagree = held_of(&[(node(1), Ok(held(SHADOW))), (node(2), Ok(held(other)))]);
+        let disagree_unsettled =
+            held_of(&[(node(1), Ok(unsettled(other))), (node(2), Ok(held(SHADOW)))]);
 
-        assert_eq!(lagging.unwrap(), held);
-        assert_eq!(held_nowhere.unwrap(), ShadowPartitionResponse::NotHeld);
+        assert_eq!(lagging.unwrap(), Some(SHADOW));
+        assert_eq!(unsettled_and_held.unwrap(), Some(SHADOW));
+        assert_eq!(held_nowhere.unwrap(), None);
         assert!(matches!(
             unsure,
             Err(HeldError::Link(LinkError::Transient(_)))
@@ -1155,5 +1178,109 @@ mod tests {
             Err(HeldError::Link(LinkError::Timeout))
         ));
         assert!(matches!(disagree, Err(HeldError::Disagree)));
+        assert!(matches!(disagree_unsettled, Err(HeldError::Disagree)));
+    }
+
+    const fn held(shadow: ShadowPartition) -> ShadowPartitionResponse {
+        ShadowPartitionResponse::Held {
+            stream_id: shadow.stream_id,
+            topic_id: shadow.topic_id,
+            incarnation: shadow.incarnation,
+        }
+    }
+
+    const fn unsettled(shadow: ShadowPartition) -> ShadowPartitionResponse {
+        ShadowPartitionResponse::Unsettled {
+            stream_id: shadow.stream_id,
+            topic_id: shadow.topic_id,
+            incarnation: shadow.incarnation,
+        }
+    }
+
+    /// A read served by `node` of a shadow that committed 10 messages past
+    /// the store, up to 110, exclusive.
+    fn committed_read(node: SocketAddr) -> ServedPartition {
+        ServedPartition {
+            partition: FetchedPartition {
+                partition_id: 1,
+                status: Ok(()),
+                current_offset: 109,
+                next_offset: 110,
+                messages_count: 10,
+                context: PartitionContext::default(),
+                batches: vec![batch(STORE_END, 10)],
+            },
+            node: Some(node),
+        }
+    }
+
+    #[test]
+    fn given_only_the_primary_answering_while_it_holds_an_uncommitted_batch_when_probing_should_keep_the_committed_tail_with_the_loss_accepted()
+     {
+        // The primary of the shadow committed up to 110 and holds the batch
+        // from 110 on prepared. Its backups do not answer.
+        let primary = SocketAddr::from(([127, 0, 0, 1], 1));
+        let replies = [
+            (primary, Ok(unsettled(SHADOW))),
+            (
+                SocketAddr::from(([127, 0, 0, 1], 2)),
+                Err(LinkError::Unreachable),
+            ),
+            (
+                SocketAddr::from(([127, 0, 0, 1], 3)),
+                Err(LinkError::Timeout),
+            ),
+        ];
+
+        let shadow = held_of(&replies)
+            .unwrap()
+            .expect("the primary names the shadow");
+        let answer = answer_of_served(&replies, &committed_read(primary), STORE_END, shadow);
+
+        let PeerAnswer::HoldsAtLeast { end, reason, .. } = &answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(*end, 110);
+        assert!(
+            reason.contains(&primary.to_string()) && reason.contains("did not commit"),
+            "{reason}"
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, true),
+            TailChoice::Pull {
+                peer: 0,
+                end: 110,
+                loss_accepted: true
+            }
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, false),
+            TailChoice::Wait
+        );
+        assert_eq!(confirmation(&answer, 110, true), Confirmation::LossAccepted);
+    }
+
+    #[test]
+    fn given_only_the_primary_of_an_older_peer_refusing_while_it_holds_an_uncommitted_batch_when_probing_should_give_no_answer()
+     {
+        // An earlier build of revision 29 refuses with 58 instead.
+        let replies = [
+            (
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+                Err(LinkError::Transient(IggyError::TransientNotAccepted)),
+            ),
+            (
+                SocketAddr::from(([127, 0, 0, 1], 2)),
+                Err(LinkError::Unreachable),
+            ),
+        ];
+
+        assert!(matches!(
+            held_of(&replies),
+            Err(HeldError::Link(LinkError::Transient(_)))
+        ));
+        let answers = [no_answer()];
+        assert_eq!(choose(&answers, STORE_END, false), TailChoice::Wait);
+        assert_eq!(choose(&answers, STORE_END, true), TailChoice::AcceptLoss);
     }
 }

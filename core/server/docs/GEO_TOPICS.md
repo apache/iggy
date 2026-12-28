@@ -2153,23 +2153,28 @@ For each partition of each `geo_link` topic that the lost cluster held:
   peers of each at once. The first question of the round to a peer goes alone and the others wait
   for its outcome, and once a peer gives no answer in the round, it asks that peer no more about
   the partitions that it gave no answer for at the first question.
-- **A read of a shadow tells only what it committed.** The primary of the shadow partition does not
-  name the partition while it holds a batch of messages that it prepared and did not commit yet, or
-  one that waits for room in its pipeline, or while it has not applied what its group committed
-  before it took over, and neither does a node whose copy of the partition is not built yet. The
-  other operations that the primary prepares, such as the stores of consumer offsets, hold nothing
-  back. The end of a read at a node that did not name the shadow is only where the shadow ends at
-  least: such batches can commit past it, until they commit or its group drops them, as when its
-  backups answer heartbeats and withhold their acknowledgements. The recovery waits meanwhile as
-  for a peer it cannot reach, so unless `recover_accept_link_loss` is set, a batch that commits
-  later is never past the cutover. With it set, the recovery takes what such a shadow committed
-  as a tail like any other, and reports the loss of what commits past the cutover. The reason in
+- **A read of a shadow tells only what it committed.** The primary of the shadow partition names
+  the partition as unsettled while it holds a batch of messages that it prepared and did not commit
+  yet, or one that waits for room in its pipeline, or while it has not applied what its group
+  committed before it took over. A node whose copy of the partition is not built yet does not name
+  it at all. The other operations that the primary prepares, such as the stores of consumer
+  offsets, hold nothing back. The end of a read at a node that did not name the shadow settled is
+  only where the shadow ends at least: such batches can commit past it, until they commit or its
+  group drops them, as when its backups answer heartbeats and withhold their acknowledgements. The
+  recovery waits meanwhile as for a peer it cannot reach, so unless `recover_accept_link_loss` is
+  set, a batch that commits later is never past the cutover. With it set, the recovery takes what
+  such a shadow committed as a tail like any other, and reports the loss of what commits past the
+  cutover. An unsettled answer still tells where the peer holds the shadow, so the recovery reads
+  what it committed also when only its primary answers, and one batch that waits for its commit
+  does not cost the committed tail. Earlier builds of revision 29 refuse the question instead,
+  and when no other node of such a peer names the shadow, the recovery gets no answer from that
+  peer and, with `recover_accept_link_loss` set, goes on without its tail. The reason in
   the report and the log names the node that served the read and its answer to the question.
 - **The origin and its peers need 0.10.1-edge.19 on replica wire revision 29 or later** before
   the origin loses its disks. Earlier development builds of 0.10.1-edge.19 report revision 26
   and lack these safeguards, so check both values with `iggy-server --build-identity`. Peers on
-  0.10.1-edge.16 or earlier neither refuse to name a shadow whose primary holds batches it did
-  not commit, nor stop taking the lost cluster's segments from its bucket once asked, so a
+  0.10.1-edge.16 or earlier name a shadow whose primary holds batches it did not commit as
+  settled, and do not stop taking the lost cluster's segments from its bucket once asked, so a
   recovery can restart a partition below what their shadows hold. An origin on such a build
   records no peer that pulls its topics either, see
   [Upgrade from replica wire revision 26 to 29](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-29).
