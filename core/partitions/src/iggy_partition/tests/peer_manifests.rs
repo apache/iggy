@@ -1216,6 +1216,76 @@ async fn given_offsets_past_a_rewound_frontier_when_installed_should_keep_them()
     );
 }
 
+/// Boot clamps the stored offsets to the offset space of the partition once
+/// the WAL is replayed. A shadow that committed a rewind from 29 to the
+/// successor's 19 holds offsets that its consumers committed up to 29, as
+/// every replica that applied the rewind does, so a restart keeps them
+/// rather than lower them below what the other replicas skip.
+#[compio::test]
+async fn given_offsets_past_a_rewound_frontier_when_a_restart_clamps_the_offsets_should_keep_them()
+{
+    let (directory, mut shadow) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = shadow
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut shadow, 10, &rewind.requests);
+    assert_eq!(shadow.offset_frontier(), PUBLISHED_END);
+    let mut files = Vec::new();
+    for (kind, name, id, offset) in [
+        (ConsumerKind::Consumer, "consumers", 1_u32, 29),
+        (ConsumerKind::Consumer, "consumers", 2, 15),
+        (ConsumerKind::ConsumerGroup, "groups", 3, 29),
+    ] {
+        let dir = directory.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        shadow.consumer_offset_dirs[kind.index()] = Some(dir.to_string_lossy().into_owned());
+        let path = dir.join(id.to_string()).to_string_lossy().into_owned();
+        persist_offset(&path, offset, true).await.unwrap();
+        let stored = iggy_common::ConsumerOffset::new(kind, id, offset, path.clone());
+        let key = usize::try_from(id).unwrap();
+        let replaced = if kind == ConsumerKind::Consumer {
+            shadow.consumer_offsets.borrow_mut().insert(key, stored)
+        } else {
+            shadow
+                .consumer_group_offsets
+                .borrow_mut()
+                .insert(ConsumerGroupId(key), stored)
+        };
+        assert!(replaced.is_none());
+        files.push((path, offset));
+    }
+
+    crate::partition_storage::clamp_consumer_offsets(&shadow, shadow.namespace())
+        .await
+        .unwrap();
+
+    let consumer = |id: usize| {
+        shadow
+            .consumer_offsets
+            .borrow()
+            .get(&id)
+            .map(|offset| offset.offset.load(Ordering::Relaxed))
+    };
+    assert_eq!((consumer(1), consumer(2)), (Some(29), Some(15)));
+    assert_eq!(
+        shadow
+            .consumer_group_offsets
+            .borrow()
+            .get(&ConsumerGroupId(3))
+            .map(|offset| offset.offset.load(Ordering::Relaxed)),
+        Some(29)
+    );
+    for (path, offset) in files {
+        let record = decode_offset_record(&std::fs::read(&path).unwrap());
+        assert!(
+            matches!(record, OffsetRecord::Value { offset: stored, .. } if stored == offset),
+            "{path}: {record:?}"
+        );
+    }
+}
+
 /// An install that fails after it retired the log converges on an empty
 /// one. A shadow's log is its peer log's, so the converge lists the
 /// committed manifest again.
